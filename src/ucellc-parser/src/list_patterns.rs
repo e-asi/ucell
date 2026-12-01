@@ -798,7 +798,6 @@ impl Parser<'_> {
             let mut fields = Vec::new();
             while !self.eat("}") {
                 if tuple {
-                    if fields.len() == MAX_TUPLE_FIELDS { return self.fail("tuple pattern exceeds 32 fields"); }
                     fields.push((String::new(), self.list_element_pattern(depth + 1)?));
                 } else {
                     if self.eat("..") {

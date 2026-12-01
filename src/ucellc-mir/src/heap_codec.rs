@@ -107,9 +107,9 @@ fn decode(j: &J, depth: usize, nodes: &mut usize) -> Result<S, String> {
         "r" if a.len() == 3 => S::Result(child(1, nodes)?, child(2, nodes)?),
         "a" if a.len() == 3 => S::Array(
             child(1, nodes)?,
-            a[2].as_u64()
-                .filter(|n| *n <= 32)
-                .ok_or("invalid heap array length")? as usize,
+            a[2].as_u64().and_then(|n|usize::try_from(n).ok())
+                .filter(|n|*n<=isize::MAX as usize)
+                .ok_or("invalid heap array length")?,
         ),
         "record" | "enum" if a.len() == 3 => {
             let name = a[1]
@@ -125,7 +125,7 @@ fn decode(j: &J, depth: usize, nodes: &mut usize) -> Result<S, String> {
             }
             let entries = a[2]
                 .as_array()
-                .filter(|e| !e.is_empty() && e.len() <= 64)
+                .filter(|e| !e.is_empty() && (tag!="enum"||e.len()<=64))
                 .ok_or("invalid heap members")?;
             let mut seen = std::collections::HashSet::new();
             let mut fields = vec![];

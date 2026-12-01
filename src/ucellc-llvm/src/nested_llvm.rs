@@ -16,7 +16,6 @@ mod counted_vectors;
 mod heap_snapshots;
 #[path="const_tables.rs"]
 mod const_tables;
-const MAX_NATIVE_INLINE_SIZE:usize=512;
 /// An individual nested Make/Extract expands into one LLVM operation
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
 /// operation count, to avoid adversarial compile-time memory growth.
@@ -24,7 +23,7 @@ const MAX_NATIVE_IR_LINES:usize=250_000;
 const OUTLINE_OWNERSHIP_AFTER:usize=4096;
 pub(super) fn size(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
- let limit=if matches!(shape,ValueShape::Struct{..}|ValueShape::Enum{..}){256}else{MAX_NATIVE_INLINE_SIZE};
+ let limit=ucellc_parser::value_limits::max_inline_bytes().map_err(CodegenError)?;
  if size>limit{
   return fail(format!("recursive native inline type exceeds {limit}-byte codegen limit"));
  }
@@ -287,7 +286,7 @@ fn borrows_until_return(f:&Function)->bool{
 pub(super) struct Writer{
  pub(super) lines:Vec<String>,next:usize,current_label:String,
  tails:HashMap<usize,String>,pub(super) recoverable:bool,
- allocas:Vec<String>,
+ allocas:Vec<String>,stack_bytes:usize,
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
  ownership_helpers:Vec<(ValueShape,bool,String)>,ownership_helper_lines:usize,
  managed:Vec<(Reg,ValueShape,String)>,
@@ -307,7 +306,7 @@ pub(super) struct Writer{
 impl Writer{
  pub(super) fn new()->Self{Self{
   lines:Vec::new(),next:0,current_label:String::new(),
-  tails:HashMap::new(),recoverable:false,allocas:Vec::new(),
+  tails:HashMap::new(),recoverable:false,allocas:Vec::new(),stack_bytes:0,
   literals:Vec::new(),literal_prefix:String::new(),borrowed_text:HashSet::new(),
   ownership_helpers:Vec::new(),ownership_helper_lines:0,
   managed:Vec::new(),capacity_hints:HashMap::new(),guarded_indices:HashMap::new(),private_resets:HashMap::new(),only_fresh_binaries:false,native_profile:false,poll:false,
@@ -323,7 +322,20 @@ impl Writer{
   let id=self.next;self.next+=1;
   format!("%ntmp{id}")
  }
+ // All generated allocas live in the entry block. Charge their total,
+ // including alignment, before emitting them. This is a compiler budget,
+ // not a guarantee of arbitrary native recursion fitting the OS stack.
+ fn reserve_stack(&mut self,bytes:usize)->Result<()>{
+  let aligned=bytes.max(1).checked_add(7).map(|n|n&!7)
+   .ok_or_else(||CodegenError("native scratch size overflow".into()))?;
+  let next=self.stack_bytes.checked_add(aligned)
+   .ok_or_else(||CodegenError("native scratch size overflow".into()))?;
+  let limit=ucellc_parser::value_limits::max_native_stack_bytes().map_err(CodegenError)?;
+  if next>limit{return fail(format!("native function scratch requires {next} bytes, exceeds configured {limit}-byte stack budget"));}
+  self.stack_bytes=next;Ok(())
+ }
  fn stack_value(&mut self,shape:&ValueShape,value:&str)->Result<String>{
+  self.reserve_stack(size(shape)?)?;
   let pointer=self.temp();let value_ty=ty(shape)?;
   self.allocas.push(format!("  {pointer} = alloca {value_ty}, align 8"));
   self.line(format!("store {value_ty} {value}, ptr {pointer}, align 8"));
@@ -341,12 +353,14 @@ impl Writer{
    .ok_or_else(||CodegenError("unknown native value intrinsic".into()))?};
   let inputs=self.temp();let count=args.len();
   // Scratch storage lives in the entry block, including calls in loops.
+  self.reserve_stack(count.max(1).checked_mul(8).ok_or_else(||CodegenError("native input slot size overflow".into()))?)?;
   self.allocas.push(format!("  {inputs} = alloca [{} x ptr], align 8",count.max(1)));
   let mut slots=Vec::with_capacity(count);
   for (index,arg) in args.iter().enumerate(){
    let source=if f.kinds[arg.0]==ValueShape::Bool{
     // The C ABI reads a canonical byte, not LLVM i1 padding bits.
     let source=self.temp();let byte=self.temp();
+    self.reserve_stack(1)?;
     self.allocas.push(format!("  {source} = alloca i8, align 8"));
     self.line(format!("{byte} = zext i1 {} to i8",reg(*arg)));
     self.line(format!("store i8 {byte}, ptr {source}, align 8"));source
@@ -356,6 +370,7 @@ impl Writer{
    slots.push(slot);
   }
   let output=self.temp();let output_ty=ty(&f.kinds[dest.0])?;
+  self.reserve_stack(size(&f.kinds[dest.0])?)?;
   self.allocas.push(format!("  {output} = alloca {output_ty}, align 8"));
   let status=self.temp();
   let mut snapshot_join=None;
@@ -1585,6 +1600,13 @@ impl Writer{
    CodegenError("native recursive constructor has no payload offset".into())
   )?;
   let bytes=size(child)?;
+  if bytes>64{
+   let pointer=self.stack_value(shape,&first)?;
+   let target=self.byte_pointer(&pointer,&offset.to_string());
+   self.write_pointer(child,&target,payload)?;
+   self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(dest)));
+   return Ok(());
+  }
   if bytes==0{
    let pointer=self.stack_value(shape,&first)?;
    self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(dest)));
@@ -1681,6 +1703,12 @@ impl Writer{
     if length==0{
      let pointer=self.stack_value(child,"zeroinitializer")?;
      self.line(format!("{} = load {inner}, ptr {pointer}, align 8",reg(dest)));
+     return Ok(());
+    }
+    if length>64{
+     let pointer=self.stack_value(shape,&reg(source))?;
+     let address=self.byte_pointer(&pointer,&offset.to_string());
+     self.read_pointer(child,&address,dest)?;
      return Ok(());
     }
     let mut combined="zeroinitializer".to_string();
@@ -1926,6 +1954,13 @@ impl Writer{
      self.text_boundary(&pointer,&length,&reg(*end),Self::data_offset(shape));1
     }else if *shape==ValueShape::Binary{1}else{size(shape.sequence_element().map_err(|e|CodegenError(e.0))?)?};
     let count=self.temp();self.line(format!("{count} = sub i64 {}, {}",reg(*end),reg(*start)));
+    if !Self::heap(output){
+     // A large fixed array may be sliced into a smaller legacy snapshot.
+     // Check the destination capacity before storing/copying its payload.
+     let capacity=output.sequence_capacity().map_err(|e|CodegenError(e.0))?;
+     let fits=self.temp();self.line(format!("{fits} = icmp ule i64 {count}, {capacity}"));
+     self.check_false_traps(&fits);
+    }
     let destination=if Self::heap(output){self.allocate_heap(output,&count,&count)?}else{
      let destination=self.stack_value(output,"zeroinitializer")?;
      self.line(format!("store i64 {count}, ptr {destination}, align 8"));destination
@@ -2038,6 +2073,13 @@ impl Writer{
     let bytes=size(child)?;
     if bytes==0{
      let pointer=self.stack_value(shape,&reg(*source))?;
+     self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(*dest)));
+     return Ok(());
+    }
+    if bytes>64{
+     let pointer=self.stack_value(shape,&reg(*source))?;
+     let address=self.byte_pointer(&pointer,&offset.to_string());
+     self.write_pointer(child,&address,*value)?;
      self.line(format!("{} = load {aggregate}, ptr {pointer}, align 8",reg(*dest)));
      return Ok(());
     }
@@ -2248,7 +2290,7 @@ impl Writer{
  }
  fn function(&mut self,f:&Function,all:&HashMap<String,Signature>)
  ->Result<String>{
-  self.lines.clear();self.next=0;self.tails.clear();self.allocas.clear();self.managed.clear();self.literals.clear();
+  self.lines.clear();self.next=0;self.tails.clear();self.allocas.clear();self.stack_bytes=0;self.managed.clear();self.literals.clear();
   self.ownership_helpers.clear();self.ownership_helper_lines=0;
   self.recoverable=f.recoverable;
   self.only_fresh_binaries=heap_snapshots::only_fresh_binaries(f);
@@ -2305,6 +2347,7 @@ impl Writer{
    if self.borrowed_text.contains(&register){continue;}
    let shape=f.kinds[register.0].clone();let pointer=format!("%managed_r{}",register.0);
    let native_ty=ty(&shape)?;
+   self.reserve_stack(size(&shape)?)?;
    self.allocas.push(format!("  {pointer} = alloca {native_ty}, align 8"));
    self.allocas.push(format!("  store {native_ty} zeroinitializer, ptr {pointer}, align 8"));
    self.managed.push((register,shape,pointer));
@@ -2939,8 +2982,8 @@ mod tests{
   }
   let fields=(0..33).map(|n|format!("x{n}:u64")).collect::<Vec<_>>().join(",");
   let source=format!("struct Large{{{fields}}} fn use_large(value:Large)->u64{{return value.x0;}} fn main()->u64{{return 0;}}");
-  assert!(super::super::emit_ir(&parse(&source).unwrap()).unwrap_err().0
-   .contains("256-byte"));
+  let ir=super::super::emit_ir(&parse(&source).unwrap()).unwrap();
+  assert!(ir.contains("[264 x i8]"),"{ir}");
  }
  #[test]
  fn enum_match_joins_use_real_llvm_tails_and_numeric_output_uses_printf(){
@@ -3300,5 +3343,33 @@ mod tests{
 {ir}");
   assert!(ir.contains("sext i8"),"expected sext i8 in IR:
 {ir}");
+ }
+}
+
+#[cfg(test)]
+mod large_aggregate_codegen_tests{
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn larger_array_and_struct_lower_without_per_byte_sum_expansion(){
+  let fields=(0..128).map(|i|format!("f{i}:u64")).collect::<Vec<_>>().join(",");
+  let source=format!("struct Large{{{fields}}} fn wrap(x:Large)->Option<Large>{{return Some(x);}} fn get(x:Large)->u64{{return x.f127;}} fn last(x:[u64;1024])->u64{{return x[1023];}} fn main()->u64{{return 0;}}");
+  let ir=super::super::emit_ir(&parse(&source).unwrap()).unwrap();
+  assert!(ir.contains("[1024 x i8]"));
+  assert!(ir.contains("[8192 x i8]"));
+  assert!(ir.lines().count()<10_000);
+ }
+ #[test]
+ fn large_array_slice_checks_output_capacity_before_copy(){
+  let p=parse("fn slice(x:[u64;1024],n:u64)->[u64]{return x[..n];} fn main()->u64{return 0;}").unwrap();
+  let ir=super::super::emit_ir(&p).unwrap();
+  assert!(ir.lines().any(|l|l.contains("icmp ule i64")&&l.ends_with(", 32")));
+ }
+ #[test]
+ fn native_scratch_budget_counts_multiple_allocations(){
+  let limit=ucellc_parser::value_limits::max_native_stack_bytes().unwrap();
+  let mut writer=Writer::new();
+  writer.reserve_stack(limit/8*8).unwrap();
+  assert!(writer.reserve_stack(8).is_err());
  }
 }

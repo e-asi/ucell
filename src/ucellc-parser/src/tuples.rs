@@ -4,9 +4,6 @@ impl Parser<'_> {
     pub(super) fn tuple_type(&mut self, depth: usize) -> Result<Type, Diagnostic> {
         let mut arguments = Vec::new();
         while !self.eat("}") {
-            if arguments.len() == MAX_TUPLE_FIELDS {
-                return self.fail("tuple exceeds 32 fields");
-            }
             arguments.push(self.ty_bounded(depth + 1)?);
             if !self.eat(",") {
                 self.expect("}")?;
@@ -22,9 +19,6 @@ impl Parser<'_> {
     pub(super) fn tuple_literal(&mut self) -> Result<Expr, Diagnostic> {
         let mut values = Vec::new();
         while !self.eat("}") {
-            if values.len() == MAX_TUPLE_FIELDS {
-                return self.fail("tuple exceeds 32 fields");
-            }
             values.push(self.expression(0)?);
             if !self.eat(",") {
                 self.expect("}")?;

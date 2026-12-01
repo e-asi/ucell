@@ -638,6 +638,14 @@ fn lower_single_op(
             Ok(Some((*dest, vec![h])))
         }
         Op::Slice { dest, source, start, end } => {
+            // The output snapshot may have lower capacity than a large
+            // fixed array. Reject oversized slices before copying data.
+            if matches!(func.kinds[dest.0],ValueShape::Slice(_)){
+                let capacity=func.kinds[dest.0].sequence_capacity().map_err(|e|e.0)?;
+                let count=builder.ins().isub(regs[end.0][0],regs[start.0][0]);
+                let invalid=builder.ins().icmp_imm(IntCC::UnsignedGreaterThan,count,capacity as i64);
+                trap_if(builder,invalid,fault_block,FAULT_INVALID_VALUE);
+            }
             let s_signed = builder
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[start.0], ValueShape::I64)));

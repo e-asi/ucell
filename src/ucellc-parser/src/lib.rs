@@ -19,6 +19,7 @@ mod ast_walk;
 pub mod call_lowering;
 pub mod record_lowering;
 pub mod ast_budget;
+pub mod value_limits;
 struct ClauseHeadPattern{
  patterns:Vec<list_patterns::CasePattern>,
  binding:Option<String>,
@@ -30,7 +31,8 @@ pub mod formatter;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__ucell_tuple";
 pub const TUPLE_BINDING_PREFIX: &str = "__ucell_tuple_binding_";
-pub const MAX_TUPLE_FIELDS: usize = 32;
+/// Compatibility name for the shared AST resource budget, not a tuple arity rule.
+pub const MAX_TUPLE_FIELDS: usize = ast_budget::MAX_AST_NODES;
 pub const VOID_TYPE: &str = "void";
 pub fn tuple_field(arity: usize, index: usize) -> String { format!("__ucell_tuple_field_{arity}_{index}") }
 pub use bounds::WherePredicate;
@@ -314,10 +316,10 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
  expression_depth:usize,block_depth:usize,
- defer_cloned_nodes:usize,pattern_cloned_nodes:usize}
+ defer_cloned_nodes:usize,pattern_cloned_nodes:usize,repeat_nodes:usize,repeat_bytes:usize}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,defer_cloned_nodes:0,pattern_cloned_nodes:0}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -389,7 +391,7 @@ impl Parser<'_>{
   self.expect("{")?;
   let mut fields=Vec::new();let mut defaults=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
-   if fields.len()>=64{return self.fail("struct exceeds 64 fields");}
+   
    let field_name=self.name()?;
    if !seen.insert(field_name.clone()){
     return self.fail(format!("duplicate struct field: {field_name}"));
@@ -457,13 +459,14 @@ impl Parser<'_>{
  fn array_length(&mut self)->Result<Type,Diagnostic>{
   let length=match &self.current().kind{
    Kind::Integer(length)=>Some(i128::from(*length)),
+   Kind::UnsignedInteger(length)=>Some(i128::from(*length)),
    Kind::Ident(name)=>self.constants.get(name).and_then(|function|match function.body.as_slice(){
     [Statement::Return(Some(value))]=>narrow::integer_literal(value),
     _=>None,
    }),
    _=>None,
   };
-  let Some(length)=length.filter(|value|(0..=32).contains(value))else{return self.fail("array length must be a compile-time integer from 0 to 32");};
+  let Some(length)=length.and_then(|value|usize::try_from(value).ok()).filter(|&n|n<=isize::MAX as usize)else{return self.fail("array length must be a nonnegative compile-time integer representable in the address space");};
   self.advance();Ok(Type{name:length.to_string(),arguments:Vec::new()})
  }
  fn ty_bounded(&mut self,depth:usize)->Result<Type,Diagnostic>{
@@ -1527,20 +1530,35 @@ impl Parser<'_>{
   }
   if self.eat(";"){
    let count=match self.current().kind{
-    Kind::Integer(n) if (0..=32).contains(&n)=>{self.advance();n as usize}
-    Kind::UnsignedInteger(n) if n<=32=>{self.advance();n as usize}
-    Kind::Integer(_)|Kind::UnsignedInteger(_)=>{return self.fail("repeat array length must be between 0 and 32");}
-    _=>{return self.fail("expected constant integer repeat count after ';'");}
-   };
-   self.expect("]")?;
-   return Ok(Expr::Array(vec![first;count]));
+    Kind::Integer(n)=>usize::try_from(n).ok(),
+    Kind::UnsignedInteger(n)=>usize::try_from(n).ok(),
+    _=>None,
+   }.ok_or_else(||Diagnostic{span:self.current().span.clone(),message:"repeat array length must be a nonnegative representable integer".into()})?;
+   self.advance();self.expect("]")?;
+   // Charge expanded nodes/bytes before allocating or cloning. All repeat
+   // expressions (including nested repeats) share this compiler budget.
+   let (nodes,bytes)=ast_budget::expr_usage(&first)?;
+   let nodes=nodes.checked_mul(count).and_then(|n|self.repeat_nodes.checked_add(n))
+    .ok_or_else(||Diagnostic{span:self.current().span.clone(),message:"repeat array AST node budget exceeded".into()})?;
+   let bytes=bytes.checked_mul(count).and_then(|n|self.repeat_bytes.checked_add(n))
+    .ok_or_else(||Diagnostic{span:self.current().span.clone(),message:"repeat array AST byte budget exceeded".into()})?;
+   if nodes>ast_budget::MAX_AST_NODES||bytes>ast_budget::MAX_AST_BYTES{return self.fail("repeat array AST expansion budget exceeded");}
+   self.repeat_nodes=nodes;self.repeat_bytes=bytes;
+   let mut values=Vec::new();
+   values.try_reserve_exact(count).map_err(|_|Diagnostic{span:self.current().span.clone(),message:"repeat array allocation failed".into()})?;
+   if count>0{
+    values.extend(std::iter::repeat_with(||first.clone()).take(count-1));
+    values.push(first);
+   }
+   return Ok(Expr::Array(values));
   }
   let mut values=vec![first];
   while self.eat(",")&&!self.at("]"){
-   if values.len()>=32{return self.fail("bracket literal exceeds 32 elements");}
+   
    values.push(self.expression(0)?);
   }
   if self.eat("|"){
+   if values.len()>ast_budget::MAX_AST_DEPTH/2{return self.fail("list tail construction exceeds AST depth budget");}
    let tail=self.expression(0)?;
    self.expect("]")?;
    return Ok(values.into_iter().rev().fold(tail,|tail,head|
@@ -1791,7 +1809,7 @@ if !self.eat(","){break;}}
         let _=self.eat(",");
         break;
        }
-       if fields.len()>=64{return self.fail("record literal exceeds 64 fields");}
+       
        let field=self.name()?;
        if !seen.insert(field.clone()){
         return self.fail(format!("duplicate record literal field: {field}"));
@@ -2370,12 +2388,12 @@ mod tests{
   assert!(matches!(base.as_ref(),Expr::Call{..}));
  }
  #[test]
- fn array_lengths_and_literals_are_bounded_at_32(){
-  for count in [0usize,32,33]{
+ fn fixed_array_lengths_are_not_limited_to_32(){
+  for count in [0usize,32,33,1024]{
    let values=(0..count).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
-   assert_eq!(parse(&format!("fn main(){{values=[{values}];}}")).is_ok(),count<=32);
+   assert!(parse(&format!("fn main(){{values=[{values}];}}")).is_ok());
    for ty in [format!("[u64;{count}]"),format!("Array<u64,{count}>")]{
-    assert_eq!(parse(&format!("fn main(input:{ty}){{}}")).is_ok(),count<=32);
+    assert!(parse(&format!("fn main(input:{ty}){{}}")).is_ok());
    }
   }
   for source in [
@@ -2515,17 +2533,21 @@ mod tests{
   }
  }
  #[test]
- fn aggregate_member_counts_are_bounded_at_64(){
-  for count in [64usize,65]{
+ fn struct_and_tuple_members_are_not_limited_to_64(){
+  for count in [64usize,65,256]{
    let fields=(0..count).map(|i|format!("f{i}:i64")).collect::<Vec<_>>().join(",");
    let variants=(0..count).map(|i|format!("V{i}(i64)")).collect::<Vec<_>>().join(",");
    let values=(0..count).map(|i|format!("f{i}:{i}")).collect::<Vec<_>>().join(",");
-   for source in [format!("struct Point{{{fields}}}"),format!("enum Choice{{{variants}}}"),
-     format!("fn main(){{point=Point{{{values}}};}}")]{
-    assert_eq!(parse(&source).is_ok(),count==64,"aggregate member limit: {source}");
+   for source in [format!("struct Point{{{fields}}}"),format!("fn main(){{point=Point{{{values}}};}}")]{
+    assert!(parse(&source).is_ok(),"{source}");
    }
+   assert_eq!(parse(&format!("enum Choice{{{variants}}}")).is_ok(),count<=64);
+   let ty=(0..count).map(|_|"i64").collect::<Vec<_>>().join(",");
+   let tuple=(0..count).map(|n|n.to_string()).collect::<Vec<_>>().join(",");
+   assert!(parse(&format!("fn f(x:{{{ty}}}){{}} fn g(){{x=({{{tuple}}});}}")).is_ok());
   }
  }
+
  #[test]
  fn generic_type_closers_do_not_require_space_before_assignment(){
   for ty in ["Option<i64>","Option<Result<u64,bool>>"]{
@@ -2965,5 +2987,17 @@ mod tests{
   assert!(errors.iter().any(|e|e.message.contains("identical names")),"{errors:?}");
   let ok="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else whole @ None -> case whole of None -> 7; Some(_) -> 0 end end; }";
   assert!(parse(ok).is_ok(),"maybe else alias pattern should parse");
+ }
+}
+
+#[cfg(test)]
+mod large_repeat_tests{
+ use super::*;
+ #[test]
+ fn repeat_arrays_charge_expansion_before_allocating(){
+  assert!(parse("fn f(){a:[i64;1024]=[7;1024];}").is_ok());
+  assert!(parse("fn f(){a=[7;18446744073709551615];}").is_err());
+  let count=ast_budget::MAX_AST_NODES+1;
+  assert!(parse(&format!("fn f(){{a=[7;{count}];}}")).is_err());
  }
 }

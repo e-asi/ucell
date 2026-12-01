@@ -102,7 +102,7 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
   "Option"|"Slice"|"Vec"=>Some(1),"Result"|"Array"|"Map"=>Some(2),
   "i64"|"u64"|"i128"|"u128"|"f32"|"f64"|"bool"|"atom"|"char"|"String"|"string"|"Text"|"Binary"=>Some(0),
   name if NarrowInt::from_name(name).is_some()=>Some(0),
-  ucellc_parser::TUPLE_TYPE if ty.arguments.len()<=ucellc_parser::MAX_TUPLE_FIELDS=>Some(ty.arguments.len()),
+  ucellc_parser::TUPLE_TYPE if !ty.arguments.is_empty()=>Some(ty.arguments.len()),
   name if types.contains(name)=>Some(0),
   _=>{
    errors.push(err("UnknownType",format!("unknown type {}",ty.name)));
@@ -119,12 +119,12 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
  }
  for (index,arg) in ty.arguments.iter().enumerate(){
   if ty.name=="Array"&&index==1{
-   if !arg.arguments.is_empty()||arg.name.parse::<usize>().ok().is_none_or(|n|n>32){
-    errors.push(err("ArrayLength","array length must be an integer in 0..32"));
+   if !arg.arguments.is_empty()||arg.name.parse::<usize>().ok().is_none_or(|n|n>isize::MAX as usize){
+    errors.push(err("ArrayLength","array length must be a nonnegative representable integer"));
    }
   }else{validate_type(arg,types,errors);}
  }
- let limit=if ty.name=="Slice"{264}else{256};
+ 
  let resolved=Ty::from_ast(ty);
  if let Ty::Vec(element)=&resolved{
   if types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0||layout.size>256){
@@ -138,15 +138,15 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
   errors.push(err("MapBinaryLayout","Map requires primitive/String keys and 1..256-byte aligned entries; Binary has no type arguments"));
  }
  if matches!(ty.name.as_str(),"Option"|"Result")&&types.value_layout(ty)
-    .is_none_or(|layout|layout.size>512){
-  errors.push(err("InvalidValueLayout","Option/Result values require depth at most 16 and at most 512 native bytes"));
+    .is_none(){
+  errors.push(err("InvalidValueLayout","Option/Result value exceeds the configured layout budget or depth limit"));
  }
  let inline=match &resolved{
   Ty::Array(..)|Ty::Slice(_)=>types.copy_layout(ty),
   Ty::Other(name) if types.contains(name)=>types.value_layout(ty),
   _=>return,
  };
- if inline.is_none_or(|layout|layout.size>limit){
+ if inline.is_none(){
   errors.push(err("InvalidAggregateType",format!(
    "{} does not have a valid bounded value layout",ty.name
   )));
@@ -301,7 +301,7 @@ impl Context<'_>{
   }
   if matches!(ty,Ty::Array(..)|Ty::Slice(_))&&self.types.copy_layout(&ty.to_ast()).is_none(){
    self.diagnostics.push(err("SequenceLayout",
-    "arrays/slices need 1..256-byte Copy elements, arrays of length 0..32 and at most 256 array bytes"));
+    "arrays/slices require nonzero Copy elements and a valid bounded layout"));
   }
  }
  fn array_value(&mut self,values:&[Expr],expected:Option<&Ty>)->Ty{
@@ -606,7 +606,7 @@ impl Context<'_>{
      .cloned().unwrap_or(actual);
    }
   }
-  if self.types.value_layout(&result.to_ast()).is_none_or(|layout|layout.size>512){
+  if self.types.value_layout(&result.to_ast()).is_none(){
    self.diagnostics.push(err("CloneValueType","clone requires a supported value type"));
   }
   result
@@ -2149,7 +2149,7 @@ mod tests{
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
-  assert!(check(&parse("fn f(a:[[i64;2];17]){}").unwrap()).iter().any(|e|e.code=="InvalidAggregateType"));
+  assert!(check(&parse("fn f(a:[[i64;2];17]){}").unwrap()).is_empty());
  }
  #[test]
  fn constant_indices_and_ranges_reject_bounds_types_and_invalid_utf8_boundaries(){
@@ -2219,7 +2219,7 @@ mod tests{
   assert_eq!(types.copy_layout(&ty("[i64;0]")).unwrap().size,0);
   assert!(types.copy_layout(&ty("[[i64;0]]")).is_none());
   assert!(types.copy_layout(&ty("[[i64];1]")).is_none());
-  assert!(check(&parse("struct TooLarge{values:[i64]}").unwrap()).iter().any(|e|e.code=="AggregateSize"));
+  assert!(check(&parse("struct Snapshot{values:[i64]}").unwrap()).is_empty());
   assert!(check(&parse("struct Owned{values:[String]}").unwrap()).iter().any(|e|e.code=="NonCopySequenceElement"));
   assert!(check(&parse("struct Owned{values:Vec<String>}").unwrap()).is_empty());
  }
@@ -2360,7 +2360,12 @@ mod tests{
   let (types,errors)=AggregateTypes::build(&valid);
   assert!(errors.is_empty(),"{errors:?}");
   assert_eq!(types.layout("Fits").unwrap().size,256);
-  let oversized=parse(&format!("struct Large{{{}}}",fields(33))).unwrap();
+  let large=parse(&format!("struct Large{{{}}}",fields(128))).unwrap();
+  let (large_types,errors)=AggregateTypes::build(&large);
+  assert!(errors.is_empty(),"{errors:?}");
+  assert_eq!(large_types.layout("Large").unwrap().size,1024);
+  let count=ucellc_parser::value_limits::max_inline_bytes().unwrap()/8+1;
+  let oversized=parse(&format!("struct Large{{a:[i64;{count}]}}")).unwrap();
   assert!(check(&oversized).iter().any(|e|e.code=="AggregateSize"));
   let wrapped=parse(&format!("struct Fits{{{}}} fn f(x:Option<Fits>){{}}",fields(32))).unwrap();
   // A built-in sum may add its tag to a 256-byte Copy payload.

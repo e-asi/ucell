@@ -176,8 +176,11 @@ pub struct LayoutError(pub String);
 type Result<T>=std::result::Result<T,LayoutError>;
 fn bad<T>(message:&str)->Result<T>{Err(LayoutError(message.into()))}
 const MAX_DEPTH:usize=16;
-const MAX_VALUE_SIZE:usize=4096;
+use ucellc_parser::value_limits;
+// General compiler graph budget, independent of aggregate arity.
+const MAX_SHAPE_GRAPH_NODES:usize=ucellc_parser::ast_budget::MAX_AST_NODES;
 pub const MAX_TEXT_BYTES:usize=240;
+/// Legacy inline Slice snapshot capacity; fixed arrays no longer use these.
 pub const MAX_ARRAY_LEN:usize=32;
 pub const MAX_ARRAY_BYTES:usize=256;
 pub const MAX_HEAP_BYTES:usize=16*1024*1024;
@@ -200,8 +203,8 @@ fn round_up(value:usize,align:usize)->Result<usize>{
   .ok_or(LayoutError("layout size overflow".into()))
 }
 fn members<'a>(name:&str,names:impl Iterator<Item=&'a String>+Clone,count:usize)->Result<()>{
- if name.is_empty()||!(1..=64).contains(&count){
-  return bad("inline types require a name and 1..64 members");
+ if name.is_empty()||count==0{
+  return bad("inline types require a name and at least one member");
  }
  if count<=16{
   for(index,name)in names.clone().enumerate(){
@@ -235,7 +238,7 @@ impl ValueShape{
   fn inner(ty:&Type,defs:&[TypeDecl],stack:&mut Vec<String>,
    depth:usize,fuel:&mut usize)->Result<ValueShape>{
    if depth>MAX_DEPTH{return bad("sum type nesting exceeds 16");}
-   *fuel=fuel.checked_sub(1).ok_or(LayoutError("inline type graph exceeds 4096 nodes".into()))?;
+   *fuel=fuel.checked_sub(1).ok_or(LayoutError("inline type graph exceeds compiler resource budget".into()))?;
    let result=match (ty.name.as_str(),ty.arguments.as_slice()){
     ("i64",[])=>Ok(ValueShape::I64),
     ("u64",[])=>Ok(ValueShape::U64),
@@ -245,7 +248,7 @@ impl ValueShape{
     ("i128",[])=>Ok(ValueShape::Wide(WideInt::I128)),
     ("u128",[])=>Ok(ValueShape::Wide(WideInt::U128)),
     ("char",[])=>Ok(ValueShape::Char),
-    (ucellc_parser::TUPLE_TYPE,args) if args.len()<=ucellc_parser::MAX_TUPLE_FIELDS=>
+    (ucellc_parser::TUPLE_TYPE,args) if !args.is_empty()=>
      Ok(ValueShape::tuple(args.iter().map(|arg|inner(arg,defs,stack,depth+1,fuel)).collect::<Result<Vec<_>>>()?)),
     ("bool",[])=>Ok(ValueShape::Bool),
     ("String"|"string"|"Text",[])=>Ok(ValueShape::HeapText),
@@ -295,7 +298,8 @@ impl ValueShape{
    result.layout()?;
    Ok(result)
   }
-  inner(ty,defs,&mut Vec::new(),0,&mut 4096)
+  let mut fuel=MAX_SHAPE_GRAPH_NODES;
+  inner(ty,defs,&mut Vec::new(),0,&mut fuel)
  }
  pub fn layout(&self)->Result<Layout>{
   fn inner(shape:&ValueShape,depth:usize)->Result<Layout>{
@@ -328,9 +332,9 @@ impl ValueShape{
     },
     ValueShape::Array(element,length)=>{
      let child=inner(element,depth+1)?;
-     sequence_element_layout(element,child)?;
+     if !element.is_copy_value()||child.size==0{return bad("fixed Array elements require nonzero Copy values");}
      let size=child.size.checked_mul(*length).ok_or(LayoutError("array layout overflow".into()))?;
-     if *length>MAX_ARRAY_LEN||size>MAX_ARRAY_BYTES{return bad("array exceeds 32 elements or 256 bytes");}
+     check_inline_budget(size)?;
      Ok(Layout{size,align:child.align,tag_offset:None,payload_offset:None})
     },
     ValueShape::Slice(element)=>{
@@ -353,17 +357,24 @@ impl ValueShape{
       align=align.max(layout.align);
       end=round_up(end,layout.align)?.checked_add(layout.size)
        .ok_or(LayoutError("struct layout overflow".into()))?;
-      if end>MAX_VALUE_SIZE{return bad("inline struct exceeds 4096 byte limit");}
+      check_inline_budget(end)?;
      }
      let size=round_up(end,align)?;
-     if size>MAX_VALUE_SIZE{return bad("inline struct exceeds 4096 byte limit");}
+     check_inline_budget(size)?;
      Ok(Layout{size,align,tag_offset:None,payload_offset:None})
     }
     ValueShape::Enum{name,variants}=>{
+     // Preserve existing enum tag/dispatch-mask ABI.
+     if variants.len()>64{return bad("enum exceeds 64 variants");}
      members(name,variants.iter().map(|(name,_)|name),variants.len())?;
      tagged(variants.iter().filter_map(|(_,p)|p.as_ref()).map(|p|inner(p,depth+1)))
     }
    }
+  }
+  fn check_inline_budget(size:usize)->Result<()>{
+   let limit=value_limits::max_inline_bytes().map_err(LayoutError)?;
+   if size>limit{return Err(LayoutError(format!("inline value exceeds configured {limit}-byte layout budget")));}
+   Ok(())
   }
   fn tagged(payloads:impl Iterator<Item=Result<Layout>>)->Result<Layout>{
    let(mut align,mut payload_size)=(1,0);
@@ -372,7 +383,7 @@ impl ValueShape{
    let end=payload_offset.checked_add(payload_size)
     .ok_or(LayoutError("sum value layout overflow".into()))?;
    let size=round_up(end,align)?;
-   if size>MAX_VALUE_SIZE{return bad("sum value exceeds 4096 byte limit");}
+   check_inline_budget(size)?;
    Ok(Layout{
     size,align,tag_offset:Some(0),payload_offset:Some(payload_offset)
    })
@@ -1134,10 +1145,10 @@ mod tests{
  }
  #[test]
  fn logical_validation_still_checks_large_members_and_inactive_shapes(){
-  for count in [16,17,64,65]{
+  for count in [16,17,64,65,128]{
    let mut fields=(0..count).map(|n|(format!("f{n}"),ValueShape::U64)).collect::<Vec<_>>();
    let value=Value::Record(vec![Value::U64(0);count]);
-   let shape=ValueShape::Struct{name:"Wide".into(),fields:fields.clone()};assert_eq!(shape.validate_value(&value).is_ok(),count<=64);
+   let shape=ValueShape::Struct{name:"Wide".into(),fields:fields.clone()};assert!(shape.validate_value(&value).is_ok());
    fields[count-1].0=fields[0].0.clone();
    assert!(ValueShape::Struct{name:"Duplicate".into(),fields:fields.clone()}.validate_value(&value).is_err());
    fields[count-1].0=String::new();assert!(ValueShape::Struct{name:"Empty".into(),fields}.validate_value(&value).is_err());
@@ -1187,7 +1198,7 @@ mod tests{
  #[test]
  fn sequence_shapes_reject_invalid_elements_lengths_and_oversized_arrays(){
   for shape in [
-   ValueShape::Array(Box::new(ValueShape::I64),33),
+   ValueShape::Array(Box::new(ValueShape::I64),value_limits::max_inline_bytes().unwrap()/8+1),
    ValueShape::Array(Box::new(ValueShape::Text),1),
    ValueShape::Slice(Box::new(ValueShape::Text)),
    ValueShape::Slice(Box::new(ValueShape::Array(Box::new(ValueShape::Bool),0))),
@@ -1254,8 +1265,10 @@ mod tests{
   }
   let wide=ValueShape::Struct{name:"Wide".into(),fields:(0..64).map(|i|
    (format!("f{i}"),ValueShape::U64)).collect()};
-  let too_wide=ValueShape::Struct{name:"TooWide".into(),fields:(0..64).map(|i|
+  let large=ValueShape::Struct{name:"Large".into(),fields:(0..64).map(|i|
    (format!("f{i}"),wide.clone())).collect()};
+  assert_eq!(large.layout().unwrap().size,32_768);
+  let too_wide=ValueShape::Array(Box::new(ValueShape::U64),value_limits::max_inline_bytes().unwrap()/8+1);
   assert!(too_wide.layout().is_err());
  }
  #[test]
@@ -1607,5 +1620,21 @@ mod tests{
   let mut nested=ty("bool",vec![]);
   for _ in 0..17{nested=ty("Option",vec![nested]);}
   assert!(ValueShape::parse(&nested).is_err());
+ }
+}
+
+#[cfg(test)]
+mod large_inline_value_tests{
+ use super::*;
+ #[test]
+ fn array_and_tuple_layouts_cross_old_count_limits(){
+  let shape=ValueShape::Array(Box::new(ValueShape::U64),1024);
+  let value=Value::Array(vec![Value::U64(42);1024]);
+  assert_eq!(shape.layout().unwrap().size,8192);
+  assert_eq!(shape.decode(&shape.encode(&value).unwrap()).unwrap(),value);
+  let tuple=ValueShape::tuple(std::iter::repeat_n(ValueShape::U64,128));
+  let value=Value::Record(vec![Value::U64(7);128]);
+  assert_eq!(tuple.layout().unwrap().size,1024);
+  assert_eq!(tuple.decode(&tuple.encode(&value).unwrap()).unwrap(),value);
  }
 }

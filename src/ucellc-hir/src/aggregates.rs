@@ -3,6 +3,7 @@ use std::collections::{HashMap,HashSet};
 use ucellc_parser::{EnumVariant,Item,Parameter,Program,Type,TypeDecl,VOID_TYPE};
 use crate::{Diagnostic,Ty,err};
 use ucellc_parser::narrow::NarrowInt;
+use ucellc_parser::value_limits;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct InlineLayout{pub size:usize,pub align:usize,pub depth:usize}
@@ -24,7 +25,8 @@ fn align_up(size:usize,align:usize)->Result<usize,Diagnostic>{
 }
 fn bounded(layout:InlineLayout)->Result<InlineLayout,Diagnostic>{
  if layout.depth>16{return Err(err("AggregateDepth","inline type nesting exceeds 16"));}
- if layout.size>4096{return Err(err("AggregateSize","inline value exceeds 4096 bytes"));}
+ let limit=value_limits::max_inline_bytes().map_err(|e|err("AggregateSize",e))?;
+ if layout.size>limit{return Err(err("AggregateSize",format!("inline value exceeds configured {limit}-byte layout budget")));}
  Ok(layout)
 }
 fn tagged(payloads:&[InlineLayout])->Result<InlineLayout,Diagnostic>{
@@ -36,16 +38,12 @@ fn tagged(payloads:&[InlineLayout])->Result<InlineLayout,Diagnostic>{
  bounded(InlineLayout{size:align_up(end,align)?,align,depth})
 }
 fn sequence(element:InlineLayout,count:Option<usize>)->Result<InlineLayout,Diagnostic>{
- if element.size==0||element.size>256{
-  return Err(err("SequenceElementLayout","array/slice elements require 1..256 bytes of inline Copy storage"));
- }
+ if element.size==0{return Err(err("SequenceElementLayout","array/slice elements require nonzero inline Copy storage"));}
  let (size,align)=if let Some(count)=count{
-  if count>32{return Err(err("ArrayLength","array length exceeds 32"));}
-  let size=element.size.checked_mul(count)
-   .ok_or_else(||err("ArrayLayout","array layout overflow"))?;
-  if size>256{return Err(err("ArrayLayout","array exceeds 256 bytes"));}
+  let size=element.size.checked_mul(count).ok_or_else(||err("ArrayLayout","array layout overflow"))?;
   (size,element.align)
  }else{
+  if element.size>256{return Err(err("SequenceElementLayout","inline Slice elements exceed the 256-byte snapshot layout"));}
   let capacity=32.min(256/element.size);
   (align_up(8+capacity*element.size,8)?,8)
  };
@@ -53,7 +51,7 @@ fn sequence(element:InlineLayout,count:Option<usize>)->Result<InlineLayout,Diagn
 }
 fn array_count(ty:&Type)->Option<usize>{
  if !ty.arguments.is_empty(){return None;}
- ty.name.parse::<usize>().ok().filter(|n|*n<=32)
+ ty.name.parse::<usize>().ok().filter(|n|*n<=isize::MAX as usize)
 }
 fn tuple_layout(children:impl IntoIterator<Item=InlineLayout>)->Result<InlineLayout,Diagnostic>{
  let(mut size,mut align,mut depth)=(0usize,1usize,0usize);
@@ -123,8 +121,8 @@ impl AggregateTypes{
    let mut copy=true;
    let layout=match decl{
     TypeDecl::Struct(s)=>{
-     if s.fields.is_empty()||s.fields.len()>64{
-      return Err(err("AggregateFieldCount",format!("struct {key} requires 1..64 fields")));
+     if s.fields.is_empty(){
+      return Err(err("AggregateFieldCount",format!("struct {key} requires at least one field")));
      }
      let mut size=0usize;let mut align=1usize;let mut depth=0usize;
      for field in &s.fields{
@@ -156,9 +154,6 @@ impl AggregateTypes{
     }
    };
    let layout=bounded(layout)?;
-   if layout.size>256{
-    return Err(err("AggregateSize",format!("type {key} exceeds the 256-byte native aggregate limit")));
-   }
    Ok(TypeInfo{layout,copy})
   })();
   visiting.remove(key);
@@ -175,7 +170,7 @@ impl AggregateTypes{
    (name,[]) if NarrowInt::from_name(name).is_some()=>{
     let bytes=(NarrowInt::from_name(name).unwrap().bits()/8) as usize;scalar(bytes,bytes,true)
    },
-   (ucellc_parser::TUPLE_TYPE,args) if args.len()<=ucellc_parser::MAX_TUPLE_FIELDS=>{
+   (ucellc_parser::TUPLE_TYPE,args) if !args.is_empty()=>{
     let elements=args.iter().map(|element|self.layout_type(element,invalid,visiting,cache)).collect::<Result<Vec<_>,_>>()?;
     Ok(TypeInfo{layout:tuple_layout(elements.iter().map(|element|element.layout))?,copy:elements.iter().all(|element|element.copy)})
    },
@@ -205,7 +200,7 @@ impl AggregateTypes{
     let child=self.layout_type(element,invalid,visiting,cache)?;
     if !child.copy{return Err(err("NonCopySequenceElement","Array elements must be transitively Copy"));}
     Ok(TypeInfo{layout:sequence(child.layout,Some(array_count(count)
-     .ok_or_else(||err("ArrayLength","array length must be an integer in 0..32"))?))?,copy:true})
+     .ok_or_else(||err("ArrayLength","array length must be a nonnegative representable integer"))?))?,copy:true})
    }
    ("Slice",[element])=>{
     let child=self.layout_type(element,invalid,visiting,cache)?;
