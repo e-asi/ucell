@@ -2889,7 +2889,7 @@ fn print_bool_numeric_abi_matches_mir_and_jit_with_exact_output_budget() {
 #[test]
 fn atom_ids_are_shared_between_mir_jit_and_atom_table_keys(){
     let input=Value::atom("ready").unwrap();
-    let shape=ValueShape::Atom;
+    let shape=ucellc_mir::sum_layout::ValueShape::Atom;
     let Value::Atom(id)=input else{unreachable!()};
     let mut slots=Vec::new();
     super::encode_value(&shape,&Value::Atom(id),&mut slots).unwrap();

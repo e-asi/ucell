@@ -744,3 +744,19 @@ mod equality_budget_tests {
         assert!(equal(&ValueShape::U64, &value, &value, &[], 0, &mut nodes).is_err());
     }
 }
+
+#[cfg(test)]
+mod atom_id_tests{
+ use super::*;
+ #[test]
+ fn wire_preserves_names_and_reinterns_into_existing_identity(){
+    let value=Value::atom("状态").unwrap();
+    let Value::Atom(id)=value else{unreachable!()};
+    let shape=ValueShape::Atom;
+    // The portable codec's payload must carry the UTF-8 name, never
+    // the local registry word. Check both public encoding revisions.
+    let encoded=encode(&shape,&Value::Atom(id)).unwrap();
+    assert!(encoded.windows("状态".len()).any(|w|w=="状态".as_bytes()));
+    assert_eq!(decode(&shape,&encoded).unwrap(),Value::Atom(id));
+ }
+}

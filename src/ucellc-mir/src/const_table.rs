@@ -228,3 +228,20 @@ mod ownership_tests{
         assert!(get(&name).is_none());
     }
 }
+
+#[cfg(test)]
+mod atom_id_tests{
+ use super::*;
+
+#[test]
+fn atom_keys_use_ids_and_textual_misses_do_not_allocate(){
+    let key=AtomId::try_intern("atom-const-table-present").unwrap();
+    let table=ConstTable::try_from_atom_entries(ValueShape::U64,
+        vec![(key.as_str().to_owned(),Value::U64(42))],Some(Value::U64(0))).unwrap();
+    assert_eq!(table.lookup_atom_id(key),Some(&Value::U64(42)));
+    assert_eq!(table.lookup_value(&Value::Atom(key)),Some(&Value::U64(42)));
+    assert_eq!(table.lookup_atom("atom-const-table-absent"),Some(&Value::U64(0)));
+    assert!(AtomId::existing("atom-const-table-absent").is_none());
+}
+
+}
