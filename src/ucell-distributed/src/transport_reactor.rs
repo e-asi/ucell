@@ -199,8 +199,73 @@ impl Relay {
         // control/data reservations instead of failing on transient contention.
         // The blocking standalone transport keeps its try-lock API.
         let _direction=match connection.send.lock(){Ok(guard)=>guard,Err(_)=>return Err(SubmissionFailure{failure:before(disconnected(Operation::Send,0)),messages,ack:ack.take().unwrap()})};
-        let idle = idle && connection.actor_stream.load(Ordering::Acquire)
-            && self.pending.load(Ordering::Acquire) == 0;
+        let actor_stream = connection.actor_stream.load(Ordering::Acquire);
+        let idle = idle && actor_stream && self.pending.load(Ordering::Acquire) == 0;
+        // Zero-hop idle scatter/gather fast path for single actor-stream frames up to 16 KiB:
+        // avoids BufferPermit, WriteFlight, PendingWrite, and double Instant::now() on the 97%
+        // steady-state path while holding `connection.send` with `pending == 0` (reactor idle).
+        let mut pre_written: usize = 0;
+        if idle && messages.len() == 1 && !connection.options.write_timeout.is_zero() {
+            let msg = &messages[0];
+            let size = msg.payload.len();
+            let total = FRAME_PREFIX + ENVELOPE + size;
+            if connection.is_open()
+                && msg.origin == connection.info.local.id
+                && msg.destination.owner == connection.info.peer.id
+                && size <= connection.send_limits.max_frame_bytes as usize
+                && total <= 16 * 1024
+                && self.handle.control.send_bytes.load(Ordering::Acquire).saturating_add(total) <= MEMORY
+            {
+                if let Ok(envelope) = support::frame_header_profile(connection.info.key, size, true) {
+                    let slices = [IoSlice::new(&envelope), IoSlice::new(&msg.payload)];
+                    self.handle.control.write_calls.fetch_add(1, Ordering::Relaxed);
+                    let measured = crate::perf::Marker::new();
+                    let result = write_once(&slices);
+                    measured.record(crate::perf::Stage::IdleWrite);
+                    match result {
+                        Ok(count) if count == total => {
+                            let next_frames = connection.counters.sent_frames.load(Ordering::Acquire).saturating_add(1);
+                            let next_bytes = connection.counters.sent_bytes.load(Ordering::Acquire).saturating_add(total as u64);
+                            connection.counters.sent_frames.store(next_frames, Ordering::Release);
+                            connection.counters.sent_bytes.store(next_bytes, Ordering::Release);
+                            self.handle.control.idle_completions.fetch_add(1, Ordering::Relaxed);
+                            let receipt = SendReceipt {
+                                session: connection.info.key,
+                                frame_number: next_frames,
+                                message_bytes: size,
+                                wire_bytes: total,
+                            };
+                            return Ok(Some(Immediate {
+                                ack: ack.take().unwrap(),
+                                result: Ok(Receipts::One(receipt)),
+                            }));
+                        }
+                        Ok(0) => {
+                            let error = disconnected(Operation::Send, 0);
+                            let _ = connection.close();
+                            self.wake();
+                            return Ok(Some(Immediate {
+                                ack: ack.take().unwrap(),
+                                result: Err(BatchFailure { error, completed: vec![], partial: false }),
+                            }));
+                        }
+                        Ok(count) => {
+                            pre_written = count;
+                        }
+                        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                        Err(error) => {
+                            let error = support::io_error(error, Operation::Send, 0);
+                            let _ = connection.close();
+                            self.wake();
+                            return Ok(Some(Immediate {
+                                ack: ack.take().unwrap(),
+                                result: Err(BatchFailure { error, completed: vec![], partial: false }),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         let prepared=(||{
         connection.ensure_open(Operation::Send).map_err(before)?;
         if messages.is_empty()||messages.len()>MAX_BATCH_MESSAGES{return Err(before(TransportError::Rejected(RejectReason::Limits)));}
@@ -257,41 +322,29 @@ impl Relay {
         self.pending.fetch_add(1, Ordering::AcqRel);
         Ok(PendingWrite{frames,deadline,ack:ack.take().unwrap(),queued_at:crate::perf::Marker::new(),completed:Receipts::default(),written:0,completed_bytes:0,_permit:permit,_flight:Some(WriteFlight(Arc::clone(&self.pending)))})
         })();
-        let mut write=match prepared{Ok(write)=>write,Err(failure)=>return Err(SubmissionFailure{failure,messages,ack:ack.take().unwrap()})};
-        // Small idle messages only: never spin, block, drain a batch, or run
-        // guest code here. Partial/WouldBlock work transfers to the reactor.
-        if idle && write.frames.len() == 1 && write.frames.front().unwrap().len() <= 4096 {
-            let frame = write.frames.front().unwrap();
-            let slices = [IoSlice::new(&frame.prefix), IoSlice::new(&frame.payload)];
-            self.handle.control.write_calls.fetch_add(1, Ordering::Relaxed);
-            let measured=crate::perf::Marker::new();
-            let result = if Instant::now() >= write.deadline {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "write deadline"))
-            } else { write_once(&slices) };
-            measured.record(crate::perf::Stage::IdleWrite);
-            match result {
-                Ok(0) => {
-                    let error = disconnected(Operation::Send, 0);
-                    let _ = connection.close();
-                    self.wake();
-                    return Ok(Some(write.immediate_error(&error)));
+        let write = match prepared {
+            Ok(mut write) => {
+                if pre_written > 0 {
+                    write.advance_connection(pre_written, connection);
                 }
-                Ok(count) => {
-                    write.advance_connection(count, connection);
-                    if write.frames.is_empty() {
-                        self.handle.control.idle_completions.fetch_add(1, Ordering::Relaxed);
-                        return Ok(Some(Immediate { ack: write.ack, result: Ok(write.completed) }));
-                    }
-                }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-                Err(error) => {
-                    let error = support::io_error(error, Operation::Send, 0);
-                    let _ = connection.close();
-                    self.wake();
-                    return Ok(Some(write.immediate_error(&error)));
-                }
+                write
             }
-        }
+            Err(failure) => {
+                if pre_written > 0 {
+                    let _ = connection.close();
+                    self.wake();
+                    return Ok(Some(Immediate {
+                        ack: ack.take().unwrap(),
+                        result: Err(BatchFailure {
+                            error: copy_error(&failure.error, Operation::Send, pre_written),
+                            completed: vec![],
+                            partial: true,
+                        }),
+                    }));
+                }
+                return Err(SubmissionFailure { failure, messages, ack: ack.take().unwrap() });
+            }
+        };
         let command = Command::Write {
             peer: connection.info.peer.name.clone(),
             id: self.id,
@@ -356,7 +409,6 @@ impl Frame {
 struct Frames { first:Option<Frame>, rest:VecDeque<Frame> }
 impl Frames {
     fn new(capacity:usize)->Self{Self{first:None,rest:VecDeque::with_capacity(capacity.saturating_sub(1))}}
-    fn len(&self)->usize{usize::from(self.first.is_some())+self.rest.len()}
     fn is_empty(&self)->bool{self.first.is_none()&&self.rest.is_empty()}
     fn push_back(&mut self,frame:Frame){if self.is_empty(){self.first=Some(frame);}else{self.rest.push_back(frame);}}
     fn front(&self)->Option<&Frame>{self.first.as_ref().or_else(||self.rest.front())}
