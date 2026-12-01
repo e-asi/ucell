@@ -203,7 +203,7 @@ impl Snapshot {
                 return fail("Shell function or generic parameter uses an invalid or reserved compiler name");
             }
             if !local_names.insert(function.name.clone()) { return fail(format!("duplicate Shell declaration {}", function.name)); }
-            function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public });
+            function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public, arity: function.params.len() });
         }
         functions.insert(SHELL_MODULE.into(), function_table);
         types.insert(SHELL_MODULE.into(), type_table);

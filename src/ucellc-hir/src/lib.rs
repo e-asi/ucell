@@ -2009,6 +2009,7 @@ pub fn check_actor_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,f
 /// Actor handlers keep their existing native/async restrictions.
 pub fn check_owned_async_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,false,false,true)}
 fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm:bool)->Vec<Diagnostic>{
+ if let Err(e)=ucellc_parser::ast_budget::validate_program(program){return vec![err("AstBudget",e.message)];}
  let (types,mut errors)=AggregateTypes::build(program);
  let mut functions=HashMap::new();let mut names=HashSet::new();
  for name in ucellc_parser::value_builtins::NAMES{let(params,result)=ucellc_parser::value_builtins::signature(name).unwrap();functions.insert((*name).to_owned(),(params.iter().map(Ty::from_ast).collect(),Ty::from_ast(&result)));names.insert((*name).to_owned());}

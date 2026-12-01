@@ -242,6 +242,21 @@ impl Parser<'_> {
         None
     }
 
+    fn clone_cleanup(&mut self,body:&[Statement])->Option<Vec<Statement>>{
+        let cost=match ast_budget::block_cost(body){
+            Ok(n)=>n,
+            Err(e)=>{self.diagnostics.push(e);return None;}
+        };
+        if self.defer_cloned_nodes.saturating_add(cost)>ast_budget::MAX_DEFER_CLONED_NODES{
+            if !self.diagnostics.iter().any(|d|d.message=="defer cleanup expansion budget exceeded"){
+                self.diagnostics.push(Diagnostic{span:0..0,message:"defer cleanup expansion budget exceeded".into()});
+            }
+            return None;
+        }
+        self.defer_cloned_nodes+=cost;
+        Some(body.to_vec())
+    }
+
     fn lower_defer_block(
         &mut self,
         stmts: Vec<Statement>,
@@ -267,7 +282,8 @@ impl Parser<'_> {
                     let all_defers: Vec<Vec<Statement>> = scopes
                         .iter()
                         .rev()
-                        .flat_map(|(_, list)| list.iter().rev().cloned())
+                        .flat_map(|(_, list)| list.iter().rev())
+                        .filter_map(|body|self.clone_cleanup(body))
                         .collect();
                     if all_defers.is_empty() {
                         out.push(Statement::Return(val_opt.map(|v| self.lower_defer_expr(v, scopes, ret_type))));
@@ -296,7 +312,7 @@ impl Parser<'_> {
                     let mut loop_defers = Vec::new();
                     for (is_loop, list) in scopes.iter().rev() {
                         for cleanup in list.iter().rev() {
-                            loop_defers.push(cleanup.clone());
+                            if let Some(body)=self.clone_cleanup(cleanup){loop_defers.push(body);}
                         }
                         if *is_loop {
                             break;
@@ -369,7 +385,7 @@ impl Parser<'_> {
                         let id = self.next_sugar_id();
                         let tmp = format!("{TUPLE_BINDING_PREFIX}dval_{id}");
                         let cleanups: Vec<Vec<Statement>> =
-                            current_defers.iter().rev().cloned().collect();
+                            current_defers.iter().rev().filter_map(|body|self.clone_cleanup(body)).collect();
                         out.push(Statement::Let {
                             name: tmp.clone(),
                             ty: None,
@@ -431,7 +447,8 @@ impl Parser<'_> {
                             let all_defers: Vec<Vec<Statement>> = scopes
                                 .iter()
                                 .rev()
-                                .flat_map(|(_, list)| list.iter().rev().cloned())
+                                .flat_map(|(_, list)| list.iter().rev())
+                        .filter_map(|body|self.clone_cleanup(body))
                                 .collect();
                             let id = self.next_sugar_id();
                             let ok_var = format!("{TUPLE_BINDING_PREFIX}tok_{id}");

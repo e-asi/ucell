@@ -16,6 +16,7 @@ mod exports;
 mod lc_sugar;
 mod lc_sugar_ext;
 mod ast_walk;
+pub mod ast_budget;
 struct ClauseHeadPattern{
  patterns:Vec<list_patterns::CasePattern>,
  binding:Option<String>,
@@ -297,11 +298,11 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,has_defer:bool,
  expression_depth:usize,block_depth:usize,
- default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,
+ default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,defer_cloned_nodes:usize,
  struct_field_types:HashMap<String,HashMap<String,Type>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,has_defer:false,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,struct_field_types:HashMap::new()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,has_defer:false,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,struct_field_types:HashMap::new()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -2085,12 +2086,18 @@ if !self.eat(","){break;}}
    }
   }
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.materialize_function_defaults(&mut items)?;
+  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.desugar_struct_records(&mut items);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.desugar_defers(&mut items);
+  if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.resolve_named_and_default_calls(&mut items)?;
   self.resolve_arity_overloads(&mut items);
+  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
  }
@@ -2145,6 +2152,7 @@ pub fn parse_shell_source(
 )->Result<(Program,MacroDefinitions,ReplySelectors),Vec<Diagnostic>>{
  let tokens=tokenize(source).map_err(|errors|errors.into_iter()
     .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ if tokens.len()>ast_budget::MAX_SOURCE_TOKENS{return Err(vec![Diagnostic{span:0..source.len(),message:"source token budget exceeded".into()}]);}
  let tokens=match select_conditionals(&tokens,macros,context.synthetic_prefix_bytes)
     .map_err(|error|vec![error.diagnostic])?{
   std::borrow::Cow::Borrowed(_)=>tokens,
@@ -2186,7 +2194,9 @@ pub fn parse_shell_source(
    function.params=parameters;
   }
  }
+ ast_budget::validate_program(&program).map_err(|e|vec![e])?;
  bindings::resolve(&mut program);
+ ast_budget::validate_program(&program).map_err(|e|vec![e])?;
  let selectors=if parser.inferred_receives||entry_name.is_some(){
   receive_selectors::resolve(&mut program,entry_name.map(|name|(name,selectors)))?
  }else{ReplySelectors::new()};

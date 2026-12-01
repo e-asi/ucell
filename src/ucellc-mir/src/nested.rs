@@ -3290,6 +3290,7 @@ fn lower_profiles(
  program:&Program,captures:&HashMap<String,Vec<String>>,actor_vm:bool,
  retained:Option<(&str,&[String])>
 )->Result<(Vec<Function>,Vec<session::ReturnSite>)>{
+ ucellc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;
  let has_templates=program.items.iter().any(|item|matches!(item,
   Item::Function(f) if !f.type_params.is_empty()
  ));
@@ -3297,6 +3298,7 @@ fn lower_profiles(
   Some(crate::monomorphize::specialize(program).map_err(|e|Error(e.0))?)
  }else{None};
  let program=expanded.as_ref().unwrap_or(program);
+ if expanded.is_some(){ucellc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;}
  let signatures=signature_table(program)?;
  for name in captures.keys(){
   if !signatures.contains_key(name){

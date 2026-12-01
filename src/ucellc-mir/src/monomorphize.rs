@@ -1341,8 +1341,10 @@ impl State{
 /// Expand reachable generic functions into concrete ordinary functions.
 /// Invoked before HIR and by standalone MIR/LLVM entry points.
 pub fn specialize(program:&Program)->Result<Program>{
- if nominal::needed(program){return nominal::prepare(program);}
- specialize_inner(program)
+ ucellc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;
+ let result=if nominal::needed(program){nominal::prepare(program)?}else{specialize_inner(program)?};
+ ucellc_parser::ast_budget::validate_program(&result).map_err(|e|Error(e.message))?;
+ Ok(result)
 }
 fn specialize_inner(program:&Program)->Result<Program>{
  let mut state=State{
