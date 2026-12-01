@@ -286,13 +286,13 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
  current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
- fn_defaults:std::collections::HashMap<String,Vec<Option<Expr>>>,sugar_seq:usize,
+ fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,has_defer:bool,
  expression_depth:usize,block_depth:usize,
  default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,
  struct_field_types:HashMap<String,HashMap<String,Type>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,struct_field_types:HashMap::new()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,has_defer:false,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,struct_field_types:HashMap::new()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -605,7 +605,7 @@ impl Parser<'_>{
   let (params,param_defaults)=if self.at("("){self.params_with_defaults(inherent,!on&&!inherent)?}else if on{(Vec::new(),Vec::new())}
    else{return self.fail("expected function parameters");};
   if !on&&!inherent&&param_defaults.iter().any(|d|d.is_some()){
-   self.fn_defaults.insert(name.clone(),param_defaults);
+   self.fn_defaults.insert((name.clone(),params.len()),param_defaults);
   }
   let colon=self.eat(":");
   let arrow_body=colon||self.at("->")&&!self.legacy_function_arrow();
@@ -772,6 +772,7 @@ impl Parser<'_>{
     let mut body=Vec::new();
     loop{
      if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
+     else if self.starts_defer_statement(){body.push(self.parse_defer_arrow()?);}
      else if self.starts_return_statement(){
       self.advance();
       let value=if self.at(",")||self.at(";")||self.at("."){None}else{Some(self.expression(0)?)};
@@ -945,6 +946,7 @@ impl Parser<'_>{
   let mut body=Vec::new();
   loop{
    if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
+   else if self.starts_defer_statement(){body.push(self.parse_defer_arrow()?);}
    else if self.starts_return_statement(){
     self.advance();
     let value=if self.at(",")||self.at(close){None}else{Some(self.expression(0)?)};
@@ -1206,6 +1208,8 @@ impl Parser<'_>{
    loop{
     if self.at("while")||self.at("for"){
      expressions.push(self.statement()?);
+    }else if self.starts_defer_statement(){
+     expressions.push(self.parse_defer_arrow()?);
     }else if self.starts_return_statement()||self.at("break")||self.at("continue"){
      expressions.push(self.statement()?);
      control=true;
@@ -1481,7 +1485,10 @@ impl Parser<'_>{
  fn expr_block_body(&mut self,close:&str)->Result<Vec<Statement>,Diagnostic>{
   let mut statements=Vec::new();
   while !self.at(close)&&!self.eof(){
-   if self.at("while")||self.at("for")||self.starts_return_statement()||self.at("break")||self.at("continue"){
+   if self.starts_defer_statement(){
+    statements.push(self.parse_defer_arrow()?);
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){return self.fail("expected separator after defer");}
+   }else if self.at("while")||self.at("for")||self.starts_return_statement()||self.at("break")||self.at("continue"){
     statements.push(self.statement()?);
     self.eat(",");
     self.eat(";");
@@ -1682,16 +1689,18 @@ if !self.eat(","){break;}}
      &&self.tokens.get(self.pos+2).is_some_and(|m|
       matches!(m.kind,Kind::Ident(_))&&colon.span.end==m.span.start
        &&matches!(self.tokens.get(self.pos+3).map(|t|&t.kind),Some(Kind::Symbol("(")))));
+   let explicit_named=matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("=>")));
    let is_named=matches!(self.current().kind,Kind::Ident(_))
-    &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":")))
-    &&!is_adjacent_mod_call;
+    &&(explicit_named||matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":")))&&!is_adjacent_mod_call);
    if is_named{
+    let start=self.current().span.start;
     let param_name=self.name()?;
-    self.expect(":")?;
+    self.expect(if explicit_named{"=>"}else{":"})?;
     let val=self.expression(0)?;
+    let end=self.tokens[self.pos.saturating_sub(1)].span.end;
     arguments.push(Expr::Call{
      callee:Box::new(Expr::Variable(lc_sugar_ext::NAMED_ARG_MARKER.into())),
-     arguments:vec![Expr::String(param_name),val],
+     arguments:vec![Expr::String(param_name),val,Expr::UnsignedInteger(start as u64),Expr::UnsignedInteger(end as u64),Expr::Boolean(explicit_named)],
     });
    }else{
     arguments.push(self.expression(0)?);
@@ -1972,6 +1981,7 @@ if !self.eat(","){break;}}
    }
   }
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
+  self.materialize_function_defaults(&mut items)?;
   self.desugar_struct_records(&mut items);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
   self.desugar_defers(&mut items);
@@ -2036,7 +2046,7 @@ pub fn parse_shell_source(
   std::borrow::Cow::Borrowed(_)=>tokens,
   std::borrow::Cow::Owned(selected)=>selected,
  };
- if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_"))){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
+ if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||n.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
  }

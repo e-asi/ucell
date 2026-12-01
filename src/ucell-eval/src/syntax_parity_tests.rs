@@ -753,3 +753,52 @@ fn main() -> i64 {
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(28)));}
 }
+
+
+#[test]
+fn syn_named_arrow_and_overloaded_defaults() {
+    let source=r#"
+fn default_timeout() -> i64 { print("D"); 5 }
+fn configure(port: i64) -> i64 { return port; }
+fn configure(port: i64, timeout: i64 = default_timeout()) -> i64 {
+    return port + timeout;
+}
+fn main() -> i64 {
+    a = configure(10);
+    b = configure(timeout => 7, port => 20);
+    c = configure(port => 30);
+    return a + b + c;
+}
+"#;
+    // Exact arity wins for a and c. The reordered two-argument call is unambiguous.
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{
+        assert_eq!(outcome.reply,Some(V::I64(67)));
+        assert!(outcome.output.is_empty());
+    }
+}
+
+#[test]
+fn syn_default_expression_uses_declaration_scope() {
+    let source=r#"
+fn default_timeout() -> i64 { print("D"); 5 }
+fn configure(port: i64, timeout: i64 = default_timeout()) -> i64 {
+    return port + timeout;
+}
+fn main() -> i64 {
+    return configure(30);
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(35)));assert_eq!(outcome.output,b"D");}
+}
+
+#[test]
+fn syn_arrow_defer_and_named_diagnostic() {
+    let source=r#"fn main(): i64 -> defer print("D"), 7."#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(7)));assert_eq!(outcome.output,b"D");}
+    let bad="fn f(x:i64)->i64{x} fn main()->i64{f(bad => 1)}";
+    let errors=ucellc_parser::parse(bad).expect_err("unknown named parameter must fail");
+    assert!(errors.iter().any(|d|d.message.contains("unknown named argument")&&d.span.start>0&&d.span.end>d.span.start));
+}
