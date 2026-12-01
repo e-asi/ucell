@@ -820,3 +820,15 @@ fn syn_partitioned_guarded_clauses_preserve_order_and_fallback() {
     let (i,b,j)=run_sync_engines(&source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(1069)));}
 }
+
+#[test]
+fn syn_generic_positional_defaults_specialize_in_declaring_scope(){
+    let source=r#"
+fn choose<T>(x: T, y: Option<T> = None) -> T {
+    case y of Some(v) -> v; None -> x end
+}
+fn main() -> i64 { return choose(42); }
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(42)));}
+}

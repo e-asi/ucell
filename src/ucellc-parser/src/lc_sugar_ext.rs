@@ -622,7 +622,58 @@ impl Parser<'_> {
             }
         }
         items.extend(helpers);
+        self.materialize_default_adapters(items);
         Ok(())
+    }
+
+    fn materialize_default_adapters(&self,items:&mut Vec<Item>){
+        fn contains_type(ty:&Type,name:&str)->bool{
+            ty.name==name||ty.name.starts_with(&format!("{name}::"))
+                ||ty.arguments.iter().any(|t|contains_type(t,name))
+        }
+        let exact:HashSet<(&str,usize)>=items.iter().filter_map(|item|match item{
+            Item::Function(f)=>Some((f.name.as_str(),f.params.len())),_=>None,
+        }).collect();
+        let mut candidates:HashMap<(String,usize),Vec<&Function>>=HashMap::new();
+        for item in items.iter(){
+            let Item::Function(f)=item else{continue;};
+            if f.name=="main"{continue;}
+            let Some(defaults)=self.fn_defaults.get(&(f.name.clone(),f.params.len()))else{continue;};
+            let Some(first)=defaults.iter().position(Option::is_some)else{continue;};
+            for arity in first..f.params.len(){
+                if exact.contains(&(f.name.as_str(),arity)){continue;}
+                if !f.type_params.iter().all(|name|f.params[..arity].iter().any(|p|contains_type(&p.ty,name))
+                    ||f.output.as_ref().is_some_and(|ty|contains_type(ty,name))){continue;}
+                candidates.entry((f.name.clone(),arity)).or_default().push(f);
+            }
+        }
+        let mut keys:Vec<_>=candidates.keys().cloned().collect();
+        keys.sort();
+        let mut adapters=Vec::new();
+        for (name,arity) in keys{
+            let owners=&candidates[&(name.clone(),arity)];
+            if owners.len()!=1{continue;}
+            let f=owners[0];
+            let defaults=&self.fn_defaults[&(name.clone(),f.params.len())];
+            let params=f.params[..arity].to_vec();
+            let mut args:Vec<_>=params.iter().map(|p|Expr::Variable(p.name.clone())).collect();
+            let mut body=Vec::new();
+            for (index,slot) in defaults.iter().enumerate().skip(arity){
+                let value=slot.as_ref().expect("trailing default").clone();
+                let p=&f.params[index];
+                body.push(Statement::Let{name:p.name.clone(),ty:Some(p.ty.clone()),value});
+                args.push(Expr::Variable(p.name.clone()));
+            }
+            let call=Expr::Call{callee:Box::new(Expr::Variable(name.clone())),arguments:args};
+            if f.output.is_some(){body.push(Statement::Return(Some(call)));}
+            else{body.push(Statement::Expr(call));}
+            adapters.push(Item::Function(Function{
+                name:default_arity_name(&name,arity),
+                type_params:f.type_params.clone(),type_bounds:f.type_bounds.clone(),where_clause:f.where_clause.clone(),
+                is_async:f.is_async,public:f.public,message_id:None,params,output:f.output.clone(),body,
+            }));
+        }
+        items.extend(adapters);
     }
 
     /// LC-08: Resolve named arguments and default parameter values across all
@@ -748,6 +799,10 @@ impl Parser<'_> {
                     return;
                 };
                 if !has_named&&overloads.iter().any(|p|p.len()==arguments.len()){return;}
+                if !has_named&&overloads.iter().any(|p|p.iter().any(|(_,_,ty)|ty.is_none())){
+                    let adapter=default_arity_name(&fname,arguments.len());
+                    if sigs.contains_key(&adapter){*callee=Box::new(Expr::Variable(adapter));return;}
+                }
                 // Existing colon spelling can be a qualified constant; explicit => never falls back.
                 if has_named
                     && overloads.iter().any(|p|p.len()==arguments.len())

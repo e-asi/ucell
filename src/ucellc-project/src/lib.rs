@@ -295,7 +295,7 @@ impl Loader<'_>{
  }
 }
 #[derive(Clone)]
-struct Export{symbol:String,public:bool}
+struct Export{symbol:String,public:bool,arity:usize}
 type Exports=HashMap<String,HashMap<String,Export>>;
 #[derive(Clone)]
 struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,actor:bool,arity:usize,is_trait:bool}
@@ -432,7 +432,10 @@ impl Resolver<'_>{
   Ok(Type{name:found.symbol.clone(),arguments:ty.arguments.iter().map(|t|self.ty(t,parameters)).collect::<Result<_>>()?})
  }
  fn function(&self,name:&[String])->Result<String>{
-  if name.len()==1&&ucellc_parser::is_anonymous_name(&name[0]){return self.functions.get(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone()).ok_or_else(||Error("anonymous helper is missing".into()));}
+  if name.len()==1&&(ucellc_parser::is_anonymous_name(&name[0])||ucellc_parser::is_default_helper_name(&name[0])){
+    return self.functions.get(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone())
+     .ok_or_else(||Error("compiler helper is missing".into()));
+   }
   let qualified=name.join("::");
   if qualified=="std::debug::stacktrace"||ucellc_parser::value_builtins::signature(&qualified).is_some(){return Ok(qualified);}
   if self.allow_async&&ucellc_async_mir::builtins::is_builtin(&qualified){return Ok(qualified);}
@@ -475,6 +478,44 @@ impl Resolver<'_>{
    .ok_or_else(||Error(format!("unknown qualified function {owner}.{function}")))?;
   if owner!=self.module.name&&!found.public{return fail(format!("private function {owner}.{function}"));}
   Ok(found.symbol.clone())
+ }
+ /// Resolve calls using exact name/arity before a declaration-owned
+ /// default adapter; preserve local visibility and imported ambiguity checks.
+ fn function_call(&self,name:&[String],argc:usize)->Result<String>{
+  let Some(short)=name.last()else{return self.function(name);};
+  if reserved_linker(short)||short.contains("__ucell_arity_")||short.contains(ucellc_parser::DEFAULT_ARITY_MARKER){
+   return self.function(name);
+  }
+  let exact=format!("{short}__ucell_arity_{argc}");
+  let adapter=ucellc_parser::default_arity_name(short,argc);
+  let lookup=|owner:&str|{
+   let table=self.functions.get(owner)?;
+   table.get(short).filter(|e|e.arity==argc).or_else(||table.get(&exact)).or_else(||table.get(&adapter))
+  };
+  if name.len()==1{
+   if let Some(local)=lookup(&self.module.name){return Ok(local.symbol.clone());}
+   if self.functions.get(&self.module.name).is_some_and(|table|table.contains_key(short)){
+    return self.function(name);
+   }
+   if builtin(short)||actor_operation(short){return self.function(name);}
+   let mut found=None;
+   for owner in &self.module.program.imports{
+    if let Some(export)=lookup(owner).filter(|e|e.public){
+     if found.replace(export.symbol.clone()).is_some(){return fail(format!("ambiguous imported function: {short}/{argc}"));}
+    }
+   }
+   if let Some(symbol)=found{return Ok(symbol);}
+  }else{
+   let raw=name[..name.len()-1].join(".");
+   let owner=canonical_standard_name(&raw).unwrap_or(&raw);
+   if owner==self.module.name||self.module.program.imports.iter().any(|m|m==owner){
+    if let Some(export)=lookup(owner){
+     if owner!=self.module.name&&!export.public{return fail(format!("private function {owner}.{short}/{argc}"));}
+     return Ok(export.symbol.clone());
+    }
+   }
+  }
+  self.function(name)
  }
  fn constructor(&self,name:&str)->Result<String>{
   let (owner,variant)=name.rsplit_once("::").ok_or_else(||Error("enum constructor must name its type".into()))?;
@@ -583,7 +624,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     return indirect();
    };
    let qualified=name.join("::");
-   let function=resolver.function(&name);
+   let function=resolver.function_call(&name,arguments.len());
    let symbol=match function{
     Ok(symbol)=>symbol,
     Err(_) if qualified_callee(callee)&&resolver.constructor_candidate(&qualified)=>resolver.constructor(&qualified)?,
@@ -995,7 +1036,7 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
     (ucellc_async_mir::builtins::is_builtin(&qualified)||ucellc_parser::value_builtins::signature(&qualified).is_some()){
     return fail("module declaration shadows a standard-library function");
    }
-   if reserved_linker(&function.name)&&!ucellc_parser::is_anonymous_name(&function.name)&&ucellc_parser::constant_name(&function.name).is_none()||
+   if reserved_linker(&function.name)&&!ucellc_parser::is_anonymous_name(&function.name)&&!ucellc_parser::is_default_helper_name(&function.name)&&ucellc_parser::constant_name(&function.name).is_none()||
      function.type_params.iter().any(|name|reserved_linker(name)&&!ucellc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
@@ -1007,7 +1048,7 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
    if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
    let public=function.public&&!(module.name==LIST_MODULE&&
     matches!(function.name.as_str(),LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER));
-   function_table.insert(function.name.clone(),Export{symbol,public});
+   function_table.insert(function.name.clone(),Export{symbol,public:public&&!ucellc_parser::is_default_helper_name(&function.name),arity:function.params.len()});
   }
   functions.insert(module.name.clone(),function_table);types.insert(module.name.clone(),type_table);
  }
@@ -1286,6 +1327,26 @@ mod tests{
   assert!(ir.contains(
    "call i64 @ucell___ucell_mono___ucell_mod_3_app_4_util__id__i64"
   ));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_default_adapters_link_in_declaration_scope(){
+  let root=folder();
+  write(&root,"app.util","module app.util; fn seed()->i64{7} pub fn add(x:i64,y:i64=seed())->i64{x+y}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return add(35);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("add__ucell_default_arity_1"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_generic_default_adapters_specialize(){
+  let root=folder();
+  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return choose(42);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=ucellc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("choose__ucell_default_arity_1"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]

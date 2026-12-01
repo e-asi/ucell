@@ -40,6 +40,9 @@ mod tuples;
 pub mod list_patterns;
 mod receive_selectors;
 #[cfg(test)] mod trait_tests;
+pub fn is_default_helper_name(name:&str)->bool{name.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)}
+pub const DEFAULT_ARITY_MARKER:&str="__ucell_default_arity_";
+pub fn default_arity_name(name:&str,arity:usize)->String{format!("{name}{DEFAULT_ARITY_MARKER}{arity}")}
 pub fn is_anonymous_name(name:&str)->bool{name.starts_with("__ucell_lambda_")}
 pub fn is_inferred_lambda_type(name:&str)->bool{name==LAMBDA_OUTPUT||name.starts_with(LAMBDA_INPUT)}
 const RECEIVE_BINDING_PREFIX: &str = "__ucell_receive_reply_";
@@ -2085,7 +2088,7 @@ pub fn parse_shell_source(
   std::borrow::Cow::Borrowed(_)=>tokens,
   std::borrow::Cow::Owned(selected)=>selected,
  };
- if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||n.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
+ if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__ucell_heap_")||n.starts_with("__ucell_trait_impl_")||n.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__ucell_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
  }
