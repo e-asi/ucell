@@ -105,7 +105,7 @@ impl Scope{
 struct Lower{
     specs:Vec<Spec>,by_name:HashMap<String,Vec<usize>>,
     generated:Vec<Function>,adapter_names:HashSet<String>,next:usize,
-    expanded:usize,errors:Vec<Diagnostic>,error_span:Range<usize>,
+    expanded:usize,call_expanded:usize,errors:Vec<Diagnostic>,error_span:Range<usize>,
 }
 impl Lower{
     fn new(items:&[Item])->Self{
@@ -126,7 +126,7 @@ impl Lower{
                 }
             }
         }
-        let mut lower=Self{specs:Vec::new(),by_name:HashMap::new(),generated:Vec::new(),adapter_names:HashSet::new(),next:0,expanded:0,errors:Vec::new(),error_span:0..0};
+        let mut lower=Self{specs:Vec::new(),by_name:HashMap::new(),generated:Vec::new(),adapter_names:HashSet::new(),next:0,expanded:0,call_expanded:0,errors:Vec::new(),error_span:0..0};
         for item in items{
             let Item::Function(f)=item else{continue;};
             lower.adapter_names.insert(f.name.clone());
@@ -256,10 +256,10 @@ impl Lower{
                 // than only charging the generated generic adapters.
                 if spec.type_params.is_empty(){
                     let cost=spec.params.len().saturating_mul(if reordered{8}else{3});
-                    if self.expanded.saturating_add(cost)>ast_budget::MAX_AST_NODES{
+                    if self.call_expanded.saturating_add(cost)>ast_budget::MAX_AST_NODES{
                         self.error("named/default call expansion budget exceeded".into());return;
                     }
-                    self.expanded+=cost;
+                    self.call_expanded+=cost;
                 }
                 if !spec.type_params.is_empty(){
                     let adapter=if !reordered{default_arity_name(&spec.name,order.len())}
