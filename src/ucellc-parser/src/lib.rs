@@ -1214,7 +1214,10 @@ impl Parser<'_>{
  fn charge_pattern_expansion(&mut self,body:&[Statement],guard:Option<&Expr>,copies:usize)->Result<(),Diagnostic>{
   if copies==0{return Ok(());}
   let cost=ast_budget::block_cost(body)?.saturating_add(match guard{Some(g)=>ast_budget::expr_cost(g)?,None=>0});
-  self.pattern_cloned_nodes=self.pattern_cloned_nodes.saturating_add(cost.saturating_mul(copies));
+  self.charge_pattern_cost(cost.saturating_mul(copies))
+ }
+ fn charge_pattern_cost(&mut self,cost:usize)->Result<(),Diagnostic>{
+  self.pattern_cloned_nodes=self.pattern_cloned_nodes.saturating_add(cost);
   if self.pattern_cloned_nodes>ast_budget::MAX_PATTERN_CLONED_NODES{return self.fail("pattern alternative expansion budget exceeded");}
   Ok(())
  }
@@ -1266,7 +1269,10 @@ impl Parser<'_>{
    if !control{self.expect(";")?;}
   }
   if has_alias{
-   let inner=self.lower_list_case(Expr::Variable(scrutinee_var.clone()),arms,&id)?;
+   // Alias arms retain the original owned subject. Match a probe clone,
+   // not the value that the selected arm is about to consume.
+   let probe=Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(scrutinee_var.clone())]};
+   let inner=self.lower_list_case(probe,arms,&id)?;
    Ok(Expr::Case{
     scrutinee:Box::new(Expr::Boolean(true)),
     arms:vec![MatchArm{
@@ -2920,6 +2926,17 @@ mod tests{
   assert!(parse(block).is_ok(),"refutable else block with comma should not parse as tuple");
   let range="fn g(x: i64) -> i64 { 0..=10 = x else return -1 end; return x; }";
   assert!(parse(range).is_ok(),"top-level range pattern assignment should parse");
+  let wide="fn g(x: u64) -> u64 { 18446744073709551614..=18446744073709551615 = x else return 0 end; return x; }";
+  assert!(parse(wide).is_ok(),"wide unsigned bounds must follow the same grammar");
+ }
+ #[test]
+ fn maybe_expansion_limits_conditional_depth_before_lowering(){
+  let chain=(0..25).map(|i|format!("Some(x{i}) ?= input")).collect::<Vec<_>>().join(", ");
+  let source=format!("f(input: Option<i64>): i64 -> maybe {chain}, 0 else None -> 0 end.");
+  assert!(parse(&source).unwrap_err().iter().any(|e|e.message.contains("24 steps")));
+  let straight=(0..2000).map(|i|format!("v{i} = {i}")).collect::<Vec<_>>().join(", ");
+  let source=format!("f(): i64 -> maybe {straight}, v1999 end.");
+  assert!(parse(&source).is_ok());
  }
  #[test]
  fn maybe_else_checks_alternative_bindings_and_keeps_alias(){

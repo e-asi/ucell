@@ -130,9 +130,15 @@ impl Parser<'_> {
     /// directly into nested `case` CFG expressions (LC-06).
     pub(super) fn maybe_expression(&mut self) -> Result<Expr, Diagnostic> {
         self.expect("maybe")?;
+        const MAX_STEPS:usize=65_536;
+        const MAX_BINDS:usize=24;
         let mut steps: Vec<MaybeStep> = Vec::new();
+        let mut bindings=0usize;
         while !self.at("else") && !self.at("end") && !self.eof() {
+            if steps.len()>=MAX_STEPS{return self.fail("maybe exceeds step limit");}
             if self.looks_like_maybe_bind() {
+                if bindings>=MAX_BINDS{return self.fail("maybe conditional matching exceeds 24 steps");}
+                bindings+=1;
                 let pattern = self.case_pattern()?;
                 self.expect("?=")?;
                 let rhs = self.expression(0)?;
@@ -179,19 +185,18 @@ impl Parser<'_> {
                 let mut iter = alternatives.into_iter();
                 let (first_pat, first_alias) = iter.next().expect("at least one else pattern");
                 let (first_arm, control) = self.pattern_branch(first_pat, true)?;
+                if else_arms.len().saturating_add(1+iter.len())>4096{
+                    return self.fail("maybe else exceeds 4096 arms");
+                }
                 self.charge_pattern_expansion(&first_arm.body, first_arm.guard.as_ref(), iter.len())?;
-                let guard_template = if iter.len() > 0 { first_arm.guard.clone() } else { None };
-                let body_template = if iter.len() > 0 { first_arm.body.clone() } else { Vec::new() };
+                let first=else_arms.len();
                 else_arms.push((first_arm, first_alias));
                 for (extra_pat, extra_alias) in iter {
-                    else_arms.push((
-                        list_patterns::CaseArm {
-                            pattern: extra_pat,
-                            guard: guard_template.clone(),
-                            body: body_template.clone(),
-                        },
-                        extra_alias,
-                    ));
+                    let template=&else_arms[first].0;
+                    let arm=list_patterns::CaseArm{
+                        pattern:extra_pat,guard:template.guard.clone(),body:template.body.clone(),
+                    };
+                    else_arms.push((arm,extra_alias));
                 }
                 if self.at("end") {
                     break;
@@ -203,92 +208,76 @@ impl Parser<'_> {
         }
         self.expect("end")?;
 
-        // Build body from right to left so each `?=` short-circuits into
-        // `else_arms` (or returns the unmatched value when no `else` is given).
-        let mut body: Vec<Statement> = Vec::new();
-        for step in steps.into_iter().rev() {
-            match step {
-                MaybeStep::Stmt(stmt) => {
-                    body.insert(0, stmt);
-                }
-                MaybeStep::Bind { pattern, rhs } => {
-                    let id = self.binding_id();
-                    let mut arms = Vec::with_capacity(1 + else_arms.len().max(1));
-                    arms.push(list_patterns::CaseArm {
-                        pattern,
-                        guard: None,
-                        body,
-                    });
-                    if else_arms.is_empty() {
-                        let rhs_var = format!("__ucell_maybe_rhs_{id}");
-                        arms.push(list_patterns::CaseArm {
-                            pattern: list_patterns::CasePattern::Ordinary(Pattern::Wildcard),
-                            guard: None,
-                            body: vec![Statement::Expr(Expr::Variable(rhs_var.clone()))],
+        // Accumulate straight-line statements in reverse, then prepend an
+        // entire segment at once. Each statement moves at most twice.
+        fn prepend_segment(pending:&mut Vec<Statement>,tail:&mut Vec<Statement>){
+            if pending.is_empty(){return;}
+            pending.reverse();
+            pending.append(tail);
+            *tail=std::mem::take(pending);
+        }
+        fn variable(name:&str)->Expr{Expr::Variable(name.to_owned())}
+        fn clone_subject(name:&str)->Expr{Expr::Call{
+            callee:Box::new(variable("clone")),arguments:vec![variable(name)],
+        }}
+        let mut body=Vec::new();
+        let mut pending=Vec::new();
+        for step in steps.into_iter().rev(){
+            match step{
+                MaybeStep::Stmt(stmt)=>pending.push(stmt),
+                MaybeStep::Bind{pattern,rhs}=>{
+                    prepend_segment(&mut pending,&mut body);
+                    let id=self.binding_id();
+                    let rhs_var=format!("__ucell_maybe_rhs_{id}");
+                    let terminal=body.is_empty();
+                    let family=pattern_family(&pattern);
+                    let selected:Vec<_>=else_arms.iter().filter(|(arm,_)|arm_matches_family(arm,family)).collect();
+                    let selected=if selected.is_empty(){else_arms.iter().collect::<Vec<_>>()}else{selected};
+                    let preserve=terminal||selected.is_empty()||selected.iter().any(|(_,alias)|alias.is_some());
+                    if terminal{body.push(Statement::Expr(variable(&rhs_var)));}
+                    // Admission happens on borrowed templates BEFORE any
+                    // deep clone, including pattern-owned strings/bytes.
+                    for (arm,alias) in &selected{
+                        self.charge_pattern_expansion(&arm.body,arm.guard.as_ref(),1)?;
+                        let cost=arm.pattern.clone_cost()?.saturating_add(alias.as_ref().map_or(0,|a|a.len().div_ceil(128)+1));
+                        self.charge_pattern_cost(cost)?;
+                    }
+                    let mut arms=Vec::with_capacity(1+selected.len().max(1));
+                    arms.push(list_patterns::CaseArm{pattern,guard:None,body});
+                    if selected.is_empty(){
+                        arms.push(list_patterns::CaseArm{
+                            pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),guard:None,
+                            body:vec![Statement::Expr(variable(&rhs_var))],
                         });
-                        let lowered =
-                            self.lower_list_case(Expr::Variable(rhs_var.clone()), arms, &id)?;
-                        body = vec![
-                            Statement::Let {
-                                name: rhs_var,
-                                ty: None,
-                                value: rhs,
-                            },
-                            Statement::Expr(lowered),
-                        ];
-                    } else {
-                        let family = pattern_family(&arms[0].pattern);
-                        let filtered: Vec<_> = else_arms
-                            .iter()
-                            .filter(|(arm, _)| arm_matches_family(arm, family))
-                            .cloned()
-                            .collect();
-                        let selected = if filtered.is_empty() {
-                            else_arms.clone()
-                        } else {
-                            filtered
-                        };
-                        let has_alias = selected.iter().any(|(_, alias)| alias.is_some());
-                        let rhs_var = format!("__ucell_maybe_rhs_{id}");
-                        for (mut arm, alias) in selected {
-                            self.charge_pattern_expansion(&arm.body, arm.guard.as_ref(), 1)?;
-                            if let Some(alias) = alias {
-                                arm.bind_reply(alias, &rhs_var);
-                            }
+                    }else{
+                        for (template,alias) in selected{
+                            let mut arm=template.clone();
+                            if let Some(alias)=alias{arm.bind_reply(alias.clone(),&rhs_var);}
                             arms.push(arm);
                         }
-                        if has_alias {
-                            let lowered =
-                                self.lower_list_case(Expr::Variable(rhs_var.clone()), arms, &id)?;
-                            body = vec![
-                                Statement::Let {
-                                    name: rhs_var,
-                                    ty: None,
-                                    value: rhs,
-                                },
-                                Statement::Expr(lowered),
-                            ];
-                        } else {
-                            let lowered = self.lower_list_case(rhs, arms, &id)?;
-                            body = vec![Statement::Expr(lowered)];
-                        }
+                    }
+                    // The matching probe consumes only a clone. A selected
+                    // failure/alias can move the original RHS exactly once.
+                    // No clone is introduced when no path needs the whole value.
+                    if preserve{
+                        let lowered=self.lower_list_case(clone_subject(&rhs_var),arms,&id)?;
+                        body=vec![
+                            Statement::Let{name:rhs_var,ty:None,value:rhs},
+                            Statement::Expr(lowered),
+                        ];
+                    }else{
+                        body=vec![Statement::Expr(self.lower_list_case(rhs,arms,&id)?)];
                     }
                 }
             }
         }
-
-        if body.len() == 1 {
-            if let Statement::Expr(expr) = body.remove(0) {
-                return Ok(expr);
-            }
+        prepend_segment(&mut pending,&mut body);
+        if matches!(body.as_slice(),[Statement::Expr(_)]){
+            if let Some(Statement::Expr(expr))=body.pop(){return Ok(expr);}
         }
-        Ok(Expr::Case {
-            scrutinee: Box::new(Expr::Boolean(true)),
-            arms: vec![MatchArm {
-                pattern: Pattern::Wildcard,
-                body,
-            }],
-        })
+        Ok(Expr::Case{scrutinee:Box::new(Expr::Boolean(true)),arms:vec![MatchArm{
+            pattern:Pattern::Wildcard,body,
+        }]})
     }
 
     /// Post-parse desugaring for LC-08 struct field defaults and `..base`

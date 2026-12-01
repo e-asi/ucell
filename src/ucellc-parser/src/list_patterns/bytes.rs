@@ -23,6 +23,28 @@ pub(crate) struct BinaryPattern {
     id: String,
 }
 
+impl BinaryPattern{
+    pub(super) fn clone_bytes(&self)->usize{
+        fn spec_bytes(spec:&SegSpec)->usize{
+            match &spec.size{Some(SegSize::Var(name))=>name.len(),_=>0}
+        }
+        let mut bytes=std::mem::size_of::<Self>()+self.id.len()+self.tail.as_ref().map_or(0,String::len);
+        for byte in &self.prefix{
+            bytes=bytes.saturating_add(std::mem::size_of::<BytePattern>()+match byte{BytePattern::Binding(s)=>s.len(),_=>0});
+        }
+        if let Some(segments)=&self.segments{
+            for segment in segments{
+                let extra=match segment{
+                    MatchSegment::LiteralBytes(raw)=>raw.len(),
+                    MatchSegment::LiteralInt{spec,..}|MatchSegment::LiteralFloat{spec,..}=>spec_bytes(spec),
+                    MatchSegment::Binding{name,spec}=>name.len()+spec_bytes(spec),
+                };
+                bytes=bytes.saturating_add(std::mem::size_of::<MatchSegment>()+extra);
+            }
+        }
+        bytes
+    }
+}
 impl Parser<'_> {
     pub(super) fn binary_pattern(&mut self) -> Result<BinaryPattern, Diagnostic> {
         let id = self.binding_id();

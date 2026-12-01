@@ -356,6 +356,52 @@ impl ListPattern {
 }
 
 impl CasePattern {
+    /// Cost of cloning a parser pattern before its AST has been lowered.
+    /// Charge owned names, literals, recursive members and binary segments.
+    pub(super) fn clone_cost(&self)->Result<usize,Diagnostic>{
+        fn literal_bytes(p:&Pattern)->usize{
+            std::mem::size_of::<Pattern>()+match p{
+                Pattern::Atom(name)=>name.len(),
+                Pattern::Variant{name,binding}=>name.len()+binding.as_ref().map_or(0,String::len),
+                _=>0,
+            }
+        }
+        fn list_bytes(p:&ListPattern)->Result<usize,Diagnostic>{
+            let mut bytes=std::mem::size_of::<ListPattern>()+p.id.len()+p.tail.as_ref().map_or(0,String::len);
+            for e in &p.heads{bytes=bytes.saturating_add(element_bytes(e)?);}
+            Ok(bytes)
+        }
+        fn element_bytes(e:&ListElement)->Result<usize,Diagnostic>{
+            let extra=match e{
+                ListElement::Binding(s)|ListElement::String(s)=>s.len(),
+                ListElement::IntegerRange{id,..}=>id.len(),
+                ListElement::Literal(p)=>literal_bytes(p),
+                ListElement::Char(_)=>0,
+                ListElement::Binary(p)=>p.clone_bytes(),
+                ListElement::Nested(p)=>list_bytes(p)?,
+                ListElement::Record(p)=>{
+                    let mut bytes=p.name.len()+p.id.len();
+                    for (name,child) in &p.fields{bytes=bytes.saturating_add(name.len()).saturating_add(element_bytes(child)?);}
+                    bytes
+                }
+                ListElement::Map(p)=>{
+                    let mut bytes=p.id.len();
+                    for (key,child) in &p.entries{
+                        bytes=bytes.saturating_add(ast_budget::expr_usage(key)?.1).saturating_add(element_bytes(child)?);
+                    }
+                    bytes
+                }
+                ListElement::Variant(p)=>p.name.len()+p.id.len()+p.payload.as_deref().map(element_bytes).transpose()?.unwrap_or(0),
+            };
+            Ok(std::mem::size_of::<ListElement>().saturating_add(extra))
+        }
+        let bytes=match self{
+            Self::Ordinary(p)=>literal_bytes(p),
+            Self::List(p)=>list_bytes(p)?,
+            Self::Aggregate(p)=>element_bytes(p)?,
+        };
+        Ok(bytes.div_ceil(128).max(1))
+    }
     pub(super) fn shallow_head(&self)->Option<Pattern>{
         match self{
             Self::Ordinary(p)=>Some(p.clone()),
@@ -592,7 +638,7 @@ impl Parser<'_> {
                 if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("-"))) {
                     tokens = &tokens[1..];
                 }
-                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Integer(_))) {
+                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Integer(_) | Kind::UnsignedInteger(_))) {
                     tokens = &tokens[1..];
                 } else {
                     return false;

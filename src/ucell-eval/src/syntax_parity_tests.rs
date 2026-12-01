@@ -972,3 +972,27 @@ fn main() -> i64 {
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(215)));}
 }
+
+#[test]
+fn audit_maybe_owned_subject_alias_and_unmatched_value_parity(){
+ let source=r#"
+ fn preserve(input: Option<String>) -> Option<String> {
+    maybe Some(s) ?= input, Some(s) end
+ }
+ fn aliased(input: Result<i64,String>) -> String {
+    maybe Ok(n) ?= input, "ok"
+    else whole @ Err(_) -> case whole of Err(message) -> message; Ok(_) -> "bad" end
+    end
+ }
+ fn main() -> i64 {
+    a: Option<String> = Some("yes");
+    b: Option<String> = None;
+    x = case preserve(a) of Some(s) -> str_eq(s,"yes"); None -> false end;
+    y = case preserve(b) of Some(_) -> false; None -> true end;
+    r: Result<i64,String> = Err("owned");
+    if x andalso y andalso str_eq(aliased(r),"owned") -> 42; _ -> 0 end
+ }
+ "#;
+ let (i,b,j)=run_sync_engines(source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
+}
