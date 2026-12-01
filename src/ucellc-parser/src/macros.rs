@@ -151,7 +151,7 @@ fn stringifies(body: &[Lexeme], index: usize, parameters: &[String]) -> bool {
                 "await" | "in" => true,
                 // Commas in macro expression bodies can introduce another
                 // operand. A braced return statement requires a semicolon.
-                "return" => matches!(before_kind, Some(Kind::Keyword("begin") | Kind::Symbol(";" | "->"))) ||
+                "return" => matches!(before_kind, Some(Kind::Keyword("begin" | "else") | Kind::Symbol(";" | "->"))) ||
                     before.is_some_and(|token| token.opens_return_block),
                 "after" => body[..index - 1].iter().any(|token|
                     matches!(&token.token.kind, Kind::Ident(keyword) if keyword == "receive")),
@@ -200,7 +200,7 @@ impl Parser<'_> {
                     if closers.last() == Some(&">") { closers.pop(); }
                 }
                 Kind::Symbol(">" | ">=") if closers.last() == Some(&">") => { closers.pop(); }
-                Kind::Keyword("case" | "if" | "begin") => closers.push("end"),
+                Kind::Keyword("case" | "if" | "begin" | "else") => closers.push("end"),
                 Kind::Ident(name) if name == "receive" && starts_receive_block(&self.tokens[self.pos..]) =>
                     closers.push("end"),
                 Kind::Symbol(">>") if closers.last() == Some(&">>") => { closers.pop(); }
