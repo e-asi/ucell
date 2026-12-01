@@ -156,7 +156,6 @@ impl Parser<'_> {
         self.parse_defer_impl(false)
     }
     fn parse_defer_impl(&mut self,semicolon:bool)->Result<Statement,Diagnostic>{
-        self.has_defer=true;
         self.advance(); // consume defer
         let body = if self.at("{") || self.at("begin") {
             self.block()?
@@ -187,31 +186,50 @@ impl Parser<'_> {
         }
     }
 
-    /// LC-14: Lower all `defer` markers into LIFO cleanup statements across
-    /// normal block exits, `return`, `break`, `continue`, `case` arms, and
-    /// implicit `?` (`Result` / `Option`) early-return propagation (P1-10).
-    pub(super) fn desugar_defers(&mut self, items: &mut [Item]) {
-        if !self.has_defer{return;}
-        for item in items {
-            match item {
-                Item::Function(f) => {
-                    let ret_type = f.output.as_ref();
-                    let mut scopes = Vec::new();
-                    let mut body=std::mem::take(&mut f.body);
-                    Self::normalize_defer_tail(&mut body,ret_type);
-                    f.body=self.lower_defer_block(body,&mut scopes,false,false,ret_type);
-                }
-                Item::Actor(actor) => {
-                    for h in &mut actor.handlers {
-                        let ret_type = h.output.as_ref();
-                        let mut scopes = Vec::new();
-                        let mut body=std::mem::take(&mut h.body);
-                    Self::normalize_defer_tail(&mut body,ret_type);
-                    h.body=self.lower_defer_block(body,&mut scopes,false,false,ret_type);
+    // Retain defer until linked aliases determine the concrete return family.
+    fn contains_defer(expr:&mut Expr)->bool{
+        if Self::is_defer_expr(expr){return true;}
+        let mut found=false;
+        ast_walk::children(expr,&mut |child|{if !found{found=Self::contains_defer(child);}});
+        found
+    }
+    fn body_contains_defer(body:&mut [Statement])->bool{
+        let mut found=false;
+        ast_walk::block(body,&mut |expr|{if !found{found=Self::contains_defer(expr);}});
+        found
+    }
+    fn defer_body(&mut self,body:&mut Vec<Statement>,ret_type:Option<&Type>){
+        if !Self::body_contains_defer(body){return;}
+        let mut input=std::mem::take(body);
+        Self::normalize_defer_tail(&mut input,ret_type);
+        *body=self.lower_defer_block(input,&mut Vec::new(),false,false,ret_type);
+    }
+    fn desugar_program_defers(&mut self,program:&mut Program){
+        for item in &mut program.items{
+            match item{
+                Item::Function(f)=>self.defer_body(&mut f.body,f.output.as_ref()),
+                Item::Actor(actor)=>{
+                    for field in &mut actor.state{
+                        if Self::contains_defer(&mut field.initial){
+                            let value=std::mem::replace(&mut field.initial,Expr::Boolean(false));
+                            field.initial=self.lower_defer_expr(value,&mut Vec::new(),None);
+                        }
                     }
+                    for h in &mut actor.handlers{self.defer_body(&mut h.body,h.output.as_ref());}
+                    let result=Type{name:"Result".into(),arguments:vec![
+                        Type{name:CODE_CHANGE_STATE.into(),arguments:Vec::new()},
+                        Type{name:"String".into(),arguments:Vec::new()},
+                    ]};
+                    for u in &mut actor.upgrades{self.defer_body(&mut u.body,Some(&result));}
                 }
             }
         }
+        for t in &mut program.traits{for m in &mut t.methods{
+            self.defer_body(&mut m.function.body,m.function.output.as_ref());
+        }}
+        for i in &mut program.impls{for m in &mut i.methods{
+            self.defer_body(&mut m.body,m.output.as_ref());
+        }}
     }
 
     fn normalize_defer_tail(body:&mut Vec<Statement>,ret_type:Option<&Type>){
@@ -224,9 +242,23 @@ impl Parser<'_> {
         }
     }
 
-    fn is_defer_marker(stmt:&Statement)->bool{
-        matches!(stmt,Statement::Expr(Expr::Call{callee,..})
-            if matches!(callee.as_ref(),Expr::Variable(name) if name==DEFER_MARKER))
+    pub(super) fn is_defer_marker(stmt:&Statement)->bool{
+        matches!(stmt,Statement::Expr(e) if Self::is_defer_expr(e))
+    }
+    pub(super) fn is_defer_expr(expr:&Expr)->bool{
+        matches!(expr,Expr::Call{callee,..} if matches!(callee.as_ref(),Expr::Variable(name) if name==DEFER_MARKER))
+    }
+
+    // Nonexhaustive matches are rejected by HIR. All terminal arms
+    // therefore imply that a checked match cannot fall through.
+    fn terminates(body:&[Statement])->bool{
+        body.iter().any(|s|match s{
+            Statement::Return(_)|Statement::Break|Statement::Continue=>true,
+            Statement::Block(b)=>Self::terminates(b),
+            Statement::If{then_body,else_body,..}=>Self::terminates(then_body)&&Self::terminates(else_body),
+            Statement::Match{arms,..}|Statement::Expr(Expr::Case{arms,..})=>!arms.is_empty()&&arms.iter().all(|a|Self::terminates(&a.body)),
+            _=>false,
+        })
     }
 
     fn extract_defer_body(stmt: &Statement) -> Option<Vec<Statement>> {
@@ -326,6 +358,7 @@ impl Parser<'_> {
                 }
                 Statement::Block(inner) => {
                     let lowered = self.lower_defer_block(inner, scopes, false, is_last && preserve_tail_value, ret_type);
+                    terminated|=Self::terminates(&lowered);
                     out.push(Statement::Block(lowered));
                 }
                 Statement::If {
@@ -336,6 +369,7 @@ impl Parser<'_> {
                     let condition = self.lower_defer_expr(condition, scopes, ret_type);
                     let then_body = self.lower_defer_block(then_body, scopes, false, is_last && preserve_tail_value, ret_type);
                     let else_body = self.lower_defer_block(else_body, scopes, false, is_last && preserve_tail_value, ret_type);
+                    terminated|=Self::terminates(&then_body)&&Self::terminates(&else_body);
                     out.push(Statement::If {
                         condition,
                         then_body,
@@ -362,13 +396,14 @@ impl Parser<'_> {
                 }
                 Statement::Match { scrutinee, arms } => {
                     let scrutinee = self.lower_defer_expr(scrutinee, scopes, ret_type);
-                    let arms = arms
+                    let arms:Vec<MatchArm> = arms
                         .into_iter()
                         .map(|arm| MatchArm {
                             pattern: arm.pattern,
                             body: self.lower_defer_block(arm.body, scopes, false, is_last && preserve_tail_value, ret_type),
                         })
                         .collect();
+                    terminated|=!arms.is_empty()&&arms.iter().all(|a:&MatchArm|Self::terminates(&a.body));
                     out.push(Statement::Match { scrutinee, arms });
                 }
                 Statement::Let { name, ty, value } => {
@@ -380,6 +415,11 @@ impl Parser<'_> {
                 }
                 Statement::Expr(expr) => {
                     let expr = self.lower_defer_expr(expr, scopes, ret_type);
+                    if matches!(&expr,Expr::Case{arms,..} if !arms.is_empty()&&arms.iter().all(|a|Self::terminates(&a.body))){
+                        terminated=true;
+                        out.push(Statement::Expr(expr));
+                        continue;
+                    }
                     let (_, current_defers) = scopes.last().expect("scope");
                     if is_last && preserve_tail_value && !current_defers.is_empty() {
                         let id = self.next_sugar_id();
@@ -698,6 +738,8 @@ impl Parser<'_> {
     pub(super) fn resolve_named_and_default_calls(
         &mut self,
         items: &mut [Item],
+        traits:&mut [TraitDecl],
+        impls:&mut [ImplDecl],
     ) -> Result<(), Vec<Diagnostic>> {
         let mut sigs=NamedSignatures::new();
         for item in items.iter(){
@@ -724,6 +766,8 @@ impl Parser<'_> {
                 }
             }
         }
+        for t in traits{for m in &mut t.methods{self.rewrite_named_block(&mut m.function.body,&sigs,&mut errors);}}
+        for i in impls{for m in &mut i.methods{self.rewrite_named_block(&mut m.body,&sigs,&mut errors);}}
         if errors.is_empty() {
             Ok(())
         } else {
@@ -818,7 +862,7 @@ impl Parser<'_> {
                 if !has_named&&overloads.iter().any(|p|p.len()==arguments.len()){return;}
                 if !has_named&&overloads.iter().any(|p|p.iter().any(|(_,_,ty)|ty.is_none())){
                     let adapter=default_arity_name(&fname,arguments.len());
-                    if sigs.contains_key(&adapter){*callee=Box::new(Expr::Variable(adapter));return;}
+                    if sigs.contains_key(&adapter){**callee=Expr::Variable(adapter);return;}
                 }
                 // Existing colon spelling can be a qualified constant; explicit => never falls back.
                 if has_named
@@ -961,4 +1005,12 @@ impl Parser<'_> {
             _ => ast_walk::children(expr, &mut |child| self.rewrite_named_expr(child, sigs, errors)),
         }
     }
+}
+
+/// Finalize registrations after imported aliases are resolved. Idempotent.
+pub(super) fn finalize_defers(program:&mut Program)->Result<(),String>{
+    let mut lower=Parser::new(vec![Token{kind:Kind::Eof,span:0..0}]);
+    lower.desugar_program_defers(program);
+    if let Some(error)=lower.diagnostics.into_iter().next(){return Err(error.message);}
+    Ok(())
 }

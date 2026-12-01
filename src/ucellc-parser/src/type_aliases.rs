@@ -207,7 +207,7 @@ pub(super) fn constant_type<'a>(ty: &Type, aliases: impl Iterator<Item = &'a Typ
 
 /// Resolve all type occurrences after name resolution and erase aliases.
 pub fn expand(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(), String> {
-    if program.aliases.is_empty() { return Ok(()); }
+    if program.aliases.is_empty() { return super::lc_sugar_ext::finalize_defers(program); }
     let definitions = std::mem::take(&mut program.aliases);
     let mut nominal = HashMap::new();
     for decl in &program.types {
@@ -286,7 +286,7 @@ pub fn expand(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(
         }
     }
     for selector in selectors.values_mut() { aliases.expr(selector, &[])?; }
-    Ok(())
+    super::lc_sugar_ext::finalize_defers(program)
 }
 
 #[cfg(test)]

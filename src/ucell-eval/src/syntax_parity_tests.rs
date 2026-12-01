@@ -893,3 +893,29 @@ fn main()->i64{a=work(true);b=work(false);return a+b;}
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(3)));assert_eq!(outcome.output,b"BABA");}
 }
+
+#[test]
+fn review_defer_after_alias_resolution_and_terminal_match(){
+    let source=r#"
+type Reply = Option<i64>;
+fn read()->Reply { return None; }
+fn work()->Reply{
+    defer print("A");
+    value=read()?;
+    return Some(value);
+}
+fn terminal(flag:bool)->i64{
+    defer print("B");
+    case flag of true->1; false->2 end
+}
+fn main()->i64{
+    _ = work();
+    return terminal(true)+terminal(false);
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{
+        assert_eq!(outcome.reply,Some(V::I64(3)));
+        assert_eq!(outcome.output,b"ABB");
+    }
+}

@@ -602,7 +602,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?,
    });
    if let Expr::Variable(name)=callee.as_ref(){
-    if matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
+    if ucellc_parser::is_defer_marker_name(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
       list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
       list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
       list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|

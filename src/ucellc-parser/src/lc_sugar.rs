@@ -254,7 +254,7 @@ impl Parser<'_> {
 
     /// Post-parse desugaring for LC-08 struct field defaults and `..base`
     /// update syntax across all functions and actor handlers.
-    pub(super) fn desugar_struct_records(&mut self, items: &mut [Item]) {
+    pub(super) fn desugar_struct_records(&mut self, items: &mut [Item],traits:&mut [TraitDecl],impls:&mut [ImplDecl]) {
         if self.struct_defaults.is_empty() {
             return;
         }
@@ -275,6 +275,8 @@ impl Parser<'_> {
                 }
             }
         }
+        for t in traits{for m in &mut t.methods{self.desugar_stmts_records(&mut m.function.body,&defaults);}}
+        for i in impls{for m in &mut i.methods{self.desugar_stmts_records(&mut m.body,&defaults);}}
         self.struct_defaults = defaults;
     }
 
@@ -398,7 +400,7 @@ impl Parser<'_> {
     /// Functions with a single arity keep their original name untouched.
     /// Functions with multiple distinct arities are mangled to
     /// `{name}__ucell_arity_{arity}` and call sites are rewritten by argument count.
-    pub(super) fn resolve_arity_overloads(&mut self, items: &mut [Item]) {
+    pub(super) fn resolve_arity_overloads(&mut self, items: &mut [Item],traits:&mut [TraitDecl],impls:&mut [ImplDecl]) {
         let mut arities: HashMap<String, Vec<usize>> = HashMap::new();
         for item in items.iter() {
             if let Item::Function(f) = item {
@@ -436,6 +438,8 @@ impl Parser<'_> {
                 }
             }
         }
+        for t in traits{for m in &mut t.methods{self.rewrite_overloaded_stmts(&mut m.function.body,&arities);}}
+        for i in impls{for m in &mut i.methods{self.rewrite_overloaded_stmts(&mut m.body,&arities);}}
     }
 
     fn rewrite_overloaded_stmts(

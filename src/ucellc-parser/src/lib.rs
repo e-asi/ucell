@@ -46,6 +46,7 @@ mod tuples;
 pub mod list_patterns;
 mod receive_selectors;
 #[cfg(test)] mod trait_tests;
+pub fn is_defer_marker_name(name:&str)->bool{name==lc_sugar_ext::DEFER_MARKER}
 pub fn is_default_helper_name(name:&str)->bool{name.starts_with(lc_sugar_ext::DEFAULT_HELPER_PREFIX)}
 pub const DEFAULT_ARITY_MARKER:&str="__ucell_default_arity_";
 pub fn default_arity_name(name:&str,arity:usize)->String{format!("{name}{DEFAULT_ARITY_MARKER}{arity}")}
@@ -301,13 +302,13 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
  current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
- fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,has_defer:bool,
+ fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
  expression_depth:usize,block_depth:usize,
  default_expansion_stack:Vec<(String,String)>,default_expansion_count:usize,defer_cloned_nodes:usize,
  struct_field_types:HashMap<String,HashMap<String,Type>>}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,has_defer:false,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,struct_field_types:HashMap::new()}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,default_expansion_stack:Vec::new(),default_expansion_count:0,defer_cloned_nodes:0,struct_field_types:HashMap::new()}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -588,9 +589,9 @@ impl Parser<'_>{
   }Ok((names,bounds))
  }
  fn function(&mut self,public:bool,async_flag:bool,on:bool)->Result<Function,Diagnostic>{
-  self.function_with_receiver(public,async_flag,on,false)
+  self.function_with_receiver(public,async_flag,on,false,!on)
  }
- fn function_with_receiver(&mut self,public:bool,async_flag:bool,on:bool,inherent:bool)->Result<Function,Diagnostic>{
+ fn function_with_receiver(&mut self,public:bool,async_flag:bool,on:bool,inherent:bool,allow_defaults:bool)->Result<Function,Diagnostic>{
   if on&&self.at("@"){return self.fail("Actor Handler IDs are assigned by the compiler");}
   let named_source=self.current().span.start>=self.macros.source_start;
   let decl_loc=self.source_loc(self.current().span.start).unwrap_or_default();
@@ -617,9 +618,9 @@ impl Parser<'_>{
   if !on&&!inherent&&type_params.is_empty()&&self.at("(")&&self.starts_clause_pattern(){
    return self.multi_clause_function(name,public,async_flag,named_source,decl_loc);
   }
-  let (params,param_defaults)=if self.at("("){self.params_with_defaults(inherent,!on&&!inherent)?}else if on{(Vec::new(),Vec::new())}
+  let (params,param_defaults)=if self.at("("){self.params_with_defaults(inherent,allow_defaults)?}else if on{(Vec::new(),Vec::new())}
    else{return self.fail("expected function parameters");};
-  if !on&&!inherent&&param_defaults.iter().any(|d|d.is_some()){
+  if allow_defaults&&param_defaults.iter().any(|d|d.is_some()){
    self.fn_defaults.insert((name.clone(),params.len()),param_defaults);
   }
   let colon=self.eat(":");
@@ -816,7 +817,7 @@ impl Parser<'_>{
   let resolved_output=output.flatten();
   if resolved_output.is_some(){
    for clause in &mut clauses{
-    if matches!(clause.body.last(),Some(Statement::Expr(_))){
+    if matches!(clause.body.last(),Some(Statement::Expr(_)))&&clause.body.last().is_some_and(|s|!Self::is_defer_marker(s)){
      let Some(Statement::Expr(value))=clause.body.pop()else{unreachable!()};
      clause.body.push(Statement::Return(Some(value)));
     }
@@ -1073,7 +1074,7 @@ impl Parser<'_>{
    if !self.eat(","){break;}
   }
   self.expect(close)?;
-  if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_))){
+  if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_)))&&body.last().is_some_and(|s|!Self::is_defer_marker(s)){
    let Some(Statement::Expr(value))=body.pop()else{unreachable!()};
    body.push(Statement::Return(Some(value)));
   }
@@ -1340,7 +1341,7 @@ impl Parser<'_>{
    if let Some(tail)=arm.body.pop(){
     arm.body.push(match tail{
      Statement::Expr(Expr::Case{scrutinee,arms})=>Self::lower_case(*scrutinee,arms,returns_value),
-     Statement::Expr(value) if returns_value=>Statement::Return(Some(value)),
+     Statement::Expr(value) if returns_value&&!Self::is_defer_expr(&value)=>Statement::Return(Some(value)),
      statement=>statement,
     });
    }
@@ -2094,14 +2095,11 @@ if !self.eat(","){break;}}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.materialize_function_defaults(&mut items)?;
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
-  self.desugar_struct_records(&mut items);
+  self.desugar_struct_records(&mut items,&mut traits,&mut impls);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
-  self.desugar_defers(&mut items);
-  if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
-  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
-  self.resolve_named_and_default_calls(&mut items)?;
-  self.resolve_arity_overloads(&mut items);
+  self.resolve_named_and_default_calls(&mut items,&mut traits,&mut impls)?;
+  self.resolve_arity_overloads(&mut items,&mut traits,&mut impls);
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
