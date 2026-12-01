@@ -540,6 +540,7 @@ async main() -> u64 {
    recoverable: false,
    file: None,
    locations: vec![],
+   const_tables:vec![],
   };
   let plan = OwnedPlan {
    name: "bad_async".into(),

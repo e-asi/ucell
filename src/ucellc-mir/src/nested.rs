@@ -373,7 +373,7 @@ struct LoopFrame{
 struct Lower<'a>{
  signature:Signature,all:&'a HashMap<String,Signature>,
  defs:&'a [TypeDecl],
- kinds:Vec<ValueShape>,parameters:Vec<Reg>,
+ kinds:Vec<ValueShape>,parameters:Vec<Reg>,op_count:usize,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
  loops:Vec<LoopFrame>,capture_names:Vec<String>,recoverable:bool,actor_vm:bool,
  // Managed session state lives in a side table, never in Function's native
@@ -398,16 +398,23 @@ struct LocalPlace{
  path:Vec<EvaluatedPlaceStep>,
 }
 impl<'program> Lower<'program>{
- fn reg(&mut self,kind:ValueShape)->Reg{
-  let id=self.kinds.len();self.kinds.push(kind);Reg(id)
+ fn reg(&mut self,kind:ValueShape)->Result<Reg>{
+  if self.kinds.len()>=MAX_REGS{return fail("nested MIR register budget exceeded");}
+  let id=self.kinds.len();self.kinds.push(kind);Ok(Reg(id))
  }
- fn block(&mut self)->Block{
+ fn block(&mut self)->Result<Block>{
+  if self.blocks.len()>=MAX_BLOCKS{return fail("nested MIR block budget exceeded");}
   let id=self.blocks.len();
   self.blocks.push(BasicBlock{operations:Vec::new(),exit:None});
   self.locations.push(Vec::new());
-  Block(id)
+  Ok(Block(id))
  }
- fn op(&mut self,op:Op){
+ fn charge_op(&mut self)->Result<()>{
+  if self.op_count>=MAX_OPS{return fail("nested MIR instruction budget exceeded");}
+  self.op_count+=1;Ok(())
+ }
+ fn op(&mut self,op:Op)->Result<()>{
+  self.charge_op()?;
   let loc=match &op{
    Op::Call{name,..}|Op::CallUnit{name,..}=>
     self.call_locs.get_mut(name).and_then(|q|q.pop_front()).or(self.current_loc).or(self.decl_loc),
@@ -417,19 +424,20 @@ impl<'program> Lower<'program>{
   let len=self.blocks[block].operations.len();
   if self.locations[block].len()<len{self.locations[block].resize(len,None);}
   self.blocks[block].operations.push(op);
-  self.locations[block].push(loc);
+  self.locations[block].push(loc);Ok(())
  }
- fn tail_header(&mut self,function:&'program ucellc_parser::Function,entry:bool)->(Block,HashMap<String,Reg>){
-  let header=self.block();
+ fn tail_header(&mut self,function:&'program ucellc_parser::Function,entry:bool)->Result<(Block,HashMap<String,Reg>)>{
+  let header=self.block()?;
   self.tail_headers.insert(&function.name,header);
   let mut locals=HashMap::new();
   for (index,(parameter,kind)) in function.params.iter().zip(&self.all[&function.name].parameters).enumerate(){
-   let dest=self.reg(kind.clone());
+   let dest=self.reg(kind.clone())?;
    let sources=if entry{vec![(Block(0),self.parameters[index])]}else{Vec::new()};
+   self.charge_op()?;
    self.blocks[header.0].operations.push(Op::Phi{dest,sources});
    locals.insert(parameter.name.clone(),dest);
   }
-  (header,locals)
+  Ok((header,locals))
  }
  fn tail_jump(&mut self,value:&Expr)->Result<bool>{
   if self.tail_headers.is_empty(){return Ok(false);}
@@ -560,25 +568,25 @@ impl<'program> Lower<'program>{
   let need_hi=src_max>dst_max;
   if !need_lo&&!need_hi{
    let cast_reg=if src_shape==dst_shape{src_reg}else{
-    let r=self.reg(dst_shape);
-    self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg});
+    let r=self.reg(dst_shape)?;
+    self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg})?;
     r
    };
-   let dest=self.reg(expected.clone());
-   self.op(Op::Make{dest,variant:SumVariant::Some,payload:Some(cast_reg)});
+   let dest=self.reg(expected.clone())?;
+   self.op(Op::Make{dest,variant:SumVariant::Some,payload:Some(cast_reg)})?;
    return Ok(dest);
   }
-  let ok_block=self.block();
-  let none_block=self.block();
-  let join_block=self.block();
+  let ok_block=self.block()?;
+  let none_block=self.block()?;
+  let join_block=self.block()?;
   if need_lo{
    let lo_val=fixed_int_const_lo(&src_shape,dst_min)?;
-   let lo_reg=self.reg(src_shape.clone());
-   self.op(Op::Const{dest:lo_reg,value:lo_val});
-   let lo_ok=self.reg(ValueShape::Bool);
-   self.op(Op::Binary{dest:lo_ok,op:Binary::GreaterEqual,left:src_reg,right:lo_reg});
+   let lo_reg=self.reg(src_shape.clone())?;
+   self.op(Op::Const{dest:lo_reg,value:lo_val})?;
+   let lo_ok=self.reg(ValueShape::Bool)?;
+   self.op(Op::Binary{dest:lo_ok,op:Binary::GreaterEqual,left:src_reg,right:lo_reg})?;
    if need_hi{
-    let hi_block=self.block();
+    let hi_block=self.block()?;
     self.exit(Exit::Branch{condition:lo_ok,yes:hi_block,no:none_block})?;
     self.current=hi_block;
    }else{
@@ -587,28 +595,28 @@ impl<'program> Lower<'program>{
   }
   if need_hi{
    let hi_val=fixed_int_const_hi(&src_shape,dst_max)?;
-   let hi_reg=self.reg(src_shape.clone());
-   self.op(Op::Const{dest:hi_reg,value:hi_val});
-   let hi_ok=self.reg(ValueShape::Bool);
-   self.op(Op::Binary{dest:hi_ok,op:Binary::LessEqual,left:src_reg,right:hi_reg});
+   let hi_reg=self.reg(src_shape.clone())?;
+   self.op(Op::Const{dest:hi_reg,value:hi_val})?;
+   let hi_ok=self.reg(ValueShape::Bool)?;
+   self.op(Op::Binary{dest:hi_ok,op:Binary::LessEqual,left:src_reg,right:hi_reg})?;
    self.exit(Exit::Branch{condition:hi_ok,yes:ok_block,no:none_block})?;
   }
   self.current=ok_block;
   let cast_reg=if src_shape==dst_shape{src_reg}else{
-   let r=self.reg(dst_shape);
-   self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg});
+   let r=self.reg(dst_shape)?;
+   self.op(Op::Unary{dest:r,op:Unary::IntCast,value:src_reg})?;
    r
   };
-  let some_reg=self.reg(expected.clone());
-  self.op(Op::Make{dest:some_reg,variant:SumVariant::Some,payload:Some(cast_reg)});
+  let some_reg=self.reg(expected.clone())?;
+  self.op(Op::Make{dest:some_reg,variant:SumVariant::Some,payload:Some(cast_reg)})?;
   self.exit(Exit::Jump(join_block))?;
   self.current=none_block;
-  let none_reg=self.reg(expected.clone());
-  self.op(Op::Make{dest:none_reg,variant:SumVariant::None,payload:None});
+  let none_reg=self.reg(expected.clone())?;
+  self.op(Op::Make{dest:none_reg,variant:SumVariant::None,payload:None})?;
   self.exit(Exit::Jump(join_block))?;
   self.current=join_block;
-  let dest=self.reg(expected.clone());
-  self.op(Op::Phi{dest,sources:vec![(ok_block,some_reg),(none_block,none_reg)]});
+  let dest=self.reg(expected.clone())?;
+  self.op(Op::Phi{dest,sources:vec![(ok_block,some_reg),(none_block,none_reg)]})?;
   Ok(dest)
  }
  fn try_value(&mut self,operand:&Expr,expected:&ValueShape)->Result<Reg>{
@@ -622,30 +630,30 @@ impl<'program> Lower<'program>{
   // branches refer to this same typed sum and original owned payload.
   let source=self.expr(operand,&input)?;
   let variant=if matches!(input,ValueShape::Option(_)){SumVariant::Some}else{SumVariant::Ok};
-  let condition=self.reg(ValueShape::Bool);self.op(Op::Test{dest:condition,source,variant});
-  let resume=self.block();let propagate=self.block();
+  let condition=self.reg(ValueShape::Bool)?;self.op(Op::Test{dest:condition,source,variant})?;
+  let resume=self.block()?;let propagate=self.block()?;
   self.exit(Exit::Branch{condition,yes:resume,no:propagate})?;
   self.current=propagate;
   let outer=self.signature.result.clone().ok_or_else(||Error("? requires a result type".into()))?;
   let (failure,payload)=match &input{
    ValueShape::Option(_)=>(SumVariant::None,None),
    ValueShape::Result(_,error)=>{
-    let dest=self.reg(error.as_ref().clone());
-    self.op(Op::Extract{dest,source,variant:SumVariant::Err});
+    let dest=self.reg(error.as_ref().clone())?;
+    self.op(Op::Extract{dest,source,variant:SumVariant::Err})?;
     (SumVariant::Err,Some(dest))
    }
    _=>return fail("? requires an Option/Result operand"),
   };
-  let failed=self.reg(outer);self.op(Op::Make{dest:failed,variant:failure,payload});
+  let failed=self.reg(outer)?;self.op(Op::Make{dest:failed,variant:failure,payload})?;
   self.ret(Some(failed))?;
   self.current=resume;
-  let dest=self.reg(expected.clone());self.op(Op::Extract{dest,source,variant});Ok(dest)
+  let dest=self.reg(expected.clone())?;self.op(Op::Extract{dest,source,variant})?;Ok(dest)
  }
  fn length(&mut self,source:Reg)->Result<Reg>{
   if !matches!(self.kind(source)?,ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Text|ValueShape::HeapText|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary){
    return fail("len requires an array, slice or String");
   }
-  let dest=self.reg(ValueShape::U64);self.op(Op::Len{dest,source});Ok(dest)
+  let dest=self.reg(ValueShape::U64)?;self.op(Op::Len{dest,source})?;Ok(dest)
  }
  fn slicing(&mut self,base:&Expr,start:Option<&Expr>,end:Option<&Expr>,expected:&ValueShape)->Result<Reg>{
   let source_kind=self.infer(base)?;
@@ -661,7 +669,7 @@ impl<'program> Lower<'program>{
   let source=self.expr(base,&source_kind)?;
   let start=match start{Some(expr)=>self.index_expr(expr)?,None=>self.expr(&Expr::Integer(0),&ValueShape::U64)?};
   let end=match end{Some(expr)=>self.index_expr(expr)?,None=>self.length(source)?};
-  let dest=self.reg(result);self.op(Op::Slice{dest,source,start,end});Ok(dest)
+  let dest=self.reg(result)?;self.op(Op::Slice{dest,source,start,end})?;Ok(dest)
  }
  fn local_place_kind(&self,expr:&Expr)->Result<ValueShape>{
   let root=Self::assignment_path(expr,&mut Vec::new())?;
@@ -679,13 +687,13 @@ impl<'program> Lower<'program>{
    match step{
     PlaceStep::Field(name)=>{
      let (index,child)=Self::field(self.kind(parent)?,name)?;
-     source=self.reg(child);self.op(Op::Field{dest:source,source:parent,index});
+     source=self.reg(child)?;self.op(Op::Field{dest:source,source:parent,index})?;
      path.push(EvaluatedPlaceStep::Field{parent,index});
     }
     PlaceStep::Index(expr)=>{
      let child=self.kind(parent)?.sequence_element().map_err(|e|Error(e.0))?.clone();
-     let index=self.index_expr(expr)?;source=self.reg(child);
-     self.op(Op::Index{dest:source,source:parent,index});
+     let index=self.index_expr(expr)?;source=self.reg(child)?;
+     self.op(Op::Index{dest:source,source:parent,index})?;
      path.push(EvaluatedPlaceStep::Index{parent,index});
     }
    }
@@ -703,12 +711,12 @@ impl<'program> Lower<'program>{
   for step in place.path.into_iter().rev(){
    match step{
     EvaluatedPlaceStep::Field{parent,index}=>{
-     let dest=self.reg(self.kind(parent)?.clone());
-     self.op(Op::WithField{dest,source:parent,index,value});value=dest;
+     let dest=self.reg(self.kind(parent)?.clone())?;
+     self.op(Op::WithField{dest,source:parent,index,value})?;value=dest;
     }
     EvaluatedPlaceStep::Index{parent,index}=>{
-     let dest=self.reg(self.kind(parent)?.clone());
-     self.op(Op::WithIndex{dest,source:parent,index,value});value=dest;
+     let dest=self.reg(self.kind(parent)?.clone())?;
+     self.op(Op::WithIndex{dest,source:parent,index,value})?;value=dest;
     }
    }
   }
@@ -724,19 +732,19 @@ impl<'program> Lower<'program>{
   let element=vector_element(&kind)?.clone();
   let (updated,result)=match name{
    "vec_push"=>{
-    let value=self.expr(&args[1],&element)?;let dest=self.reg(kind);
-    self.op(Op::VecPush{dest,source,value});(dest,None)
+    let value=self.expr(&args[1],&element)?;let dest=self.reg(kind)?;
+    self.op(Op::VecPush{dest,source,value})?;(dest,None)
    }
    "vec_insert"=>{
     let index=self.index_expr(&args[1])?;let value=self.expr(&args[2],&element)?;
-    let dest=self.reg(kind);self.op(Op::VecInsert{dest,source,index,value});(dest,None)
+    let dest=self.reg(kind)?;self.op(Op::VecInsert{dest,source,index,value})?;(dest,None)
    }
    "vec_reserve"=>{
-    let additional=self.index_expr(&args[1])?;let dest=self.reg(kind);
-    self.op(Op::VecReserve{dest,source,additional});(dest,None)
+    let additional=self.index_expr(&args[1])?;let dest=self.reg(kind)?;
+    self.op(Op::VecReserve{dest,source,additional})?;(dest,None)
    }
    "vec_clear"=>{
-    let dest=self.reg(kind);self.op(Op::VecClear{dest,source});(dest,None)
+    let dest=self.reg(kind)?;self.op(Op::VecClear{dest,source})?;(dest,None)
    }
    "vec_extend"=>{
     let other_kind=self.infer(&args[1])?;
@@ -744,27 +752,27 @@ impl<'program> Lower<'program>{
       other_kind.sequence_element().map_err(|e|Error(e.0))?!=&element{
      return fail("vec_extend requires an array, slice or Vec with exactly matching element type");
     }
-    let other=self.expr(&args[1],&other_kind)?;let dest=self.reg(kind);
-    self.op(Op::VecExtend{dest,source,other});(dest,None)
+    let other=self.expr(&args[1],&other_kind)?;let dest=self.reg(kind)?;
+    self.op(Op::VecExtend{dest,source,other})?;(dest,None)
    }
    "vec_truncate"=>{
-    let length=self.index_expr(&args[1])?;let dest=self.reg(kind);
-    self.op(Op::VecTruncate{dest,source,length});(dest,None)
+    let length=self.index_expr(&args[1])?;let dest=self.reg(kind)?;
+    self.op(Op::VecTruncate{dest,source,length})?;(dest,None)
    }
    "vec_reverse"=>{
-    let dest=self.reg(kind);self.op(Op::VecReverse{dest,source});(dest,None)
+    let dest=self.reg(kind)?;self.op(Op::VecReverse{dest,source})?;(dest,None)
    }
    "vec_swap"=>{
-    let left=self.index_expr(&args[1])?;let right=self.index_expr(&args[2])?;let dest=self.reg(kind);
-    self.op(Op::VecSwap{dest,source,left,right});(dest,None)
+    let left=self.index_expr(&args[1])?;let right=self.index_expr(&args[2])?;let dest=self.reg(kind)?;
+    self.op(Op::VecSwap{dest,source,left,right})?;(dest,None)
    }
    "vec_pop"=>{
-    let dest=self.reg(ValueShape::Option(Box::new(element)));let updated=self.reg(kind);
-    self.op(Op::VecPop{dest,updated,source});(updated,Some(dest))
+    let dest=self.reg(ValueShape::Option(Box::new(element)))?;let updated=self.reg(kind)?;
+    self.op(Op::VecPop{dest,updated,source})?;(updated,Some(dest))
    }
    "vec_remove"=>{
-    let index=self.index_expr(&args[1])?;let dest=self.reg(element);let updated=self.reg(kind);
-    self.op(Op::VecRemove{dest,updated,source,index});(updated,Some(dest))
+    let index=self.index_expr(&args[1])?;let dest=self.reg(element)?;let updated=self.reg(kind)?;
+    self.op(Op::VecRemove{dest,updated,source,index})?;(updated,Some(dest))
    }
    _=>return fail("unknown Vec mutation"),
   };
@@ -782,8 +790,8 @@ impl<'program> Lower<'program>{
   let (updated,result)=match name{
    "str_clear"=>(self.expr(&Expr::String(String::new()),&ValueShape::HeapText)?,None),
    "str_truncate"=>{
-    let length=self.index_expr(&args[1])?;let dest=self.reg(ValueShape::HeapText);
-    self.op(Op::TextTruncate{dest,source,length});(dest,None)
+    let length=self.index_expr(&args[1])?;let dest=self.reg(ValueShape::HeapText)?;
+    self.op(Op::TextTruncate{dest,source,length})?;(dest,None)
    }
    _=>{
     let (start,end)=match name{
@@ -793,7 +801,7 @@ impl<'program> Lower<'program>{
      _=>return fail("unknown String mutation"),
     };
     let result=if name=="str_remove_range"{
-     let dest=self.reg(ValueShape::HeapText);self.op(Op::Slice{dest,source,start,end});Some(dest)
+     let dest=self.reg(ValueShape::HeapText)?;self.op(Op::Slice{dest,source,start,end})?;Some(dest)
     }else{None};
     let replacement=match name{
      "str_push"=>self.expr(&args[1],&ValueShape::HeapText)?,
@@ -802,7 +810,7 @@ impl<'program> Lower<'program>{
      "str_remove_range"=>self.expr(&Expr::String(String::new()),&ValueShape::HeapText)?,
      _=>return fail("unknown String mutation"),
     };
-    let dest=self.reg(ValueShape::HeapText);self.op(Op::TextSplice{dest,source,start,end,replacement});
+    let dest=self.reg(ValueShape::HeapText)?;self.op(Op::TextSplice{dest,source,start,end,replacement})?;
     (dest,result)
    }
   };
@@ -817,30 +825,30 @@ impl<'program> Lower<'program>{
    "map_put"=>{
     let (key_kind,value_kind)=place.kind.map_parts().map_err(|e|Error(e.0))?;
     let key=self.expr(&args[1],key_kind)?;let value=self.expr(&args[2],value_kind)?;
-    let dest=self.reg(place.kind.clone());self.op(Op::MapPut{dest,source,key,value});dest
+    let dest=self.reg(place.kind.clone())?;self.op(Op::MapPut{dest,source,key,value})?;dest
    }
    "binary_push"=>{
     if place.kind!=ValueShape::Binary{return fail("binary_push requires a Binary place");}
-    let value=self.index_expr(&args[1])?;let dest=self.reg(ValueShape::Binary);
-    self.op(Op::BinaryPush{dest,source,value});dest
+    let value=self.index_expr(&args[1])?;let dest=self.reg(ValueShape::Binary)?;
+    self.op(Op::BinaryPush{dest,source,value})?;dest
    }
    "map_remove"=>{
     let (key_kind,value_kind)=place.kind.map_parts().map_err(|e|Error(e.0))?;
     let key=self.expr(&args[1],key_kind)?;
-    let dest=self.reg(ValueShape::Option(Box::new(value_kind.clone())));
-    let updated=self.reg(place.kind.clone());self.op(Op::MapRemove{dest,updated,source,key});
+    let dest=self.reg(ValueShape::Option(Box::new(value_kind.clone())))?;
+    let updated=self.reg(place.kind.clone())?;self.op(Op::MapRemove{dest,updated,source,key})?;
     result=Some(dest);updated
    }
    "map_clear"=>{
     place.kind.map_parts().map_err(|e|Error(e.0))?;
-    let dest=self.reg(place.kind.clone());self.op(Op::MapNew{dest});dest
+    let dest=self.reg(place.kind.clone())?;self.op(Op::MapNew{dest})?;dest
    }
    "binary_clear"|"binary_extend"=>{
     if place.kind!=ValueShape::Binary{return fail("Binary mutation requires a Binary place");}
-    let dest=self.reg(ValueShape::Binary);
-    if name=="binary_clear"{self.op(Op::BinaryNew{dest});}else{
+    let dest=self.reg(ValueShape::Binary)?;
+    if name=="binary_clear"{self.op(Op::BinaryNew{dest})?;}else{
      let right=self.expr(&args[1],&ValueShape::Binary)?;
-     self.op(Op::BinaryConcat{dest,left:source,right});
+     self.op(Op::BinaryConcat{dest,left:source,right})?;
     }
     dest
    }
@@ -853,10 +861,15 @@ impl<'program> Lower<'program>{
    fields:vec![("key".into(),key),("value".into(),value)]}))
  }
  fn comprehension_scope(&self,qualifiers:&[Qualifier])->Result<Lower<'_>>{
-  let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,kinds:self.kinds.clone(),
-   parameters:Vec::new(),blocks:Vec::new(),current:Block(0),locals:self.locals.clone(),
+  let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,kinds:Vec::with_capacity(self.locals.len()),
+   parameters:Vec::new(),op_count:0,blocks:Vec::new(),current:Block(0),locals:HashMap::with_capacity(self.locals.len()),
    loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new(),
    locations:Vec::new(),const_tables:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
+  // Inference needs only live bindings, not every temporary SSA register.
+  for (name,reg) in &self.locals{
+   let local=scope.reg(self.kind(*reg)?.clone())?;
+   scope.locals.insert(name.clone(),local);
+  }
   for qualifier in qualifiers{
    let bindings=match qualifier{
     Qualifier::Filter(expr)=>{
@@ -881,7 +894,7 @@ impl<'program> Lower<'program>{
    for (name,kind) in bindings{
     if name=="_"{continue;}
     if scope.locals.contains_key(name){return fail("comprehension binding shadows an existing local");}
-    let reg=scope.reg(kind);scope.locals.insert(name.clone(),reg);
+    let reg=scope.reg(kind)?;scope.locals.insert(name.clone(),reg);
    }
   }
   Ok(scope)
@@ -920,7 +933,7 @@ impl<'program> Lower<'program>{
     Qualifier::Filter(condition)=>Statement::If{condition:condition.clone(),then_body:body,else_body:Vec::new()},
    }];
   }
-  let initial=self.reg(expected.clone());
+  let initial=self.reg(expected.clone())?;
   match expected{
    ValueShape::Vector(_)=>{
     let capacity=match qualifiers{
@@ -933,10 +946,10 @@ impl<'program> Lower<'program>{
      }
      _=>self.expr(&Expr::Integer(0),&ValueShape::U64)?,
     };
-    self.op(Op::VecNew{dest:initial,capacity});
+    self.op(Op::VecNew{dest:initial,capacity})?;
    }
-   ValueShape::Map(_)=>self.op(Op::MapNew{dest:initial}),
-   ValueShape::Binary=>self.op(Op::BinaryNew{dest:initial}),
+   ValueShape::Map(_)=>self.op(Op::MapNew{dest:initial})?,
+   ValueShape::Binary=>self.op(Op::BinaryNew{dest:initial})?,
    _=>return fail("invalid comprehension accumulator type"),
   }
   self.locals.insert(accumulator.clone(),initial);
@@ -1006,13 +1019,13 @@ impl<'program> Lower<'program>{
   if let ValueShape::Wide(kind)=expected{
    if ucellc_parser::wide::is_literal(expr){
     let value=ucellc_parser::wide::literal(*kind,expr).ok_or_else(||Error(format!("integer literal does not fit {}",kind.name())))?;
-    let dest=self.reg(expected.clone());self.op(Op::Const{dest,value:Value::Wide(value)});return Ok(dest);
+    let dest=self.reg(expected.clone())?;self.op(Op::Const{dest,value:Value::Wide(value)})?;return Ok(dest);
    }
   }
   if let ValueShape::Narrow(kind)=expected{
    if let Some(number)=integer_literal(expr){
     let value=narrow_literal(*kind,number).ok_or_else(||Error(format!("{number} does not fit {}",kind.name())))?;
-    let dest=self.reg(expected.clone());self.op(Op::Const{dest,value});return Ok(dest);
+    let dest=self.reg(expected.clone())?;self.op(Op::Const{dest,value})?;return Ok(dest);
    }
   }
   match expr{
@@ -1029,34 +1042,34 @@ impl<'program> Lower<'program>{
    }
    Expr::Group(inner)=>self.expr(inner,expected),
    Expr::Atom(name) if *expected==ValueShape::Atom=>{
-    let dest=self.reg(ValueShape::Atom);self.op(Op::Const{dest,value:Value::Atom(name.as_str().into())});Ok(dest)
+    let dest=self.reg(ValueShape::Atom)?;self.op(Op::Const{dest,value:Value::Atom(name.as_str().into())})?;Ok(dest)
    }
    Expr::String(value) if matches!(expected,ValueShape::Text|ValueShape::HeapText)=>{
     expected.validate_value(&Value::Text(value.clone())).map_err(|e|Error(e.0))?;
-    let dest=self.reg(expected.clone());self.op(Op::Const{dest,value:Value::Text(value.clone())});Ok(dest)
+    let dest=self.reg(expected.clone())?;self.op(Op::Const{dest,value:Value::Text(value.clone())})?;Ok(dest)
    }
    Expr::Array(elements)=>{
     let ValueShape::Array(child,count)=expected else{return fail("array literal requires an array type");};
     if elements.len()!=*count{return fail("array literal length differs from declared type");}
     expected.layout().map_err(|e|Error(e.0))?;
     let elements=elements.iter().map(|expr|self.expr(expr,child)).collect::<Result<Vec<_>>>()?;
-    let dest=self.reg(expected.clone());self.op(Op::Array{dest,elements});Ok(dest)
+    let dest=self.reg(expected.clone())?;self.op(Op::Array{dest,elements})?;Ok(dest)
    }
    Expr::MapLiteral(pairs)=>{
     let (key_kind,value_kind)=expected.map_parts().map_err(|e|Error(e.0))?;
-    let mut source=self.reg(expected.clone());self.op(Op::MapNew{dest:source});
+    let mut source=self.reg(expected.clone())?;self.op(Op::MapNew{dest:source})?;
     for (key,value) in pairs{
      let key=self.expr(key,key_kind)?;let value=self.expr(value,value_kind)?;
-     let dest=self.reg(expected.clone());self.op(Op::MapPut{dest,source,key,value});source=dest;
+     let dest=self.reg(expected.clone())?;self.op(Op::MapPut{dest,source,key,value})?;source=dest;
     }
     Ok(source)
    }
    Expr::BinaryLiteral(values)=>{
     if *expected!=ValueShape::Binary{return fail("binary literal requires Binary type");}
-    let mut source=self.reg(ValueShape::Binary);self.op(Op::BinaryNew{dest:source});
+    let mut source=self.reg(ValueShape::Binary)?;self.op(Op::BinaryNew{dest:source})?;
     for value in values{
-     let value=self.index_expr(value)?;let dest=self.reg(ValueShape::Binary);
-     self.op(Op::BinaryPush{dest,source,value});source=dest;
+     let value=self.index_expr(value)?;let dest=self.reg(ValueShape::Binary)?;
+     self.op(Op::BinaryPush{dest,source,value})?;source=dest;
     }
     Ok(source)
    }
@@ -1066,7 +1079,7 @@ impl<'program> Lower<'program>{
     let child=parent.sequence_element().map_err(|e|Error(e.0))?.clone();
     if &child!=expected{return fail("sequence index has wrong result type");}
     let source=self.expr(base,&parent)?;let index=self.index_expr(index)?;
-    let dest=self.reg(child);self.op(Op::Index{dest,source,index});Ok(dest)
+    let dest=self.reg(child)?;self.op(Op::Index{dest,source,index})?;Ok(dest)
    }
    Expr::Slice{base,start,end}=>self.slicing(base,start.as_deref(),end.as_deref(),expected),
    Expr::Record{name,fields}=>{
@@ -1086,16 +1099,16 @@ impl<'program> Lower<'program>{
     }
     let fields=values.into_iter().collect::<Option<Vec<_>>>()
      .ok_or_else(||Error("record literal is missing a field".into()))?;
-    let dest=self.reg(expected.clone());
-    self.op(Op::Record{dest,fields});Ok(dest)
+    let dest=self.reg(expected.clone())?;
+    self.op(Op::Record{dest,fields})?;Ok(dest)
    }
    Expr::Field{base,name}=>{
     let parent=self.infer(base)?;
     let (index,child)=Self::field(&parent,name)?;
     if &child!=expected{return fail("struct field has wrong expected type");}
     let source=self.expr(base,&parent)?;
-    let dest=self.reg(child);
-    self.op(Op::Field{dest,source,index});Ok(dest)
+    let dest=self.reg(child)?;
+    self.op(Op::Field{dest,source,index})?;Ok(dest)
    }
    Expr::Unary{operator,operand}=>{
     if operator=="try"{return self.try_value(operand,expected);}
@@ -1109,8 +1122,8 @@ impl<'program> Lower<'program>{
      _=>return fail("invalid nested unary operation or expected type"),
     };
     let value=self.expr(operand,expected)?;
-    let dest=self.reg(expected.clone());
-    self.op(Op::Unary{dest,op,value});
+    let dest=self.reg(expected.clone())?;
+    self.op(Op::Unary{dest,op,value})?;
     Ok(dest)
    }
    Expr::Binary{operator,left,right} if operator=="&&"||operator=="||"=>{
@@ -1121,23 +1134,23 @@ impl<'program> Lower<'program>{
     // LHS effects occur on both paths; RHS Vec mutations occur only on
     // the evaluation path. Snapshot the environment after the LHS.
     let outer=self.locals.clone();
-    let evaluate=self.block();let skip=self.block();
+    let evaluate=self.block()?;let skip=self.block()?;
     let (yes,no)=if operator=="&&"{(evaluate,skip)}else{(skip,evaluate)};
     self.exit(Exit::Branch{condition:lhs,yes,no})?;
     self.current=skip;
-    let skipped=self.reg(ValueShape::Bool);
-    self.op(Op::Const{dest:skipped,value:Value::Bool(operator=="||")});
+    let skipped=self.reg(ValueShape::Bool)?;
+    self.op(Op::Const{dest:skipped,value:Value::Bool(operator=="||")})?;
     let skip_end=self.current;
     self.current=evaluate;self.locals=outer.clone();
     let rhs=self.expr(right,&ValueShape::Bool)?;
     let eval_end=self.current;
     let eval_locals=self.locals.clone();
-    let join=self.block();
+    let join=self.block()?;
     self.current=skip_end;self.exit(Exit::Jump(join))?;
     self.current=eval_end;self.exit(Exit::Jump(join))?;
     self.current=join;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Phi{dest,sources:vec![(skip_end,skipped),(eval_end,rhs)]});
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Phi{dest,sources:vec![(skip_end,skipped),(eval_end,rhs)]})?;
     self.locals=outer.clone();
     let mut names=outer.keys().cloned().collect::<Vec<_>>();names.sort();
     for name in names{
@@ -1148,8 +1161,8 @@ impl<'program> Lower<'program>{
      let chosen=if skipped==evaluated{skipped}else{
       let kind=self.kind(skipped)?.clone();
       if self.kind(evaluated)?!=&kind{return fail("short-circuit join has incompatible local types");}
-      let joined=self.reg(kind);
-      self.op(Op::Phi{dest:joined,sources:vec![(skip_end,skipped),(eval_end,evaluated)]});
+      let joined=self.reg(kind)?;
+      self.op(Op::Phi{dest:joined,sources:vec![(skip_end,skipped),(eval_end,evaluated)]})?;
       joined
      };
      self.locals.insert(name,chosen);
@@ -1159,7 +1172,7 @@ impl<'program> Lower<'program>{
    Expr::Binary{operator,left,right}=>{
     if operator=="+" && matches!(expected,ValueShape::Text|ValueShape::HeapText){
      let left=self.expr(left,expected)?;let right=self.expr(right,expected)?;
-     let dest=self.reg(expected.clone());self.op(Op::TextConcat{dest,left,right});return Ok(dest);
+     let dest=self.reg(expected.clone())?;self.op(Op::TextConcat{dest,left,right})?;return Ok(dest);
     }
     let (opcode,operand_kind)=match operator.as_str(){
      "band"|"bor"|"bxor"|"bsl"|"bsr"=>{
@@ -1187,8 +1200,8 @@ impl<'program> Lower<'program>{
         if lk!=rk{
          let _=self.expr(left,lk)?;
          let _=self.expr(right,rk)?;
-         let dest=self.reg(expected.clone());
-         self.op(Op::Const{dest,value:Value::Bool(operator=="=/=")});
+         let dest=self.reg(expected.clone())?;
+         self.op(Op::Const{dest,value:Value::Bool(operator=="=/=")})?;
          return Ok(dest);
         }
        }
@@ -1212,40 +1225,40 @@ impl<'program> Lower<'program>{
     };
     let lhs=self.expr(left,&operand_kind)?;
     let rhs=self.expr(right,&operand_kind)?;
-    let dest=self.reg(expected.clone());
+    let dest=self.reg(expected.clone())?;
     if matches!(operator.as_str(),"=="|"=:="){
-     self.op(Op::Equal{dest,left:lhs,right:rhs});
+     self.op(Op::Equal{dest,left:lhs,right:rhs})?;
     }else{
-     self.op(Op::Binary{dest,op:opcode,left:lhs,right:rhs});
+     self.op(Op::Binary{dest,op:opcode,left:lhs,right:rhs})?;
     }
     Ok(dest)
    }
    Expr::Float(text)=>{
     let ValueShape::Float(width)=expected else{return fail("floating-point literal requires f32 or f64");};
     let value=width.parse_literal(text).ok_or_else(||Error(format!("floating-point literal does not fit {}",width.name())))?;
-    let dest=self.reg(expected.clone());self.op(Op::Const{dest,value:Value::Float(value)});Ok(dest)
+    let dest=self.reg(expected.clone())?;self.op(Op::Const{dest,value:Value::Float(value)})?;Ok(dest)
    }
    Expr::Char(value) if *expected==ValueShape::Char=>{
-    let dest=self.reg(ValueShape::Char);self.op(Op::Const{dest,value:Value::Char(*value)});Ok(dest)
+    let dest=self.reg(ValueShape::Char)?;self.op(Op::Const{dest,value:Value::Char(*value)})?;Ok(dest)
    }
    Expr::Integer(n)=>match expected{
     ValueShape::I64=>{
-     let dest=self.reg(expected.clone());
-     self.op(Op::Const{dest,value:Value::I64(*n)});Ok(dest)
+     let dest=self.reg(expected.clone())?;
+     self.op(Op::Const{dest,value:Value::I64(*n)})?;Ok(dest)
     }
     ValueShape::U64 if *n>=0=>{
-     let dest=self.reg(expected.clone());
-     self.op(Op::Const{dest,value:Value::U64(*n as u64)});Ok(dest)
+     let dest=self.reg(expected.clone())?;
+     self.op(Op::Const{dest,value:Value::U64(*n as u64)})?;Ok(dest)
     }
     _=>fail("integer literal does not match expected nested type"),
    },
    Expr::UnsignedInteger(n) if *expected==ValueShape::U64=>{
-    let dest=self.reg(expected.clone());
-    self.op(Op::Const{dest,value:Value::U64(*n)});Ok(dest)
+    let dest=self.reg(expected.clone())?;
+    self.op(Op::Const{dest,value:Value::U64(*n)})?;Ok(dest)
    }
    Expr::Boolean(v) if *expected==ValueShape::Bool=>{
-    let dest=self.reg(expected.clone());
-    self.op(Op::Const{dest,value:Value::Bool(*v)});Ok(dest)
+    let dest=self.reg(expected.clone())?;
+    self.op(Op::Const{dest,value:Value::Bool(*v)})?;Ok(dest)
    }
    Expr::Variable(name) if name=="None"||name.contains("::")=>{
     // Nullary constructors have the same contextual type with or
@@ -1254,8 +1267,8 @@ impl<'program> Lower<'program>{
     if slot(expected,which)?.is_some(){
      return fail("payload-bearing enum constructor requires an argument");
     }
-    let dest=self.reg(expected.clone());
-    self.op(Op::Make{dest,variant:which,payload:None});
+    let dest=self.reg(expected.clone())?;
+    self.op(Op::Make{dest,variant:which,payload:None})?;
     Ok(dest)
    }
    Expr::Variable(name)=>{
@@ -1279,21 +1292,21 @@ impl<'program> Lower<'program>{
        let kind=self.infer(arg)?;
        lowered.push(self.expr(arg,&kind)?);
       }
-      let dest=self.reg(expected.clone());
+      let dest=self.reg(expected.clone())?;
       let callee=format!("__ucell_nif__{mod_name}__{func_name}");
-      self.op(Op::Call{dest,name:callee,args:lowered});
+      self.op(Op::Call{dest,name:callee,args:lowered})?;
       return Ok(dest);
      }
      (MATCH_INDEXED_ITEM|MATCH_INDEXED_TAIL,[value,position])=>{
       let kind=self.infer(value)?;
       let source=self.expr(value,&kind)?;
       let start=self.index_expr(position)?;
-      let dest=self.reg(expected.clone());
+      let dest=self.reg(expected.clone())?;
       if name==MATCH_INDEXED_ITEM{
-       self.op(Op::Index{dest,source,index:start});
+       self.op(Op::Index{dest,source,index:start})?;
       }else{
        let end=self.length(source)?;
-       self.op(Op::Slice{dest,source,start,end});
+       self.op(Op::Slice{dest,source,start,end})?;
       }
       return Ok(dest);
      }
@@ -1303,15 +1316,15 @@ impl<'program> Lower<'program>{
       let kind=self.infer(argument)?;
       let variant=payload_variant(&kind,name)?;
       let source=self.expr(argument,&kind)?;
-      let dest=self.reg(expected.clone());
-      self.op(Op::Extract{dest,source,variant});
+      let dest=self.reg(expected.clone())?;
+      self.op(Op::Extract{dest,source,variant})?;
       return Ok(dest);
      }
      ("map_new",[])=>{
-      expected.map_parts().map_err(|e|Error(e.0))?;let dest=self.reg(expected.clone());self.op(Op::MapNew{dest});return Ok(dest);
+      expected.map_parts().map_err(|e|Error(e.0))?;let dest=self.reg(expected.clone())?;self.op(Op::MapNew{dest})?;return Ok(dest);
      }
      ("binary_new",[]) if *expected==ValueShape::Binary=>{
-      let dest=self.reg(ValueShape::Binary);self.op(Op::BinaryNew{dest});return Ok(dest);
+      let dest=self.reg(ValueShape::Binary)?;self.op(Op::BinaryNew{dest})?;return Ok(dest);
      }
      ("map_remove",_)=>{
       let result=self.collection_mutation(name,arguments)?.ok_or_else(||Error("map_remove result missing".into()))?;
@@ -1321,17 +1334,17 @@ impl<'program> Lower<'program>{
      ("map_is_empty",[value]) if *expected==ValueShape::Bool=>{
       let shape=self.infer(value)?;shape.map_parts().map_err(|e|Error(e.0))?;
       let source=self.expr(value,&shape)?;let length=self.length(source)?;
-      let zero=self.expr(&Expr::Integer(0),&ValueShape::U64)?;let dest=self.reg(ValueShape::Bool);
-      self.op(Op::Equal{dest,left:length,right:zero});return Ok(dest);
+      let zero=self.expr(&Expr::Integer(0),&ValueShape::U64)?;let dest=self.reg(ValueShape::Bool)?;
+      self.op(Op::Equal{dest,left:length,right:zero})?;return Ok(dest);
      }
      ("binary_concat",[left,right]) if *expected==ValueShape::Binary=>{
       let left=self.expr(left,&ValueShape::Binary)?;let right=self.expr(right,&ValueShape::Binary)?;
-      let dest=self.reg(ValueShape::Binary);self.op(Op::BinaryConcat{dest,left,right});return Ok(dest);
+      let dest=self.reg(ValueShape::Binary)?;self.op(Op::BinaryConcat{dest,left,right})?;return Ok(dest);
      }
      ("binary_slice",[value,start,end]) if *expected==ValueShape::Binary=>{
       let source=self.expr(value,&ValueShape::Binary)?;
-      let start=self.index_expr(start)?;let end=self.index_expr(end)?;let dest=self.reg(ValueShape::Binary);
-      self.op(Op::Slice{dest,source,start,end});return Ok(dest);
+      let start=self.index_expr(start)?;let end=self.index_expr(end)?;let dest=self.reg(ValueShape::Binary)?;
+      self.op(Op::Slice{dest,source,start,end})?;return Ok(dest);
      }
      ("map_get"|"map_has",[value,key])=>{
       let source_kind=self.infer(value)?;let (key_kind,value_kind)=source_kind.map_parts().map_err(|e|Error(e.0))?;
@@ -1339,20 +1352,20 @@ impl<'program> Lower<'program>{
       let result=if name=="map_has"{ValueShape::Bool}else{option.clone()};
       if &result!=expected{return fail("Map query has wrong result type");}
       let source=self.expr(value,&source_kind)?;let key=self.expr(key,key_kind)?;
-      let dest=self.reg(option);self.op(Op::MapGet{dest,source,key});
+      let dest=self.reg(option)?;self.op(Op::MapGet{dest,source,key})?;
       if name=="map_get"{return Ok(dest);}
-      let found=self.reg(ValueShape::Bool);self.op(Op::Test{dest:found,source:dest,variant:SumVariant::Some});return Ok(found);
+      let found=self.reg(ValueShape::Bool)?;self.op(Op::Test{dest:found,source:dest,variant:SumVariant::Some})?;return Ok(found);
      }
      ("map_put"|"map_clear"|"binary_push"|"binary_extend"|"binary_clear",_)=>return fail("void collection mutation cannot be used as a value"),
      ("clone",[value])=>{
-      let source=self.expr(value,expected)?;let dest=self.reg(expected.clone());
-      self.op(Op::Clone{dest,source});return Ok(dest);
+      let source=self.expr(value,expected)?;let dest=self.reg(expected.clone())?;
+      self.op(Op::Clone{dest,source})?;return Ok(dest);
      }
      ("vec_new",[])|("vec_with_capacity",[_])=>{
       vector_element(expected)?;
       let capacity=if arguments.is_empty(){self.expr(&Expr::Integer(0),&ValueShape::U64)?}
        else{self.index_expr(&arguments[0])?};
-      let dest=self.reg(expected.clone());self.op(Op::VecNew{dest,capacity});return Ok(dest);
+      let dest=self.reg(expected.clone())?;self.op(Op::VecNew{dest,capacity})?;return Ok(dest);
      }
      ("vec_from",[value])=>{
       let source_kind=self.infer(value)?;
@@ -1363,23 +1376,23 @@ impl<'program> Lower<'program>{
       if source_kind.sequence_element().map_err(|e|Error(e.0))?!=element{
        return fail("vec_from element type differs from the expected Vec type");
       }
-      let source=self.expr(value,&source_kind)?;let dest=self.reg(expected.clone());
-      self.op(Op::VecFrom{dest,source});return Ok(dest);
+      let source=self.expr(value,&source_kind)?;let dest=self.reg(expected.clone())?;
+      self.op(Op::VecFrom{dest,source})?;return Ok(dest);
      }
      ("vec_clone",[value])=>{
       vector_element(expected)?;let source=self.expr(value,expected)?;
-      let dest=self.reg(expected.clone());self.op(Op::VecClone{dest,source});return Ok(dest);
+      let dest=self.reg(expected.clone())?;self.op(Op::VecClone{dest,source})?;return Ok(dest);
      }
      ("vec_capacity",[value]) if *expected==ValueShape::U64=>{
       let source_kind=self.infer(value)?;vector_element(&source_kind)?;
-      let source=self.expr(value,&source_kind)?;let dest=self.reg(ValueShape::U64);
-      self.op(Op::Capacity{dest,source});return Ok(dest);
+      let source=self.expr(value,&source_kind)?;let dest=self.reg(ValueShape::U64)?;
+      self.op(Op::Capacity{dest,source})?;return Ok(dest);
      }
      ("vec_is_empty",[value]) if *expected==ValueShape::Bool=>{
       let kind=self.infer(value)?;vector_element(&kind)?;
       let source=self.expr(value,&kind)?;let length=self.length(source)?;
       let zero=self.expr(&Expr::Integer(0),&ValueShape::U64)?;
-      let dest=self.reg(ValueShape::Bool);self.op(Op::Equal{dest,left:length,right:zero});return Ok(dest);
+      let dest=self.reg(ValueShape::Bool)?;self.op(Op::Equal{dest,left:length,right:zero})?;return Ok(dest);
      }
      ("vec_pop"|"vec_remove",_)=>{
       let actual=self.infer(expr)?;
@@ -1404,12 +1417,12 @@ impl<'program> Lower<'program>{
       let result=if query==TextQuery::Find{ValueShape::Option(Box::new(ValueShape::U64))}else{ValueShape::Bool};
       if &result!=expected{return fail("String query has wrong result type");}
       let source=self.expr(value,&ValueShape::HeapText)?;let needle=self.expr(needle,&ValueShape::HeapText)?;
-      let dest=self.reg(result);self.op(Op::TextQuery{dest,source,needle,query});return Ok(dest);
+      let dest=self.reg(result)?;self.op(Op::TextQuery{dest,source,needle,query})?;return Ok(dest);
      }
      ("str_is_empty",[value]) if *expected==ValueShape::Bool=>{
       let source=self.expr(value,&ValueShape::HeapText)?;let length=self.length(source)?;
       let zero=self.expr(&Expr::Integer(0),&ValueShape::U64)?;
-      let dest=self.reg(ValueShape::Bool);self.op(Op::Equal{dest,left:length,right:zero});return Ok(dest);
+      let dest=self.reg(ValueShape::Bool)?;self.op(Op::Equal{dest,left:length,right:zero})?;return Ok(dest);
      }
      ("len"|"str_len",[value]) if *expected==ValueShape::U64=>{
       if name=="len"{
@@ -1427,15 +1440,15 @@ impl<'program> Lower<'program>{
       let text=self.infer(left)?;
       if !matches!(text,ValueShape::Text|ValueShape::HeapText){return fail("str_eq requires String inputs");}
       let left=self.expr(left,&text)?;let right=self.expr(right,&text)?;
-      let dest=self.reg(ValueShape::Bool);self.op(Op::Equal{dest,left,right});return Ok(dest);
+      let dest=self.reg(ValueShape::Bool)?;self.op(Op::Equal{dest,left,right})?;return Ok(dest);
      }
      ("str_concat",[left,right]) if matches!(expected,ValueShape::Text|ValueShape::HeapText)=>{
       let left=self.expr(left,expected)?;let right=self.expr(right,expected)?;
-      let dest=self.reg(expected.clone());self.op(Op::TextConcat{dest,left,right});return Ok(dest);
+      let dest=self.reg(expected.clone())?;self.op(Op::TextConcat{dest,left,right})?;return Ok(dest);
      }
      ("str_clone",[value]) if matches!(expected,ValueShape::Text|ValueShape::HeapText)=>{
-      let source=self.expr(value,expected)?;let dest=self.reg(expected.clone());
-      self.op(Op::TextClone{dest,source});return Ok(dest);
+      let source=self.expr(value,expected)?;let dest=self.reg(expected.clone())?;
+      self.op(Op::TextClone{dest,source})?;return Ok(dest);
      }
      ("str_slice",[source,start,end])=>return self.slicing(source,Some(start),Some(end),expected),
      _=>{}
@@ -1451,8 +1464,8 @@ impl<'program> Lower<'program>{
       (None,[])=>None,
       _=>return fail("invalid nested native constructor"),
      };
-     let dest=self.reg(expected.clone());
-     self.op(Op::Make{dest,variant:which,payload});
+     let dest=self.reg(expected.clone())?;
+     self.op(Op::Make{dest,variant:which,payload})?;
      return Ok(dest);
     }
     let sig=self.all.get(name).ok_or_else(||
@@ -1467,8 +1480,8 @@ impl<'program> Lower<'program>{
     let args=arguments.iter().zip(&sig.parameters).map(|(e,k)|
      self.expr(e,k)
     ).collect::<Result<Vec<_>>>()?;
-    let dest=self.reg(result);
-    self.op(Op::Call{dest,name:name.clone(),args});
+    let dest=self.reg(result)?;
+    self.op(Op::Call{dest,name:name.clone(),args})?;
     Ok(dest)
    }
    _=>fail("unsupported dynamic nested expression in this native profile"),
@@ -1510,14 +1523,14 @@ impl<'program> Lower<'program>{
      if let Pattern::Variant{name,binding:Some(binding)}=&arm.pattern{
       if binding!="_"{
        let child=slot(&source,variant(&source,name)?)?.ok_or_else(||Error("case pattern has no payload".into()))?;
-       let reg=scope.reg(child);
+       let reg=scope.reg(child)?;
        scope.locals.insert(binding.clone(),reg);
       }
      }
      for statement in prefix{
       if let Statement::Let{name,ty,value}=statement{
        let kind=match ty{Some(ty)=>shape(ty,self.defs)?,None=>scope.infer(value)?};
-       let reg=scope.reg(kind);
+       let reg=scope.reg(kind)?;
        scope.locals.insert(name.clone(),reg);
       }
      }
@@ -1713,32 +1726,32 @@ impl<'program> Lower<'program>{
    Pattern::Wildcard=>Ok(None),
    Pattern::Atom(name) if source_kind==ValueShape::Atom=>{
     let probe=self.expr(&Expr::Atom(name.clone()),&source_kind)?;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest,left:source,right:probe});Ok(Some(dest))
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest,left:source,right:probe})?;Ok(Some(dest))
    }
    Pattern::Variant{name,..}=>{
     let which=variant(&source_kind,name)?;
     slot(&source_kind,which)?;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Test{dest,source,variant:which});
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Test{dest,source,variant:which})?;
     Ok(Some(dest))
    }
    Pattern::Bool(v) if source_kind==ValueShape::Bool=>{
     let probe=self.expr(&Expr::Boolean(*v),&source_kind)?;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest,left:source,right:probe});Ok(Some(dest))
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest,left:source,right:probe})?;Ok(Some(dest))
    }
    Pattern::Integer(n) if source_kind==ValueShape::I64||
       (source_kind==ValueShape::U64&&*n>=0)||
       matches!(source_kind,ValueShape::Narrow(kind) if kind.contains(i128::from(*n)))=>{
     let probe=self.expr(&Expr::Integer(*n),&source_kind)?;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest,left:source,right:probe});Ok(Some(dest))
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest,left:source,right:probe})?;Ok(Some(dest))
    }
    Pattern::UnsignedInteger(n) if source_kind==ValueShape::U64=>{
     let probe=self.expr(&Expr::UnsignedInteger(*n),&source_kind)?;
-    let dest=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest,left:source,right:probe});Ok(Some(dest))
+    let dest=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest,left:source,right:probe})?;Ok(Some(dest))
    }
    _=>fail("nested match pattern incompatible with scrutinee type"),
   }
@@ -1843,21 +1856,21 @@ impl<'program> Lower<'program>{
    }
    [(key,target)]=>{
     let probe=self.int_key_probe(*key,source_kind)?;
-    let eq=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest:eq,left:source,right:probe});
+    let eq=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest:eq,left:source,right:probe})?;
     self.exit(Exit::Branch{condition:eq,yes:*target,no:default_block})?;
     Ok(())
    }
    [(k0,t0),(k1,t1)]=>{
     let p0=self.int_key_probe(*k0,source_kind)?;
-    let eq0=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest:eq0,left:source,right:p0});
-    let check1=self.block();
+    let eq0=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest:eq0,left:source,right:p0})?;
+    let check1=self.block()?;
     self.exit(Exit::Branch{condition:eq0,yes:*t0,no:check1})?;
     self.current=check1;
     let p1=self.int_key_probe(*k1,source_kind)?;
-    let eq1=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest:eq1,left:source,right:p1});
+    let eq1=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest:eq1,left:source,right:p1})?;
     self.exit(Exit::Branch{condition:eq1,yes:*t1,no:default_block})?;
     Ok(())
    }
@@ -1865,16 +1878,16 @@ impl<'program> Lower<'program>{
     let mid=entries.len()/2;
     let (pivot_key,pivot_target)=entries[mid];
     let probe=self.int_key_probe(pivot_key,source_kind)?;
-    let is_lt=self.reg(ValueShape::Bool);
-    self.op(Op::Binary{dest:is_lt,op:Binary::Less,left:source,right:probe});
-    let left_block=self.block();
-    let ge_block=self.block();
+    let is_lt=self.reg(ValueShape::Bool)?;
+    self.op(Op::Binary{dest:is_lt,op:Binary::Less,left:source,right:probe})?;
+    let left_block=self.block()?;
+    let ge_block=self.block()?;
     self.exit(Exit::Branch{condition:is_lt,yes:left_block,no:ge_block})?;
 
     self.current=ge_block;
-    let is_eq=self.reg(ValueShape::Bool);
-    self.op(Op::Equal{dest:is_eq,left:source,right:probe});
-    let right_block=self.block();
+    let is_eq=self.reg(ValueShape::Bool)?;
+    self.op(Op::Equal{dest:is_eq,left:source,right:probe})?;
+    let right_block=self.block()?;
     self.exit(Exit::Branch{condition:is_eq,yes:pivot_target,no:right_block})?;
 
     self.current=left_block;
@@ -2010,8 +2023,8 @@ impl<'program> Lower<'program>{
     };
     let (callee,table)=crate::const_table::register(table);
     self.const_tables.push((callee.clone(),table));
-    let dest=self.reg(expected);
-    self.op(Op::Call{dest,name:callee,args:vec![source]});
+    let dest=self.reg(expected)?;
+    self.op(Op::Call{dest,name:callee,args:vec![source]})?;
     if all_return {
      self.ret(Some(dest))?;
      return Ok(None);
@@ -2023,12 +2036,12 @@ impl<'program> Lower<'program>{
    && int_arm_count>=8
    && int_arm_count + usize::from(wildcard) == arms.len();
   if use_int_bst{
-   let default_block=self.block();
+   let default_block=self.block()?;
    let mut sorted=Vec::with_capacity(int_arm_count);
    let mut arm_blocks=Vec::with_capacity(arms.len());
    for arm in arms{
     if let Some(key)=Self::int_pattern_key(&arm.pattern){
-     let b=self.block();
+     let b=self.block()?;
      sorted.push((key,b));
      arm_blocks.push((arm,b));
     }else{
@@ -2052,7 +2065,7 @@ impl<'program> Lower<'program>{
    }
   }else{
   for arm in arms{
-   let body_block=self.block();
+   let body_block=self.block()?;
    let alternative=match &arm.pattern{
     Pattern::Wildcard=>{
      self.exit(Exit::Jump(body_block))?;None
@@ -2060,7 +2073,7 @@ impl<'program> Lower<'program>{
     _=>{
      let cond=self.match_condition(source,&arm.pattern)?
       .ok_or_else(||Error("missing nested pattern condition".into()))?;
-     let next=self.block();
+     let next=self.block()?;
      self.exit(Exit::Branch{condition:cond,yes:body_block,no:next})?;
      Some(next)
     }
@@ -2073,8 +2086,8 @@ impl<'program> Lower<'program>{
     let inner=slot(&source_kind,which)?.ok_or_else(||
      Error("nested variant has no bindable payload".into())
     )?;
-    let dest=self.reg(inner);
-    self.op(Op::Extract{dest,source,variant:which});
+    let dest=self.reg(inner)?;
+    self.op(Op::Extract{dest,source,variant:which})?;
     if self.locals.insert(binding.clone(),dest).is_some(){
      return fail("nested match binding shadows an existing local");
     }
@@ -2094,7 +2107,7 @@ impl<'program> Lower<'program>{
   }
   self.locals=original.clone();
   if !live.is_empty(){
-   let join=self.block();
+   let join=self.block()?;
    for (tail,_) in &live{
     self.current= *tail;self.exit(Exit::Jump(join))?;
    }
@@ -2111,7 +2124,7 @@ impl<'program> Lower<'program>{
      if sources.iter().any(|(_,value)|self.kind(*value).ok()!=Some(&kind)){
       return fail("nested match join has incompatible local types");
      }
-     let dest=self.reg(kind);self.op(Op::Phi{dest,sources});dest
+     let dest=self.reg(kind)?;self.op(Op::Phi{dest,sources})?;dest
     };
     self.locals.insert(name,value);
    }
@@ -2122,8 +2135,8 @@ impl<'program> Lower<'program>{
     return fail("case branches must produce compatible values");
    }
    if results.len()==1{return Ok(Some(first));}
-   let dest=self.reg(kind);
-   self.op(Op::Phi{dest,sources:results});
+   let dest=self.reg(kind)?;
+   self.op(Op::Phi{dest,sources:results})?;
    return Ok(Some(dest));
   }
   Ok(None)
@@ -2131,7 +2144,7 @@ impl<'program> Lower<'program>{
  fn if_statement(&mut self,condition:&Expr,yes:&[Statement],no:&[Statement],tail:bool)
   ->Result<()>{
   let condition=self.expr(condition,&ValueShape::Bool)?;
-  let y=self.block();let n=self.block();
+  let y=self.block()?;let n=self.block()?;
   self.exit(Exit::Branch{condition,yes:y,no:n})?;
   let outer=self.locals.clone();
   self.current=y;self.locals=outer.clone();
@@ -2146,7 +2159,7 @@ impl<'program> Lower<'program>{
   let no_locals=self.locals.clone();
   self.locals=outer.clone();
   if yes_open||no_open{
-   let join=self.block();
+   let join=self.block()?;
    if yes_open{self.current=end_yes;self.exit(Exit::Jump(join))?;}
    if no_open{self.current=end_no;self.exit(Exit::Jump(join))?;}
    self.current=join;
@@ -2167,8 +2180,8 @@ impl<'program> Lower<'program>{
       if self.kind(right)?!=&ty{
        return fail("nested SSA join has incompatible local types");
       }
-      let dest=self.reg(ty);
-      self.op(Op::Phi{dest,sources:vec![(end_yes,left),(end_no,right)]});
+      let dest=self.reg(ty)?;
+      self.op(Op::Phi{dest,sources:vec![(end_yes,left),(end_no,right)]})?;
       dest
      }
      (false,false)=>unreachable!(),
@@ -2217,7 +2230,7 @@ impl<'program> Lower<'program>{
  fn while_statement(&mut self,condition:&Expr,body:&[Statement])->Result<()>{
   let preheader=self.current;
   let outer=self.locals.clone();
-  let header=self.block();
+  let header=self.block()?;
   self.exit(Exit::Jump(header))?;
   self.current=header;
   let mut names=outer.keys().cloned().collect::<Vec<_>>();
@@ -2227,14 +2240,14 @@ impl<'program> Lower<'program>{
   for name in &names{
    let prior=outer[name];
    if self.kind(prior)?.is_copy_value()&&writes.as_ref().is_some_and(|set|!set.contains(name)){continue;}
-   let dest=self.reg(self.kind(prior)?.clone());
-   self.op(Op::Phi{dest,sources:vec![(preheader,prior)]});
+   let dest=self.reg(self.kind(prior)?.clone())?;
+   self.op(Op::Phi{dest,sources:vec![(preheader,prior)]})?;
    self.locals.insert(name.clone(),dest);
    header_phis.push((name.clone(),dest));
   }
   let cond=self.expr(condition,&ValueShape::Bool)?;
-  let body_start=self.block();
-  let after=self.block();
+  let body_start=self.block()?;
+  let after=self.block()?;
   self.exit(Exit::Branch{condition:cond,yes:body_start,no:after})?;
   let condition_end=self.current;
   let header_locals=self.locals.clone();
@@ -2279,8 +2292,8 @@ impl<'program> Lower<'program>{
     if sources.iter().any(|(_,r)|self.kind(*r).ok()!=Some(&kind)){
      return fail("loop exit has incompatible nested local types");
     }
-    let dest=self.reg(kind);
-    self.op(Op::Phi{dest,sources});
+    let dest=self.reg(kind)?;
+    self.op(Op::Phi{dest,sources})?;
     dest
    };
    self.locals.insert(name,dest);
@@ -2468,28 +2481,28 @@ impl<'program> Lower<'program>{
   let one=self.expr(&Expr::Integer(1),&ValueShape::U64)?;
   let preheader=self.current;let outer=self.locals.clone();
   let mut names=outer.keys().cloned().collect::<Vec<_>>();names.sort();
-  let header=self.block();self.exit(Exit::Jump(header))?;self.current=header;
+  let header=self.block()?;self.exit(Exit::Jump(header))?;self.current=header;
   let mut header_phis=Vec::new();
   let writes=Self::loop_scalar_writes(None,body);
   for name in &names{
    let prior=outer[name];
    if self.kind(prior)?.is_copy_value()&&writes.as_ref().is_some_and(|set|!set.contains(name)){continue;}
-   let dest=self.reg(self.kind(prior)?.clone());
-   self.op(Op::Phi{dest,sources:vec![(preheader,prior)]});
+   let dest=self.reg(self.kind(prior)?.clone())?;
+   self.op(Op::Phi{dest,sources:vec![(preheader,prior)]})?;
    self.locals.insert(name.clone(),dest);header_phis.push((name.clone(),dest));
   }
   // No source-spellable hidden local is needed: index and snapshot are
   // private SSA registers verified by the same dominance rules as users.
-  let index=self.reg(ValueShape::U64);self.op(Op::Phi{dest:index,sources:vec![(preheader,zero)]});
-  let condition=self.reg(ValueShape::Bool);
-  self.op(Op::Binary{dest:condition,op:Binary::Less,left:index,right:length});
-  let body_start=self.block();let after=self.block();
+  let index=self.reg(ValueShape::U64)?;self.op(Op::Phi{dest:index,sources:vec![(preheader,zero)]})?;
+  let condition=self.reg(ValueShape::Bool)?;
+  self.op(Op::Binary{dest:condition,op:Binary::Less,left:index,right:length})?;
+  let body_start=self.block()?;let after=self.block()?;
   self.exit(Exit::Branch{condition,yes:body_start,no:after})?;
   let condition_end=self.current;let header_locals=self.locals.clone();
   self.loops.push(LoopFrame{continue_target:None,after,header_phis,
    continue_edges:Vec::new(),break_edges:Vec::new()});
   self.current=body_start;self.locals=header_locals.clone();
-  let item=self.reg(child);self.op(Op::Index{dest:item,source,index});
+  let item=self.reg(child)?;self.op(Op::Index{dest:item,source,index})?;
   if name!="_"{self.locals.insert(name.into(),item);}
   self.body(body)?;
   // The iteration source is a private SSA value. A loop over plain Vec
@@ -2502,7 +2515,7 @@ impl<'program> Lower<'program>{
      || operand_iter(op).all(|reg|self.kinds[reg.0].is_copy_value())
    });
   if !borrow{
-   let snapshot=self.reg(kind);
+   let snapshot=self.reg(kind)?;
    let ops=&mut self.blocks[preheader.0].operations;
    ops[length_site]=Op::Len{dest:length,source:snapshot};
    ops.insert(length_site,Op::Clone{dest:snapshot,source});
@@ -2527,12 +2540,12 @@ impl<'program> Lower<'program>{
      if sources.iter().any(|(_,value)|self.kind(*value).ok()!=Some(&kind)){
       return fail("for latch has incompatible local types");
      }
-     let dest=self.reg(kind);self.op(Op::Phi{dest,sources});dest
+     let dest=self.reg(kind)?;self.op(Op::Phi{dest,sources})?;dest
     };
     self.locals.insert(name.clone(),value);
    }
-   let next=self.reg(ValueShape::U64);
-   self.op(Op::Binary{dest:next,op:Binary::Add,left:index,right:one});
+   let next=self.reg(ValueShape::U64)?;
+   self.op(Op::Binary{dest:next,op:Binary::Add,left:index,right:one})?;
    self.exit(Exit::Jump(header))?;
    for (name,dest) in &frame.header_phis{
     let value=self.locals[name];
@@ -2557,7 +2570,7 @@ impl<'program> Lower<'program>{
     if sources.iter().any(|(_,value)|self.kind(*value).ok()!=Some(&kind)){
      return fail("for exit has incompatible local types");
     }
-    let dest=self.reg(kind);self.op(Op::Phi{dest,sources});dest
+    let dest=self.reg(kind)?;self.op(Op::Phi{dest,sources})?;dest
    };
    self.locals.insert(name,value);
   }
@@ -2566,7 +2579,7 @@ impl<'program> Lower<'program>{
  fn continue_target(&mut self)->Result<Block>{
   let frame=self.loops.last().ok_or_else(||Error("continue outside a loop".into()))?;
   if let Some(target)=frame.continue_target{return Ok(target);}
-  let target=self.block();self.loops.last_mut().expect("loop frame").continue_target=Some(target);Ok(target)
+  let target=self.block()?;self.loops.last_mut().expect("loop frame").continue_target=Some(target);Ok(target)
  }
  fn ret(&mut self,reply:Option<Reg>)->Result<()>{
   if !self.recoverable{
@@ -2611,16 +2624,16 @@ impl<'program> Lower<'program>{
    return match step{
     PlaceStep::Field(name)=>{
      let (index,child)=Self::field(&expected,name)?;
-     let previous=self.reg(child);self.op(Op::Field{dest:previous,source:old,index});
+     let previous=self.reg(child)?;self.op(Op::Field{dest:previous,source:old,index})?;
      let value=self.assigned_value(previous,rest,operator,right)?;
-     let dest=self.reg(expected);self.op(Op::WithField{dest,source:old,index,value});Ok(dest)
+     let dest=self.reg(expected)?;self.op(Op::WithField{dest,source:old,index,value})?;Ok(dest)
     }
     PlaceStep::Index(expr)=>{
      let child=expected.sequence_element().map_err(|e|Error(e.0))?.clone();
      let index=self.index_expr(expr)?;
-     let previous=self.reg(child);self.op(Op::Index{dest:previous,source:old,index});
+     let previous=self.reg(child)?;self.op(Op::Index{dest:previous,source:old,index})?;
      let value=self.assigned_value(previous,rest,operator,right)?;
-     let dest=self.reg(expected);self.op(Op::WithIndex{dest,source:old,index,value});Ok(dest)
+     let dest=self.reg(expected)?;self.op(Op::WithIndex{dest,source:old,index,value})?;Ok(dest)
     }
    };
   }
@@ -2635,8 +2648,8 @@ impl<'program> Lower<'program>{
    "%="=>Binary::Remainder,
    _=>return fail("unsupported nested compound assignment"),
   };
-  let dest=self.reg(expected);
-  self.op(Op::Binary{dest,op,left:old,right:rhs});Ok(dest)
+  let dest=self.reg(expected)?;
+  self.op(Op::Binary{dest,op,left:old,right:rhs})?;Ok(dest)
  }
  fn statement(&mut self,statement:&Statement)->Result<()>{
   if let Some(loc)=self.stmt_locs.pop_front(){self.current_loc=Some(loc);}
@@ -2675,7 +2688,7 @@ impl<'program> Lower<'program>{
     if name=="assert"{
      if arguments.len()!=1{return fail("assert expects one bool argument");}
      let condition=self.expr(&arguments[0],&ValueShape::Bool)?;
-     let passed=self.block();let failed=self.block();
+     let passed=self.block()?;let failed=self.block()?;
      self.exit(Exit::Branch{condition,yes:passed,no:failed})?;
      self.current=failed;self.exit(Exit::Trap)?;
      self.current=passed;return Ok(());
@@ -2703,9 +2716,9 @@ impl<'program> Lower<'program>{
      self.expr(e,k)
     ).collect::<Result<Vec<_>>>()?;
     if let Some(result)=sig.result{
-     let dest=self.reg(result);
-     self.op(Op::Call{dest,name:name.clone(),args});
-    }else{self.op(Op::CallUnit{name:name.clone(),args});}
+     let dest=self.reg(result)?;
+     self.op(Op::Call{dest,name:name.clone(),args})?;
+    }else{self.op(Op::CallUnit{name:name.clone(),args})?;}
     Ok(())
    }
    Statement::Return(Some(expr))=>{
@@ -3459,7 +3472,7 @@ fn lower_entry(
   let file=fn_spans.map(|s|s.file.clone()).filter(|s|!s.is_empty());
   let mut builder=Lower{
    signature:signature.clone(),all:signatures,defs:&program.types,
-   parameters:Vec::new(),kinds:Vec::new(),
+   parameters:Vec::new(),kinds:Vec::new(),op_count:0,
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
    current:Block(0),locals:HashMap::new(),loops:Vec::new(),
    capture_names,recoverable,actor_vm,
@@ -3469,15 +3482,15 @@ fn lower_entry(
    call_locs,stmt_locs,decl_loc,current_loc:decl_loc,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
-   let r=builder.reg(ty.clone());
+   let r=builder.reg(ty.clone())?;
    builder.parameters.push(r);
    if builder.locals.insert(p.name.clone(),r).is_some(){
     return fail("duplicate nested native parameter");
    }
   }
   if !recoverable&&builder.retained.is_none()&&(!partners.is_empty()||super::tail_calls::recursive_tail(f)){
-   let primary=builder.tail_header(f,true);
-   let entries=partners.iter().map(|peer|builder.tail_header(peer,false)).collect::<Vec<_>>();
+   let primary=builder.tail_header(f,true)?;
+   let entries=partners.iter().map(|peer|builder.tail_header(peer,false)).collect::<Result<Vec<_>>>()?;
    builder.exit(Exit::Jump(primary.0))?;
    for (function,(block,locals)) in std::iter::once(f).chain(partners.iter().copied()).zip(std::iter::once(primary).chain(entries)){
     builder.current=block;

@@ -7,19 +7,32 @@ use super::*;
 pub const MAX_AST_NODES:usize=4_000_000;
 pub const MAX_AST_DEPTH:usize=384;
 pub const MAX_DEFER_CLONED_NODES:usize=250_000;
-pub const MAX_SOURCE_TOKENS:usize=8_000_000;
+pub const MAX_SOURCE_TOKENS:usize=ucellc_lexer::MAX_SOURCE_TOKENS;
+pub const MAX_AST_BYTES:usize=512*1024*1024;
 
 #[derive(Clone,Copy)]
 enum Node<'a>{
     Stmt(&'a Statement),Expr(&'a Expr),Ty(&'a Type),
 }
 
-struct Budget<'a>{stack:Vec<(Node<'a>,usize)>,count:usize}
+struct Budget<'a>{stack:Vec<(Node<'a>,usize)>,count:usize,bytes:usize}
 impl<'a> Budget<'a>{
-    fn new()->Self{Self{stack:Vec::new(),count:0}}
+    fn new()->Self{Self{stack:Vec::new(),count:0,bytes:0}}
     fn push(&mut self,n:Node<'a>,depth:usize)->Result<(),Diagnostic>{
         if depth>MAX_AST_DEPTH{return Err(Diagnostic{span:0..0,message:format!("AST nesting exceeds {MAX_AST_DEPTH}")});}
         if self.count>=MAX_AST_NODES{return Err(Diagnostic{span:0..0,message:format!("AST exceeds {MAX_AST_NODES} nodes")});}
+        let bytes=match n{
+            Node::Ty(t)=>std::mem::size_of::<Type>()+t.name.len(),
+            Node::Stmt(s)=>std::mem::size_of::<Statement>()+match s{Statement::Let{name,..}|Statement::For{name,..}=>name.len(),_=>0},
+            Node::Expr(e)=>std::mem::size_of::<Expr>()+match e{
+                Expr::String(s)|Expr::Atom(s)|Expr::Float(s)|Expr::Variable(s)=>s.len(),
+                Expr::Record{name,fields}=>name.len()+fields.iter().map(|(name,_)|name.len()).sum::<usize>(),
+                Expr::Field{name,..}=>name.len(),
+                Expr::Unary{operator,..}|Expr::Binary{operator,..}=>operator.len(),_=>0,
+            },
+        };
+        self.bytes=self.bytes.saturating_add(bytes);
+        if self.bytes>MAX_AST_BYTES{return Err(Diagnostic{span:0..0,message:"AST byte budget exceeded".into()});}
         self.count+=1;
         self.stack.push((n,depth));
         Ok(())

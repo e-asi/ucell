@@ -122,10 +122,10 @@ impl Lower{
             let Item::Function(f)=item else{continue;};
             lower.adapter_names.insert(f.name.clone());
             if is_default_helper(&f.name){continue;}
-            let defaults:Vec<_>=(0..f.params.len()).map(|i|{
+            let defaults:Vec<_>=if helpers.is_empty(){vec![None;f.params.len()]}else{(0..f.params.len()).map(|i|{
                 let symbol=default_helper_name(&f.name,i);
                 helpers.get(symbol.as_str()).map(|literal|DefaultValue{symbol,literal:literal.clone()})
-            }).collect();
+            }).collect()};
             let spec=Spec{name:f.name.clone(),params:f.params.clone(),names:f.params.iter().map(|p|p.name.clone()).collect(),
                 default_mask:defaults.iter().map(Option::is_some).collect(),defaults,type_params:f.type_params.clone(),
                 type_bounds:f.type_bounds.clone(),where_clause:f.where_clause.clone(),output:f.output.clone(),is_async:f.is_async};

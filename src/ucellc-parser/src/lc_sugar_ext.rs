@@ -3,7 +3,6 @@
 //! and LC-14 (`defer` LIFO scoped cleanup across all exit paths).
 
 use super::*;
-use std::collections::HashMap;
 
 pub(super) const NAMED_ARG_MARKER: &str = "__ucell_named_arg__";
 pub(super) const DEFER_MARKER: &str = "__ucell_defer__";

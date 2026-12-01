@@ -2,6 +2,10 @@
 use std::ops::Range;
 
 pub const MAX_ATOM_BYTES: usize = 255;
+/// Reject oversized inputs before allocating their token buffers.
+pub const MAX_SOURCE_BYTES:usize=128*1024*1024;
+pub const MAX_SOURCE_TOKENS:usize=8_000_000;
+const MAX_LEX_ERRORS:usize=64;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Kind {
@@ -55,10 +59,13 @@ pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char,
 }
 
 pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
+ if input.len()>MAX_SOURCE_BYTES{return Err(vec![LexError{span:0..input.len(),message:"source byte budget exceeded".into()}]);}
  let mut pos=0;
  let mut tokens=Vec::new();
  let mut errors=Vec::new();
  while pos<input.len(){
+  if errors.len()>=MAX_LEX_ERRORS{return Err(errors);}
+  if tokens.len()>=MAX_SOURCE_TOKENS-1{return Err(vec![LexError{span:pos..input.len(),message:"source token budget exceeded".into()}]);}
   let start=pos;
   let c=next_char(input,pos).expect("UTF-8 position invariant");
   if c.is_whitespace(){pos+=c.len_utf8();continue;}

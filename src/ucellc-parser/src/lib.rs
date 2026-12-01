@@ -2096,10 +2096,8 @@ if !self.eat(","){break;}}
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.mangle_arity_declarations(&mut items);
   self.materialize_function_defaults(&mut items)?;
-  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   self.desugar_struct_records(&mut items,&mut traits,&mut impls);
   if !self.diagnostics.is_empty(){return Err(std::mem::take(&mut self.diagnostics));}
-  ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
   // Calls retain their source argument order until lexical/module resolution.
   // Finalization happens after module linking, alongside alias resolution.
   ast_budget::check_parts(&items,&types,&traits,&impls,&self.aliases).map_err(|e|vec![e])?;
@@ -2147,7 +2145,7 @@ pub fn parse_source_with_parameters(
  let (mut program,macros,_)=parse_shell_source(source,context,constants,macros,entry,&ReplySelectors::new(),&[])?;
  if program.imports.is_empty(){
   call_lowering::finalize_calls_diagnostics(&mut program)?;
-  type_aliases::expand(&mut program,&mut ReplySelectors::new()).map_err(|message|vec![Diagnostic{span:0..0,message}])?;
+  type_aliases::expand_after_calls(&mut program,&mut ReplySelectors::new()).map_err(|message|vec![Diagnostic{span:0..0,message}])?;
  }
  Ok((program,macros))
 }
