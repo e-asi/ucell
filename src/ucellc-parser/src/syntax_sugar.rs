@@ -97,12 +97,12 @@ impl Parser<'_> {
     }
 
     /// A stepped range evaluates start, end and step once, in that order.
-    /// Positive steps must fit the counter type. Check the distance
-    /// without overflowing at either signed or unsigned integer boundaries.
-    /// Advance before the user body so continue never skips the advance.
+    /// Signed counters accept either direction; unsigned counters accept
+    /// positive steps. A zero step traps before the first iteration.
     pub(super) fn desugar_stepped_range_for(
         &mut self,name:String,start:Expr,end:Expr,step:Expr,inclusive:bool,body:Vec<Statement>,
     )->Statement{
+        if step==Expr::Integer(1){return self.desugar_range_for(name,start,end,inclusive,body);}
         fn var(name:&str)->Expr{Expr::Variable(name.to_owned())}
         fn bin(op:&str,left:Expr,right:Expr)->Expr{
             Expr::Binary{operator:op.into(),left:Box::new(left),right:Box::new(right)}
@@ -113,97 +113,47 @@ impl Parser<'_> {
         let cur=format!("{TUPLE_BINDING_PREFIX}range_cur_{id}");
         let limit=format!("{TUPLE_BINDING_PREFIX}range_end_{id}");
         let stride=format!("{TUPLE_BINDING_PREFIX}range_step_{id}");
+        let ascending=format!("{TUPLE_BINDING_PREFIX}range_ascending_{id}");
         let done=format!("{TUPLE_BINDING_PREFIX}range_done_{id}");
         let zero=||Expr::Integer(0);
-        let advance_op=if inclusive{"<="}else{"<"};
-        // end - cur is safe when both have the same sign (also for
-        // unsigned integers). If signed cur < 0 <= end, use end - step:
-        // subtracting a positive representable step from a nonnegative
-        // signed integer cannot overflow.
-        let crosses_zero=bin("&&",bin("<",var(&cur),zero()),bin(">=",var(&limit),zero()));
-        let advance=Expr::Case{scrutinee:Box::new(crosses_zero),arms:vec![
-            MatchArm{pattern:Pattern::Bool(true),body:vec![Statement::Expr(
-                bin(advance_op,var(&cur),bin("-",var(&limit),var(&stride))))]},
-            MatchArm{pattern:Pattern::Bool(false),body:vec![Statement::Expr(
-                bin(advance_op,var(&stride),bin("-",var(&limit),var(&cur))))]},
-        ]};
+        let choose=|yes:Expr,no:Expr|Expr::Case{
+            scrutinee:Box::new(var(&ascending)),arms:vec![
+                MatchArm{pattern:Pattern::Bool(true),body:vec![Statement::Expr(yes)]},
+                MatchArm{pattern:Pattern::Bool(false),body:vec![Statement::Expr(no)]},
+            ],
+        };
+        let outside=||choose(
+            bin(if inclusive{">"}else{">="},var(&cur),var(&limit)),
+            bin(if inclusive{"<"}else{"<="},var(&cur),var(&limit)),
+        );
+        // When endpoints straddle zero, adding a step of the opposite
+        // sign to cur cannot overflow. Otherwise the ordered difference
+        // end-cur is representable. Never negate a minimum signed step.
+        let crosses_up=bin("&&",bin("<",var(&cur),zero()),bin(">=",var(&limit),zero()));
+        let crosses_down=bin("&&",bin(">=",var(&cur),zero()),bin("<",var(&limit),zero()));
+        let advance_up=bin("||",crosses_up,bin("<=",var(&stride),bin("-",var(&limit),var(&cur))));
+        let advance_down=bin("||",crosses_down,bin(">=",var(&stride),bin("-",var(&limit),var(&cur))));
+        let advance=choose(advance_up,advance_down);
         let mut loop_body=Vec::with_capacity(body.len()+2);
         loop_body.push(bind(name,var(&cur)));
         loop_body.push(Statement::If{
             condition:advance,
-            then_body:vec![assign(&cur,bin("+",var(&cur),var(&stride)))],
+            then_body:vec![assign(&cur,bin("+",var(&cur),var(&stride))),assign(&done,outside())],
             else_body:vec![assign(&done,Expr::Boolean(true))],
         });
         loop_body.extend(body);
         Statement::Block(vec![
             bind(cur.clone(),start),
             bind(limit.clone(),end),
-            // Integer zero with the counter's exact type also supplies
+            // Integer zero with the counter's exact type supplies
             // contextual typing to integer-literal steps.
             bind(stride.clone(),bin("+",bin("band",var(&cur),zero()),step)),
             Statement::Expr(Expr::Call{
                 callee:Box::new(Expr::Variable("assert".into())),
-                arguments:vec![bin(">",var(&stride),zero())],
+                arguments:vec![bin("!=",var(&stride),zero())],
             }),
-            bind(done.clone(),bin(if inclusive{">"}else{">="},var(&cur),var(&limit))),
-            Statement::While{
-                condition:Expr::Unary{operator:"!".into(),operand:Box::new(var(&done))},
-                body:loop_body,
-            },
-        ])
-    }
-
-    /// A literal step is contextually typed by the counter. Test the
-    /// remaining distance without overflowing signed or unsigned arithmetic.
-    /// Advance before executing the body so continue cannot skip advancement.
-    pub(super) fn desugar_stepped_range_for(
-        &mut self,name:String,start:Expr,end:Expr,inclusive:bool,
-        descending:bool,step:Expr,body:Vec<Statement>,
-    )->Statement{
-        if !descending&&step==Expr::Integer(1){
-            return self.desugar_range_for(name,start,end,inclusive,body);
-        }
-        let id=self.binding_id();
-        let current=format!("{TUPLE_BINDING_PREFIX}step_cur_{id}");
-        let limit=format!("{TUPLE_BINDING_PREFIX}step_end_{id}");
-        let done=format!("{TUPLE_BINDING_PREFIX}step_done_{id}");
-        let var=|name:&str|Expr::Variable(name.into());
-        let binary=|op:&str,left:Expr,right:Expr|Expr::Binary{
-            operator:op.into(),left:Box::new(left),right:Box::new(right),
-        };
-        let assign=|name:&str,value:Expr|Statement::Expr(binary("=",var(name),value));
-        let zero=||Expr::Integer(0);
-        let outside=||binary(match (descending,inclusive){
-            (false,false)=>">=",(false,true)=>">",(true,false)=>"<=",(true,true)=>"<",
-        },var(&current),var(&limit));
-        // If the endpoints straddle zero, adding/subtracting a representable
-        // positive magnitude is safe. Otherwise their ordered difference
-        // fits the counter type. Short circuit before forming that difference.
-        let cross_zero=if descending{
-            binary("&&",binary(">=",var(&current),zero()),binary("<",var(&limit),zero()))
-        }else{
-            binary("&&",binary("<",var(&current),zero()),binary(">=",var(&limit),zero()))
-        };
-        let distance=if descending{
-            binary("-",var(&current),var(&limit))
-        }else{
-            binary("-",var(&limit),var(&current))
-        };
-        let can_advance=binary("||",cross_zero,binary("<=",step.clone(),distance));
-        let next=binary(if descending{"-"}else{"+"},var(&current),step);
-        let mut loop_body=vec![
-            Statement::Let{name,ty:None,value:var(&current)},
-            Statement::If{
-                condition:can_advance,
-                then_body:vec![assign(&current,next),assign(&done,outside())],
-                else_body:vec![assign(&done,Expr::Boolean(true))],
-            },
-        ];
-        loop_body.extend(body);
-        Statement::Block(vec![
-            Statement::Let{name:current.clone(),ty:None,value:start},
-            Statement::Let{name:limit.clone(),ty:None,value:end},
-            Statement::Let{name:done.clone(),ty:None,value:outside()},
+            bind(ascending.clone(),bin(">",var(&stride),zero())),
+            bind(done.clone(),outside()),
             Statement::While{
                 condition:Expr::Unary{operator:"!".into(),operand:Box::new(var(&done))},
                 body:loop_body,
