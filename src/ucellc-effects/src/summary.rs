@@ -19,8 +19,9 @@ impl Effects{
     pub fn contains(self,effect:Self)->bool{self.0&effect.0==effect.0}
     pub fn union(self,other:Self)->Self{Self(self.0|other.0)}
     fn add(&mut self,other:Self){*self=self.union(other);}
-    /// Only proof of totality and effect freedom permits reordering.
-    pub fn is_reorderable(self)->bool{self.0&!Self::READ.0==0}
+    /// Source-level candidate only; optimization requires typed effect,
+    /// ownership and totality proofs in addition to this summary.
+    pub fn is_effect_free_candidate(self)->bool{self.0&!Self::READ.0==0}
 }
 
 #[derive(Default)]
@@ -45,7 +46,7 @@ impl Local{
                     self.effects.add(Effects::MAY_DIVERGE);self.expr(condition);self.body(body);
                 }
                 Statement::For{name,iterable,body}=>{
-                    self.expr(iterable);self.bind(name);self.body(body);
+                    self.effects.add(Effects::MAY_FAIL);self.expr(iterable);self.bind(name);self.body(body);
                 }
                 Statement::Match{scrutinee,arms}=>{
                     self.expr(scrutinee);
@@ -173,7 +174,7 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
     }).collect::<Vec<_>>();
     let mut index=HashMap::new();
     let mut ambiguous=HashSet::new();
-    for (i,f) in functions.iter().enumerate(){
+    for (i,&f) in functions.iter().enumerate(){
         if index.insert(f.name.as_str(),i).is_some(){ambiguous.insert(f.name.as_str());}
     }
     let mut effects=vec![Effects::default();functions.len()];
@@ -219,13 +220,13 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
             }
         }
     }
-    functions.into_iter().zip(effects).map(|(f,mut effect)|{
+    functions.iter().zip(effects).map(|(f,mut effect)|{
         if ambiguous.contains(f.name.as_str()){effect.add(Effects::UNKNOWN);}
         (f.name.clone(),effect)
     }).collect()
 }
 
-pub fn expression_effects(expr:&Expr,params:&[ucellc_parser::Parameter],summaries:&HashMap<String,Effects>)->Effects{
+pub(super) fn expression_effects(expr:&Expr,params:&[ucellc_parser::Parameter],summaries:&HashMap<String,Effects>)->Effects{
     let mut local=Local::default();
     for param in params{local.bind(&param.name);}
     local.expr(expr);
@@ -243,17 +244,17 @@ mod tests{
     use ucellc_parser::parse;
     #[test]
     fn graph_propagates_suspension_and_unknown_effects_through_recursion(){
-        let p=parse("async leaf(): i64 -> await remote(). a(): i64 -> b(). b(): i64 -> if true -> leaf(); _ -> a() end.").unwrap();
+        let p=parse("async leaf(): i64 -> await remote(). a(flag: bool): i64 -> b(flag). b(flag: bool): i64 -> if flag -> leaf(); _ -> a(flag) end.").unwrap();
         let e=summarize(&p).unwrap();
         assert!(e["a"].contains(Effects::SUSPEND));
         assert!(e["a"].contains(Effects::UNKNOWN));
         assert!(e["a"].contains(Effects::MAY_DIVERGE));
-        assert!(!e["a"].is_reorderable());
+        assert!(!e["a"].is_effect_free_candidate());
     }
     #[test]
     fn straight_line_copy_function_can_be_reorderable(){
         let p=parse("identity(x: i64): i64 -> x. forward(x: i64): i64 -> identity(x).").unwrap();
         let e=summarize(&p).unwrap();
-        assert!(e["forward"].is_reorderable());
+        assert!(e["forward"].is_effect_free_candidate());
     }
 }
