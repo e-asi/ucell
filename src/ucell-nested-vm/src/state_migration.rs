@@ -141,10 +141,14 @@ impl Migration {
         let program = Program { aliases:Vec::new(),module: None, imports: Vec::new(), traits: Vec::new(), impls: Vec::new(), types, items, spans: Default::default() };
         let program = ucellc_mir::monomorphize::specialize(&program).map_err(|error| invalid(error.0))?;
         let functions = nested::lower(&program).map_err(|error| invalid(error.0))?;
-        if functions.iter().flat_map(|f| &f.blocks).flat_map(|block| &block.operations).any(|op| matches!(op,
-            nested::Op::Call { name, .. } | nested::Op::CallUnit { name, .. }
-            if matches!(name.as_str(), "print" | "print_i64" | "print_u64" | "print_bool"))) {
-            return Err(invalid("Actor state migration cannot print"));
+        let effects=ucellc_mir::effect_summary::summarize(&functions);
+        let entry_effects=effects.get(ENTRY).ok_or_else(||invalid("missing Actor migration effect summary"))?;
+        if !entry_effects.deterministic_local(){
+            // Preserve the established diagnostic for callers which test it.
+            if entry_effects.contains(ucellc_mir::effect_summary::Effects::IO){
+                return Err(invalid("Actor state migration cannot print or perform external I/O"));
+            }
+            return Err(invalid("Actor state migration cannot observe runtime state or call an unknown host operation"));
         }
         let program = eval::Program::new(functions).map_err(|error| invalid(error.to_string()))?;
         program.prepare_jit(ENTRY).map_err(|error| invalid(error.to_string()))?;
