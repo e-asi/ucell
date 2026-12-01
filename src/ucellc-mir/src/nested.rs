@@ -3489,7 +3489,7 @@ fn lower_profiles(
  // A shared terminal cleanup is optional: preserve the verified original
  // if any SSA, resource, or profile constraint rejects the transformation.
  for f in &mut result{
-  if !f.recoverable&&retains(&f.name).is_none(){
+  if retains(&f.name).is_none(){
    if let Some(shared)=crate::cleanup_merge::share(f){
     if verify(&shared,&signatures).is_ok(){*f=shared;}
    }
@@ -3855,6 +3855,24 @@ mod tests{
    verify(f,&table).unwrap();
    assert!(f.blocks.iter().any(|block|matches!(block.exit,Some(Exit::Return(_)))));
   }
+ }
+ #[test]
+ fn copy_only_actor_cleanup_suffix_can_share_captured_return(){
+  let program=parse(r#"
+   clean(v: u64) -> print_u64(v).
+   update(current: u64, flag: bool): u64 ->
+    defer clean(10),
+    defer clean(20),
+    defer clean(30),
+    if flag -> current = 1, return current;
+       _ -> current = 2, return current;
+    end.
+  "#).unwrap();
+  let captures=HashMap::from([("update".into(),vec!["current".into()])]);
+  let functions=lower_vm_with_captures(&program,&captures).unwrap();
+  let f=functions.iter().find(|f|f.name=="update").unwrap();
+  verify(f,&symbols(&functions)).unwrap();
+  assert_eq!(f.blocks.iter().filter(|b|matches!(b.exit,Some(Exit::ReturnCaptured{..}))).count(),1);
  }
  #[test]
  fn implicit_tail_return_captures_updated_actor_state(){
