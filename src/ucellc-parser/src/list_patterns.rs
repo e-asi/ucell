@@ -1579,7 +1579,7 @@ mod tests {
         for source in [
             "f(v: Option<i64>): i64 -> Some(n) = v else 0 end, n.",
             "f(v: i64): i64 -> n = v else return 0 end, n.",
-            "f(v: Option<i64>): i64 -> Some(n) = v else if true -> return 0; end end, n.",
+            "f(v: Option<i64>, flag: bool): i64 -> Some(n) = v else if flag -> return 0; end end, n.",
         ]{assert!(parse(source).is_err(),"{source}");}
     }
 
