@@ -13,6 +13,7 @@ pub use ucellc_parser::narrow::NarrowInt;
 pub use ucellc_parser::float::{FloatKind,FloatValue};
 pub use ucellc_parser::wide::{WideInt,WideValue};
 pub use ucellc_parser::MAX_ATOM_BYTES;
+pub use crate::atom::AtomId;
 use ucellc_parser::narrow::integer_literal;
 use crate::ordered_map::OrderedMap;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -118,7 +119,7 @@ impl<'a> IntoIterator for &'a SharedBytes{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Value{
  I64(i64),U64(u64),Owned(crate::heap_codec::OwnedHandle),Wide(WideValue),Float(FloatValue),Bool(bool),Char(char),
- Text(String),Atom(std::sync::Arc<str>),Array(Vec<Value>),Slice(Vec<Value>),
+ Text(String),Atom(AtomId),Array(Vec<Value>),Slice(Vec<Value>),
  Vector{elements:Vec<Value>,capacity:usize},
  Map(OrderedMap),Bytes(SharedBytes),
  None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
@@ -128,6 +129,8 @@ pub enum Value{
 impl Value{
  #[inline]
  pub fn bytes(v:impl Into<SharedBytes>)->Self{Self::Bytes(v.into())}
+ /// Fallible Atom construction for source, wire and host input.
+ pub fn atom(name:&str)->std::result::Result<Self,crate::atom::AtomError>{AtomId::try_intern(name).map(Self::Atom)}
 }
 pub fn narrow_literal(kind:NarrowInt,number:i128)->Option<Value>{
  if !kind.contains(number){return None;}
@@ -181,12 +184,12 @@ pub const MAX_HEAP_BYTES:usize=16*1024*1024;
 pub const MAX_VECTOR_ITEMS:usize=1_048_576;
 static BINARY_ELEMENT:ValueShape=ValueShape::U64;
 #[derive(PartialEq,Eq,Hash)]
-pub(crate) enum MapKey<'a>{I64(i64),U64(u64),Bool(bool),Atom(&'a str),Text(&'a str)}
+pub(crate) enum MapKey<'a>{I64(i64),U64(u64),Bool(bool),Atom(AtomId),Text(&'a str)}
 pub(crate) fn map_key(value:&Value)->Result<MapKey<'_>>{
  match value{
   Value::I64(n)=>Ok(MapKey::I64(*n)),Value::U64(n)=>Ok(MapKey::U64(*n)),
   Value::Bool(v)=>Ok(MapKey::Bool(*v)),Value::Text(text)=>Ok(MapKey::Text(text)),
-  Value::Atom(name)=>Ok(MapKey::Atom(name)),
+  Value::Atom(id)=>Ok(MapKey::Atom(*id)),
   _=>bad("Map key must be i64, u64, bool, atom or String"),
  }
 }
@@ -382,6 +385,9 @@ impl ValueShape{
   }
   inner(self,0)
  }
+ /// Conservative copy predicate for the shared native byte layout.
+ /// AtomId is Copy in the logical VM and JIT, but the current LLVM
+ /// image ABI still owns a name buffer; do not elide native retains.
  pub fn is_copy_value(&self)->bool{
   match self{
    Self::Text|Self::HeapText|Self::Atom|Self::Vector(_)|Self::Map(_)|Self::Binary=>false,
@@ -407,7 +413,7 @@ impl ValueShape{
  pub fn validate_value(&self,value:&Value)->Result<()>{
   // Scalar layouts are intrinsically valid. Validate the logical tag directly
   // instead of allocating canonical bytes at every interpreter register write.
-  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))){return Ok(());}
+  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))|(Self::Atom,Value::Atom(_))){return Ok(());}
   self.layout()?;
   if !self.contains_heap(){return self.validate_inline_value(value);}
   match (self,value){

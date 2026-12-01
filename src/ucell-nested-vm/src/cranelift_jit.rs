@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use cranelift_codegen::ir::types;
@@ -361,43 +361,10 @@ impl ShapeLayout {
     }
 }
 
-/// Process-wide Atom interner so compile-time constants and runtime ABI values
-/// share identical `u64` IDs.
-struct AtomTable {
-    by_name: HashMap<Arc<str>, u64>,
-    by_id: Vec<Arc<str>>,
-}
-
-static ATOMS: OnceLock<RwLock<AtomTable>> = OnceLock::new();
-
-fn atom_table() -> &'static RwLock<AtomTable> {
-    ATOMS.get_or_init(|| {
-        RwLock::new(AtomTable {
-            by_name: HashMap::new(),
-            by_id: Vec::new(),
-        })
-    })
-}
-
-pub(super) fn intern_atom(name: &Arc<str>) -> u64 {
-    if let Ok(read) = atom_table().read() {
-        if let Some(&id) = read.by_name.get(name) {
-            return id;
-        }
-    }
-    let mut write = atom_table().write().unwrap_or_else(|p| p.into_inner());
-    if let Some(&id) = write.by_name.get(name) {
-        return id;
-    }
-    let id = write.by_id.len() as u64;
-    write.by_id.push(Arc::clone(name));
-    write.by_name.insert(Arc::clone(name), id);
-    id
-}
-
-pub(super) fn lookup_atom(id: u64) -> Option<Arc<str>> {
-    let read = atom_table().read().unwrap_or_else(|p| p.into_inner());
-    read.by_id.get(id as usize).cloned()
+/// The logical runtime and JIT now use the same registry. No string
+/// lookup or refcount is needed when entering generated machine code.
+pub(super) fn lookup_atom(id:u64)->Option<ucellc_mir::atom::AtomId>{
+    ucellc_mir::atom::AtomId::from_raw(id)
 }
 
 fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
@@ -498,7 +465,7 @@ pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut impl Slo
         }
         (ValueShape::Bool, Value::Bool(v)) => out.push(u64::from(*v)),
         (ValueShape::Char, Value::Char(v)) => out.push(u64::from(*v as u32)),
-        (ValueShape::Atom, Value::Atom(name)) => out.push(intern_atom(name)),
+        (ValueShape::Atom, Value::Atom(name)) => out.push(name.raw()),
         (ValueShape::Float(FloatKind::F32), Value::Float(FloatValue::F32(b))) => {
             out.push(u64::from(*b))
         }

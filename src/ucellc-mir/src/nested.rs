@@ -1077,7 +1077,8 @@ impl<'program> Lower<'program>{
    }
    Expr::Group(inner)=>self.expr(inner,expected),
    Expr::Atom(name) if *expected==ValueShape::Atom=>{
-    let dest=self.reg(ValueShape::Atom)?;self.op(Op::Const{dest,value:Value::Atom(name.as_str().into())})?;Ok(dest)
+    let value=Value::atom(name).map_err(|e|Error(e.to_string()))?;
+    let dest=self.reg(ValueShape::Atom)?;self.op(Op::Const{dest,value})?;Ok(dest)
    }
    Expr::String(value) if matches!(expected,ValueShape::Text|ValueShape::HeapText)=>{
     expected.validate_value(&Value::Text(value.clone())).map_err(|e|Error(e.0))?;
@@ -1816,7 +1817,7 @@ impl<'program> Lower<'program>{
    (Expr::Boolean(b),ValueShape::Bool)=>Some(Value::Bool(*b)),
    (Expr::Char(c),ValueShape::Char)=>Some(Value::Char(*c)),
    (Expr::String(s),ValueShape::Text|ValueShape::HeapText)=>Some(Value::Text(s.clone())),
-   (Expr::Atom(a),ValueShape::Atom)=>Some(Value::Atom(a.as_str().into())),
+   (Expr::Atom(a),ValueShape::Atom)=>Value::atom(a).ok(),
    (Expr::Variable(name),ValueShape::Option(_)) if name=="None"=>Some(Value::None),
    (Expr::Call{callee,arguments},ValueShape::Option(inner))=>{
     let Expr::Variable(name)=callee.as_ref() else{return None;};
@@ -2052,7 +2053,7 @@ impl<'program> Lower<'program>{
    }
    if all_const&&(all_return||!any_return){
     let table=if source_kind==ValueShape::Atom{
-     crate::const_table::ConstTable::from_atom_entries(expected.clone(),atom_entries,default_val)
+     crate::const_table::ConstTable::try_from_atom_entries(expected.clone(),atom_entries,default_val).map_err(|e|Error(e.to_string()))?
     }else{
      crate::const_table::ConstTable::from_int_entries(source_kind.clone(),expected.clone(),int_entries,default_val)
     };

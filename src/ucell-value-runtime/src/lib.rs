@@ -99,7 +99,7 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             }
             else {
                 let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-                if *shape == ValueShape::Atom { Value::Atom(text.into()) }
+                if *shape == ValueShape::Atom { Value::atom(text).map_err(|_| ())? }
                 else { Value::Text(text.to_owned()) }
             }
         }

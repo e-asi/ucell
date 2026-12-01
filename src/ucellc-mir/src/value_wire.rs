@@ -4,7 +4,7 @@
 //! bytes enter this format. The expected full logical descriptor is checked
 //! before decoding. The existing inline codec remains a separate format.
 use std::collections::{HashMap,HashSet};
-use crate::sum_layout::{ValueShape,Value,MAX_HEAP_BYTES,MAX_VECTOR_ITEMS,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
+use crate::sum_layout::{ValueShape,Value,AtomId,MAX_HEAP_BYTES,MAX_VECTOR_ITEMS,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
 use crate::owned_boundary;
 use ucellc_parser::Expr;
 
@@ -114,12 +114,12 @@ pub fn descriptor(shape:&ValueShape)->Result<String>{
  String::from_utf8(out.bytes).map_err(|_|Error("invalid portable descriptor UTF-8".into()))
 }
 #[derive(PartialEq,Eq,Hash)]
-enum Key{I64(i64),U64(u64),Bool(bool),Atom(std::sync::Arc<str>),Text(String)}
+enum Key{I64(i64),U64(u64),Bool(bool),Atom(AtomId),Text(String)}
 fn key(value:&Value)->Result<Key>{
  match value{
   Value::I64(value)=>Ok(Key::I64(*value)),Value::U64(value)=>Ok(Key::U64(*value)),
   Value::Bool(value)=>Ok(Key::Bool(*value)),Value::Text(value)=>Ok(Key::Text(value.clone())),
-  Value::Atom(value)=>Ok(Key::Atom(value.clone())),
+  Value::Atom(value)=>Ok(Key::Atom(*value)),
   _=>fail("portable Map has an invalid key"),
  }
 }
@@ -266,7 +266,7 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
    let count=input.number()?;
    if count>MAX_ATOM_BYTES{return fail("portable atom exceeds quota");}
    let name=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable atom is not UTF-8".into()))?;
-   Value::Atom(name.into())
+   Value::atom(name).map_err(|e|Error(e.to_string()))?
   }
   ValueShape::Text|ValueShape::HeapText=>{
    let count=input.number()?;
@@ -614,7 +614,7 @@ fn constant(shape:&ValueShape,expr:&Expr,budget:&mut Budget,depth:usize)->Result
   }
   (ValueShape::Atom,Expr::Atom(name))=>{
    if name.len()>MAX_ATOM_BYTES{return fail("atom constant exceeds quota");}
-   budget.literal(name.len())?;Value::Atom(name.as_str().into())
+   budget.literal(name.len())?;Value::atom(name).map_err(|e|Error(e.to_string()))?
   }
   (ValueShape::Array(child,length),Expr::Array(values)) if values.len()==*length=>Value::Array(values.iter()
    .map(|value|constant(child,value,budget,depth+1)).collect::<Result<Vec<_>>>()?),

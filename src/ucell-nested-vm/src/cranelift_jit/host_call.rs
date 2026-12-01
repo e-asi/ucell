@@ -31,6 +31,7 @@ impl FlatConstTable {
             (ValueShape::Narrow(_), super::Value::U64(n)) => out.push(*n),
             (ValueShape::Bool, super::Value::Bool(b)) => out.push(u64::from(*b)),
             (ValueShape::Char, super::Value::Char(c)) => out.push(u64::from(*c)),
+            (ValueShape::Atom, super::Value::Atom(id)) => out.push(id.raw()),
             (ValueShape::Float(super::FloatKind::F32), super::Value::Float(ucellc_mir::sum_layout::FloatValue::F32(bits))) => {
                 out.push(u64::from(*bits));
             }
@@ -89,12 +90,12 @@ impl FlatConstTable {
     }
 
     fn try_from(table: &ConstTable) -> Option<Self> {
-        if !table.result_shape.is_copy_value() {
+        if !table.result_shape.is_copy_value() && table.result_shape!=ValueShape::Atom {
             return None;
         }
         let signed_key = match &table.key_shape {
             ValueShape::I64 => true,
-            ValueShape::U64 => false,
+            ValueShape::U64 | ValueShape::Atom => false,
             ValueShape::Narrow(k) => k.signed(),
             _ => return None,
         };
@@ -135,7 +136,15 @@ impl FlatConstTable {
                 }
                 FlatKeys::SparseInt(flat_map)
             }
-            ConstStorage::Atoms(_) => return None,
+            ConstStorage::Atoms(map) => {
+                let mut flat_map=HashMap::with_capacity_and_hasher(map.len(),FastBuildHasher::default());
+                for (&id,val) in map{
+                    let off=u32::try_from(slots.len()).ok()?;
+                    Self::encode_copy_value(&table.result_shape,val,&mut slots)?;
+                    flat_map.insert(id.raw() as i64,off);
+                }
+                FlatKeys::SparseInt(flat_map)
+            },
         };
         Some(Self { signed_key, width, slots, keys, default_offset })
     }
@@ -262,7 +271,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 ValueShape::Narrow(_) => table.lookup_i128(i128::from(word)),
                 ValueShape::Atom => {
                     let atom = super::lookup_atom(word).ok_or(invalid)?;
-                    table.lookup_atom(&atom)
+                    table.lookup_atom_id(atom)
                 }
                 _ => return Err(invalid),
             };

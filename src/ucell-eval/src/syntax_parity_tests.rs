@@ -996,3 +996,25 @@ fn audit_maybe_owned_subject_alias_and_unmatched_value_parity(){
  let (i,b,j)=run_sync_engines(source);
  for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
 }
+
+#[test]
+fn atom_id_equality_map_and_constant_dispatch_across_engines(){
+ let source=r#"
+ pick(a: atom): atom ->
+    case a of
+        'zero' -> 'a'; 'one' -> 'b'; 'two' -> 'c';
+        'three' -> 'd'; 'four' -> 'e'; 'five' -> 'f';
+        'six' -> 'g'; 'seven' -> 'ready';
+        _ -> 'unknown'
+    end.
+ main(): i64 ->
+    status = pick('seven'),
+    table: Map<atom, i64> = #{'ready' => 41, 'unknown' => 0},
+    result = case map:get(table, status) of Some(n) -> n; None -> 0 end,
+    if status == 'ready' andalso pick('other') == 'unknown' -> result + 1;
+       _ -> 0
+    end.
+ "#;
+ let(i,b,j)=run_sync_engines(source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
+}

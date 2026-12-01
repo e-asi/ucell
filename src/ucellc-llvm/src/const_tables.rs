@@ -87,10 +87,10 @@ pub(super) fn emit(name:&str,table:&ConstTable)->Result<String>{
             emit_sparse(&mut out,name,&entries,false)?;
         }
         Storage::Atoms(map)=>{
-            let mut ordered=map.iter().collect::<Vec<_>>();ordered.sort_unstable_by(|a,b|a.0.cmp(b.0));
+            let mut ordered=map.iter().collect::<Vec<_>>();ordered.sort_unstable_by(|a,b|a.0.as_str().cmp(b.0.as_str()));
             let mut entries=Vec::new();let mut key_bytes=Vec::new();let mut offsets=vec![0];let mut lengths=vec![0];
             for (key,value) in ordered{
-                entries.push((atom_hash(key),values.len() as u64));values.push(Some(value));
+                entries.push((atom_hash(key.as_str()),values.len() as u64));values.push(Some(value));
                 offsets.push(key_bytes.len() as u64);lengths.push(key.len() as u64);key_bytes.extend_from_slice(key.as_bytes());
                 if key_bytes.len()>MAX_BYTES{return fail("constant atom table exceeds native byte budget");}
             }

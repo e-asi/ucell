@@ -10,7 +10,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock, RwLock, Weak, atomic::{AtomicU64, Ordering}};
 
 use crate::nested::Signature;
-use crate::sum_layout::{Value, ValueShape};
+use crate::sum_layout::{Value, ValueShape, AtomId};
+use crate::atom::AtomError;
 
 pub const PREFIX: &str = "__ucell_const_table_";
 
@@ -55,7 +56,7 @@ pub enum Storage {
     /// O(1) fast-hash lookup for sparse integer keys (e.g. 1, 100, 200, ... 1_000_000).
     SparseInt(HashMap<i128, Value, FastBuildHasher>),
     /// O(1) fast-hash lookup for atom keys.
-    Atoms(HashMap<String, Value, FastBuildHasher>),
+    Atoms(HashMap<AtomId, Value, FastBuildHasher>),
 }
 
 #[derive(Debug)]
@@ -113,22 +114,19 @@ impl ConstTable {
         Self { registry_id:None,jit_encoding:OnceLock::new(),key_shape, result_shape, storage, default }
     }
 
-    pub fn from_atom_entries(
-        result_shape: ValueShape,
-        entries: Vec<(String, Value)>,
-        default: Option<Value>,
-    ) -> Self {
-        let mut map = HashMap::with_capacity_and_hasher(entries.len(), FastBuildHasher::default());
-        for (k, v) in entries {
-            map.insert(k, v);
-        }
-        Self {
-            registry_id:None,jit_encoding:OnceLock::new(),
-            key_shape: ValueShape::Atom,
-            result_shape,
-            storage: Storage::Atoms(map),
-            default,
-        }
+    /// Fallible construction from compiler source names.
+    pub fn try_from_atom_entries(
+        result_shape:ValueShape,entries:Vec<(String,Value)>,default:Option<Value>,
+    )->Result<Self,AtomError>{
+        let mut map=HashMap::with_capacity_and_hasher(entries.len(),FastBuildHasher::default());
+        for (name,value) in entries{map.insert(AtomId::try_intern(&name)?,value);}
+        Ok(Self{registry_id:None,jit_encoding:OnceLock::new(),key_shape:ValueShape::Atom,
+            result_shape,storage:Storage::Atoms(map),default})
+    }
+    /// Host convenience for trusted, bounded names. Compiler paths use the
+    /// fallible constructor so quota exhaustion becomes a diagnostic.
+    pub fn from_atom_entries(result_shape:ValueShape,entries:Vec<(String,Value)>,default:Option<Value>)->Self{
+        Self::try_from_atom_entries(result_shape,entries,default).expect("trusted Atom table")
     }
 
     pub fn signature(&self) -> Signature {
@@ -155,10 +153,13 @@ impl ConstTable {
 
     #[inline]
     pub fn lookup_atom(&self, key: &str) -> Option<&Value> {
-        let found = match &self.storage {
-            Storage::Atoms(map) => map.get(key),
-            _ => None,
-        };
+        // Textual host lookup never interns a miss.
+        AtomId::existing(key).and_then(|id|self.lookup_atom_id(id)).or(self.default.as_ref())
+    }
+
+    #[inline]
+    pub fn lookup_atom_id(&self,key:AtomId)->Option<&Value>{
+        let found=match &self.storage{Storage::Atoms(map)=>map.get(&key),_=>None};
         found.or(self.default.as_ref())
     }
 
@@ -166,7 +167,7 @@ impl ConstTable {
         match key {
             Value::I64(n) => self.lookup_i128(i128::from(*n)),
             Value::U64(n) => self.lookup_i128(i128::from(*n)),
-            Value::Atom(name) => self.lookup_atom(name),
+            Value::Atom(id) => self.lookup_atom_id(*id),
             _ => None,
         }
     }

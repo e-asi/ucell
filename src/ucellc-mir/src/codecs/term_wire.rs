@@ -1,11 +1,8 @@
 //! UCT version 1. Nodes are in preorder. A Map stores an atom node before each value.
 //! The host sees plain tokens, so no executor-specific Heap handle crosses this ABI.
 use super::MAX_BYTES;
-use crate::sum_layout::{FloatValue, Value, WideValue, MAX_ATOM_BYTES};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use crate::sum_layout::{AtomId, FloatValue, Value, WideValue, MAX_ATOM_BYTES};
+use std::collections::{HashMap, HashSet};
 
 const MAGIC: &[u8; 4] = b"UCT\x01";
 const MAX_DEPTH: usize = 32;
@@ -17,7 +14,7 @@ const DEFAULT_ATOMS: &[&str] = &["nil", "true", "false", "ok", "error", "undefin
 // including direct calls to the token primitives.
 struct Container {
     remaining: usize,
-    keys: Option<HashSet<Arc<str>>>,
+    keys: Option<HashSet<AtomId>>,
 }
 #[derive(Default)]
 struct Tree {
@@ -25,7 +22,7 @@ struct Tree {
     nodes: usize,
 }
 impl Tree {
-    fn push(&mut self, tag: u8, count: u64, atom: Option<&Arc<str>>) -> Result<(), String> {
+    fn push(&mut self, tag: u8, count: u64, atom: Option<&AtomId>) -> Result<(), String> {
         while self.stack.last().is_some_and(|c| c.remaining == 0) {
             self.stack.pop();
         }
@@ -35,7 +32,7 @@ impl Tree {
         if let Some(parent) = self.stack.last_mut() {
             if let Some(keys) = &mut parent.keys {
                 if parent.remaining % 2 == 0
-                    && (tag != 5 || !atom.is_some_and(|key| keys.insert(key.clone())))
+                    && (tag != 5 || !atom.is_some_and(|key| keys.insert(*key)))
                 {
                     return Err("Term Map needs distinct atom keys".into());
                 }
@@ -224,14 +221,14 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
     if allowed.len() > MAX_ALLOWED {
         return Err("Term atom allow-list exceeds 256 entries".into());
     }
-    let nil: Arc<str> = Arc::from("nil");
-    let mut atoms: HashMap<&str, Arc<str>> =
-        DEFAULT_ATOMS.iter().map(|&s| (s, Arc::from(s))).collect();
+    let nil=AtomId::try_intern("nil").map_err(|e|e.to_string())?;
+    let mut atoms:HashMap<&str,AtomId>=HashMap::with_capacity(DEFAULT_ATOMS.len()+allowed.len());
+    for &name in DEFAULT_ATOMS{atoms.insert(name,AtomId::try_intern(name).map_err(|e|e.to_string())?);}
     for atom in allowed {
         let Value::Atom(name) = atom else {
             return Err("expected allowed atom".into());
         };
-        atoms.insert(name.as_ref(), name.clone());
+        atoms.insert(name.as_str(), *name);
     }
     let mut tree = Tree::default();
     let mut tokens = Vec::new();
@@ -243,7 +240,7 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
             continue;
         }
         let (mut n, mut i, mut bits) = (0, 0, 0);
-        let mut atom = nil.clone();
+        let mut atom = nil;
         let mut text = String::new();
         let mut binary = Vec::new();
         match tag {
@@ -270,7 +267,7 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
                         atom = atoms
                             .get(name)
                             .ok_or("Term atom outside allow-list")?
-                            .clone();
+                            .to_owned();
                     }
                     6 => {
                         text = std::str::from_utf8(bytes)
