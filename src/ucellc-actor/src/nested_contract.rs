@@ -395,8 +395,8 @@ impl ActorTypeContract{
  pub fn require_additive(&self,newer:&Self)->Result<()>{
   self.require_upgrade_handlers(newer)?;
   for field in &self.state{
-   if !newer.state.iter().any(|v|v.id==field.id&&
-    v.name==field.name&&v.shape==field.shape){
+   if newer.state.binary_search_by_key(&field.id,|v|v.id).ok()
+    .and_then(|index|newer.state.get(index))!=Some(field){
     return Err(error(format!("Actor state field {} changed shape",field.id)));
    }
   }
@@ -405,6 +405,25 @@ impl ActorTypeContract{
  pub fn require_upgrade_handlers(&self,newer:&Self)->Result<()>{
   if self.actor_type_id!=newer.actor_type_id||newer.version<=self.version{
    return Err(error("Actor contract version or identity mismatch"));
+  }
+  // A source rename is a removal plus a new field, not permission
+  // to reinterpret an existing field ID as a different logical member.
+  // Preserve names' IDs even during explicit state migration. New
+  // members must allocate above the immediately preceding high water.
+  let old_names:std::collections::HashMap<_,_>=self.state.iter().map(|field|(field.name.as_str(),field.id)).collect();
+  let high_water=self.state.last().map_or(0,|field|field.id);
+  for field in &newer.state{
+   match old_names.get(field.name.as_str()){
+    Some(id) if *id!=field.id=>return Err(error(format!("Actor state field {} changed stable ID",field.name))),
+    None if field.id<=high_water=>return Err(error(format!("Actor state field {} reuses an existing or retired ID {}",field.name,field.id))),
+    _=>{}
+   }
+  }
+  let handler_high_water=self.handlers.last().map_or(0,|handler|handler.id);
+  for next in &newer.handlers{
+   if next.id<=handler_high_water&&self.handlers.binary_search_by_key(&next.id,|h|h.id).is_err(){
+    return Err(error(format!("Actor Handler {} reuses a retired message ID {}",next.name,next.id)));
+   }
   }
   for previous in &self.handlers{
    let next=newer.handler(previous.id)?;
@@ -905,6 +924,16 @@ impl ActorTypeContract{
   assert!(old.require_additive(&breaking).is_err());
   assert!(old.migrate_state(&breaking,&old.state_initial).is_err());
   assert!(breaking.decode_previous(&old,&packet).is_err());
+ }
+ #[test]
+ fn explicit_migration_cannot_reassign_stable_field_ids(){
+  let old=compile("",1);
+  let mut newer=compile("flags:bool=true",2);
+  newer.state[0].name="replacement".into();
+  assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("reuses"));
+  let mut newer=compile("flags:bool=true",2);
+  newer.state[0].id=3;
+  assert!(old.require_upgrade_handlers(&newer).unwrap_err().0.contains("stable ID"));
  }
  #[test]
  fn invalid_actor_field_types_defaults_and_handler_signatures_fail_closed(){
