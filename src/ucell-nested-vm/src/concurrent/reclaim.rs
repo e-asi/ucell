@@ -1,7 +1,8 @@
 //! One lazily started destructor thread per Actor group. Each queued or
 //! running table holds an existing resource slot and both of its group
 //! reservations. The sender never waits for a queue slot on an Actor worker.
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use ucell_table::bag::BagTable;
 use ucell_table::cache::CacheTable;
@@ -44,6 +45,18 @@ impl ManagedTable {
             Self::ZSet(t) => (t.len(), t.used_bytes()),
             Self::Cache(t) => (t.len(), t.used_bytes()),
         }
+    }
+
+    pub(super) fn estimated_overhead_bytes(&self) -> usize {
+        let (entries, _) = self.live_usage();
+        let per_entry = match self {
+            Self::Set(_) => 64,
+            Self::OrderedSet(_) => 72,
+            Self::Bag(_) | Self::DuplicateBag(_) => 48,
+            Self::ZSet(_) => 96,
+            Self::Cache(_) => 80,
+        };
+        4096usize.saturating_add(entries.saturating_mul(per_entry))
     }
 
     pub(super) fn limits(&self) -> (usize, usize) {
@@ -98,6 +111,13 @@ impl Tables {
         })
     }
 
+    pub(super) fn table_count(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Batch(tables) => tables.len(),
+        }
+    }
+
     // Return credits only after the last contained value has been destroyed.
     pub(super) fn destroy(self) -> (usize, (usize, usize)) {
         match self {
@@ -126,27 +146,36 @@ enum Worker {
 }
 
 #[derive(Default)]
-pub(super) struct Reclaimer(Mutex<Worker>);
+pub(super) struct Reclaimer {
+    worker: Mutex<Worker>,
+    pending_tables: Arc<AtomicUsize>,
+}
 
 impl Reclaimer {
+    pub(super) fn pending_tables(&self) -> usize {
+        self.pending_tables.load(Ordering::Relaxed)
+    }
+
     // Prewarm before admitting an individually large table, or start lazily
     // when an owner first retires a group of collectively large small tables.
     pub(super) fn prepare(
         &self,
         release: impl Fn(usize, (usize, usize)) + Send + 'static,
     ) -> Result<(), String> {
-        let mut worker = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
         match *worker {
             Worker::Running(..) => return Ok(()),
             Worker::Finished => return Err("shared table service closed".into()),
             Worker::Dormant => {}
         }
         let (send, receive) = mpsc::channel::<Tables>();
+        let pending = Arc::clone(&self.pending_tables);
         let thread = thread::Builder::new()
             .name("ucell-table-reclaim".into())
             .spawn(move || {
                 for tables in receive {
                     let (count, limits) = tables.destroy();
+                    pending.fetch_sub(count, Ordering::Relaxed);
                     release(count, limits);
                 }
             })
@@ -156,16 +185,26 @@ impl Reclaimer {
     }
 
     pub(super) fn submit(&self, tables: Tables) -> Result<(), Tables> {
-        let worker = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
         match &*worker {
-            Worker::Running(send, _) => send.send(tables).map_err(|e| e.0),
+            Worker::Running(send, _) => {
+                let count = tables.table_count();
+                self.pending_tables.fetch_add(count, Ordering::Relaxed);
+                match send.send(tables) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        self.pending_tables.fetch_sub(count, Ordering::Relaxed);
+                        Err(e.0)
+                    }
+                }
+            }
             Worker::Dormant | Worker::Finished => Err(tables),
         }
     }
 
     pub(super) fn finish(&self) {
         let previous = {
-            let mut worker = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::replace(&mut *worker, Worker::Finished)
         };
         if let Worker::Running(send, thread) = previous {

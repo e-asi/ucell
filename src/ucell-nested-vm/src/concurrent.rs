@@ -183,6 +183,8 @@ pub struct TableMemoryAttribution {
     pub duplicate_bag_bytes: usize,
     pub zset_bytes: usize,
     pub cache_bytes: usize,
+    pub estimated_overhead_bytes: usize,
+    pub pending_reclaim_tables: usize,
 }
 
 /// Check the declared effect reply before an operation can mutate shared state.
@@ -241,6 +243,7 @@ impl Registry {
             active_heirs: state.heirs.len(),
             reserved_entries: state.rows,
             reserved_bytes: state.bytes,
+            pending_reclaim_tables: self.reclaimer.pending_tables(),
             ..TableMemoryAttribution::default()
         };
         for (_, resource) in state.entries.values() {
@@ -250,6 +253,9 @@ impl Registry {
                     let (entries, bytes) = entry.table.live_usage();
                     out.live_entries = out.live_entries.saturating_add(entries);
                     out.live_bytes = out.live_bytes.saturating_add(bytes);
+                    out.estimated_overhead_bytes = out
+                        .estimated_overhead_bytes
+                        .saturating_add(entry.table.estimated_overhead_bytes());
                     match entry.table.module() {
                         "table" => out.set_bytes = out.set_bytes.saturating_add(bytes),
                         "ordered_set_table" => {

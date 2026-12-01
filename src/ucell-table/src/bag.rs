@@ -396,4 +396,33 @@ mod tests {
         assert_eq!(t.len(), 0);
         assert_eq!(t.used_bytes(), 0);
     }
+
+    #[test]
+    fn bag_promotes_large_bucket_to_hashset_and_reports_reclamation_overhead() {
+        let mut t = BagTable::new_bag(4, 1024, 65536);
+        for i in 0..64u32 {
+            let v = format!("val_{i:04}");
+            assert!(t.insert(b(b"hot"), b(v.as_bytes())).unwrap());
+            // Re-inserting immediately must deduplicate cleanly even after HashSet promotion (>16 items).
+            assert!(!t.insert(b(b"hot"), b(v.as_bytes())).unwrap());
+        }
+        assert_eq!(t.count(b"hot"), 64);
+        assert!(t.contains(b"hot", b"val_0000"));
+        assert!(t.contains(b"hot", b"val_0063"));
+        assert!(!t.contains(b"hot", b"val_9999"));
+
+        // Empty binaries still carry non-zero reclamation overhead (P1-04).
+        let mut empty_t = BagTable::new_duplicate_bag(4, 1024, 65536);
+        for _ in 0..32 {
+            assert!(empty_t.insert(b(b""), b(b"")).unwrap());
+        }
+        let (slots, bytes) = empty_t.reclamation_size();
+        assert!(slots >= 32, "expected >=32 slots, got {slots}");
+        assert!(bytes >= 32 * 32, "expected non-zero object overhead bytes, got {bytes}");
+
+        // Large bag reclamation size also accounts for HashSet + Vec capacity.
+        let (hot_slots, hot_bytes) = t.reclamation_size();
+        assert!(hot_slots >= 64);
+        assert!(hot_bytes > t.used_bytes());
+    }
 }

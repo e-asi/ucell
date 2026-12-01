@@ -40,7 +40,7 @@ impl RestartStrategy{
  fn name(self)->&'static str{match self{Self::OneForOne=>"one_for_one",Self::OneForAll=>"one_for_all",Self::RestForOne=>"rest_for_one"}}
 }
 struct Group{strategy:RestartStrategy,limit:usize,window:Duration,history:VecDeque<Instant>,backoff:Option<Backoff>,failures:u32,stable_since:Option<Instant>}
-#[derive(Clone,Debug,Default)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct LifecycleStats{pub actors:usize,pub monitors:usize,pub links:usize,pub children:usize,pub supervisors:usize,pub starting:usize,pub backoff:usize,pub names:usize,pub exit_signals:usize,pub restarts:u64,pub restart_batches:u64,pub exits:u64}
 struct Monitor{observer:u64,target:u64,actor_type:u128,event:Option<ExitReason>,waiting:bool}
 struct Child{parent:u64,actor_type:u128,current:Option<u64>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,

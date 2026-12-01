@@ -242,21 +242,32 @@ impl Parser<'_> {
         }))
     }
 
+    fn return_sum_family(output: Option<&Type>) -> Option<&'static str> {
+        match output.map(|t| t.name.as_str()) {
+            Some("Result") => Some("Result"),
+            Some("Option") => Some("Option"),
+            _ => None,
+        }
+    }
+
     /// LC-14: Lower all `defer` markers into LIFO cleanup statements across
-    /// normal block exits, `return`, `break`, and `continue`.
+    /// normal block exits, `return`, `break`, `continue`, `case` arms, and
+    /// implicit `?` (`Result` / `Option`) early-return propagation (P1-10).
     pub(super) fn desugar_defers(&mut self, items: &mut [Item]) {
         for item in items {
             match item {
                 Item::Function(f) => {
+                    let ret_type = f.output.as_ref();
                     let mut scopes = Vec::new();
                     let body = std::mem::take(&mut f.body);
-                    f.body = self.lower_defer_block(body, &mut scopes, false, false);
+                    f.body = self.lower_defer_block(body, &mut scopes, false, false, ret_type);
                 }
                 Item::Actor(actor) => {
                     for h in &mut actor.handlers {
+                        let ret_type = h.output.as_ref();
                         let mut scopes = Vec::new();
                         let body = std::mem::take(&mut h.body);
-                        h.body = self.lower_defer_block(body, &mut scopes, false, false);
+                        h.body = self.lower_defer_block(body, &mut scopes, false, false, ret_type);
                     }
                 }
             }
@@ -282,6 +293,7 @@ impl Parser<'_> {
         scopes: &mut Vec<(bool, Vec<Vec<Statement>>)>,
         is_loop_body: bool,
         preserve_tail_value: bool,
+        ret_type: Option<&Type>,
     ) -> Vec<Statement> {
         scopes.push((is_loop_body, Vec::new()));
         let mut out = Vec::with_capacity(stmts.len());
@@ -291,7 +303,7 @@ impl Parser<'_> {
         for (idx, stmt) in stmts.into_iter().enumerate() {
             let is_last = idx + 1 == len;
             if let Some(defer_body) = Self::extract_defer_body(&stmt) {
-                let lowered_defer = self.lower_defer_block(defer_body, &mut Vec::new(), false, false);
+                let lowered_defer = self.lower_defer_block(defer_body, &mut Vec::new(), false, false, ret_type);
                 scopes.last_mut().expect("scope pushed").1.push(lowered_defer);
                 continue;
             }
@@ -303,14 +315,14 @@ impl Parser<'_> {
                         .flat_map(|(_, list)| list.iter().rev().cloned())
                         .collect();
                     if all_defers.is_empty() {
-                        out.push(Statement::Return(val_opt.map(|v| self.lower_defer_expr(v))));
+                        out.push(Statement::Return(val_opt.map(|v| self.lower_defer_expr(v, scopes, ret_type))));
                     } else if let Some(val) = val_opt {
-                        let val = self.lower_defer_expr(val);
+                        let val = self.lower_defer_expr(val, scopes, ret_type);
                         let id = self.next_sugar_id();
                         let tmp = format!("{TUPLE_BINDING_PREFIX}dret_{id}");
                         out.push(Statement::Let {
                             name: tmp.clone(),
-                            ty: None,
+                            ty: ret_type.cloned(),
                             value: val,
                         });
                         for cleanup in all_defers {
@@ -342,7 +354,7 @@ impl Parser<'_> {
                     terminated = true;
                 }
                 Statement::Block(inner) => {
-                    let lowered = self.lower_defer_block(inner, scopes, false, is_last && preserve_tail_value);
+                    let lowered = self.lower_defer_block(inner, scopes, false, is_last && preserve_tail_value, ret_type);
                     out.push(Statement::Block(lowered));
                 }
                 Statement::If {
@@ -350,9 +362,9 @@ impl Parser<'_> {
                     then_body,
                     else_body,
                 } => {
-                    let condition = self.lower_defer_expr(condition);
-                    let then_body = self.lower_defer_block(then_body, scopes, false, is_last && preserve_tail_value);
-                    let else_body = self.lower_defer_block(else_body, scopes, false, is_last && preserve_tail_value);
+                    let condition = self.lower_defer_expr(condition, scopes, ret_type);
+                    let then_body = self.lower_defer_block(then_body, scopes, false, is_last && preserve_tail_value, ret_type);
+                    let else_body = self.lower_defer_block(else_body, scopes, false, is_last && preserve_tail_value, ret_type);
                     out.push(Statement::If {
                         condition,
                         then_body,
@@ -360,8 +372,8 @@ impl Parser<'_> {
                     });
                 }
                 Statement::While { condition, body } => {
-                    let condition = self.lower_defer_expr(condition);
-                    let body = self.lower_defer_block(body, scopes, true, false);
+                    let condition = self.lower_defer_expr(condition, scopes, ret_type);
+                    let body = self.lower_defer_block(body, scopes, true, false, ret_type);
                     out.push(Statement::While { condition, body });
                 }
                 Statement::For {
@@ -369,8 +381,8 @@ impl Parser<'_> {
                     iterable,
                     body,
                 } => {
-                    let iterable = self.lower_defer_expr(iterable);
-                    let body = self.lower_defer_block(body, scopes, true, false);
+                    let iterable = self.lower_defer_expr(iterable, scopes, ret_type);
+                    let body = self.lower_defer_block(body, scopes, true, false, ret_type);
                     out.push(Statement::For {
                         name,
                         iterable,
@@ -378,12 +390,12 @@ impl Parser<'_> {
                     });
                 }
                 Statement::Match { scrutinee, arms } => {
-                    let scrutinee = self.lower_defer_expr(scrutinee);
+                    let scrutinee = self.lower_defer_expr(scrutinee, scopes, ret_type);
                     let arms = arms
                         .into_iter()
                         .map(|arm| MatchArm {
                             pattern: arm.pattern,
-                            body: self.lower_defer_block(arm.body, scopes, false, is_last && preserve_tail_value),
+                            body: self.lower_defer_block(arm.body, scopes, false, is_last && preserve_tail_value, ret_type),
                         })
                         .collect();
                     out.push(Statement::Match { scrutinee, arms });
@@ -392,11 +404,11 @@ impl Parser<'_> {
                     out.push(Statement::Let {
                         name,
                         ty,
-                        value: self.lower_defer_expr(value),
+                        value: self.lower_defer_expr(value, scopes, ret_type),
                     });
                 }
                 Statement::Expr(expr) => {
-                    let expr = self.lower_defer_expr(expr);
+                    let expr = self.lower_defer_expr(expr, scopes, ret_type);
                     let (_, current_defers) = scopes.last().expect("scope");
                     if is_last && preserve_tail_value && !current_defers.is_empty() {
                         let id = self.next_sugar_id();
@@ -429,64 +441,147 @@ impl Parser<'_> {
         out
     }
 
-    fn lower_defer_expr(&mut self, expr: Expr) -> Expr {
+    fn lower_defer_expr(
+        &mut self,
+        expr: Expr,
+        scopes: &mut Vec<(bool, Vec<Vec<Statement>>)>,
+        ret_type: Option<&Type>,
+    ) -> Expr {
         match expr {
             Expr::Case { scrutinee, arms } => Expr::Case {
-                scrutinee: Box::new(self.lower_defer_expr(*scrutinee)),
+                scrutinee: Box::new(self.lower_defer_expr(*scrutinee, scopes, ret_type)),
                 arms: arms
                     .into_iter()
-                    .map(|arm| {
-                        let mut scopes = Vec::new();
-                        MatchArm {
-                            pattern: arm.pattern,
-                            body: self.lower_defer_block(arm.body, &mut scopes, false, true),
-                        }
+                    .map(|arm| MatchArm {
+                        pattern: arm.pattern,
+                        body: self.lower_defer_block(arm.body, scopes, false, true, ret_type),
                     })
                     .collect(),
             },
             Expr::Call { callee, arguments } => Expr::Call {
-                callee: Box::new(self.lower_defer_expr(*callee)),
+                callee: Box::new(self.lower_defer_expr(*callee, scopes, ret_type)),
                 arguments: arguments
                     .into_iter()
-                    .map(|a| self.lower_defer_expr(a))
+                    .map(|a| self.lower_defer_expr(a, scopes, ret_type))
                     .collect(),
             },
-            Expr::Unary { operator, operand } => Expr::Unary {
-                operator,
-                operand: Box::new(self.lower_defer_expr(*operand)),
-            },
+            Expr::Unary { operator, operand } => {
+                let lowered_operand = self.lower_defer_expr(*operand, scopes, ret_type);
+                // P1-10: When any `defer` is active in enclosing scopes, expand `?`
+                // so early `Err`/`None` propagation executes all active defers LIFO!
+                if operator == "try" {
+                    let has_active_defers = scopes.iter().any(|(_, list)| !list.is_empty());
+                    if has_active_defers {
+                        if let Some(family) = Self::return_sum_family(ret_type) {
+                            let all_defers: Vec<Vec<Statement>> = scopes
+                                .iter()
+                                .rev()
+                                .flat_map(|(_, list)| list.iter().rev().cloned())
+                                .collect();
+                            let id = self.next_sugar_id();
+                            let ok_var = format!("{TUPLE_BINDING_PREFIX}tok_{id}");
+                            if family == "Result" {
+                                let err_var = format!("{TUPLE_BINDING_PREFIX}terr_{id}");
+                                let mut err_body = Vec::new();
+                                for cleanup in all_defers {
+                                    err_body.extend(cleanup);
+                                }
+                                err_body.push(Statement::Return(Some(Expr::Call {
+                                    callee: Box::new(Expr::Variable("Err".into())),
+                                    arguments: vec![Expr::Variable(err_var.clone())],
+                                })));
+                                return Expr::Case {
+                                    scrutinee: Box::new(lowered_operand),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                name: "Ok".into(),
+                                                binding: Some(ok_var.clone()),
+                                            },
+                                            body: vec![Statement::Expr(Expr::Variable(ok_var))],
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                name: "Err".into(),
+                                                binding: Some(err_var),
+                                            },
+                                            body: err_body,
+                                        },
+                                    ],
+                                };
+                            } else if family == "Option" {
+                                let mut none_body = Vec::new();
+                                for cleanup in all_defers {
+                                    none_body.extend(cleanup);
+                                }
+                                none_body.push(Statement::Return(Some(Expr::Call {
+                                    callee: Box::new(Expr::Variable("None".into())),
+                                    arguments: Vec::new(),
+                                })));
+                                return Expr::Case {
+                                    scrutinee: Box::new(lowered_operand),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                name: "Some".into(),
+                                                binding: Some(ok_var.clone()),
+                                            },
+                                            body: vec![Statement::Expr(Expr::Variable(ok_var))],
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                name: "None".into(),
+                                                binding: None,
+                                            },
+                                            body: none_body,
+                                        },
+                                    ],
+                                };
+                            }
+                        }
+                    }
+                }
+                Expr::Unary {
+                    operator,
+                    operand: Box::new(lowered_operand),
+                }
+            }
             Expr::Binary {
                 operator,
                 left,
                 right,
             } => Expr::Binary {
                 operator,
-                left: Box::new(self.lower_defer_expr(*left)),
-                right: Box::new(self.lower_defer_expr(*right)),
+                left: Box::new(self.lower_defer_expr(*left, scopes, ret_type)),
+                right: Box::new(self.lower_defer_expr(*right, scopes, ret_type)),
             },
             Expr::Field { base, name } => Expr::Field {
-                base: Box::new(self.lower_defer_expr(*base)),
+                base: Box::new(self.lower_defer_expr(*base, scopes, ret_type)),
                 name,
             },
             Expr::Record { name, fields } => Expr::Record {
                 name,
                 fields: fields
                     .into_iter()
-                    .map(|(k, v)| (k, self.lower_defer_expr(v)))
+                    .map(|(k, v)| (k, self.lower_defer_expr(v, scopes, ret_type)))
                     .collect(),
             },
-            Expr::Array(vals) => {
-                Expr::Array(vals.into_iter().map(|v| self.lower_defer_expr(v)).collect())
+            Expr::Array(vals) => Expr::Array(
+                vals.into_iter()
+                    .map(|v| self.lower_defer_expr(v, scopes, ret_type))
+                    .collect(),
+            ),
+            Expr::Group(inner) => {
+                Expr::Group(Box::new(self.lower_defer_expr(*inner, scopes, ret_type)))
             }
-            Expr::Group(inner) => Expr::Group(Box::new(self.lower_defer_expr(*inner))),
             Expr::Index { base, index } => Expr::Index {
-                base: Box::new(self.lower_defer_expr(*base)),
-                index: Box::new(self.lower_defer_expr(*index)),
+                base: Box::new(self.lower_defer_expr(*base, scopes, ret_type)),
+                index: Box::new(self.lower_defer_expr(*index, scopes, ret_type)),
             },
             Expr::Slice { base, start, end } => Expr::Slice {
-                base: Box::new(self.lower_defer_expr(*base)),
-                start: start.map(|s| Box::new(self.lower_defer_expr(*s))),
-                end: end.map(|e| Box::new(self.lower_defer_expr(*e))),
+                base: Box::new(self.lower_defer_expr(*base, scopes, ret_type)),
+                start: start.map(|s| Box::new(self.lower_defer_expr(*s, scopes, ret_type))),
+                end: end.map(|e| Box::new(self.lower_defer_expr(*e, scopes, ret_type))),
             },
             other => other,
         }

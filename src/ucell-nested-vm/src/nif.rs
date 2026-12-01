@@ -55,9 +55,35 @@ pub fn parse_nif_callee(name: &str) -> Option<(&str, &str)> {
     Some((module, func))
 }
 
+type NifFn = unsafe extern "C" fn(*const NifValue, usize, *mut NifValue) -> i32;
+
 struct LoadedNif {
     library: Library,
     free_fn: Option<unsafe extern "C" fn(*mut u8, usize)>,
+    /// P2-02: Per-library resolved symbol cache avoiding per-call `format!` + `dlsym`.
+    symbols: RwLock<HashMap<String, NifFn>>,
+}
+
+impl LoadedNif {
+    fn resolve_symbol(&self, module: &str, func_name: &str) -> Result<NifFn, crate::Fault> {
+        if let Some(&func) = self.symbols.read().unwrap_or_else(|p| p.into_inner()).get(func_name) {
+            return Ok(func);
+        }
+        let symbol_name = format!("ucell_nif_{func_name}\0");
+        let func: NifFn = unsafe {
+            let sym: Symbol<NifFn> = self.library.get(symbol_name.as_bytes()).map_err(|_| {
+                crate::Fault::InvalidPlan(format!(
+                    "NIF symbol `ucell_nif_{func_name}` not found in `{module}`"
+                ))
+            })?;
+            *sym
+        };
+        self.symbols
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(func_name.to_owned(), func);
+        Ok(func)
+    }
 }
 
 // SAFETY: Loaded C ABI libraries and function pointers are immutable after load.
@@ -100,7 +126,7 @@ fn load_nif_library(module: &str, lib_path: &Path) -> Result<Arc<LoadedNif>, Str
             .ok()
             .map(|sym| *sym)
     };
-    Ok(Arc::new(LoadedNif { library, free_fn }))
+    Ok(Arc::new(LoadedNif { library, free_fn, symbols: RwLock::new(HashMap::new()) }))
 }
 
 /// Load a compiled Rust `cdylib` (`.dll` / `.so` / `.dylib`) and register it under `module`.
@@ -147,20 +173,29 @@ pub fn unregister_image_libraries(release_id: [u8; 32]) -> usize {
     count
 }
 
-fn lookup_loaded(release_id: Option<[u8; 32]>, module: &str) -> Option<Arc<LoadedNif>> {
+fn lookup_in_registries<T: Clone>(
+    scoped: &HashMap<ScopedKey, T>,
+    global: &HashMap<String, T>,
+    release_id: Option<[u8; 32]>,
+    module: &str,
+) -> Option<T> {
     if let Some(rid) = release_id {
-        let guard = scoped_registry().read().unwrap_or_else(|p| p.into_inner());
-        if let Some(found) = guard.get(&(rid, module.to_owned())) {
-            return Some(Arc::clone(found));
+        if let Some(found) = scoped.get(&(rid, module.to_owned())) {
+            return Some(found.clone());
         }
         // Strict version isolation (P1-05): if this release_id has ANY scoped NIF
         // registered, never silently fall back to the legacy global registry.
-        if guard.keys().any(|(k_rid, _)| *k_rid == rid) {
+        if scoped.keys().any(|(k_rid, _)| *k_rid == rid) {
             return None;
         }
     }
-    let guard = registry().read().unwrap_or_else(|p| p.into_inner());
-    guard.get(module).cloned()
+    global.get(module).cloned()
+}
+
+fn lookup_loaded(release_id: Option<[u8; 32]>, module: &str) -> Option<Arc<LoadedNif>> {
+    let scoped = scoped_registry().read().unwrap_or_else(|p| p.into_inner());
+    let global = registry().read().unwrap_or_else(|p| p.into_inner());
+    lookup_in_registries(&scoped, &global, release_id, module)
 }
 
 /// Read-only argument views stay valid until the native function returns.
@@ -227,14 +262,9 @@ pub(crate) fn invoke_bounded_for_image<'a>(
     let mut c_args = Vec::new();
     c_args.try_reserve_exact(args.len()).map_err(|_| Fault::MemoryExceeded)?;
     for arg in args { c_args.push(arg?.abi()); }
-    let symbol_name = format!("ucell_nif_{func_name}\0");
+    let sym = loaded.resolve_symbol(module, func_name)?;
     let mut out = NifValue::default();
-    let status = unsafe {
-        let sym: Symbol<unsafe extern "C" fn(*const NifValue, usize, *mut NifValue) -> i32> =
-            loaded.library.get(symbol_name.as_bytes()).map_err(|_|
-                Fault::InvalidPlan(format!("NIF symbol `ucell_nif_{func_name}` not found in `{module}`")))?;
-        sym(c_args.as_ptr(), c_args.len(), &mut out)
-    };
+    let status = unsafe { sym(c_args.as_ptr(), c_args.len(), &mut out) };
     drop(c_args);
     decode_result(module, func_name, status, out, loaded.free_fn, max_return_bytes)
 }
@@ -400,5 +430,27 @@ mod isolation_tests {
         assert!(lookup_loaded(Some(img_b), "missing_mod").is_none());
         assert_eq!(unregister_image_libraries(img_a), 0);
         assert_eq!(unregister_image_libraries(img_b), 0);
+    }
+
+    #[test]
+    fn strict_release_isolation_blocks_global_fallback_when_image_is_scoped() {
+        let img_v1 = [0x11u8; 32];
+        let img_v2 = [0x22u8; 32];
+        let img_unscoped = [0x33u8; 32];
+
+        let mut scoped: HashMap<ScopedKey, &str> = HashMap::new();
+        let mut global: HashMap<String, &str> = HashMap::new();
+        global.insert("crypto".to_owned(), "global_crypto");
+        global.insert("math".to_owned(), "global_math");
+        scoped.insert((img_v1, "crypto".to_owned()), "v1_crypto");
+        scoped.insert((img_v2, "crypto".to_owned()), "v2_crypto");
+
+        // Scoped images resolve their own version and never leak global modules.
+        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v1), "crypto"), Some("v1_crypto"));
+        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v2), "crypto"), Some("v2_crypto"));
+        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_v1), "math"), None);
+        // Unscoped release or None falls back to legacy global registry.
+        assert_eq!(lookup_in_registries(&scoped, &global, Some(img_unscoped), "math"), Some("global_math"));
+        assert_eq!(lookup_in_registries(&scoped, &global, None, "crypto"), Some("global_crypto"));
     }
 }

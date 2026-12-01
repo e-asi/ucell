@@ -568,3 +568,55 @@ fn main() -> i64 {
     assert_eq!(run.outcome.error, None, "actor error: {:?}", run.outcome);
     assert_eq!(run.outcome.reply, Some(V::I64(110)));
 }
+
+#[test]
+fn lc14_defer_runs_on_try_propagation_and_case_return_parity() {
+    let source = r#"
+fn fail_res(ok: bool) -> Result<i64, i64> {
+    if ok -> begin return Ok(10); end; _ -> begin return Err(99); end end
+}
+fn fail_opt(ok: bool) -> Option<i64> {
+    if ok -> begin return Some(20); end; _ -> begin return None(); end end
+}
+fn with_res_try(ok: bool) -> Result<i64, i64> {
+    defer print("R1");
+    v = fail_res(ok)?;
+    defer print("R2");
+    return Ok(v + 1);
+}
+fn with_opt_try(ok: bool) -> Option<i64> {
+    defer print("O1");
+    v = fail_opt(ok)?;
+    return Some(v + 2);
+}
+fn with_case_return(x: i64) -> i64 {
+    defer print("C1");
+    v = case x of
+        1 -> begin
+            defer print("C2");
+            return 77;
+        end;
+        _ -> 88
+    end;
+    return v;
+}
+fn main() -> i64 {
+    r_err = case with_res_try(false) of Ok(v) -> v; Err(e) -> e end;
+    print("|");
+    r_ok = case with_res_try(true) of Ok(v) -> v; Err(e) -> e end;
+    print("|");
+    o_none = with_opt_try(false) ?? 5;
+    print("|");
+    c_ret = with_case_return(1);
+    return r_err + r_ok + o_none + c_ret;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(99 + 11 + 5 + 77);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(i.output, b"R1|R2R1|O1|C2C1");
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(b.output, b"R1|R2R1|O1|C2C1");
+    assert_eq!(j.reply, Some(expected));
+    assert_eq!(j.output, b"R1|R2R1|O1|C2C1");
+}

@@ -1,10 +1,38 @@
 //! Binary module cache (`.ucm`, Way 2) and single-file package / escriptize (`.ucp`, Ways 3 & 4).
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use crate::config::ProjectConfig;
 use crate::{load_in_memory_dynamic, load_in_memory_native};
 use ucellc_parser::Program;
+
+
+/// Generate a process- and thread-unique temporary path next to `target` so
+/// concurrent builds never collide on a fixed `.tmp` filename (`P2-03`).
+fn unique_temp_path(target: &Path, tag: &str) -> PathBuf {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    target.with_file_name(format!(".{base}.{tag}.{pid}.{seq}.tmp"))
+}
+
+fn atomic_write_file(target: &Path, tag: &str, bytes: &[u8]) -> Result<(), String> {
+    let tmp = unique_temp_path(target, tag);
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot finalize {}: {e}", target.display()));
+    }
+    Ok(())
+}
 
 const UCM_MAGIC: &[u8; 4] = b"UCM1";
 const UCP_MAGIC: &[u8; 4] = b"UCP1";
@@ -171,11 +199,7 @@ fn compile_modules(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<()
 
     for (name, ucm_path, source) in needs_write {
         let encoded = encode_ucm(&name, &source);
-        let tmp = ucm_path.with_extension("ucm.tmp");
-        fs::write(&tmp, &encoded)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, &ucm_path)
-            .map_err(|e| format!("cannot finalize {}: {e}", ucm_path.display()))?;
+        atomic_write_file(&ucm_path, "ucm", &encoded)?;
     }
 
     Ok((CompileReport {
@@ -250,11 +274,7 @@ pub fn pack_project_checked(
     }
     final_bytes.extend_from_slice(&payload);
 
-    let tmp = output.with_extension("ucp.tmp");
-    fs::write(&tmp, &final_bytes)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &output)
-        .map_err(|e| format!("cannot finalize {}: {e}", output.display()))?;
+    atomic_write_file(&output, "ucp", &final_bytes)?;
 
     #[cfg(unix)]
     if executable {
