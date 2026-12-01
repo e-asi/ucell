@@ -118,7 +118,7 @@ pub struct EnumDecl{pub name:String,pub type_params:Vec<String>,pub type_bounds:
 pub struct EnumVariant{pub name:String,pub payload:Option<Type>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Item{Function(Function),Actor(Actor)}
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
 pub struct Type{pub name:String,pub arguments:Vec<Type>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Parameter{pub name:String,pub ty:Type}

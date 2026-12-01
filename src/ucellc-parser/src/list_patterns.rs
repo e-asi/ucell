@@ -921,6 +921,22 @@ impl Parser<'_> {
         let choice=Expr::Variable(format!("{PREFIX}_{id}_choice"));
         let unmatched=rows.len() as u64;
         let mut body=vec![binding(format!("{PREFIX}_{id}_choice"),Expr::UnsignedInteger(unmatched))];
+        let dispatch=if rows.len()>=9&&rows.last().is_some_and(|r|r.guard.is_none()&&r.patterns.iter().all(|p|matches!(p,ListElement::Binding(_)))&&CasePattern::repeated_names(|visit|{for p in &r.patterns{p.visit_bindings(visit);}}).is_empty()){
+            (0..params.len()).filter_map(|column|{
+                let mut keys=HashSet::new();let mut signed=None;
+                for row in &rows[..rows.len()-1]{
+                    let ListElement::Literal(key)=&row.patterns[column]else{return None;};
+                    // Keep integer domains distinct; the backend's switch
+                    // lowering will validate the exact parameter shape.
+                    let kind=match key{Pattern::Integer(_)=>true,Pattern::UnsignedInteger(_)=>false,_=>return None};
+                    if signed.is_some_and(|previous|previous!=kind){return None;}signed=Some(kind);
+                    keys.insert(key);
+                }
+                (keys.len()>=8).then_some((column,keys.len()))
+            }).max_by_key(|(_,n)|*n).map(|(column,_)|column)
+        }else{None};
+        let mut grouped:Vec<MatchArm>=Vec::new();
+        let mut group_index=HashMap::new();
         let mut selected=Vec::with_capacity(rows.len());
         let mut exhaustive=false;
         for (index,mut row) in rows.into_iter().enumerate(){
@@ -934,7 +950,8 @@ impl Parser<'_> {
             });
             let mut sizes=PatternSizes::collect("test",|visit|row.visit_names(visit));
             let mut tests=Vec::new();
-            for (pattern,param) in row.patterns.iter().zip(params){
+            for (column,(pattern,param)) in row.patterns.iter().zip(params).enumerate(){
+                if dispatch==Some(column)&&index+1<unmatched as usize{continue;}
                 if let Some(test)=test_member(pattern,pattern.probe(Expr::Variable(param.clone())),&mut sizes){tests.push(test);}
             }
             // Balanced, left-to-right short-circuit conditions avoid deep
@@ -952,7 +969,17 @@ impl Parser<'_> {
             let condition=with_repeated(condition,repeated,|capture|row.collect(params,capture));
             let mut captures=Capture::bindings();row.collect(params,&mut captures);
             let condition=with_guard(condition,row.guard.as_ref(),||captures.body.clone());
-            select_arm(&mut body,&choice,condition,index);
+            if let Some(column)=dispatch.filter(|_|index+1<unmatched as usize){
+                let ListElement::Literal(key)=&row.patterns[column]else{unreachable!()};
+                let group=*group_index.entry(key.clone()).or_insert_with(||{let i=grouped.len();grouped.push(MatchArm{pattern:key.clone(),body:Vec::new()});i});
+                select_arm(&mut grouped[group].body,&choice,condition,index);
+            }else{
+                if let Some(column)=dispatch{
+                    grouped.push(MatchArm{pattern:Pattern::Wildcard,body:Vec::new()});
+                    body.push(Statement::Match{scrutinee:Expr::Variable(params[column].clone()),arms:std::mem::take(&mut grouped)});
+                }
+                select_arm(&mut body,&choice,condition,index);
+            }
             captures.body.extend(arm_body);
             selected.push(MatchArm{pattern:if exhaustive{Pattern::Wildcard}else{Pattern::UnsignedInteger(index as u64)},body:captures.body});
         }

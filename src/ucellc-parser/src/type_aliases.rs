@@ -15,6 +15,7 @@ pub fn builtin_type(name: &str) -> bool {
 struct Aliases<'a> {
     definitions: HashMap<&'a str, &'a TypeAlias>,
     nominal: Option<HashMap<&'a str, usize>>,
+    resolved:std::cell::RefCell<HashMap<(Type,Vec<String>),Type>>,
 }
 
 fn limit(depth: usize, remaining: &mut usize) -> Result<(), String> {
@@ -36,10 +37,14 @@ fn copy_type(ty: &Type, depth: usize, remaining: &mut usize) -> Result<Type, Str
 
 impl<'a> Aliases<'a> {
     fn ty(&self, ty: &Type, parameters: &[String]) -> Result<Type, String> {
+        let key=(ty.clone(),parameters.to_vec());
+        if let Some(resolved)=self.resolved.borrow().get(&key){return Ok(resolved.clone());}
         let names = parameters.iter().map(|name| Type { name: name.clone(), arguments: vec![] })
             .collect::<Vec<_>>();
         let bindings = parameters.iter().map(String::as_str).zip(&names).collect();
-        self.resolve(ty, &bindings, &mut vec![], 0, &mut 4096)
+        let resolved=self.resolve(ty, &bindings, &mut vec![], 0, &mut 4096)?;
+        let mut cache=self.resolved.borrow_mut();if cache.len()<16384{cache.insert(key,resolved.clone());}
+        Ok(resolved)
     }
 
     fn resolve(&self, ty: &Type, bindings: &HashMap<&str, &Type>, active: &mut Vec<&'a str>,
@@ -202,7 +207,7 @@ pub(super) fn constant_type<'a>(ty: &Type, aliases: impl Iterator<Item = &'a Typ
     -> Result<Type, String> {
     let definitions: HashMap<_, _> = aliases.map(|alias| (alias.name.as_str(), alias)).collect();
     if definitions.is_empty() { return Ok(ty.clone()); }
-    Aliases { definitions, nominal: None }.ty(ty, &[])
+    Aliases { definitions, nominal: None,resolved:Default::default() }.ty(ty, &[])
 }
 
 /// Resolve all type occurrences after name resolution and erase aliases.
@@ -228,7 +233,7 @@ pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySel
             &actor.name
         }
     }).chain(program.traits.iter().map(|decl| decl.name.as_str())).collect::<HashSet<_>>();
-    let mut aliases = Aliases { definitions: HashMap::new(),
+    let mut aliases = Aliases { definitions: HashMap::new(),resolved:Default::default(),
         nominal: Some(nominal.iter().map(|(name, arity)| (name.as_str(), *arity)).collect()) };
     for alias in &definitions {
         if names.contains(alias.name.as_str()) || nominal.contains_key(&alias.name) ||

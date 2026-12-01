@@ -325,7 +325,17 @@ pub fn value_intrinsic_signature(name:&str)->Option<Signature>{
  Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})
 }
 pub fn value_intrinsic_signatures()->HashMap<String,Signature>{ucellc_parser::value_builtins::NAMES.iter().map(|name|((*name).into(),value_intrinsic_signature(name).unwrap())).collect()}
-fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
+/// One bounded concrete-type cache for the entire lowering unit. Type
+/// keys are structural and scoped to this program's nominal definitions.
+type ShapeCache=std::cell::RefCell<HashMap<ucellc_parser::Type,std::sync::Arc<ValueShape>>>;
+fn cached_shape(cache:&ShapeCache,ty:&ucellc_parser::Type,defs:&[TypeDecl])->Result<ValueShape>{
+ if let Some(found)=cache.borrow().get(ty){return Ok(found.as_ref().clone());}
+ let resolved=shape(ty,defs)?;
+ let mut cache=cache.borrow_mut();
+ if cache.len()<16384{cache.insert(ty.clone(),std::sync::Arc::new(resolved.clone()));}
+ Ok(resolved)
+}
+fn signature_table(program:&Program,cache:&ShapeCache)->Result<HashMap<String,Signature>>{
  if !program.imports.is_empty(){return fail("nested native program has unresolved imports");}
  // Standalone MIR/LLVM callers receive the same bounded type-definition
  // checks even when a malformed declaration happens to be unused.
@@ -334,7 +344,7 @@ fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
    TypeDecl::Struct(declaration)=>&declaration.name,
    TypeDecl::Enum(declaration)=>&declaration.name,
   };
-  shape(&ucellc_parser::Type{name:name.clone(),arguments:Vec::new()},&program.types)?;
+  cached_shape(cache,&ucellc_parser::Type{name:name.clone(),arguments:Vec::new()},&program.types)?;
  }
  let mut table=intrinsic_signatures();
  for item in &program.items{
@@ -353,9 +363,9 @@ fn signature_table(program:&Program)->Result<HashMap<String,Signature>>{
     "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear"){
    return fail("nested native constructors and output names are reserved");
   }
-  let parameters=f.params.iter().map(|p|shape(&p.ty,&program.types))
+  let parameters=f.params.iter().map(|p|cached_shape(cache,&p.ty,&program.types))
    .collect::<Result<Vec<_>>>()?;
-  let result=f.output.as_ref().map(|ty|shape(ty,&program.types)).transpose()?;
+  let result=f.output.as_ref().map(|ty|cached_shape(cache,ty,&program.types)).transpose()?;
   if table.insert(f.name.clone(),Signature{parameters,result}).is_some(){
    return fail(format!("duplicate nested native function {}",f.name));
   }
@@ -372,7 +382,7 @@ struct LoopFrame{
 }
 struct Lower<'a>{
  signature:Signature,all:&'a HashMap<String,Signature>,
- defs:&'a [TypeDecl],
+ defs:&'a [TypeDecl],shape_cache:&'a ShapeCache,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,op_count:usize,
  blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
  loops:Vec<LoopFrame>,capture_names:Vec<String>,recoverable:bool,actor_vm:bool,
@@ -505,7 +515,7 @@ impl<'program> Lower<'program>{
   self.kinds.get(r.0).ok_or_else(||Error("missing typed nested register".into()))
  }
  fn named_shape(&self,name:&str)->Result<ValueShape>{
-  shape(&ucellc_parser::Type{name:name.into(),arguments:Vec::new()},self.defs)
+  cached_shape(self.shape_cache,&ucellc_parser::Type{name:name.into(),arguments:Vec::new()},self.defs)
  }
  fn field(kind:&ValueShape,name:&str)->Result<(usize,ValueShape)>{
   let ValueShape::Struct{fields,..}=kind else{
@@ -861,7 +871,7 @@ impl<'program> Lower<'program>{
    fields:vec![("key".into(),key),("value".into(),value)]}))
  }
  fn comprehension_scope(&self,qualifiers:&[Qualifier])->Result<Lower<'_>>{
-  let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,kinds:Vec::with_capacity(self.locals.len()),
+  let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,shape_cache:self.shape_cache,kinds:Vec::with_capacity(self.locals.len()),
    parameters:Vec::new(),op_count:0,blocks:Vec::new(),current:Block(0),locals:HashMap::with_capacity(self.locals.len()),
    loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new(),
    locations:Vec::new(),const_tables:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
@@ -1529,7 +1539,7 @@ impl<'program> Lower<'program>{
      }
      for statement in prefix{
       if let Statement::Let{name,ty,value}=statement{
-       let kind=match ty{Some(ty)=>shape(ty,self.defs)?,None=>scope.infer(value)?};
+       let kind=match ty{Some(ty)=>cached_shape(self.shape_cache,ty,self.defs)?,None=>scope.infer(value)?};
        let reg=scope.reg(kind)?;
        scope.locals.insert(name.clone(),reg);
       }
@@ -2680,7 +2690,7 @@ impl<'program> Lower<'program>{
      return fail("nested native local shadows an existing binding");
     }
     let expected=match ty{
-     Some(ty)=>shape(ty,self.defs)?,None=>self.infer(value)?,
+     Some(ty)=>cached_shape(self.shape_cache,ty,self.defs)?,None=>self.infer(value)?,
     };
     let v=self.expr(value,&expected)?;
     self.locals.insert(name.clone(),v);Ok(())
@@ -3409,7 +3419,8 @@ fn lower_profiles(
  }else{None};
  let program=expanded.as_ref().unwrap_or(program);
  if expanded.is_some(){ucellc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;}
- let signatures=signature_table(program)?;
+ let shape_cache=ShapeCache::default();
+ let signatures=signature_table(program,&shape_cache)?;
  for name in captures.keys(){
   if !signatures.contains_key(name){
    return fail(format!("capture table names unknown native function {name}"));
@@ -3421,7 +3432,7 @@ fn lower_profiles(
  let retains=|name:&str|retained.filter(|(entry,_)|*entry==name).map(|(_,names)|names);
  let mut result=Vec::new();let mut returns=Vec::new();
  for f in &functions{
-  let (lowered,sites)=lower_entry(f,program,&signatures,captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[])?;
+  let (lowered,sites)=lower_entry(f,program,&signatures,&shape_cache,captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[])?;
   result.push(lowered);
   returns.extend(sites);
  }
@@ -3442,7 +3453,7 @@ fn lower_profiles(
   if blocks>MAX_BLOCKS||registers>MAX_REGS||operations>MAX_OPS{continue;}
   let combined=group.iter().map(|&index|{
    let partners=group.iter().copied().filter(|&peer|peer!=index).map(|peer|functions[peer]).collect::<Vec<_>>();
-   lower_entry(functions[index],program,&signatures,None,None,actor_vm,&partners).map(|(function,_)|function)
+   lower_entry(functions[index],program,&signatures,&shape_cache,None,None,actor_vm,&partners).map(|(function,_)|function)
   }).collect::<Result<Vec<_>>>();
   // The original functions have already passed verification. A size or
   // control-flow limit on the combined graph cannot reject valid source.
@@ -3464,7 +3475,7 @@ fn lower_profiles(
  Ok((result,returns))
 }
 fn lower_entry(
- f:&ucellc_parser::Function,program:&Program,signatures:&HashMap<String,Signature>,
+ f:&ucellc_parser::Function,program:&Program,signatures:&HashMap<String,Signature>,shape_cache:&ShapeCache,
  captures:Option<&[String]>,retained:Option<&[String]>,actor_vm:bool,partners:&[&ucellc_parser::Function],
 )->Result<(Function,Vec<session::ReturnSite>)>{
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
@@ -3481,7 +3492,7 @@ fn lower_entry(
    }
    let param=f.params.iter().find(|p|p.name==*name)
     .ok_or_else(||Error(format!("Actor state capture is not a parameter: {name}")))?;
-   captured.push(shape(&param.ty,&program.types)?);
+   captured.push(cached_shape(shape_cache,&param.ty,&program.types)?);
   }
   let fn_spans=program.spans.get(&f.name);
   let mut call_locs:HashMap<String,std::collections::VecDeque<SourceLoc>>=HashMap::new();
@@ -3492,7 +3503,7 @@ fn lower_entry(
   let decl_loc=fn_spans.map(|s|s.decl).filter(|l|l.line!=0);
   let file=fn_spans.map(|s|s.file.clone()).filter(|s|!s.is_empty());
   let mut builder=Lower{
-   signature:signature.clone(),all:signatures,defs:&program.types,
+   signature:signature.clone(),all:signatures,defs:&program.types,shape_cache,
    parameters:Vec::new(),kinds:Vec::new(),op_count:0,
    blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
    current:Block(0),locals:HashMap::new(),loops:Vec::new(),
