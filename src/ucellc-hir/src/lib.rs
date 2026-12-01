@@ -1,5 +1,6 @@
 //! Early semantic checking. Not yet full ownership/effect/borrow checking.
 use std::collections::{HashMap,HashSet};
+use std::{cell::RefCell,rc::Rc};
 use ucellc_parser::{Actor,Expr,Function,Item,Program,Statement,Type,Parameter,Pattern,MatchArm,ComprehensionOutput,Qualifier,VOID_TYPE};
 use ucellc_parser::narrow::{NarrowInt, integer_literal};
 use ucellc_parser::float::{FloatKind, is_literal_expression};
@@ -7,7 +8,7 @@ use ucellc_parser::wide::{self,WideInt};
 pub mod aggregates;
 use aggregates::AggregateTypes;
 
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Hash)]
 pub enum Ty{
  I64,U64,Narrow(NarrowInt),Wide(WideInt),Float(FloatKind),Bool,Atom,Char,String,Unit,
  Option(Box<Ty>),Result(Box<Ty>,Box<Ty>),
@@ -167,9 +168,48 @@ fn numeric_pair(lhs:&Ty,rhs:&Ty,left:&Expr,right:&Expr)->Option<Ty>{
  if rhs==&Ty::U64&&compatible(rhs,lhs,left){return Some(Ty::U64);}
  None
 }
+/// Compilation-local type interner: no global lock or permanently retained
+/// types. Speculative Context clones share the immutable canonical values.
+#[derive(Clone,Default)]
+struct TypePool(Rc<RefCell<HashSet<Rc<Ty>>>>);
+impl TypePool{
+ fn intern(&self,ty:Ty)->Rc<Ty>{
+  let mut types=self.0.borrow_mut();
+  if let Some(existing)=types.get(&ty){return existing.clone();}
+  let value=Rc::new(ty);types.insert(value.clone());value
+ }
+}
+/// Lexical rollback log instead of cloning all locals on every branch.
+/// Rejected duplicate bindings still restore their previous types.
+#[derive(Clone,Default)]
+struct LocalBindings{
+ values:HashMap<String,Rc<Ty>>,
+ undo:Vec<(String,Option<Rc<Ty>>)>,
+ depth:usize,
+ pool:TypePool,
+}
+impl LocalBindings{
+ fn with_pool(pool:TypePool)->Self{Self{pool,..Self::default()}}
+ fn get(&self,name:&str)->Option<&Ty>{self.values.get(name).map(Rc::as_ref)}
+ fn contains_key(&self,name:&str)->bool{self.values.contains_key(name)}
+ fn insert(&mut self,name:String,ty:Ty)->Option<Rc<Ty>>{
+  let value=self.pool.intern(ty);
+  if self.depth==0{return self.values.insert(name,value);}
+  let old=self.values.insert(name.clone(),value);
+  self.undo.push((name,old.clone()));old
+ }
+ fn enter(&mut self)->usize{self.depth+=1;self.undo.len()}
+ fn leave(&mut self,mark:usize){
+  while self.undo.len()>mark{
+   let (name,old)=self.undo.pop().expect("scope undo");
+   if let Some(ty)=old{self.values.insert(name,ty);}else{self.values.remove(&name);}
+  }
+  self.depth-=1;
+ }
+}
 #[derive(Clone)]
 struct Context<'a>{
- locals:HashMap<String,Ty>,
+ locals:LocalBindings,
  fields:HashMap<String,Ty>,
  functions:&'a HashMap<String,(Vec<Ty>,Ty)>,
  types:&'a AggregateTypes,
@@ -330,7 +370,7 @@ impl Context<'_>{
   if self.restricted_aggregates{
    self.diagnostics.push(err("ComprehensionBackendUnsupported","comprehensions require synchronous non-Actor functions"));
   }
-  let original=self.locals.clone();self.known.clear();
+  let mark=self.locals.enter();self.known.clear();
   for qualifier in qualifiers{
    match qualifier{
     Qualifier::Generate{name,iterable}=>{
@@ -381,7 +421,7 @@ impl Context<'_>{
     Ty::Binary
    }
   };
-  self.locals=original;self.known.clear();
+  self.locals.leave(mark);self.known.clear();
   self.sequence_type(&result);self.reject_restricted_aggregate(&result);result
  }
  fn collection_call(&mut self,name:&str,arguments:&[Expr],expected:Option<&Ty>)->Ty{
@@ -1292,34 +1332,35 @@ impl Context<'_>{
    Statement::Expr(expr)=>{self.resolve(expr);}
    Statement::Block(body)=>{
     self.known.clear();
-    let original=self.locals.clone();
+    let mark=self.locals.enter();
     for s in body{self.stmt(s);}
-    self.locals=original;
+    self.locals.leave(mark);
     self.known.clear();
    }
    Statement::If{condition,then_body,else_body}=>{
     if self.resolve(condition)!=Ty::Bool{
      self.diagnostics.push(err("TypeMismatch","if condition must be bool"));
     }
-    let original=self.locals.clone();
+    let mark=self.locals.enter();
     self.known.clear();
     for s in then_body{self.stmt(s);}
-    self.locals=original.clone();
+    self.locals.leave(mark);
     self.known.clear();
+    let mark=self.locals.enter();
     for s in else_body{self.stmt(s);}
-    self.locals=original;
+    self.locals.leave(mark);
     self.known.clear();
    }
    Statement::While{condition,body}=>{
     if self.resolve(condition)!=Ty::Bool{
      self.diagnostics.push(err("TypeMismatch","while condition must be bool"));
     }
-    let original=self.locals.clone();
+    let mark=self.locals.enter();
     self.known.clear();
     self.loop_depth+=1;
     for s in body{self.stmt(s);}
     self.loop_depth-=1;
-    self.locals=original;
+    self.locals.leave(mark);
     self.known.clear();
    }
    Statement::For{name,iterable,body}=>{
@@ -1336,7 +1377,7 @@ impl Context<'_>{
       Ty::Other("<error>".into())
      }
     };
-    let original=self.locals.clone();
+    let mark=self.locals.enter();
     self.known.clear();
     if name!="_"{
      if self.locals.contains_key(name){
@@ -1346,7 +1387,7 @@ impl Context<'_>{
     self.loop_depth+=1;
     for statement in body{self.stmt(statement);}
     self.loop_depth-=1;
-    self.locals=original;
+    self.locals.leave(mark);
     self.known.clear();
    }
    Statement::Break|Statement::Continue=>{
@@ -1360,7 +1401,37 @@ impl Context<'_>{
    }
   }
  }
+ fn check_case_body(&mut self,body:&[Statement],value:bool,result:&mut Option<Ty>){
+     if value {
+      let (tail,prefix)=body.split_last().map_or((None,&[][..]),|(tail,prefix)|(Some(tail),prefix));
+      for stmt in prefix{self.stmt(stmt);}
+      if let Some(Statement::Expr(expr))=tail{
+       let actual=if is_assignment(expr){self.resolve(expr);Ty::Unit}else{self.resolve_expected(expr,result.as_ref())};
+       if let Some(expected)=result.as_ref(){
+        if !compatible(expected,&actual,expr){
+         self.diagnostics.push(err("TypeMismatch",format!("case branch expects {expected:?}, got {actual:?}")));
+        }
+       }else{*result=Some(actual);}
+      }else if let Some(statement)=tail{
+       self.stmt(statement);
+       if !block_returns(body,self.types) && !matches!(statement,Statement::Break|Statement::Continue){
+        self.diagnostics.push(err("CaseValue","a case branch must produce a value"));
+       }
+      }else{
+       self.diagnostics.push(err("CaseValue","a case branch must produce a value"));
+      }
+     }else{
+      for stmt in body{self.stmt(stmt);}
+     }
+ }
  fn match_arms(&mut self,scrutinee:&Expr,arms:&[MatchArm],value:bool,result_hint:Option<&Ty>)->Ty{
+    if let Some(body)=ucellc_parser::unconditional_block(scrutinee,arms){
+     let mark=self.locals.enter();self.known.clear();
+     let mut result=result_hint.cloned();
+     self.check_case_body(body,value,&mut result);
+     self.locals.leave(mark);self.known.clear();
+     return result.unwrap_or(Ty::Unit);
+    }
     // A directly constructed sum has no intrinsic Result/Option type.
     // Match the same strict contextual convention as tagged MIR: only
     // the current function's explicit sum return type can provide it.
@@ -1398,11 +1469,10 @@ impl Context<'_>{
     let mut atoms=HashSet::new();
     let mut wildcard=false;
     let mut variants=HashSet::new();
-    let original=self.locals.clone();
     let mut result=result_hint.cloned();
     self.known.clear();
     for (index,arm) in arms.iter().enumerate(){
-     self.locals=original.clone();
+     let mark=self.locals.enter();
      self.known.clear();
      let already_complete=match &scrutinee_ty{
       Ty::Bool=>bool_seen.len()==2,
@@ -1476,7 +1546,7 @@ impl Context<'_>{
          // A payload wildcard accepts the variant but does not add
          // an accessible variable to the arm's lexical scope.
          if var!="_"{
-          if original.contains_key(var){
+          if self.locals.contains_key(var){
            self.diagnostics.push(err("DuplicateBinding",
             format!("pattern binding shadows existing local {var}")));
           }else{
@@ -1490,28 +1560,8 @@ impl Context<'_>{
        }
       }
      }
-     if value {
-      let (tail,prefix)=arm.body.split_last().map_or((None,&[][..]),|(tail,prefix)|(Some(tail),prefix));
-      for stmt in prefix{self.stmt(stmt);}
-      if let Some(Statement::Expr(expr))=tail{
-       let actual=if is_assignment(expr){self.resolve(expr);Ty::Unit}else{self.resolve_expected(expr,result.as_ref())};
-       if let Some(expected)=&result{
-        if !compatible(expected,&actual,expr){
-         self.diagnostics.push(err("TypeMismatch",format!("case branch expects {expected:?}, got {actual:?}")));
-        }
-       }else{result=Some(actual);}
-      }else if let Some(statement)=tail{
-       self.stmt(statement);
-       if !block_returns(&arm.body,self.types) && !matches!(statement,Statement::Break|Statement::Continue){
-        self.diagnostics.push(err("CaseValue","a case branch must produce a value"));
-       }
-      }else{
-       self.diagnostics.push(err("CaseValue","a case branch must produce a value"));
-      }
-     }else{
-      for stmt in &arm.body{self.stmt(stmt);}
-     }
-     self.locals=original.clone();
+     self.check_case_body(&arm.body,value,&mut result);
+     self.locals.leave(mark);
      self.known.clear();
     }
     let sum_complete=match &scrutinee_ty{
@@ -1666,18 +1716,18 @@ fn has_aggregate_statements(body:&[Statement],types:&AggregateTypes,
 }
 fn check_fn(
  f:&Function, fields:&HashMap<String,Ty>,
- functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,in_actor:bool,native_entry:bool,managed_vm:bool
+ functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode
 )->Vec<Diagnostic>{
- check_fn_locals(f,fields,functions,types,CheckMode{in_actor,native_entry,managed_vm},None)
+ check_fn_locals(f,fields,functions,types,mode,None)
 }
 enum LocalInference<'a>{Roots(&'a mut Vec<(usize,Type)>),All(&'a mut HashMap<*const Statement,Type>)}
-struct CheckMode{in_actor:bool,native_entry:bool,managed_vm:bool}
+struct CheckMode{in_actor:bool,native_entry:bool,managed_vm:bool,pool:TypePool}
 fn check_fn_locals(
  f:&Function, fields:&HashMap<String,Ty>,
  functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode,
  mut inferred:Option<LocalInference<'_>>
 )->Vec<Diagnostic>{
- let CheckMode{in_actor,native_entry,managed_vm}=mode;
+ let CheckMode{in_actor,native_entry,managed_vm,pool}=mode;
  let mut diagnostics=Vec::new();
  let has_aggregate_signature=f.params.iter().any(|parameter|
   types.contains_aggregate(&Ty::from_ast(&parameter.ty)))||
@@ -1704,7 +1754,7 @@ fn check_fn_locals(
   diagnostics.push(err("SumBackendUnsupported",
    "Option/Result and ? are not yet supported in Actor/async code generation"));
  }
- let mut locals=HashMap::new();
+ let mut locals=LocalBindings::with_pool(pool);
  for param in &f.params{
   validate_type(&param.ty,types,&mut diagnostics);
   if locals.insert(param.name.clone(),Ty::from_ast(&param.ty)).is_some(){
@@ -1754,7 +1804,7 @@ fn check_fn_locals(
  if let Some(LocalInference::All(inferred))=inferred{*inferred=ctx.inferred_types.take().unwrap_or_default();}
  ctx.diagnostics
 }
-fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,actor_vm:bool)->Vec<Diagnostic>{
+fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,actor_vm:bool,pool:&TypePool)->Vec<Diagnostic>{
  let mut errs=Vec::new();let mut fields=HashMap::new();
  if actor_vm&&(!actor.params.is_empty()||!actor.upgrades.is_empty()){
   errs.push(err("ActorVmProfileUnsupported","Actor VM constructor parameters and source upgrade blocks are not supported"));
@@ -1782,7 +1832,7 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&Aggregate
    errs.push(err("DuplicateField",format!("duplicate field {}",field.name)));
   }
   let literal_ty=if actor_vm{
-   let mut initial=Context{locals:HashMap::new(),fields:HashMap::new(),functions:funcs,types,
+   let mut initial=Context{locals:LocalBindings::with_pool(pool.clone()),fields:HashMap::new(),functions:funcs,types,
     diagnostics:Vec::new(),restricted_aggregates:false,in_actor:false,return_ty:Ty::Unit,
     loop_depth:0,known:HashMap::new(),inferred_types:None};
    let actual=initial.resolve_expected(&field.initial,Some(&ty));
@@ -1814,7 +1864,7 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&Aggregate
   if actor_vm&&handler.is_async{
    errs.push(err("ActorVmAsyncUnsupported","Owned Actor VM handlers must be synchronous; async uses a separate frame profile"));
   }
-  errs.extend(check_fn(handler,&fields,funcs,types,true,!actor_vm,actor_vm&&!handler.is_async));
+  errs.extend(check_fn(handler,&fields,funcs,types,CheckMode{in_actor:true,native_entry:!actor_vm,managed_vm:actor_vm&&!handler.is_async,pool:pool.clone()}));
  }
  let mut edges=HashSet::new();
  for upgrade in &actor.upgrades{
@@ -1880,7 +1930,7 @@ fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Ve
  let mut function=function.clone();
  let collector=if all{LocalInference::All(&mut all_types)}else{LocalInference::Roots(&mut inferred)};
  let diagnostics=check_fn_locals(&function,&HashMap::new(),&functions,&types,
-  CheckMode{in_actor:false,native_entry:false,managed_vm:true},Some(collector));
+  CheckMode{in_actor:false,native_entry:false,managed_vm:true,pool:TypePool::default()},Some(collector));
  if !diagnostics.is_empty(){return Err(diagnostics);}
  // Expression branches may check their locals while inferring an enclosing
  // statement. Annotate statement bodies by identity rather than visit order.
@@ -1938,7 +1988,7 @@ fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Opt
   Item::Function(f)=>Some((f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
    f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)))),_=>None,
  }).collect();
- let mut context=Context{locals:HashMap::new(),fields:HashMap::new(),functions:&functions,
+ let mut context=Context{locals:LocalBindings::default(),fields:HashMap::new(),functions:&functions,
   types:&types,restricted_aggregates:false,in_actor:false,diagnostics:Vec::new(),
   return_ty:Ty::Unit,loop_depth:0,known:HashMap::new(),inferred_types:None};
  let mut ordered=Vec::new();let mut seen=HashSet::new();
@@ -1982,7 +2032,7 @@ fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Optio
   Item::Function(f)=>Some((f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
    f.output.as_ref().map(Ty::from_ast).unwrap_or(Ty::Unit)))),_=>None,
  }).collect();
- let mut context=Context{locals:HashMap::new(),fields:HashMap::new(),functions:&functions,
+ let mut context=Context{locals:LocalBindings::default(),fields:HashMap::new(),functions:&functions,
   types:&types,restricted_aggregates:false,in_actor:false,diagnostics:Vec::new(),
   return_ty:Ty::Unit,loop_depth:0,known:HashMap::new(),inferred_types:None};
  let tail=function.body.last().and_then(|statement|match statement{
@@ -2011,6 +2061,7 @@ pub fn check_owned_async_vm(program:&Program)->Vec<Diagnostic>{check_profile(pro
 fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm:bool)->Vec<Diagnostic>{
  if let Err(e)=ucellc_parser::ast_budget::validate_program(program){return vec![err("AstBudget",e.message)];}
  let (types,mut errors)=AggregateTypes::build(program);
+ let pool=TypePool::default();
  let mut functions=HashMap::new();let mut names=HashSet::new();
  for name in ucellc_parser::value_builtins::NAMES{let(params,result)=ucellc_parser::value_builtins::signature(name).unwrap();functions.insert((*name).to_owned(),(params.iter().map(Ty::from_ast).collect(),Ty::from_ast(&result)));names.insert((*name).to_owned());}
  if !program.imports.is_empty(){
@@ -2045,10 +2096,10 @@ fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm
       "function {} must be specialized before HIR type checking",f.name
      )));
     }else{
-     errors.extend(check_fn(f,&HashMap::new(),&functions,&types,false,native_entry,owned_async_vm&&f.is_async));
+     errors.extend(check_fn(f,&HashMap::new(),&functions,&types,CheckMode{in_actor:false,native_entry,managed_vm:owned_async_vm&&f.is_async,pool:pool.clone()}));
     }
    },
-   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions,&types,actor_vm)),
+   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions,&types,actor_vm,&pool)),
   }
  }
  errors

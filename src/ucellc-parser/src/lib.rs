@@ -172,6 +172,11 @@ pub enum Pattern{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct MatchArm{pub pattern:Pattern,pub body:Vec<Statement>}
+/// Canonical syntax sugar encoding: a guaranteed single-arm scoped block.
+pub fn unconditional_block<'a>(scrutinee:&Expr,arms:&'a [MatchArm])->Option<&'a [Statement]>{
+ if !matches!(scrutinee,Expr::Boolean(true)){return None;}
+ match arms{[MatchArm{pattern:Pattern::Wildcard,body}]=>Some(body),_=>None}
+}
 struct Conditional {
  tests: Vec<(Expr, Vec<Statement>)>,
  fallback: Option<Vec<Statement>>,

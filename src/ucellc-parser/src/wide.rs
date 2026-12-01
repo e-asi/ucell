@@ -1,6 +1,6 @@
 use crate::Expr;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WideInt { I128, U128 }
 
 impl WideInt {

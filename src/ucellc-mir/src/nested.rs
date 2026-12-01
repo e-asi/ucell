@@ -1882,6 +1882,17 @@ impl<'program> Lower<'program>{
   &mut self,scrutinee:&Expr,arms:&[MatchArm],result:Option<&ValueShape>,
   mut branch:impl FnMut(&mut Self,&[Statement])->Result<Option<Reg>>,
  )->Result<Option<Reg>>{
+  if let Some(body)=ucellc_parser::unconditional_block(scrutinee,arms){
+   let mut outer=self.locals.clone();
+   let value=branch(self,body)?;
+   if self.blocks[self.current.0].exit.is_none(){
+    for (name,reg) in &mut outer{
+     if let Some(next)=self.locals.get(name){*reg=*next;}
+    }
+   }
+   self.locals=outer;
+   return Ok(value);
+  }
   let source_kind=self.case_source_kind(scrutinee,arms,result)?;
   let source=self.expr(scrutinee,&source_kind)?;
   if arms.is_empty(){return fail("nested native match requires arms");}
