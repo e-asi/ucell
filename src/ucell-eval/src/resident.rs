@@ -61,7 +61,7 @@ impl Plan{
   let(mut ast,entry)=ucellc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
   if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
   let local=ucellc_actor::local_actor::prepare(&ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
-  let catalog=Arc::new(Catalog::compile(&local,Arc::clone(&image)).map_err(|e|error("lower","E_ACTOR_CATALOG",ucellc_actor::local_actor::display_error(&format!("{e:?}"))))?);
+  let catalog=Arc::new(Catalog::compile_aligned(&local,Arc::clone(&image),previous).map_err(|e|error("lower","E_ACTOR_CATALOG",ucellc_actor::local_actor::display_error(&format!("{e:?}"))))?);
   let root=catalog.plans().get(actor).cloned().ok_or_else(||error("entry","E_ACTOR","unknown resident Actor"))?;
   let handlers=root.contract().handlers.iter().map(|handler|handler.id).collect::<Vec<_>>();
   crate::asynchronous::validate_handlers(&root,&handlers,&local,Some(&catalog),config.runtime.io.is_some(),config.runtime.node.is_some()||config.attached_node||config.runtime.io.is_some())?;

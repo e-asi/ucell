@@ -147,15 +147,20 @@ pub struct StateField{pub id:Option<u32>,pub name:String,pub ty:Type,pub initial
 pub struct UpgradeDecl{pub from:u32,pub to:u32,pub old_parameter:String,pub body:Vec<Statement>}
 impl Actor{
  pub fn inherit_member_ids<'a>(&mut self,fields:impl Iterator<Item=(&'a str,u32)>,handlers:impl Iterator<Item=(&'a str,u32)>){
-  fn align<'a,'b>(next:impl Iterator<Item=(&'a str,&'a mut Option<u32>)>,previous:impl Iterator<Item=(&'b str,u32)>){
+  self.inherit_member_ids_with_floor(fields,handlers,0,0);
+ }
+ /// Existing names retain their IDs; newly allocated IDs exceed all
+ /// previously issued IDs, including members removed by earlier releases.
+ pub fn inherit_member_ids_with_floor<'a>(&mut self,fields:impl Iterator<Item=(&'a str,u32)>,handlers:impl Iterator<Item=(&'a str,u32)>,field_floor:u32,handler_floor:u32){
+  fn align<'a,'b>(next:impl Iterator<Item=(&'a str,&'a mut Option<u32>)>,previous:impl Iterator<Item=(&'b str,u32)>,floor:u32){
    let previous=previous.collect::<std::collections::BTreeMap<_,_>>();
-   let mut next_id=previous.values().copied().max().unwrap_or(0);
+   let mut next_id=previous.values().copied().max().unwrap_or(0).max(floor);
    for(name,id)in next{
     *id=previous.get(name).copied().or_else(||{next_id=next_id.checked_add(1)?;Some(next_id)});
    }
   }
-  align(self.state.iter_mut().map(|field|(field.name.as_str(),&mut field.id)),fields);
-  align(self.handlers.iter_mut().map(|handler|(handler.name.as_str(),&mut handler.message_id)),handlers);
+  align(self.state.iter_mut().map(|field|(field.name.as_str(),&mut field.id)),fields,field_floor);
+  align(self.handlers.iter_mut().map(|handler|(handler.name.as_str(),&mut handler.message_id)),handlers,handler_floor);
  }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]

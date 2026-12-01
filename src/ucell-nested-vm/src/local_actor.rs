@@ -23,18 +23,61 @@ struct Resolved{operation:Operation,arguments:Vec<ValueShape>,result:Option<Valu
 pub(crate) struct ActorSourceSchema{
  pub(crate) image:Arc<CodeImage>,pub(crate) program:Arc<ucellc_parser::Program>,pub(crate) upgrades:Vec<ucellc_parser::UpgradeDecl>,
 }
-pub struct Catalog{plans:BTreeMap<String,Arc<Plan>>,operations:BTreeMap<String,Resolved>,image:Arc<CodeImage>,sources:BTreeMap<String,ActorSourceSchema>}
+/// High-water marks travel with the live catalog, including deleted fields.
+/// They are not recovered from an independently compiled source release.
+type MemberHistory=BTreeMap<String,(u32,u32)>;
+pub struct Catalog{plans:BTreeMap<String,Arc<Plan>>,operations:BTreeMap<String,Resolved>,image:Arc<CodeImage>,sources:BTreeMap<String,ActorSourceSchema>,member_history:MemberHistory}
+fn member_watermarks(plan:&Plan)->(u32,u32){
+ let contract=plan.contract();
+ (contract.state.iter().map(|field|field.id).max().unwrap_or(0),
+  contract.handlers.iter().map(|handler|handler.id).max().unwrap_or(0))
+}
+fn merge_member_history(plans:&BTreeMap<String,Arc<Plan>>,previous:&MemberHistory,next:&MemberHistory)->MemberHistory{
+ plans.iter().map(|(name,plan)|{
+  let (field,handler)=member_watermarks(plan);
+  let old=previous.get(name).copied().unwrap_or_default();
+  let new=next.get(name).copied().unwrap_or_default();
+  (name.clone(),(field.max(old.0).max(new.0),handler.max(old.1).max(new.1)))
+ }).collect()
+}
 impl Catalog{
  pub fn align_member_ids(&self,program:&mut ucellc_parser::Program){
   for item in &mut program.items{
    let ucellc_parser::Item::Actor(actor)=item else{continue;};
    let Some(plan)=self.plans.get(&actor.name)else{continue;};
    let contract=plan.contract();
-   actor.inherit_member_ids(contract.state.iter().map(|field|(field.name.as_str(),field.id)),
-    contract.handlers.iter().map(|handler|(handler.name.as_str(),handler.id)));
+   let (field_floor,handler_floor)=self.member_history.get(&actor.name).copied().unwrap_or_default();
+   actor.inherit_member_ids_with_floor(contract.state.iter().map(|field|(field.name.as_str(),field.id)),
+    contract.handlers.iter().map(|handler|(handler.name.as_str(),handler.id)),field_floor,handler_floor);
   }
  }
+ fn require_member_history(&self,next:&Self)->Result<(),Fault>{
+  for (name,old) in &self.plans{
+   let Some(new)=next.plans.get(name)else{continue;};
+   let (field_floor,handler_floor)=self.member_history.get(name).copied().unwrap_or_else(||member_watermarks(old));
+   let old=old.contract();let new=new.contract();
+   let old_fields:HashMap<_,_>=old.state.iter().map(|field|(field.name.as_str(),field.id)).collect();
+   let old_handlers:HashMap<_,_>=old.handlers.iter().map(|handler|(handler.name.as_str(),handler.id)).collect();
+   for field in &new.state{
+    if old_fields.get(field.name.as_str()).is_none()&&field.id<=field_floor{
+     return Err(invalid(format!("Actor {name} state field {} reuses a historical ID {}",field.name,field.id)));
+    }
+   }
+   for handler in &new.handlers{
+    if old_handlers.get(handler.name.as_str()).is_none()&&handler.id<=handler_floor{
+     return Err(invalid(format!("Actor {name} Handler {} reuses a historical ID {}",handler.name,handler.id)));
+    }
+   }
+  }
+  Ok(())
+ }
+ fn inherit_member_history(mut self,previous:&Self)->Result<Self,Fault>{
+  previous.require_member_history(&self)?;
+  self.member_history=merge_member_history(&self.plans,&previous.member_history,&self.member_history);
+  Ok(self)
+ }
  fn merge_shell(&self,next:&Self)->Result<Self,Fault>{
+  self.require_member_history(next)?;
   let mut plans=self.plans.clone();
   // The previous entry's scoped tasks are drained before publication. Only
   // user Actors and tasks attached to stored definitions carry forward.
@@ -65,11 +108,12 @@ impl Catalog{
   }
   let mut sources=self.sources.clone();
   sources.retain(|name,_|!is_shell_task(name));sources.extend(next.sources.clone());
-  Ok(Self{plans,operations,image:Arc::clone(&next.image),sources})
+  let member_history=merge_member_history(&plans,&self.member_history,&next.member_history);
+  Ok(Self{plans,operations,image:Arc::clone(&next.image),sources,member_history})
  }
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let plans=self.plans.iter().map(|(name,plan)|Ok((name.clone(),Arc::new(plan.with_native(registry)?)))).collect::<Result<_,String>>()?;
-  Ok(Self{plans,operations:self.operations.clone(),image:Arc::clone(&self.image),sources:self.sources.clone()})
+  Ok(Self{plans,operations:self.operations.clone(),image:Arc::clone(&self.image),sources:self.sources.clone(),member_history:self.member_history.clone()})
  }
  pub fn check_publication(&self,next:&Self)->Result<bool,Fault>{Ok(!self.prepare_publication(next)?.is_empty())}
  fn require_compatible_operations(&self,next:&Self)->Result<(),Fault>{
@@ -80,6 +124,7 @@ impl Catalog{
   Ok(())
  }
  pub fn require_additive(&self,next:&Self)->Result<(),Fault>{
+  self.require_member_history(next)?;
   self.require_compatible_operations(next)?;
   for(name,old)in &self.plans{
    let new=next.plans.get(name).ok_or_else(||invalid("group upgrade removed an Actor type"))?;
@@ -88,6 +133,7 @@ impl Catalog{
   Ok(())
  }
  pub(crate) fn prepare_publication(&self,next:&Self)->Result<BTreeMap<u128,Migration>,Fault>{
+  self.require_member_history(next)?;
   self.require_compatible_operations(next)?;
   let mut migrations=BTreeMap::new();
   for(name,old)in &self.plans{
@@ -109,13 +155,18 @@ impl Catalog{
  pub fn compile(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
   Self::compile_profile(source,image,false)
  }
+ pub fn compile_aligned(source:&Prepared,image:Arc<CodeImage>,previous:Option<&Self>)->Result<Self,Fault>{
+  let compiled=Self::compile(source,image)?;
+  if let Some(previous)=previous{compiled.inherit_member_history(previous)}else{Ok(compiled)}
+ }
  pub fn compile_shell(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
   Self::compile_profile(source,image,true)
  }
  pub fn compile_code_change_source(mut program:ucellc_parser::Program,previous:Option<&Self>)->Result<Self,Fault>{
   if let Some(previous)=previous{previous.align_member_ids(&mut program);}
   let prepared=ucellc_actor::local_actor::prepare(&program).map_err(|error|invalid(error.0))?;
-  Self::compile_shell(&prepared,Arc::new(CodeImage::new(1,[0;32],1,())))
+  let compiled=Self::compile_shell(&prepared,Arc::new(CodeImage::new(1,[0;32],1,())))?;
+  if let Some(previous)=previous{compiled.inherit_member_history(previous)}else{Ok(compiled)}
  }
  pub fn check_code_change(&self,next:&Self,name:&str)->Result<(),Fault>{
   self.merge_shell(next)?;
@@ -151,10 +202,15 @@ impl Catalog{
    operations.insert(name.clone(),Resolved{operation:operation.clone(),arguments:function.params.iter().map(|p|shape(&p.ty)).collect::<Result<_,_>>()?,
     result:function.output.as_ref().map(shape).transpose()?});
   }
-  Ok(Self{plans,operations,image,sources:schemas})
+  let member_history=plans.iter().map(|(name,plan)|(name.clone(),member_watermarks(plan))).collect();
+  Ok(Self{plans,operations,image,sources:schemas,member_history})
  }
  pub fn plans(&self)->&BTreeMap<String,Arc<Plan>>{&self.plans}
- pub fn with_entry(&self,name:String,plan:Arc<Plan>)->Self{let mut plans=self.plans.clone();plans.insert(name,plan);Self{plans,operations:self.operations.clone(),image:Arc::clone(&self.image),sources:self.sources.clone()}}
+ pub fn with_entry(&self,name:String,plan:Arc<Plan>)->Self{
+  let mut plans=self.plans.clone();plans.insert(name,plan);
+  let member_history=merge_member_history(&plans,&self.member_history,&self.member_history);
+  Self{plans,operations:self.operations.clone(),image:Arc::clone(&self.image),sources:self.sources.clone(),member_history}
+ }
 }
 #[derive(Clone,Debug)]
 pub struct Stats{pub inflight:usize,pub failures:usize,pub first_failure:Option<Fault>}

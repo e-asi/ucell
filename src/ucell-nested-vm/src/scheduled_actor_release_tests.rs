@@ -176,3 +176,31 @@ fn coordinated_upgrade_refreshes_new_direct_send_routes(){
  assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),ucell_schema::Value::U64(7));
  service.shutdown();vm.shutdown();
 }
+
+
+#[test]
+fn member_history_survives_removal_of_highest_field_across_three_releases(){
+ let v1=r#"actor Counter version 1 {
+  state { low: i64 = 1, retired: i64 = 2 }
+  Get(): i64 -> state.low.
+ }"#;
+ let v2=r#"actor Counter version 2 {
+  state { low: i64 = 1 }
+  Get(): i64 -> state.low.
+  code_change(1, old) -> Ok(State { low: old.low }).
+ }"#;
+ let v3=r#"actor Counter version 3 {
+  state { low: i64 = 1, added: i64 = 3 }
+  Get(): i64 -> state.low.
+ }"#;
+ let first=Catalog::compile_code_change_source(ucellc_parser::parse(v1).unwrap(),None).unwrap();
+ let second=Catalog::compile_code_change_source(ucellc_parser::parse(v2).unwrap(),Some(&first)).unwrap();
+ first.check_code_change(&second,"Counter").unwrap();
+ let third=Catalog::compile_code_change_source(ucellc_parser::parse(v3).unwrap(),Some(&second)).unwrap();
+ let fields=&third.plans()["Counter"].contract().state;
+ assert_eq!(fields.iter().find(|f|f.name=="low").unwrap().id,1);
+ assert_eq!(fields.iter().find(|f|f.name=="added").unwrap().id,3);
+ second.check_code_change(&third,"Counter").unwrap();
+ let unaligned=Catalog::compile_code_change_source(ucellc_parser::parse(v3).unwrap(),None).unwrap();
+ assert!(second.check_code_change(&unaligned,"Counter").is_err());
+}
