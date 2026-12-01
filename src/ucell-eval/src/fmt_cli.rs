@@ -1,57 +1,15 @@
 //! Lossless source whitespace formatter: preserve literal spellings, comments,
 //! token adjacency and line count (including ?LINE).
 use std::io::{self,Read,Write};
-use ucellc_lexer::{tokenize,Kind,MAX_SOURCE_BYTES};
+use ucellc_lexer::MAX_SOURCE_BYTES;
 
 const USAGE:&str="ucell fmt FILE.cer|- [--check]\n\
 Print formatted source to stdout; --check returns 1 when formatting differs.\n\
 Normalizes whitespace outside tokens and comments without moving source lines.";
 
-fn horizontal_indent(out:&mut String,spaces:&str){
-    let mut column=0usize;
-    for b in spaces.bytes(){
-        if b==b'\t'{let n=4-column%4;out.extend(std::iter::repeat_n(' ',n));column+=n;}
-        else{out.push(' ');column+=1;}
-    }
-}
-
-// Only modify gaps containing whitespace. A gap containing a comment
-// is copied verbatim, so doc comments and nested comments remain intact.
-fn gap(out:&mut String,text:&str,mut leading:bool,final_gap:bool){
-    if !text.bytes().all(|b|matches!(b,b' '|b'\t'|b'\r'|b'\n')){
-        out.push_str(text);return;
-    }
-    let bytes=text.as_bytes();
-    let mut at=0usize;
-    while at<bytes.len(){
-        let start=at;
-        while at<bytes.len()&&matches!(bytes[at],b' '|b'\t'){at+=1;}
-        if at<bytes.len(){
-            if bytes[at]==b'\r'{
-                out.push('\r');at+=1;
-                if bytes.get(at)==Some(&b'\n'){out.push('\n');at+=1;}
-            }else{out.push('\n');at+=1;}
-            leading=true;
-        }else if !final_gap{
-            if leading{horizontal_indent(out,&text[start..at]);}
-            else if at>start{out.push(' ');}
-        }
-    }
-}
-
 fn format_source(source:&str)->Result<String,String>{
-    let tokens=tokenize(source).map_err(|errors|errors.into_iter().map(|e|
-        format!("{}..{}: {}",e.span.start,e.span.end,e.message)).collect::<Vec<_>>().join("\n"))?;
-    let mut out=String::with_capacity(source.len());
-    let mut previous=0usize;
-    for token in tokens{
-        let eof=matches!(token.kind,Kind::Eof);
-        let leading=previous==0||source.as_bytes().get(previous-1)==Some(&b'\n');
-        gap(&mut out,&source[previous..token.span.start],leading,eof);
-        if !eof{out.push_str(&source[token.span.clone()]);}
-        previous=token.span.end;
-    }
-    Ok(out)
+    ucellc_parser::formatter::format_source(source).map_err(|errors|errors.into_iter().map(|e|
+        format!("{}..{}: {}",e.span.start,e.span.end,e.message)).collect::<Vec<_>>().join("\n"))
 }
 
 fn read_source(input:impl Read)->Result<String,String>{
@@ -83,6 +41,7 @@ pub(super) fn run(args:&[String])->i32{
 #[cfg(test)]
 mod tests{
     use super::*;
+    use ucellc_lexer::{tokenize,Kind};
     #[test]
     fn normalizes_only_existing_whitespace_and_is_idempotent(){
         let source="f(x: i64): i64 ->  \r\n\t  x  +  1.  \r\n";
