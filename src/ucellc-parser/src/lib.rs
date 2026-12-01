@@ -861,8 +861,8 @@ impl Parser<'_>{
    }).collect();
    vec![Statement::Match{scrutinee:Expr::Variable(param_names[col].clone()),arms}]
   }else{
-   // Multi-column or guarded clauses: lower to O(N) linear sequential checks
-   // (never cloning subsequent clauses!) with full Variant pattern support.
+   // Multi-column clauses may share a scalar dispatch column; other cases
+   // keep ordered linear checks (never cloning subsequent clauses).
    fn pat_cond(var:&str,pat:&Pattern)->Option<Expr>{
     match pat{
      Pattern::Wildcard=>None,
@@ -885,12 +885,11 @@ impl Parser<'_>{
      }),
     }
    }
-   let mut linear:Vec<Statement>=Vec::new();
-   for clause in clauses{
+   let lower_clause=|clause:RawClause,skip_col:Option<usize>|->Vec<Statement>{
     let mut cond:Option<Expr>=None;
     let mut bindings=Vec::new();
     for (idx,(pat,binding)) in clause.patterns.iter().enumerate(){
-     if let Some(c)=pat_cond(&param_names[idx],pat){
+     if let Some(c)=(skip_col!=Some(idx)).then(||pat_cond(&param_names[idx],pat)).flatten(){
       cond=Some(match cond{
        None=>c,
        Some(prev)=>Expr::Binary{operator:"&&".into(),left:Box::new(prev),right:Box::new(c)},
@@ -914,7 +913,7 @@ impl Parser<'_>{
     if resolved_output.is_none()&&!matches!(matched_body.last(),Some(Statement::Return(_))){
      matched_body.push(Statement::Return(None));
     }
-    let step=match (cond,clause.guard){
+    match (cond,clause.guard){
      (Some(c),Some(guard))=>{
       let mut inner=bindings;
       inner.push(Statement::If{condition:guard,then_body:matched_body,else_body:Vec::new()});
@@ -935,10 +934,49 @@ impl Parser<'_>{
       inner.extend(matched_body);
       inner
      }
-    };
-    linear.extend(step);
+    }
+   };
+   // A column with only concrete scalar keys before a final unconditional
+   // fallback is a safe discriminator. Clauses with the same key retain
+   // their original order, including guard side effects. Wildcard/variant
+   // overlap stays on the linear path. The fallback is emitted once.
+   let dispatch_col=if clauses.len()>=9
+    &&clauses.last().is_some_and(|c|c.guard.is_none()&&c.patterns.iter().all(|(p,_)|matches!(p,Pattern::Wildcard)))
+    &&clauses.iter().all(|c|c.patterns.iter().all(|(p,_)|!matches!(p,Pattern::Variant{..}))){
+    (0..arity).filter_map(|col|{
+     let kind=params[col].ty.name.as_str();
+     let mut keys=HashSet::new();
+     for clause in &clauses[..clauses.len()-1]{
+      let pattern=&clause.patterns[col].0;
+      match (kind,pattern){
+       ("i64",Pattern::Integer(_))|("u64",Pattern::UnsignedInteger(_))=>{},
+       _=>return None,
+      }
+      keys.insert(pattern);
+     }
+     (keys.len()>=8).then_some((col,keys.len()))
+    }).max_by_key(|&(_,size)|size).map(|(col,_)|col)
+   }else{None};
+   if let Some(col)=dispatch_col{
+    let fallback=clauses.pop().expect("final catch-all");
+    let mut arms:Vec<MatchArm>=Vec::new();
+    let mut indexes:HashMap<Pattern,usize>=HashMap::new();
+    for clause in clauses{
+     let pattern=clause.patterns[col].0.clone();
+     let index=*indexes.entry(pattern.clone()).or_insert_with(||{
+      let index=arms.len();
+      arms.push(MatchArm{pattern,body:Vec::new()});
+      index
+     });
+     arms[index].body.extend(lower_clause(clause,Some(col)));
+    }
+    arms.push(MatchArm{pattern:Pattern::Wildcard,body:Vec::new()});
+    let mut body=vec![Statement::Match{scrutinee:Expr::Variable(param_names[col].clone()),arms}];
+    body.extend(lower_clause(fallback,None));
+    body
+   }else{
+    clauses.into_iter().flat_map(|clause|lower_clause(clause,None)).collect()
    }
-   linear
   };
   Ok(Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }

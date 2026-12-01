@@ -802,3 +802,21 @@ fn syn_arrow_defer_and_named_diagnostic() {
     let errors=ucellc_parser::parse(bad).expect_err("unknown named parameter must fail");
     assert!(errors.iter().any(|d|d.message.contains("unknown named argument")&&d.span.start>0&&d.span.end>d.span.start));
 }
+
+#[test]
+fn syn_partitioned_guarded_clauses_preserve_order_and_fallback() {
+    let mut source=String::new();
+    for n in 0..10 {
+        source.push_str(&format!("choose({n}: i64, x: i64): i64 when x > 0 -> x + {n};\n"));
+        source.push_str(&format!("choose({n}: i64, 0: i64): i64 -> {n};\n"));
+    }
+    source.push_str("choose(_: i64, _: i64): i64 -> -1.\nfn main() -> i64 { return choose(7,3)*100 + choose(7,0)*10 + choose(9,-1); }");
+    let ast=ucellc_parser::parse(&source).expect("parse");
+    let choose=ast.items.iter().find_map(|item|match item{
+        ucellc_parser::Item::Function(f) if f.name=="choose"=>Some(f),
+        _=>None,
+    }).expect("choose");
+    assert!(matches!(choose.body.first(),Some(ucellc_parser::Statement::Match{arms,..}) if arms.len()==11));
+    let (i,b,j)=run_sync_engines(&source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(1069)));}
+}
