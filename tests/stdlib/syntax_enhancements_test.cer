@@ -1,0 +1,128 @@
+//! LC-05 / LC-06 / LC-08 / LC-11 / LC-13 语法增强端到端测试。
+
+struct Player {
+    id: u64,
+    name: String = "guest",
+    level: u64 = 1,
+    online: bool = false,
+}
+
+actor Counter {
+    state {
+        count: i64 = 0;
+    }
+    on Inc(delta: i64) {
+        state.count = state.count + delta;
+    }
+    on Get() -> i64 {
+        return state.count;
+    }
+}
+
+fn lookup_score(id: i64) -> Option<i64> {
+    if id > 0 -> Some(id * 10); _ -> None end
+}
+
+fn validate_score(v: i64) -> Result<i64, String> {
+    if v <= 50 -> Ok(v + 1); _ -> Err("overflow") end
+}
+
+fn score_pipeline(id: i64) -> i64 {
+    maybe
+        Some(v) ?= lookup_score(id),
+        Ok(res) ?= validate_score(v),
+        res
+    else
+        None -> -1;
+        Err(_) -> -2
+    end
+}
+
+connect(host: i64): i64 -> connect(host, 8080).
+connect(host: i64, port: i64): i64 -> connect(host, port, 5).
+connect(host: i64, port: i64, timeout: i64): i64 -> host + port + timeout.
+
+damage('physical', atk: i64, def: i64): i64 -> atk - def;
+damage('magic', atk: i64, def: i64): i64 -> atk - def / 2;
+damage('real', atk: i64, _: i64): i64 -> atk;
+damage(_, _, _): i64 -> 0.
+
+factorial(0: i64): i64 -> 1;
+factorial(n: i64): i64 when n > 0 -> n * factorial(n - 1);
+factorial(_: i64): i64 -> 0.
+
+fn bump_counter(target: ActorRef<Counter>, delta: i64) -> i64 {
+    send target.Inc(delta);
+    return call target.Get();
+}
+
+test_lc08_struct_defaults_and_update(): bool ->
+    p1 = Player { id: 7 },
+    p1_ok = p1.id == 7
+        andalso p1.level == 1
+        andalso not p1.online
+        andalso len(p1.name) == 5,
+    p2 = Player { level: p1.level + 9, online: true, ..p1 },
+    p1_ok
+        andalso p2.id == 7
+        andalso p2.level == 10
+        andalso p2.online
+        andalso len(p2.name) == 5.
+
+test_lc06_maybe_short_circuit_and_else(): bool ->
+    a = score_pipeline(3),
+    b = score_pipeline(0),
+    c = score_pipeline(9),
+    maybe: i64 = 42,
+    a == 31 andalso b == -1 andalso c == -2 andalso maybe == 42.
+
+test_lc05_arity_overload_and_multi_clause(): bool ->
+    c1 = connect(1),
+    c2 = connect(2, 9000),
+    c3 = connect(3, 4000, 10),
+    d1 = damage('physical', 50, 20),
+    d2 = damage('magic', 50, 20),
+    d3 = damage('real', 50, 20),
+    f5 = factorial(5),
+    c1 == 8086
+        andalso c2 == 9007
+        andalso c3 == 4013
+        andalso d1 == 30
+        andalso d2 == 40
+        andalso d3 == 50
+        andalso f5 == 120.
+
+test_lc11_borrow_and_move_traversal(): bool ->
+    xs = [10, 20, 30],
+    sum_borrow = 0,
+    for x in &xs {
+        sum_borrow = sum_borrow + x;
+    },
+    doubled = [x * 2 || x <- &xs],
+    alive_len = len(xs),
+    sum_move = 0,
+    for x in move xs {
+        sum_move = sum_move + x;
+    },
+    ys = [1, 2, 3],
+    bumped = [y + 10 || y <- move ys],
+    sum_borrow == 60
+        andalso sum_move == 60
+        andalso alive_len == 3
+        andalso len(doubled) == 3
+        andalso doubled[2] == 60
+        andalso len(bumped) == 3
+        andalso bumped[0] == 11.
+
+test_lc13_actor_call_sugar(): bool ->
+    c = spawn(Counter),
+    send c.Inc(10),
+    v1 = call c.Get(),
+    v2 = bump_counter(c, 5),
+    req = request c.Get(),
+    v3 = case receive(req, Counter::Get, 2000) of
+        Ok(Some(v)) -> v;
+        _ -> -1
+    end,
+    stop(c, Counter),
+    v1 == 10 andalso v2 == 15 andalso v3 == 15.
