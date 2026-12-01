@@ -12,8 +12,8 @@ impl Parser<'_> {
         body: Vec<Statement>,
     ) -> Statement {
         let id = self.binding_id();
-        let end_var = format!("__ucell_range_end_{id}");
-        let cur_var = format!("__ucell_range_cur_{id}");
+        let end_var = format!("{TUPLE_BINDING_PREFIX}range_end_{id}");
+        let cur_var = format!("{TUPLE_BINDING_PREFIX}range_cur_{id}");
         if !inclusive {
             let mut loop_body = Vec::with_capacity(body.len() + 2);
             loop_body.push(Statement::Let {
@@ -44,7 +44,7 @@ impl Parser<'_> {
                 },
             ])
         } else {
-            let done_var = format!("__ucell_range_done_{id}");
+            let done_var = format!("{TUPLE_BINDING_PREFIX}range_done_{id}");
             let mut loop_body = Vec::with_capacity(body.len() + 2);
             loop_body.push(Statement::Let {
                 name,
@@ -94,6 +94,63 @@ impl Parser<'_> {
                 },
             ])
         }
+    }
+
+    /// A stepped range evaluates start, end and step once, in that order.
+    /// Positive steps must fit the counter type. Check the distance
+    /// without overflowing at either signed or unsigned integer boundaries.
+    /// Advance before the user body so continue never skips the advance.
+    pub(super) fn desugar_stepped_range_for(
+        &mut self,name:String,start:Expr,end:Expr,step:Expr,inclusive:bool,body:Vec<Statement>,
+    )->Statement{
+        fn var(name:&str)->Expr{Expr::Variable(name.to_owned())}
+        fn bin(op:&str,left:Expr,right:Expr)->Expr{
+            Expr::Binary{operator:op.into(),left:Box::new(left),right:Box::new(right)}
+        }
+        fn bind(name:String,value:Expr)->Statement{Statement::Let{name,ty:None,value}}
+        fn assign(name:&str,value:Expr)->Statement{Statement::Expr(bin("=",var(name),value))}
+        let id=self.binding_id();
+        let cur=format!("{TUPLE_BINDING_PREFIX}range_cur_{id}");
+        let limit=format!("{TUPLE_BINDING_PREFIX}range_end_{id}");
+        let stride=format!("{TUPLE_BINDING_PREFIX}range_step_{id}");
+        let done=format!("{TUPLE_BINDING_PREFIX}range_done_{id}");
+        let zero=||Expr::Integer(0);
+        let advance_op=if inclusive{"<="}else{"<"};
+        // end - cur is safe when both have the same sign (also for
+        // unsigned integers). If signed cur < 0 <= end, use end - step:
+        // subtracting a positive representable step from a nonnegative
+        // signed integer cannot overflow.
+        let crosses_zero=bin("&&",bin("<",var(&cur),zero()),bin(">=",var(&limit),zero()));
+        let advance=Expr::Case{scrutinee:Box::new(crosses_zero),arms:vec![
+            MatchArm{pattern:Pattern::Bool(true),body:vec![Statement::Expr(
+                bin(advance_op,var(&cur),bin("-",var(&limit),var(&stride))))]},
+            MatchArm{pattern:Pattern::Bool(false),body:vec![Statement::Expr(
+                bin(advance_op,var(&stride),bin("-",var(&limit),var(&cur))))]},
+        ]};
+        let mut loop_body=Vec::with_capacity(body.len()+2);
+        loop_body.push(bind(name,var(&cur)));
+        loop_body.push(Statement::If{
+            condition:advance,
+            then_body:vec![assign(&cur,bin("+",var(&cur),var(&stride)))],
+            else_body:vec![assign(&done,Expr::Boolean(true))],
+        });
+        loop_body.extend(body);
+        Statement::Block(vec![
+            bind(cur.clone(),start),
+            bind(limit.clone(),end),
+            // Integer zero with the counter's exact type also supplies
+            // contextual typing to integer-literal steps.
+            bind(stride.clone(),bin("+",bin("band",var(&cur),zero()),step)),
+            Statement::Expr(Expr::Call{
+                callee:Box::new(Expr::Variable("assert".into())),
+                arguments:vec![bin(">",var(&stride),zero())],
+            }),
+            bind(done.clone(),bin(if inclusive{">"}else{">="},var(&cur),var(&limit))),
+            Statement::While{
+                condition:Expr::Unary{operator:"!".into(),operand:Box::new(var(&done))},
+                body:loop_body,
+            },
+        ])
     }
 
     /// Lower `"hello ${expr}!"` string interpolation into `str_concat` chains.
