@@ -12,7 +12,9 @@ pub const MAX_BYTES:usize=8*1024*1024;
 pub const MAX_DESCRIPTOR_BYTES:usize=64*1024;
 pub const MAX_NODES:usize=65_536;
 pub const MAX_DEPTH:usize=32;
-const MAX_SHAPE_NODES:usize=4096;
+// Type descriptors share the compiler's graph resource budget. The wire
+// descriptor byte budget is checked separately as bytes are emitted.
+const MAX_SHAPE_NODES:usize=ucellc_parser::ast_budget::MAX_AST_NODES;
 const MAGIC:&[u8;8]=b"UCELVAL1";
 /// Header 2 replaces the inline descriptor with its 128-bit digest:
 /// magic(8) + payload length(4) + digest(16).
@@ -758,5 +760,19 @@ mod atom_id_tests{
     let encoded=encode(&shape,&Value::Atom(id)).unwrap();
     assert!(encoded.windows("状态".len()).any(|w|w=="状态".as_bytes()));
     assert_eq!(decode(&shape,&encoded).unwrap(),Value::Atom(id));
+ }
+}
+
+#[cfg(test)]
+mod wide_portable_descriptor_tests {
+ use super::*;
+ #[test]
+ fn descriptor_and_value_cross_former_4096_node_limit(){
+  let fields=(0..4096).map(|i|(format!("f{i}"),ValueShape::U64)).collect::<Vec<_>>();
+  let shape=ValueShape::Struct{name:"Wide".into(),fields};
+  let value=Value::Record(vec![Value::U64(42);4096]);
+  let desc=descriptor(&shape).unwrap();
+  assert!(desc.len()<=MAX_DESCRIPTOR_BYTES);
+  assert_eq!(decode(&shape,&encode(&shape,&value).unwrap()).unwrap(),value);
  }
 }
