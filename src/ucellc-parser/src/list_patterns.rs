@@ -80,6 +80,7 @@ fn head_at(heads: &str, index: usize) -> Expr {
 pub(super) enum ListElement {
     Binding(String),
     Literal(Pattern),
+    IntegerRange{start:i128,end:i128,inclusive:bool,id:String},
     String(String),
     Char(char),
     Binary(BinaryPattern),
@@ -175,6 +176,7 @@ pub(super) struct ListPattern {
 #[derive(PartialEq, Eq, Hash)]
 enum ElementTest<'a> {
     Literal(&'a Pattern),
+    IntegerRange(i128,i128,bool),
     String(&'a str),
     Char(char),
     Binary { bytes: Vec<Option<u8>>, exact: bool },
@@ -213,7 +215,7 @@ impl ListElement {
             Self::Map(map) => map.entries.iter().any(|(_, value)| value.binds()),
             Self::Variant(variant) => variant.payload.as_deref().is_some_and(Self::binds),
             Self::Binary(binary) => binary.binds(),
-            Self::Literal(_) | Self::String(_) | Self::Char(_) => false,
+            Self::Literal(_) | Self::IntegerRange{..} | Self::String(_) | Self::Char(_) => false,
         }
     }
 
@@ -239,6 +241,7 @@ impl ListElement {
         Some(match self {
             Self::Binding(_) => return None,
             Self::Literal(pattern) => ElementTest::Literal(pattern),
+            Self::IntegerRange{start,end,inclusive,..}=>ElementTest::IntegerRange(*start,*end,*inclusive),
             Self::String(text) => ElementTest::String(text),
             Self::Char(character) => ElementTest::Char(*character),
             Self::Binary(binary) => binary.test_key(),
@@ -254,7 +257,7 @@ impl ListElement {
 
     fn probe(&self, subject: Expr) -> Expr {
         match self {
-            Self::Binary(_) | Self::String(_) | Self::Char(_) => subject,
+            Self::Binary(_) | Self::IntegerRange{..} | Self::String(_) | Self::Char(_) => subject,
             _ => call("clone", vec![subject]),
         }
     }
@@ -364,6 +367,7 @@ impl CasePattern {
         match self{
             Self::Aggregate(ListElement::String(_))=>Some("String"),
             Self::Aggregate(ListElement::Char(_))=>Some("char"),
+            Self::Aggregate(ListElement::IntegerRange{start,end,..})=>Some(if *start>i128::from(i64::MAX)||*end>i128::from(i64::MAX){"u64"}else{"i64"}),
             _=>None,
         }
     }
@@ -463,7 +467,31 @@ impl Parser<'_> {
         {
             return self.list_element_pattern(0).map(CasePattern::Aggregate);
         }
-        self.match_pattern().map(CasePattern::Ordinary)
+        let literal=self.match_pattern()?;
+        if self.at("..")||self.at("..="){
+            return self.integer_range_pattern(literal).map(CasePattern::Aggregate);
+        }
+        Ok(CasePattern::Ordinary(literal))
+    }
+
+    /// Bounds are compile-time integer literals. Compare them as mathematical
+    /// integers here, then let HIR check compatibility with the subject type.
+    fn integer_range_pattern(&mut self, first: Pattern)->Result<ListElement,Diagnostic>{
+        fn integer(p:Pattern)->Option<i128>{
+            match p{Pattern::Integer(n)=>Some(i128::from(n)),Pattern::UnsignedInteger(n)=>Some(i128::from(n)),_=>None}
+        }
+        let Some(start)=integer(first)else{return self.fail("range pattern requires integer literal bounds");};
+        let inclusive=self.eat("..=");
+        if !inclusive{self.expect("..")?;}
+        let last=self.match_pattern()?;
+        let Some(end)=integer(last)else{return self.fail("range pattern requires integer literal bounds");};
+        if start>end||(!inclusive&&start==end){
+            return self.fail("empty or reversed integer range pattern");
+        }
+        if start<0&&end>i128::from(i64::MAX){
+            return self.fail("range pattern bounds require a common supported integer type");
+        }
+        Ok(ListElement::IntegerRange{start,end,inclusive,id:self.binding_id()})
     }
 
     pub(super) fn receive_reply_pattern(&mut self) -> Result<(CasePattern, Option<String>), Diagnostic> {
@@ -710,7 +738,8 @@ impl Parser<'_> {
             return self.variant_pattern(depth).map(ListElement::Variant);
         }
         if self.starts_pattern_literal() {
-            return self.match_pattern().map(ListElement::Literal);
+            let literal=self.match_pattern()?;
+            return if self.at("..")||self.at("..="){self.integer_range_pattern(literal)}else{Ok(ListElement::Literal(literal))};
         }
         self.binding_name().map(ListElement::Binding)
     }
@@ -1033,7 +1062,7 @@ impl Parser<'_> {
                         Expr::Boolean(true), Expr::Boolean(false)))
                 }
                 CasePattern::Aggregate(value) => {
-                    if matches!(value, ListElement::Binary(_) | ListElement::String(_) | ListElement::Char(_)) {
+                    if matches!(value, ListElement::Binary(_) | ListElement::IntegerRange{..} | ListElement::String(_) | ListElement::Char(_)) {
                         let key = (value.test_key(), pattern.repetition_key());
                         if distinct.contains(&key) { return self.fail(format!("case branch {} is unreachable", index + 1)); }
                         if guard.is_none() { distinct.insert(key); }
@@ -1295,6 +1324,16 @@ fn test_member(element: &ListElement, subject: Expr, sizes: &mut PatternSizes) -
             ListElement::String(text) => call("str_eq", vec![subject, Expr::String(text.clone())]),
             ListElement::Char(character) => binary("==", subject, Expr::Char(*character)),
             ListElement::Binary(bytes) => bytes.test(subject, sizes),
+            ListElement::IntegerRange{start,end,inclusive,id}=>{
+                fn bound(n:i128)->Expr{
+                    i64::try_from(n).map(Expr::Integer).unwrap_or_else(|_|Expr::UnsignedInteger(n as u64))
+                }
+                let name=format!("{PREFIX}_{id}_range_subject");
+                let value=Expr::Variable(name.clone());
+                scoped(vec![binding(name,subject)],binary("&&",
+                    binary(">=",value.clone(),bound(*start)),
+                    binary(if *inclusive{"<="}else{"<"},value,bound(*end))))
+            }
             ListElement::Literal(literal) => Expr::Case {
                 scrutinee: Box::new(subject),
                 arms: vec![
@@ -1475,7 +1514,7 @@ impl<'a> Capture<'a> {
                 }
             }
             ListElement::Binary(bytes) => bytes.capture(self, subject, phase),
-            ListElement::Literal(_) | ListElement::String(_) | ListElement::Char(_) => {}
+            ListElement::Literal(_) | ListElement::IntegerRange{..} | ListElement::String(_) | ListElement::Char(_) => {}
         }
     }
 }
@@ -1495,6 +1534,20 @@ fn simple_arm(pattern: CasePattern, mut body: Vec<Statement>) -> MatchArm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_ranges_work_in_case_heads_and_nested_patterns(){
+        for source in [
+            "f(x: i64): i64 -> case x of -2..=2 -> 1; 3..10 -> 2; _ -> 0 end.",
+            "f(0..=5: i64): i64 -> 1; f(_: i64): i64 -> 0.",
+            "f(x: Option<i64>): i64 -> case x of Some(1..=9) -> 1; _ -> 0 end.",
+            "f(x: u64): i64 -> case x of 18446744073709551614..=18446744073709551615 -> 1; _ -> 0 end.",
+        ]{assert!(parse(source).is_ok(),"{source}");}
+        for pattern in ["9..=1","1..1","true..=false","1..='x'"]{
+            let source=format!("f(x: i64): i64 -> case x of {pattern} -> 1; _ -> 0 end.");
+            assert!(parse(&source).is_err(),"{source}");
+        }
+    }
 
     #[test]
     fn parses_when_guards_after_patterns() {
