@@ -309,6 +309,25 @@ impl Parser<'_> {
         }
     }
 
+    /// Parse an embedded source expression on the same parser. This shares
+    /// macro budgets, generated identifiers, lifted functions, generic scope,
+    /// constants, and source locations with the enclosing function.
+    pub(super) fn parse_interpolation_tokens(&mut self, tokens: Vec<Token>) -> Result<Expr, Diagnostic> {
+        validate_source_tokens(&tokens).map_err(|mut errors| errors.remove(0))?;
+        let previous_tokens = std::mem::replace(&mut self.tokens, tokens);
+        let previous_pos = std::mem::replace(&mut self.pos, 0);
+        let previous_spellings = self.macros.spellings.take();
+        let previous_lookahead = self.type_lookahead.take();
+        let result = self.expression(0).and_then(|value| {
+            if self.eof() { Ok(value) } else { self.fail("unexpected trailing tokens in string interpolation") }
+        });
+        self.type_lookahead = previous_lookahead;
+        self.macros.spellings = previous_spellings;
+        self.pos = previous_pos;
+        self.tokens = previous_tokens;
+        result
+    }
+
     fn expand_tokens(&mut self, call: Range<usize>, mut expanded: Vec<Lexeme>, bytes: usize) -> Result<Expr, Diagnostic> {
         let remaining = MAX_TOKENS - self.macros.expanded_tokens;
         let remaining_bytes = MAX_EXPANSION_BYTES - self.macros.expanded_bytes;
