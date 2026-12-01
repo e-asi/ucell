@@ -134,3 +134,79 @@ fn bag_and_duplicate_bag_tables_semantics() {
         return Ok(true);
     }"#);
 }
+
+#[test]
+fn ets_table_heir_inheritance_give_away_and_dead_heir_safety() {
+    run(r#"
+    actor Heir {
+        on Id()->Result<u64,String>{return std_table:self_id();}
+        on Write(t:u64,k:Binary,v:Binary)->Result<bool,String>{return std_table:put(t,k,v);}
+        on Read(t:u64,k:Binary)->Result<Option<Binary>,String>{return std_table:get(t,k);}
+    }
+    actor Creator {
+        on CreateWithHeir(heir_id:u64)->Result<u64,String>{
+            t=std_table:new(16,4096)?;
+            assert(std_table:put(t,<<"k">>,<<"v1">>)?) ;
+            assert(std_table:set_access(t,"protected")?) ;
+            assert(std_table:register_name(t,"surviving")?) ;
+            assert(std_table:set_heir(t,heir_id)?) ;
+            return Ok(t);
+        }
+        on CreateAndGiveAway(target_id:u64)->Result<u64,String>{
+            t=std_table:new(16,4096)?;
+            assert(std_table:put(t,<<"p">>,<<"9">>)?) ;
+            assert(std_table:set_access(t,"private")?) ;
+            assert(std_table:give_away(t,target_id)?) ;
+            // Former owner can no longer read its own private table after give_away.
+            assert(case std_table:get(t,<<"p">>) of Err(_) -> true; _ -> false end);
+            return Ok(t);
+        }
+        on TrySetHeir(t:u64,heir_id:u64)->Result<bool,String>{
+            return std_table:set_heir(t,heir_id);
+        }
+    }
+    fn main()->Result<bool,String>{
+        // 1. Automatic inheritance on owner exit (preserving data, name, and protected write rights).
+        heir=spawn(Heir);
+        heir_id=call(heir,Heir::Id())?;
+        creator=spawn(Creator);
+        t=call(creator,Creator::CreateWithHeir(heir_id))?;
+        // Before creator exits, heir cannot write to protected table.
+        assert(case call(heir,Heir::Write(t,<<"k">>,<<"v2">>)) of Err(_) -> true; _ -> false end);
+        // Creator exits -> table transfers automatically to heir!
+        stop(creator,Creator);
+        assert(std_table:owner_id(t)?==heir_id);
+        assert(case std_table:lookup_name("surviving")? of Some(h) -> h==t; None -> false end);
+        assert(call(heir,Heir::Write(t,<<"k">>,<<"v2">>))?);
+        assert(case std_table:get(t,<<"k">>) ? of Some(v) -> len(v)==2 andalso v[1]==50; None -> false end);
+        // Heir exits -> inherited table is cleanly destroyed and name unregistered.
+        stop(heir,Heir);
+        assert(case std_table:get(t,<<"k">>) of Err(_) -> true; _ -> false end);
+        assert(case std_table:lookup_name("surviving")? of None -> true; _ -> false end);
+
+        // 2. Immediate give_away of a private table.
+        target=spawn(Heir);
+        target_id=call(target,Heir::Id())?;
+        giver=spawn(Creator);
+        t2=call(giver,Creator::CreateAndGiveAway(target_id))?;
+        assert(std_table:owner_id(t2)?==target_id);
+        assert(case call(target,Heir::Read(t2,<<"p">>))? of Some(v) -> len(v)==1 andalso v[0]==57; None -> false end);
+        stop(giver,Creator);
+        // Giver exiting does NOT affect t2 since target owns it now.
+        assert(case call(target,Heir::Read(t2,<<"p">>))? of Some(v) -> len(v)==1 andalso v[0]==57; None -> false end);
+        stop(target,Heir);
+        assert(case std_table:get(t2,<<"p">>) of Err(_) -> true; _ -> false end);
+
+        // 3. Dead-heir safety: heir exits before creator -> no leak when creator exits.
+        short_heir=spawn(Heir);
+        short_heir_id=call(short_heir,Heir::Id())?;
+        c3=spawn(Creator);
+        t3=call(c3,Creator::CreateWithHeir(short_heir_id))?;
+        stop(short_heir,Heir);
+        // Setting a dead actor as heir is rejected.
+        assert(case call(c3,Creator::TrySetHeir(t3,short_heir_id)) of Err(_) -> true; _ -> false end);
+        stop(c3,Creator);
+        assert(case std_table:get(t3,<<"k">>) of Err(_) -> true; _ -> false end);
+        return Ok(true);
+    }"#);
+}

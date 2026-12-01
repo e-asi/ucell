@@ -100,6 +100,13 @@ struct Resources {
     // Reverse ownership index, maintained under the same write guard as
     // entries. Actor retirement visits only that owner's live handles.
     by_owner: HashMap<u64, HashSet<u64>>,
+    // Live actors that opted into table ownership/heir eligibility via self_id()
+    // or resource creation. Guaranteed to invoke retire() on exit.
+    known_live_actors: HashSet<u64>,
+    // Table heir index: table_id -> heir_actor_id, plus reverse index so an
+    // heir exiting before the owner clears its pending inheritance cleanly.
+    heirs: HashMap<u64, u64>,
+    by_heir: HashMap<u64, HashSet<u64>>,
     // Domain-local named table registry (ETS named_table equivalent).
     names: HashMap<String, u64>,
     by_id_name: HashMap<u64, String>,
@@ -117,6 +124,21 @@ impl Resources {
         if let Some(name) = self.by_id_name.remove(&id) {
             self.names.remove(&name);
         }
+    }
+    fn clear_heir(&mut self, id: u64) {
+        if let Some(heir) = self.heirs.remove(&id) {
+            if let Some(set) = self.by_heir.get_mut(&heir) {
+                set.remove(&id);
+                if set.is_empty() {
+                    self.by_heir.remove(&heir);
+                }
+            }
+        }
+    }
+    fn set_heir_unchecked(&mut self, id: u64, heir: u64) {
+        self.clear_heir(id);
+        self.heirs.insert(id, heir);
+        self.by_heir.entry(heir).or_default().insert(id);
     }
 }
 #[derive(Default)]
@@ -199,6 +221,7 @@ impl Registry {
             .wrapping_mul(*stride);
         state.entries.insert(id, (owner, resource));
         state.by_owner.entry(owner).or_default().insert(id);
+        state.known_live_actors.insert(owner);
         state.reserved += 1;
         state.rows += rows;
         state.bytes += bytes;
@@ -214,6 +237,7 @@ impl Registry {
         }
         let (_, resource) = state.entries.remove(&id).unwrap();
         state.unregister_name(id);
+        state.clear_heir(id);
         let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
         let indexed = handles.remove(&id);
         debug_assert!(indexed);
@@ -236,12 +260,36 @@ impl Registry {
     }
     pub(crate) fn retire(&self, owner: u64) {
         let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+        state.known_live_actors.remove(&owner);
+        // If this exiting actor was designated as an heir for any live tables,
+        // clear those heir designations so they never transfer to a dead actor.
+        if let Some(pending_heirs) = state.by_heir.remove(&owner) {
+            for table_id in pending_heirs {
+                state.heirs.remove(&table_id);
+            }
+        }
         let Some(handles) = state.by_owner.remove(&owner) else {
             return;
         };
         let mut other = Vec::new();
         let mut tables = Vec::new();
         for id in handles {
+            // Check whether this table has a live heir to inherit ownership.
+            let live_heir = state
+                .heirs
+                .get(&id)
+                .copied()
+                .filter(|&heir| heir != owner && state.known_live_actors.contains(&heir));
+            if let Some(heir) = live_heir {
+                state.clear_heir(id);
+                if let Some((creator, _)) = state.entries.get_mut(&id) {
+                    debug_assert_eq!(*creator, owner);
+                    *creator = heir;
+                    state.by_owner.entry(heir).or_default().insert(id);
+                    continue;
+                }
+            }
+            state.clear_heir(id);
             let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
             debug_assert_eq!(creator, owner);
             state.unregister_name(id);
@@ -312,6 +360,20 @@ impl Registry {
             *owns_resources = true;
             return Ok(Action::Reply(handle));
         }
+        if op == "self_id" && is_table_module(module) {
+            if !args.is_empty() {
+                return Err("self_id expects no arguments".into());
+            }
+            if !*owns_resources {
+                self.resources
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .known_live_actors
+                    .insert(owner);
+                *owns_resources = true;
+            }
+            return Ok(Action::Reply(Value::U64(owner)));
+        }
         if op == "whereis" && is_table_module(module) {
             let [Value::Text(name)] = args else {
                 return Err("whereis expects a table name string".into());
@@ -332,6 +394,60 @@ impl Registry {
         };
         if op == "close" && args.is_empty() {
             return self.remove(owner, module, *id).map(Action::Reply);
+        }
+        if op == "set_heir" && is_table_module(module) {
+            let [Value::U64(heir)] = args else {
+                return Err("set_heir expects a table handle and heir actor id".into());
+            };
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can configure a table heir".into());
+            }
+            if *heir == 0 {
+                state.clear_heir(*id);
+                return Ok(Action::Reply(Value::Bool(true)));
+            }
+            if *heir == owner {
+                return Err("a table owner cannot set itself as heir".into());
+            }
+            if !state.known_live_actors.contains(heir) {
+                return Err("heir actor is not alive or not registered in this domain".into());
+            }
+            state.set_heir_unchecked(*id, *heir);
+            return Ok(Action::Reply(Value::Bool(true)));
+        }
+        if op == "give_away" && is_table_module(module) {
+            let [Value::U64(new_owner)] = args else {
+                return Err("give_away expects a table handle and target actor id".into());
+            };
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can give away a table".into());
+            }
+            if *new_owner == owner {
+                return Ok(Action::Reply(Value::Bool(true)));
+            }
+            if !state.known_live_actors.contains(new_owner) {
+                return Err("target actor is not alive or not registered in this domain".into());
+            }
+            if let Some(old_set) = state.by_owner.get_mut(&owner) {
+                old_set.remove(id);
+                if old_set.is_empty() {
+                    state.by_owner.remove(&owner);
+                }
+            }
+            if state.heirs.get(id) == Some(new_owner) {
+                state.clear_heir(*id);
+            }
+            state.entries.get_mut(id).unwrap().0 = *new_owner;
+            state.by_owner.entry(*new_owner).or_default().insert(*id);
+            return Ok(Action::Reply(Value::Bool(true)));
         }
         if op == "register_name" && is_table_module(module) {
             let [Value::Text(name)] = args else {
@@ -364,7 +480,12 @@ impl Registry {
         let value = match resource {
             Resource::Atomic(cell) => cell.execute(op, args)?,
             Resource::Table(entry) => {
-                if op == "set_access" {
+                if op == "owner_id" {
+                    if !args.is_empty() {
+                        return Err("owner_id expects only the table handle".into());
+                    }
+                    Value::U64(*creator)
+                } else if op == "set_access" {
                     let [Value::Text(mode)] = args else {
                         return Err("set_access expects a mode string".into());
                     };

@@ -51,3 +51,19 @@ delete_key(table: u64, key: Binary): Result<u64, String> ->
 /// 删除匹配的 `(key, value)`，返回删除条数。
 delete_object(table: u64, key: Binary, value: Binary): Result<u64, String> ->
     std::bag_table::delete_object(table, key, value).
+
+/// 返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。
+self_id(): Result<u64, String> ->
+    std::bag_table::self_id().
+
+/// 返回当前表的所有者 Actor ID。
+owner_id(table: u64): Result<u64, String> ->
+    std::bag_table::owner_id(table).
+
+/// 设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。
+set_heir(table: u64, heir: u64): Result<bool, String> ->
+    std::bag_table::set_heir(table, heir).
+
+/// 立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
+give_away(table: u64, new_owner: u64): Result<bool, String> ->
+    std::bag_table::give_away(table, new_owner).
