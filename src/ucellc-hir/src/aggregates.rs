@@ -70,8 +70,11 @@ fn map_layout(key:InlineLayout,value:InlineLayout)->Result<InlineLayout,Diagnost
  let end=align_up(key.size,value.align)?.checked_add(value.size)
   .ok_or_else(||err("MapEntryLayout","Map entry layout overflow"))?;
  let size=align_up(end,align)?;
- if size==0||size>256{return Err(err("MapEntryLayout","Map entries require 1..256 aligned bytes"));}
- bounded(InlineLayout{size:8,align:8,depth:key.depth.max(value.depth)+1})
+ if size==0{return Err(err("MapEntryLayout","Map entries require nonzero aligned storage"));}
+ let depth=key.depth.max(value.depth)+1;
+ // Entry storage is dynamic, but its layout must still be representable.
+ bounded(InlineLayout{size,align,depth})?;
+ bounded(InlineLayout{size:8,align:8,depth})
 }
 impl AggregateTypes{
  pub fn build(program:&Program)->(Self,Vec<Diagnostic>){
@@ -184,7 +187,7 @@ impl AggregateTypes{
    }
    ("Vec",[element])=>{
     let child=self.layout_type(element,invalid,visiting,cache)?.layout;
-    if child.size==0||child.size>256{return Err(err("VectorElementType","Vec elements require 1..256 bytes of value storage"));}
+    if child.size==0{return Err(err("VectorElementType","Vec elements require nonzero value storage"));}
     Ok(TypeInfo{layout:bounded(InlineLayout{size:8,align:8,depth:child.depth+1})?,copy:false})
    }
    ("Option",[payload])=>{
@@ -296,7 +299,7 @@ impl AggregateTypes{
     }
     ("Vec",[element])=>{
      let child=inner(types,element,depth+1)?;
-     if child.size==0||child.size>256{return None;}
+     if child.size==0{return None;}
      bounded(InlineLayout{size:8,align:8,depth:child.depth+1}).ok()
     }
     ("Option",[value])=>tagged(&[inner(types,value,depth+1)?]).ok(),

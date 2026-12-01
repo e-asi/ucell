@@ -127,15 +127,15 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
  
  let resolved=Ty::from_ast(ty);
  if let Ty::Vec(element)=&resolved{
-  if types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0||layout.size>256){
-   errors.push(err("VectorElementType","Vec elements require supported nonzero values of at most 256 bytes"));
+  if types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0){
+   errors.push(err("VectorElementType","Vec elements require supported nonzero values"));
   }
   if types.value_layout(ty).is_none(){
    errors.push(err("InvalidValueLayout","Vec element graph exceeds the native value depth/layout limits"));
   }
  }
  if matches!(resolved,Ty::Map(_,_)|Ty::Binary)&&types.value_layout(ty).is_none(){
-  errors.push(err("MapBinaryLayout","Map requires primitive/String keys and 1..256-byte aligned entries; Binary has no type arguments"));
+  errors.push(err("MapBinaryLayout","Map requires primitive/String keys and nonzero aligned entries within the layout budget; Binary has no type arguments"));
  }
  if matches!(ty.name.as_str(),"Option"|"Result")&&types.value_layout(ty)
     .is_none(){
@@ -290,11 +290,11 @@ impl Context<'_>{
  }
  fn sequence_type(&mut self,ty:&Ty){
   if matches!(ty,Ty::Map(_,_)|Ty::Binary)&&self.types.value_layout(&ty.to_ast()).is_none(){
-   self.diagnostics.push(err("MapBinaryLayout","Map requires primitive/String keys and 1..256-byte aligned entries"));
+   self.diagnostics.push(err("MapBinaryLayout","Map requires primitive/String keys and nonzero aligned entries within the layout budget"));
   }
   if let Ty::Vec(element)=ty{
-   if self.types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0||layout.size>256){
-    self.diagnostics.push(err("VectorElementType","Vec elements require supported nonzero values of at most 256 bytes"));
+   if self.types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0){
+    self.diagnostics.push(err("VectorElementType","Vec elements require supported nonzero values"));
    }
    if self.types.value_layout(&ty.to_ast()).is_none(){
     self.diagnostics.push(err("InvalidValueLayout","Vec element graph exceeds the native value depth/layout limits"));
@@ -2865,5 +2865,17 @@ mod tests{
  fn rejects_type_error(){
   let ast=parse("fn main() -> i64 { n: bool = 5; return 3; }").unwrap();
   assert!(check(&ast).iter().any(|e|e.code=="TypeMismatch"));
+ }
+}
+
+#[cfg(test)]
+mod large_dynamic_element_tests {
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn vec_and_map_accept_values_beyond_256_bytes(){
+  let source="struct Large{data:[i64;64]} struct Containers{items:Vec<Large>,table:Map<u64,Large>} fn use_large(items:Vec<Large>,table:Map<u64,Large>){}";
+  let errors=check(&parse(source).unwrap());
+  assert!(errors.is_empty(),"{errors:?}");
  }
 }

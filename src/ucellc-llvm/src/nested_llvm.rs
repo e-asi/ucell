@@ -96,13 +96,12 @@ entry:
   %capok = icmp ule i64 %cap, %storage
   %lenok = icmp ule i64 %len, %cap
   %stridepositive = icmp ugt i64 %stride, 0
-  %stridesmall = icmp ule i64 %stride, 256
+  ; Element stride is determined by the verified layout, not a 256-byte cap.
   %a = and i1 %nooverflow, %byteok
   %b = and i1 %itemok, %lenok
-  %c = and i1 %stridepositive, %stridesmall
   %abc = and i1 %a, %b
   %ab = and i1 %abc, %capok
-  %valid = and i1 %ab, %c
+  %valid = and i1 %ab, %stridepositive
   br i1 %valid, label %allocate, label %bad
 allocate:
   %total = add i64 %bytes, 24
@@ -3374,5 +3373,19 @@ mod large_aggregate_codegen_tests{
   let mut writer=Writer::new();
   writer.reserve_stack(limit/8*8).unwrap();
   assert!(writer.reserve_stack(8).is_err());
+ }
+}
+
+#[cfg(test)]
+mod large_collection_stride_tests {
+ use super::*;
+ use ucellc_parser::parse;
+ #[test]
+ fn native_heap_uses_verified_large_element_stride(){
+  let p=parse("struct Large{data:[u64;64]} fn main()->u64{r=Large{data:[7;64]};v:Vec<Large>=vec_new();vec_push(v,r);m:Map<u64,Large>=map_new();map_put(m,1,r);x=v[0];return x.data[63]+len(m);}").unwrap();
+  let ir=super::super::emit_ir(&p).unwrap();
+  assert!(!ir.contains("%stridesmall"));
+  assert!(ir.contains("i64 512"),"{ir}");
+  assert!(ir.contains("i64 520"),"{ir}");
  }
 }

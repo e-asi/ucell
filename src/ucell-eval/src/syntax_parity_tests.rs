@@ -1029,3 +1029,10 @@ fn larger_struct_tuple_and_fixed_array_have_backend_parity(){
  let(i,b,j)=run_sync_engines(&source);
  for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(112)));}
 }
+
+#[test]
+fn large_vec_elements_and_map_entries_have_backend_parity(){
+ let source=r#"struct Large{data:[i64;64]} fn main()->i64{r=Large{data:[7;64]};v:Vec<Large>=vec_new();vec_push(v,r);m:Map<u64,Large>=map_new();map_put(m,1,r);a=v[0];b=case map_get(m,1) of Some(x) -> x.data[63]; None -> 0 end;return a.data[0]+b;}"#;
+ let(i,b,j)=run_sync_engines(source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(14)));}
+}

@@ -320,13 +320,13 @@ impl ValueShape{
     ValueShape::Map(entry)=>{
      shape.map_parts()?;
      let child=inner(entry,depth+1)?;
-     if child.size==0||child.size>MAX_ARRAY_BYTES{return bad("Map entry requires a native layout of 1..256 bytes");}
+     if child.size==0{return bad("Map entry requires nonzero native storage");}
      Ok(Layout{size:8,align:8,tag_offset:None,payload_offset:None})
     },
     ValueShape::Vector(element)=>{
      let child=inner(element,depth+1)?;
-     if child.size==0||child.size>MAX_ARRAY_BYTES{
-      return bad("Vec elements require a native value layout of 1..256 bytes");
+     if child.size==0{
+      return bad("Vec elements require nonzero native storage");
      }
      Ok(Layout{size:8,align:8,tag_offset:None,payload_offset:None})
     },
@@ -1647,5 +1647,25 @@ mod large_inline_value_tests{
   let value=Value::Record(vec![Value::U64(7);128]);
   assert_eq!(tuple.layout().unwrap().size,1024);
   assert_eq!(tuple.decode(&tuple.encode(&value).unwrap()).unwrap(),value);
+ }
+}
+
+#[cfg(test)]
+mod dynamic_element_layout_tests {
+ use super::*;
+ #[test]
+ fn vec_and_map_layout_and_wire_support_large_elements(){
+  let element=ValueShape::Array(Box::new(ValueShape::U64),64);
+  let item=Value::Array(vec![Value::U64(42);64]);
+  let vector=ValueShape::Vector(Box::new(element.clone()));
+  let entry=ValueShape::Struct{name:"__ucell_map_entry".into(),fields:vec![("key".into(),ValueShape::U64),("value".into(),element)]};
+  let map=ValueShape::Map(Box::new(entry));
+  assert_eq!(vector.sequence_element().unwrap().layout().unwrap().size,512);
+  assert_eq!(map.sequence_element().unwrap().layout().unwrap().size,520);
+  for (shape,value) in [(vector,Value::Vector{elements:vec![item.clone()],capacity:1}),(map,Value::Map(vec![(Value::U64(1),item)].into()))]{
+   shape.validate_value(&value).unwrap();
+   let encoded=crate::value_wire::encode(&shape,&value).unwrap();
+   assert_eq!(crate::value_wire::decode(&shape,&encoded).unwrap(),value);
+  }
  }
 }
