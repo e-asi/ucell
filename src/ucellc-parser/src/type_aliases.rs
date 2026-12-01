@@ -17,6 +17,8 @@ struct Aliases<'a> {
     definitions: HashMap<&'a str, &'a TypeAlias>,
     nominal: Option<HashMap<&'a str, usize>>,
     resolved:ResolvedAliases,
+    cached_bytes:std::cell::Cell<usize>,
+    expanded_bytes:std::cell::Cell<usize>,
 }
 
 fn limit(depth: usize, remaining: &mut usize) -> Result<(), String> {
@@ -36,16 +38,51 @@ fn copy_type(ty: &Type, depth: usize, remaining: &mut usize) -> Result<Type, Str
     })
 }
 
+// Cache size is bounded by owned type memory, not just entry count.
+const MAX_CACHE_BYTES:usize=32*1024*1024;
+fn type_bytes(ty:&Type)->usize{
+    let mut pending=vec![ty];
+    let mut bytes=0usize;
+    while let Some(t)=pending.pop(){
+        bytes=bytes.saturating_add(std::mem::size_of::<Type>()).saturating_add(t.name.len());
+        pending.extend(&t.arguments);
+    }
+    bytes
+}
+
 impl<'a> Aliases<'a> {
     fn ty(&self, ty: &Type, parameters: &[String]) -> Result<Type, String> {
-        let key=(ty.clone(),parameters.to_vec());
-        if let Some(resolved)=self.resolved.borrow().get(&key){return Ok(resolved.clone());}
+        let input_bytes=type_bytes(ty).saturating_add(parameters.iter().map(|n|std::mem::size_of::<String>()+n.len()).sum::<usize>());
+        // Large keys are resolved without retaining another deep copy.
+        let key=(input_bytes<=64*1024).then(||(ty.clone(),parameters.to_vec()));
+        if let Some(key)=&key{
+            if let Some(resolved)=self.resolved.borrow().get(key){
+                self.charge_expansion(type_bytes(resolved))?;
+                return Ok(resolved.clone());
+            }
+        }
         let names = parameters.iter().map(|name| Type { name: name.clone(), arguments: vec![] })
             .collect::<Vec<_>>();
         let bindings = parameters.iter().map(String::as_str).zip(&names).collect();
         let resolved=self.resolve(ty, &bindings, &mut vec![], 0, &mut 4096)?;
-        let mut cache=self.resolved.borrow_mut();if cache.len()<16384{cache.insert(key,resolved.clone());}
+        let output_bytes=type_bytes(&resolved);
+        self.charge_expansion(output_bytes)?;
+        if let Some(key)=key{
+            let cost=input_bytes.saturating_add(output_bytes);
+            let next=self.cached_bytes.get().saturating_add(cost);
+            let mut cache=self.resolved.borrow_mut();
+            if cache.len()<16384&&next<=MAX_CACHE_BYTES{
+                cache.insert(key,resolved.clone());
+                self.cached_bytes.set(next);
+            }
+        }
         Ok(resolved)
+    }
+    fn charge_expansion(&self,bytes:usize)->Result<(),String>{
+        let next=self.expanded_bytes.get().saturating_add(bytes);
+        if next>ast_budget::MAX_AST_BYTES{return Err("type alias expansion byte budget exceeded".into());}
+        self.expanded_bytes.set(next);
+        Ok(())
     }
 
     fn resolve(&self, ty: &Type, bindings: &HashMap<&str, &Type>, active: &mut Vec<&'a str>,
@@ -208,7 +245,7 @@ pub(super) fn constant_type<'a>(ty: &Type, aliases: impl Iterator<Item = &'a Typ
     -> Result<Type, String> {
     let definitions: HashMap<_, _> = aliases.map(|alias| (alias.name.as_str(), alias)).collect();
     if definitions.is_empty() { return Ok(ty.clone()); }
-    Aliases { definitions, nominal: None,resolved:Default::default() }.ty(ty, &[])
+    Aliases { definitions, nominal: None,resolved:Default::default(),cached_bytes:Default::default(),expanded_bytes:Default::default() }.ty(ty, &[])
 }
 
 /// Resolve all type occurrences after name resolution and erase aliases.
@@ -218,6 +255,7 @@ pub fn expand(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(
 }
 
 pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(), String> {
+    ast_budget::validate_program(program).map_err(|e|e.message)?;
     if program.aliases.is_empty() { super::record_lowering::finalize_records(program)?;return super::lc_sugar_ext::finalize_defers(program); }
     let definitions = std::mem::take(&mut program.aliases);
     let mut nominal = HashMap::new();
@@ -234,7 +272,7 @@ pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySel
             &actor.name
         }
     }).chain(program.traits.iter().map(|decl| decl.name.as_str())).collect::<HashSet<_>>();
-    let mut aliases = Aliases { definitions: HashMap::new(),resolved:Default::default(),
+    let mut aliases = Aliases { definitions: HashMap::new(),resolved:Default::default(),cached_bytes:Default::default(),expanded_bytes:Default::default(),
         nominal: Some(nominal.iter().map(|(name, arity)| (name.as_str(), *arity)).collect()) };
     for alias in &definitions {
         if names.contains(alias.name.as_str()) || nominal.contains_key(&alias.name) ||
@@ -304,6 +342,16 @@ pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_alias_expansion_still_charges_byte_budget(){
+        let resolver=Aliases{definitions:HashMap::new(),nominal:None,resolved:Default::default(),
+            cached_bytes:Default::default(),expanded_bytes:Default::default()};
+        let ty=Type{name:"i64".into(),arguments:vec![]};
+        assert_eq!(resolver.ty(&ty,&[]).unwrap(),ty);
+        resolver.expanded_bytes.set(ast_budget::MAX_AST_BYTES);
+        assert!(resolver.ty(&ty,&[]).unwrap_err().contains("byte budget"));
+    }
+
 
     #[test]
     fn aliases_expand_chains_and_respect_generic_scope() {
