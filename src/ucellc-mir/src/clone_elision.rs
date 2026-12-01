@@ -28,9 +28,23 @@ impl CloneElisionStats {
     }
 }
 
+fn clone_elision_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("UCELL_CLONE_ELISION").as_deref(),
+            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    })
+}
+
 /// Run last-use clone elision across all lowered MIR functions.
+/// Supports `UCELL_CLONE_ELISION=0` for A/B verification (`AUD-14`).
 pub fn elide_redundant_clones(functions: &mut [Function]) -> CloneElisionStats {
     let mut stats = CloneElisionStats::default();
+    if !clone_elision_enabled() {
+        return stats;
+    }
     for f in functions {
         elide_function(f, &mut stats);
     }
@@ -59,6 +73,15 @@ fn exit_uses(exit: &Exit, out: &mut HashSet<Reg>) {
 
 fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
     if f.blocks.is_empty() || f.kinds.is_empty() {
+        return;
+    }
+    // AUD-14 fast-path: skip def-use & liveness analysis entirely if function has zero clone ops.
+    let has_clone_candidate = f.blocks.iter().any(|b| {
+        b.operations
+            .iter()
+            .any(|op| matches!(op, Op::Clone { .. } | Op::VecClone { .. } | Op::TextClone { .. }))
+    });
+    if !has_clone_candidate {
         return;
     }
 

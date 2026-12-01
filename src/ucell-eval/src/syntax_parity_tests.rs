@@ -476,14 +476,13 @@ fn lc08_named_and_default_function_params_parity() {
 fn configure(host: i64, port: i64 = 8080, timeout: i64 = 5) -> i64 {
     return host * 100000 + port * 10 + timeout;
 }
-fn bump(v: i64) -> i64 {
-    print("B");
-    return v;
-}
+fn mark_a(v: i64) -> i64 { print("A"); return v; }
+fn mark_b(v: i64) -> i64 { print("B"); return v; }
+fn mark_c(v: i64) -> i64 { print("C"); return v; }
 fn main() -> i64 {
     r1 = configure(1);
     r2 = configure(2, timeout: 9);
-    r3 = configure(timeout: bump(7), port: bump(9000), host: bump(3));
+    r3 = configure(timeout: mark_a(7), port: mark_b(9000), host: mark_c(3));
     return r1 + r2 + r3;
 }
 "#;
@@ -494,11 +493,11 @@ fn main() -> i64 {
             + (300000 + 90000 + 7),
     );
     assert_eq!(i.reply, Some(expected.clone()));
-    assert_eq!(i.output, b"BBB");
+    assert_eq!(i.output, b"ABC");
     assert_eq!(b.reply, Some(expected.clone()));
-    assert_eq!(b.output, b"BBB");
+    assert_eq!(b.output, b"ABC");
     assert_eq!(j.reply, Some(expected));
-    assert_eq!(j.output, b"BBB");
+    assert_eq!(j.output, b"ABC");
 }
 
 #[test]
@@ -628,4 +627,47 @@ fn main() -> i64 {
     assert_eq!(b.output, b"R1|R2R1|O1|C2C1");
     assert_eq!(j.reply, Some(expected));
     assert_eq!(j.output, b"R1|R2R1|O1|C2C1");
+}
+
+#[test]
+fn aud10_multi_clause_pattern_in_non_first_parameter_parity() {
+    let source = r#"
+scale(x: i64, 0: i64): i64 -> 0;
+scale(x: i64, 1: i64): i64 -> x;
+scale(x: i64, k: i64): i64 when k > 1 -> x * k;
+scale(_: i64, _: i64): i64 -> -1.
+
+fn main() -> i64 {
+    return scale(7, 0) + scale(7, 1) + scale(7, 3) + scale(7, -2);
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(7 + 21 - 1);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(j.reply, Some(expected));
+}
+
+#[test]
+fn aud18_checked_cast_128bit_and_boundary_matrix_parity() {
+    let source = r#"
+fn main() -> i64 {
+    w_neg: i128 = -1000;
+    w_pos: i128 = 255;
+    u_big: u128 = 70000;
+    a = case (w_neg as? u128) of Some(_) -> 999; None -> 1 end;
+    b: u8 = (w_pos as? u8) ?? 0;
+    c = (b as? i64) ?? -1;
+    d = case (u_big as? u16) of Some(_) -> 999; None -> 2 end;
+    e = (u_big as? i64) ?? -1;
+    f_w: Option<i128> = (-42 as? i128);
+    f = case f_w of Some(v) -> (v as? i64) ?? 0; None -> 0 end;
+    return a + c + d + e + f;
+}
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    let expected = V::I64(1 + 255 + 2 + 70000 - 42);
+    assert_eq!(i.reply, Some(expected.clone()));
+    assert_eq!(b.reply, Some(expected.clone()));
+    assert_eq!(j.reply, Some(expected));
 }

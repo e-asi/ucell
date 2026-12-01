@@ -1023,6 +1023,28 @@ fn lower_single_op(
         }
         Op::Unary { dest, op, value } => {
             let shape = &func.kinds[value.0];
+            let dst_shape = &func.kinds[dest.0];
+            if *op == Unary::IntCast {
+                let src_wide = matches!(shape, ValueShape::Wide(_));
+                let dst_wide = matches!(dst_shape, ValueShape::Wide(_));
+                let out = match (src_wide, dst_wide) {
+                    (true, true) => vec![regs[value.0][0], regs[value.0][1]],
+                    (true, false) => vec![regs[value.0][0]],
+                    (false, true) => {
+                        let lo = regs[value.0][0];
+                        let src_signed = matches!(shape, ValueShape::I64)
+                            || matches!(shape, ValueShape::Narrow(k) if k.signed());
+                        let hi = if src_signed {
+                            builder.ins().sshr_imm(lo, 63)
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        vec![lo, hi]
+                    }
+                    (false, false) => vec![regs[value.0][0]],
+                };
+                return Ok(Some((*dest, out)));
+            }
             if let ValueShape::Wide(kind) = shape {
                 let out = lower_wide_unary(builder, *op, *kind, &regs[value.0], ctx_ptr, fault_block, helpers.wide_op)?;
                 return Ok(Some((*dest, out)));

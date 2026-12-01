@@ -312,14 +312,99 @@ pub(crate) fn invoke_bounded_for_image<'a>(
     let loaded = lookup_loaded(release_id, module)
         .ok_or_else(|| Fault::InvalidPlan(format!("NIF module `{module}` is not loaded")))?;
 
-    let mut c_args = Vec::new();
-    c_args.try_reserve_exact(args.len()).map_err(|_| Fault::MemoryExceeded)?;
-    for arg in args { c_args.push(arg?.abi()); }
     let sym = loaded.resolve_symbol(module, func_name)?;
+    invoke_resolved(&loaded, sym, module, func_name, args, max_return_bytes)
+}
+
+const SMALL_NIF_ARGS: usize = 8;
+
+/// Invoke a pre-resolved NIF function pointer using a stack buffer for <=8 args (`AUD-16`).
+fn invoke_resolved<'a>(
+    loaded: &LoadedNif,
+    sym: NifFn,
+    module: &str,
+    func_name: &str,
+    args: impl ExactSizeIterator<Item = Result<Argument<'a>, crate::Fault>>,
+    max_return_bytes: usize,
+) -> Result<Option<Value>, crate::Fault> {
+    use crate::Fault;
+    let argc = args.len();
     let mut out = NifValue::default();
-    let status = unsafe { sym(c_args.as_ptr(), c_args.len(), &mut out) };
-    drop(c_args);
+    let status = if argc <= SMALL_NIF_ARGS {
+        let mut stack_args = [NifValue::default(); SMALL_NIF_ARGS];
+        let mut count = 0usize;
+        for arg in args {
+            stack_args[count] = arg?.abi();
+            count += 1;
+        }
+        unsafe { sym(stack_args.as_ptr(), count, &mut out) }
+    } else {
+        let mut c_args = Vec::new();
+        c_args.try_reserve_exact(argc).map_err(|_| Fault::MemoryExceeded)?;
+        for arg in args {
+            c_args.push(arg?.abi());
+        }
+        let s = unsafe { sym(c_args.as_ptr(), c_args.len(), &mut out) };
+        drop(c_args);
+        s
+    };
     decode_result(module, func_name, status, out, loaded.free_fn, max_return_bytes)
+}
+
+/// Pre-resolved direct-dispatch NIF table pinning each library's `Arc<LoadedNif>` (`AUD-16`).
+/// Eliminates registry & symbol-cache locks on steady-state NIF invocations.
+#[derive(Default)]
+pub struct NifFunctionTable {
+    entries: Vec<(Arc<LoadedNif>, NifFn, String, String)>,
+}
+
+impl NifFunctionTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind(
+        &mut self,
+        release_id: Option<[u8; 32]>,
+        module: &str,
+        func_name: &str,
+    ) -> Result<usize, crate::Fault> {
+        let loaded = lookup_loaded(release_id, module)
+            .ok_or_else(|| crate::Fault::InvalidPlan(format!("NIF module `{module}` is not loaded")))?;
+        let sym = loaded.resolve_symbol(module, func_name)?;
+        let id = self.entries.len();
+        self.entries
+            .push((loaded, sym, module.to_owned(), func_name.to_owned()));
+        Ok(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn invoke_id(
+        &self,
+        id: usize,
+        args: &[Value],
+        max_return_bytes: usize,
+    ) -> Result<Option<Value>, crate::Fault> {
+        let (loaded, sym, module, func_name) = self
+            .entries
+            .get(id)
+            .ok_or_else(|| crate::Fault::InvalidPlan(format!("invalid NIF function id {id}")))?;
+        invoke_resolved(
+            loaded,
+            *sym,
+            module,
+            func_name,
+            args.iter().map(Argument::from_value),
+            max_return_bytes,
+        )
+    }
 }
 
 struct ReturnedBuffer {

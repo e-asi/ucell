@@ -623,14 +623,36 @@ impl Parser<'_>{
  /// Detect an Erlang-style function head whose first argument is a literal or
  /// wildcard pattern: `get(1) -> ...; get(100) -> ...; get(_) -> None.`
  fn starts_clause_pattern(&self)->bool{
-  let Some(next)=self.tokens.get(self.pos+1) else{return false;};
-  match &next.kind{
-   Kind::Integer(_)|Kind::Atom(_)=>true,
-   Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(Kind::Integer(_))),
-   Kind::Keyword(k) if *k=="true"||*k=="false" => true,
-   Kind::Ident(id) if id=="_" => true,
-   _=>false,
+  // AUD-10: Scan every top-level comma-separated parameter inside `(...)`, not just the first.
+  let mut idx=self.pos+1;
+  let mut depth=0usize;
+  let mut at_param_start=true;
+  while let Some(tok)=self.tokens.get(idx){
+   if depth==0&&at_param_start{
+    let is_pat=match &tok.kind{
+     Kind::Integer(_)|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
+     Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_))),
+     Kind::Keyword(k) if *k=="true"||*k=="false" => true,
+     Kind::Ident(id) if id=="_"||matches!(id.as_str(),"Some"|"None"|"Ok"|"Err") => true,
+     Kind::Ident(_) => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"))),
+     _=>false,
+    };
+    if is_pat{return true;}
+    at_param_start=false;
+   }
+   match tok.kind{
+    Kind::Symbol("(")|Kind::Symbol("[")|Kind::Symbol("{")|Kind::Symbol("<")=>{depth+=1;}
+    Kind::Symbol(")")|Kind::Symbol("]")|Kind::Symbol("}")|Kind::Symbol(">")=>{
+     if depth==0{break;}
+     depth-=1;
+    }
+    Kind::Symbol(",") if depth==0=>{at_param_start=true;}
+    Kind::Eof=>break,
+    _=>{}
+   }
+   idx+=1;
   }
+  false
  }
  fn clause_head_patterns(&mut self)->Result<Vec<ClauseHeadPattern>,Diagnostic>{
   self.expect("(")?;

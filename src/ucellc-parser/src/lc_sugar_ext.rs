@@ -114,9 +114,9 @@ impl Parser<'_> {
 
     /// LC-07 / P1-11: `lhs as? <int_type>` -> typed checked cast unary node producing `Option<target>`.
     pub(super) fn desugar_checked_cast(&mut self, lhs: Expr, target: &str) -> Result<Expr, Diagnostic> {
-        if !matches!(target, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64") {
+        if !matches!(target, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128") {
             return self.fail(format!(
-                "unsupported checked cast target '{target}'; expected u8/u16/u32/u64/i8/i16/i32/i64"
+                "unsupported checked cast target '{target}'; expected u8/u16/u32/u64/u128/i8/i16/i32/i64/i128"
             ));
         }
         Ok(Expr::Unary {
@@ -510,6 +510,50 @@ impl Parser<'_> {
                 start: start.map(|s| Box::new(self.lower_defer_expr(*s, scopes, ret_type))),
                 end: end.map(|e| Box::new(self.lower_defer_expr(*e, scopes, ret_type))),
             },
+            Expr::Typed { expression, ty } => Expr::Typed {
+                expression: Box::new(self.lower_defer_expr(*expression, scopes, ret_type)),
+                ty,
+            },
+            Expr::MapLiteral(entries) => Expr::MapLiteral(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (self.lower_defer_expr(k, scopes, ret_type), self.lower_defer_expr(v, scopes, ret_type)))
+                    .collect(),
+            ),
+            Expr::Comprehension { output, qualifiers } => {
+                let output = match output {
+                    ComprehensionOutput::List(e) => {
+                        ComprehensionOutput::List(Box::new(self.lower_defer_expr(*e, scopes, ret_type)))
+                    }
+                    ComprehensionOutput::Map { key, value } => ComprehensionOutput::Map {
+                        key: Box::new(self.lower_defer_expr(*key, scopes, ret_type)),
+                        value: Box::new(self.lower_defer_expr(*value, scopes, ret_type)),
+                    },
+                    ComprehensionOutput::Binary(segs) => ComprehensionOutput::Binary(segs),
+                };
+                let qualifiers = qualifiers
+                    .into_iter()
+                    .map(|q| match q {
+                        Qualifier::Generate { name, iterable } => Qualifier::Generate {
+                            name,
+                            iterable: self.lower_defer_expr(iterable, scopes, ret_type),
+                        },
+                        Qualifier::MapGenerate { key, value, iterable } => Qualifier::MapGenerate {
+                            key,
+                            value,
+                            iterable: self.lower_defer_expr(iterable, scopes, ret_type),
+                        },
+                        Qualifier::BinaryGenerate { name, iterable } => Qualifier::BinaryGenerate {
+                            name,
+                            iterable: self.lower_defer_expr(iterable, scopes, ret_type),
+                        },
+                        Qualifier::Filter(cond) => {
+                            Qualifier::Filter(self.lower_defer_expr(cond, scopes, ret_type))
+                        }
+                    })
+                    .collect();
+                Expr::Comprehension { output, qualifiers }
+            }
             other => other,
         }
     }

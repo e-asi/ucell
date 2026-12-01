@@ -19,34 +19,54 @@ pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
 fn fail<T>(msg:impl Into<String>)->Result<T>{Err(Error(msg.into()))}
 fn is_fixed_int_shape(shape:&ValueShape)->bool{
- matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_))
+ matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Wide(_))
 }
 fn fixed_int_shape(name:&str)->Result<ValueShape>{
+ use ucellc_parser::wide::WideInt;
  match name{
   "i64"=>Ok(ValueShape::I64),
   "u64"=>Ok(ValueShape::U64),
+  "i128"=>Ok(ValueShape::Wide(WideInt::I128)),
+  "u128"=>Ok(ValueShape::Wide(WideInt::U128)),
   other=>ucellc_parser::narrow::NarrowInt::from_name(other)
    .map(ValueShape::Narrow)
    .ok_or_else(||Error(format!("unsupported checked cast target '{other}'"))),
  }
 }
-fn fixed_int_bounds(shape:&ValueShape)->Option<(i128,i128)>{
+fn fixed_int_bounds(shape:&ValueShape)->Option<(i128,u128)>{
+ use ucellc_parser::wide::WideInt;
  match shape{
-  ValueShape::I64=>Some((i128::from(i64::MIN),i128::from(i64::MAX))),
-  ValueShape::U64=>Some((0,i128::from(u64::MAX))),
+  ValueShape::I64=>Some((i128::from(i64::MIN),i64::MAX as u128)),
+  ValueShape::U64=>Some((0,u128::from(u64::MAX))),
+  ValueShape::Wide(WideInt::I128)=>Some((i128::MIN,i128::MAX as u128)),
+  ValueShape::Wide(WideInt::U128)=>Some((0,u128::MAX)),
   ValueShape::Narrow(kind) if kind.signed()=>{
    let limit=1i128<<(kind.bits()-1);
-   Some((-limit,limit-1))
+   Some((-limit,(limit-1) as u128))
   }
-  ValueShape::Narrow(kind)=>Some((0,(1i128<<kind.bits())-1)),
+  ValueShape::Narrow(kind)=>Some((0,(1u128<<kind.bits())-1)),
   _=>None,
  }
 }
-fn fixed_int_const(shape:&ValueShape,value:i128)->Result<Value>{
+fn fixed_int_const_lo(shape:&ValueShape,value:i128)->Result<Value>{
+ use ucellc_parser::wide::{WideInt,WideValue};
  match shape{
   ValueShape::I64=>i64::try_from(value).map(Value::I64).map_err(|_|Error("i64 cast bound overflow".into())),
   ValueShape::U64=>u64::try_from(value).map(Value::U64).map_err(|_|Error("u64 cast bound overflow".into())),
+  ValueShape::Wide(WideInt::I128)=>Ok(Value::Wide(WideValue::I128(value))),
+  ValueShape::Wide(WideInt::U128)=>u128::try_from(value).map(|v|Value::Wide(WideValue::U128(v))).map_err(|_|Error("u128 cast bound overflow".into())),
   ValueShape::Narrow(kind)=>narrow_literal(*kind,value).ok_or_else(||Error("narrow cast bound overflow".into())),
+  _=>fail("expected fixed-width integer shape"),
+ }
+}
+fn fixed_int_const_hi(shape:&ValueShape,value:u128)->Result<Value>{
+ use ucellc_parser::wide::{WideInt,WideValue};
+ match shape{
+  ValueShape::I64=>i64::try_from(value).map(Value::I64).map_err(|_|Error("i64 cast bound overflow".into())),
+  ValueShape::U64=>u64::try_from(value).map(Value::U64).map_err(|_|Error("u64 cast bound overflow".into())),
+  ValueShape::Wide(WideInt::I128)=>i128::try_from(value).map(|v|Value::Wide(WideValue::I128(v))).map_err(|_|Error("i128 cast bound overflow".into())),
+  ValueShape::Wide(WideInt::U128)=>Ok(Value::Wide(WideValue::U128(value))),
+  ValueShape::Narrow(kind)=>i128::try_from(value).ok().and_then(|v|narrow_literal(*kind,v)).ok_or_else(||Error("narrow cast bound overflow".into())),
   _=>fail("expected fixed-width integer shape"),
  }
 }
@@ -545,7 +565,7 @@ impl<'program> Lower<'program>{
   let none_block=self.block();
   let join_block=self.block();
   if need_lo{
-   let lo_val=fixed_int_const(&src_shape,dst_min)?;
+   let lo_val=fixed_int_const_lo(&src_shape,dst_min)?;
    let lo_reg=self.reg(src_shape.clone());
    self.op(Op::Const{dest:lo_reg,value:lo_val});
    let lo_ok=self.reg(ValueShape::Bool);
@@ -559,7 +579,7 @@ impl<'program> Lower<'program>{
    }
   }
   if need_hi{
-   let hi_val=fixed_int_const(&src_shape,dst_max)?;
+   let hi_val=fixed_int_const_hi(&src_shape,dst_max)?;
    let hi_reg=self.reg(src_shape.clone());
    self.op(Op::Const{dest:hi_reg,value:hi_val});
    let hi_ok=self.reg(ValueShape::Bool);

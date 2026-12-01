@@ -69,6 +69,6 @@ pub fn integer_literal(expr: &Expr) -> Option<i128> {
 /// Extract the target integer type name from an internal `as?<target>` unary operator (`P1-11`).
 pub fn checked_cast_target(operator: &str) -> Option<&str> {
     operator.strip_prefix("as?").filter(|t| {
-        matches!(*t, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64")
+        matches!(*t, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128")
     })
 }

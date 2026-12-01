@@ -1111,10 +1111,10 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 match (op, shape) {
                     (
                         Unary::IntCast,
-                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_),
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_),
                     ) if matches!(
                         dst_shape,
-                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_)
                     ) => {}
                     (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => {}
                     (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => {}

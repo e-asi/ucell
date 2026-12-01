@@ -16,10 +16,14 @@ use crate::wait_timer::TimerDriver;
 #[path="actor_lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::{ExitReason,RestartPolicy,RestartStrategy,LifecycleStats};
+/// Unified domain-level memory & resource attribution (`MEM-16` / `AUD-17`).
+/// Keeps Actor lifecycle counts, shared table payload/overhead/reserved/reclaim stats,
+/// and wait/timer/RPC reply buffer stats strictly separated (never summing incompatible units).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DomainMemoryAttribution {
  pub lifecycle: LifecycleStats,
  pub tables: crate::concurrent::TableMemoryAttribution,
+ pub waits: WaitStats,
 }
 pub use crate::async_actor::{Upgrade,UpgradeStatus};
 
@@ -326,7 +330,7 @@ impl Service{
  pub fn lifecycle_stats(&self)->LifecycleStats{self.owner.lifecycle_stats()}
  /// MEM-16: Combined Actor lifecycle and shared table memory attribution snapshot.
  pub fn memory_attribution(&self)->DomainMemoryAttribution{
-  DomainMemoryAttribution{lifecycle:self.owner.lifecycle_stats(),tables:self.owner.concurrent.memory_attribution()}
+  DomainMemoryAttribution{lifecycle:self.owner.lifecycle_stats(),tables:self.owner.concurrent.memory_attribution(),waits:self.owner.waits.stats()}
  }
  /// Copy the bounded Actor registry, then try individual frames without
  /// blocking a scheduler slice or holding locks across Actors.

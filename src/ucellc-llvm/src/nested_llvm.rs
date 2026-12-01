@@ -2106,9 +2106,9 @@ impl Writer{
     Unary::IntCast=>{
      let src_shape=kind(*value)?;
      let dst_shape=kind(*dest)?;
-     let src_bits=match src_shape{ValueShape::Narrow(k)=>k.bits(),_=>64};
-     let dst_bits=match dst_shape{ValueShape::Narrow(k)=>k.bits(),_=>64};
-     let src_signed=matches!(src_shape,ValueShape::I64)||matches!(src_shape,ValueShape::Narrow(k) if k.signed());
+     let src_bits=match src_shape{ValueShape::Narrow(k)=>k.bits(),ValueShape::Wide(_)=>128,_=>64};
+     let dst_bits=match dst_shape{ValueShape::Narrow(k)=>k.bits(),ValueShape::Wide(_)=>128,_=>64};
+     let src_signed=matches!(src_shape,ValueShape::I64|ValueShape::Wide(ucellc_parser::wide::WideInt::I128))||matches!(src_shape,ValueShape::Narrow(k) if k.signed());
      let src_ty=ty(src_shape)?;
      let dst_ty=ty(dst_shape)?;
      if src_bits>dst_bits{

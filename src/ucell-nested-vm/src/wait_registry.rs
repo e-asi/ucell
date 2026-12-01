@@ -34,7 +34,7 @@ pub enum WaitError{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Wake{Scheduled,Deferred}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct WaitStats{
  pub registered:usize,pub pending:usize,pub ready:usize,
  /// Heap slots for deadlines and clock timers, including stale slots.
