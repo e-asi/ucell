@@ -24,6 +24,7 @@ pub(super) fn run(args:&[String])->i32{
     let (file,check)=match args{
         [file] if !file.starts_with("--")=>(file,false),
         [file,flag] if !file.starts_with("--")&&flag=="--check"=>(file,true),
+        [flag,file] if flag=="--check"&&!file.starts_with("--")=>(file,true),
         _=>{eprintln!("{USAGE}");return 2;}
     };
     let source=if file=="-"{read_source(io::stdin().lock())}
