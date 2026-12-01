@@ -66,7 +66,7 @@ fn needs_more_input(tokens: &[Token]) -> bool {
                 if matches!(closers.last(), Some(&("lambda", _))) { closers.pop(); }
                 closers.push(("end", false));
             }
-            Kind::Keyword("case") => closers.push(("end", false)),
+            Kind::Keyword("case" | "else") => closers.push(("end", false)),
             Kind::Keyword("if") => closers.push(("end", true)),
             Kind::Symbol("->") => {
                 if let Some(&("lambda", typed)) = closers.last() {
