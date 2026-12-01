@@ -2289,10 +2289,10 @@ impl<'program> Lower<'program>{
     Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::Char(_)=>true,
     Expr::Variable(v)=>allowed.contains(&v.as_str()),
     Expr::Group(inner)=>is_pure_local_expr(inner,allowed),
-    // Checked negation/arithmetic can trap even without side effects.
-     Expr::Unary{operator,operand}=>matches!(operator.as_str(),"!"|"bnot")&&is_pure_local_expr(operand,allowed),
+    // Arithmetic needs a separate typed totality proof before fusion.
+    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"bnot")&&is_pure_local_expr(operand,allowed),
     Expr::Binary{operator,left,right}=>{
-     matches!(operator.as_str(),"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor")
+     matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor")
       &&is_pure_local_expr(left,allowed)&&is_pure_local_expr(right,allowed)
     }
     _=>false,
@@ -2350,10 +2350,65 @@ impl<'program> Lower<'program>{
   if generators!=1 || !is_pure_local_expr(elem,&gen_vars){return false;}
   !body_touches_any(body,&forbidden_in_body)
  }
+ /// Prove that checked scalar arithmetic cannot fault in its inferred type.
+ /// Bounds are conservative; unknown/wide ranges never authorize fusion.
+ fn scalar_range(&self,expr:&Expr)->Option<(i128,i128)>{
+  fn bounds(shape:&ValueShape)->Option<(i128,i128)>{
+   let (lo,hi)=fixed_int_bounds(shape)?;Some((lo,i128::try_from(hi).ok()?))
+  }
+  let kind=self.infer(expr).ok()?;
+  let (min,max)=bounds(&kind)?;
+  let result=match expr{
+   Expr::Integer(v)=>(i128::from(*v),i128::from(*v)),
+   Expr::UnsignedInteger(v)=>(i128::from(*v),i128::from(*v)),
+   Expr::WideInteger(v)=>{let n=i128::try_from(*v).ok()?;(n,n)}
+   Expr::Variable(_)=>(min,max),
+   Expr::Group(v)=>self.scalar_range(v)?,
+   Expr::Unary{operator,operand} if operator=="-"=>{let (a,b)=self.scalar_range(operand)?;(b.checked_neg()?,a.checked_neg()?)}
+   Expr::Binary{operator,left,right}=>{
+    let (a,b)=self.scalar_range(left)?;let (c,d)=self.scalar_range(right)?;
+    match operator.as_str(){
+     "+"=>(a.checked_add(c)?,b.checked_add(d)?),
+     "-"=>(a.checked_sub(d)?,b.checked_sub(c)?),
+     "*"=>{
+      let v=[a.checked_mul(c)?,a.checked_mul(d)?,b.checked_mul(c)?,b.checked_mul(d)?];
+      (*v.iter().min()?,*v.iter().max()?)
+     }
+     "/" if c==d&&c!=0&&!(c == -1&&a==min)=>{
+      let lo=a.checked_div(c)?;let hi=b.checked_div(c)?;(lo.min(hi),lo.max(hi))
+     }
+     "%" if c==d&&c!=0&&!(c == -1&&a==min)=>{
+      let bound=c.checked_abs()?.checked_sub(1)?;
+      (if a<0{-bound}else{0},if b>0{bound}else{0})
+     }
+     _=>return None,
+    }
+   }
+   _=>return None,
+  };
+  (result.0>=min&&result.1<=max).then_some(result)
+ }
+ fn proven_scalar_total(&self,expr:&Expr)->bool{
+  match expr{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::Char(_)=>true,
+   Expr::Variable(_)=>self.infer(expr).is_ok_and(|kind|kind.is_copy_value()),
+   Expr::Group(v)=>self.proven_scalar_total(v),
+   Expr::Unary{operator,operand}=>self.proven_scalar_total(operand)&&match operator.as_str(){
+    "-" => self.scalar_range(expr).is_some(),
+    "!"|"bnot"=>true,_=>false,
+   },
+   Expr::Binary{operator,left,right}=>self.proven_scalar_total(left)&&self.proven_scalar_total(right)&&match operator.as_str(){
+    "+"|"-"|"*"|"/"|"%"=>self.scalar_range(expr).is_some(),
+    "=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"=>true,
+    _=>false,
+   },
+   _=>false,
+  }
+ }
  // Fusion must not change owned-element cloning or snapshot lifetimes.
  fn fusion_copy_values(&self,elem:&Expr,qualifiers:&[Qualifier])->Result<bool>{
   let scope=self.comprehension_scope(qualifiers)?;
-  if !scope.infer(elem)?.is_copy_value(){return Ok(false);}
+  if !scope.infer(elem)?.is_copy_value()||!scope.proven_scalar_total(elem){return Ok(false);}
   for q in qualifiers{
    match q{
     Qualifier::Generate{iterable,..}=>{
@@ -2365,7 +2420,8 @@ impl<'program> Lower<'program>{
      let (k,v)=kind.map_parts().map_err(|e|Error(e.0))?;
      if !k.is_copy_value()||!v.is_copy_value(){return Ok(false);}
     }
-    Qualifier::BinaryGenerate{..}|Qualifier::Filter(_)=>{}
+    Qualifier::BinaryGenerate{..}=>{}
+    Qualifier::Filter(expr)=>if !scope.proven_scalar_total(expr){return Ok(false);},
    }
   }
   Ok(true)

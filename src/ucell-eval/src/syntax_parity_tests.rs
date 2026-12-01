@@ -853,3 +853,22 @@ fn main()->i64{
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(40)));}
 }
+
+#[test]
+fn syn_range_proven_arithmetic_keeps_comprehension_fusion(){
+    let source=r#"
+fn main()->i64{
+    items=[1,2,3,4];
+    sum=0;
+    for v in [x/2 || x<-items, x>0]{sum+=v;}
+    return sum;
+}
+"#;
+    let ast=prepare_native_program(ucellc_parser::parse(source).expect("parse")).expect("prepare");
+    let mir=ucellc_mir::nested::lower(&ast).expect("lower");
+    let f=mir.iter().find(|f|f.name=="main").expect("main");
+    assert!(!f.blocks.iter().flat_map(|b|&b.operations)
+        .any(|op|matches!(op,ucellc_mir::nested::Op::VecNew{..}|ucellc_mir::nested::Op::VecPush{..})));
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(4)));}
+}

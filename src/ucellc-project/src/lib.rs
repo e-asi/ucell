@@ -483,6 +483,15 @@ impl Resolver<'_>{
  /// default adapter; preserve local visibility and imported ambiguity checks.
  fn function_call(&self,name:&[String],argc:usize)->Result<String>{
   let Some(short)=name.last()else{return self.function(name);};
+  // System primitives must bypass std module wrappers, including wrappers
+  // that invoke the same-named intrinsic. Otherwise the wrapper recurses.
+  let qualified=name.join("::");
+  if qualified=="std::debug::stacktrace"||ucellc_parser::value_builtins::signature(&qualified).is_some()
+   ||self.allow_async&&(ucellc_async_mir::builtins::is_builtin(&qualified)
+    ||name.len()==1&&(actor_operation(short)||matches!(short.as_str(),"receive_call"|"call_error"))
+    ||name.len()==2&&name[0]=="__ucell_infer_actor__"){
+   return self.function(name);
+  }
   if reserved_linker(short)||short.contains("__ucell_arity_")||short.contains(ucellc_parser::DEFAULT_ARITY_MARKER){
    return self.function(name);
   }
