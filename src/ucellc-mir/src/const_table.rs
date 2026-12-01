@@ -142,12 +142,10 @@ impl ConstTable {
     pub fn lookup_i128(&self, key: i128) -> Option<&Value> {
         let found = match &self.storage {
             Storage::Dense { min, entries } => {
-                let idx = key.checked_sub(*min)?;
-                if idx < 0 {
-                    None
-                } else {
-                    entries.get(idx as usize).and_then(|v| v.as_ref())
-                }
+                key.checked_sub(*min)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| entries.get(idx))
+                    .and_then(Option::as_ref)
             }
             Storage::SparseInt(map) => map.get(&key),
             Storage::Atoms(_) => None,
@@ -208,6 +206,17 @@ pub fn signature(name: &str) -> Option<Signature> {
 #[cfg(test)]
 mod ownership_tests{
     use super::*;
+    #[test]
+    fn dense_out_of_range_keys_use_default_without_truncation(){
+        let table=ConstTable::from_int_entries(ValueShape::I64,ValueShape::I64,
+            vec![(i128::MIN,Value::I64(42))],Some(Value::I64(7)));
+        assert_eq!(table.lookup_i128(i128::MAX),Some(&Value::I64(7)));
+        let table=ConstTable::from_int_entries(ValueShape::I64,ValueShape::I64,
+            vec![(0,Value::I64(42))],Some(Value::I64(7)));
+        assert_eq!(table.lookup_i128((usize::MAX as i128)+1),Some(&Value::I64(7)));
+        assert_eq!(table.lookup_i128(-1),Some(&Value::I64(7)));
+        assert_eq!(table.lookup_i128(0),Some(&Value::I64(42)));
+    }
     #[test]
     fn table_registry_does_not_pin_old_code(){
         let (name,table)=register(ConstTable::from_int_entries(ValueShape::I64,ValueShape::I64,vec![(1,Value::I64(42))],Some(Value::I64(0))));
