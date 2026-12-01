@@ -161,6 +161,21 @@ impl Parser<'_> {
         ])
     }
 
+    // Bound concat depth before constructing the AST, rather than building
+    // an arbitrarily deep tree and only rejecting it in a later pass.
+    fn push_interpolation_part(parts:&mut Vec<Expr>,part:Expr,span:&Range<usize>)->Result<(),Diagnostic>{
+        match (parts.last_mut(),part){
+            (Some(Expr::String(previous)),Expr::String(next))=>previous.push_str(&next),
+            (_,part)=>{
+                if parts.len()>=128{
+                    return Err(Diagnostic{span:span.clone(),message:"string interpolation exceeds 128 concatenation parts".into()});
+                }
+                parts.push(part);
+            }
+        }
+        Ok(())
+    }
+
     /// Lower `"hello ${expr}!"` string interpolation into `str_concat` chains.
     /// Raw strings (`r"..."`) and escaped `\${` are left untouched.
     pub(super) fn string_expression(&mut self, value: String, span: Range<usize>) -> Result<Expr, Diagnostic> {
@@ -210,7 +225,7 @@ impl Parser<'_> {
             if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 found_interpolation = true;
                 if !literal.is_empty() {
-                    parts.push(Expr::String(std::mem::take(&mut literal)));
+                    Self::push_interpolation_part(&mut parts,Expr::String(std::mem::take(&mut literal)),&span)?;
                 }
                 i += 2;
                 let expr_start = i;
@@ -223,7 +238,7 @@ impl Parser<'_> {
                 }
                 i = end + 1;
                 let expr = self.parse_interpolated_expr(expr_src, offset)?;
-                parts.push(expr);
+                Self::push_interpolation_part(&mut parts,expr,&span)?;
                 continue;
             }
             let ch = inner[i..].chars().next().unwrap();
@@ -234,23 +249,21 @@ impl Parser<'_> {
             return Ok(Expr::String(value));
         }
         if !literal.is_empty() {
-            parts.push(Expr::String(literal));
+            Self::push_interpolation_part(&mut parts,Expr::String(literal),&span)?;
         }
-        let mut folded: Vec<Expr> = Vec::with_capacity(parts.len());
-        for part in parts {
-            match (folded.last_mut(), part) {
-                (Some(Expr::String(prev)), Expr::String(next)) => prev.push_str(&next),
-                (_, other) => folded.push(other),
-            }
-        }
-        let mut iter = folded.into_iter();
+        let mut iter = parts.into_iter();
         let Some(first) = iter.next() else {
             return Ok(Expr::String(String::new()));
         };
-        Ok(iter.fold(first, |acc, part| Expr::Call {
-            callee: Box::new(Expr::Variable("str_concat".into())),
-            arguments: vec![acc, part],
-        }))
+        let concat=|left,right|Expr::Call{
+            callee:Box::new(Expr::Variable("str_concat".into())),arguments:vec![left,right],
+        };
+        // A one-expression interpolation must still be String-typed;
+        // it must not silently become a numeric value or move its input.
+        if iter.len()==0&&!matches!(&first,Expr::String(_)){
+            return Ok(concat(Expr::String(String::new()),first));
+        }
+        Ok(iter.fold(first,concat))
     }
 
     fn parse_interpolated_expr(&mut self, source: &str, offset: usize) -> Result<Expr, Diagnostic> {
@@ -329,6 +342,17 @@ mod sugar_tests {
         let source=r#"f(): String -> "prefix ${__ucell_lambda_fake} suffix"."#;
         let errors=parse(source).expect_err("reserved identifier");
         assert!(errors.iter().any(|e|source.get(e.span.clone())==Some("__ucell_lambda_fake")));
+    }
+
+    #[test]
+    fn single_interpolation_is_string_typed_and_expansion_is_bounded(){
+        let p=parse(r#"f(x: String): String -> "${x}"."#).unwrap();
+        let Item::Function(f)=&p.items[0]else{panic!("expected function")};
+        assert!(matches!(f.body.as_slice(),[Statement::Return(Some(Expr::Call{callee,..}))]
+            if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_concat")));
+        let source=format!("f(x: String): String -> \"{}\".","${x}".repeat(129));
+        let errors=parse(&source).expect_err("interpolation budget");
+        assert!(errors.iter().any(|e|e.message.contains("128 concatenation parts")));
     }
 
     #[test]
