@@ -383,6 +383,18 @@ impl CasePattern {
         }
     }
 
+    /// Or-pattern arms share a body, so they must introduce the same
+    /// lexical names. Type equality is checked by typed lowering.
+    pub(super) fn binding_names(&self, alias: Option<&str>) -> HashSet<String> {
+        let mut names=HashSet::new();
+        self.visit_bindings(|name|{if name!="_"{names.insert(name.to_owned());}});
+        if let Self::Ordinary(Pattern::Variant{binding:Some(name),..})=self{
+            if name!="_"{names.insert(name.clone());}
+        }
+        if let Some(name)=alias.filter(|name|*name!="_"){names.insert(name.to_owned());}
+        names
+    }
+
     fn repeated(&self) -> HashSet<&str> {
         Self::repeated_names(|visit| self.visit_bindings(visit))
     }
