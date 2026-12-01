@@ -68,3 +68,53 @@ review_guard(x: Option<i64>): i64 ->
 
 test_early_binding(): bool ->
     review_guard(None) == 9 andalso review_guard(Some(42)) == 42.
+
+
+// Dynamic stride, direction, empty ranges, and continue semantics.
+review_stride(start: i64, stop: i64, stride: i64): i64 ->
+    total = 0,
+    for n in start..=stop by stride {
+        if n == 3 -> continue; end
+        total += n;
+    },
+    total.
+
+test_stepped_range_signed(): bool ->
+    review_stride(1, 7, 2) == 13
+    andalso review_stride(7, 1, -2) == 13
+    andalso review_stride(1, 7, -2) == 0
+    andalso review_stride(7, 1, 2) == 0.
+
+test_stepped_range_extremes(): bool ->
+    low: i64 = -9223372036854775808,
+    high: i64 = 9223372036854775807,
+    count = 0,
+    for n in 0..=low by low { count += 1; },
+    for n in (high - 1)..=high by 2 { count += 1; },
+    max_unsigned: u64 = 18446744073709551615,
+    start_unsigned: u64 = max_unsigned - 1,
+    for n in start_unsigned..=max_unsigned by 2 { count += 1; },
+    count == 4.
+
+review_extract(value: Option<i64>): i64 ->
+    n = 7,
+    Some(n) = value else return n end,
+    n.
+
+test_refutable_binding_exit(): bool ->
+    review_extract(None) == 7
+    andalso review_extract(Some(42)) == 42.
+
+test_comprehension_length_fast_path(): bool ->
+    items = vec_from([1, 2, 3, 4]),
+    bytes = <<1, 2, 3>>,
+    table = #{1 => 10, 2 => 20},
+    len([x || x <- items]) == 4
+    andalso len([b || <<b>> <= bytes]) == 3
+    andalso len([v || k := v <- table]) == 2
+    andalso len([x || x <- items, x > 2]) == 2.
+
+test_interpolation_single_string(): bool ->
+    value = "hello",
+    text = "${value}",
+    str:eq(text, value).
