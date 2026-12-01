@@ -154,7 +154,7 @@ impl Parser<'_> {
     }
     fn parse_defer_impl(&mut self,semicolon:bool)->Result<Statement,Diagnostic>{
         self.advance(); // consume defer
-        let body = if self.at("{") || self.at("begin") {
+        let mut body = if self.at("{") || self.at("begin") {
             self.block()?
         } else {
             let expr = self.expression(0)?;
@@ -163,6 +163,12 @@ impl Parser<'_> {
             }
             vec![Statement::Expr(expr)]
         };
+        // A cleanup may contain local loops, but it must not jump out of
+        // its enclosing cleanup and skip previously registered cleanups.
+        ast_budget::block_cost(&body)?;
+        if Self::cleanup_escapes(&mut body,0){
+            return self.fail("defer cleanup cannot return, propagate ?, or exit an outer loop");
+        }
         Ok(Statement::Expr(Expr::Call {
             callee: Box::new(Expr::Variable(DEFER_MARKER.into())),
             arguments: vec![Expr::Case {
@@ -173,6 +179,43 @@ impl Parser<'_> {
                 }],
             }],
         }))
+    }
+
+    fn cleanup_expr_escapes(expr:&mut Expr,loops:usize)->bool{
+        match expr{
+            Expr::Unary{operator,..} if operator=="try"=>true,
+            Expr::Case{scrutinee,arms}=>{
+                Self::cleanup_expr_escapes(scrutinee,loops)||
+                arms.iter_mut().any(|arm|Self::cleanup_escapes(&mut arm.body,loops))
+            }
+            _=>{
+                let mut escapes=false;
+                ast_walk::children(expr,&mut |child|{
+                    if !escapes{escapes=Self::cleanup_expr_escapes(child,loops);}
+                });
+                escapes
+            }
+        }
+    }
+    fn cleanup_escapes(body:&mut [Statement],loops:usize)->bool{
+        body.iter_mut().any(|stmt|match stmt{
+            Statement::Return(_)=>true,
+            Statement::Break|Statement::Continue=>loops==0,
+            Statement::Let{value,..}|Statement::Expr(value)=>Self::cleanup_expr_escapes(value,loops),
+            Statement::Block(body)=>Self::cleanup_escapes(body,loops),
+            Statement::If{condition,then_body,else_body}=>{
+                Self::cleanup_expr_escapes(condition,loops)||
+                Self::cleanup_escapes(then_body,loops)||
+                Self::cleanup_escapes(else_body,loops)
+            }
+            Statement::While{condition,body}|Statement::For{iterable:condition,body,..}=>{
+                Self::cleanup_expr_escapes(condition,loops)||Self::cleanup_escapes(body,loops+1)
+            }
+            Statement::Match{scrutinee,arms}=>{
+                Self::cleanup_expr_escapes(scrutinee,loops)||
+                arms.iter_mut().any(|arm|Self::cleanup_escapes(&mut arm.body,loops))
+            }
+        })
     }
 
     fn return_sum_family(output: Option<&Type>) -> Option<&'static str> {
@@ -258,12 +301,12 @@ impl Parser<'_> {
         })
     }
 
-    fn extract_defer_body(stmt: &Statement) -> Option<Vec<Statement>> {
+    fn extract_defer_body(stmt: &mut Statement) -> Option<Vec<Statement>> {
         if let Statement::Expr(Expr::Call { callee, arguments }) = stmt {
             if matches!(callee.as_ref(), Expr::Variable(name) if name == DEFER_MARKER) {
-                if let [Expr::Case { arms, .. }] = arguments.as_slice() {
-                    if let [arm] = arms.as_slice() {
-                        return Some(arm.body.clone());
+                if let [Expr::Case { arms, .. }] = arguments.as_mut_slice() {
+                    if let [arm] = arms.as_mut_slice() {
+                        return Some(std::mem::take(&mut arm.body));
                     }
                 }
             }
@@ -299,9 +342,9 @@ impl Parser<'_> {
         let len = stmts.len();
         let mut terminated = false;
 
-        for (idx, stmt) in stmts.into_iter().enumerate() {
+        for (idx, mut stmt) in stmts.into_iter().enumerate() {
             let is_last = idx + 1 == len;
-            if let Some(defer_body) = Self::extract_defer_body(&stmt) {
+            if let Some(defer_body) = Self::extract_defer_body(&mut stmt) {
                 let lowered_defer = self.lower_defer_block(defer_body, &mut Vec::new(), false, false, ret_type);
                 scopes.last_mut().expect("scope pushed").1.push(lowered_defer);
                 continue;
@@ -675,8 +718,28 @@ impl Parser<'_> {
 
 /// Finalize registrations after imported aliases are resolved. Idempotent.
 pub(super) fn finalize_defers(program:&mut Program)->Result<(),String>{
+    ast_budget::validate_program(program).map_err(|e|e.message)?;
     let mut lower=Parser::new(vec![Token{kind:Kind::Eof,span:0..0}]);
     lower.desugar_program_defers(program);
     if let Some(error)=lower.diagnostics.into_iter().next(){return Err(error.message);}
-    Ok(())
+    ast_budget::validate_program(program).map_err(|e|e.message)
+}
+#[cfg(test)]
+mod cleanup_tests{
+    use super::*;
+    #[test]
+    fn cleanup_cannot_escape_the_enclosing_function_or_loop(){
+        for source in [
+            "f(): i64 -> defer begin return 1; end, 2.",
+            "f(): Option<i64> -> defer Some(1)?, Some(2).",
+            "f(): i64 -> defer begin break; end, 2.",
+        ]{
+            let errors=parse(source).expect_err("escaping defer cleanup");
+            assert!(errors.iter().any(|e|e.message.contains("defer cleanup cannot")),"{errors:?}");
+        }
+    }
+    #[test]
+    fn cleanup_local_loop_can_break(){
+        assert!(parse("f(): i64 -> defer begin while true { break; } end, 2.").is_ok());
+    }
 }
