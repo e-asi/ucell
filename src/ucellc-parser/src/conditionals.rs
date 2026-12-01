@@ -26,11 +26,16 @@ enum Directive {
 fn directive(tokens: &[Token]) -> Option<Directive> {
     let [
         Token { kind: Kind::Symbol("-"), span: dash },
-        Token { kind: Kind::Ident(name), span },
+        Token { kind, span },
         ..
     ] = tokens else { return None };
     if dash.end != span.start { return None; }
-    match name.as_str() {
+    let name=match kind{
+        Kind::Ident(name)=>name.as_str(),
+        Kind::Keyword("else")=>"else",
+        _=>return None,
+    };
+    match name {
         "ifdef" => Some(Directive::IfDefined),
         "ifndef" => Some(Directive::IfNotDefined),
         "else" => Some(Directive::Else),
@@ -136,7 +141,7 @@ pub fn select_conditionals<'a>(
                 Kind::Symbol("[") => closers.push("]"),
                 Kind::Symbol("{") => closers.push("}"),
                 Kind::Symbol("<<") => closers.push(">>"),
-                Kind::Keyword("case" | "if" | "begin") => closers.push("end"),
+                Kind::Keyword("case" | "if" | "begin" | "else") => closers.push("end"),
                 Kind::Symbol(close @ (")" | "]" | "}" | ">>")) | Kind::Keyword(close @ "end")
                     if closers.last() == Some(&close) => { closers.pop(); }
                 _ => {}
