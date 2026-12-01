@@ -36,7 +36,10 @@ impl Plan{
   Self::compile_image(source,file,actor,config,Arc::new(CodeImage::new(1,[0;32],schema,())))
  }
  pub(crate) fn compile_verified_schema(source:&str,file:&str,actor:&str,config:Config,release:[u8;32],counter:u64,schema:u32)->Result<Self>{
-  Self::compile_image(source,file,actor,config,Arc::new(CodeImage::new(counter,release,schema,())))
+  Self::compile_verified_schema_aligned(source,file,actor,config,release,counter,schema,None)
+ }
+ pub(crate) fn compile_verified_schema_aligned(source:&str,file:&str,actor:&str,config:Config,release:[u8;32],counter:u64,schema:u32,previous:Option<&Catalog>)->Result<Self>{
+  Self::compile_image_aligned(source,file,actor,config,Arc::new(CodeImage::new(counter,release,schema,())),previous)
  }
  fn compile_image(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>)->Result<Self>{
   Self::compile_image_aligned(source,file,actor,config,image,None)

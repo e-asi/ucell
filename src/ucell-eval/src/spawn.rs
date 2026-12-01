@@ -87,6 +87,12 @@ impl Catalog{
    self.add_signed_schema(bytes,trusted,options,config,1)
  }
  pub(crate) fn add_signed_schema(&mut self,bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,options:&Options,config:&resident::Config,schema:u32)->Result<(),Vec<Diagnostic>>{
+   self.add_signed_schema_aligned(bytes,trusted,options,config,schema,None)
+ }
+ /// Verify the signed descriptor against the final, aligned contract.
+ /// Initial installs use the remote-spawn profile; publications retain
+ /// the actual running host profile and its existing permissions.
+ pub(crate) fn add_signed_schema_aligned(&mut self,bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,options:&Options,config:&resident::Config,schema:u32,previous:Option<&ucell_nested_vm::local_actor::Catalog>)->Result<(),Vec<Diagnostic>>{
    if bytes.len()>MAX_PACKAGE{return Err(error("E_SPAWN_LIMIT","spawn package exceeds size limit"));}
    let verified=ucell_arb::verify(bytes,trusted,options.minimum_counter).map_err(|e|error("E_SPAWN_SIGNATURE",format!("spawn package verification failed: {e:?}")))?;
    let bundle=verified.bundle();
@@ -98,11 +104,16 @@ impl Catalog{
     let source=bundle.entries.get(&descriptor.source).filter(|entry|entry.kind==2).ok_or_else(||error("E_SPAWN_SOURCE","signed source entry is missing"))?;
     if source.bytes.len()>crate::MAX_SOURCE_BYTES{return Err(error("E_SPAWN_LIMIT","signed source exceeds 64 KiB"));}
     let source=std::str::from_utf8(&source.bytes).map_err(|_|error("E_SPAWN_SOURCE","signed source is not UTF-8"))?;
-    let mut entry_config=config.clone();entry_config.attached_node=true;entry_config.runtime.node=None;
+    let mut entry_config=config.clone();
+    if previous.is_none(){entry_config.attached_node=true;entry_config.runtime.node=None;}
     if descriptor.io&&entry_config.runtime.io.is_none(){return Err(error("E_SPAWN_IO","signed entry requests I/O but host did not authorize it"));}
     if !descriptor.io{entry_config.runtime.io=None;}
     let file=ucellc_parser::source_file_name(std::path::Path::new(&descriptor.source));
-    let plan=resident::Plan::compile_verified_schema(source,file,&descriptor.actor,entry_config,verified.release_id(),verified.release_counter(),schema)?;
+    let plan=if let Some(previous)=previous{
+     resident::Plan::compile_verified_schema_aligned(source,file,&descriptor.actor,entry_config,verified.release_id(),verified.release_counter(),schema,Some(previous))?
+    }else{
+     resident::Plan::compile_verified_schema(source,file,&descriptor.actor,entry_config,verified.release_id(),verified.release_counter(),schema)?
+    };
     let contract=plan.contract();let mut handlers=BTreeSet::new();
     let resolve=|name:&str|contract.handlers.iter().find(|h|h.name==name||h.id.to_string()==name).map(|h|h.id).ok_or_else(||error("E_SPAWN_HANDLER","signed entry names an unknown Handler"));
     for name in descriptor.handlers{let id=resolve(&name)?;if !handlers.insert(id){return Err(error("E_SPAWN_HANDLER","duplicate signed Handler"));}
@@ -120,7 +131,10 @@ impl Catalog{
  }
  pub(crate) fn take(&mut self,key:&str)->Option<Entry>{self.entries.remove(key)}
 }
-impl Entry{pub(crate) fn into_plan(self)->resident::Plan{self.plan}}
+impl Entry{
+ pub(crate) fn into_plan(self)->resident::Plan{self.plan}
+ pub(crate) fn replace_plan(&mut self,plan:resident::Plan){self.plan=plan;}
+}
 impl Catalog{
  /// Prepare a replacement for one installed entry. Keep the administrator's
  /// existing remote exposure and capacity ceiling; new code cannot widen it.

@@ -100,6 +100,39 @@ fn signed_group_publication_switches_every_factory_instance_and_future_spawns(){
  host.shutdown(&node);
 }
 #[test]
+fn signed_publication_resolves_permissions_after_handler_id_alignment(){
+ let old=r#"actor Counter {
+  Read(): i64 -> 1.
+  Admin(): i64 -> 2.
+  Init(): Result<bool,String> -> Ok(true).
+ }"#;
+ let next=r#"actor Counter version 2 {
+  Admin(): i64 -> 20.
+  Extra(): i64 -> 30.
+  Init(): Result<bool,String> -> Ok(true).
+  Read(): i64 -> 10.
+ }"#;
+ let plan=resident::Plan::compile(old,"Counter",resident::Config::default()).unwrap();
+ let descriptor=b"UCELL-SOURCE-SPAWN-1\ncounter|src/counter.cer|Counter|1|Read|no-io|Init\n";
+ let (bytes,trusted)=signed_publication_package(next,7,descriptor);
+ let candidate=plan.prepare_signed_publication(&bytes,&trusted,"counter",1).unwrap();
+ let entry=candidate.verified_entry();
+ assert_eq!(entry.handlers,BTreeSet::from([1]));
+ assert_eq!(entry.initializer,Some(3));
+ assert_eq!(entry.contract().handlers.iter().find(|h|h.id==1).unwrap().name,"Read");
+ assert_eq!(entry.contract().handlers.iter().find(|h|h.id==2).unwrap().name,"Admin");
+ assert_eq!(entry.contract().handlers.iter().find(|h|h.id==4).unwrap().name,"Extra");
+ let mut session=plan.start().unwrap();
+ session.publish_signed(candidate).unwrap();
+ assert_eq!(session.contract().directory_hash,entry.contract().directory_hash);
+ // The installed factory entry uses the exact same image as the candidate,
+ // allowing the next publication to compare its original image by identity.
+ let next3=next.replace("version 2","version 3");
+ let (bytes,trusted)=signed_publication_package(&next3,8,descriptor);
+ let candidate=entry.plan.prepare_signed_publication(&bytes,&trusted,"counter",1).unwrap();
+ assert!(candidate.matches_plan(&entry.plan));
+}
+#[test]
 fn signed_publication_verifies_before_atomic_local_state_cutover(){
  let mut session=resident::Plan::compile(PUBLISH_OLD,"Counter",resident::Config::default()).unwrap().start().unwrap();
  assert_eq!(session.request("Add(5)").unwrap().outcome.reply,Some(Value::I64(5)));

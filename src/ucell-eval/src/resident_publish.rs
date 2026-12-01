@@ -24,19 +24,12 @@ impl Plan{
   let options=crate::spawn::Options{allow:BTreeSet::from([entry.into()]),minimum_counter,..Default::default()};
   let mut catalog=crate::spawn::Catalog::empty();
   let mut verification=self.config.clone();verification.runtime.native=None;
-  catalog.add_signed_schema(bytes,trusted,&options,&verification,schema)?;
-  let selected=catalog.take(entry).ok_or_else(||error("publish","E_PUBLISH_ENTRY","selected signed entry is missing"))?;
-  let handlers=selected.handlers.clone();let key_id=selected.key_id.clone();
-  let entry=selected.clone();
-  let mut next=selected.into_plan();
-  // Preserve the running host's attachment mode. The descriptor can narrow
-  // its I/O permission, but cannot authorize a capability the host lacks.
-  next.config.attached_node=self.config.attached_node;
-  next.config.runtime.node=self.config.runtime.node.clone();
-  // Recheck against the actual host profile, rather than the attached-node
-  // profile used to verify resource bundles for remote spawning.
-  let mut host=next.config.clone();host.runtime.native=None;
-  next=Plan::compile_image_aligned(&entry.source,&entry.source_file,&next.display_name,host,Arc::clone(&next.image),Some(&self.catalog))?;
+  // Align member identities before resolving signed handler selectors.
+  // Use one compilation and one CodeImage for the runtime and factory entry.
+  catalog.add_signed_schema_aligned(bytes,trusted,&options,&verification,schema,Some(&self.catalog))?;
+  let mut entry=catalog.take(entry).ok_or_else(||error("publish","E_PUBLISH_ENTRY","selected signed entry is missing"))?;
+  let handlers=entry.handlers.clone();let key_id=entry.key_id.clone();
+  let mut next=entry.clone().into_plan();
   next.config.runtime.native=self.config.runtime.native.clone();
   if next.name!=self.name||next.image.version<=self.image.version||next.image.release_id==self.image.release_id{
    return Err(error("publish","E_PUBLISH_VERSION","candidate must be a newer distinct release of the same Actor"));
@@ -49,6 +42,7 @@ impl Plan{
    if !self.config.runtime.check_only{next.catalog=Arc::new(next.catalog.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);next.root=Arc::clone(&next.catalog.plans()[&next.name]);}
    next.native=Some(registry);
   }
+  entry.replace_plan(next.clone());
   Ok(PreparedPublication{previous:Arc::clone(&self.image),next,handlers,key_id,entry,carries_mailbox})
  }
 }
