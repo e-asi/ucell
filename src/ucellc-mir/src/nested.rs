@@ -205,7 +205,7 @@ pub struct Signature{
 pub use ucellc_parser::SourceLoc;
 pub const STACKTRACE: &str = "std::debug::stacktrace";
 
-#[derive(Clone,Debug,Eq)]
+#[derive(Clone,Debug)]
 pub struct Function{
  pub name:String,
  pub signature:Signature,
@@ -231,6 +231,7 @@ impl PartialEq for Function{
    &&self.recoverable==other.recoverable
  }
 }
+impl Eq for Function{}
 impl Function{
  pub fn const_table(&self,name:&str)->Option<&std::sync::Arc<crate::const_table::ConstTable>>{
   self.const_tables.iter().find(|(symbol,_)|symbol==name).map(|(_,table)|table)
@@ -1973,7 +1974,8 @@ impl<'program> Lower<'program>{
   // Tier A: O(1) read-only ConstTable for large pure-constant config-as-code tables
   // (dense integer array or sparse integer/atom hash map). Compiles to 1 basic block!
   let const_target_shape=result.or(self.signature.result.as_ref());
-  let can_try_const_table=const_target_shape.is_some()
+  // Tables need a portable value encoding in every supported backend.
+  let can_try_const_table=const_target_shape.is_some_and(crate::const_table::portable_result)
    && ((matches!(&source_kind,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_))
         && int_arm_count>=8 && int_arm_count+usize::from(wildcard)==arms.len())
        || (source_kind==ValueShape::Atom && atom_arm_count>=8 && atom_arm_count+usize::from(wildcard)==arms.len()));

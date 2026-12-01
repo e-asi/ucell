@@ -731,3 +731,21 @@ mod tests{
   assert!(err.0.contains("main cannot return String"),"{err:?}");
  }
 }
+
+#[cfg(test)]
+mod const_table_native_tests{
+ use super::*;
+ #[test]
+ fn emits_standalone_native_dense_sparse_and_atom_tables(){
+  let source=r#"
+struct Item{n:i64}
+fn dense(x:i64)->Item{case x of 0->Item{n:1};1->Item{n:2};2->Item{n:3};3->Item{n:4};4->Item{n:5};5->Item{n:6};6->Item{n:7};7->Item{n:8};_->Item{n:0} end}
+fn sparse(x:i64)->Item{case x of 0->Item{n:1};100->Item{n:2};200->Item{n:3};300->Item{n:4};400->Item{n:5};500->Item{n:6};600->Item{n:7};700->Item{n:8};_->Item{n:0} end}
+fn atom_lookup(x:atom)->Item{case x of 'a'->Item{n:1};'b'->Item{n:2};'c'->Item{n:3};'d'->Item{n:4};'e'->Item{n:5};'f'->Item{n:6};'g'->Item{n:7};'h'->Item{n:8};_->Item{n:0} end}
+fn main()->i64{return dense(1).n+sparse(700).n+atom_lookup('c').n;}
+"#;
+  let ast=ucellc_parser::parse(source).unwrap();let ir=emit_ir(&ast).unwrap();
+  assert_eq!(ir.matches("define private i64 @.__ucell_const_table_").count(),3);
+  assert!(ir.contains(".keybytes"));assert!(ir.contains(".values"));
+ }
+}

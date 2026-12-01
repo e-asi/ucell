@@ -14,6 +14,8 @@ pub mod checkpoints;
 mod counted_vectors;
 #[path="heap_snapshots.rs"]
 mod heap_snapshots;
+#[path="const_tables.rs"]
+mod const_tables;
 const MAX_NATIVE_INLINE_SIZE:usize=512;
 /// An individual nested Make/Extract expands into one LLVM operation
 /// per inline byte. Bound the resulting LLVM text, not only the MIR
@@ -431,6 +433,45 @@ impl Writer{
  fn data_offset(shape:&ValueShape)->usize{
   match shape{ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>24,
    ValueShape::Slice(_)|ValueShape::Text=>8,_=>0}
+ }
+ fn const_table_lookup(&mut self,name:&str,table:&ucellc_mir::const_table::ConstTable,key:Reg,dest:Reg)->Result<()>{
+  let row=self.temp();
+  match &table.key_shape{
+   ValueShape::Atom=>{
+    let ptr=self.sequence_pointer(&table.key_shape,key)?;
+    let len=self.checked_length(&table.key_shape,&ptr)?;
+    let bytes=self.byte_pointer(&ptr,"24");
+    self.line(format!("{row} = call i64 @.{name}.lookup(ptr {bytes}, i64 {len})"));
+   }
+   ValueShape::I64|ValueShape::U64=>self.line(format!("{row} = call i64 @.{name}.lookup(i64 {})",reg(key))),
+   ValueShape::Narrow(kind)=>{
+    let word=self.temp();
+    self.line(format!("{word} = {} i{} {} to i64",if kind.signed(){"sext"}else{"zext"},kind.bits(),reg(key)));
+    self.line(format!("{row} = call i64 @.{name}.lookup(i64 {word})"));
+   }
+   _=>return fail("unsupported native constant table key"),
+  }
+  if table.default.is_none(){
+   let present=self.temp();self.line(format!("{present} = icmp ne i64 {row}, 0"));self.check_false_traps(&present);
+  }
+  let shape=&table.result_shape;
+  if matches!(shape,ValueShape::HeapText|ValueShape::Atom){
+   let offset_ptr=self.temp();self.line(format!("{offset_ptr} = getelementptr i64, ptr @.{name}.offsets, i64 {row}"));
+   let offset=self.temp();self.line(format!("{offset} = load i64, ptr {offset_ptr}, align 8"));
+   let len_ptr=self.temp();self.line(format!("{len_ptr} = getelementptr i64, ptr @.{name}.lengths, i64 {row}"));
+   let len=self.temp();self.line(format!("{len} = load i64, ptr {len_ptr}, align 8"));
+   let ptr=self.allocate_heap(shape,&len,&len)?;
+   let src=self.byte_pointer(&format!("@.{name}.values"),&offset);
+   let dst=self.byte_pointer(&ptr,"24");
+   self.copy_bytes(&dst,&src,&len);
+   self.finish_pointer(dest,&ptr);
+  }else{
+   let width=size(shape)?;
+   let offset=self.temp();self.line(format!("{offset} = mul i64 {row}, {width}"));
+   let ptr=self.byte_pointer(&format!("@.{name}.values"),&offset);
+   self.read_pointer(shape,&ptr,dest)?;
+  }
+  Ok(())
  }
  fn sequence_pointer(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
   if Self::heap(shape){Ok(reg(source))}else{self.stack_value(shape,&reg(source))}
@@ -2122,6 +2163,11 @@ impl Writer{
     }
    },
    Op::Call{name,args,..}|Op::CallUnit{name,args}=>{
+    if let Some(table)=f.const_table(name){
+     let Op::Call{dest,..}=op else{return fail("constant table must return a value");};
+     let [key]=args.as_slice()else{return fail("constant table requires one key");};
+     return self.const_table_lookup(name,table,*key,*dest);
+    }
     if ucellc_mir::codecs::is_builtin(name){
      let Op::Call{dest,..}=op else{return fail("native value intrinsic requires a result");};
      return self.value_codec(f,*dest,name,args);
@@ -2481,7 +2527,7 @@ fn emit_functions_profile(functions:&[Function],native_profile:bool,poll:bool)->
   for op in f.blocks.iter().flat_map(|block|&block.operations){
    match op{
     Op::Call{name,..}|Op::CallUnit{name,..}
-      if !native_profile&&(f.recoverable||fallible.contains(name.as_str()))=>
+      if !native_profile&&(f.recoverable||fallible.contains(name.as_str()))&&f.const_table(name).is_none()=>
        return fail("native Actor calls require explicit fuel-aware helper ABI"),
     _=>{}
    }
@@ -2605,6 +2651,12 @@ grow:
  if functions.iter().flat_map(|f|&f.blocks).flat_map(|block|&block.operations).any(|op|
   matches!(op,Op::TextQuery{query:nested::TextQuery::Find|nested::TextQuery::Contains,..})){
   out.push(include_str!("text_search.ll").into());
+ }
+ let mut emitted_tables=HashSet::new();
+ for f in functions{
+  for (name,table) in &f.const_tables{
+   if emitted_tables.insert(name.as_str()){out.push(const_tables::emit(name,table)?);}
+  }
  }
  for f in functions{
   let mut writer=Writer::new();writer.native_profile=native_profile;writer.poll=poll;out.push(writer.function(f,&all)?);

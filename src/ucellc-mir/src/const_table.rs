@@ -67,6 +67,10 @@ pub struct ConstTable {
     pub default: Option<Value>,
 }
 
+/// Native images materialize inline values and heap text/atoms directly.
+/// Other heap aggregates keep ordinary typed MIR.
+pub fn portable_result(shape:&ValueShape)->bool{!shape.contains_heap()||matches!(shape,ValueShape::HeapText|ValueShape::Atom)}
+
 impl ConstTable {
     pub fn from_int_entries(
         key_shape: ValueShape,
