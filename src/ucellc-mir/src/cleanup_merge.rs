@@ -1,7 +1,8 @@
 //! Share equivalent terminal cleanup suffixes without changing their order.
 //! Handles straight-line Const/Copy scalar operations and CallUnit cleanup sequences,
-//! including scalar captured arguments. Complex or recoverable paths retain
-//! their original CFG. The caller verifies the rewritten function.
+//! including scalar captured arguments and copy-only Actor return captures.
+//! Ownership-sensitive paths retain their original CFG. The caller verifies
+//! the rewritten function before installing it.
 use std::collections::{BTreeMap,HashMap,HashSet};
 use crate::clone_elision::{remap_op_defs,remap_op_operands};
 use crate::nested::{BasicBlock,Block,Exit,Function,Op,Reg,defined_register_iter,operand_iter};
@@ -13,6 +14,7 @@ struct Key{
     kinds:Vec<ValueShape>,
     external_kinds:Vec<ValueShape>,
     returns_value:bool,
+    capture_kinds:Option<Vec<ValueShape>>,
 }
 struct Tail{
     block:usize,
@@ -20,15 +22,23 @@ struct Tail{
     defs:Vec<Reg>,
     inputs:Vec<Reg>,
     result:Option<Reg>,
+    captures:Option<Vec<Reg>>,
 }
 struct Group{key:Key,tails:Vec<Tail>}
 
 fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
     let block=&f.blocks[index];
-    let result=match block.exit.as_ref()?{
-        Exit::Return(r) if f.kinds.get(r.0)?.is_copy_value()=>Some(*r),
-        Exit::ReturnUnit=>None,
+    let (result,captures)=match block.exit.as_ref()?{
+        Exit::Return(r)=>(Some(*r),None),
+        Exit::ReturnUnit=>(None,None),
+        Exit::ReturnCaptured{reply,values}=>(*reply,Some(values.clone())),
         _=>return None,
+    };
+    if result.is_some_and(|r|!f.kinds.get(r.0).is_some_and(ValueShape::is_copy_value)){return None;}
+    let capture_kinds=match &captures{
+        Some(values)=>Some(values.iter().map(|r|f.kinds.get(r.0)
+            .filter(|kind|kind.is_copy_value()).cloned()).collect::<Option<Vec<_>>>()?),
+        None=>None,
     };
     // Starting at the terminal call, scan a bounded linear suffix. The
     // returned register must already exist before all shared cleanup.
@@ -39,7 +49,7 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
         let op=&block.operations[start-1];
         if !matches!(op,Op::Const{..}|Op::CallUnit{..}|Op::Unary{..}|Op::Binary{..}|Op::Equal{..}){break;}
         if matches!(op,Op::Unary{..}|Op::Binary{..}|Op::Equal{..})&&operand_iter(op).chain(defined_register_iter(op)).any(|r|!f.kinds.get(r.0).is_some_and(ValueShape::is_copy_value)){break;}
-        if result.is_some_and(|r|defined_register_iter(op).any(|d|d==r)){break;}
+        if defined_register_iter(op).any(|d|Some(d)==result||captures.as_ref().is_some_and(|values|values.contains(&d))){break;}
         start-=1;
     }
     while start<end&&matches!(block.operations[start],Op::Const{..}){
@@ -71,8 +81,8 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
         }
         remap_op_defs(&mut op,&map);remap_op_operands(&mut op,&map);ops.push(op);
     }
-    Some((Key{ops,kinds,external_kinds,returns_value:result.is_some()},
-        Tail{block:index,start,defs,inputs,result}))
+    Some((Key{ops,kinds,external_kinds,returns_value:result.is_some(),capture_kinds},
+        Tail{block:index,start,defs,inputs,result,captures}))
 }
 
 fn merge_input(f:&mut Function,tails:&[Tail],regs:Vec<Reg>,ops:&mut Vec<Op>)->Reg{
@@ -93,7 +103,7 @@ fn remap_exit(exit:&mut Exit,map:&HashMap<Reg,Reg>){
     }
 }
 pub(crate) fn share(f:&Function)->Option<Function>{
-    if f.recoverable||f.blocks.len()<2{return None;}
+    if f.blocks.len()<2{return None;}
     let mut buckets:BTreeMap<(String,usize,bool),Vec<Group>>=BTreeMap::new();
     for i in 0..f.blocks.len(){
         let Some((key,tail))=candidate(f,i)else{continue;};
@@ -105,8 +115,10 @@ pub(crate) fn share(f:&Function)->Option<Function>{
     let groups:Vec<Group>=buckets.into_values().flatten().filter(|g|{
         g.tails.len()>1&&{
             let first=&g.tails[0];
+            let capture_phis=first.captures.as_ref().map_or(0,|values|(0..values.len())
+                .filter(|&i|g.tails.iter().any(|t|t.captures.as_ref().expect("capture group")[i]!=values[i])).count());
             let phis=(0..first.inputs.len()).filter(|&i|g.tails.iter().any(|t|t.inputs[i]!=first.inputs[i])).count()
-                +usize::from(g.tails.iter().any(|t|t.result!=first.result));
+                +usize::from(g.tails.iter().any(|t|t.result!=first.result))+capture_phis;
             (g.tails.len()-1)*g.key.ops.len()>phis+1
         }
     }).collect();
@@ -121,6 +133,11 @@ pub(crate) fn share(f:&Function)->Option<Function>{
         let reply=if key.returns_value{
             Some(merge_input(&mut f,&tails,tails.iter().map(|t|t.result.expect("return")).collect(),&mut ops))
         }else{None};
+        let exit=if let Some(kinds)=&key.capture_kinds{
+            let values=(0..kinds.len()).map(|i|merge_input(&mut f,&tails,
+                tails.iter().map(|t|t.captures.as_ref().expect("capture group")[i]).collect(),&mut ops)).collect();
+            Exit::ReturnCaptured{reply,values}
+        }else{reply.map_or(Exit::ReturnUnit,Exit::Return)};
         let mut map:HashMap<Reg,Reg>=tails[0].defs.iter().enumerate().map(|(i,r)|(Reg(i),*r)).collect();
         for i in 0..key.external_kinds.len(){
             let merged=merge_input(&mut f,&tails,tails.iter().map(|t|t.inputs[i]).collect(),&mut ops);
@@ -142,7 +159,7 @@ pub(crate) fn share(f:&Function)->Option<Function>{
             f.blocks[t.block].exit=Some(Exit::Jump(join));
             if aligned{f.locations[t.block].truncate(t.start);}
         }
-        f.blocks.push(BasicBlock{operations:ops,exit:Some(reply.map_or(Exit::ReturnUnit,Exit::Return))});
+        f.blocks.push(BasicBlock{operations:ops,exit:Some(exit)});
         if aligned{f.locations.push(locations);}
     }
     if !aligned{f.locations.clear();}
