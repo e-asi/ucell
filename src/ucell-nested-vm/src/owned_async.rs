@@ -247,12 +247,16 @@ impl Frame{
  pub(crate) fn can_rebind(&self,next:&Executable)->bool{
   self.parked()&&self.program.as_deref().is_some_and(|old|old==next.program.as_ref())
  }
- pub(crate) fn parked(&self)->bool{!self.finished&&self.machine.is_none()&&self.waiting.is_some()&&self.request.is_none()}
+ pub(crate) fn parked(&self)->bool{!self.finished&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some())&&self.request.is_none()}
  pub(crate) fn rebind(&mut self,next:Arc<Executable>,image:Arc<CodeImage>){
   debug_assert!(self.can_rebind(&next));
   self.plan=Arc::clone(&next.program.functions()[self.plan.name()]);
   for parent in &mut self.parents{parent.plan=Arc::clone(&next.program.functions()[parent.plan.name()]);}
   self.prepared_segments=next.machines.get(self.plan.name()).cloned();
+  if let Some(machine)=&mut self.machine{
+   let prepared=self.prepared_segments.as_ref().and_then(|segments|segments.get(self.segment));
+   machine.rebind_prepared(Arc::clone(&image),prepared);
+  }
   self.code=image;self.program=Some(Arc::clone(&next.program));self.executable=Some(next);
  }
 }

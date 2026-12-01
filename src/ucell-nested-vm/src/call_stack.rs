@@ -261,6 +261,37 @@ impl Machine{
   self.terminal=false;
   Ok(())
  }
+ /// Rebind an inline-suspended machine to an identical newer `CodeImage` and
+ /// `Prepared` segment so no old `CodeImage` or JIT cache stays pinned.
+ pub(crate) fn rebind_prepared(&mut self,image:Arc<CodeImage>,prepared:Option<&Prepared>){
+  self.code=image;
+  let Some(prepared)=prepared else{return;};
+  self.jit=Some(Arc::clone(&prepared.jit));
+  if let Some(calls)=&mut self.calls{
+   let lookup=|name:&str|prepared.targets.iter().position(|t|t.function.name==name);
+   let current=lookup(&self.function.name).unwrap_or(prepared.entry);
+   calls.functions=Arc::clone(&prepared.functions);
+   calls.targets=prepared.targets.clone();
+   calls.current=current;
+   let target=&calls.targets[current];
+   self.function=Arc::clone(&target.function);
+   self.vectors=target.vectors.clone();
+   self.active_body=target.compiled.get().map(|body|(Arc::clone(&target.function),Arc::clone(body)));
+   for parent in &mut calls.parents{
+    if let Some(id)=lookup(&parent.function.name){
+     parent.target=id;
+     let target=&calls.targets[id];
+     parent.function=Arc::clone(&target.function);
+     parent.vectors=target.vectors.clone();
+    }
+   }
+  }else{
+   self.function=Arc::clone(&prepared.function);
+   self.vectors=prepared.vectors.clone();
+   self.active_body=prepared.targets[prepared.entry].compiled.get()
+    .map(|body|(Arc::clone(&prepared.function),Arc::clone(body)));
+  }
+ }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
  pub(crate) fn helper_storage(&self)->Option<usize>{
   let calls=self.calls.as_ref()?;let id=calls.callee(self.cursor)?;
