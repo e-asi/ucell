@@ -13,7 +13,7 @@
 //! eliminating deep heap copies and reference-count churn.
 
 use crate::nested::{self, Exit, Function, Op, Reg};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CloneElisionStats {
@@ -101,8 +101,9 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
         }
     }
 
-    let (live_out, _) = compute_liveness(f);
+    let Some(live_out) = compute_liveness(f) else { return; };
 
+    let mut pending_stats=CloneElisionStats::default();
     let mut replacements: HashMap<Reg, Reg> = HashMap::new();
     let mut replaced_sources: HashSet<Reg> = HashSet::new();
     let mut removed_ops: HashSet<(usize, usize)> = HashSet::new();
@@ -141,9 +142,9 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
                     replaced_sources.insert(source);
                     removed_ops.insert((block_idx, op_idx));
                     match kind {
-                        0 => stats.clones_elided += 1,
-                        1 => stats.vec_clones_elided += 1,
-                        _ => stats.text_clones_elided += 1,
+                        0 => pending_stats.clones_elided += 1,
+                        1 => pending_stats.vec_clones_elided += 1,
+                        _ => pending_stats.text_clones_elided += 1,
                     }
                     live.remove(&dest);
                     live.insert(source);
@@ -164,20 +165,28 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
         return;
     }
 
+    // Compress chains once. Long sequences of last-use clones used to
+    // resolve the same suffix repeatedly (quadratic compiler work).
     let mut resolved = HashMap::with_capacity(replacements.len());
-    for (&k, &v) in &replacements {
-        let mut cur = v;
-        let mut hops = 0usize;
-        while let Some(&next) = replacements.get(&cur) {
-            cur = next;
-            hops += 1;
-            if hops > replacements.len() {
-                break;
-            }
+    let mut chain=Vec::new();
+    for &start in replacements.keys() {
+        if resolved.contains_key(&start){continue;}
+        let mut cur=start;
+        chain.clear();
+        while let Some(&next)=replacements.get(&cur){
+            if let Some(&root)=resolved.get(&cur){cur=root;break;}
+            chain.push(cur);
+            cur=next;
+            // Verified SSA makes cycles impossible. Keep this a hard
+            // conservative escape rather than hanging on malformed MIR.
+            if chain.len()>replacements.len(){return;}
         }
-        resolved.insert(k, cur);
+        for &reg in &chain{resolved.insert(reg,cur);}
     }
 
+    stats.clones_elided+=pending_stats.clones_elided;
+    stats.vec_clones_elided+=pending_stats.vec_clones_elided;
+    stats.text_clones_elided+=pending_stats.text_clones_elided;
     let remap = |r: &mut Reg| {
         if let Some(&target) = resolved.get(r) {
             *r = target;
@@ -345,84 +354,75 @@ pub(crate) fn remap_op_defs(op: &mut Op, map: &HashMap<Reg, Reg>) {
     }
 }
 
-fn compute_liveness(f: &Function) -> (Vec<HashSet<Reg>>, Vec<HashSet<Reg>>) {
+// Optimization only: resource exhaustion keeps the original verified MIR.
+const MAX_LIVENESS_WORK:usize=8_388_608;
+fn compute_liveness(f: &Function) -> Option<Vec<HashSet<Reg>>> {
     let n = f.blocks.len();
     let mut live_in = vec![HashSet::new(); n];
     let mut live_out = vec![HashSet::new(); n];
-
     let mut block_use = vec![HashSet::new(); n];
     let mut block_def = vec![HashSet::new(); n];
+    let mut successors=vec![Vec::new();n];
+    let mut predecessors=vec![Vec::new();n];
+    let mut edge_uses=vec![HashSet::new();n];
     for (idx, block) in f.blocks.iter().enumerate() {
         for op in &block.operations {
-            if let Op::Phi { dest, .. } = op {
+            if let Op::Phi { dest, sources } = op {
                 block_def[idx].insert(*dest);
+                // Phi sources are uses on their incoming edge only.
+                for (pred,reg) in sources{
+                    edge_uses.get_mut(pred.0)?.insert(*reg);
+                }
                 continue;
             }
             for u in nested::operand_iter(op) {
-                if !block_def[idx].contains(&u) {
-                    block_use[idx].insert(u);
-                }
+                if !block_def[idx].contains(&u) { block_use[idx].insert(u); }
             }
-            for d in nested::defined_register_iter(op) {
-                block_def[idx].insert(d);
-            }
+            block_def[idx].extend(nested::defined_register_iter(op));
         }
         if let Some(exit) = &block.exit {
             let mut uses = HashSet::new();
             exit_uses(exit, &mut uses);
-            for u in uses {
-                if !block_def[idx].contains(&u) {
-                    block_use[idx].insert(u);
-                }
+            block_use[idx].extend(uses.into_iter().filter(|u|!block_def[idx].contains(u)));
+            match exit {
+                Exit::Jump(to)=>successors[idx].push(to.0),
+                Exit::Branch{yes,no,..}=>successors[idx].extend([yes.0,no.0]),
+                _=>{}
             }
+            for &to in &successors[idx]{predecessors.get_mut(to)?.push(idx);}
         }
     }
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for idx in (0..n).rev() {
-            let mut out = HashSet::new();
-            if let Some(exit) = &f.blocks[idx].exit {
-                let succs: Vec<usize> = match exit {
-                    Exit::Jump(to) => vec![to.0],
-                    Exit::Branch { yes, no, .. } => vec![yes.0, no.0],
-                    Exit::Return(_)
-                    | Exit::ReturnUnit
-                    | Exit::ReturnCaptured { .. }
-                    | Exit::Trap => Vec::new(),
-                };
-                for succ in succs {
-                    if succ < n {
-                        for &r in &live_in[succ] {
-                            out.insert(r);
-                        }
-                        for op in &f.blocks[succ].operations {
-                            if let Op::Phi { sources, .. } = op {
-                                for &(pred, reg) in sources {
-                                    if pred.0 == idx {
-                                        out.insert(reg);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut inp = block_use[idx].clone();
-            for &r in &out {
-                if !block_def[idx].contains(&r) {
-                    inp.insert(r);
-                }
-            }
-            if out != live_out[idx] || inp != live_in[idx] {
-                live_out[idx] = out;
-                live_in[idx] = inp;
-                changed = true;
+    // Revisit only predecessors whose successor's live-in changed.
+    // Charge before cloning/unioning sets so hostile CFGs cannot allocate
+    // an unbounded amount of liveness data.
+    let mut queue:VecDeque<_>=(0..n).rev().collect();
+    let mut queued=vec![true;n];
+    let mut work=0usize;
+    let mut retained=0usize;
+    while let Some(idx)=queue.pop_front(){
+        queued[idx]=false;
+        let cost=successors[idx].iter().fold(
+            1usize.saturating_add(edge_uses[idx].len()).saturating_add(block_use[idx].len()),
+            |cost,&to|cost.saturating_add(live_in[to].len()));
+        work=work.saturating_add(cost.saturating_mul(2));
+        if work>MAX_LIVENESS_WORK{return None;}
+        let mut out=edge_uses[idx].clone();
+        for &to in &successors[idx]{out.extend(live_in[to].iter().copied());}
+        let mut entry=block_use[idx].clone();
+        entry.extend(out.iter().copied().filter(|reg|!block_def[idx].contains(reg)));
+        retained=retained.saturating_sub(live_in[idx].len()+live_out[idx].len())
+            .saturating_add(entry.len()+out.len());
+        if retained>MAX_LIVENESS_WORK{return None;}
+        live_out[idx]=out;
+        if entry!=live_in[idx]{
+            live_in[idx]=entry;
+            for &pred in &predecessors[idx]{
+                if !queued[pred]{queued[pred]=true;queue.push_back(pred);}
             }
         }
     }
-    (live_out, live_in)
+    Some(live_out)
 }
 
 pub(crate) fn remap_op_operands(op: &mut Op, map: &HashMap<Reg, Reg>) {
