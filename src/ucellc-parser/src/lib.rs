@@ -26,6 +26,7 @@ struct ClauseHeadPattern{
  ty:Option<Type>,
 }
 mod syntax_sugar;
+pub mod formatter;
 pub use ucellc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__ucell_tuple";
 pub const TUPLE_BINDING_PREFIX: &str = "__ucell_tuple_binding_";
