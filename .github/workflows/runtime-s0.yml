@@ -155,8 +155,17 @@ jobs:
       - name: Compiler IR emission and native execution gate
         run: bash ./tests/integration/compiler-native-linux.sh
 
+      - name: Language stdout content gate
+        run: bash ./tests/integration/stdout-checks-linux.sh
+
       - name: .cer native Actor V1->V2 upgrade
         run: bash ./tests/integration/cer-native-spike-linux.sh
+
+      - name: Signed GuestV1 group code_change
+        run: bash ./tests/integration/guest-native-code-change-linux.sh
+
+      - name: Signed native VM upgrade (2 Actors, same addresses)
+        run: bash ./tests/integration/vm-native-upgrade-linux.sh
 
       - name: Handwritten native guest upgrade
         run: bash ./tests/integration/native-spike-linux.sh

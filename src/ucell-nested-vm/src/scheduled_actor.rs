@@ -60,7 +60,20 @@ pub const SHELL_ENTRY_ACTOR:&str="__ucell_shell_actor_entry";
 type ActorDirectory=actor_directory::Directory<ScheduledActor>;
 struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>}
 
+struct ActorEnv{
+ concurrent:Arc<crate::concurrent::Registry>,
+ scheduler:SchedulerHandle,
+ waits:Arc<WaitRegistry>,
+ exits:Arc<Mutex<Vec<u64>>>,
+ timeout:Duration,
+ defaults:Arc<Options>,
+ io:Option<crate::std_io::Handle>,
+ process:crate::process::Context,
+ local:std::sync::OnceLock<crate::local_actor::Handle>,
+ gate:Arc<release::Gate>,
+}
 pub(crate) struct Owner{
+ env:Arc<ActorEnv>,
  concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
  directory:ActorDirectory,
@@ -181,12 +194,10 @@ impl Owner{
   let id=fresh().map_err(Error::Actor)?;
   core.track_events(id,Arc::clone(&self.events));
   let mailbox_quota=core.mailbox_quota();
-  let io=lock(&self.io).as_ref().map(|io|io.handle());let local=lock(&self.local).as_ref().map(|local|local.handle());
-  core.track_output(local.clone());
-  Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),scheduler:self.scheduler.clone(),
-   waits:Arc::clone(&self.waits),exits:Arc::clone(&self.exits),timeout:self.config.await_timeout,defaults:Arc::clone(&self.defaults),gate:Arc::clone(&self.gate),
+  core.track_output(self.env.local.get().cloned());
+  Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),concurrent:self.concurrent.clone(),io,local,process:self.config.process.clone(),actor_type,fail_stop,isolated}))
+   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -239,6 +250,7 @@ impl Service{
   let service=match io{Some(io)=>Self::attach_with_io(vm,config,io),None=>Self::attach(vm,config)}?;
   let local=crate::local_actor::Driver::start(Arc::downgrade(&service.owner),catalog,mailbox,node)
    .map_err(|error|Error::Io(error.to_string()))?;
+  let _=service.owner.env.local.set(local.handle());
   *lock(&service.owner.local)=Some(local);Ok(service)
  }
  /// Administrative use with serialized admission. Install once, while the
@@ -281,8 +293,13 @@ impl Service{
   let concurrent=Arc::new(crate::concurrent::Registry::default());
   let waiters=Arc::clone(&concurrent);
   let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
-  let owner=Arc::new_cyclic(|this|Owner{concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),exits:Arc::new(Mutex::new(Vec::new())),this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
-   scheduler,waits,timer:Mutex::new(Some(timer)),defaults:Arc::new(config.frame.clone()),config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate:Arc::new(release::Gate::default())});
+  let exits=Arc::new(Mutex::new(Vec::new()));
+  let defaults=Arc::new(config.frame.clone());
+  let gate=Arc::new(release::Gate::default());
+  let io_handle=io.as_ref().map(|d|d.handle());
+  let env=Arc::new(ActorEnv{concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+   scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
   Ok(Self{owner})
@@ -524,12 +541,9 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
-struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<ExitReason>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
- concurrent:Arc<crate::concurrent::Registry>,
- id:u64,owner:Weak<Owner>,this:Weak<Self>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
- exits:Arc<Mutex<Vec<u64>>>,
- timeout:Duration,defaults:Arc<Options>,
+ id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
@@ -538,10 +552,7 @@ pub struct ScheduledActor{
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
  state:Mutex<State>,
- io:Option<crate::std_io::Handle>,
- process:crate::process::Context,
- local:Option<crate::local_actor::Handle>,pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
- gate:Arc<release::Gate>,
+ pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
 pub(crate) struct LocalCall{
  invocation:crate::async_actor::LocalInvocation,cancel:Arc<AtomicBool>,actor:Weak<ScheduledActor>,
@@ -649,11 +660,11 @@ impl ScheduledActor{
  pub(crate) fn gate_startup(&self){lock(&self.state).ready=false;}
  pub(crate) fn finish_startup(&self)->bool{let mut state=lock(&self.state);if state.closed||state.stopping{return false;}state.ready=true;true}
  pub(crate) fn exit_context(&self)->Option<Options>{lock(&self.state).exit_context.as_deref().cloned()}
- pub fn exit_reason(&self)->Option<ExitReason>{if !self.is_closed(){return None;}let state=lock(&self.state);if state.closed{state.exit.clone()}else{None}}
+ pub fn exit_reason(&self)->Option<ExitReason>{if !self.is_closed(){return None;}let state=lock(&self.state);if state.closed{state.exit.as_deref().cloned()}else{None}}
  pub(crate) fn stop_with_reason(&self,reason:ExitReason){self.stop_with_context(reason,None);}
- pub(crate) fn stop_with_context(&self,reason:ExitReason,context:Option<Options>){let mut state=lock(&self.state);if !state.closed{state.exit=Some(reason);state.exit_context=context.map(Box::new);self.close_locked(&mut state);}}
+ pub(crate) fn stop_with_context(&self,reason:ExitReason,context:Option<Options>){let mut state=lock(&self.state);if !state.closed{state.exit=Some(Box::new(reason));state.exit_context=context.map(Box::new);self.close_locked(&mut state);}}
  fn stop_after_turn(&self){
-  let mut state=lock(&self.state);if state.closed{return;}state.stopping=true;state.exit=Some(ExitReason::Normal);state.core.seal();
+  let mut state=lock(&self.state);if state.closed{return;}state.stopping=true;state.exit=Some(Box::new(ExitReason::Normal));state.core.seal();
   if state.core.pending()==0{self.close_locked(&mut state);}
  }
  fn cancel_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
@@ -664,7 +675,7 @@ impl ScheduledActor{
  }
  pub fn statistics(&self)->crate::eval::Stats{lock(&self.state).core.statistics()}
  pub fn try_call(&self,handler:u32,arguments:Vec<Value>)->Result<Call,Rejected>{
-  self.try_call_with_options(handler,arguments,self.defaults.as_ref().clone())
+  self.try_call_with_options(handler,arguments,self.env.defaults.as_ref().clone())
  }
  /// Per-call cancellation is owned by the returned handle. A raw shared
  /// atomic flag cannot notify a parked Actor, so supplied flags are rejected.
@@ -683,13 +694,13 @@ impl ScheduledActor{
  }
  fn admit_call(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32)->Result<Call,Rejected>{
   if startup{return self.admit_unguarded(handler,arguments,options,startup,inline);}
-  let _gate=match self.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
+  let _gate=match self.env.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
   self.admit_unguarded(handler,arguments,options,startup,inline)
  }
  /// Trusted host admission for work descended from an already accepted call.
  /// This remains open while draining and closes at the prepared barrier.
  pub fn try_call_continuation_with_options(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
-  let _gate=match self.gate.admit(true){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
+  let _gate=match self.env.gate.admit(true){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
   self.admit_unguarded(handler,arguments,&mut options,false,0)
  }
  fn admit_local_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<LocalCall,Rejected>{
@@ -721,7 +732,7 @@ impl ScheduledActor{
    if again{
     // The inline caller owns the existing token; transfer it, rather
     // than trying to acquire the same token a second time.
-    if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+    if !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
      self.close_locked(&mut state);
     }
    }
@@ -733,7 +744,7 @@ impl ScheduledActor{
  /// Local fire-and-forget send. Never acquires `self.state` execution lock.
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
-  let _gate=self.gate.admit(true)?;
+  let _gate=self.env.gate.admit(true)?;
   let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
   self.direct_inbox.push(DirectMessage{handler,arguments,options,reservation}).map_err(|(err,_)|match err{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
@@ -765,7 +776,7 @@ impl ScheduledActor{
   // AcqRel clear synchronizes with this RMW before checking its inbox.
   // A load-only early return can lose a wake during the clear/check race.
   if !self.scheduled_atomic.swap(true,Ordering::AcqRel)
-   && !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+   && !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
    }
  }
@@ -773,15 +784,15 @@ impl ScheduledActor{
   if state.closed||state.scheduled{return;}
   state.scheduled=true;
   if self.scheduled_atomic.swap(true,Ordering::AcqRel){return;}
-  if !self.this.upgrade().is_some_and(|actor|self.scheduler.enqueue(actor)){
+  if !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
    self.scheduled_atomic.store(false,Ordering::Release);
    self.close_locked(state);
   }
  }
  fn retire_wait(&self,state:&mut State){
-  if let Some(slot)=state.wait.take(){self.waits.discard(slot.ticket);}
+  if let Some(slot)=state.wait.take(){self.env.waits.discard(slot.ticket);}
   if let Some(wait)=state.direct_receive.take(){
-   if let Some(timer)=wait.timer{self.waits.discard(timer);}
+   if let Some(timer)=wait.timer{self.env.waits.discard(timer);}
    if let Some(refs)=self.direct_refs.get(){
     if let Some(entry)=lock(refs).entries.get_mut(&wait.reference){entry.waiting=false;}
    }
@@ -790,7 +801,7 @@ impl ScheduledActor{
  }
  fn close_locked(&self,state:&mut State){
   if state.closed{return;}
-  if state.exit.is_none(){state.exit=Some(ExitReason::Shutdown);}
+  if state.exit.is_none(){state.exit=Some(Box::new(ExitReason::Shutdown));}
   if state.exit_context.is_none(){state.exit_context=state.core.current_options().or_else(||state.core.last_options()).map(Box::new);}
   // An idle Actor's previous successful turn no longer owns that request.
   // In particular, collecting a Shared cell after Get must not cancel the
@@ -809,11 +820,11 @@ impl ScheduledActor{
   }
   state.core.flush_hot_state();
   state.closed=true;state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);self.retire_wait(state);state.core.shutdown();
-  if std::mem::take(&mut state.owns_resources){self.concurrent.retire(self.id);}
+  if std::mem::take(&mut state.owns_resources){self.env.concurrent.retire(self.id);}
   // Publish once, after the exit reason and resources are finalized.
   // Drop of an unpublished/rejected Actor has no owner map entry and
   // must not queue an event. A registered Actor has a strong owner Arc.
-  if self.this.strong_count()!=0{lock(&self.exits).push(self.id);}
+  if self.this.strong_count()!=0{lock(&self.env.exits).push(self.id);}
  }
  fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
   Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))
@@ -825,7 +836,7 @@ impl ScheduledActor{
   options:&Options,
   make_callback:impl FnOnce()->(Options,Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>),
  )->Result<LocalRequestResult,Fault>{
-  let _gate=self.gate.admit(true)?;
+  let _gate=self.env.gate.admit(true)?;
   // Never block acquiring another Actor's execution lock while the caller holds
   // its own execution lock (prevents ABBA deadlock when two Actors mutually
   // send `request` concurrently). On contention, return `BusyFallback` with
@@ -876,12 +887,12 @@ impl ScheduledActor{
    // finish() has removed the active frame; a failed turn still has to
    // cancel descendants in its request group before this Actor retires.
    if let Some(budget)=state.core.last_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
-   state.exit=Some(ExitReason::failed(format!("{fault:?}")));self.close_locked(state);true
+   state.exit=Some(Box::new(ExitReason::failed(format!("{fault:?}"))));self.close_locked(state);true
   }else{false}
  }
  pub fn shutdown(&self){self.close_locked(&mut lock(&self.state));}
  pub fn replace_shell_entry(&self,plan:Arc<Plan>,image:Arc<CodeImage>)->Result<(),Fault>{
-  let _gate=self.gate.admit(false)?;
+  let _gate=self.env.gate.admit(false)?;
   let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||!state.ready||state.wait.is_some(){return Err(Fault::Cancelled);}
   state.core.replace_shell_entry(plan,image)
@@ -893,14 +904,14 @@ impl ScheduledActor{
   else if state.wait.is_none()&&state.core.pending()>0{self.schedule(&mut state);}
  }
  pub fn upgrade_when_idle(&self,plan:Arc<Plan>,image:Arc<CodeImage>)->Result<u64,Fault>{
-  let _gate=self.gate.admit(false)?;
+  let _gate=self.env.gate.admit(false)?;
   let mut state=lock(&self.state);
   if state.closed{return Err(Fault::Cancelled);}
   state.core.upgrade_when_idle(plan,image)
  }
  /// Stage one authenticated additive release without cancelling an old wait.
  pub fn request_upgrade(&self,plan:Arc<Plan>,image:Arc<CodeImage>)->Result<Upgrade,Fault>{
-  let _gate=self.gate.admit(false)?;
+  let _gate=self.env.gate.admit(false)?;
   let mut state=lock(&self.state);
   if state.closed||state.stopping||!state.ready{return Err(Fault::Cancelled);}
   state.core.request_upgrade(plan,image)
@@ -912,7 +923,7 @@ impl ScheduledActor{
   let mutex_wait=if let Some((module,op,output))=ucellc_async_mir::builtins::concurrent_operation(&request.callee){
    if !crate::concurrent::accepts(output,request.result_shape.as_ref()){return Err(invalid("shared resource effect reply signature mismatch"));}
    let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
-   let value=match self.concurrent.execute(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources){
+   let value=match self.env.concurrent.execute(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources){
     Ok(crate::concurrent::Action::Reply(value))=>Some(Value::Ok(Box::new(value))),
     Err(error)=>Some(Value::Err(Box::new(Value::Text(error)))),
     Ok(crate::concurrent::Action::Wait)=>None,
@@ -922,13 +933,13 @@ impl ScheduledActor{
   }else{false};
   let standard_io=ucellc_async_mir::builtins::is_io(&request.callee);
   let local_actor=ucellc_async_mir::builtins::is_local_actor(&request.callee);
-  if standard_io&&self.io.is_none(){return Err(invalid("standard I/O is disabled; attach_with_io is required"));}
-  if local_actor&&self.local.is_none(){return Err(invalid("local Actor driver is not attached"));}
+  if standard_io&&self.env.io.is_none(){return Err(invalid("standard I/O is disabled; attach_with_io is required"));}
+  if local_actor&&self.env.local.get().is_none(){return Err(invalid("local Actor driver is not attached"));}
   // Lock-free direct synchronous fast path for fire-and-forget local `send`.
   // Never suspends the caller, never allocates a reply channel, never enters
   // the single-threaded local_actor driver, and never touches target.state.
   if local_actor{
-   let local_handle=self.local.as_ref().unwrap();
+   let local_handle=self.env.local.get().unwrap();
    if let Some((target_type,handler))=local_handle.resolve_direct_send(&request.callee){
     let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
     let mut args=std::mem::take(&mut request.arguments).into_iter();
@@ -953,7 +964,7 @@ impl ScheduledActor{
    }
    // In-worker zero-Driver-hop fast path for local `request` / `receive` / `cancel_request`.
    if let Some(owner)=self.owner.upgrade().filter(|owner|owner.config.service.is_none()){
-    let cur_opts=state.core.current_options().unwrap_or_else(||self.defaults.as_ref().clone());
+    let cur_opts=state.core.current_options().unwrap_or_else(||self.env.defaults.as_ref().clone());
     let scoped=cur_opts.shared.as_ref().is_some_and(|b|b.is_scoped_work());
     if !scoped&&!state.core.plan_uses_wait_any(){
      if let Some((target_type,handler))=local_handle.resolve_direct_request(&request.callee){
@@ -1080,7 +1091,7 @@ impl ScheduledActor{
          let id=fresh()?;
          let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket});
          let image=state.core.code_image();
-         Some(self.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
+         Some(self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
         }else{None};
         state.direct_receive=Some(Box::new(DirectReceiveWait{reference:selected,actor_type:target_type,handler,unwrap,deadline:at,await_ticket:request.ticket,timer}));
         return Ok(());
@@ -1111,42 +1122,43 @@ impl ScheduledActor{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
    if request.result_shape.is_some()||*milliseconds>86_400_000{return Err(invalid("sleep_ms requires a void return and duration <= 24h"));}
    let at=now.checked_add(Duration::from_millis(*milliseconds)).ok_or_else(||invalid("timer overflow"))?;
-   let ticket=self.waits.register_timer(id,Arc::clone(&image),runnable,at,state.core.current_deadline());
+   let ticket=self.env.waits.register_timer(id,Arc::clone(&image),runnable,at,state.core.current_deadline());
    (ticket,WaitSource::Timer(id),false)
   }else{
-   let timeout=now.checked_add(self.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+   let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
    let receive=local_actor&&(request.callee.rsplit_once("_receive_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())||request.callee.ends_with("_wait_any_0")||request.callee.ends_with("_wait_any_or_shutdown_0"));
-   let service_accept=request.callee==ucellc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
+   let control_turn=state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
+   let service_accept=request.callee==ucellc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&control_turn;
    let deadline=if mutex_wait||receive||service_accept||request.callee==ucellc_async_mir::builtins::WAIT_SHUTDOWN||ucellc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
    let source=WaitSource::Rpc((0x5543454c41574149u128<<64)|u128::from(id));
-   (self.waits.register(source,Arc::clone(&image),runnable,deadline),source,standard_io&&!service_accept)
+   (self.env.waits.register(source,Arc::clone(&image),runnable,deadline),source,standard_io&&!control_turn)
   };
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
   state.wait=Some(Box::new(Slot{ticket,await_ticket:request.ticket,source,business_io,result:request.result_shape.clone(),image}));
   if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));}
   if mutex_wait{
-   let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.concurrent.wait_mutex(effect));
+   let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.env.concurrent.wait_mutex(effect));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
   }
   if standard_io{
    let effect=self.claim_effect(state).ok_or_else(||invalid("standard I/O wait expired before admission"));
-   let result=effect.and_then(|effect|self.io.as_ref().unwrap().try_submit(effect).map_err(|(fault,_)|fault));
+   let result=effect.and_then(|effect|self.env.io.as_ref().unwrap().try_submit(effect).map_err(|(fault,_)|fault));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
   }
   if local_actor{
    let effect=self.claim_effect(state).ok_or_else(||invalid("local Actor wait expired before admission"));
-   let result=effect.and_then(|effect|self.local.as_ref().unwrap().try_submit(self.id,effect).map_err(|(fault,_)|fault));
+   let result=effect.and_then(|effect|self.env.local.get().unwrap().try_submit(self.id,effect).map_err(|(fault,_)|fault));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
   }
   if state.effect.as_ref().is_some_and(|request|ucellc_async_mir::builtins::is_process(&request.callee)){
    let effect=self.claim_effect(state).ok_or_else(||invalid("process wait expired before admission"))?;
-   if let Err(fault)=self.process.submit(effect){self.retire_wait(state);return Err(fault);}
+   if let Err(fault)=self.env.process.submit(effect){self.retire_wait(state);return Err(fault);}
   }
   Ok(())
  }
  fn consume(&self,state:&mut State)->bool{
   if let Some(wait)=state.direct_receive.as_ref(){
-   let timer_event=wait.timer.and_then(|t|self.waits.take_ready(t)).map(|d|d.event);
+   let timer_event=wait.timer.and_then(|t|self.env.waits.take_ready(t)).map(|d|d.event);
    let turn_expired=state.core.current_deadline().is_some_and(|d|Instant::now()>=d);
    let outcome=if let Some(refs)=self.direct_refs.get(){
     let mut guard=lock(refs);
@@ -1182,7 +1194,7 @@ impl ScheduledActor{
    };
    let Some(result)=outcome else{return false;};
    let wait=state.direct_receive.take().unwrap();
-   if let Some(timer)=wait.timer{self.waits.discard(timer);}
+   if let Some(timer)=wait.timer{self.env.waits.discard(timer);}
    match result{
     Ok(reply)=>{if let Err(error)=state.core.resume(wait.await_ticket,reply){
      state.core.abort_current(crate::async_actor::fault(&error));
@@ -1192,7 +1204,7 @@ impl ScheduledActor{
    return true;
   }
   let Some(slot)=state.wait.as_ref() else{return true;};
-  let Some(delivery)=self.waits.take_ready(slot.ticket) else{return false;};
+  let Some(delivery)=self.env.waits.take_ready(slot.ticket) else{return false;};
   let slot=state.wait.take().unwrap();state.effect=None;
   let result=if delivery.source!=slot.source||delivery.code.version!=slot.image.version||delivery.code.release_id!=slot.image.release_id{
    Err(invalid("await delivery differs from registered code/source"))
@@ -1230,10 +1242,10 @@ impl ScheduledActor{
  fn claim_effect(&self,state:&mut State)->Option<Effect>{
   let slot=state.wait.as_ref()?;
   let WaitSource::Rpc(id)=slot.source else{return None;};
-  if !self.waits.claim_rpc_effect(slot.ticket,id){return None;}
+  if !self.env.waits.claim_rpc_effect(slot.ticket,id){return None;}
   let ticket=slot.ticket;let request=*state.effect.take()?;
   let options=state.core.current_options()?;
-  Some(Effect{request,waits:Arc::clone(&self.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,created:Instant::now(),operation_deadline:None})
+  Some(Effect{request,waits:Arc::clone(&self.env.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,created:Instant::now(),operation_deadline:None})
  }
 }
 struct SmallCalleeKey{
@@ -1292,7 +1304,7 @@ impl<'a> InlineSendCtx<'a>{
   Self{
    actor,
    owner:actor.owner.upgrade(),
-   local:actor.local.as_ref(),
+   local:actor.env.local.get(),
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
    cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
@@ -1520,7 +1532,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  }
 }
 impl ScheduledActor{
- fn wake_local(&self){if let Some(local)=&self.local{local.wake_if_inflight();}}
+ fn wake_local(&self){if let Some(local)=self.env.local.get(){local.wake_if_inflight();}}
  /// A call admitted while fire-and-forget messages are still sitting in the
  /// lock-free inbox must run after them: they were sent before it. Folding the
  /// inbox into the FIFO keeps per-sender order without giving up the wait-free
@@ -1564,7 +1576,7 @@ impl ScheduledActor{
    if state.stopping&&state.core.pending()==0{self.close_locked(state);return (false,true);}
   }
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
-  if self.gate.pause.load(Ordering::Acquire)&&state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
+  if self.env.gate.pause.load(Ordering::Acquire)&&state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
    state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);
    return (self.rearm_cancel(state),false);
   }
@@ -1582,7 +1594,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true);}
   let slice=crate::slice_budget(budget) as u32;
-  let send_ctx=self.local.is_some().then(||InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take()));
+  let send_ctx=self.env.local.get().is_some().then(||InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=None;
   let mut notify_local=false;
@@ -1591,13 +1603,13 @@ impl ScheduledActor{
   // A bulk primitive remains cooperative; this is not native preemption.
   // Amortize dispatch when alone, but limit a burst when other jobs
   // are waiting on this worker or the external injector.
-  let multiplier=if self.scheduler.has_ready_backlog(){1}else{4};
+  let multiplier=if self.env.scheduler.has_ready_backlog(){1}else{4};
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
    if !state.stopping&&state.core.at_handler_boundary()&&
-    (self.gate.pauses_shell_type(self.actor_type)||self.gate.pause_release_mailbox.load(Ordering::Acquire)){
+    (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
     drop(burst);state.core.flush_hot_state();
     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
@@ -1805,7 +1817,7 @@ mod direct_cancel_tests{
    let state=lock(&actor.state);
    assert_eq!(state.core.pending(),2);
    assert_eq!(actor.pending(),2);
-   assert!(actor.waits.is_pending(ticket));
+   assert!(actor.env.waits.is_pending(ticket));
   }
   {
    let _state=lock(&actor.state);
@@ -1816,7 +1828,7 @@ mod direct_cancel_tests{
   {
    let state=lock(&actor.state);
    assert_eq!(state.core.pending(),0);
-   assert!(!actor.waits.is_pending(ticket));
+   assert!(!actor.env.waits.is_pending(ticket));
    assert_eq!(actor.pending(),0);
   }
   service.shutdown();vm.shutdown();

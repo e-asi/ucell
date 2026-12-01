@@ -17,7 +17,7 @@ thread_local! {
 struct WorkerGuard;
 impl Drop for WorkerGuard {
  fn drop(&mut self) {
-  ACTIVE_WORKER.set(None);
+  let _ = ACTIVE_WORKER.try_with(|cell| cell.set(None));
  }
 }
 
@@ -84,7 +84,7 @@ impl SchedulerHandle{
   // push directly to the worker's local FIFO deque (zero Injector contention,
   // warm cache locality). Still wake an idle peer if one is parked.
   let shared_id=Arc::as_ptr(&self.shared) as usize;
-  let local_ptr=ACTIVE_WORKER.with(|cell|cell.get().and_then(|(id,ptr)|(id==shared_id).then_some(ptr)));
+  let local_ptr=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(id,ptr)|(id==shared_id).then_some(ptr))).ok().flatten();
   if let Some(ptr)=local_ptr{
    if self.shared.is_stopped(){return false;}
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
@@ -108,7 +108,7 @@ impl SchedulerHandle{
  /// Advisory ready-work hint, not an admission or synchronization fence.
  pub fn has_ready_backlog(&self)->bool{
   let id=Arc::as_ptr(&self.shared) as usize;
-  let local=ACTIVE_WORKER.with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr)));
+  let local=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr))).ok().flatten();
   // The TLS pointer is installed only during this thread's worker run.
   local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})||!self.shared.injector.is_empty()
  }
@@ -257,7 +257,7 @@ fn worker_loop(
    if peers.len()>1{balance_slices+=1;}
    // One bad native Runnable must not permanently kill a scheduler
    // worker and strand unrelated Actors in the ready queue.
-   ACTIVE_WORKER.set(Some((Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)));
+   let _ = ACTIVE_WORKER.try_with(|cell| cell.set(Some((Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>))));
    let _guard=WorkerGuard;
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
    drop(_guard);

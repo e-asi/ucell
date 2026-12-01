@@ -25,7 +25,7 @@ pub struct WireEnvelope{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
  TooLarge,Truncated,Version,Flags,Checksum,NonCanonical,
- WrongActor,UnknownSchema,DuplicateSchema,DuplicateHandler,
+ WrongActor,UnknownSchema,RetiredSchema,DuplicateSchema,DuplicateHandler,
  UnsupportedChange,InvalidArguments,Schema(ucell_schema::Error),
 }
 impl From<ucell_schema::Error> for Error{
@@ -102,9 +102,39 @@ fn write<T>(lock:&RwLock<T>)->RwLockWriteGuard<'_,T>{
 /// An additive adapter preserves all old fields and fills only new defaults.
 pub struct WireRegistry{
  entries:RwLock<HashMap<(u128,u32,u32),Arc<Schema>>>,
+ retired_before:RwLock<HashMap<(u128,u32),u32>>,
 }
 impl WireRegistry{
- pub fn new()->Self{Self{entries:RwLock::new(HashMap::new())}}
+ pub fn new()->Self{
+  Self{entries:RwLock::new(HashMap::new()),retired_before:RwLock::new(HashMap::new())}
+ }
+ fn is_retired_version(&self,actor_type_id:u128,handler_id:u32,version:u32)->bool{
+  let floors=read(&self.retired_before);
+  floors.get(&(actor_type_id,handler_id)).is_some_and(|&min_v|version<min_v)
+ }
+ /// Monotonically retire all schema versions `< min_version` for `(actor_type_id, handler_id)`.
+ /// Requires at least one active version `>= min_version` already registered so a handler
+ /// cannot be accidentally bricked. Returns the number of retired schema entries removed.
+ pub fn retire_versions_below(
+  &self,actor_type_id:u128,handler_id:u32,min_version:u32
+ )->Result<usize,Error>{
+  if actor_type_id==0||handler_id==0||min_version==0{
+   return Err(Error::Version);
+  }
+  let mut entries=write(&self.entries);
+  let mut floors=write(&self.retired_before);
+  let has_active=entries.keys().any(|&(a,v,h)|a==actor_type_id&&h==handler_id&&v>=min_version);
+  if !has_active{return Err(Error::UnknownSchema);}
+  let floor=floors.entry((actor_type_id,handler_id)).or_insert(1);
+  if min_version>*floor{*floor=min_version;}
+  let effective=*floor;
+  let before=entries.len();
+  entries.retain(|&(a,v,h),_|!(a==actor_type_id&&h==handler_id&&v<effective));
+  Ok(before-entries.len())
+ }
+ pub fn min_active_version(&self,actor_type_id:u128,handler_id:u32)->Option<u32>{
+  read(&self.retired_before).get(&(actor_type_id,handler_id)).copied()
+ }
  pub fn register(&self,actor_type_id:u128,handler_id:u32,schema:Schema)->Result<(),Error>{
   if actor_type_id==0||handler_id==0||schema.version==0||schema.type_id!=actor_type_id{
    return Err(Error::WrongActor);
@@ -113,6 +143,9 @@ impl WireRegistry{
   // arguments. Those are validated for every prepared/received message.
   schema.validate_definition()?;
   let mut entries=write(&self.entries);
+  if self.is_retired_version(actor_type_id,handler_id,schema.version){
+   return Err(Error::RetiredSchema);
+  }
   let key=(actor_type_id,schema.version,handler_id);
   if entries.contains_key(&key){return Err(Error::DuplicateSchema);}
   // Enforce pairwise additive compatibility for registered versions: there
@@ -143,6 +176,9 @@ impl WireRegistry{
  )->Result<Value,Error>{
   if wire.actor_type_id!=target_type_id{return Err(Error::WrongActor);}
   let entries=read(&self.entries);
+  if self.is_retired_version(wire.actor_type_id,wire.handler_id,wire.schema_version){
+   return Err(Error::RetiredSchema);
+  }
   let previous=entries.get(&(wire.actor_type_id,wire.schema_version,wire.handler_id))
    .ok_or(Error::UnknownSchema)?;
   let target=entries.get(&(wire.actor_type_id,target_version,wire.handler_id))
@@ -162,6 +198,9 @@ impl WireRegistry{
   request_id:u128,arguments:Value
  )->Result<WireEnvelope,Error>{
   let entries=read(&self.entries);
+  if self.is_retired_version(actor_type_id,handler_id,version){
+   return Err(Error::RetiredSchema);
+  }
   let schema=entries.get(&(actor_type_id,version,handler_id))
    .ok_or(Error::UnknownSchema)?;
   schema.validate(&arguments)?;
@@ -485,5 +524,31 @@ mod catalog_tests{
   let m=MessageDescriptor{id:1,name:"A".into(),arguments:vec![],output:None};
   let c=MessageCatalog{actor_type_id:1,version:1,messages:vec![m.clone(),m]};
   assert_eq!(c.validate(),Err(Error::DuplicateHandler));
+ }
+
+ #[test]
+ fn schema_retirement_window_rejects_old_versions_and_reregistration(){
+  let make_schema=|version:u32|{
+   let mut fields=vec![ucell_schema::Field{id:1,name:"amount".into(),kind:ucell_schema::Kind::I64,default:None}];
+   if version==2{
+    fields.push(ucell_schema::Field{id:2,name:"notify".into(),kind:ucell_schema::Kind::Bool,default:Some(Value::Bool(false))});
+   }
+   Schema{type_id:42,version,fields}
+  };
+  let registry=WireRegistry::new();
+  registry.register(42,7,make_schema(1)).unwrap();
+  registry.register(42,7,make_schema(2)).unwrap();
+  let v1_env=registry.prepare(42,1,7,1,Value::Record(BTreeMap::from([(1,Value::I64(5))]))).unwrap();
+  // Retiring below an unregistered version fails closed
+  assert_eq!(registry.retire_versions_below(42,7,3),Err(Error::UnknownSchema));
+  // Retire v1 while v2 is active
+  assert_eq!(registry.retire_versions_below(42,7,2),Ok(1));
+  assert_eq!(registry.min_active_version(42,7),Some(2));
+  assert_eq!(registry.prepare(42,1,7,2,Value::Record(BTreeMap::from([(1,Value::I64(5))]))),Err(Error::RetiredSchema));
+  assert_eq!(registry.adapt_to_guest(&v1_env,2,42),Err(Error::RetiredSchema));
+  assert_eq!(registry.register(42,7,make_schema(1)),Err(Error::RetiredSchema));
+  // v2 remains active and usable
+  let v2_env=registry.prepare(42,2,7,3,Value::Record(BTreeMap::from([(1,Value::I64(9)),(2,Value::Bool(true))]))).unwrap();
+  assert!(registry.adapt_to_guest(&v2_env,2,42).is_ok());
  }
 }

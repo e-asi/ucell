@@ -474,11 +474,29 @@ fn resolve(arguments:Vec<Value>)->io::Result<Value>{
  for address in (host.as_str(),port as u16).to_socket_addrs()?{if seen.insert(address){addresses.push(Value::Text(address.to_string()));if addresses.len()==16{break;}}}
  if addresses.is_empty(){return Err(io::Error::new(io::ErrorKind::NotFound,"DNS returned no addresses"));}let capacity=addresses.len();Ok(Value::Vector{elements:addresses,capacity})
 }
+fn reject_relative_symlinks(root:&Path,relative:&Path)->io::Result<()>{
+ let mut cur=root.to_path_buf();
+ for part in relative.components(){
+  if matches!(part,Component::CurDir){continue;}
+  cur.push(part);
+  match cur.symlink_metadata(){
+   Ok(meta)=>{
+    if meta.file_type().is_symlink(){
+     return Err(input("symbolic links are forbidden in standard file I/O"));
+    }
+   }
+   Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+   Err(e)=>return Err(e),
+  }
+ }
+ Ok(())
+}
 fn path(root:&Path,name:&str,write:bool)->io::Result<PathBuf>{
  let relative=Path::new(name);
- if name.is_empty()||relative.components().any(|part|!matches!(part,Component::Normal(_)|Component::CurDir)){
+ if name.is_empty()||name.contains('\0')||relative.components().any(|part|!matches!(part,Component::Normal(_)|Component::CurDir)){
   return Err(input("file path must be relative without parent traversal"));
  }
+ reject_relative_symlinks(root,relative)?;
  let candidate=root.join(relative);
  let resolved=match candidate.canonicalize(){
   Ok(path)=>path,
@@ -513,12 +531,40 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  let data=arguments.next().ok_or_else(||input("file data/limit missing"))?;
  if write{
   let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes().into(),_=>return Err(input("write data missing"))};
-  let mut file=OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(path)?;
+  let pre_meta=path.symlink_metadata().ok();
+  if let Some(ref pre)=pre_meta{
+   if pre.file_type().is_symlink()||!pre.file_type().is_file(){
+    return Err(input("standard file I/O requires a regular non-symlink file"));
+   }
+  }
+  let mut file=OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(&path)?;
+  let post_meta=file.metadata()?;
+  if !post_meta.is_file(){return Err(input("opened file is not a regular file"));}
+  #[cfg(unix)]
+  if let Some(ref pre)=pre_meta{
+   use std::os::unix::fs::MetadataExt;
+   if pre.dev()!=post_meta.dev()||pre.ino()!=post_meta.ino(){
+    return Err(input("file changed concurrently during open"));
+   }
+  }
   for chunk in bytes.chunks(16*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
   check(shared,cancel,deadline)?;file.flush()?;Ok(Value::U64(bytes.len() as u64))
  }else{
   let Value::U64(first)=data else{return Err(input("read limit or offset missing"));};
-  let mut file=File::open(path)?;
+  let pre_meta=path.symlink_metadata()?;
+  if pre_meta.file_type().is_symlink()||!pre_meta.file_type().is_file(){
+   return Err(input("standard file I/O requires a regular non-symlink file"));
+  }
+  let mut file=File::open(&path)?;
+  let post_meta=file.metadata()?;
+  if !post_meta.is_file(){return Err(input("opened file is not a regular file"));}
+  #[cfg(unix)]
+  {
+   use std::os::unix::fs::MetadataExt;
+   if pre_meta.dev()!=post_meta.dev()||pre_meta.ino()!=post_meta.ino(){
+    return Err(input("file changed concurrently during open"));
+   }
+  }
   let ranged=callee==builtins::FS_READ_RANGE;
   let limit=if ranged{
    let Some(Value::U64(limit))=arguments.next() else{return Err(input("range limit missing"));};

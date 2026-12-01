@@ -12,7 +12,10 @@ fn span(v:&[u8])->ByteSpan{ByteSpan{ptr:v.as_ptr(),len:v.len()}}
 fn output(v:&mut Vec<u8>)->MutableByteSpan{
  MutableByteSpan{ptr:v.as_mut_ptr(),capacity:v.len(),written:0}
 }
-fn limit(next:usize)->Result<usize,GuestError>{
+fn next_capacity(current:usize,requested:usize)->Result<usize,GuestError>{
+ if requested>MAX_BYTES{return Err(GuestError::Rejected);}
+ let doubled=current.saturating_mul(2).min(MAX_BYTES);
+ let next=requested.max(doubled);
  if next==0||next>MAX_BYTES{return Err(GuestError::Rejected);}
  Ok(next)
 }
@@ -50,9 +53,15 @@ fn execute(
    }
   })}.map_err(|_|GuestError::Version)?;
   if status==GuestStatus::BufferTooSmall as i32{
-   state_capacity=limit(state_out.written.max(state_capacity.saturating_mul(2)))?;
+   // Guest contract: returning BufferTooSmall must be side-effect-free/idempotent.
+   let prev_state=state_capacity;
+   let prev_reply=reply_capacity;
+   state_capacity=next_capacity(state_capacity,state_out.written)?;
    if !migrate{
-    reply_capacity=limit(reply_out.written.max(reply_capacity.saturating_mul(2)))?;
+    reply_capacity=next_capacity(reply_capacity,reply_out.written)?;
+   }
+   if state_capacity<=prev_state&&(migrate||reply_capacity<=prev_reply){
+    return Err(GuestError::Rejected);
    }
    continue;
   }
@@ -78,4 +87,17 @@ pub fn make_native_program(
 }
 pub fn migrate_native(target:&Arc<CodeImage>,old:&Value)->Result<Value,GuestError>{
  execute(target,None,old,None,true).map(|v|v.0)
+}
+
+#[cfg(test)]
+mod buffer_retry_tests{
+ use super::*;
+
+ #[test]
+ fn next_capacity_clamps_doubling_to_max_bytes_and_rejects_overflow(){
+  let half_plus = (MAX_BYTES / 2) + 16;
+  assert_eq!(next_capacity(half_plus, half_plus + 32).unwrap(), MAX_BYTES);
+  assert_eq!(next_capacity(4096, 8192).unwrap(), 8192);
+  assert!(next_capacity(4096, MAX_BYTES + 1).is_err());
+ }
 }

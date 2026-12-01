@@ -83,17 +83,19 @@ fn main(){
     let directory=args.next().unwrap();
     let directory=Path::new(&directory);
     let key=SigningKey::from_bytes(&[73;32]);
+    let target=if cfg!(windows){"x86_64-pc-windows-msvc"}else{"x86_64-unknown-linux-gnu"};
+    let module=if cfg!(windows){"native/actor.dll"}else{"native/actor.so"};
     let releases=ReleaseManager::open(&directory.join("cache"),
         HashMap::from([("LOCAL-GUEST-TEST".into(),key.verifying_key())]),
-        "x86_64-pc-windows-msvc".into(),1,4).unwrap();
+        target.into(),1,4).unwrap();
     let prepare=|version|{
         let bundle=std::fs::read(directory.join(format!("v{version}.arb"))).unwrap();
         if version==2{
             let mut damaged=bundle.clone();
             *damaged.last_mut().unwrap()^=1;
-            assert!(matches!(releases.prepare(&damaged,"native/actor.dll",2,schema(2)),Err(Error::Package(_))));
+            assert!(matches!(releases.prepare(&damaged,module,2,schema(2)),Err(Error::Package(_))));
         }
-        releases.prepare(&bundle,"native/actor.dll",u64::from(version),schema(version)).unwrap()
+        releases.prepare(&bundle,module,u64::from(version),schema(version)).unwrap()
     };
     let old=prepare(1);
     let next=prepare(2);

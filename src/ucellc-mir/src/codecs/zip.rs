@@ -16,7 +16,7 @@ fn validate_entry_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 1024 {
         return Err("invalid zip entry name length".into());
     }
-    if name.starts_with('/') || name.starts_with('\\') || name.contains("..") {
+    if name.starts_with('/') || name.starts_with('\\') || name.contains("..") || name.contains('\0') {
         return Err(format!("unsafe zip entry path '{name}'"));
     }
     Ok(())
@@ -177,10 +177,12 @@ fn parse_entries(archive: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
         return Err("corrupt zip central directory bounds".into());
     }
 
+    let cd_end = cd_offset.checked_add(cd_size).ok_or("zip central directory overflow")?;
     let mut pos = cd_offset;
     let mut entries = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        if pos + 46 > cd_offset + cd_size || rd_u32(archive, pos)? != CENTRAL_DIR_HEADER_SIG {
+        let hdr_end = pos.checked_add(46).ok_or("zip header offset overflow")?;
+        if hdr_end > cd_end || rd_u32(archive, pos)? != CENTRAL_DIR_HEADER_SIG {
             return Err("corrupt zip central directory entry".into());
         }
         let method = rd_u16(archive, pos + 10)?;
@@ -191,21 +193,32 @@ fn parse_entries(archive: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
         let extra_len = usize::from(rd_u16(archive, pos + 30)?);
         let comment_len = usize::from(rd_u16(archive, pos + 32)?);
         let local_offset = rd_u32(archive, pos + 42)? as usize;
+        let name_end = hdr_end.checked_add(name_len).ok_or("zip entry name offset overflow")?;
         let name_bytes = archive
-            .get(pos + 46..pos + 46 + name_len)
+            .get(hdr_end..name_end)
             .ok_or("truncated zip entry name")?;
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| "zip entry name is not valid UTF-8")?
             .to_owned();
         validate_entry_name(&name)?;
-        pos += 46 + name_len + extra_len + comment_len;
+        pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or("zip entry stride overflow")?;
+        if pos > cd_end {
+            return Err("zip central directory entry exceeds directory bounds".into());
+        }
 
-        if local_offset + 30 > archive.len() || rd_u32(archive, local_offset)? != LOCAL_FILE_HEADER_SIG {
+        let local_hdr_end = local_offset.checked_add(30).ok_or("zip local header overflow")?;
+        if local_hdr_end > archive.len() || rd_u32(archive, local_offset)? != LOCAL_FILE_HEADER_SIG {
             return Err("corrupt zip local file header".into());
         }
         let local_name_len = usize::from(rd_u16(archive, local_offset + 26)?);
         let local_extra_len = usize::from(rd_u16(archive, local_offset + 28)?);
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_start = local_hdr_end
+            .checked_add(local_name_len)
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or("zip local data start overflow")?;
         let data_end = data_start.checked_add(comp_size).ok_or("zip data offset overflow")?;
         let data = archive.get(data_start..data_end).ok_or("truncated zip entry data")?;
         entries.push(ParsedEntry { name, method, crc, comp_size, uncomp_size, data });
@@ -234,9 +247,20 @@ pub fn list_dir(archive: &[u8]) -> Result<Value> {
 /// Extract all entries from a ZIP archive as `Vec<{String, Binary}>`.
 pub fn extract(archive: &[u8]) -> Result<Value> {
     let entries = parse_entries(archive)?;
+    // Enforce cumulative extracted byte budget BEFORE decompressing each entry
+    // so zip bombs fail immediately without wasting CPU/memory.
     let mut total_bytes = 0usize;
     let mut elements = Vec::with_capacity(entries.len());
     for e in entries {
+        if e.method == 0 && e.comp_size != e.uncomp_size {
+            return Err(format!("zip stored entry '{}' size mismatch", e.name));
+        }
+        let projected = total_bytes
+            .checked_add(e.uncomp_size)
+            .ok_or("zip extracted size overflow")?;
+        if projected > MAX_BYTES {
+            return Err("zip extracted output exceeds 512KiB limit".into());
+        }
         let body = match e.method {
             0 => e.data.to_vec(),
             8 => zlib::inflate_raw(e.data)?,
@@ -248,13 +272,32 @@ pub fn extract(archive: &[u8]) -> Result<Value> {
         if zlib::crc32(&body) != e.crc {
             return Err(format!("zip entry '{}' crc32 mismatch", e.name));
         }
-        total_bytes = total_bytes
-            .checked_add(body.len())
-            .ok_or("zip extracted size overflow")?;
-        if total_bytes > MAX_BYTES {
-            return Err("zip extracted output exceeds 512KiB limit".into());
-        }
+        total_bytes = projected;
         elements.push(Value::Record(vec![Value::Text(e.name), Value::Bytes(body.into())]));
     }
     Ok(Value::Vector { capacity: elements.len(), elements })
+}
+
+#[cfg(test)]
+mod zip_security_tests {
+    use super::*;
+
+    #[test]
+    fn extract_rejects_declared_zip_bomb_before_decompression() {
+        // Build a valid 1-entry archive, then inflate its declared uncompressed_size in CD to MAX_BYTES + 1.
+        let mut archive = create(&[Value::Record(vec![
+            Value::Text("a.txt".into()),
+            Value::Bytes(vec![b'A'; 256].into()),
+        ])])
+        .expect("create zip");
+        // Find central directory header signature and overwrite uncomp_size (offset + 24)
+        let cd_pos = archive
+            .windows(4)
+            .position(|w| w == CENTRAL_DIR_HEADER_SIG.to_le_bytes())
+            .expect("cd sig");
+        let bomb_size = (MAX_BYTES as u32) + 1;
+        archive[cd_pos + 24..cd_pos + 28].copy_from_slice(&bomb_size.to_le_bytes());
+        let err = extract(&archive).expect_err("must reject over-budget zip entry");
+        assert!(err.contains("512KiB"), "unexpected error: {err}");
+    }
 }

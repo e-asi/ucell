@@ -193,7 +193,7 @@ pub struct Actor{
  options:Arc<owned_async::Options>,
  last_stats:crate::eval::Stats,
  admission_closed:bool,
- last_failure:Option<Fault>,
+ last_failure:Option<Box<Fault>>,
  last_options:Option<Box<owned_async::Options>>,
  queued_upgrade:Option<Box<upgrade::Queued>>,
  hot_state:Option<Box<HotState>>,
@@ -251,7 +251,7 @@ impl Actor{
   if hot.dirty{
    let (revision,original)=snapshot.take().expect("hot state original");
    if let Err(error)=self.store.commit_async_state_only(&self.plan.contract,&self.image,revision,original,&hot.values){
-    self.last_failure=Some(error.clone());
+    self.last_failure=Some(Box::new(error.clone()));
     if let Some(active)=self.current.as_mut().filter(|active|active.original.is_none()){
      active.failure=Some(error);
     }
@@ -263,7 +263,7 @@ impl Actor{
     match self.store.snapshot_release(&self.plan.contract){
      Ok((revision,original,_))=>snapshot=Some((revision,original)),
      Err(error)=>{
-      self.last_failure=Some(error.clone());
+      self.last_failure=Some(Box::new(error.clone()));
       if let Some(active)=self.current.as_mut().filter(|active|active.original.is_none()){
        active.failure=Some(error);
       }
@@ -344,7 +344,7 @@ impl Actor{
  pub(crate) fn current_deadline(&self)->Option<Instant>{self.current.as_ref().and_then(|active|active.frame.deadline())}
  pub(crate) fn current_options(&self)->Option<owned_async::Options>{self.current.as_ref().map(|active|active.frame.execution_options())}
  pub(crate) fn current_lifetime(&self)->Option<std::sync::Weak<AtomicBool>>{self.current.as_ref().map(|active|active.frame.task_lifetime())}
- pub(crate) fn take_failure(&mut self)->Option<Fault>{self.last_failure.take()}
+ pub(crate) fn take_failure(&mut self)->Option<Fault>{self.last_failure.take().map(|f|*f)}
  pub(crate) fn last_options(&self)->Option<owned_async::Options>{self.last_options.as_deref().cloned()}
  fn remember_options(&mut self,options:&owned_async::Options){
   if let Some(last)=self.last_options.as_deref_mut(){last.clone_from(options);}
@@ -592,12 +592,12 @@ impl Actor{
        self.hot_state.as_mut().unwrap().update(values);
        true
       }else{
-       self.last_failure=Some(invalid("Actor state field count mismatch"));
+       self.last_failure=Some(Box::new(invalid("Actor state field count mismatch")));
        false
       }
      }
      _=>{
-      self.last_failure=Some(invalid("async Actor did not return candidate state"));
+      self.last_failure=Some(Box::new(invalid("async Actor did not return candidate state")));
       false
      }
     };
@@ -626,7 +626,7 @@ impl Actor{
    owned_async::Poll::Failed(error)=>{
     self.collect_unreported_output(&burst.as_ref().unwrap().frame);
     *burst=None;
-    self.last_failure=Some(fault(&error));
+    self.last_failure=Some(Box::new(fault(&error)));
     Ok(Poll::Finished{handler_id,committed:false,has_waiter:false})
    }
   }
@@ -692,7 +692,7 @@ impl Actor{
     Ok(())
    });
    if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}
-   self.last_failure=result.as_ref().err().cloned();
+   self.last_failure=result.as_ref().err().cloned().map(Box::new);
    return Poll::Finished{handler_id:handler,committed:result.is_ok(),has_waiter:false};
   }
   if active.call.reply.is_local(){
@@ -709,7 +709,7 @@ impl Actor{
     self.store.commit_async_local(&self.plan.contract,&self.image,handler,active.revision,active.original.take().expect("active original snapshot"),completed)
    });
    if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}
-   self.last_failure=result.as_ref().err().cloned();
+   self.last_failure=result.as_ref().err().cloned().map(Box::new);
    let has_waiter=!active.call.reply.is_callback();
    let committed=result.is_ok();active.call.reply.send_local(result);
    return Poll::Finished{handler_id:handler,committed,has_waiter};
@@ -728,7 +728,7 @@ impl Actor{
    self.store.commit_async(&self.plan.contract,&self.image,handler,active.revision,active.original.take().expect("active original snapshot"),completed)
   });
   if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}
-  self.last_failure=result.as_ref().err().cloned();
+  self.last_failure=result.as_ref().err().cloned().map(Box::new);
   let committed=result.is_ok();let _=active.call.reply.send(result);
   Poll::Finished{handler_id:handler,committed,has_waiter}
  }
@@ -748,7 +748,7 @@ impl Actor{
    match self.start(queued.call,queued.options,queued.report){
     Ok(mut active)=>{active._reservation=reservation;self.current=Some(Box::new(active));},
     Err((call,fault))=>{
-     self.last_failure=Some(fault.clone());let handler=call.handler_id;
+     self.last_failure=Some(Box::new(fault.clone()));let handler=call.handler_id;
      if let Some((id,journal))=&self.events{if journal.enabled(){
       let turn=crate::service_events::Turn{actor_id:*id,actor_type:self.plan.contract.actor_type_id,handler_id:handler,handler:self.plan.signature(handler).map_or_else(||handler.to_string(),|h|crate::service_events::clipped(&h.name,512)),invocation:0,version:self.image.version,schema:self.image.state_schema,release:self.image.release_id,native:self.plan.handlers.get(&handler).is_some_and(|exe|exe.native_enabled())};
       journal.publish(turn,crate::service_events::Kind::Failure{error:crate::service_events::clipped(&format!("{fault:?}"),4096),phase:"admission",stack:vec![]});
@@ -788,7 +788,7 @@ impl Actor{
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
   else{self.collect_unreported_output(&active.frame);}
-  self.last_failure=Some(fault.clone());active.frame.cancel();let _=active.call.reply.send(Err(fault));true
+  self.last_failure=Some(Box::new(fault.clone()));active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }
   /// Eagerly execute one local `request` inline inside the caller's worker
   /// when this Actor is idle and the target Handler is a single-segment pure
@@ -880,7 +880,7 @@ impl Actor{
        let ret=if has_output{
         if values.is_empty(){
          let err=invalid("async Actor reply missing");
-         self.last_failure=Some(err.clone());
+         self.last_failure=Some(Box::new(err.clone()));
          return Ok(SyncLocalOutcome::Completed(Err(err)));
         }
         Some(values.remove(0))
@@ -891,13 +891,13 @@ impl Actor{
         Ok(SyncLocalOutcome::Completed(Ok(ret)))
        }else{
         let err=invalid("Actor state field count mismatch");
-        self.last_failure=Some(err.clone());
+        self.last_failure=Some(Box::new(err.clone()));
         Ok(SyncLocalOutcome::Completed(Err(err)))
        }
       }
       _=>{
        let err=invalid("async Actor did not return candidate state");
-       self.last_failure=Some(err.clone());
+       self.last_failure=Some(Box::new(err.clone()));
        Ok(SyncLocalOutcome::Completed(Err(err)))
       }
      }
@@ -912,7 +912,7 @@ impl Actor{
      self.collect_unreported_output(&self.cached_burst.as_ref().unwrap().frame);
      self.cached_burst=None;
      let f=fault(&error);
-     self.last_failure=Some(f.clone());
+     self.last_failure=Some(Box::new(f.clone()));
      Ok(SyncLocalOutcome::Completed(Err(f)))
     }
    }

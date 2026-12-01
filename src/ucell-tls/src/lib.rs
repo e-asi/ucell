@@ -128,6 +128,76 @@ pub fn server_config(certificate_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Serve
     Ok(Arc::new(config))
 }
 
+/// Builds a mutual-TLS (mTLS) server configuration requiring client certificates
+/// signed by one of the CA anchors in `client_ca_pem`.
+pub fn server_config_mtls(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, String> {
+    if certificate_pem.is_empty() || key_pem.is_empty() || client_ca_pem.is_empty() {
+        return Err("mTLS requires server certificate, private key, and client CA PEM".into());
+    }
+    let certificates = pem_certificates(certificate_pem)?;
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|error| format!("invalid TLS private key PEM: {error}"))?
+        .ok_or_else(|| "TLS key PEM contains no PRIVATE KEY block".to_owned())?;
+    let mut client_roots = RootCertStore::empty();
+    for ca in pem_certificates(client_ca_pem)? {
+        client_roots
+            .add(ca)
+            .map_err(|error| format!("unusable client CA certificate: {error}"))?;
+    }
+    if client_roots.is_empty() {
+        return Err("mTLS client CA store is empty".into());
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider(),
+    )
+    .build()
+    .map_err(|error| format!("mTLS client verifier build failed: {error}"))?;
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certificates, key)
+        .map_err(|error| format!("TLS certificate and key do not match: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+/// Builds a mutual-TLS (mTLS) client configuration trusting `ca_pem` and presenting
+/// `client_cert_pem` / `client_key_pem` during handshake.
+pub fn client_config_mtls(
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> Result<Arc<ClientConfig>, String> {
+    if ca_pem.is_empty() || client_cert_pem.is_empty() || client_key_pem.is_empty() {
+        return Err("mTLS client requires CA PEM, client certificate, and client private key".into());
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in pem_certificates(ca_pem)? {
+        roots
+            .add(certificate)
+            .map_err(|error| format!("unusable CA certificate: {error}"))?;
+    }
+    if roots.is_empty() {
+        return Err("no trust anchors available: the TLS client cannot verify any server".into());
+    }
+    let client_certs = pem_certificates(client_cert_pem)?;
+    let client_key = rustls_pemfile::private_key(&mut &client_key_pem[..])
+        .map_err(|error| format!("invalid client private key PEM: {error}"))?
+        .ok_or_else(|| "client key PEM contains no PRIVATE KEY block".to_owned())?;
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|error| format!("client certificate and key do not match: {error}"))?;
+    Ok(Arc::new(config))
+}
+
 /// Wraps an accepted non-blocking stream. The handshake happens lazily on the
 /// first read or write, driven by the caller's ordinary readiness loop.
 pub fn accept<S: Read + Write>(config: &Arc<ServerConfig>, stream: S) -> Result<TlsStream<S>, String> {
@@ -220,5 +290,20 @@ mod tests {
         assert!(server_name("").is_err());
         assert!(server_name("bad name.test").is_err());
         assert!(server_name("https://example.test").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mtls_validation_tests {
+    use super::*;
+
+    #[test]
+    fn mtls_builders_reject_empty_inputs() {
+        assert!(server_config_mtls(b"", b"k", b"ca").is_err());
+        assert!(server_config_mtls(b"c", b"", b"ca").is_err());
+        assert!(server_config_mtls(b"c", b"k", b"").is_err());
+        assert!(client_config_mtls(b"", b"c", b"k").is_err());
+        assert!(client_config_mtls(b"ca", b"", b"k").is_err());
+        assert!(client_config_mtls(b"ca", b"c", b"").is_err());
     }
 }
