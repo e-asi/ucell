@@ -1,0 +1,25 @@
+//! Language-review regression cases for VM/JIT execution.
+
+struct ReviewLeaf { value: i64 }
+struct ReviewMiddle { child: Option<ReviewLeaf> }
+struct ReviewRoot { middle: Option<ReviewMiddle> }
+
+review_value(root: ReviewRoot): i64 ->
+    root.middle?.child?.value ?? 99.
+
+test_nested_optional_chain(): bool ->
+    review_value(ReviewRoot { middle: None }) == 99
+    andalso review_value(ReviewRoot { middle: Some(ReviewMiddle { child: None }) }) == 99
+    andalso review_value(ReviewRoot { middle: Some(ReviewMiddle { child: Some(ReviewLeaf { value: 42 }) }) }) == 42.
+
+review_echo(value: String): String -> value.
+
+test_interpolation_lexical_regions(): bool ->
+    text = "prefix ${review_echo(/* } */ "ok")} suffix",
+    str:eq(text, "prefix ok suffix").
+
+review_choose<T>(true: bool, value: T): T where T: Integer -> value;
+review_choose(false: bool, value: T): T -> value.
+
+test_generic_clause_constraints(): bool ->
+    review_choose(true, 42) == 42 andalso review_choose(false, 7) == 7.
