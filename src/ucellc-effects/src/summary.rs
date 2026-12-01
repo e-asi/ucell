@@ -2,7 +2,8 @@
 //! Unknown/indirect calls are not assumed pure. The call-graph worklist adds
 //! each effect bit at most once per function, including recursive SCCs.
 use std::collections::{HashMap,HashSet,VecDeque};
-use ucellc_parser::{ComprehensionOutput,Expr,Item,Pattern,Program,Qualifier,Statement};
+use ucellc_parser::{ComprehensionOutput,Expr,Item,Pattern,Program,Qualifier,Statement,TypeDecl};
+use ucellc_parser::runtime_primitives::{self,SourceEffect};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct Effects(u16);
@@ -93,9 +94,7 @@ impl Local{
                 self.expr(left);self.expr(right);
             }
             Expr::Call{callee,arguments}=>{
-                let mut target=callee.as_ref();
-                while let Expr::Group(inner)|Expr::Typed{expression:inner,..}=target{target=inner;}
-                if let Expr::Variable(name)=target{self.calls.insert(name.clone());}
+                if let Some(name)=runtime_primitives::direct_callee(callee){self.calls.insert(name.to_owned());}
                 else{self.expr(callee);self.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));}
                 for arg in arguments{self.expr(arg);}
             }
@@ -145,19 +144,11 @@ fn builtin(name:&str)->Effects{
         "Some"|"None"|"Ok"|"Err"=>Effects::ALLOCATE,
         "len"|"str_len"|"str_eq"|"vec_capacity"|"map_has"|"assert"=>Effects::MAY_FAIL,
         "print"|"print_i64"|"print_u64"|"print_bool"=>Effects::IO.union(Effects::MAY_FAIL),
-        "call"|"receive"|"receive_call"|"select"|"wait_any"|"down"|"remote_down"|"node_down"|
-        "child_ready"|"receive_exit"|"receive_remote_exit"|"remote_request"|
-        "std::time::sleep_ms"|"std::process::wait_shutdown"=>
-            Effects::SUSPEND.union(Effects::IO).union(Effects::MAY_FAIL),
-        "spawn"|"stop"|"cancel_request"|"remote_spawn"|"remote_spawn_start"|
-        "remote_group_members"|"remote_group_join"|"remote_group_leave"=>
-            Effects::SUSPEND.union(Effects::WRITE).union(Effects::IO).union(Effects::MAY_FAIL),
-        "send"|"request"=>
-            Effects::WRITE.union(Effects::IO).union(Effects::MAY_FAIL),
-        n if n.starts_with("std::fs::")||n.starts_with("std::net::")||
-            n.starts_with("std::http2::")||n.starts_with("std::http3::")||
-            n.starts_with("std::ws::")=>
-            Effects::SUSPEND.union(Effects::IO).union(Effects::MAY_FAIL),
+        n if runtime_primitives::source_effect(n).is_some()=>match runtime_primitives::source_effect(n).unwrap(){
+            SourceEffect::ActorSubmission=>Effects::WRITE.union(Effects::IO).union(Effects::MAY_FAIL),
+            SourceEffect::Managed=>Effects::SUSPEND.union(Effects::WRITE).union(Effects::IO).union(Effects::MAY_FAIL),
+            SourceEffect::Disabled=>Effects::UNKNOWN.union(Effects::MAY_FAIL),
+        },
         "clone"|"str_concat"|"str_slice"|"str_clone"|"vec_clone"|"vec_from"|
         "vec_new"|"vec_with_capacity"|"map_new"|"binary_new"|"binary_concat"|"binary_slice"=>
             Effects::ALLOCATE.union(Effects::MAY_FAIL),
@@ -166,7 +157,7 @@ fn builtin(name:&str)->Effects{
         "map_clear"|"binary_push"|"binary_extend"|"binary_clear"|"str_push"|
         "str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"=>
             Effects::WRITE.union(Effects::ALLOCATE).union(Effects::MAY_FAIL),
-        n if ucellc_parser::value_builtins::signature(n).is_some()=>
+        n if ucellc_parser::value_builtins::ValueBuiltin::from_name(n).is_some()=>
             Effects::ALLOCATE.union(Effects::MAY_FAIL),
         _=>Effects::UNKNOWN.union(Effects::MAY_FAIL),
     }
@@ -175,41 +166,53 @@ fn builtin(name:&str)->Effects{
 /// Build summaries after source parsing/linked name resolution. Only direct
 /// top-level functions form graph edges. A locally bound callable or
 /// unresolved target is conservative UNKNOWN, not a proof of purity.
+pub(super) fn constructors(program:&Program)->HashSet<String>{
+    program.types.iter().filter_map(|decl|match decl{TypeDecl::Enum(e)=>Some(e),_=>None})
+        .flat_map(|e|e.variants.iter().map(move |v|format!("{}::{}",e.name,v.name))).collect()
+}
+fn call_effect(name:&str,constructors:&HashSet<String>)->Effects{
+    if constructors.contains(name){Effects::ALLOCATE.union(Effects::MAY_FAIL)}else{builtin(name)}
+}
 pub fn summarize(program:&Program)->Result<HashMap<String,Effects>,String>{
     ucellc_parser::ast_budget::validate_program(program).map_err(|e|e.message)?;
-    Ok(summarize_checked(program))
+    Ok(summarize_checked(program,&constructors(program)))
 }
-pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
-    let functions=program.items.iter().filter_map(|item|match item{
-        Item::Function(f)=>Some(f),_=>None,
-    }).collect::<Vec<_>>();
-    let mut by_name:HashMap<&str,Vec<usize>>=HashMap::new();
-    let mut ambiguous=HashSet::new();
-    for (i,&f) in functions.iter().enumerate(){
-        let entry=by_name.entry(f.name.as_str()).or_default();
-        if !entry.is_empty(){ambiguous.insert(f.name.as_str());}
-        entry.push(i);
-    }
-    let mut effects=vec![Effects::default();functions.len()];
-    let mut callers=vec![Vec::new();functions.len()];
-    let mut outdegree=vec![0usize;functions.len()];
-    for (i,f) in functions.iter().enumerate(){
+pub(super) fn summarize_checked(program:&Program,constructors:&HashSet<String>)->HashMap<String,Effects>{
+    // A name has one graph node, even for ambiguous/invalid declarations.
+    // Union all declarations before constructing reverse edges, avoiding a
+    // quadratic callers × ambiguous targets expansion.
+    let functions=program.items.iter().filter_map(|item|match item{Item::Function(f)=>Some(f),_=>None});
+    let mut index:HashMap<&str,usize>=HashMap::new();
+    let mut names=Vec::new();
+    let mut local_effects:Vec<Effects>=Vec::new();
+    let mut outgoing:Vec<HashSet<String>>=Vec::new();
+    for f in functions{
         let mut local=Local::default();
         for param in &f.params{local.bind(&param.name);}
         local.body(&f.body);
         if f.is_async{local.effects.add(Effects::SUSPEND);}
-        for call in &local.calls{
-            if local.bindings.contains(call){
+        let i=if let Some(&i)=index.get(f.name.as_str()){
+            local.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));i
+        }else{
+            let i=names.len();index.insert(f.name.as_str(),i);names.push(f.name.as_str());
+            local_effects.push(Effects::default());outgoing.push(HashSet::new());i
+        };
+        for call in local.calls{
+            if local.bindings.contains(&call){
                 local.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));
-            }else if let Some(targets)=by_name.get(call.as_str()){
-                if targets.len()>1{local.effects.add(Effects::UNKNOWN.union(Effects::MAY_FAIL));}
-                for &target in targets{
-                    callers[target].push(i);
-                    outdegree[i]+=1;
-                }
-            }else{local.effects.add(builtin(call));}
+            }else{outgoing[i].insert(call);}
         }
-        effects[i]=local.effects;
+        local_effects[i].add(local.effects);
+    }
+    let mut effects=local_effects;
+    let mut callers=vec![Vec::new();names.len()];
+    let mut outdegree=vec![0usize;names.len()];
+    for (i,calls) in outgoing.into_iter().enumerate(){
+        for call in calls{
+            if let Some(&target)=index.get(call.as_str()){
+                callers[target].push(i);outdegree[i]+=1;
+            }else{effects[i].add(call_effect(&call,constructors));}
+        }
     }
     // Remove acyclic leaves. Remaining nodes can reach a recursive SCC
     // and therefore cannot prove termination, even without a while loop.
@@ -223,8 +226,8 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
     for (i,n) in outdegree.into_iter().enumerate(){
         if n!=0{effects[i].add(Effects::MAY_DIVERGE);}
     }
-    let mut work=(0..functions.len()).collect::<VecDeque<_>>();
-    let mut queued=vec![true;functions.len()];
+    let mut work=(0..names.len()).collect::<VecDeque<_>>();
+    let mut queued=vec![true;names.len()];
     while let Some(callee)=work.pop_front(){
         queued[callee]=false;
         let callee_effect=effects[callee];
@@ -236,21 +239,16 @@ pub(super) fn summarize_checked(program:&Program)->HashMap<String,Effects>{
             }
         }
     }
-    let mut out:HashMap<String,Effects>=HashMap::new();
-    for (f,mut effect) in functions.iter().zip(effects){
-        if ambiguous.contains(f.name.as_str()){effect.add(Effects::UNKNOWN);}
-        out.entry(f.name.clone()).and_modify(|existing|existing.add(effect)).or_insert(effect);
-    }
-    out
+    names.into_iter().zip(effects).map(|(name,effect)|(name.to_owned(),effect)).collect()
 }
 
-pub(super) fn expression_effects(expr:&Expr,params:&[ucellc_parser::Parameter],summaries:&HashMap<String,Effects>)->Effects{
+pub(super) fn expression_effects(expr:&Expr,params:&[ucellc_parser::Parameter],summaries:&HashMap<String,Effects>,constructors:&HashSet<String>)->Effects{
     let mut local=Local::default();
     for param in params{local.bind(&param.name);}
     local.expr(expr);
     for call in &local.calls{
         let effect=if local.bindings.contains(call){Effects::UNKNOWN.union(Effects::MAY_FAIL)}
-        else{summaries.get(call).copied().unwrap_or_else(||builtin(call))};
+        else{summaries.get(call).copied().unwrap_or_else(||call_effect(call,constructors))};
         local.effects.add(effect);
     }
     local.effects

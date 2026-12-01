@@ -119,7 +119,7 @@ fn inspect_fn(function:&Function,diags:&mut Vec<Diagnostic>,owned_async_vm:bool)
  }else{Context::Sync};
  inspect_body(&function.body,context,diags);
 }
-fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries:Option<&std::collections::HashMap<String,summary::Effects>>){
+fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries:Option<&std::collections::HashMap<String,summary::Effects>>,constructors:&std::collections::HashSet<String>){
  // Construction is synchronous; initializer expressions must not hide
  // an explicit suspension in nested aggregates or comprehensions.
  for field in &actor.state{
@@ -128,8 +128,13 @@ fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries
   inspect_expr(&field.initial,Context::Sync,diags);
   if !diags[before..].iter().any(|d|d.code=="AwaitOutsideAsync"){
    if let Some(summaries)=summaries{
-    if summary::expression_effects(&field.initial,&actor.params,summaries).contains(summary::Effects::SUSPEND){
+    let effects=summary::expression_effects(&field.initial,&actor.params,summaries,constructors);
+    if effects.contains(summary::Effects::SUSPEND){
      diags.push(diag("InitializerMaySuspend","Actor state initializer calls a potentially suspending function"));
+    }else if effects.contains(summary::Effects::UNKNOWN){
+     diags.push(diag("InitializerUnknownEffect","Actor state initializer calls an unresolved or indirectly dispatched function"));
+    }else if effects.contains(summary::Effects::IO){
+     diags.push(diag("InitializerRuntimeEffect","Actor state initializer cannot perform runtime I/O or submit Actor operations"));
     }
    }
   }
@@ -150,12 +155,13 @@ fn check_profile(program:&Program,actor_vm:bool,owned_async_vm:bool)->Vec<Diagno
   return vec![diag("EffectAnalysisBudget",error.message)];
  }
  let mut diagnostics=Vec::new();
- let summaries=program.items.iter().any(|item|matches!(item,Item::Actor(actor) if !actor.state.is_empty())).then(||summary::summarize_checked(program));
+ let constructors=summary::constructors(program);
+ let summaries=program.items.iter().any(|item|matches!(item,Item::Actor(actor) if !actor.state.is_empty())).then(||summary::summarize_checked(program,&constructors));
  for item in &program.items{
   if diagnostics.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
   match item{
    Item::Function(function)=>inspect_fn(function,&mut diagnostics,owned_async_vm),
-   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm,summaries.as_ref()),
+   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm,summaries.as_ref(),&constructors),
   }
  }
  // Trait defaults and inherent/trait implementations are executable
@@ -168,7 +174,12 @@ fn check_profile(program:&Program,actor_vm:bool,owned_async_vm:bool)->Vec<Diagno
  for declaration in &program.impls{
   for method in &declaration.methods{inspect_fn(method,&mut diagnostics,owned_async_vm);}
  }
- diagnostics.truncate(MAX_EFFECT_DIAGNOSTICS);
+ // A consumer may filter profile-specific errors. An exhausted scan
+ // must retain a fail-closed diagnostic even when those errors disappear.
+ if diagnostics.len()>=MAX_EFFECT_DIAGNOSTICS{
+  diagnostics.truncate(MAX_EFFECT_DIAGNOSTICS-1);
+  diagnostics.push(diag("EffectAnalysisBudget","effect diagnostics exhausted; analysis is incomplete"));
+ }
  diagnostics
 }
 #[cfg(test)]
@@ -239,6 +250,17 @@ mod tests{
   assert!(check(&parse(paren).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
   let stdlib="actor A { state { n: i64 = std::fs::size(\"x\") } Ping(): i64 -> state.n. }";
   assert!(check(&parse(stdlib).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
+ }
+ #[test]
+ fn initializer_uses_shared_runtime_registry_and_denies_unknown_effects(){
+  for expression in ["std::table::get(1, <<1>>)", "std::atomic::load_i64(1)", "try_request(worker, Worker::Get())", "(std::fs::size)(\"x\")"]{
+   let source=format!("actor A {{ state {{ n: i64 = {expression} }} Ping(): i64 -> state.n. }}");
+   assert!(check(&parse(&source).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"),"{source}");
+  }
+  let source="actor A { state { n: i64 = unknown() } Ping(): i64 -> state.n. }";
+  assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="InitializerUnknownEffect"));
+  let source="enum Status { Idle, Ready(i64) } actor A { state { n: Status = Status::Ready(1) } Ping(): Status -> state.n. }";
+  assert!(!check(&parse(source).unwrap()).iter().any(|d|d.code.starts_with("Initializer")));
  }
  #[test]
  fn ambiguous_function_summaries_union_all_definitions(){

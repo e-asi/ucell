@@ -160,6 +160,12 @@ impl Rewrite{
  fn expr(&self,expr:&Expr)->Result<Expr>{self.expr_with_env(expr,&BTreeMap::new())}
  fn expr_with_env(&self,expr:&Expr,env:&BTreeMap<String,String>)->Result<Expr>{
   if let Expr::Call{callee,arguments}=expr{
+   if let Some(name)=ucellc_parser::runtime_primitives::direct_callee(callee){
+    if !matches!(callee.as_ref(),Expr::Variable(_))&&(name=="receive_call"||operation(name).is_some()){
+     let direct=Expr::Call{callee:Box::new(Expr::Variable(name.to_owned())),arguments:arguments.clone()};
+     return self.expr_with_env(&direct,env);
+    }
+   }
    if matches!(callee.as_ref(),Expr::Variable(name) if name=="receive_call"){
     let mut rec_args=arguments.clone();
     if rec_args.len()==2{rec_args.push(Expr::UnsignedInteger(86400000));}
@@ -760,7 +766,7 @@ fn uses_calls(program:&Program,predicate:&impl Fn(&str,&[Expr])->bool)->bool{
   match expr{
    Expr::Case{scrutinee,arms}=>visit(scrutinee)||arms.iter().any(|arm|body(&arm.body,predicate)),
    Expr::Typed{expression,..}=>visit(expression),
-   Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(name) if predicate(name,arguments))||visit(callee)||arguments.iter().any(visit),
+   Expr::Call{callee,arguments}=>ucellc_parser::runtime_primitives::direct_callee(callee).is_some_and(|name|predicate(name,arguments))||visit(callee)||arguments.iter().any(visit),
    Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>visit(operand),
    Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>visit(left)||visit(right),
    Expr::Record{fields,..}=>fields.iter().any(|(_,value)|visit(value)),Expr::Array(values)=>values.iter().any(visit),

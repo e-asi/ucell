@@ -11,8 +11,12 @@ fn expression(value:&Expr,waiting:bool,functions:&HashSet<String>)->Expr{
   Expr::Case{scrutinee,arms}=>Expr::Case{scrutinee:Box::new(expression(scrutinee,false,functions)),
    arms:arms.iter().map(|arm|MatchArm{pattern:arm.pattern.clone(),body:body(&arm.body,functions)}).collect()},
   Expr::Call{callee,arguments}=>{
-   let call=Expr::Call{callee:callee.clone(),arguments:arguments.iter().map(|value|expression(value,false,functions)).collect()};
-   if !waiting&&matches!(callee.as_ref(),Expr::Variable(name) if functions.contains(name)||ucellc_async_mir::builtins::is_builtin(name)){
+   let direct=ucellc_parser::runtime_primitives::direct_callee(callee)
+    .filter(|name|functions.contains(*name)||ucellc_async_mir::builtins::is_builtin(name));
+   let target=if let Some(name)=direct{Box::new(Expr::Variable(name.to_owned()))}
+    else{Box::new(expression(callee,false,functions))};
+   let call=Expr::Call{callee:target,arguments:arguments.iter().map(|value|expression(value,false,functions)).collect()};
+   if !waiting&&direct.is_some(){
     Expr::Unary{operator:"await".into(),operand:Box::new(call)}
    }else{call}
   }

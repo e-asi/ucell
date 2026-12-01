@@ -63,7 +63,7 @@ pub fn lower_programs(program:&Program,actor_name:&str,version:u32,external:&[&s
 type HandlerSources=BTreeMap<u32,(Program,String)>;
 fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,HandlerSources)>{
  let effects=ucellc_effects::check(program).into_iter()
-  .filter(|error|matches!(error.code,"AwaitOutsideAsync"|"EffectAnalysisBudget"|"InitializerMaySuspend"))
+  .filter(|error|matches!(error.code,"AwaitOutsideAsync"|"EffectAnalysisBudget"|"InitializerMaySuspend"|"InitializerUnknownEffect"|"InitializerRuntimeEffect"))
   .map(|error|error.message).collect::<Vec<_>>();
  if !effects.is_empty(){return Err(CodegenError(effects.join("\n")));}
  let contract=ActorTypeContract::compile_async_vm(program,actor_name,version)?;
