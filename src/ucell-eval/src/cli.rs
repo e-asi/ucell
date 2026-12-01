@@ -23,6 +23,8 @@ mod upgrade_cli;
 mod doc_cli;
 #[path="test_cli.rs"]
 mod test_cli;
+#[path="fmt_cli.rs"]
+mod fmt_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
   ucell new NAME
@@ -33,6 +35,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable
   ucell upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   ucell doc [DIR] [--out OUT_DIR] [--json]   generate Markdown API docs from //! & /// comments
+  ucell fmt FILE.cer|- [--check]           lossless whitespace formatting
   ucell test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
   ucell run FILE.cer|FILE.ucp [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   ucell run - [--json]
@@ -99,7 +102,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"upgrade"|"doc"|"test")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"upgrade"|"doc"|"test"|"fmt")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
@@ -363,6 +366,7 @@ pub fn run(args:&[String])->i32{
   if cmd=="upgrade"{return upgrade_cli::run(&args[1..]);}
   if cmd=="doc"{return doc_cli::run(&args[1..]);}
   if cmd=="test"{return test_cli::run(&args[1..]);}
+  if cmd=="fmt"{return fmt_cli::run(&args[1..]);}
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
  }
  if args.len()==2&&args[1]=="--help"{println!("{USAGE}");return 0;}
