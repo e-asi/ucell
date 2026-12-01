@@ -25,7 +25,10 @@ pub struct LexError { pub span:Range<usize>, pub message:String }
 
 fn ident_start(c:char)->bool{c=='_'||c.is_alphabetic()}
 fn ident_next(c:char)->bool{ident_start(c)||c.is_numeric()}
-fn next_char(s:&str,position:usize)->Option<char>{s.get(position..)?.chars().next()}
+fn next_char(s:&str,position:usize)->Option<char>{
+ let byte=*s.as_bytes().get(position)?;
+ if byte.is_ascii(){Some(char::from(byte))}else{s.get(position..)?.chars().next()}
+}
 
 pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char, &'static str> {
     const HEX_ERROR: &str = "expected exactly two hex digits after \\x";
@@ -142,7 +145,9 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
      while bytes.get(pos).is_some_and(|byte|byte.is_ascii_alphanumeric()||*byte==b'_'){pos+=1;}
      let valid=|part:&str|!part.is_empty()&&!part.starts_with('_')&&!part.ends_with('_')&&!part.contains("__");
      if end==pos&&valid(whole)&&fraction.is_none_or(valid)&&exponent.is_none_or(valid){
-      tokens.push(Token{kind:Kind::Float(input[start..end].replace('_',"")),span:start..end});
+      let raw=&input[start..end];
+       let value=if raw.as_bytes().contains(&b'_'){raw.replace('_',"")}else{raw.to_owned()};
+       tokens.push(Token{kind:Kind::Float(value),span:start..end});
      }else{errors.push(LexError{span:start..pos,message:"invalid float literal or digit separator".into()});}
      continue;
     }
@@ -164,8 +169,12 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
     });
     continue;
    }
-   let digits=literal.replace('_',"");
-   match u128::from_str_radix(&digits,radix){
+   let clean;
+    let digits=if literal.as_bytes().contains(&b'_'){
+     clean=literal.replace('_',"");
+     clean.as_str()
+    }else{literal};
+    match u128::from_str_radix(digits,radix){
     Ok(value) if value<=i64::MAX as u128=>Kind::Integer(value as i64),
     Ok(value) if value<=u64::MAX as u128=>Kind::UnsignedInteger(value as u64),
     Ok(value)=>Kind::WideInteger(value),
@@ -218,7 +227,13 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
    }else{Kind::String(value)}
   }else{
    let mut symbol=None;
-   for op in ["=:=","=/=","..=","->","<-",":=","<<",">>","=>","==","!=","<=",">=","||","|>","+=","-=","*=","/=","%=","::","..","??","?="]{
+   let candidates:&'static [&'static str]=match c{
+     '='=>&["=:=","=/=","=>","=="],'.'=>&["..=",".."],'-'=>&["->","-="],
+     '<'=>&["<-","<<","<="],'>'=>&[">>",">="],':'=>&[":=","::"],
+     '!'=>&["!="],'|'=>&["||","|>"],'+'=>&["+="],'*'=>&["*="],
+     '/'=>&["/="],'%'=>&["%="],'?'=>&["??","?="],_=>&[],
+    };
+    for &op in candidates{
     if op=="?="&&input[start..].starts_with("?=="){continue;}
     if input[start..].starts_with(op){symbol=Some(op);pos+=op.len();break;}
    }

@@ -2165,6 +2165,35 @@ impl<'program> Lower<'program>{
  /// visible before the loop. All ordinary and explicit continue edges
  /// feed that Phi; normal condition-false and break edges merge at the
  /// after-loop block. Each edge uses its own actual CFG predecessor.
+ fn loop_scalar_writes(condition:Option<&Expr>,body:&[Statement])->Option<HashSet<String>>{
+  fn expr(e:&Expr)->bool{
+   match e{
+    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Boolean(_)|Expr::Float(_)|Expr::Char(_)|Expr::Atom(_)|Expr::String(_)|Expr::Variable(_)=>true,
+    Expr::Group(v)=>expr(v),
+    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"bnot")&&expr(operand),
+    Expr::Binary{operator,left,right}=>matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"|"bsl"|"bsr")&&expr(left)&&expr(right),
+    _=>false,
+   }
+  }
+  fn stmts(body:&[Statement],writes:&mut HashSet<String>)->bool{
+   body.iter().all(|s|match s{
+    Statement::Expr(Expr::Binary{operator,left,right}) if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")=>{
+     if let Expr::Variable(name)=left.as_ref(){
+      writes.insert(name.clone());expr(right)
+     }else{false}
+    }
+    Statement::Let{name,value,..}=>{writes.insert(name.clone());expr(value)}
+    Statement::Expr(e)=>expr(e),
+    Statement::Return(e)=>e.as_ref().is_none_or(expr),
+    Statement::Block(b)=>stmts(b,writes),
+    Statement::If{condition,then_body,else_body}=>expr(condition)&&stmts(then_body,writes)&&stmts(else_body,writes),
+    Statement::Break|Statement::Continue=>true,
+    _=>false,
+   })
+  }
+  let mut writes=HashSet::new();
+  if condition.is_none_or(expr)&&stmts(body,&mut writes){Some(writes)}else{None}
+ }
  fn while_statement(&mut self,condition:&Expr,body:&[Statement])->Result<()>{
   let preheader=self.current;
   let outer=self.locals.clone();
@@ -2174,8 +2203,10 @@ impl<'program> Lower<'program>{
   let mut names=outer.keys().cloned().collect::<Vec<_>>();
   names.sort();
   let mut header_phis=Vec::new();
+  let writes=Self::loop_scalar_writes(Some(condition),body);
   for name in &names{
    let prior=outer[name];
+   if self.kind(prior)?.is_copy_value()&&writes.as_ref().is_some_and(|set|!set.contains(name)){continue;}
    let dest=self.reg(self.kind(prior)?.clone());
    self.op(Op::Phi{dest,sources:vec![(preheader,prior)]});
    self.locals.insert(name.clone(),dest);
@@ -2221,8 +2252,8 @@ impl<'program> Lower<'program>{
     (*edge,*locals.get(&name).expect("loop exit contains outer local"))
    }).collect::<Vec<_>>();
    let first=sources[0].1;
-   let dest=if sources.len()==1{
-    first
+   let dest=if sources.iter().all(|(_,reg)|*reg==first){
+     first
    }else{
     let kind=self.kind(first)?.clone();
     if sources.iter().any(|(_,r)|self.kind(*r).ok()!=Some(&kind)){
@@ -2244,12 +2275,13 @@ impl<'program> Lower<'program>{
   // 3) `body` neither mutates the iterable variable nor declares/shadows/references generator bindings.
   fn is_pure_local_expr(expr:&Expr,allowed:&[&str])->bool{
    match expr{
-    Expr::Integer(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Char(_)|Expr::Atom(_)=>true,
+    Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)|Expr::Char(_)=>true,
     Expr::Variable(v)=>allowed.contains(&v.as_str()),
     Expr::Group(inner)=>is_pure_local_expr(inner,allowed),
-    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"~")&&is_pure_local_expr(operand,allowed),
+    // Checked negation/arithmetic can trap even without side effects.
+     Expr::Unary{operator,operand}=>matches!(operator.as_str(),"!"|"bnot")&&is_pure_local_expr(operand,allowed),
     Expr::Binary{operator,left,right}=>{
-     matches!(operator.as_str(),"+"|"-"|"*"|"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"&"|"|"|"^")
+     matches!(operator.as_str(),"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor")
       &&is_pure_local_expr(left,allowed)&&is_pure_local_expr(right,allowed)
     }
     _=>false,
@@ -2260,7 +2292,8 @@ impl<'program> Lower<'program>{
     Expr::Variable(v)=>vars.contains(&v.as_str()),
     Expr::Group(e)|Expr::Unary{operand:e,..}|Expr::Field{base:e,..}=>expr_touches_any(e,vars),
     Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>expr_touches_any(left,vars)||expr_touches_any(right,vars),
-    Expr::Call{arguments,..}=>arguments.iter().any(|a|expr_touches_any(a,vars)),
+    Expr::Call{callee,arguments}=>expr_touches_any(callee,vars)||arguments.iter().any(|a|expr_touches_any(a,vars)),
+     Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Boolean(_)|Expr::Float(_)|Expr::Char(_)|Expr::String(_)|Expr::Atom(_)=>false,
     Expr::Case{scrutinee,arms}=>expr_touches_any(scrutinee,vars)||arms.iter().any(|a|body_touches_any(&a.body,vars)),
     _=>true, // conservative for complex/nested expressions
    }
@@ -2306,14 +2339,34 @@ impl<'program> Lower<'program>{
   if generators!=1 || !is_pure_local_expr(elem,&gen_vars){return false;}
   !body_touches_any(body,&forbidden_in_body)
  }
+ // Fusion must not change owned-element cloning or snapshot lifetimes.
+ fn fusion_copy_values(&self,elem:&Expr,qualifiers:&[Qualifier])->Result<bool>{
+  let scope=self.comprehension_scope(qualifiers)?;
+  if !scope.infer(elem)?.is_copy_value(){return Ok(false);}
+  for q in qualifiers{
+   match q{
+    Qualifier::Generate{iterable,..}=>{
+     let kind=self.infer(iterable)?;
+     if !kind.sequence_element().map_err(|e|Error(e.0))?.is_copy_value(){return Ok(false);}
+    }
+    Qualifier::MapGenerate{iterable,..}=>{
+     let kind=self.infer(iterable)?;
+     let (k,v)=kind.map_parts().map_err(|e|Error(e.0))?;
+     if !k.is_copy_value()||!v.is_copy_value(){return Ok(false);}
+    }
+    Qualifier::BinaryGenerate{..}|Qualifier::Filter(_)=>{}
+   }
+  }
+  Ok(true)
+ }
  fn for_statement(&mut self,name:&str,iterable:&Expr,body:&[Statement],fresh_output:Option<&str>)->Result<()>{
   if self.recoverable&&!self.actor_vm{return fail("for traversal is not supported in native Actor handlers");}
   if name!="_"&&self.locals.contains_key(name){return fail("for binding shadows an existing local");}
   if fresh_output.is_none(){
    if let Expr::Comprehension{output:ComprehensionOutput::List(elem),qualifiers}=iterable{
-    if Self::can_fuse_for_comprehension(name,elem,qualifiers,body){
-     self.comprehension_scope(qualifiers)?;
-     let prefix=format!("\0fuse_for_{}",self.kinds.len());
+    if Self::can_fuse_for_comprehension(name,elem,qualifiers,body)
+      && self.fusion_copy_values(elem,qualifiers)?{
+      let prefix=format!("\0fuse_for_{}",self.kinds.len());
      let mut inner=Vec::with_capacity(body.len()+1);
      if name!="_"{
       inner.push(Statement::Let{name:name.to_owned(),ty:None,value:elem.as_ref().clone()});
@@ -2341,8 +2394,11 @@ impl<'program> Lower<'program>{
   let mut names=outer.keys().cloned().collect::<Vec<_>>();names.sort();
   let header=self.block();self.exit(Exit::Jump(header))?;self.current=header;
   let mut header_phis=Vec::new();
+  let writes=Self::loop_scalar_writes(None,body);
   for name in &names{
-   let prior=outer[name];let dest=self.reg(self.kind(prior)?.clone());
+   let prior=outer[name];
+   if self.kind(prior)?.is_copy_value()&&writes.as_ref().is_some_and(|set|!set.contains(name)){continue;}
+   let dest=self.reg(self.kind(prior)?.clone());
    self.op(Op::Phi{dest,sources:vec![(preheader,prior)]});
    self.locals.insert(name.clone(),dest);header_phis.push((name.clone(),dest));
   }

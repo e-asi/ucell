@@ -1151,7 +1151,7 @@ impl Context<'_>{
      self.diagnostics.push(err("UnknownFunction",format!("unknown function: {name}")));
      return Ty::Other("<error>".into());
     };
-    let params=params.clone();let result=return_ty.clone();
+    let result=return_ty;
     if params.len()!=arguments.len(){self.diagnostics.push(err("ArgumentCount",format!("{name} expects {} arguments",params.len())));}
     for (index,arg) in arguments.iter().enumerate(){
      // Tagged constructors inside calls must inherit the formal

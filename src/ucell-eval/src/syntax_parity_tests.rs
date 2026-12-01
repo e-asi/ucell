@@ -218,7 +218,7 @@ fn main(): i64 ->
     count = len([x * 2 || x <- items, x % 2 == 0]),
     print_u64(count),
     total: i64 = 0,
-    for v in [x * 10 || x <- items, x > 3] {
+    for v in [x || x <- items, x > 3] {
         total = total + v
     },
     total.
@@ -237,9 +237,9 @@ fn main(): i64 ->
         "len([..]) and for v in [..] must fuse without emitting VecNew/VecPush"
     );
 
-    // count = 3 (2,4,6) printed to stdout, total = 40 + 50 + 60 = 150
+    // count = 3 (2,4,6) printed to stdout, total = 4 + 5 + 6 = 15
     let (interp, bytecode, jit) = run_sync_engines(source);
-    assert_eq!(interp.reply, Some(V::I64(150)));
+    assert_eq!(interp.reply, Some(V::I64(15)));
     assert_eq!(interp.output, b"3");
     assert_eq!(bytecode.reply, interp.reply);
     assert_eq!(bytecode.output, interp.output);
@@ -670,4 +670,86 @@ fn main() -> i64 {
     assert_eq!(i.reply, Some(expected.clone()));
     assert_eq!(b.reply, Some(expected.clone()));
     assert_eq!(j.reply, Some(expected));
+}
+
+
+// Regression: concrete formals and fields retain literal typing when reordered.
+#[test]
+fn syn_contextual_named_and_record_update() {
+    let source = r#"
+struct Config { port: u16, mode: u8 }
+fn configure(port: u16, mode: u8) -> u16 { return port; }
+fn main() -> i64 {
+    c = Config { port: 42, mode: 1 };
+    d = Config { mode: 2, ..c };
+    v = configure(mode: d.mode, port: 8080);
+    return (v as? i64) ?? -1;
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j] { assert_eq!(outcome.reply,Some(V::I64(8080))); }
+}
+
+#[test]
+fn syn_defer_preserves_implicit_return() {
+    let source=r#"
+fn main() -> i64 {
+    defer print("cleanup");
+    42
+}
+"#;
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j] {
+        assert_eq!(outcome.reply,Some(V::I64(42)));
+        assert_eq!(outcome.output,b"cleanup");
+    }
+}
+
+#[test]
+fn syn_checked_comprehension_keeps_eager_overflow() {
+    let source=r#"
+fn main() -> i64 {
+    items = [1, 9223372036854775807];
+    for v in [x * 2 || x <- items] {
+        print_i64(v);
+        break;
+    }
+    return 0;
+}
+"#;
+    let ast=prepare_native_program(ucellc_parser::parse(source).expect("parse")).expect("prepare");
+    let mir=ucellc_mir::nested::lower(&ast).expect("lower");
+    let vm=VmProgram::new(mir).expect("vm");
+    for engine in [Engine::Mir,Engine::Bytecode] {
+        let outcome=vm.run_with_engine("main",&[],VmOptions::default(),engine);
+        assert!(outcome.error.is_some());
+        assert!(outcome.output.is_empty());
+    }
+    let jit=evaluate(source,Mode::Program,Options::default()).expect("jit");
+    assert!(jit.outcome.error.is_some());
+    assert!(jit.outcome.output.is_empty());
+}
+
+#[test]
+fn syn_scalar_loop_keeps_invariants_without_header_phis() {
+    let source=r#"
+fn main() -> i64 {
+    invariant: i64 = 7;
+    i: i64 = 0;
+    total: i64 = 0;
+    while i < 3 {
+        total += invariant;
+        i += 1;
+    }
+    return total + invariant;
+}
+"#;
+    let ast=prepare_native_program(ucellc_parser::parse(source).expect("parse")).expect("prepare");
+    let mir=ucellc_mir::nested::lower(&ast).expect("lower");
+    let main=mir.iter().find(|f|f.name=="main").expect("main");
+    let phis=main.blocks.iter().flat_map(|b|&b.operations)
+        .filter(|op|matches!(op,ucellc_mir::nested::Op::Phi{..})).count();
+    assert_eq!(phis,2);
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(28)));}
 }
