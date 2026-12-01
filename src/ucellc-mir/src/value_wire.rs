@@ -754,7 +754,7 @@ mod atom_id_tests{
     let Value::Atom(id)=value else{unreachable!()};
     let shape=ValueShape::Atom;
     // The portable codec's payload must carry the UTF-8 name, never
-    // the local registry word. Check both public encoding revisions.
+    // the local registry word. The current writer emits UCELVAL2.
     let encoded=encode(&shape,&Value::Atom(id)).unwrap();
     assert!(encoded.windows("状态".len()).any(|w|w=="状态".as_bytes()));
     assert_eq!(decode(&shape,&encoded).unwrap(),Value::Atom(id));

@@ -222,6 +222,21 @@ impl Drop for BorrowedBuffer<'_>{
   let mut buffer=Buffer::empty(shape).unwrap();buffer.words[0]=(capacity+1) as u64;
   assert!(unsafe{buffer.accept()}.is_err());
  }
+ #[test]
+ fn native_atom_bridge_retains_name_abi_and_local_identity(){
+  let value=Value::atom("状态").unwrap();
+  let Value::Atom(id)=value else{unreachable!()};
+  let mut buffer=Buffer::encode(ValueShape::Atom,&Value::Atom(id)).unwrap();
+  // Native-image boundaries still carry owned name buffers, never a raw
+  // host table index: independent static runtimes cannot share ID spaces.
+  unsafe{
+   let pointer=ptr::read_unaligned(buffer.as_ptr().cast::<*const u8>());
+   assert!(!pointer.is_null());
+   assert_eq!(ptr::read_unaligned(pointer.add(8).cast::<u64>()),6);
+   assert_eq!(slice::from_raw_parts(pointer.add(24),6),"状态".as_bytes());
+   assert_eq!(buffer.accept().unwrap(),Value::Atom(id));
+  }
+ }
  #[test]fn native_owned_bridge_nested_heap_values_and_tagged_layouts_roundtrip(){
   let json=ValueShape::parse(&ucellc_parser::Type{name:"Json".into(),arguments:vec![]}).unwrap();
   let shape=ValueShape::Option(Box::new(ValueShape::Vector(Box::new(json))));

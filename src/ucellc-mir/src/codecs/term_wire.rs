@@ -221,9 +221,24 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
     if allowed.len() > MAX_ALLOWED {
         return Err("Term atom allow-list exceeds 256 entries".into());
     }
-    let nil=AtomId::try_intern("nil").map_err(|e|e.to_string())?;
+    // Register built-in atom names only once. Subsequent Term decodes
+    // assemble their small allow-list directly from Copy identities.
+    static DEFAULT_IDS:std::sync::OnceLock<[AtomId;6]>=std::sync::OnceLock::new();
+    let defaults=if let Some(ids)=DEFAULT_IDS.get(){*ids}else{
+        let ids=[
+            AtomId::try_intern("nil").map_err(|e|e.to_string())?,
+            AtomId::try_intern("true").map_err(|e|e.to_string())?,
+            AtomId::try_intern("false").map_err(|e|e.to_string())?,
+            AtomId::try_intern("ok").map_err(|e|e.to_string())?,
+            AtomId::try_intern("error").map_err(|e|e.to_string())?,
+            AtomId::try_intern("undefined").map_err(|e|e.to_string())?,
+        ];
+        let _=DEFAULT_IDS.set(ids);
+        ids
+    };
+    let nil=defaults[0];
     let mut atoms:HashMap<&str,AtomId>=HashMap::with_capacity(DEFAULT_ATOMS.len()+allowed.len());
-    for &name in DEFAULT_ATOMS{atoms.insert(name,AtomId::try_intern(name).map_err(|e|e.to_string())?);}
+    atoms.extend(DEFAULT_ATOMS.iter().copied().zip(defaults));
     for atom in allowed {
         let Value::Atom(name) = atom else {
             return Err("expected allowed atom".into());
