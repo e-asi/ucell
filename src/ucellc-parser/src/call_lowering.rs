@@ -30,11 +30,17 @@ pub fn named_argument(expr:&Expr)->Option<(&str,&Expr,Range<usize>,bool)>{
 pub fn bind_arguments(params:&[String],defaults:&[bool],args:&[Expr])->Result<Vec<usize>,String>{
     let mut used=vec![false;params.len()];
     let mut named=false;
+    let mut positions=None;
     let mut order=Vec::with_capacity(args.len());
     for arg in args{
         let index=if let Some((name,_,_,_))=named_argument(arg){
             named=true;
-            params.iter().position(|p|p==name).ok_or_else(||format!("unknown named argument '{name}'"))?
+            // Build the index only for a named call. Positional calls keep
+            // their existing allocation-free lookup path.
+            let positions=positions.get_or_insert_with(||{
+                params.iter().enumerate().map(|(i,p)|(p.as_str(),i)).collect::<HashMap<_,_>>()
+            });
+            positions.get(name).copied().ok_or_else(||format!("unknown named argument '{name}'"))?
         }else{
             if named{return Err("positional argument cannot follow named argument".into());}
             order.len()
@@ -109,7 +115,10 @@ impl Lower{
                 if is_default_helper(&f.name){
                     let literal=if f.type_params.is_empty(){
                         match f.body.as_slice(){
-                            [Statement::Return(Some(v @ (Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::Char(_)|Expr::Atom(_)|Expr::String(_))))]=>Some(v.clone()),
+                            [Statement::Return(Some(v @ (Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::Char(_)|Expr::Atom(_))))]=>Some(v.clone()),
+                            // A large literal belongs in its declaration helper,
+                            // not in every omitted-argument call site.
+                            [Statement::Return(Some(v @ Expr::String(text)))] if text.len()<=256=>Some(v.clone()),
                             _=>None,
                         }
                     }else{None};
@@ -235,13 +244,22 @@ impl Lower{
                     self.error(format!("{name}: {detail}"));return;
                 }
                 let (index,order)=candidates.pop().expect("one candidate");
-                let spec=self.specs[index].clone();
                 let reordered=order.iter().copied().ne(0..order.len());
-                let omitted=order.len()!=spec.params.len();
+                let omitted=order.len()!=self.specs[index].params.len();
                 if !reordered&&!omitted{
-                    **callee=Expr::Variable(spec.name);
+                    **callee=Expr::Variable(self.specs[index].name.clone());
                     for arg in arguments.iter_mut(){Self::unwrap_arg(arg);}
                     return;
+                }
+                let spec=self.specs[index].clone();
+                // Account for non-generic call-site expansion too, rather
+                // than only charging the generated generic adapters.
+                if spec.type_params.is_empty(){
+                    let cost=spec.params.len().saturating_mul(if reordered{8}else{3});
+                    if self.expanded.saturating_add(cost)>ast_budget::MAX_AST_NODES{
+                        self.error("named/default call expansion budget exceeded".into());return;
+                    }
+                    self.expanded+=cost;
                 }
                 if !spec.type_params.is_empty(){
                     let adapter=if !reordered{default_arity_name(&spec.name,order.len())}
@@ -298,6 +316,7 @@ impl Lower{
     }
 }
 pub fn finalize_calls_diagnostics(program:&mut Program)->Result<(),Vec<Diagnostic>>{
+    ast_budget::validate_program(program).map_err(|e|vec![e])?;
     let mut lower=Lower::new(&program.items);
     for item in &mut program.items{
         match item{
@@ -314,9 +333,28 @@ pub fn finalize_calls_diagnostics(program:&mut Program)->Result<(),Vec<Diagnosti
     for i in &mut program.impls{for m in &mut i.methods{lower.function(m,None);}}
     if !lower.errors.is_empty(){return Err(lower.errors);}
     program.items.extend(lower.generated.into_iter().map(Item::Function));
-    Ok(())
+    ast_budget::validate_program(program).map_err(|e|vec![e])
 }
 
 pub fn finalize_calls(program:&mut Program)->Result<(),String>{
     finalize_calls_diagnostics(program).map_err(|errors|errors.into_iter().map(|e|format!("{}..{}: {}",e.span.start,e.span.end,e.message)).collect::<Vec<_>>().join("; "))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn named(name:&str)->Expr{
+        Expr::Call{callee:Box::new(Expr::Variable(lc_sugar_ext::NAMED_ARG_MARKER.into())),
+            arguments:vec![Expr::String(name.into()),Expr::Integer(1),Expr::UnsignedInteger(0),Expr::UnsignedInteger(1),Expr::Boolean(true)]}
+    }
+    #[test]
+    fn named_binding_keeps_source_order_and_rejects_invalid_calls(){
+        let params=vec!["a".into(),"b".into(),"c".into()];
+        let defaults=vec![false,true,true];
+        assert_eq!(bind_arguments(&params,&defaults,&[named("c"),named("a")]).unwrap(),vec![2,0]);
+        assert!(bind_arguments(&params,&defaults,&[named("a"),named("a")]).is_err());
+        assert!(bind_arguments(&params,&defaults,&[named("a"),Expr::Integer(2)]).is_err());
+        assert!(bind_arguments(&params,&defaults,&[named("missing")]).is_err());
+        assert!(bind_arguments(&params,&defaults,&[named("b")]).is_err());
+    }
 }
