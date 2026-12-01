@@ -872,3 +872,24 @@ fn main()->i64{
     let (i,b,j)=run_sync_engines(source);
     for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(4)));}
 }
+
+#[test]
+fn syn_defer_terminal_cleanup_is_shared(){
+    let source=r#"
+fn work(flag:bool)->i64{
+    defer print("A");
+    defer print("B");
+    if flag -> return 1; end
+    return 2;
+}
+fn main()->i64{a=work(true);b=work(false);return a+b;}
+"#;
+    let ast=prepare_native_program(ucellc_parser::parse(source).expect("parse")).expect("prepare");
+    let mir=ucellc_mir::nested::lower(&ast).expect("lower");
+    let work=mir.iter().find(|f|f.name=="work").expect("work");
+    let calls=work.blocks.iter().flat_map(|b|&b.operations)
+        .filter(|op|matches!(op,ucellc_mir::nested::Op::CallUnit{name,..}if name=="print")).count();
+    assert_eq!(calls,2,"shared cleanup should contain two print operations");
+    let (i,b,j)=run_sync_engines(source);
+    for outcome in [i,b,j]{assert_eq!(outcome.reply,Some(V::I64(3)));assert_eq!(outcome.output,b"BABA");}
+}

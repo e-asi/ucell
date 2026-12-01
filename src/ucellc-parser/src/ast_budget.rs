@@ -3,10 +3,11 @@
 //! The explicit stack is bounded by the same budget.
 use super::*;
 
-pub const MAX_AST_NODES:usize=1_000_000;
+// Keep large generated constant configuration modules (100k clauses) valid.
+pub const MAX_AST_NODES:usize=4_000_000;
 pub const MAX_AST_DEPTH:usize=384;
 pub const MAX_DEFER_CLONED_NODES:usize=250_000;
-pub const MAX_SOURCE_TOKENS:usize=2_000_000;
+pub const MAX_SOURCE_TOKENS:usize=8_000_000;
 
 #[derive(Clone,Copy)]
 enum Node<'a>{

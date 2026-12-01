@@ -19,6 +19,7 @@ pub mod heap_ownership;
 pub mod vector_liveness;
 pub mod borrow_shadow;
 pub mod clone_elision;
+mod cleanup_merge;
 mod tail_calls;
 use ucellc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
 use ucellc_parser::bitwise::Bitwise;

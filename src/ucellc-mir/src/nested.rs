@@ -3409,6 +3409,15 @@ fn lower_profiles(
    }
   }
  }
+ // A shared terminal cleanup is optional: preserve the verified original
+ // if any SSA, resource, or profile constraint rejects the transformation.
+ for f in &mut result{
+  if !f.recoverable&&retains(&f.name).is_none(){
+   if let Some(shared)=crate::cleanup_merge::share(f){
+    if verify(&shared,&signatures).is_ok(){*f=shared;}
+   }
+  }
+ }
  Ok((result,returns))
 }
 fn lower_entry(

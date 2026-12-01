@@ -287,7 +287,7 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
     }
 }
 
-fn remap_op_defs(op: &mut Op, map: &HashMap<Reg, Reg>) {
+pub(crate) fn remap_op_defs(op: &mut Op, map: &HashMap<Reg, Reg>) {
     let r = |reg: &mut Reg| {
         if let Some(&target) = map.get(reg) {
             *reg = target;
@@ -425,7 +425,7 @@ fn compute_liveness(f: &Function) -> (Vec<HashSet<Reg>>, Vec<HashSet<Reg>>) {
     (live_out, live_in)
 }
 
-fn remap_op_operands(op: &mut Op, map: &HashMap<Reg, Reg>) {
+pub(crate) fn remap_op_operands(op: &mut Op, map: &HashMap<Reg, Reg>) {
     let r = |reg: &mut Reg| {
         if let Some(&target) = map.get(reg) {
             *reg = target;
