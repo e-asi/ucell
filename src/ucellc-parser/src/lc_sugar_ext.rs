@@ -7,6 +7,8 @@ use super::*;
 pub(super) const NAMED_ARG_MARKER: &str = "__ucell_named_arg__";
 pub(super) const DEFER_MARKER: &str = "__ucell_defer__";
 
+enum OptionalStep{Field(String),Try}
+
 
 impl Parser<'_> {
     pub(super) fn next_sugar_id(&mut self) -> usize {
@@ -14,72 +16,65 @@ impl Parser<'_> {
         self.sugar_seq
     }
 
-    /// Extract a chain of optional-chaining field accesses (`base?.f1?.f2` parsed as
-    /// `Field { base: Unary("try", Field { base: Unary("try", base), name: f1 }), name: f2 }`)
-    /// into `(root_option_expr, fields_in_order)`.
-    fn extract_try_field_chain(expr: &Expr) -> Option<(Expr, Vec<String>)> {
-        let mut fields = Vec::new();
-        let mut cur = expr;
-        let mut saw_try = false;
-        loop {
-            match cur {
-                Expr::Group(inner) => cur = inner,
-                Expr::Field { base, name } => {
-                    fields.push(name.clone());
-                    cur = base;
+    /// Preserve every optional boundary. A field before the first ? is
+    /// part of the subject, and a later ? unwraps its own Option.
+    fn extract_try_field_chain(expr: &Expr) -> Option<(&Expr, Vec<OptionalStep>)> {
+        let mut steps=Vec::new();
+        let mut cur=expr;
+        loop{
+            match cur{
+                Expr::Group(inner)=>cur=inner,
+                Expr::Field{base,name}=>{steps.push(OptionalStep::Field(name.clone()));cur=base;}
+                Expr::Unary{operator,operand} if operator=="try"=>{
+                    steps.push(OptionalStep::Try);cur=operand;
                 }
-                Expr::Unary { operator, operand } if operator == "try" => {
-                    saw_try = true;
-                    cur = operand;
-                }
-                _ => break,
+                _=>break,
             }
         }
-        if saw_try && !fields.is_empty() {
-            fields.reverse();
-            Some((cur.clone(), fields))
-        } else {
-            None
+        steps.reverse();
+        if !steps.iter().any(|s|matches!(s,OptionalStep::Try)) ||
+            steps.iter().enumerate().any(|(i,s)|matches!(s,OptionalStep::Try)&&
+                !matches!(steps.get(i+1),Some(OptionalStep::Field(_)))){
+            return None;
         }
+        Some((cur,steps))
     }
 
-    /// Fuse `(a?.b?.c) ?? fallback` or `(v as? u8) ?? fallback` directly into
-    /// a zero-allocation `case` without intermediate `Some`/`None` construction,
-    /// while leaving standalone `fallible()?.field` intact for `Result` propagation.
+    /// Fuse optional field chains followed by ?? into ordered, short
+    /// circuit cases. Standalone postfix ? retains propagation semantics.
     pub(super) fn fuse_coalesce_or_default(&mut self, lhs: Expr, fallback: Expr, binding: String) -> Expr {
         let mut unwrapped = lhs;
         while let Expr::Group(inner) = unwrapped {
             unwrapped = *inner;
         }
-        if let Some((root, fields)) = Self::extract_try_field_chain(&unwrapped) {
-            let id = self.next_sugar_id();
-            let tmp = format!("{TUPLE_BINDING_PREFIX}opt_{id}");
-            let mut val = Expr::Variable(tmp.clone());
-            for f in fields {
-                val = Expr::Field {
-                    base: Box::new(val),
-                    name: f,
-                };
+        if let Some((root,steps))=Self::extract_try_field_chain(&unwrapped){
+            let count=steps.iter().filter(|s|matches!(s,OptionalStep::Try)).count();
+            if let Err(error)=self.charge_pattern_expansion(&[],Some(&fallback),count.saturating_sub(1)){
+                self.diagnostics.push(error);
+                return coalesce::expression(unwrapped,fallback,binding);
             }
-            return Expr::Case {
-                scrutinee: Box::new(root),
-                arms: vec![
-                    MatchArm {
-                        pattern: Pattern::Variant {
-                            name: "Some".into(),
-                            binding: Some(tmp),
-                        },
-                        body: vec![Statement::Expr(val)],
-                    },
-                    MatchArm {
-                        pattern: Pattern::Variant {
-                            name: "None".into(),
-                            binding: None,
-                        },
-                        body: vec![Statement::Expr(fallback)],
-                    },
-                ],
-            };
+            let mut value=root.clone();
+            let mut checks=Vec::with_capacity(count);
+            for step in steps{
+                match step{
+                    OptionalStep::Field(name)=>value=Expr::Field{base:Box::new(value),name},
+                    OptionalStep::Try=>{
+                        let id=self.next_sugar_id();
+                        let tmp=format!("{TUPLE_BINDING_PREFIX}opt_{id}");
+                        checks.push((value,tmp.clone()));
+                        value=Expr::Variable(tmp);
+                    }
+                }
+            }
+            let mut fallback=Some(fallback);
+            for (i,(subject,tmp)) in checks.into_iter().rev().enumerate(){
+                let missing=if i+1==count{fallback.take().unwrap()}else{fallback.as_ref().unwrap().clone()};
+                value=Expr::Case{scrutinee:Box::new(subject),arms:vec![
+                    MatchArm{pattern:Pattern::Variant{name:"Some".into(),binding:Some(tmp)},body:vec![Statement::Expr(value)]},
+                    MatchArm{pattern:Pattern::Variant{name:"None".into(),binding:None},body:vec![Statement::Expr(missing)]},
+                ]};
+            }
+            return Expr::Group(Box::new(value));
         }
         if let Expr::Case { scrutinee, mut arms } = unwrapped {
             if arms.len() == 1 && matches!(arms[0].pattern, Pattern::Wildcard) && arms[0].body.len() == 2 {
@@ -741,5 +736,20 @@ mod cleanup_tests{
     #[test]
     fn cleanup_local_loop_can_break(){
         assert!(parse("f(): i64 -> defer begin while true { break; } end, 2.").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod optional_tests{
+    use super::*;
+    #[test]
+    fn nested_chain_keeps_each_option_boundary(){
+        let p=parse("f(x: Outer): i64 -> x.first?.second?.value ?? 9.").unwrap();
+        let Item::Function(f)=&p.items[0]else{panic!("expected function")};
+        let [Statement::Return(Some(Expr::Group(value)))]=f.body.as_slice()else{panic!("expected grouped value")};
+        let Expr::Case{scrutinee,arms}=value.as_ref()else{panic!("outer optional")};
+        assert!(matches!(scrutinee.as_ref(),Expr::Field{name,..} if name=="first"));
+        let [Statement::Expr(Expr::Case{scrutinee:inner,..})]=arms[0].body.as_slice()else{panic!("inner optional")};
+        assert!(matches!(inner.as_ref(),Expr::Field{name,..} if name=="second"));
     }
 }
