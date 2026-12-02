@@ -154,7 +154,7 @@ impl<'a> Expansion<'a>{
  fn ty(&mut self,t:&Type)->Result<Type>{
   if matches!(t.name.as_str(),"Heap"|"Owned"){
    if t.arguments.len()!=1{return fail("Heap/Owned requires one payload type");}let key=type_name(t)?;if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
-   if self.cache.len()>=256{return fail("nominal instance budget exceeds 256");}
+   if self.cache.len()>=ucellc_parser::value_limits::max_specializations().map_err(Error)?{return fail("nominal instance budget exceeded");}
    let name=if t.name=="Owned"{heap::owned_identity(t,self.source)?}else{heap::identity(t,self.source)?};if let Some(old)=self.identities.insert(name.clone(),key.clone()){if old!=key{return fail("Heap identity collision");}}let result=typ(&name);self.cache.insert(key,result.clone());self.types.push(if t.name=="Owned"{heap::owned_carrier(name.clone())}else{heap::carrier(name.clone())});self.heaps.push((t.clone(),result.clone(),t.arguments[0].clone()));return Ok(result);
   }
   if self.active.len()>crate::sum_layout::max_type_depth(){return fail("nominal instance nesting exceeds configured depth budget");}
@@ -165,7 +165,7 @@ impl<'a> Expansion<'a>{
   if params.is_none_or(|p|p.is_empty()){return Ok(Type{name:t.name.clone(),arguments:t.arguments.iter().enumerate().map(|(i,t2)|if t.name=="Array"&&i==1{Ok(t2.clone())}else{self.ty(t2)}).collect::<Result<_>>()?});}
   let key=type_name(t)?;if self.active.contains(&key){return fail("recursive nominal layout is not supported");}
 if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
-  if self.cache.len()>=256{return fail("nominal instance budget exceeds 256");}
+  if self.cache.len()>=ucellc_parser::value_limits::max_specializations().map_err(Error)?{return fail("nominal instance budget exceeded");}
   let name=instance_name(t)?;if let Some(old)=self.identities.insert(name.clone(),key.clone()){if old!=key{return fail("nominal instance identity collision");}}
   if self.source.types.iter().any(|d|declaration(d).0==name)||self.source.items.iter().any(|i|matches!(i,Item::Actor(a)if a.name==name&&!a.type_params.is_empty())){return fail("nominal instance conflicts with source declaration");}
   let result=typ(&name);self.cache.insert(key.clone(),result.clone());self.active.insert(key.clone());

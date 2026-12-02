@@ -129,7 +129,7 @@ fn decode(j: &J, depth: usize, nodes: &mut usize) -> Result<S, String> {
             }
             let entries = a[2]
                 .as_array()
-                .filter(|e| !e.is_empty() && (tag!="enum"||e.len()<=64))
+                .filter(|e| !e.is_empty() && (tag != "enum" || u32::try_from(e.len()).is_ok()))
                 .ok_or("invalid heap members")?;
             let mut seen = std::collections::HashSet::new();
             let mut fields = vec![];
@@ -230,7 +230,8 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
             .collect::<Result<Vec<_>, _>>()?;
         (schema, lists)
     } else { (&json, Vec::new()) };
-    let shape = decode(schema, 0, &mut 4096)?;
+    let mut node_budget = ucellc_parser::ast_budget::MAX_AST_NODES;
+    let shape = decode(schema, 0, &mut node_budget)?;
     Ok((operation, shape, lists))
 }
 /// Process-local cells for `Owned<T>`. A handle is an index+1 into this table;
@@ -1245,5 +1246,22 @@ mod rc_safety_tests {
         for t in threads {
             t.join().expect("thread join");
         }
+    }
+
+    #[test]
+    fn heap_schema_supports_over_64_enum_variants_and_over_4096_nodes() {
+        let variants = (0..300)
+            .map(|i| (format!("V{i}"), if i == 299 { Some(S::I64) } else { None }))
+            .collect::<Vec<_>>();
+        let big_enum = S::Enum { name: "BigEnum".into(), variants };
+        let encoded = name(&big_enum, false).expect("300-variant enum heap schema");
+        let prepared = Prepared::new(&encoded).expect("decode 300-variant enum heap schema");
+        assert_eq!(prepared.shape, big_enum);
+
+        let fields = (0..4100).map(|i| (format!("f{i}"), S::U64)).collect::<Vec<_>>();
+        let wide_struct = S::Struct { name: "WideStruct".into(), fields };
+        let encoded = name(&wide_struct, false).expect("4100-field struct heap schema");
+        let prepared = Prepared::new(&encoded).expect("decode 4100-field struct heap schema");
+        assert_eq!(prepared.shape, wide_struct);
     }
 }

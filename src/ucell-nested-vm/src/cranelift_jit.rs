@@ -323,7 +323,8 @@ pub(super) struct ShapeLayout {
 
 impl ShapeLayout {
     pub fn of(shape: &ValueShape) -> Option<Self> {
-        let mut slots = Vec::new();
+        let count = slot_count(shape)?;
+        let mut slots = Vec::with_capacity(count);
         collect_slots(shape, &mut slots)?;
         Some(Self { slots })
     }
@@ -334,7 +335,7 @@ impl ShapeLayout {
         };
         let mut offset = 0usize;
         for (i, (_, field_shape)) in fields.iter().enumerate() {
-            let len = Self::of(field_shape)?.slots.len();
+            let len = slot_count(field_shape)?;
             if i == field_index {
                 return Some((offset, len));
             }
@@ -365,6 +366,48 @@ impl ShapeLayout {
 /// lookup or refcount is needed when entering generated machine code.
 pub(super) fn lookup_atom(id:u64)->Option<ucellc_mir::atom::AtomId>{
     ucellc_mir::atom::AtomId::from_raw(id)
+}
+
+fn slot_count(shape: &ValueShape) -> Option<usize> {
+    Some(match shape {
+        ValueShape::I64
+        | ValueShape::U64
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Char
+        | ValueShape::Float(_)
+        | ValueShape::Bool
+        | ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Binary => 1,
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            slot_count(elem)?;
+            1
+        }
+        ValueShape::Map(entry) => {
+            slot_count(entry)?;
+            1
+        }
+        ValueShape::Wide(_) => 2,
+        ValueShape::Struct { fields, .. } => {
+            let mut total = 0usize;
+            for (_, field_shape) in fields {
+                total = total.checked_add(slot_count(field_shape)?)?;
+            }
+            total
+        }
+        ValueShape::Option(inner) => 1usize.checked_add(slot_count(inner)?)?,
+        ValueShape::Result(ok, err) => 1usize.checked_add(slot_count(ok)?.max(slot_count(err)?))?,
+        ValueShape::Enum { variants, .. } => {
+            let mut max_len = 0usize;
+            for (_, payload) in variants {
+                if let Some(p) = payload {
+                    max_len = max_len.max(slot_count(p)?);
+                }
+            }
+            1usize.checked_add(max_len)?
+        }
+    })
 }
 
 fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
@@ -400,15 +443,15 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
             }
         }
         ValueShape::Option(inner) => {
-            let inner_len = ShapeLayout::of(inner)?.slots.len();
+            let inner_len = slot_count(inner)?;
             out.push(types::I8);
             for _ in 0..inner_len {
                 out.push(types::I64);
             }
         }
         ValueShape::Result(ok, err) => {
-            let ok_len = ShapeLayout::of(ok)?.slots.len();
-            let err_len = ShapeLayout::of(err)?.slots.len();
+            let ok_len = slot_count(ok)?;
+            let err_len = slot_count(err)?;
             out.push(types::I8);
             for _ in 0..ok_len.max(err_len) {
                 out.push(types::I64);
@@ -418,7 +461,7 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
             let mut max_len = 0usize;
             for (_, payload) in variants {
                 if let Some(p) = payload {
-                    max_len = max_len.max(ShapeLayout::of(p)?.slots.len());
+                    max_len = max_len.max(slot_count(p)?);
                 }
             }
             out.push(if variants.len() > 256 { types::I32 } else { types::I8 });

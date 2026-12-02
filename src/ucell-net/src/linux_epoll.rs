@@ -298,23 +298,41 @@ impl EpollReactor{
     /// Wait for readiness only. EPOLLONESHOT prevents repeat delivery
     /// until Host rearm; no raw socket I/O occurs in this function.
     pub fn poll(&self,timeout:Duration)->io::Result<Vec<EpollReady>>{
-        let mut events:Vec<libc::epoll_event>=
-            (0..self.batch).map(|_|libc::epoll_event{events:0,u64:0})
-            .collect();
+        thread_local!{
+            static EVENTS:std::cell::RefCell<Vec<libc::epoll_event>>=const{std::cell::RefCell::new(Vec::new())};
+        }
+        let mut ready=Vec::new();
+        EVENTS.with(|cell|{
+            let mut events=cell.borrow_mut();
+            self.poll_into(timeout,&mut events,&mut ready)
+        })?;
+        Ok(ready)
+    }
+    /// Wait for readiness reusing caller-supplied scratch buffers (N-01).
+    pub fn poll_into(
+        &self,
+        timeout:Duration,
+        events:&mut Vec<libc::epoll_event>,
+        ready:&mut Vec<EpollReady>,
+    )->io::Result<()>{
+        ready.clear();
+        if events.len()<self.batch{
+            events.resize(self.batch,libc::epoll_event{events:0,u64:0});
+        }
         let millis=timeout.as_millis().min(i32::MAX as u128) as i32;
         let count=unsafe{
             libc::epoll_wait(
                 self.fd.as_raw_fd(),events.as_mut_ptr(),
-                events.len() as i32,millis,
+                self.batch as i32,millis,
             )
         };
         if count<0{
             let error=last_error();
-            if error.kind()==io::ErrorKind::Interrupted{return Ok(Vec::new());}
+            if error.kind()==io::ErrorKind::Interrupted{return Ok(());}
             return Err(error);
         }
         let mut state=lock(&self.state);
-        let mut ready=Vec::with_capacity(count as usize);
+        ready.reserve(count as usize);
         for event in events.iter().take(count as usize){
             // libc::epoll_event is packed on Linux. Never form an
             // unaligned reference to its u64 payload field.
@@ -337,7 +355,7 @@ impl EpollReactor{
                 guard,
             });
         }
-        Ok(ready)
+        Ok(())
     }
     pub fn active(&self)->usize{lock(&self.state).active}
     pub fn is_stopped(&self)->bool{lock(&self.state).stopped}

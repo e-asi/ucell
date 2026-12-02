@@ -1065,3 +1065,11 @@ fn deep_type_nesting_over_16_levels_has_backend_parity(){
  let(i,b,j)=run_sync_engines(&source);
  for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
 }
+
+#[test]
+fn jit_vec_with_huge_capacity_rejects_before_allocation_under_small_memory_budget(){
+ let source="fn main()->u64{ v:Vec<u64>=vec_with_capacity(100000000); return len(v); }";
+ let opts=Options{max_memory_bytes:64*1024,..Options::default()};
+ let jit=evaluate(source,Mode::Program,opts).expect("jit compile");
+ assert_eq!(jit.outcome.error,Some(ucell_nested_vm::eval::Error::MemoryExceeded));
+}

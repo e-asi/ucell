@@ -148,9 +148,13 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    if value.len()>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{max_heap_bytes()}{return fail("portable String exceeds its quota");}
    out.number(value.len())?;out.put(value.as_bytes())
   }
-  (ValueShape::Binary,Value::Bytes(value))=>{out.number(value.len())?;out.put(value)}
+  (ValueShape::Binary,Value::Bytes(value))=>{
+   if value.len()>max_heap_bytes(){return fail("portable Binary exceeds its quota");}
+   out.number(value.len())?;out.put(value)
+  }
   (ValueShape::Binary,Value::Owned(handle))=>{
    let bytes=crate::heap_codec::materialize_heap_bytes(handle.raw()).map_err(Error)?;
+   if bytes.len()>max_heap_bytes(){return fail("portable Binary exceeds its quota");}
    out.number(bytes.len())?;out.put(&bytes)
   }
   (ValueShape::Array(child,count),Value::Array(values))=>{
@@ -248,6 +252,7 @@ pub fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<V
 }
 struct Input<'a>{bytes:&'a [u8],position:usize}
 impl<'a> Input<'a>{
+ fn remaining(&self)->usize{self.bytes.len().saturating_sub(self.position)}
  fn take(&mut self,length:usize)->Result<&'a [u8]>{
   let end=self.position.checked_add(length).ok_or_else(||Error("portable length overflow".into()))?;
   let bytes=self.bytes.get(self.position..end).ok_or_else(||Error("truncated portable value".into()))?;
@@ -258,11 +263,91 @@ impl<'a> Input<'a>{
  fn byte(&mut self)->Result<u8>{Ok(self.take(1)?[0])}
  fn end(&self)->Result<()>{if self.position!=self.bytes.len(){return fail("trailing portable value bytes");}Ok(())}
 }
-fn values(child:&ValueShape,input:&mut Input<'_>,count:usize,budget:&mut Budget,depth:usize)->Result<Vec<Value>>{
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum AtomPolicy{ExistingOnly,Intern}
+#[derive(PartialEq,Eq,Hash)]
+enum DryKey<'a>{I64(i64),U64(u64),Bool(bool),Text(&'a str),Atom(&'a str)}
+fn validate_wire_value<'a>(shape:&ValueShape,input:&mut Input<'a>,budget:&mut Budget,depth:usize)->Result<Option<DryKey<'a>>>{
+ budget.visit(depth)?;
+ match shape{
+  ValueShape::I64=>Ok(Some(DryKey::I64(i64::from_le_bytes(input.array()?)))),
+  ValueShape::U64=>Ok(Some(DryKey::U64(u64::from_le_bytes(input.array()?)))),
+  ValueShape::Narrow(kind)=>{shape.decode(input.take((kind.bits()/8) as usize)?).map_err(|e|Error(e.0))?;Ok(None)}
+  ValueShape::Float(kind)=>{shape.decode(input.take((kind.bits()/8) as usize)?).map_err(|e|Error(e.0))?;Ok(None)}
+  ValueShape::Wide(_)=>{shape.decode(input.take(16)?).map_err(|e|Error(e.0))?;Ok(None)}
+  ValueShape::Char=>{shape.decode(input.take(4)?).map_err(|e|Error(e.0))?;Ok(None)}
+  ValueShape::Bool=>Ok(Some(DryKey::Bool(match input.byte()?{0=>false,1=>true,_=>return fail("invalid portable bool")}))),
+  ValueShape::Atom=>{
+   let count=input.number()?;
+   if count>MAX_ATOM_BYTES{return fail("portable atom exceeds quota");}
+   let name=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable atom is not UTF-8".into()))?;
+   Ok(Some(DryKey::Atom(name)))
+  }
+  ValueShape::Text|ValueShape::HeapText=>{
+   let count=input.number()?;
+   if count>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{max_heap_bytes()}{return fail("portable String exceeds quota");}
+   let text=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable String is not UTF-8".into()))?;
+   Ok(Some(DryKey::Text(text)))
+  }
+  ValueShape::Binary=>{
+   let count=input.number()?;
+   if count>max_heap_bytes(){return fail("portable Binary exceeds quota");}
+   input.take(count)?;Ok(None)
+  }
+  ValueShape::Array(child,length)=>{
+   let count=input.number()?;if count!=*length{return fail("portable array length mismatch");}
+   if count>input.remaining(){return fail("truncated portable collection");}
+   budget.count(count)?;
+   for _ in 0..count{validate_wire_value(child,input,budget,depth+1)?;}
+   Ok(None)
+  }
+  ValueShape::Slice(child)|ValueShape::Vector(child)=>{
+   let count=input.number()?;
+   if count>shape.sequence_capacity().map_err(|e|Error(e.0))?{return fail("portable collection exceeds capacity");}
+   if count>input.remaining(){return fail("truncated portable collection");}
+   budget.count(count)?;
+   for _ in 0..count{validate_wire_value(child,input,budget,depth+1)?;}
+   Ok(None)
+  }
+  ValueShape::Map(_)=>{
+   let (key_shape,value_shape)=shape.map_parts().map_err(|e|Error(e.0))?;
+   let count=input.number()?;
+   if count>shape.sequence_capacity().map_err(|e|Error(e.0))?{return fail("portable Map exceeds capacity");}
+   if count>input.remaining(){return fail("truncated portable Map");}
+   budget.count(count.checked_mul(2).ok_or_else(||Error("portable Map length overflow".into()))?)?;
+   let mut seen=HashSet::new();
+   for _ in 0..count{
+    let k=validate_wire_value(key_shape,input,budget,depth+1)?.ok_or_else(||Error("invalid portable Map key".into()))?;
+    if !seen.insert(k){return fail("duplicate portable Map key");}
+    validate_wire_value(value_shape,input,budget,depth+1)?;
+   }
+   Ok(None)
+  }
+  ValueShape::Struct{fields,..}=>{
+   if input.number()?!=fields.len(){return fail("portable struct field count mismatch");}
+   for (_,child) in fields{validate_wire_value(child,input,budget,depth+1)?;}
+   Ok(None)
+  }
+  ValueShape::Option(child)=>match input.byte()?{0=>Ok(None),1=>{validate_wire_value(child,input,budget,depth+1)?;Ok(None)},_=>fail("invalid portable Option tag")},
+  ValueShape::Result(ok,error)=>match input.byte()?{0=>{validate_wire_value(ok,input,budget,depth+1)?;Ok(None)},1=>{validate_wire_value(error,input,budget,depth+1)?;Ok(None)},_=>fail("invalid portable Result tag")},
+  ValueShape::Enum{variants,..}=>{
+   let tag=if variants.len()>256{u32::try_from(input.number()?).map_err(|_|Error("invalid portable enum tag".into()))?}else{u32::from(input.byte()?)};
+   let (_,child)=variants.get(tag as usize).ok_or_else(||Error("invalid portable enum tag".into()))?;
+   if let Some(child)=child{validate_wire_value(child,input,budget,depth+1)?;}
+   Ok(None)
+  }
+ }
+}
+const NEEDS_ATOM_INTERN:&str="__ucell_needs_atom_intern";
+fn values(child:&ValueShape,input:&mut Input<'_>,count:usize,budget:&mut Budget,depth:usize,atoms:AtomPolicy)->Result<Vec<Value>>{
+ if count>input.remaining(){return fail("truncated portable collection");}
  budget.count(count)?;let mut values=Vec::new();values.try_reserve_exact(count).map_err(|_|Error("portable collection allocation failed".into()))?;
- for _ in 0..count{values.push(read_value(child,input,budget,depth+1)?);}Ok(values)
+ for _ in 0..count{values.push(read_value_with(child,input,budget,depth+1,atoms)?);}Ok(values)
 }
 fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:usize)->Result<Value>{
+ read_value_with(shape,input,budget,depth,AtomPolicy::Intern)
+}
+fn read_value_with(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:usize,atoms:AtomPolicy)->Result<Value>{
  budget.visit(depth)?;
  Ok(match shape{
   ValueShape::I64=>Value::I64(i64::from_le_bytes(input.array()?)),
@@ -276,7 +361,9 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
    let count=input.number()?;
    if count>MAX_ATOM_BYTES{return fail("portable atom exceeds quota");}
    let name=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable atom is not UTF-8".into()))?;
-   Value::atom(name).map_err(|e|Error(e.to_string()))?
+   if let Some(id)=AtomId::existing(name){Value::Atom(id)}
+   else if atoms==AtomPolicy::ExistingOnly{return fail(NEEDS_ATOM_INTERN);}
+   else{Value::atom(name).map_err(|e|Error(e.to_string()))?}
   }
   ValueShape::Text|ValueShape::HeapText=>{
    let count=input.number()?;
@@ -284,42 +371,47 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
    let text=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable String is not UTF-8".into()))?;
    Value::Text(text.to_owned())
   }
-  ValueShape::Binary=>{let count=input.number()?;Value::Bytes(input.take(count)?.to_vec().into())}
+  ValueShape::Binary=>{
+   let count=input.number()?;
+   if count>max_heap_bytes(){return fail("portable Binary exceeds quota");}
+   Value::Bytes(input.take(count)?.to_vec().into())
+  }
   ValueShape::Array(child,length)=>{
    let count=input.number()?;if count!=*length{return fail("portable array length mismatch");}
-   Value::Array(values(child,input,count,budget,depth)?)
+   Value::Array(values(child,input,count,budget,depth,atoms)?)
   }
   ValueShape::Slice(child)|ValueShape::Vector(child)=>{
    let count=input.number()?;
    if count>shape.sequence_capacity().map_err(|error|Error(error.0))?{return fail("portable collection exceeds capacity");}
-   let elements=values(child,input,count,budget,depth)?;
+   let elements=values(child,input,count,budget,depth,atoms)?;
    if matches!(shape,ValueShape::Vector(_)){Value::Vector{elements,capacity:count}}else{Value::Slice(elements)}
   }
   ValueShape::Map(_)=>{
    let (key_shape,value_shape)=shape.map_parts().map_err(|error|Error(error.0))?;
    let count=input.number()?;
    if count>shape.sequence_capacity().map_err(|error|Error(error.0))?{return fail("portable Map exceeds capacity");}
+   if count>input.remaining(){return fail("truncated portable Map");}
    budget.count(count.checked_mul(2).ok_or_else(||Error("portable Map length overflow".into()))?)?;
    let mut entries=Vec::new();entries.try_reserve_exact(count).map_err(|_|Error("portable Map allocation failed".into()))?;
    let mut seen=HashSet::new();
    for _ in 0..count{
-    let entry_key=read_value(key_shape,input,budget,depth+1)?;
+    let entry_key=read_value_with(key_shape,input,budget,depth+1,atoms)?;
     if !seen.insert(key(&entry_key)?){return fail("duplicate portable Map key");}
-    entries.push((entry_key,read_value(value_shape,input,budget,depth+1)?));
+    entries.push((entry_key,read_value_with(value_shape,input,budget,depth+1,atoms)?));
    }
    Value::Map(entries.into())
   }
   ValueShape::Struct{fields,..}=>{
    if input.number()?!=fields.len(){return fail("portable struct field count mismatch");}
    let mut result=Vec::new();
-   for (_,child) in fields{result.push(read_value(child,input,budget,depth+1)?);}Value::Record(result)
+   for (_,child) in fields{result.push(read_value_with(child,input,budget,depth+1,atoms)?);}Value::Record(result)
   }
-  ValueShape::Option(child)=>match input.byte()?{0=>Value::None,1=>Value::Some(Box::new(read_value(child,input,budget,depth+1)?)),_=>return fail("invalid portable Option tag")},
-  ValueShape::Result(ok,error)=>match input.byte()?{0=>Value::Ok(Box::new(read_value(ok,input,budget,depth+1)?)),1=>Value::Err(Box::new(read_value(error,input,budget,depth+1)?)),_=>return fail("invalid portable Result tag")},
+  ValueShape::Option(child)=>match input.byte()?{0=>Value::None,1=>Value::Some(Box::new(read_value_with(child,input,budget,depth+1,atoms)?)),_=>return fail("invalid portable Option tag")},
+  ValueShape::Result(ok,error)=>match input.byte()?{0=>Value::Ok(Box::new(read_value_with(ok,input,budget,depth+1,atoms)?)),1=>Value::Err(Box::new(read_value_with(error,input,budget,depth+1,atoms)?)),_=>return fail("invalid portable Result tag")},
   ValueShape::Enum{variants,..}=>{
    let tag=if variants.len()>256{u32::try_from(input.number()?).map_err(|_|Error("invalid portable enum tag".into()))?}else{u32::from(input.byte()?)};
    let (_,child)=variants.get(tag as usize).ok_or_else(||Error("invalid portable enum tag".into()))?;
-   Value::Variant{tag,payload:child.as_ref().map(|child|read_value(child,input,budget,depth+1).map(Box::new)).transpose()?}
+   Value::Variant{tag,payload:child.as_ref().map(|child|read_value_with(child,input,budget,depth+1,atoms).map(Box::new)).transpose()?}
   }
  })
 }
@@ -389,8 +481,33 @@ pub(crate) fn decode_described(shape:&ValueShape,descriptor:&str,bytes:&[u8])->R
  decode_digested(shape,&descriptor_digest(descriptor.as_bytes()),bytes)
 }
 pub(crate) fn decode_digested(shape:&ValueShape,digest:&[u8;16],bytes:&[u8])->Result<Value>{
- let mut input=payload_input(digest,bytes)?;
- let value=read_value(shape,&mut input,&mut Budget::new(max_wire_nodes()),0)?;input.end()?;Ok(value)
+ let payload=payload_input(digest,bytes)?;
+ // Fast path: try decoding with existing atoms only so malformed payloads
+ // never leak newly interned atoms into the process-global atom table (D-01).
+ let mut fast_input=Input{bytes:payload.bytes,position:payload.position};
+ match read_value_with(shape,&mut fast_input,&mut Budget::new(max_wire_nodes()),0,AtomPolicy::ExistingOnly){
+  Ok(value)=>{fast_input.end()?;Ok(value)}
+  Err(err) if err.0==NEEDS_ATOM_INTERN=>{
+   let mut check_input=Input{bytes:payload.bytes,position:payload.position};
+   validate_wire_value(shape,&mut check_input,&mut Budget::new(max_wire_nodes()),0)?;
+   check_input.end()?;
+   let mut full_input=Input{bytes:payload.bytes,position:payload.position};
+   let value=read_value_with(shape,&mut full_input,&mut Budget::new(max_wire_nodes()),0,AtomPolicy::Intern)?;
+   full_input.end()?;
+   Ok(value)
+  }
+  Err(err)=>Err(err),
+ }
+}
+/// Decode a portable value without interning any new atoms (for untrusted inputs).
+pub fn decode_existing_atoms(shape:&ValueShape,bytes:&[u8])->Result<Value>{
+ let descriptor=descriptor(shape)?;
+ let digest=descriptor_digest(descriptor.as_bytes());
+ let mut input=payload_input(&digest,bytes)?;
+ let value=read_value_with(shape,&mut input,&mut Budget::new(max_wire_nodes()),0,AtomPolicy::ExistingOnly)
+  .map_err(|e|if e.0==NEEDS_ATOM_INTERN{Error("unknown atom in untrusted portable value".into())}else{e})?;
+ input.end()?;
+ Ok(value)
 }
 
 /// Read a heap-backed list one link at a time, keeping the encoded tail in
@@ -783,5 +900,44 @@ mod wide_portable_descriptor_tests {
   let desc=descriptor(&shape).unwrap();
   assert!(desc.len()<=MAX_DESCRIPTOR_BYTES);
   assert_eq!(decode(&shape,&encode(&shape,&value).unwrap()).unwrap(),value);
+ }
+ #[test]
+ fn malformed_payload_does_not_leak_new_atoms_and_rejects_forged_collection_len(){
+  let pair=ValueShape::Struct{name:"AtomPair".into(),fields:vec![("a".into(),ValueShape::Atom),("b".into(),ValueShape::Bool)]};
+  let desc=descriptor(&pair).unwrap();
+  let digest=descriptor_digest(desc.as_bytes());
+  let unique="never_intern_this_malformed_wire_atom_20261202";
+  assert!(AtomId::existing(unique).is_none());
+  // Build a UCELVAL2 frame: 2 fields, field0 = Atom(unique), field1 = invalid bool byte (9).
+  let mut payload=Vec::new();
+  payload.extend_from_slice(&2u32.to_le_bytes());
+  payload.extend_from_slice(&(unique.len() as u32).to_le_bytes());
+  payload.extend_from_slice(unique.as_bytes());
+  payload.push(9u8);
+  let mut frame=Vec::new();
+  frame.extend_from_slice(MAGIC2);
+  frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+  frame.extend_from_slice(&digest);
+  frame.extend_from_slice(&payload);
+  assert!(decode(&pair,&frame).is_err());
+  assert!(AtomId::existing(unique).is_none(),"malformed payload must not intern new atoms");
+  // Fix bool byte to 1: decode_existing_atoms still rejects unknown atom, decode succeeds.
+  *frame.last_mut().unwrap()=1u8;
+  assert!(decode_existing_atoms(&pair,&frame).is_err());
+  assert!(AtomId::existing(unique).is_none());
+  let decoded=decode(&pair,&frame).unwrap();
+  assert!(matches!(decoded,Value::Record(ref v) if v.len()==2));
+  assert!(AtomId::existing(unique).is_some());
+  assert_eq!(decode_existing_atoms(&pair,&frame).unwrap(),decoded);
+
+  // Forged huge Vec count on a 4-byte payload must fail before reservation.
+  let vec_shape=ValueShape::Vector(Box::new(ValueShape::U64));
+  let vec_digest=descriptor_digest(descriptor(&vec_shape).unwrap().as_bytes());
+  let mut forged=Vec::new();
+  forged.extend_from_slice(MAGIC2);
+  forged.extend_from_slice(&4u32.to_le_bytes());
+  forged.extend_from_slice(&vec_digest);
+  forged.extend_from_slice(&1_000_000u32.to_le_bytes());
+  assert!(decode(&vec_shape,&forged).is_err());
  }
 }

@@ -149,7 +149,9 @@ fn validate_template_signature(function:&Function,definitions:&[TypeDecl],traits
  }
  Ok(())
 }
-const MAX_SPECIALIZATIONS:usize=256;
+fn max_specializations()->Result<usize>{
+ ucellc_parser::value_limits::max_specializations().map_err(Error)
+}
 const PREFIX:&str="__ucell_mono_";
 fn scalar(name:&str)->bool{matches!(name,"i64"|"u64"|"i128"|"u128"|"bool"|"char"|"f32"|"f64")||ucellc_parser::narrow::NarrowInt::from_name(name).is_some()}
 pub(super) fn builtin_type_name(name:&str)->bool{
@@ -831,7 +833,7 @@ impl State{
    return fail("generated generic specialization conflicts with existing symbol");
   }
   if self.seen.insert(generated.clone()){
-   if self.seen.len()>MAX_SPECIALIZATIONS{
+   if self.seen.len()>max_specializations()?{
     return fail("generic monomorphization specialization budget exceeded");
    }
    let signature=(function.params.iter().map(|p|

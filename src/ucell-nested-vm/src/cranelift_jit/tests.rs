@@ -594,12 +594,12 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
             assert_eq!(out.error.as_ref(), Some(&expected));
         }
     }
-    // Hex encoding returns String directly, so exceeding its limit is a VM error.
-    let oversized = [Value::Bytes(vec![0; ucellc_mir::codecs::MAX_BYTES / 2 + 1].into())];
+    // Hex encoding crosses the former 512KiB cap consistently across MIR and Cranelift JIT.
+    let large = [Value::Bytes(vec![0; ucellc_mir::codecs::MAX_BYTES / 2 + 1].into())];
     for engine in [Engine::Mir, Engine::CraneliftJit] {
         let options = Options { fuel: 10_000_000, max_memory_bytes: 64 << 20, ..Options::default() };
-        let out = program.run_with_engine("hex", &oversized, options, engine);
-        assert_eq!(out.error, Some(Error::InvalidValue("hex output exceeds 512KiB".into())));
+        let out = program.run_with_engine("hex", &large, options, engine);
+        assert_eq!(out.error, None);
     }
 }
 
@@ -724,11 +724,12 @@ fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
     let half = ucellc_mir::codecs::MAX_BYTES / 2;
     let at_limit = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half].into())];
     assert_matches_mir(&program, "concat", &at_limit);
-    let too_large = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half + 1].into())];
-    let mir = program.run_with_engine("concat", &too_large, Options::default(), Engine::Mir);
-    let jit = program.run_with_engine("concat", &too_large, Options::default(), Engine::CraneliftJit);
-    assert!(mir.error.is_some());
+    let beyond_old_cap = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half + 1].into())];
+    let mir = program.run_with_engine("concat", &beyond_old_cap, Options::default(), Engine::Mir);
+    let jit = program.run_with_engine("concat", &beyond_old_cap, Options::default(), Engine::CraneliftJit);
+    assert_eq!(mir.error, None);
     assert_eq!(jit.error, mir.error);
+    assert_eq!(jit.reply, mir.reply);
     assert_eq!(jit.stats.backend, "cranelift-jit");
     for (options, expected) in [
         (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),

@@ -12,6 +12,27 @@ enum Packet {
     Frame2,
     Frame4,
 }
+struct SocketEvent {
+    socket: u64,
+    kind: u64,
+    body: ucellc_mir::sum_layout::SharedBytes,
+}
+impl SocketEvent {
+    fn into_args(self) -> Vec<Value> {
+        vec![
+            Value::U64(self.socket),
+            Value::U64(self.kind),
+            Value::Bytes(self.body),
+        ]
+    }
+    fn from_args(args: Vec<Value>) -> Self {
+        let mut it = args.into_iter();
+        let socket = match it.next() { Some(Value::U64(v)) => v, _ => 0 };
+        let kind = match it.next() { Some(Value::U64(v)) => v, _ => 0 };
+        let body = match it.next() { Some(Value::Bytes(b)) => b, _ => Default::default() };
+        Self { socket, kind, body }
+    }
+}
 struct ReceiverState {
     actor: Weak<ScheduledActor>,
     options: crate::owned_async::Options,
@@ -20,15 +41,15 @@ struct ReceiverState {
     packet: Packet,
     limit: usize,
     read: Option<u64>,
-    events: VecDeque<Vec<Value>>,
+    events: VecDeque<SocketEvent>,
 }
 impl ReceiverState {
     fn push(&mut self, socket: u64, kind: u64, body: Vec<u8>) {
-        self.events.push_back(vec![
-            Value::U64(socket),
-            Value::U64(kind),
-            Value::Bytes(body.into()),
-        ]);
+        self.events.push_back(SocketEvent {
+            socket,
+            kind,
+            body: body.into(),
+        });
     }
     fn data(&mut self, socket: u64, bytes: Vec<u8>) {
         self.push(socket, 0, bytes);
@@ -110,10 +131,7 @@ impl Subscriptions {
                 let queued = s
                     .events
                     .iter()
-                    .filter_map(|e| match e.last() {
-                        Some(Value::Bytes(b)) => Some(b.len()),
-                        _ => None,
-                    })
+                    .map(|e| e.body.len())
                     .sum();
                 reserved = reserved.saturating_add(if handle == *h {
                     queued
@@ -220,10 +238,10 @@ impl Subscriptions {
                     s.events.push_front(event);
                     return true;
                 }
-                match actor.admit_tcp_event(s.handler, event, s.options.clone()) {
+                match actor.admit_tcp_event(s.handler, event.into_args(), s.options.clone()) {
                     Ok(call) => self.calls.push(call),
                     Err(rejected) => {
-                        s.events.push_front(rejected.arguments);
+                        s.events.push_front(SocketEvent::from_args(rejected.arguments));
                         return !process.requested() && !matches!(rejected.fault, Fault::Cancelled);
                     }
                 }

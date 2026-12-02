@@ -400,6 +400,7 @@ impl ValueShape{
     size,align,tag_offset:Some(0),payload_offset:Some(payload_offset)
    })
   }
+  value_limits::validate_all().map_err(LayoutError)?;
   inner(self,0)
  }
  /// Conservative copy predicate for the shared native byte layout.

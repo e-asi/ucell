@@ -104,7 +104,10 @@ impl Scanner{
    "Binary" if ty.arguments.is_empty()=>Kind::Bytes,
    ucellc_parser::TUPLE_TYPE=>Kind::tuple(ty.arguments.iter().map(|arg|Self::ty(arg,types)).collect()),
    "Array" if types.is_copy_type(ty)=>Kind::Copy,
-   "Slice" if ty.arguments.len()==1&&types.value_layout(&ty.arguments[0]).is_some_and(|layout|layout.size>0)=>Kind::Copy,
+   "Slice" if ty.arguments.len()==1&&types.value_layout(&ty.arguments[0]).is_some_and(|layout|layout.size>0)=>{
+    let inner=Self::ty(&ty.arguments[0],types);
+    if inner==Kind::Copy{Kind::Copy}else{Kind::Vector(Box::new(inner))}
+   }
    name if ty.arguments.is_empty()&&types.is_copy_nominal(name)=>Kind::Copy,
    name if ty.arguments.is_empty()&&types.is_valid_nominal(name)=>Kind::Nominal(name.to_owned()),
    name if name.starts_with('&')=>Kind::Borrow,

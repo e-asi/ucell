@@ -504,7 +504,7 @@ impl Writer{
    ValueShape::Vector(child)|ValueShape::Slice(child)=>Ok((size(child)?,max_items)),
    ValueShape::Map(child)=>{
     shape.map_parts().map_err(|e|CodegenError(e.0))?;
-    Ok((size(child)?,max_items.min(1<<30)))
+    Ok((size(child)?,max_items.min(1<<29)))
    }
    _=>fail("native operation requires a heap String or Vec"),
   }
@@ -2733,7 +2733,7 @@ grow:
  }
  if !native_profile&&functions.iter().any(|f|f.kinds.iter().any(contains_map)){
   let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
-  let max_map_items=ucellc_mir::sum_layout::max_container_items().min(1<<30);
+  let max_map_items=ucellc_mir::sum_layout::max_container_items().min(1<<29);
   out.push(include_str!("map_runtime.ll")
    .replace("__SMALL_MAP_LIMIT__",&ucellc_mir::ordered_map::SMALL_MAP_LIMIT.to_string())
    .replace("__MAX_HEAP_BYTES__",&max_heap.to_string())
@@ -3442,5 +3442,9 @@ mod large_collection_stride_tests {
   assert!(!ir.contains("%stridesmall"));
   assert!(ir.contains("i64 512"),"{ir}");
   assert!(ir.contains("i64 520"),"{ir}");
+  // D-05: map buckets must always round to a power of two independent of __MAX_MAP_ITEMS__,
+  // and sidecar allocation must check overflow before malloc.
+  assert!(ir.contains("call i64 @.ucell.heap.vec.storage(i64 %cap, i64 536870912)"),"{ir}");
+  assert!(ir.contains("llvm.uadd.with.overflow.i64(i64 %bytes, i64 %sidecar)"),"{ir}");
  }
 }

@@ -61,15 +61,23 @@ impl MapStorage {
         let cap = (header as u32) as usize;
         let mark = (header >> 32) as usize;
         let used = if mark == 0 { len } else { mark - 1 };
-        let bytes = cap.checked_mul(stride).filter(|&bytes| bytes <= max_work()).ok_or(())?;
+        let limit = max_work();
+        let bytes = cap.checked_mul(stride).filter(|&bytes| bytes <= limit).ok_or(())?;
         if len > used || used > cap || cap > max_nodes() {
             return Err(());
         }
         let data = pointer.add(24);
-        let flags = (mark != 0).then(|| {
-            let bucket_bytes = if cap == 0 { 0 } else { cap.next_power_of_two() * 8 };
-            data.add(bytes + bucket_bytes + cap * 4)
-        });
+        let flags = if mark != 0 {
+            if cap == 0 || cap > (1 << 29) { return Err(()); }
+            let bucket_bytes = cap.checked_next_power_of_two().and_then(|p| p.checked_mul(8)).ok_or(())?;
+            let ranks_bytes = cap.checked_mul(4).ok_or(())?;
+            let sidecar = bucket_bytes.checked_add(ranks_bytes).and_then(|s| s.checked_add(cap)).ok_or(())?;
+            if bytes.checked_add(sidecar).is_none_or(|total| total > limit) { return Err(()); }
+            let flags_offset = bytes.checked_add(bucket_bytes).and_then(|o| o.checked_add(ranks_bytes)).ok_or(())?;
+            Some(data.add(flags_offset))
+        } else {
+            None
+        };
         Ok(Self { data, len, used, flags })
     }
 
@@ -107,7 +115,8 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             }
         }
         ValueShape::Struct { fields, .. } => {
-            let mut values = Vec::with_capacity(fields.len());
+            let mut values = Vec::new();
+            values.try_reserve_exact(fields.len()).map_err(|_| ())?;
             for slot in shape.field_slots().map_err(|_|())? {
                 let (offset,child,_)=slot.map_err(|_|())?;
                 values.push(decode(child, source.add(offset), budget)?);
@@ -120,7 +129,8 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             let stride = child.layout().map_err(|_| ())?.size;
             let storage = MapStorage::read(pointer, stride)?;
             budget.take(storage.used.checked_mul(stride).ok_or(())?)?;
-            let mut entries = Vec::with_capacity(storage.len);
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(storage.len).map_err(|_| ())?;
             for index in 0..storage.used {
                 if !storage.active(index) { continue; }
                 let Value::Record(mut fields) = decode(child, storage.data.add(index * stride), budget)? else { return Err(()); };
@@ -134,7 +144,8 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         ValueShape::Vector(child) => {
             let stride = child.layout().map_err(|_| ())?.size;
             let (data, len) = header(source, stride, budget)?;
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::new();
+            values.try_reserve_exact(len).map_err(|_| ())?;
             for index in 0..len { values.push(decode(child, data.add(index * stride), budget)?); }
             let p=ptr::read_unaligned(source.cast::<*const u8>());
             let capacity=ptr::read_unaligned(p.add(16).cast::<u64>()) as usize;
@@ -150,13 +161,15 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         ValueShape::Slice(child) => {
             let stride = child.layout().map_err(|_| ())?.size;
             let (data, len) = header(source, stride, budget)?;
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::new();
+            values.try_reserve_exact(len).map_err(|_| ())?;
             for index in 0..len { values.push(decode(child, data.add(index * stride), budget)?); }
             Value::Slice(values)
         }
         ValueShape::Array(child, length) => {
             let stride = child.layout().map_err(|_| ())?.size;
-            let mut values = Vec::with_capacity(*length);
+            let mut values = Vec::new();
+            values.try_reserve_exact(*length).map_err(|_| ())?;
             for i in 0..*length { values.push(decode(child, source.add(i * stride), budget)?); }
             Value::Array(values)
         }

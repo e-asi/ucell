@@ -114,6 +114,56 @@ fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
     }
 }
 
+fn try_alloc_words(ctx: &mut JitContext, words: usize) -> Option<ArenaVec<u64>> {
+    let Some(bytes) = words.checked_mul(8) else {
+        ctx.fault = FAULT_MEMORY;
+        return None;
+    };
+    if !check_mem(ctx, bytes) {
+        return None;
+    }
+    let mut data = ArenaVec::new_in(Arena);
+    if data.try_reserve_exact(words).is_err() {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+        ctx.fault = FAULT_MEMORY;
+        return None;
+    }
+    Some(data)
+}
+
+fn try_reserve_extra(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
+    let cur_len = ctx.vecs[idx].data.len();
+    let old_cap = ctx.vecs[idx].data.capacity();
+    let Some(target_len) = cur_len.checked_add(extra_words) else {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    };
+    if target_len <= old_cap {
+        return true;
+    }
+    let delta_words = target_len - old_cap;
+    let Some(min_bytes) = delta_words.checked_mul(8) else {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    };
+    if ctx.heap_bytes.checked_add(min_bytes).is_none_or(|n| n > ctx.max_memory_bytes) {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    if ctx.vecs[idx].data.try_reserve(extra_words).is_err() {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    let new_cap = ctx.vecs[idx].data.capacity();
+    if new_cap > old_cap {
+        let actual = (new_cap - old_cap).saturating_mul(8);
+        if !check_mem(ctx, actual) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) extern "C" fn jit_vec_new(
     ctx: *mut JitContext,
     elem_slots: u32,
@@ -131,26 +181,28 @@ pub(super) extern "C" fn jit_vec_new(
         return 0;
     }
     let slots = elem_slots as usize;
-    let data = ArenaVec::with_capacity_in(cap.saturating_mul(slots), Arena);
-    if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+    let Some(words) = cap.checked_mul(slots) else {
+        ctx.fault = FAULT_MEMORY;
         return 0;
-    }
+    };
+    let Some(data) = try_alloc_words(ctx, words) else {
+        return 0;
+    };
     push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
 }
 
 pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(src) = ctx.vecs.get(handle as usize) else {
+    let Some((words, elem_slots, max_len, capacity)) =
+        ctx.vecs.get(handle as usize).map(|v| (v.data.len(), v.elem_slots, v.max_len, v.capacity))
+    else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let data = src.data.clone();
-    let elem_slots = src.elem_slots;
-    let max_len = src.max_len;
-    let capacity = src.capacity;
-    if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+    let Some(mut data) = try_alloc_words(ctx, words) else {
         return 0;
-    }
+    };
+    data.extend_from_slice(&ctx.vecs[handle as usize].data);
     push_vec(ctx, JitVec { elem_slots, max_len, capacity, data })
 }
 
@@ -191,22 +243,20 @@ pub(super) extern "C" fn jit_vec_push1(
         return 0;
     };
     if moved != 0 {
-        let old_cap = vector.data.capacity();
+        if !try_reserve_extra(ctx, idx, 1) {
+            return 0;
+        }
+        let vector = &mut ctx.vecs[idx];
         vector.data.push(val);
         vector.capacity = new_logical_cap;
-        let new_cap = vector.data.capacity();
         ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: (len + 1) as u64 };
-        if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
-            return 0;
-        }
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in(len + 1, Arena);
-        data.extend_from_slice(&vector.data);
-        data.push(val);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+        let Some(mut data) = try_alloc_words(ctx, len + 1) else {
             return 0;
-        }
+        };
+        data.extend_from_slice(&ctx.vecs[idx].data);
+        data.push(val);
         push_vec(ctx, JitVec { elem_slots: 1, max_len, capacity: new_logical_cap, data })
     }
 }
@@ -291,12 +341,15 @@ pub(super) extern "C" fn jit_vec_push_tmp(ctx: *mut JitContext, handle: u64, mov
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let mut data = ArenaVec::with_capacity_in((len + 1) * slots, Arena);
-    data.extend_from_slice(&vector.data);
-    data.extend_from_slice(&ctx.vec_tmp[..slots]);
-    if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+    let Some(words) = (len + 1).checked_mul(slots) else {
+        ctx.fault = FAULT_MEMORY;
         return 0;
-    }
+    };
+    let Some(mut data) = try_alloc_words(ctx, words) else {
+        return 0;
+    };
+    data.extend_from_slice(&ctx.vecs[idx].data);
+    data.extend_from_slice(&ctx.vec_tmp[..slots]);
     push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity, data })
 }
 
@@ -587,21 +640,25 @@ pub(super) extern "C" fn jit_vec_reserve(
         return 0;
     };
     if moved != 0 {
-        let old_cap = ctx.vecs[idx].data.capacity();
-        ctx.vecs[idx].data.reserve(additional.saturating_mul(slots));
-        ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
-        if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
+        let Some(extra_words) = additional.checked_mul(slots) else {
+            ctx.fault = FAULT_MEMORY;
+            return 0;
+        };
+        if !try_reserve_extra(ctx, idx, extra_words) {
             return 0;
         }
+        ctx.vecs[idx].capacity = new_logical_cap;
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in(needed.saturating_mul(slots), Arena);
-        data.extend_from_slice(&ctx.vecs[idx].data);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
+        let Some(words) = needed.checked_mul(slots) else {
+            ctx.fault = FAULT_MEMORY;
             return 0;
-        }
+        };
+        let Some(mut data) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        data.extend_from_slice(&ctx.vecs[idx].data);
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: new_logical_cap, data })
     }
 }
@@ -631,25 +688,30 @@ pub(super) extern "C" fn jit_vec_extend(
         return 0;
     };
     if moved != 0 {
-        let Some(extra) = copy_elements(ctx, oidx, 0..olen * slots, shape_id) else {
+        let Some(extra_words) = olen.checked_mul(slots) else {
+            ctx.fault = FAULT_MEMORY;
             return 0;
         };
-        let old_cap = ctx.vecs[idx].data.capacity();
-        ctx.vecs[idx].data.extend_from_slice(&extra);
-        ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
-        if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
+        if !try_reserve_extra(ctx, idx, extra_words) {
             return 0;
         }
+        let Some(extra) = copy_elements(ctx, oidx, 0..extra_words, shape_id) else {
+            return 0;
+        };
+        ctx.vecs[idx].data.extend_from_slice(&extra);
+        ctx.vecs[idx].capacity = new_logical_cap;
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in(total.saturating_mul(slots), Arena);
+        let Some(words) = total.checked_mul(slots) else {
+            ctx.fault = FAULT_MEMORY;
+            return 0;
+        };
+        let Some(mut data) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
         data.extend_from_slice(&ctx.vecs[idx].data);
         data.extend_from_slice(&ctx.vecs[oidx].data);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         if clone_children(ctx, &mut data, slots, shape_id).is_none() {
             return 0;
         }

@@ -317,6 +317,7 @@ pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
  checked.map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
 }
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
+ ucellc_parser::value_limits::validate_all().map_err(|e|vec![Diagnostic::new("arguments","E_LIMIT_CONFIG",e)])?;
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
  let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};

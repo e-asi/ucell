@@ -20,12 +20,16 @@ check:
   %indexed = icmp ne i64 %mark, 0
   %last = sub i64 %mark, 1
   %used = select i1 %indexed, i64 %last, i64 %len
-  %bytes = mul i64 %cap, %stride
+  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
+  %bytes = extractvalue { i64, i1 } %pair, 0
+  %overflow = extractvalue { i64, i1 } %pair, 1
+  %nooverflow = xor i1 %overflow, true
   %len_ok = icmp ule i64 %len, %used
   %used_ok = icmp ule i64 %used, %cap
   %cap_ok = icmp ule i64 %cap, __MAX_MAP_ITEMS__
   %bytes_ok = icmp ule i64 %bytes, __MAX_HEAP_BYTES__
-  %a = and i1 %len_ok, %used_ok
+  %a0 = and i1 %len_ok, %used_ok
+  %a = and i1 %a0, %nooverflow
   %b = and i1 %cap_ok, %bytes_ok
   %valid = and i1 %a, %b
   br i1 %valid, label %done, label %bad
@@ -54,7 +58,9 @@ entry:
 
 define internal i64 @.ucell.map.buckets(i64 %cap) alwaysinline {
 entry:
-  %rounded = call i64 @.ucell.heap.vec.storage(i64 %cap, i64 __MAX_MAP_ITEMS__)
+  ; Always return 2 * next_power_of_two(cap), independent of __MAX_MAP_ITEMS__,
+  ; so hash probing (& (count - 1)) and Rust MapStorage::read agree for all capacities.
+  %rounded = call i64 @.ucell.heap.vec.storage(i64 %cap, i64 536870912)
   %count = shl i64 %rounded, 1
   ret i64 %count
 }
@@ -334,9 +340,21 @@ allocate:
   %buckets = call i64 @.ucell.map.buckets(i64 %cap)
   %bucket_bytes = shl i64 %buckets, 2
   %aux = mul i64 %cap, 5
-  %sidecar = add i64 %bucket_bytes, %aux
+  %sc_pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %bucket_bytes, i64 %aux)
+  %sidecar = extractvalue { i64, i1 } %sc_pair, 0
+  %sc_ov = extractvalue { i64, i1 } %sc_pair, 1
+  %pay_pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %bytes, i64 %sidecar)
+  %payload = extractvalue { i64, i1 } %pay_pair, 0
+  %pay_ov = extractvalue { i64, i1 } %pay_pair, 1
+  %no_sc_ov = xor i1 %sc_ov, true
+  %no_pay_ov = xor i1 %pay_ov, true
+  %pay_ok = icmp ule i64 %payload, __MAX_HEAP_BYTES__
+  %tot_ok0 = and i1 %no_sc_ov, %no_pay_ov
+  %tot_ok = and i1 %tot_ok0, %pay_ok
+  br i1 %tot_ok, label %do_alloc, label %bad
+do_alloc:
   %start = add i64 %bytes, 24
-  %total = add i64 %start, %sidecar
+  %total = add i64 %payload, 24
   %memory = call ptr @malloc(i64 %total)
   %allocated = icmp ne ptr %memory, null
   br i1 %allocated, label %initialize, label %bad
