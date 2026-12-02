@@ -44,7 +44,7 @@ Endpoint 为每个成功本地订阅预留一个一次性 latch，与固定 128 
 
 VM 每个 observer 最多 64 个句柄，本地表硬上限 1024，实际还受 Endpoint 128 槽约束。远程取消在需要时保留有界 Unwatch 清理项，直到本地写完或原连接关闭，不能为了立即复用容量而泄漏对端订阅。通知回执的 Drop 恢复领取；完整提交或取消才归还订阅槽。
 
-RPC 包装升级 **UCELRPC4**，元数据 ucell-rpc-v4，新增 Watch/Watched/Unwatch/Down 控制种类。两端必须同时更新，不与 v1/v2/v3 自动互通。控制帧携带完整 192 位监视 Ref，校验连接代际、节点身份、Actor 地址和精确 schema。保留 Cookie hello v2 与 UCELWIRE/UCELRESP 业务格式。
+RPC 包装升级 **CELRPC04**，元数据 cel-rpc-v4，新增 Watch/Watched/Unwatch/Down 控制种类。两端必须同时更新，不与 v1/v2/v3 自动互通。控制帧携带完整 192 位监视 Ref，校验连接代际、节点身份、Actor 地址和精确 schema。保留 Cookie hello v2 与 CELWIRE1/CELRESP1 业务格式。
 
 监视控制不占请求/回复 data credit，也不执行 Actor；每个写线程每轮最多处理四条监视控制，再给心跳响应和业务队列机会。控制状态只保存在有界登记表，未写完的通知不会因为普通写队列满而消失。远程 ACK/DOWN、连接关闭与建立超时唤醒现有 VM 控制面，不创建额外监视线程。
 

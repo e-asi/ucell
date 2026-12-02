@@ -1,0 +1,805 @@
+//! Local Actor resources. The registry belongs to the scheduler domain and
+//! is independent of the Shared cell tracer. Never acquire an Actor lock here.
+mod atomic;
+mod mutex;
+mod reclaim;
+mod table;
+
+use crate::{scheduled_actor::Effect, Fault};
+use reclaim::ManagedTable;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    Arc, RwLock, Weak,
+};
+use celc_mir::sum_layout::{Value, ValueShape};
+
+const MAX_RESOURCES: usize = 4096;
+const MAX_TABLE_NAME_BYTES: usize = 128;
+
+const ACCESS_PUBLIC: u8 = 0;
+const ACCESS_PROTECTED: u8 = 1;
+const ACCESS_PRIVATE: u8 = 2;
+
+fn is_table_module(module: &str) -> bool {
+    matches!(
+        module,
+        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table" | "zset_table" | "cache_table"
+    )
+}
+
+struct TableEntry {
+    table: ManagedTable,
+    access: AtomicU8,
+}
+
+impl TableEntry {
+    fn new(table: ManagedTable) -> Self {
+        Self {
+            table,
+            access: AtomicU8::new(ACCESS_PUBLIC),
+        }
+    }
+
+    fn set_access(&self, mode: &str) -> Result<(), String> {
+        let code = match mode {
+            "public" => ACCESS_PUBLIC,
+            "protected" => ACCESS_PROTECTED,
+            "private" => ACCESS_PRIVATE,
+            _ => return Err("table access must be \"public\", \"protected\", or \"private\"".into()),
+        };
+        self.access.store(code, Ordering::Release);
+        Ok(())
+    }
+
+    fn check_access(&self, caller: u64, creator: u64, is_write: bool) -> Result<(), String> {
+        if caller == creator {
+            return Ok(());
+        }
+        match self.access.load(Ordering::Acquire) {
+            ACCESS_PUBLIC => Ok(()),
+            ACCESS_PROTECTED if !is_write => Ok(()),
+            ACCESS_PROTECTED => Err("protected table allows writes only from its owner".into()),
+            _ => Err("private table allows access only from its owner".into()),
+        }
+    }
+}
+
+enum Resource {
+    Table(Box<TableEntry>),
+    Atomic(atomic::Atomic),
+    Mutex(Arc<mutex::ActorMutex>),
+}
+impl Resource {
+    fn module(&self) -> &'static str {
+        match self {
+            Self::Table(entry) => entry.table.module(),
+            Self::Atomic(_) => "atomic",
+            Self::Mutex(_) => "mutex",
+        }
+    }
+    fn limits(&self) -> (usize, usize) {
+        match self {
+            Self::Table(entry) => entry.table.reservations(),
+            _ => (0, 0),
+        }
+    }
+    fn close(&self) {
+        if let Self::Mutex(lock) = self {
+            lock.close();
+        }
+    }
+}
+#[derive(Default)]
+struct Resources {
+    entries: HashMap<u64, (u64, Resource)>,
+    table_ids: std::collections::BTreeSet<u64>,
+    // Reverse ownership index, maintained under the same write guard as
+    // entries. Actor retirement visits only that owner's live handles.
+    by_owner: HashMap<u64, HashSet<u64>>,
+    // Live actors that opted into table ownership/heir eligibility via self_id()
+    // or resource creation. Guaranteed to invoke retire() on exit.
+    known_live_actors: HashSet<u64>,
+    // Table heir index: table_id -> heir_actor_id, plus reverse index so an
+    // heir exiting before the owner clears its pending inheritance cleanly.
+    heirs: HashMap<u64, u64>,
+    by_heir: HashMap<u64, HashSet<u64>>,
+    // Domain-local named table registry (ETS named_table equivalent).
+    names: HashMap<String, u64>,
+    by_id_name: HashMap<u64, String>,
+    reserved: usize,
+    rows: u128,
+    bytes: u128,
+}
+impl Resources {
+    fn release(&mut self, count: usize, (rows, bytes): (u128, u128)) {
+        self.reserved -= count;
+        self.rows -= rows;
+        self.bytes -= bytes;
+    }
+    fn unregister_name(&mut self, id: u64) {
+        if let Some(name) = self.by_id_name.remove(&id) {
+            self.names.remove(&name);
+        }
+    }
+    fn clear_heir(&mut self, id: u64) {
+        if let Some(heir) = self.heirs.remove(&id) {
+            if let Some(set) = self.by_heir.get_mut(&heir) {
+                set.remove(&id);
+                if set.is_empty() {
+                    self.by_heir.remove(&heir);
+                }
+            }
+        }
+    }
+    fn set_heir_unchecked(&mut self, id: u64, heir: u64) {
+        self.clear_heir(id);
+        self.heirs.insert(id, heir);
+        self.by_heir.entry(heir).or_default().insert(id);
+    }
+}
+#[derive(Default)]
+pub(crate) struct Registry {
+    resources: Arc<RwLock<Resources>>,
+    waiters: mutex::Waiters,
+    reclaimer: reclaim::Reclaimer,
+}
+
+pub(crate) enum Action {
+    Reply(Value),
+    Wait,
+}
+
+fn is_binary_pair(shape: &ValueShape) -> bool {
+    matches!(
+        shape,
+        ValueShape::Struct { fields, .. }
+            if shape.is_tuple()
+                && fields.len() == 2
+                && fields[0].1 == ValueShape::Binary
+                && fields[1].1 == ValueShape::Binary
+    )
+}
+
+/// MEM-16: Unified memory attribution snapshot across all live shared tables
+/// and concurrency resources in an Actor runtime domain. Zero hot-path overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableMemoryAttribution {
+    pub table_count: usize,
+    pub atomic_count: usize,
+    pub mutex_count: usize,
+    pub named_tables: usize,
+    pub active_heirs: usize,
+    pub live_entries: usize,
+    pub live_bytes: usize,
+    pub reserved_entries: usize,
+    pub reserved_bytes: usize,
+    pub set_bytes: usize,
+    pub ordered_set_bytes: usize,
+    pub bag_bytes: usize,
+    pub duplicate_bag_bytes: usize,
+    pub zset_bytes: usize,
+    pub cache_bytes: usize,
+    pub estimated_overhead_bytes: usize,
+    pub pending_reclaim_tables: usize,
+}
+
+/// Check the declared effect reply before an operation can mutate shared state.
+pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
+    use ValueShape as S;
+    let Some(S::Result(ok, err)) = shape else {
+        return false;
+    };
+    if **err != S::HeapText {
+        return false;
+    }
+    match (output, ok.as_ref()) {
+        ("u64", S::U64) | ("bool", S::Bool) | ("i64", S::I64) => true,
+        ("f64", S::Float(celc_mir::sum_layout::FloatKind::F64)) => true,
+        ("Option<f64>", S::Option(s)) => {
+            matches!(s.as_ref(), S::Float(celc_mir::sum_layout::FloatKind::F64))
+        }
+        ("Vec<{Binary,f64}>", S::Vector(s)) => matches!(
+            s.as_ref(),
+            S::Struct { fields, .. }
+                if s.is_tuple()
+                    && fields.len() == 2
+                    && fields[0].1 == S::Binary
+                    && matches!(fields[1].1, S::Float(celc_mir::sum_layout::FloatKind::F64))
+        ),
+        ("{u64,u64,u64,u64}", S::Struct { fields, .. }) => {
+            ok.is_tuple() && fields.len() == 4 && fields.iter().all(|(_, f)| *f == S::U64)
+        }
+        ("Option<u64>", S::Option(s)) => **s == S::U64,
+        ("Option<Binary>", S::Option(s)) => **s == S::Binary,
+        ("Option<i64>", S::Option(s)) => **s == S::I64,
+        ("Vec<Binary>", S::Vector(s)) => **s == S::Binary,
+        ("Vec<Option<Binary>>", S::Vector(s)) => {
+            matches!(s.as_ref(), S::Option(item) if **item == S::Binary)
+        }
+        ("Option<{u64, Binary}>", S::Option(s)) => matches!(s.as_ref(), S::Struct{fields,..}
+            if s.is_tuple() && fields.len()==2 && fields[0].1==S::U64 && fields[1].1==S::Binary),
+        ("Option<{Binary, Binary}>", S::Option(s)) => is_binary_pair(s),
+        ("Vec<{Binary, Binary}>", S::Vector(s)) => is_binary_pair(s),
+        ("{u64, Vec<{Binary, Binary}>}", S::Struct { fields, .. }) => {
+            ok.is_tuple()
+                && fields.len() == 2
+                && fields[0].1 == S::U64
+                && matches!(&fields[1].1, S::Vector(item) if is_binary_pair(item))
+        }
+        _ => false,
+    }
+}
+
+impl Registry {
+    /// MEM-16: Collect live memory attribution across all tables and resources.
+    pub fn memory_attribution(&self) -> TableMemoryAttribution {
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = TableMemoryAttribution {
+            named_tables: state.names.len(),
+            active_heirs: state.heirs.len(),
+            reserved_entries: usize::try_from(state.rows).unwrap_or(usize::MAX),
+            reserved_bytes: usize::try_from(state.bytes).unwrap_or(usize::MAX),
+            pending_reclaim_tables: self.reclaimer.pending_tables(),
+            ..TableMemoryAttribution::default()
+        };
+        for (_, resource) in state.entries.values() {
+            match resource {
+                Resource::Table(entry) => {
+                    out.table_count += 1;
+                    let (entries, bytes) = entry.table.live_usage();
+                    out.live_entries = out.live_entries.saturating_add(entries);
+                    out.live_bytes = out.live_bytes.saturating_add(bytes);
+                    out.estimated_overhead_bytes = out
+                        .estimated_overhead_bytes
+                        .saturating_add(entry.table.estimated_overhead_bytes());
+                    match entry.table.module() {
+                        "table" => out.set_bytes = out.set_bytes.saturating_add(bytes),
+                        "ordered_set_table" => {
+                            out.ordered_set_bytes = out.ordered_set_bytes.saturating_add(bytes)
+                        }
+                        "bag_table" => out.bag_bytes = out.bag_bytes.saturating_add(bytes),
+                        "duplicate_bag_table" => {
+                            out.duplicate_bag_bytes = out.duplicate_bag_bytes.saturating_add(bytes)
+                        }
+                        "zset_table" => out.zset_bytes = out.zset_bytes.saturating_add(bytes),
+                        "cache_table" => out.cache_bytes = out.cache_bytes.saturating_add(bytes),
+                        _ => {}
+                    }
+                }
+                Resource::Atomic(_) => out.atomic_count += 1,
+                Resource::Mutex(_) => out.mutex_count += 1,
+            }
+        }
+        out
+    }
+    fn insert(&self, owner: u64, resource: Resource) -> Result<Value, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static NAMESPACE: OnceLock<u64> = OnceLock::new();
+        if matches!(&resource, Resource::Table(entry) if reclaim::prepare_for(&entry.table)) {
+            self.prepare_reclaimer()?;
+        }
+        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+        let (rows, bytes) = resource.limits();
+        if state.reserved >= MAX_RESOURCES {
+            return Err("Actor group shared resource limit reached".into());
+        }
+        // Randomize the starting namespace across process restarts. The odd
+        // multiplier permutes all u64s, keeping IDs unique within the process.
+        let stride =
+            NAMESPACE.get_or_init(|| RandomState::new().hash_one("cel local resources") | 1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "shared resource identities exhausted")?
+            .wrapping_mul(*stride);
+        if matches!(resource,Resource::Table(_)){state.table_ids.insert(id);}
+        state.entries.insert(id, (owner, resource));
+        state.by_owner.entry(owner).or_default().insert(id);
+        state.known_live_actors.insert(owner);
+        state.reserved += 1;
+        state.rows += rows as u128;
+        state.bytes += bytes as u128;
+        Ok(Value::U64(id))
+    }
+    fn remove(&self, owner: u64, module: &str, id: u64) -> Result<Value, String> {
+        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+        let Some((creator, resource)) = state.entries.get(&id) else {
+            return Ok(Value::Bool(false));
+        };
+        if resource.module() != module || *creator != owner {
+            return Err("only the owner can close a matching resource".into());
+        }
+        let (_, resource) = state.entries.remove(&id).unwrap();
+        state.table_ids.remove(&id);
+        state.unregister_name(id);
+        state.clear_heir(id);
+        let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
+        let indexed = handles.remove(&id);
+        debug_assert!(indexed);
+        if handles.is_empty() {
+            state.by_owner.remove(&owner);
+        }
+        drop(state);
+        match resource {
+            Resource::Table(entry) => self.dispose_tables(reclaim::Tables::One(Box::new(entry.table))),
+            resource => {
+                resource.close();
+                drop(resource);
+                self.resources
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release(1, (0, 0));
+            }
+        }
+        Ok(Value::Bool(true))
+    }
+    pub(crate) fn retire(&self, owner: u64) {
+        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+        state.known_live_actors.remove(&owner);
+        // If this exiting actor was designated as an heir for any live tables,
+        // clear those heir designations so they never transfer to a dead actor.
+        if let Some(pending_heirs) = state.by_heir.remove(&owner) {
+            for table_id in pending_heirs {
+                state.heirs.remove(&table_id);
+            }
+        }
+        let Some(handles) = state.by_owner.remove(&owner) else {
+            return;
+        };
+        let mut other = Vec::new();
+        let mut tables = Vec::new();
+        for id in handles {
+            // Check whether this table has a live heir to inherit ownership.
+            let live_heir = state
+                .heirs
+                .get(&id)
+                .copied()
+                .filter(|&heir| heir != owner && state.known_live_actors.contains(&heir));
+            if let Some(heir) = live_heir {
+                state.clear_heir(id);
+                if let Some((creator, _)) = state.entries.get_mut(&id) {
+                    debug_assert_eq!(*creator, owner);
+                    *creator = heir;
+                    state.by_owner.entry(heir).or_default().insert(id);
+                    continue;
+                }
+            }
+            state.clear_heir(id);
+            let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
+            state.table_ids.remove(&id);
+            debug_assert_eq!(creator, owner);
+            state.unregister_name(id);
+            match resource {
+                Resource::Table(entry) => tables.push(entry.table),
+                resource => other.push(resource),
+            }
+        }
+        drop(state);
+        if !other.is_empty() {
+            let count = other.len();
+            for resource in other {
+                resource.close();
+            }
+            self.resources
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(count, (0, 0));
+        }
+        if !tables.is_empty() {
+            self.dispose_tables(reclaim::Tables::Batch(tables));
+        }
+    }
+    fn prepare_reclaimer(&self) -> Result<(), String> {
+        let resources = Arc::clone(&self.resources);
+        self.reclaimer.prepare(move |count, limits| {
+            resources
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(count, limits)
+        })
+    }
+    fn dispose_tables(&self, mut tables: reclaim::Tables) {
+        if tables.offload() && self.prepare_reclaimer().is_ok() {
+            tables = match self.reclaimer.submit(tables) {
+                Ok(()) => return,
+                Err(tables) => tables,
+            }
+        }
+        // If the thread cannot start or the service is already shutting down,
+        // destroy synchronously so no allocations or reservations leak.
+        let (count, limits) = tables.destroy();
+        self.resources
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(count, limits);
+    }
+    pub(crate) fn finish(&self) {
+        self.reclaimer.finish();
+    }
+    pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
+        use std::ops::Bound::{Excluded,Unbounded};
+        let state=self.resources.try_read().ok()?;
+        let rows=state.table_ids.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|id|{
+            let (owner,Resource::Table(entry))=state.entries.get(id)? else{return None};
+            let (count,bytes)=match &entry.table{ManagedTable::OrderedSet(t)=>t.try_usage()?,t=>t.live_usage()};
+            Some(crate::scheduled_actor::observer::TableInfo{id:*id,owner:*owner,name:state.by_id_name.get(id).cloned(),kind:entry.table.module(),
+                rows:count,bytes,limits:entry.table.limits(),access:match entry.access.load(Ordering::Acquire){ACCESS_PRIVATE=>"private",ACCESS_PROTECTED=>"protected",_=>"public"},browse:entry.access.load(Ordering::Acquire)!=ACCESS_PRIVATE})
+        }).collect::<Option<Vec<_>>>()?;
+        Some((state.table_ids.len(),rows))
+    }
+    pub(crate) fn observer_rows(&self,id:u64,cursor:u64,limit:usize,key:Option<&[u8]>)->Result<Option<(Option<u64>,Vec<cel_table::snapshots::RowPreview>)>, &'static str>{
+        let Ok(state)=self.resources.try_read() else{return Ok(None)};
+        let Some((_,Resource::Table(entry)))=state.entries.get(&id) else{return Err("Table closed")};
+        if entry.access.load(Ordering::Acquire)==ACCESS_PRIVATE{return Err("Private table");}
+        Ok(match &entry.table{
+            ManagedTable::Set(t)=>t.preview(cursor,limit),
+            ManagedTable::Cache(t)=>t.preview(cursor,limit),
+            ManagedTable::OrderedSet(t)=>t.preview(cursor,limit),
+            ManagedTable::ZSet(t)=>t.preview(cursor,limit),
+            ManagedTable::Bag(t)|ManagedTable::DuplicateBag(t)=>t.preview_key(key.ok_or("请选择要查看的键")?,cursor,limit),
+        })
+    }
+    pub(crate) fn table_point(
+        &self, owner: u64, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
+    ) -> Result<Value, String> {
+        let Some((Value::U64(id), args)) = args.split_first_mut() else {
+            return Err("expected a shared resource handle".into());
+        };
+        // Hold the same registry read guard as execute() until the operation
+        // completes. Close and ownership transfers must observe this ordering.
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let Some((creator, Resource::Table(entry))) = state.entries.get(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let ManagedTable::Set(set) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        entry.check_access(owner, *creator, table::is_write_op("table", point.operation))?;
+        table::execute_set(set, point.operation, args)
+    }
+    pub(crate) fn execute(
+        &self,
+        owner: u64,
+        scope: &Weak<AtomicBool>,
+        module: &str,
+        op: &str,
+        args: &mut [Value],
+        owns_resources: &mut bool,
+    ) -> Result<Action, String> {
+        if op == "new" || op.starts_with("new_") {
+            let resource = match module {
+                m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, op, args)?))),
+                "atomic" => Resource::Atomic(atomic::create(op, args)?),
+                "mutex" if args.is_empty() => Resource::Mutex(Arc::default()),
+                _ => return Err("invalid shared resource constructor".into()),
+            };
+            let handle = self.insert(owner, resource)?;
+            *owns_resources = true;
+            return Ok(Action::Reply(handle));
+        }
+        if op == "memory_stats" && is_table_module(module) {
+            if !args.is_empty() {
+                return Err("memory_stats expects no arguments".into());
+            }
+            let m = self.memory_attribution();
+            return Ok(Action::Reply(Value::Record(vec![
+                Value::U64(m.table_count as u64),
+                Value::U64(m.live_entries as u64),
+                Value::U64(m.live_bytes as u64),
+                Value::U64(m.reserved_bytes as u64),
+            ])));
+        }
+        if op == "self_id" && is_table_module(module) {
+            if !args.is_empty() {
+                return Err("self_id expects no arguments".into());
+            }
+            if !*owns_resources {
+                self.resources
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .known_live_actors
+                    .insert(owner);
+                *owns_resources = true;
+            }
+            return Ok(Action::Reply(Value::U64(owner)));
+        }
+        if op == "whereis" && is_table_module(module) {
+            let [Value::Text(name)] = args else {
+                return Err("whereis expects a table name string".into());
+            };
+            let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+            let found = state.names.get(name.as_str()).copied().filter(|id| {
+                state
+                    .entries
+                    .get(id)
+                    .is_some_and(|(_, r)| r.module() == module)
+            });
+            return Ok(Action::Reply(
+                found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))),
+            ));
+        }
+        let Some((Value::U64(id), args)) = args.split_first_mut() else {
+            return Err("expected a shared resource handle".into());
+        };
+        if op == "close" && args.is_empty() {
+            return self.remove(owner, module, *id).map(Action::Reply);
+        }
+        if op == "set_heir" && is_table_module(module) {
+            let [Value::U64(heir)] = args else {
+                return Err("set_heir expects a table handle and heir actor id".into());
+            };
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can configure a table heir".into());
+            }
+            if *heir == 0 {
+                state.clear_heir(*id);
+                return Ok(Action::Reply(Value::Bool(true)));
+            }
+            if *heir == owner {
+                return Err("a table owner cannot set itself as heir".into());
+            }
+            if !state.known_live_actors.contains(heir) {
+                return Err("heir actor is not alive or not registered in this domain".into());
+            }
+            state.set_heir_unchecked(*id, *heir);
+            return Ok(Action::Reply(Value::Bool(true)));
+        }
+        if op == "give_away" && is_table_module(module) {
+            let [Value::U64(new_owner)] = args else {
+                return Err("give_away expects a table handle and target actor id".into());
+            };
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can give away a table".into());
+            }
+            if *new_owner == owner {
+                return Ok(Action::Reply(Value::Bool(true)));
+            }
+            if !state.known_live_actors.contains(new_owner) {
+                return Err("target actor is not alive or not registered in this domain".into());
+            }
+            if let Some(old_set) = state.by_owner.get_mut(&owner) {
+                old_set.remove(id);
+                if old_set.is_empty() {
+                    state.by_owner.remove(&owner);
+                }
+            }
+            if state.heirs.get(id) == Some(new_owner) {
+                state.clear_heir(*id);
+            }
+            state.entries.get_mut(id).unwrap().0 = *new_owner;
+            state.by_owner.entry(*new_owner).or_default().insert(*id);
+            return Ok(Action::Reply(Value::Bool(true)));
+        }
+        if op == "register_name" && is_table_module(module) {
+            let [Value::Text(name)] = args else {
+                return Err("register_name expects a table handle and name string".into());
+            };
+            if name.is_empty() || name.len() > MAX_TABLE_NAME_BYTES {
+                return Err("table name must be 1..=128 bytes".into());
+            }
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some((creator, resource)) = state.entries.get(id) else {
+                return Err("closed, foreign or incorrect shared resource handle".into());
+            };
+            if resource.module() != module || *creator != owner {
+                return Err("only the owner can register a table name".into());
+            }
+            if state.names.contains_key(name.as_str()) {
+                return Ok(Action::Reply(Value::Bool(false)));
+            }
+            state.unregister_name(*id);
+            state.names.insert(name.clone(), *id);
+            state.by_id_name.insert(*id, name.clone());
+            return Ok(Action::Reply(Value::Bool(true)));
+        }
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let (creator, resource) = state
+            .entries
+            .get(id)
+            .filter(|(_, r)| r.module() == module)
+            .ok_or("closed, foreign or incorrect shared resource handle")?;
+        let value = match resource {
+            Resource::Atomic(cell) => cell.execute(op, args)?,
+            Resource::Table(entry) => {
+                if op == "owner_id" {
+                    if !args.is_empty() {
+                        return Err("owner_id expects only the table handle".into());
+                    }
+                    Value::U64(*creator)
+                } else if op == "set_access" {
+                    let [Value::Text(mode)] = args else {
+                        return Err("set_access expects a mode string".into());
+                    };
+                    if *creator != owner {
+                        return Err("only the owner can change table access".into());
+                    }
+                    entry.set_access(mode)?;
+                    Value::Bool(true)
+                } else {
+                    entry.check_access(owner, *creator, table::is_write_op(module, op))?;
+                    let (reply, detached) = table::execute(&entry.table, op, args)?;
+                    if let Some((count, payloads)) = detached {
+                        drop(state);
+                        if count > reclaim::INLINE_DETACHED_ENTRIES
+                            && self.prepare_reclaimer().is_ok()
+                        {
+                            self.reclaimer.submit_detached(payloads);
+                        } else {
+                            drop(payloads);
+                        }
+                        return Ok(Action::Reply(reply));
+                    }
+                    reply
+                }
+            }
+            Resource::Mutex(lock) => match (op, args) {
+                ("try_lock", []) => Value::Bool(lock.try_lock(scope)?),
+                ("unlock", []) => Value::Bool(lock.unlock(scope)?),
+                ("lock_timeout", [Value::U64(ms)]) if *ms <= mutex::MAX_TIMEOUT_MS => {
+                    if lock.try_lock(scope)? {
+                        Value::Bool(true)
+                    } else if *ms == 0 {
+                        Value::Bool(false)
+                    } else {
+                        return Ok(Action::Wait);
+                    }
+                }
+                _ => return Err("invalid mutex operation or timeout (maximum 24 hours)".into()),
+            },
+        };
+        Ok(Action::Reply(value))
+    }
+    pub(crate) fn poll(&self) -> bool {
+        self.waiters.poll()
+    }
+    pub(crate) fn wait_mutex(&self, effect: Effect) -> Result<bool, Fault> {
+        let lock = match effect.request().arguments.as_slice() {
+            [Value::U64(id), Value::U64(_)] => {
+                let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+                state.entries.get(id).and_then(|(_, r)| match r {
+                    Resource::Mutex(lock) => Some(Arc::clone(lock)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        self.waiters.submit(lock, effect)
+    }
+}
+
+#[cfg(test)]
+#[path="concurrent/observer_tests.rs"] mod observer_tests;
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use cel_table::snapshots::{Condition, SnapshotTable};
+
+    #[test]
+    fn owner_index_retirement_preserves_foreign_handles_and_exact_reservations() {
+        let pool = Registry::default();
+        let new_cell = |owner| {
+            let Value::U64(id) = pool.insert(owner, Resource::Atomic(
+                atomic::create("new_u64", &[Value::U64(1)]).unwrap(),
+            )).unwrap() else { panic!("atomic handle") };
+            id
+        };
+        let new_table = |owner| {
+            let Value::U64(id) = pool.insert(owner, Resource::Table(Box::new(TableEntry::new(
+                ManagedTable::Set(SnapshotTable::new(1, 2, 8)),
+            )))).unwrap() else { panic!("table handle") };
+            id
+        };
+        let a = new_cell(1);
+        let b = new_table(1);
+        let c = new_table(2);
+        let foreign: Vec<_> = (10..138).map(new_cell).collect();
+        assert!(pool.remove(2, "atomic", a).is_err());
+        assert!(pool.remove(1, "table", a).is_err());
+        assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(true));
+        assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(false));
+        {
+            let state = pool.resources.read().unwrap();
+            assert_eq!(state.by_owner[&1], HashSet::from([b]));
+            assert_eq!(state.by_owner[&2], HashSet::from([c]));
+            assert_eq!((state.reserved, state.rows, state.bytes), (130, 4, 16));
+        }
+        pool.retire(1);
+        pool.retire(1);
+        pool.retire(999);
+        {
+            let state = pool.resources.read().unwrap();
+            assert!(!state.by_owner.contains_key(&1));
+            assert!(!state.entries.contains_key(&b));
+            assert!(state.entries.contains_key(&c));
+            assert!(foreign.iter().all(|id| state.entries.contains_key(id)));
+            assert_eq!((state.reserved, state.rows, state.bytes), (129, 2, 8));
+        }
+        for (owner, id) in (10..138).zip(foreign) {
+            assert_eq!(pool.remove(owner, "atomic", id).unwrap(), Value::Bool(true));
+        }
+        pool.retire(2);
+        pool.finish();
+        let state = pool.resources.read().unwrap();
+        assert!(state.entries.is_empty());
+        assert!(state.by_owner.is_empty());
+        assert_eq!((state.reserved, state.rows, state.bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn empty_but_allocated_table_holds_quotas_until_background_reclamation_finishes() {
+        let pool = Registry::default();
+        let resources = Arc::clone(&pool.resources);
+        let (dropped, observed) = mpsc::channel();
+        let (allow, blocked) = mpsc::channel();
+        // Freeze the worker just after destruction. This makes the in-flight
+        // reservation observable independent of machine or scheduler speed.
+        pool.reclaimer
+            .prepare(move |count, limits| {
+                dropped.send(()).unwrap();
+                let _ = blocked.recv();
+                resources.write().unwrap().release(count, limits);
+            })
+            .unwrap();
+        let table = SnapshotTable::new(32, 1_048_576, 64 * 1024 * 1024);
+        for i in 0..8192u64 {
+            table
+                .put(i.to_be_bytes().into(), Box::new([]), Condition::Absent)
+                .unwrap();
+        }
+        for i in 0..8192u64 {
+            assert!(table.remove(&i.to_be_bytes(), None));
+        }
+        let Value::U64(id) = pool
+            .insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(table)))))
+            .unwrap()
+        else {
+            panic!("table handle")
+        };
+        assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(true));
+        assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(false));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let state = pool.resources.read().unwrap();
+            assert!(state.entries.is_empty());
+            assert_eq!(
+                (state.rows, state.bytes, state.reserved),
+                (1_048_576, 64 * 1024 * 1024, 1)
+            );
+        }
+        let next = pool.insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(
+            SnapshotTable::new(1, usize::MAX - 1, usize::MAX - 1),
+        ))))).unwrap();
+        let Value::U64(id) = next else { panic!("table handle"); };
+        assert_eq!(pool.memory_attribution().reserved_entries, usize::MAX);
+        assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(true));
+        std::thread::scope(|threads| {
+            let (started, starting) = mpsc::channel();
+            let (finished, stopped) = mpsc::channel();
+            let pool = &pool;
+            threads.spawn(move || {
+                started.send(()).unwrap();
+                pool.finish();
+                finished.send(()).unwrap();
+            });
+            starting.recv().unwrap();
+            let still_draining = stopped.recv_timeout(Duration::from_millis(20)).is_err();
+            allow.send(()).unwrap();
+            stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(still_draining);
+        });
+        let state = pool.resources.read().unwrap();
+        assert_eq!((state.rows, state.bytes, state.reserved), (0, 0, 0));
+    }
+}

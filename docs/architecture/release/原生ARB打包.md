@@ -6,7 +6,7 @@
 
 一次签名发布必须把原生 DLL/SO、编译器产出的 Actor `MessageCatalog`、规范异步 Handler 目录，以及所有 await 之后的状态变更补丁，绑定到**同一个** Ed25519 根上。生成项目里躺 DLL 旁边的状态补丁**不**被宿主授权。`ReleaseManager::prepare` 在加载任何原生映像之前，**只**从经签名校验的 `.arb` 条目集中读取补丁。
 
-打包逻辑由 `ucellc-packager` 的 `NativeActorArtifacts` 和 `ExpectedGeneratedMetadata` 提供。
+打包逻辑由 `celc-packager` 的 `NativeActorArtifacts` 和 `ExpectedGeneratedMetadata` 提供。
 
 收集器只纳入已知的、有界大小的常规文件；它会拒绝符号链接产物、超大的二进制/元数据、畸形的 actor 模块路径、不一致的 Actor schema、不兼容或重叠的同步/异步处理器 ID、非法补丁类型以及单补丁+多补丁冲突。它不递归爬取目录，也不对任意源码资产签名。CLI 打包期间会重新生成源码编译器剖面，因此生成元数据**必须**与当前 `.cer` 编译器的确切输出一致，而不只是 schema 版本相同。
 
@@ -31,7 +31,7 @@
 先生成并构建相应剖面的原生项目，再用能感知源码的命令签名：
 
 ```text
-ucellc actor-arb-sign INPUT.cer ACTOR VERSION PROFILE \
+celc actor-arb-sign INPUT.cer ACTOR VERSION PROFILE \
   PROJECT_DIR NATIVE_FILE TARGET KEY_ID PRIVATE_KEY_FILE \
   COUNTER OUTPUT.arb
 
@@ -41,7 +41,7 @@ PROFILE = sync | hybrid | async:HANDLER | stackless
 例如，对一个已存在生成源码、原生库与元数据的 Hybrid Actor：
 
 ```text
-ucellc actor-arb-sign bank.cer Bank 2 hybrid \
+celc actor-arb-sign bank.cer Bank 2 hybrid \
   build/bank build/bank/target/release/libbank.so \
   x86_64-unknown-linux-gnu local /secure/ed25519.seed \
   17 build/bank-v2.arb
@@ -49,7 +49,7 @@ ucellc actor-arb-sign bank.cer Bank 2 hybrid \
 
 密钥文件恰好包含 32 个原始 Ed25519 种子字节。在 Unix 上不得对同组或其他用户可读；在 Windows 上应设置严格 ACL 并保护所在目录。生成的项目目录**不得**包含私钥。避免通过命令行参数传递原始密钥字节。该命令绝不覆盖已存在的 ARB 路径，并在写入新包后执行 `sync_all`（Unix 上还包括父目录同步）。
 
-源码、处理器、状态版本、编译后的原生二进制、目标与签名密钥由操作者提供。命令会从 `INPUT.cer` 重新计算可信 Actor schema 与预期元数据，一次性收集确切的原生字节与配套元数据，逐字节校验所有元数据与源码重新生成的输出是否一致，对**内存中**的不可变 Bundle 签名，并通过 `ucell-arb::verify` 自校验。包中的 `release_counter` 必须为正，并作为单调回滚下限在外部管理。
+源码、处理器、状态版本、编译后的原生二进制、目标与签名密钥由操作者提供。命令会从 `INPUT.cer` 重新计算可信 Actor schema 与预期元数据，一次性收集确切的原生字节与配套元数据，逐字节校验所有元数据与源码重新生成的输出是否一致，对**内存中**的不可变 Bundle 签名，并通过 `cel-arb::verify` 自校验。包中的 `release_counter` 必须为正，并作为单调回滚下限在外部管理。
 
 **仍存在的重要安全缺口：** 原生二进制字节被签名了，但该命令无法独立证明任意提供的二进制确实由所给源码编译而来。要做到完全可复现/可信的发布流水线，原生编译、产物来源、编译器/工具链哈希、可信构建环境与签名，都应绑定在同一份来源证明之下。生成的 `.cer` 元数据一致性守卫**本身并不**证明原生二进制与源码的对应关系。操作系统装载器依赖与代码签名策略仍是独立要求。
 
@@ -58,8 +58,8 @@ ucellc actor-arb-sign bank.cer Bank 2 hybrid \
 在 Windows 上，先构建新版 DLL，再用同一份 `.cer` 文件签名。下面的 `Counter` 从 `count: u64` 迁移到 `balance: Option<u64>`。
 
 ```powershell
-ucellc actor-stackless-llvm-build examples/vm-actor-bridge/program-code-change.cer Counter 2 build/counter-v2
-ucellc actor-arb-sign examples/vm-actor-bridge/program-code-change.cer Counter 2 stackless build/counter-v2 build/counter-v2/actor-stackless.dll x86_64-pc-windows-msvc local $keyFile 2 build/counter-v2.arb
+celc actor-stackless-llvm-build examples/vm-actor-bridge/program-code-change.cer Counter 2 build/counter-v2
+celc actor-arb-sign examples/vm-actor-bridge/program-code-change.cer Counter 2 stackless build/counter-v2 build/counter-v2/actor-stackless.dll x86_64-pc-windows-msvc local $keyFile 2 build/counter-v2.arb
 ```
 
 新版 Actor 在 `state { balance: Option<u64> = None() }` 后声明原有 Handler 和迁移回调。

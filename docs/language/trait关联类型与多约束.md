@@ -48,14 +48,14 @@ fn read<C:Decode+CodecInfo>(codec:C,text:String)->Result<C::Item,String>{
 - [typed_record_service.cer](../../examples/select-service/typed_record_service.cer)：启动参数、配置及 request/receive 入口。
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service typed_record_service --json
-target/debug/ucell.exe run-project examples/select-service typed_record_service --json -- '{"name":"next","count":9}'
+target/debug/cel.exe run-project examples/select-service typed_record_service --json
+target/debug/cel.exe run-project examples/select-service typed_record_service --json -- '{"name":"next","count":9}'
 node examples/select-service/associated-trait-check.cjs
 ```
 
 检查脚本还从同一份模块声明生成单源常驻入口，再用 `serve --actor "Records<JsonRecordCodec>"` 检查连续请求。当前 serve 本身仍接收一个源文件；本批没有新增 serve-project 或发布包装。
 
-受管与 LLVM 原生段使用同源码，usage 中 executions>0、fallback=false。同步 [associated_values.cer](../../examples/select-service/associated_values.cer) 通过 `ucellc build` 构建 exe 并执行断言。Shell 保存关联类型的具体值和闭包，模块 reload 后仍可使用；影响存活数据布局的 impl 替换被拒绝，最后相关绑定释放后可替换。
+受管与 LLVM 原生段使用同源码，usage 中 executions>0、fallback=false。同步 [associated_values.cer](../../examples/select-service/associated_values.cer) 通过 `celc build` 构建 exe 并执行断言。Shell 保存关联类型的具体值和闭包，模块 reload 后仍可使用；影响存活数据布局的 impl 替换被拒绝，最后相关绑定释放后可替换。
 
 ## 后续边界
 

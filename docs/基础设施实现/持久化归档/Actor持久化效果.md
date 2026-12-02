@@ -1,6 +1,6 @@
 # 持久化 Actor 异步副作用栅栏（原型）
 
-`ucell-async-host` 现在提供 `spawn_durable_pinned`（源码）与
+`cel-async-host` 现在提供 `spawn_durable_pinned`（源码）与
 `spawn_durable_native_pinned`（签名原生 ABI），并显式接收稳定的、
 带 fencing 的 `ActorKey` 与 `Arc<DurableInbox>`。
 

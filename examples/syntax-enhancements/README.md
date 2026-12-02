@@ -1,6 +1,6 @@
 # Syntax Enhancements Example (`LC-05` / `LC-06` / `LC-08` / `LC-11` / `LC-13`)
 
-Demonstrates the UCell language expressiveness enhancements in one runnable program:
+Demonstrates the cel language expressiveness enhancements in one runnable program:
 
 - **LC-08**: Struct field defaults (`level: u64 = 1`) and `..base` record update syntax (`User { level: u1.level + 4, ..u1 }`).
 - **LC-06**: `maybe ... ?= ... else ... end` short-circuiting expression with static `Option`/`Result` arm filtering.
@@ -11,5 +11,5 @@ Demonstrates the UCell language expressiveness enhancements in one runnable prog
 Run:
 
 ```bash
-ucell run examples/syntax-enhancements/main.cer
+cel run examples/syntax-enhancements/main.cer
 ```

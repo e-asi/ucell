@@ -11,13 +11,13 @@ const root = path.resolve(__dirname, '../..');
 const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1'], {
     cwd: root, encoding: 'utf8',
 }));
-execFileSync('cargo', ['build', '--release', '--locked', '-p', 'ucell', '-p', 'ucellc', '--bins'], {
+execFileSync('cargo', ['build', '--release', '--locked', '-p', 'cel', '-p', 'celc', '--bins'], {
     cwd: root, stdio: 'inherit',
 });
 const bin = path.join(metadata.target_directory, 'release');
 const out = path.join(metadata.target_directory, 'syntax-audit', 'latest');
-const compiler = path.join(bin, 'ucellc.exe');
-const runtime = path.join(bin, 'ucell.exe');
+const compiler = path.join(bin, 'celc.exe');
+const runtime = path.join(bin, 'cel.exe');
 fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, 'audit-input.txt'), '0123456789'.repeat(4) + '42');
 
@@ -162,7 +162,7 @@ async function main() {
         timestamp: new Date().toISOString(),
         toolchain: {
             rust: execFileSync('rustc', ['--version'], { cwd: root, encoding: 'utf8' }).trim(),
-            clang: execFileSync(process.env.UCELL_CLANG || 'clang', ['--version'], { cwd: root, encoding: 'utf8' }).split(/\r?\n/)[0],
+            clang: execFileSync(process.env.CEL_CLANG || 'clang', ['--version'], { cwd: root, encoding: 'utf8' }).split(/\r?\n/)[0],
             runtimeSha256: sha(runtime), compilerSha256: sha(compiler),
         },
         probes: results, examples,

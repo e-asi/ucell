@@ -35,8 +35,8 @@ Ref 关联邮箱属于创建请求的 Actor。选择和接收保持在该 Actor�
 
 ## 原生执行
 
-    ucell run-project examples/select-service app --native-segments target/native-service --allow-io --json -- 127.0.0.1:9100
-    ucell serve examples/select-service/resident.cer --actor Store --native-segments target/native-store
+    cel run-project examples/select-service app --native-segments target/native-service --allow-io --json -- 127.0.0.1:9100
+    cel serve examples/select-service/resident.cer --actor Store --native-segments target/native-store
 
 当前支持 Windows x64 的 run/run-project/eval 和本地 serve；普通 main 也可显式启用。检查、单态化、Owned 分段后，入口和目录处理器的分段及普通 helper 进一步拆成最多 16 个 MIR 操作的 LLVM 计算检查点。普通 helper 调用前切开检查点，宿主显式调用栈保存返回位置；计算与 codec/print 仍执行机器码，没有运算解释回退。
 
@@ -50,7 +50,7 @@ Ref 关联邮箱属于创建请求的 Actor。选择和接收保持在该 Actor�
 
 print、print_i64、print_u64、print_bool 经宿主有界回调捕获，支持 UTF-8/NUL、完整整数范围和既有 bool 0/1 格式，不调用 printf 写协议输出。输出计入请求/共享额度、内存和计算量，超限为 E_OUTPUT；故障前已捕获字节保留。新增 begin_v2 私有计量 ABI，旧不配套静态值库无法静默链接。
 
-目录保留 IR、DLL、导出文件和 usage.json，后端为 llvm-owned-checkpoints-v2，记录检查点 executions、yields、controlSteps、checkpointMaxOperations、schedulingFuelLimit、resumeState=host-pc-logical-registers 及 fallback=false；常驻请求结束更新报告。UCELL_CLANG 和 UCELL_VALUE_RUNTIME_LIBRARY 可指定配套工具；默认构建本地静态值库。--check 只验证 IR，不写目录、构建/加载 DLL 或启动 VM。一次性显式请求期限包括准备耗时。
+目录保留 IR、DLL、导出文件和 usage.json，后端为 llvm-owned-checkpoints-v2，记录检查点 executions、yields、controlSteps、checkpointMaxOperations、schedulingFuelLimit、resumeState=host-pc-logical-registers 及 fallback=false；常驻请求结束更新报告。CEL_CLANG 和 CEL_VALUE_RUNTIME_LIBRARY 可指定配套工具；默认构建本地静态值库。--check 只验证 IR，不写目录、构建/加载 DLL 或启动 VM。一次性显式请求期限包括准备耗时。
 
 ## 当前边界
 

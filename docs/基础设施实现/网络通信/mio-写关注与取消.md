@@ -4,4 +4,4 @@
 
 新命令总会通过 Waker 通知 poll 线程。反应器处理 `Interrupted` 的 poll 调用时不会当作致命错误。零长度写路径会完成并释放其 `NativeIo` 钉子，而不发送字节。
 
-`OpToken` 的 generation/取消完成仍由 `ucell-io` 拥有；被取消的部分写操作会报告实际发送的字节数。最终的 Windows/Linux 原生测试与高负载剖析仍待完成。
+`OpToken` 的 generation/取消完成仍由 `cel-io` 拥有；被取消的部分写操作会报告实际发送的字节数。最终的 Windows/Linux 原生测试与高负载剖析仍待完成。

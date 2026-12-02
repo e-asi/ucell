@@ -1,4 +1,4 @@
-//! Performance benchmark for all 4 ETS-style tables in `ucell-table`:
+//! Performance benchmark for all 4 ETS-style tables in `cel-table`:
 //! - `SnapshotTable` (`set`): single-thread & 4-thread concurrent put/get/update_counter/scan
 //! - `OrderedSetTable` (`ordered_set`): put/get/first/next/prefix/range
 //! - `BagTable` (`bag` and `duplicate_bag`): insert/lookup/contains/delete_object
@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
-use ucell_table::bag::BagTable;
-use ucell_table::ordered_set::OrderedSetTable;
-use ucell_table::snapshots::{Condition, SnapshotTable};
+use cel_table::bag::BagTable;
+use cel_table::ordered_set::OrderedSetTable;
+use cel_table::snapshots::{Condition, SnapshotTable};
 mod ets_operations;
 
 fn report(name: &str, ops: usize, elapsed_ns: u128) {
@@ -212,7 +212,7 @@ fn main() {
         }
         return;
     }
-    println!("=== UCell ETS Table Performance Benchmark ===");
+    println!("=== cel ETS Table Performance Benchmark ===");
     bench_set_single();
     bench_set_concurrent();
     bench_ordered_set();

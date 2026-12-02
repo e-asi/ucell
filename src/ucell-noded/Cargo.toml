@@ -1,9 +1,0 @@
-[package]
-name = "cel-noded"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Local ucell node-port discovery daemon"
-
-[dependencies]
-ucell-distributed = { path = "../ucell-distributed" }

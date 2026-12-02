@@ -12,9 +12,9 @@ accepted||await flag("skip",false)
 在仓库根目录运行已构建的 debug CLI：
 
 ```powershell
-target/debug/ucell.exe run examples/async-composition/main.cer --json
-target/debug/ucell.exe run examples/async-composition/actor.cer --actor Gate --handler Check --json
-Get-Content examples/async-composition/session.txt -Raw | target/debug/ucell.exe shell --json
+target/debug/cel.exe run examples/async-composition/main.cer --json
+target/debug/cel.exe run examples/async-composition/actor.cer --actor Gate --handler Check --json
+Get-Content examples/async-composition/session.txt -Raw | target/debug/cel.exe shell --json
 ```
 
 main 输出 `abccde`、返回 true；Actor 首次调用输出 `ab`、返回 true；Shell 三次提交均成功，合计输出 `ab`、最终返回 true，生成的私有临时值不成为用户绑定。

@@ -46,15 +46,15 @@ trait 自身的类型参数、独立方法泛型、动态 trait 对象和自动�
 ## 服务与工具链
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service heap_service --json
-target/debug/ucell.exe run-project examples/select-service heap_service --json -- '[7,8]'
-target/debug/ucell.exe serve examples/select-service/heap_resident.cer --actor Root
+target/debug/cel.exe run-project examples/select-service heap_service --json
+target/debug/cel.exe run-project examples/select-service heap_service --json -- '[7,8]'
+target/debug/cel.exe serve examples/select-service/heap_resident.cer --actor Root
 node examples/select-service/heap-trait-check.cjs
 ```
 
 四文件服务通过 JSON 输入 → `Heap<List<u64>>` → `Report<T:Metric>` 状态 → trait 默认方法/泛型实现求和，内部使用 request/receive。常驻入口提供 `Load("[2,3,5]")`、`Score()`、`Clear()`；错误输入保留旧状态，溢出返回业务 Err，之后可重新加载继续服务。源码见 [heap_service.cer](../../examples/select-service/heap_service.cer)、[heap_resident.cer](../../examples/select-service/heap_resident.cer)。
 
-同源码受管与 LLVM 原生段均实际执行，原生 usage 记录 executions>0、fallback=false。LLVM 计算段通过私有 C ABI 调用有界类型化值 codec。同步 [heap_tree.cer](../../examples/select-service/heap_tree.cer) 经 `ucellc build` 生成 exe，实际验证递归 trait 调用与快照断言。
+同源码受管与 LLVM 原生段均实际执行，原生 usage 记录 executions>0、fallback=false。LLVM 计算段通过私有 C ABI 调用有界类型化值 codec。同步 [heap_tree.cer](../../examples/select-service/heap_tree.cer) 经 `celc build` 生成 exe，实际验证递归 trait 调用与快照断言。
 
 Shell 保留 trait/impl、Heap 值及闭包，兼容 impl 更新或模块 reload 后可继续调用；存活 Heap 的可达数据 schema 改变会拒绝替换。删除最后相关绑定后再替换类型。Shell 传入保留的 Owned 值时显式 clone，并用 `drop("name")` 释放不再需要的绑定；`--check` 保持零执行。
 

@@ -6,13 +6,13 @@
 
 ## 容量语义
 
-普通 Set、OrderedSet、Bag 和 DuplicateBag 的公开 `new()` 按需增长。容量由可用内存和目标架构地址空间决定。已有的 `new(max_entries,max_bytes)` 继续执行调用者选择的容量。运行域按实际资源统计，取消旧的单表百万条、64 MiB 和同域合计百万条、256 MiB 的固定阈值。CacheTable 的显式容量仍决定何时淘汰。单键 4 KiB、单值 512 KiB、批量接口及运行域句柄数属于不同的接口边界，详见 API。[UCell 表 API](./api/std_table.md) · [Erlang/OTP ETS 建表选项](https://www.erlang.org/docs/29/apps/stdlib/ets.html)
+普通 Set、OrderedSet、Bag 和 DuplicateBag 的公开 `new()` 按需增长。容量由可用内存和目标架构地址空间决定。已有的 `new(max_entries,max_bytes)` 继续执行调用者选择的容量。运行域按实际资源统计，取消旧的单表百万条、64 MiB 和同域合计百万条、256 MiB 的固定阈值。CacheTable 的显式容量仍决定何时淘汰。单键 4 KiB、单值 512 KiB、批量接口及运行域句柄数属于不同的接口边界，详见 API。[cel 表 API](./api/std_table.md) · [Erlang/OTP ETS 建表选项](https://www.erlang.org/docs/29/apps/stdlib/ets.html)
 
 使用真实 .cer 常驻 Actor 调用无参数建表，每批通过公开 put_many 写入 256 笔，末批按实际笔数。成功写入 10,000,000 条，耗时 6.58 秒。满表时进程工作集 999.4 MiB。核对总行数并逐字节读回首、中、末三条，clear 返回被清除的行数，随后 len 为零。[验收源码](../tests/performance/tables/managed_table_scale.rs)
 
 ## 单 Actor 与八个 Actor 共享同一张表
 
-每格为「1 Actor / 8 Actor」，吞吐单位为百万条每秒。每个原生 UCell Actor 都经真实邮箱和调度器进入处理函数，以独立键区间执行每一阶段，从而计量表的吞吐。所有键即时生成，保留阶段屏障。一次整表读取验证初值，一次整表读取验证更新值，再逐条删除并检查表长。后一次校验未计入「改」。
+每格为「1 Actor / 8 Actor」，吞吐单位为百万条每秒。每个原生 cel Actor 都经真实邮箱和调度器进入处理函数，以独立键区间执行每一阶段，从而计量表的吞吐。所有键即时生成，保留阶段屏障。一次整表读取验证初值，一次整表读取验证更新值，再逐条删除并检查表长。后一次校验未计入「改」。
 
 | 表 | 条数 | 满表工作集增量 MiB | 增 | 查 | 改 | 删 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -86,9 +86,9 @@ Set 和 OrderedSet 使用 8 字节键、8 字节值。CacheTable 使用同样的
 
 ```powershell
 pwsh -NoProfile -File tests/performance/table-scale-windows.ps1 -Trials 3
-cargo run --release --locked -p ucell-eval --example managed_table_scale -- --count 10000000
-cargo run --release --locked -p ucell-eval --example managed_table_crud -- set --count 100000 --actors 8
-cargo run --release --locked -p ucell-table --example ets_table_bench -- --hot-bag 20000
+cargo run --release --locked -p cel-eval --example managed_table_scale -- --count 10000000
+cargo run --release --locked -p cel-eval --example managed_table_crud -- set --count 100000 --actors 8
+cargo run --release --locked -p cel-table --example ets_table_bench -- --hot-bag 20000
 ```
 
 [原生 Actor 压测](../tests/performance/tables/table_scale.rs) · [.cer 单条操作压测](../tests/performance/tables/managed_table_crud.rs) · [Windows 多规模驱动](../tests/performance/table-scale-windows.ps1) · [126 组原生记录](../target/table-audit-20261202/native.jsonl) · [42 组基线记录](../target/table-audit-20261202/baseline.jsonl) · [.cer 逐阶段记录](../target/table-audit-20261202/managed-crud.jsonl) · [千万条验收](../target/table-audit-20261202/managed-10m.jsonl) · [热键对照](../target/table-audit-20261202/hot-bag.log)

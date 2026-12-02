@@ -18,7 +18,7 @@ try {
  if(!$OutputDirectory){$OutputDirectory=Join-Path $repo ('target/actor-handoff-ab-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))}
  if(Test-Path -LiteralPath $OutputDirectory){throw 'Choose a new output directory.'}
  $out=[IO.Directory]::CreateDirectory($OutputDirectory).FullName
- @{startedUtc=[DateTime]::UtcNow.ToString('o');durationMs=$DurationMs;warmupMs=$WarmupMs;trials=$Trials;beforeSha256=(Get-FileHash -LiteralPath $before).Hash;afterSha256=(Get-FileHash -LiteralPath $after).Hash;protocol='ucell-actor-tcp-v6';authentication='cookie-handshake-only';method='Alternate before/after ordering by round; fresh process per version per round.';benchmarkCase=$BenchmarkCase;blockingOnly=$BlockingOnly.IsPresent;workload=$(if($BlockingOnly){'same typed remote Counter using Pending.wait'}elseif($BenchmarkCase){'selected Actor TCP echo case'}else{'original local and remote Counter'})} |
+ @{startedUtc=[DateTime]::UtcNow.ToString('o');durationMs=$DurationMs;warmupMs=$WarmupMs;trials=$Trials;beforeSha256=(Get-FileHash -LiteralPath $before).Hash;afterSha256=(Get-FileHash -LiteralPath $after).Hash;protocol='cel-actor-tcp-v6';authentication='cookie-handshake-only';method='Alternate before/after ordering by round; fresh process per version per round.';benchmarkCase=$BenchmarkCase;blockingOnly=$BlockingOnly.IsPresent;workload=$(if($BlockingOnly){'same typed remote Counter using Pending.wait'}elseif($BenchmarkCase){'selected Actor TCP echo case'}else{'original local and remote Counter'})} |
   ConvertTo-Json | Set-Content (Join-Path $out 'environment.json') -Encoding utf8
  $rows=@()
  for($round=1;$round -le $Trials;$round++){

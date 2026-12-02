@@ -1,0 +1,16 @@
+[package]
+name = "cel-io"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-lifecycle = { path = "../cel-lifecycle" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_IO",
+  "Win32_Networking_WinSock",
+] }

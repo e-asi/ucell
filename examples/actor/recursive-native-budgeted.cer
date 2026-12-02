@@ -6,7 +6,7 @@ module examples.actor.recursive_budgeted;
 // - loop-carried recursive Option/Result state
 // - no Guest/Host state publication on native failure.
 //
-// ucellc actor-nested-llvm-generate recursive-native-budgeted.cer Counter 1 ./out
+// celc actor-nested-llvm-generate recursive-native-budgeted.cer Counter 1 ./out
 
 actor Counter {
     state {

@@ -2,8 +2,8 @@
 const fs=require('fs'),path=require('path'),assert=require('assert/strict');
 const {config,start,connect,exited,released,port,pause,active,work}=require('./freeze-check.cjs');
 const native=process.argv.includes('--native'),name=native?'resources-native':'resources-managed';
-const seconds=Number(process.env.UCELL_RESOURCE_SECONDS||60);
-assert(Number.isInteger(seconds)&&seconds>=10&&seconds<=3600,'UCELL_RESOURCE_SECONDS must be 10..3600');
+const seconds=Number(process.env.CEL_RESOURCE_SECONDS||60);
+assert(Number.isInteger(seconds)&&seconds>=10&&seconds<=3600,'CEL_RESOURCE_SECONDS must be 10..3600');
 const events=s=>s.stderr.split('\n').filter(l=>l.startsWith('{')).map(l=>JSON.parse(l));
 async function idle(server,after){
  after=Math.max(after,...events(server).filter(e=>e.event==='service_status').map(e=>e.elapsedMs));

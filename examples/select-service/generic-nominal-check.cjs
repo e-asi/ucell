@@ -1,7 +1,7 @@
 // Bounded generic type/Actor checks; no benchmark or full suite.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/generic-nominal-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 function execute(label,args,input,status=0){const r=spawnSync(binary,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,status,r.stdout+r.stderr);return r.stdout;}
 function usage(directory){const r=JSON.parse(fs.readFileSync(path.join(directory,'usage.json')));assert(r.executions>0);assert.equal(r.fallback,false);return r.executions;}

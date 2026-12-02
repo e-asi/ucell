@@ -2,7 +2,7 @@
 
 在最终验证门禁处运行：
 
-    cargo run -p ucellc -- emit-async-llvm examples/continuations/native-scalar-llvm.cer Work target/llvm-work.ll
+    cargo run -p celc -- emit-async-llvm examples/continuations/native-scalar-llvm.cer Work target/llvm-work.ll
 
 CLI 会生成一个独立的 LLVM **执行核心**，以及配套的 `target/llvm-work.async-meta.txt` 类型化效果表（序号、参数类型与恢复槽位）。在原生 `GuestAsyncV1` 桥接被链接并验证之前，它有意**不**宣称产出可签名、可热重载的访客 DLL/SO。
 

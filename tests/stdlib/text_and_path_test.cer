@@ -1,11 +1,11 @@
 //! Erlang 路径、历法、URI、正则与 JSON 单元测试：filename / calendar / uri_string / re / json。
 
 test_filename(): bool ->
-    joined = filename:join("/usr/local", "bin/ucell.cer"),
-    str:eq(filename:basename(clone(joined)), "ucell.cer")
+    joined = filename:join("/usr/local", "bin/cel.cer"),
+    str:eq(filename:basename(clone(joined)), "cel.cer")
         andalso str:eq(filename:dirname(clone(joined)), "/usr/local/bin")
         andalso str:eq(filename:extension(clone(joined)), ".cer")
-        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/ucell")
+        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
         andalso str:eq(filename:pathtype(joined), "absolute").
 
 test_calendar_and_rfc3339(): bool ->

@@ -5,7 +5,7 @@
 
 ## 操作系统层管道
 
-`ucell_net::linux_epoll::EpollReactor` 通过仅 Linux 的 libc 绑定，直接调用
+`cel_net::linux_epoll::EpollReactor` 通过仅 Linux 的 libc 绑定，直接调用
 `epoll_create1(EPOLL_CLOEXEC)`、`epoll_ctl` 与 `epoll_wait`。
 
 每个已注册套接字由有界注册表中的一个 `Arc<TcpStream>` 持有。注册会消耗一个
@@ -46,7 +46,7 @@
 并贯穿 `EPOLL_CTL_DEL` / 撤销过程，因此注销无法与旧租约上的新系统调用竞争。
 已退休的租约无法发起新 I/O，其旧 CodeImage 会一直保持钉住，直到该租约自身被丢弃。
 
-`ucell_net::linux_stream::EpollWriteQueue` 引入一个有界、Host 管理的待写队列：
+`cel_net::linux_stream::EpollWriteQueue` 引入一个有界、Host 管理的待写队列：
 
 - 独立的全局、每套接字、单消息与每回合字节预算；队列拒绝非法的原生 pin，
   并在每次准入拒绝时原样返回**原始**字节与 pin。
@@ -74,7 +74,7 @@ Host 可以调用 `EpollIoTurn::dispatch` 或 `epoll_actor::forward_io_turn`，
 
 ## 原生 accept4 与服务端准入循环
 
-`ucell_net::linux_accept::EpollAcceptor` 管理一个专门的
+`cel_net::linux_accept::EpollAcceptor` 管理一个专门的
 `EPOLLIN | EPOLLONESHOT` 监听注册。每个被接受的 TCP 套接字都来自
 `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)`，避免了多个 Host worker 同时 accept
 时"先 accept 再 fcntl"的竞态。
@@ -87,7 +87,7 @@ Host 可以调用 `EpollIoTurn::dispatch` 或 `epoll_actor::forward_io_turn`，
 并在准入出错时返回**同一条**已连接套接字。等反应器槽位空出后可以重试；
 **不会**合成第二次 TCP accept。失败尝试所用的 Guest 原生 pin 必须在重试前重新获取。
 
-`ucell_net::linux_server::LinuxServerPump` 把这个监听器、原生 epoll 反应器、
+`cel_net::linux_server::LinuxServerPump` 把这个监听器、原生 epoll 反应器、
 `EpollWriteQueue` 与 `EpollIoDriver` 集成为一个有界的 Host 侧 TCP 服务：
 
 - `accept_one(timeout,pin)` 返回 Idle、Attached 或 Backpressured。

@@ -2,7 +2,7 @@
 
 后续[多节点吞吐优化](多节点吞吐优化.md)已把多 peer 改为 1..4 个稳定 Reactor 分片、聚集读取和控制写合并，Incoming 槽按广告帧数配套；收/发预算仍为每 Endpoint 各 32MiB。下文记录最初单 owner 增量，当前实现和实测以该说明及性能记录为准。
 
-2026-11-13 增量。RPC 数据面默认交给共享 Mio Reactor；协议仍为 UCELRPC5，Cookie/HMAC 明文 TCP、信用额度流控、完整 Ref 和连接代际规则不变。
+2026-11-13 增量。RPC 数据面默认交给共享 Mio Reactor；协议仍为 CELRPC05，Cookie/HMAC 明文 TCP、信用额度流控、完整 Ref 和连接代际规则不变。
 
 ## 实现范围
 

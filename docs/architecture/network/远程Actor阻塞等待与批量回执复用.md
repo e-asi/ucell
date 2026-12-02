@@ -26,9 +26,9 @@ Owned async 的单个 poll slice 复用一个不可变函数 Arc，函数身份�
 
 ## 一次分配的类型帧
 
-`ucell_schema::append_encoded` 直接向已有缓冲写入 canonical payload。错误恢复调用前的长度；整个输出仍受原字节上限约束。
+`cel_schema::append_encoded` 直接向已有缓冲写入 canonical payload。错误恢复调用前的长度；整个输出仍受原字节上限约束。
 
-UCELWIRE/UCELRESP 先用准确有界大小预留完整帧，在原 checksum 区域留位，直接追加 payload，最后把原 SHA256 写回 checksum 区域。避免独立 payload Vec 和一次复制；header、payload、checksum 字节与版本不变，解码校验规则不变。
+CELWIRE1/CELRESP1 先用准确有界大小预留完整帧，在原 checksum 区域留位，直接追加 payload，最后把原 SHA256 写回 checksum 区域。避免独立 payload Vec 和一次复制；header、payload、checksum 字节与版本不变，解码校验规则不变。
 
 ## 每生产者复用批量回执
 

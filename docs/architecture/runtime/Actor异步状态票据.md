@@ -1,6 +1,6 @@
 # 用于异步完成与热升级的 Actor 状态票据
 
-`ucell-app` 现在提供 `StateTicket` 与 `VersionedActorRef::snapshot_ticket`。每张票据是一份自有的规范编码状态快照，外加：
+`cel-app` 现在提供 `StateTicket` 与 `VersionedActorRef::snapshot_ticket`。每张票据是一份自有的规范编码状态快照，外加：
 
 - 确切的签名 CodeImage 发布 ID；
 - Actor schema 类型与版本；

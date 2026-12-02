@@ -4,13 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-CLANG="${UCELL_CLANG:-clang}"
-export UCELL_CLANG="$(command -v "$CLANG")"
+CLANG="${CEL_CLANG:-clang}"
+export CEL_CLANG="$(command -v "$CLANG")"
 
-cargo build --locked -p ucellc -p cer-native-upgrade --bins
+cargo build --locked -p celc -p cer-native-upgrade --bins
 
 TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-COMPILER="$TARGET_DIR/debug/ucellc"
+COMPILER="$TARGET_DIR/debug/celc"
 TEST_BIN="$TARGET_DIR/debug/guest_code_change"
 
 WORK_ROOT="$TARGET_DIR/guest-code-change-linux/$$"

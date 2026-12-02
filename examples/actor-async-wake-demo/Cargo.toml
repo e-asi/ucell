@@ -1,14 +1,14 @@
 [package]
-name = "ucell-actor-async-wake-demo"
+name = "cel-actor-async-wake-demo"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-nested-vm = { path = "../../src/ucell-nested-vm" }
-ucell-scheduler = { path = "../../src/ucell-scheduler" }
-ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
-ucell-schema = { path = "../../src/ucell-schema" }
-ucellc-parser = { path = "../../src/ucellc-parser" }
-ucellc-continuation = { path = "../../src/ucellc-continuation" }
-ucell-effects-executor = { path = "../../src/ucell-effects-executor" }
+cel-nested-vm = { path = "../../src/cel-nested-vm" }
+cel-scheduler = { path = "../../src/cel-scheduler" }
+cel-code-lifetime = { path = "../../src/cel-code-lifetime" }
+cel-schema = { path = "../../src/cel-schema" }
+celc-parser = { path = "../../src/celc-parser" }
+celc-continuation = { path = "../../src/celc-continuation" }
+cel-effects-executor = { path = "../../src/cel-effects-executor" }

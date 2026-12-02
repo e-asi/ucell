@@ -42,7 +42,7 @@ Actor 操作先提供实际签名，再做泛型/函数值转换，确保泛型�
 
 ## Shell 会话内保留
 
-启动 `ucell shell --json` 后，分别提交：
+启动 `cel shell --json` 后，分别提交：
 
 ```cer
 fn render(prefix:String,n:u64)->String{std::time::sleep_ms(0);return str_concat(prefix,std::json::stringify(std::json::unsigned(n)));}
@@ -65,8 +65,8 @@ callback(8)
 继续遵守 128 个具体签名、每签名 64 个目标、最多 256 个目标配方，以及既有分段、字段、静态挂起和 256 字节名义续延布局边界。环境不允许借用跨挂起，也不新增递归名义类型，因此捕获函数值形成类型递归环时会明确拒绝。Shell cell/共享内存后端、泛型 Shared<T>、FnMut/FnOnce、运行时任意代码加载、跨独立版本函数值 ABI 和热更新/跨节点兼容仍待开发或验收。select 任务便利形式的泛型分支仍需具体包装函数。
 
 ```powershell
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run-project examples/select-service closures --json
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run-project examples/select-service closures --json
 node examples/select-service/closures-check.cjs
 ```
 

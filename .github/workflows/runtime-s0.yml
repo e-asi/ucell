@@ -1,4 +1,4 @@
-name: ucell gates
+name: cel gates
 
 # The project no longer defers validation. Every push and PR runs:
 #   1. rust:   library/unit tests on Windows AND Linux, plus a strict lint gate.
@@ -48,7 +48,7 @@ jobs:
       # Cargo build. Prebuild it with dependency access rather than discovering
       # missing offline dependencies from inside a running test process.
       - name: Build native audit runtime
-        run: cargo build --locked -p ucell-value-audit
+        run: cargo build --locked -p cel-value-audit
 
       - name: Unit and integration tests
         run: cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1

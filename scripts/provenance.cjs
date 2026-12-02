@@ -43,7 +43,7 @@ function generate(outFile, artifactArgs) {
     });
 
     const body = {
-        schemaVersion: 'ucell-provenance-v1',
+        schemaVersion: 'cel-provenance-v1',
         generatedAt: new Date().toISOString(),
         source: {
             gitCommit,
@@ -53,7 +53,7 @@ function generate(outFile, artifactArgs) {
         toolchain: {
             rustc: toolVersion('rustc', ['--version']),
             cargo: toolVersion('cargo', ['--version']),
-            clang: toolVersion(process.env.UCELL_CLANG || 'clang', ['--version']),
+            clang: toolVersion(process.env.CEL_CLANG || 'clang', ['--version']),
         },
         host: {
             platform: process.platform,
@@ -72,7 +72,7 @@ function generate(outFile, artifactArgs) {
 function verify(manifestFile) {
     const raw = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
     const { manifestDigest, ...body } = raw;
-    if (body.schemaVersion !== 'ucell-provenance-v1') {
+    if (body.schemaVersion !== 'cel-provenance-v1') {
         throw new Error(`unsupported provenance schema: ${body.schemaVersion}`);
     }
     const expectedDigest = sha256Text(JSON.stringify(body));

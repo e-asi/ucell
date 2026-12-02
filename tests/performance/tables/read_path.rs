@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use ucell_nested_vm::scheduled_actor::ScheduledActor;
-use ucell_schema::Value as Reply;
-use ucellc_mir::sum_layout::Value;
+use cel_nested_vm::scheduled_actor::ScheduledActor;
+use cel_schema::Value as Reply;
+use celc_mir::sum_layout::Value;
 
 fn call(actor: &ScheduledActor, handler: u32, args: Vec<Value>) -> u64 {
     let ticket = actor.try_call(handler, args).unwrap();

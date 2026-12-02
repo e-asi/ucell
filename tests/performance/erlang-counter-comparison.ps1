@@ -15,8 +15,8 @@ $env:ERL_CRASH_DUMP=(Join-Path (Resolve-Path target) 'erlang-comparison-crash.du
 try {
  & $epmd -port $port -address 127.0.0.1 -daemon
  if($LASTEXITCODE -ne 0){throw 'Private epmd startup failed'}
- $name='ucell_compare_'+[guid]::NewGuid().ToString('N')+'@127.0.0.1'
- & $erl -noshell -name $name -setcookie ucell_comparison_only -pa target/language-compare-beam -s $Module remote -extra --duration-ms $DurationMs --warmup-ms $WarmupMs --trials $Trials > $OutputFile
+ $name='cel_compare_'+[guid]::NewGuid().ToString('N')+'@127.0.0.1'
+ & $erl -noshell -name $name -setcookie cel_comparison_only -pa target/language-compare-beam -s $Module remote -extra --duration-ms $DurationMs --warmup-ms $WarmupMs --trials $Trials > $OutputFile
  if($LASTEXITCODE -ne 0){throw 'Native Erlang distribution benchmark failed'}
 } finally {
  for($attempt=0;$attempt -lt 10;$attempt++){

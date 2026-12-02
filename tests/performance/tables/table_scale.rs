@@ -1,10 +1,10 @@
-//! Measure one shared table per process through one or more native UCell actors.
-#[path = "../../../src/ucell-distributed/examples/support/mod.rs"]
+//! Measure one shared table per process through one or more native cel actors.
+#[path = "../../../src/cel-distributed/examples/support/mod.rs"]
 mod support;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use ucell_runtime::{ActorDecision, Vm};
-use ucell_table::{
+use cel_runtime::{ActorDecision, Vm};
+use cel_table::{
     ShardedTable,
     bag::BagTable,
     cache::CacheTable,

@@ -21,9 +21,9 @@ try {
     $examples = Join-Path $target 'release/examples'
     $tables = $Suite -in 'All', 'Tables'
     $timers = $Suite -in 'All', 'Timers'
-    $build = @('build', '--release', '--locked', '--target-dir', $target, '-p', 'ucell-eval')
+    $build = @('build', '--release', '--locked', '--target-dir', $target, '-p', 'cel-eval')
     if ($tables) {
-        $build += @('-p', 'ucell-table')
+        $build += @('-p', 'cel-table')
         foreach ($name in 'table_scale', 'managed_table_crud', 'managed_table_scale', 'ets_table_bench', 'redis_table_bench') {
             $build += @('--example', $name)
         }

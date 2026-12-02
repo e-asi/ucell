@@ -15,10 +15,10 @@ try {
     $erl = (Get-Command erl -CommandType Application).Source
     $erlc = (Get-Command erlc -CommandType Application).Source
     $clang = (Get-Command clang -CommandType Application).Source
-    $events = cargo build --locked --release -p ucell --message-format=json
+    $events = cargo build --locked --release -p cel --message-format=json
     if ($LASTEXITCODE -ne 0) { throw 'Release VM build failed' }
     $events = $events | ConvertFrom-Json
-    $crates = @('ucell_nested_vm', 'ucellc_mir', 'ucellc_parser', 'ucell_allocator', 'ucellc_llvm')
+    $crates = @('cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm')
     $libraryFlags = foreach ($crate in $crates) {
         $files = @($events | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.target.name.Replace('-', '_') -eq $crate
@@ -29,12 +29,12 @@ try {
     }
     $vmLibrary = $libraryFlags[1].Split('=', 2)[1]
     $dependencyDir = Split-Path -Parent $vmLibrary
-    $vmBench = Join-Path $output 'ucell-bench.exe'
-    $nativeBench = Join-Path $output 'ucell-native-bench.exe'
-    $nativeIr = Join-Path $output 'ucell-native.ll'
+    $vmBench = Join-Path $output 'cel-bench.exe'
+    $nativeBench = Join-Path $output 'cel-native-bench.exe'
+    $nativeIr = Join-Path $output 'cel-native.ll'
     $rustBench = Join-Path $output 'rust-bench.exe'
     $sources = Join-Path $PSScriptRoot 'collections'
-    rustc --edition=2021 -O -C lto=thin -C codegen-units=1 -L "dependency=$dependencyDir" @libraryFlags (Join-Path $sources 'ucell_bench.rs') -o $vmBench
+    rustc --edition=2021 -O -C lto=thin -C codegen-units=1 -L "dependency=$dependencyDir" @libraryFlags (Join-Path $sources 'cel_bench.rs') -o $vmBench
     if ($LASTEXITCODE -ne 0) { throw 'VM benchmark build failed' }
     & $vmBench $nativeIr
     if ($LASTEXITCODE -ne 0) { throw 'Native benchmark IR generation failed' }
@@ -46,10 +46,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Erlang benchmark build failed' }
 
     if ($BeforeExecutable) {
-        & $BeforeExecutable > (Join-Path $output 'ucell-before.csv')
+        & $BeforeExecutable > (Join-Path $output 'cel-before.csv')
         if ($LASTEXITCODE -ne 0) { throw 'Baseline VM benchmark failed' }
     }
-    & $vmBench > (Join-Path $output 'ucell.csv')
+    & $vmBench > (Join-Path $output 'cel.csv')
     if ($LASTEXITCODE -ne 0) { throw 'VM benchmark failed' }
     if ($BeforeNativeExecutable) {
         & $BeforeNativeExecutable > (Join-Path $output 'native-before.csv')
@@ -62,8 +62,8 @@ try {
     & $erl -noshell +S 1:1 -pa $output -s collection_compare main -s init stop > (Join-Path $output 'erlang.csv')
     if ($LASTEXITCODE -ne 0) { throw 'Erlang benchmark failed' }
 
-    $implementations = @('ucell', 'native', 'rust', 'erlang')
-    if ($BeforeExecutable) { $implementations += 'ucell-before' }
+    $implementations = @('cel', 'native', 'rust', 'erlang')
+    if ($BeforeExecutable) { $implementations += 'cel-before' }
     if ($BeforeNativeExecutable) { $implementations += 'native-before' }
     $rows = @{}
     foreach ($implementation in $implementations) {
@@ -79,22 +79,22 @@ try {
             foreach ($implementation in $implementations) {
                 if (!$rows[$implementation].ContainsKey($key)) { throw "Missing $implementation result for $key" }
             }
-            $vm = [double]$rows['ucell'][$key].median_ns
-            $before = if ($BeforeExecutable) { [double]$rows['ucell-before'][$key].median_ns }
+            $vm = [double]$rows['cel'][$key].median_ns
+            $before = if ($BeforeExecutable) { [double]$rows['cel-before'][$key].median_ns }
             $native = [double]$rows['native'][$key].median_ns
             $nativeBefore = if ($BeforeNativeExecutable) { [double]$rows['native-before'][$key].median_ns }
             [pscustomobject]@{
                 Workload = $kernel
                 Input = $size
-                UcellUs = [Math]::Round($vm / 1000, 2)
-                UcellBeforeUs = if ($BeforeExecutable) { [Math]::Round($before / 1000, 2) }
-                UcellSpeedup = if ($BeforeExecutable) { [Math]::Round($before / $vm, 2) }
+                CelUs = [Math]::Round($vm / 1000, 2)
+                CelBeforeUs = if ($BeforeExecutable) { [Math]::Round($before / 1000, 2) }
+                CelSpeedup = if ($BeforeExecutable) { [Math]::Round($before / $vm, 2) }
                 NativeUs = [Math]::Round($native / 1000, 2)
                 NativeBeforeUs = if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / 1000, 2) }
                 NativeSpeedup = if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / $native, 2) }
                 RustUs = [Math]::Round([double]$rows['rust'][$key].median_ns / 1000, 2)
                 ErlangUs = [Math]::Round([double]$rows['erlang'][$key].median_ns / 1000, 2)
-                UcellFuel = [long]$rows['ucell'][$key].fuel
+                CelFuel = [long]$rows['cel'][$key].fuel
             }
         }
     }

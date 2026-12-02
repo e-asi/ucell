@@ -1,4 +1,4 @@
-# ucell Actor 检查点、热更新与状态持久快照（SRC）
+# cel Actor 检查点、热更新与状态持久快照（SRC）
 
 2026-11-14 新增：[Owned async Actor 回合边界热更新](OwnedActor回合边界热更新.md)。可信宿主可在旧回合等待时受理一个兼容候选，待旧回合结束后保留 String、Vec、Map、Binary 和用户结构体状态、填充新增默认值，再切换后续消息。后续已接[签名发布与远程目录切换](签名热发布与远程目录切换.md)，并于 2026-11-15 支持[多 Actor/实例池静止点更新](多Actor与实例池热发布.md)；跨 VM/节点共同提交及完整回退仍待开发。
 
@@ -43,7 +43,7 @@ Actor 层 `ActorInvocation::take_checkpoint` 与 `NativeActorInvocation::take_ch
 
 ## 已提交状态的快照
 
-`ActorStore::export_snapshot` 在同一锁内采集 **revision + 完整状态 + 当前 pinned CodeImage**，重新进行精确类型和规范化编码后生成 UCELSS01 格式。上限 128 KiB 状态字节，外层检查点包最大 512 KiB。
+`ActorStore::export_snapshot` 在同一锁内采集 **revision + 完整状态 + 当前 pinned CodeImage**，重新进行精确类型和规范化编码后生成 CELSS001 格式。上限 128 KiB 状态字节，外层检查点包最大 512 KiB。
 
 `ActorStore::restore_snapshot` 核对原来的 Actor 类型目录、CodeImage release ID、Schema、状态编码和修订版本，然后建立已固定发布版本的新 ActorStore。此能力只恢复**已提交的 Actor 状态**；执行到一半的 Handler 必须用独立的 continuation ticket 记录、重新关联原 CodeImage。
 

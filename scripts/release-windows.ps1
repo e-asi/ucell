@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-  Build and package the ucell Windows x64 release archive (.zip + .sha256).
+  Build and package the cel Windows x64 release archive (.zip + .sha256).
 
 .DESCRIPTION
   Produces a portable Windows x64 distribution containing:
-    - ucell.exe, ucell-noded.exe
-    - lib/ucell_value_runtime.lib
+    - cel.exe, cel-noded.exe
+    - lib/cel_value_runtime.lib
     - stdlib/ (all bundled .cer standard library sources for IDE Go-to-Definition / LSP)
     - examples/http-service/{main.cer,service.conf}
     - README.md, BUILD-INFO.json, THIRD-PARTY-NOTICES.txt, SHA256SUMS.txt
@@ -14,7 +14,7 @@
     1. Rust toolchain (rustup) with target x86_64-pc-windows-msvc
     2. Visual Studio 2022 Build Tools ("Desktop development with C++" + Windows 10/11 SDK)
     3. PowerShell 5.1+
-    4. Optional: LLVM clang in PATH (only needed if validating `ucell build` native AOT)
+    4. Optional: LLVM clang in PATH (only needed if validating `cel build` native AOT)
 
 .EXAMPLE
   .\scripts\release-windows.ps1
@@ -49,7 +49,7 @@ if ($LASTEXITCODE -eq 0 -and $installedTargets -notcontains $TargetTriple) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$packages = @('cel', 'cel-noded', 'ucell-value-runtime')
+$packages = @('cel', 'cel-noded', 'cel-value-runtime')
 $packageArgs = @($packages | ForEach-Object { '-p'; $_ })
 
 $workspaceManifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
@@ -106,7 +106,7 @@ try {
         Copy-Item -LiteralPath $binary -Destination $staging
     }
 
-    Copy-Item -LiteralPath (Join-Path $release 'ucell_value_runtime.lib') -Destination $libDir
+    Copy-Item -LiteralPath (Join-Path $release 'cel_value_runtime.lib') -Destination $libDir
     Copy-Item -Path 'stdlib/std/*.cer' -Destination $stdlibDir
     Copy-Item -LiteralPath 'stdlib/README.md' -Destination (Join-Path $staging 'stdlib/README.md')
     Copy-Item -LiteralPath 'examples/http-service/main.cer', 'examples/http-service/service.conf' -Destination $serviceDir

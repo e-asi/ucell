@@ -1,7 +1,7 @@
 // Request/receive and propagation in an actual long-lived service, no benchmark.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/propagation-service-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),source=path.join(__dirname,'resident.cer');
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),source=path.join(__dirname,'resident.cer');
 const input=['Add("{\\"text\\":\\"你好\\"}")','Add("{")','Lookup(0)','Lookup(9)','Snapshot()','Add("7")','Snapshot()',':info',':quit'].join('\n')+'\n';
 const scenarios=[];
 for(const native of [false,true]){

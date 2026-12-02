@@ -1,12 +1,12 @@
 [package]
-name = "ucell-actor-resume-demo"
+name = "cel-actor-resume-demo"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-nested-vm = { path = "../../src/ucell-nested-vm" }
-ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
-ucell-scheduler = { path = "../../src/ucell-scheduler" }
-ucellc-parser = { path = "../../src/ucellc-parser" }
-ucellc-mir = { path = "../../src/ucellc-mir" }
+cel-nested-vm = { path = "../../src/cel-nested-vm" }
+cel-code-lifetime = { path = "../../src/cel-code-lifetime" }
+cel-scheduler = { path = "../../src/cel-scheduler" }
+celc-parser = { path = "../../src/celc-parser" }
+celc-mir = { path = "../../src/celc-mir" }

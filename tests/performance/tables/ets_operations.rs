@@ -1,7 +1,7 @@
 use std::time::Instant;
-use ucell_table::bag::BagTable;
-use ucell_table::ordered_set::OrderedSetTable;
-use ucell_table::snapshots::{Condition, SnapshotTable};
+use cel_table::bag::BagTable;
+use cel_table::ordered_set::OrderedSetTable;
+use cel_table::snapshots::{Condition, SnapshotTable};
 
 fn emit(phase: &str, start: Instant, operations: usize) {
     let mops = operations as f64 / start.elapsed().as_secs_f64() / 1e6;

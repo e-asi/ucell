@@ -10,10 +10,10 @@
 
 | 组件 | 当前能力 |
 |---|---|
-| `ucellc_mir::value_wire` | 独立于 native layout 的逻辑值编码；String/Vec/Map/Binary、用户 struct/enum 与嵌套 Option/Result |
+| `celc_mir::value_wire` | 独立于 native layout 的逻辑值编码；String/Vec/Map/Binary、用户 struct/enum 与嵌套 Option/Result |
 | `ActorTypeContract` | 新类型的状态默认值、消息、返回值、目录身份与边界校验；纯常量初始化，不运行任意函数 |
 | `ActorPlan::compile_vm` | 同步 Handler 的集合更新、while/for/推导式、完整状态捕获，复用协作邮箱与 revision/CodeImage 提交栅栏 |
-| `ucellc_async_mir::owned` | 普通具体 async 函数按顶层 await 切段，段内复用集合/循环/推导式 MIR |
+| `celc_async_mir::owned` | 普通具体 async 函数按顶层 await 切段，段内复用集合/循环/推导式 MIR |
 | `owned_async::Frame` | 精确游标分片、一次性 await 请求、带实例/序号/CodeImage 的票据、类型化 resume、累计 fuel 与取消 |
 | MIR 帧生命周期 | 活值逻辑预算、终结/取消释放、既有进程内停放帧的 Owned 编码与精确 Vec 容量保留 |
 
@@ -41,19 +41,19 @@
 
 ## 编码、限额与精确恢复
 
-逻辑 carrier 使用 `UCELVAL1`，验证完整类型目录、长度、UTF-8、tag、Map 唯一键和尾部字节；不包含原生指针、padding 或 native 字节布局。单 carrier 最多 8 MiB、目录 64 KiB、65,536 个值节点、深度 32；现有语言类型图和外层消息/状态仍有自己的更严格额度。
+逻辑 carrier 使用 `CELVAL01`，验证完整类型目录、长度、UTF-8、tag、Map 唯一键和尾部字节；不包含原生指针、padding 或 native 字节布局。单 carrier 最多 8 MiB、目录 64 KiB、65,536 个值节点、深度 32；现有语言类型图和外层消息/状态仍有自己的更严格额度。
 
-消息和状态编码不保留 Vec 的预留容量，解码后 capacity=len；容量不属于可移植业务数据。停放中的执行帧则必须保持 `vec_capacity` 的观测结果，因此新 `UCELMC02` 使用独立有界 sidecar 保存所有嵌套 Vec 的逻辑容量，并在恢复后重新校验值/预算。旧 inline `UCELMC01` 与 native 帧编码保持独立；帧整体仍限制 512 KiB，CodeImage/MIR 指纹必须精确匹配。这是既有进程内转交，不是持久化业务恢复或跨版本 PC 迁移。
+消息和状态编码不保留 Vec 的预留容量，解码后 capacity=len；容量不属于可移植业务数据。停放中的执行帧则必须保持 `vec_capacity` 的观测结果，因此新 `CELMC002` 使用独立有界 sidecar 保存所有嵌套 Vec 的逻辑容量，并在恢复后重新校验值/预算。旧 inline `CELMC001` 与 native 帧编码保持独立；帧整体仍限制 512 KiB，CodeImage/MIR 指纹必须精确匹配。这是既有进程内转交，不是持久化业务恢复或跨版本 PC 迁移。
 
 Machine 活跃寄存器值有 64 MiB 逻辑预算；async 总 fuel 跨段、初始化和 resume 累计，取消/deadline 在解释器检查点处理。单个大集合操作仍是不可拆分的 Rust 运算，逻辑预算不是 RSS 限制或 OS 沙箱；细化大操作让出与精确活值回收继续开发。
 
 ## 开发命令
 
 ```text
-ucellc actor-vm-check examples/actor-owned/handlers.cer Library 1
-ucellc actor-vm-mir examples/actor-owned/handlers.cer Library 1
-ucellc owned-async-check examples/async-owned/main.cer workflow
-ucellc emit-owned-async-mir examples/async-owned/main.cer workflow
+celc actor-vm-check examples/actor-owned/handlers.cer Library 1
+celc actor-vm-mir examples/actor-owned/handlers.cer Library 1
+celc owned-async-check examples/async-owned/main.cer workflow
+celc emit-owned-async-mir examples/async-owned/main.cer workflow
 ```
 
-这些入口已加入 CLI 源码，仅检查/展示对应 VM 计划；当前 `ucell run/eval` 仍只执行普通同步程序。以上命令和嵌入示例本批均未实际执行。
+这些入口已加入 CLI 源码，仅检查/展示对应 VM 计划；当前 `cel run/eval` 仍只执行普通同步程序。以上命令和嵌入示例本批均未实际执行。

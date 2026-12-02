@@ -1,4 +1,4 @@
-//! Run with cargo run -p ucell-eval --release --example observer_scale -- 10000 1000000
+//! Run with cargo run -p cel-eval --release --example observer_scale -- 10000 1000000
 use std::{
     borrow::Cow,
     sync::{
@@ -7,13 +7,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{
     async_actor::Plan,
     scheduled_actor::{Config, Service},
 };
-use ucell_runtime::Vm;
-use ucell_table::snapshots::{Condition, SnapshotTable};
+use cel_runtime::Vm;
+use cel_table::snapshots::{Condition, SnapshotTable};
 
 fn report(label: &str, mut samples: Vec<Duration>, busy: usize) {
     assert!(!samples.is_empty());
@@ -53,7 +53,7 @@ fn main() {
     )
     .unwrap();
     let parsed =
-        ucellc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
+        celc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
     for _ in 0..actors {

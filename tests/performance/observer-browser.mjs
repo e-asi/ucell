@@ -1,4 +1,4 @@
-// node tests/performance/observer-browser.mjs <ucell executable> <Chrome/Edge executable>
+// node tests/performance/observer-browser.mjs <cel executable> <Chrome/Edge executable>
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
@@ -13,10 +13,10 @@ const rowCount=Number(process.argv[4]??111);
 const startMode=process.argv[5]??'runtime';
 if(!['runtime','cli'].includes(startMode))throw Error('Expected runtime or cli for Observer startup');
 if(!Number.isSafeInteger(rowCount)||rowCount<97||rowCount>4294967295)throw Error('Expected 97 to 4294967295 rows');
-if (!binary||!browser) throw Error('Pass paths to UCell and Chrome or Edge');
+if (!binary||!browser) throw Error('Pass paths to cel and Chrome or Edge');
 const scratch=resolve(dirname(fileURLToPath(import.meta.url)),'../../target/tmp');
 mkdirSync(scratch,{recursive:true});
-const workspace=mkdtempSync(join(scratch,'ucell-observer-'));
+const workspace=mkdtempSync(join(scratch,'cel-observer-'));
 const env={...process.env,TMP:workspace,TEMP:workspace,TMPDIR:workspace};
 const children=[];
 let closeBrowser;
@@ -27,7 +27,7 @@ const start=(exe,args,stdio)=>{
 try {
   const project=join(workspace,'app'),bundle=join(workspace,'sample.ucp');
   mkdirSync(join(project,'src'),{recursive:true});
-  writeFileSync(join(project,'ucell.config'),'{app,sample}.\n{entry,main}.\n{src_dirs,["src"]}.\n');
+  writeFileSync(join(project,'cel.config'),'{app,sample}.\n{entry,main}.\n{src_dirs,["src"]}.\n');
   writeFileSync(join(project,'src','main.cer'),`module main;
 async fn main()->Result<u64,String>{
     t=std::table::new(${rowCount},${rowCount*16})?;n:u64=0;
@@ -44,7 +44,7 @@ async fn main()->Result<u64,String>{
   let logs='';vm.stderr.on('data',b=>{logs+=b.toString();});
   async function until(check,label,timeout=15000){
     const deadline=Date.now()+timeout;
-    do{const value=await check();if(value)return value;if(vm.exitCode!==null)throw Error('UCell exited '+logs.replace(/#[0-9a-f]+/g,'#…'));await sleep(35);}while(Date.now()<deadline);
+    do{const value=await check();if(value)return value;if(vm.exitCode!==null)throw Error('cel exited '+logs.replace(/#[0-9a-f]+/g,'#…'));await sleep(35);}while(Date.now()<deadline);
     throw Error('timed out: '+label);
   }
   const url=await until(()=>logs.match(/http:\/\/127\.0\.0\.1:\d+\/#[0-9a-f]+/)?.[0],'Observer startup',90000);
@@ -87,7 +87,7 @@ async fn main()->Result<u64,String>{
   const {targetId}=await command('Target.createTarget',{url:'about:blank'});
   const {sessionId}=await command('Target.attachToTarget',{targetId,flatten:true});
   await command('Network.enable',{},sessionId);
-  if(process.env.UCELL_OBSERVER_SCREENSHOT)await command('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false},sessionId);
+  if(process.env.CEL_OBSERVER_SCREENSHOT)await command('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false},sessionId);
   await command('Page.navigate',{url},sessionId);
   async function evaluate(expression){
     const r=await command('Runtime.evaluate',{expression,returnByValue:true},sessionId);
@@ -96,9 +96,9 @@ async fn main()->Result<u64,String>{
   }
   await until(()=>evaluate("document.querySelector('#state')?.textContent==='已连接' && document.querySelectorAll('#groups fieldset').length===5"),'authenticated System view');
   assert.equal(handshakes,1);
-  if(process.env.UCELL_OBSERVER_SCREENSHOT){
+  if(process.env.CEL_OBSERVER_SCREENSHOT){
     const screenshot=await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:true},sessionId);
-    writeFileSync(process.env.UCELL_OBSERVER_SCREENSHOT,Buffer.from(screenshot.data,'base64'));
+    writeFileSync(process.env.CEL_OBSERVER_SCREENSHOT,Buffer.from(screenshot.data,'base64'));
   }
   assert.equal(await evaluate("document.querySelectorAll('[role=tab]').length"),9);
   const click=id=>evaluate("document.getElementById("+JSON.stringify(id)+").click()");

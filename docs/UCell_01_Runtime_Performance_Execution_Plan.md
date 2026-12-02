@@ -1,9 +1,9 @@
-# UCell VM / Actor 运行时性能优化专项执行计划
+# cel VM / Actor 运行时性能优化专项执行计划
 
 > 文档版本：v1.0（2026-11-29 讨论汇总）  
-> 用途：直接作为 UCell 下一阶段源码审核、开发、回归和性能验收的执行依据。  
-> 审查基准：`e-asi/ucell`，`opt/actor-runtime-performance-20261129`，前次实际读取的 HEAD 为 `f2908bb8479b8610dd7dc70724324d2b767bc140`。执行时以实际 HEAD 为准。  
-> 配套文档：《UCell .cer 语言扩展与编译器性能优化专项执行计划》。
+> 用途：直接作为 cel 下一阶段源码审核、开发、回归和性能验收的执行依据。  
+> 审查基准：`e-asi/cel`，`opt/actor-runtime-performance-20261129`，前次实际读取的 HEAD 为 `f2908bb8479b8610dd7dc70724324d2b767bc140`。执行时以实际 HEAD 为准。  
+> 配套文档：《cel .cer 语言扩展与编译器性能优化专项执行计划》。
 
 ---
 
@@ -230,7 +230,7 @@ P0/P1/P2 表示各类别内的优先程度，不代表可以越过依赖。尤�
 
 ### RV-11：Scheduler 公平性、自适应时间片和亲和性（P1）
 
-**现状**：[ucell-scheduler/src/lib.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs) 已有 M:N、本地 FIFO、Injector、批量窃取、idle 位图和 10ms park 超时保护；Actor burst 已按 backlog 选 1/4 slice，并有 512 turn 上限。不能把这些当作尚未实现。
+**现状**：[cel-scheduler/src/lib.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs) 已有 M:N、本地 FIFO、Injector、批量窃取、idle 位图和 10ms park 超时保护；Actor burst 已按 backlog 选 1/4 slice，并有 512 turn 上限。不能把这些当作尚未实现。
 
 **实施**：
 
@@ -324,20 +324,20 @@ P0/P1/P2 表示各类别内的优先程度，不代表可以越过依赖。尤�
 
 | 方向 | 文件 |
 |---|---|
-| Actor 调度、Ref 与直接消息 | `src/ucell-nested-vm/src/scheduled_actor.rs` |
+| Actor 调度、Ref 与直接消息 | `src/cel-nested-vm/src/scheduled_actor.rs` |
 | 热更新发布和迁移 | `scheduled_actor_release.rs`、`scheduled_actor_upgrade.rs`、`async_actor_upgrade.rs` |
 | 状态、FastBurst、quota | `async_actor.rs`、`owned_async.rs` |
-| 邮箱与队列 | `mpsc_inbox.rs`、`actor_inbox.rs`、`src/ucell-mailbox/src/lib.rs` |
+| 邮箱与队列 | `mpsc_inbox.rs`、`actor_inbox.rs`、`src/cel-mailbox/src/lib.rs` |
 | Actor 目录、生命周期 | `actor_directory.rs`、`actor_lifecycle.rs` |
 | 等待与时钟 | `wait_registry.rs`、`wait_timer.rs` |
-| 调度 | `src/ucell-scheduler/src/lib.rs` |
+| 调度 | `src/cel-scheduler/src/lib.rs` |
 | JIT | `cranelift_jit.rs`、`resumable_jit.rs`、`resumable_jit/scalar.rs` 等 |
 | 并发资源 | `concurrent.rs`、`concurrent/mutex.rs`、`concurrent/reclaim.rs` |
 | 本地 Actor driver | `local_actor.rs` |
-| 网络 | `src/ucell-net/src/linux_*.rs`、`iocp_*.rs`、`read_reactor.rs`、`write_reactor.rs` 等 |
+| 网络 | `src/cel-net/src/linux_*.rs`、`iocp_*.rs`、`read_reactor.rs`、`write_reactor.rs` 等 |
 | I/O 绑定 | `std_io.rs`、`std_io/protocols/*` |
 
-未展开的相对文件均以 `src/ucell-nested-vm/src/` 为根；执行时以实际仓库树为准。源码链接和行号是审查基准的定位依据，不代表后续 HEAD 的同一行仍相同。
+未展开的相对文件均以 `src/cel-nested-vm/src/` 为根；执行时以实际仓库树为准。源码链接和行号是审查基准的定位依据，不代表后续 HEAD 的同一行仍相同。
 
 ## 8. 验收方法与结果报告
 
@@ -351,10 +351,10 @@ git status --short
 rustc -Vv
 cargo -V
 cargo check --workspace --all-targets --locked
-cargo test -p ucell-nested-vm --locked
-cargo test -p ucell-scheduler --locked
-cargo test -p ucell-mailbox --locked
-cargo test -p ucell-net --locked
+cargo test -p cel-nested-vm --locked
+cargo test -p cel-scheduler --locked
+cargo test -p cel-mailbox --locked
+cargo test -p cel-net --locked
 # 依据当前 feature 矩阵及平台运行 Eval、Native、CLI 与全仓测试。
 # 从实际 Cargo.toml/CI 确认 p0_p2_bench / p1_bench 的构建和参数。
 ```
@@ -368,7 +368,7 @@ cargo test -p ucell-net --locked
 | 版本 | 完整 baseline SHA 和 candidate SHA，独立 target dir 和产物 SHA |
 | 环境 | 同机、OS、CPU、内存、allocator、Rust/LLVM/OTP、编译 profile、worker、亲和性、负载相同 |
 | 重复 | 预热后至少 5 次独立进程运行，交替 A/B；记录每次原始值、median 和波动 |
-| 对照 | UCell 新旧版优先；Erlang 同语义工作量单列，注明 OTP、scheduler 和任务完成口径 |
+| 对照 | cel 新旧版优先；Erlang 同语义工作量单列，注明 OTP、scheduler 和任务完成口径 |
 | 吞吐 | 只计算完成并验证的真实工作，不只计算 enqueue；明确是否含创建、回收和 setup |
 | 延迟 | 真正单请求 RTT/queue latency 分布与聚合 wall/ops 分开，不混称 P99 |
 | 内存 | Linux RSS/PSS（若采集）、Windows Working Set/Private Bytes 分别注明；不能用 Erlang memory(total) 直接对比 RSS |

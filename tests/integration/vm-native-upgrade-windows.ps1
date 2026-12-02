@@ -1,16 +1,16 @@
-param([string]$Clang = $env:UCELL_CLANG)
+param([string]$Clang = $env:CEL_CLANG)
 $ErrorActionPreference = 'Stop'
-$previousClang = $env:UCELL_CLANG
+$previousClang = $env:CEL_CLANG
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
-    $env:UCELL_CLANG = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
-    & cargo build --locked -p ucellc -p ucell-vm-actor-bridge-demo --bins
+    $env:CEL_CLANG = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
+    & cargo build --locked -p celc -p cel-vm-actor-bridge-demo --bins
     if ($LASTEXITCODE -ne 0) { throw 'Compiler/native VM demo build failed' }
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate native artifacts' }
     $metadata = $metadataJson | ConvertFrom-Json
-    $compiler = Join-Path $metadata.target_directory 'debug/ucellc.exe'
+    $compiler = Join-Path $metadata.target_directory 'debug/celc.exe'
     $demo = Join-Path $metadata.target_directory 'debug/native_hot_upgrade.exe'
     # Deliberately exercise spaces in the Windows DEF/linker paths.
     $root = Join-Path $metadata.target_directory ('native actor smoke/' + [guid]::NewGuid().ToString('N'))
@@ -59,6 +59,6 @@ try {
     Write-Output "Native VM upgrade passed; development-key artifacts: $root"
 }
 finally {
-    $env:UCELL_CLANG = $previousClang
+    $env:CEL_CLANG = $previousClang
     Pop-Location
 }

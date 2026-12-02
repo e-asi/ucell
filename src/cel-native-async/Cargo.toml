@@ -1,0 +1,13 @@
+[package]
+name = "cel-native-async"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-abi = { path = "../cel-abi" }
+cel-async-vm = { path = "../cel-async-vm" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-coro = { path = "../cel-coro" }
+cel-loader = { path = "../cel-loader" }
+cel-schema = { path = "../cel-schema" }

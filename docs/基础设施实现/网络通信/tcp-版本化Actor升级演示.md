@@ -1,6 +1,6 @@
 # TCP Wire → VersionedActorRef 在线迁移场景
 
-一个新的、仅源码的 `ucell-net` 回归测试构造了如下组合：
+一个新的、仅源码的 `cel-net` 回归测试构造了如下组合：
 - 一个受 credit 门控的非阻塞 TCP accept/read 反应器；
 - 针对 `WireEnvelope` 帧的有界流式解码器；
 - `WireIngress::new_versioned` 转发进真实的 Actor 邮箱；

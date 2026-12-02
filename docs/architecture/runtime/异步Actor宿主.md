@@ -1,8 +1,8 @@
 # Actor 调度的无栈异步宿主（实验）
 
-`ucell-async-host` 把受限的 `ucell-async-vm` 续延解释器接入真实的 M:N `ucell-runtime` 调度器与有界邮箱。
+`cel-async-host` 把受限的 `cel-async-vm` 续延解释器接入真实的 M:N `cel-runtime` 调度器与有界邮箱。
 
-每个异步调用都拥有自己的 Actor 邮箱与 `ucell-coro::Frame`：
+每个异步调用都拥有自己的 Actor 邮箱与 `cel-coro::Frame`：
 
 - `Begin` 执行到预算受限的让出、await、失败或完成。
 - `Yield` 把 `Continue` 作为另一个轮次重新入队，而不是阻塞 worker。

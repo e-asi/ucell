@@ -4,11 +4,11 @@
 #include <stdlib.h>
 #include <windows.h>
 
-extern void *ucell_make_input(uint64_t count);
-extern void *ucell_comprehend(void *input);
-extern void *ucell_manual_for(void *input);
-extern uint64_t ucell_fold(void *input);
-extern bool ucell_verify_output(void *output, uint64_t count);
+extern void *cel_make_input(uint64_t count);
+extern void *cel_comprehend(void *input);
+extern void *cel_manual_for(void *input);
+extern uint64_t cel_fold(void *input);
+extern bool cel_verify_output(void *output, uint64_t count);
 
 enum { SAMPLES = 7 };
 
@@ -27,15 +27,15 @@ static int compare(const void *a, const void *b) {
 static void measure(const char *label, uint64_t count, void *(*collect)(void *), double ns_per_tick) {
     double samples[SAMPLES];
     for (int sample = -1; sample < SAMPLES; sample++) {
-        void *input = ucell_make_input(count);
+        void *input = cel_make_input(count);
         void *output = NULL;
         uint64_t sum = 0;
         const LONGLONG begin = ticks();
         if (collect) output = collect(input);
-        else sum = ucell_fold(input);
+        else sum = cel_fold(input);
         const LONGLONG end = ticks();
         if (collect) {
-            if (!ucell_verify_output(output, count)) abort();
+            if (!cel_verify_output(output, count)) abort();
         } else {
             const uint64_t n = count / 2;
             if (sum != 3 * n * (n - 1) + n) abort();
@@ -56,8 +56,8 @@ int main(void) {
     const double ns_per_tick = 1000000000.0 / frequency.QuadPart;
     puts("case,units,median_ns,ns_per_unit,min_ns,max_ns");
     for (uint64_t count = 512; count <= 8192; count *= 4) {
-        measure("comprehend", count, ucell_comprehend, ns_per_tick);
-        measure("manual_for", count, ucell_manual_for, ns_per_tick);
+        measure("comprehend", count, cel_comprehend, ns_per_tick);
+        measure("manual_for", count, cel_manual_for, ns_per_tick);
         measure("fold", count, NULL, ns_per_tick);
     }
     return 0;

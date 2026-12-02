@@ -1,11 +1,11 @@
 # 原生访客的 C/C++ 互操作契约
 
-仓库现在包含 `include/ucell_guest_abi.h`，这是一个暂行 C11/C++ 头文件，与当前的 Rust `ucell-abi` crate 保持一致。
+仓库现在包含 `include/cel_guest_abi.h`，这是一个暂行 C11/C++ 头文件，与当前的 Rust `cel-abi` crate 保持一致。
 
 它定义了：
 
-- 同步 `GuestV1`（1.1）表，以 `ucell_guest_v1` 导出；
-- 可选的异步 `GuestAsyncV1`（1.0）表，单独以 `ucell_guest_async_v1` 导出；
+- 同步 `GuestV1`（1.1）表，以 `cel_guest_v1` 导出；
+- 可选的异步 `GuestAsyncV1`（1.0）表，单独以 `cel_guest_async_v1` 导出；
 - 定宽的 `ActorHandle`、字节区间、可变输出缓冲、异步事件与结果；
 - 状态码、步骤标签与不展开栈的 C 函数指针；
 - 编译期的 C/C++ 布局断言，含 64 位偏移与大小。

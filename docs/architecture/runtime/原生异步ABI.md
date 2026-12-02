@@ -1,8 +1,8 @@
 # 暂行的原生异步访客扩展 v1.0
 
-同步 GuestV1 表及其版本保持不变。一个可选的、**独立导出**的符号 `ucell_guest_async_v1` 提供 GuestAsyncV1。
+同步 GuestV1 表及其版本保持不变。一个可选的、**独立导出**的符号 `cel_guest_async_v1` 提供 GuestAsyncV1。
 
-GuestAsyncV1 携带 magic `UCELASYN`、ABI 主/次版本 1.0、schema 版本、Actor 类型身份（两个 u64）、context 与一个 resume 回调。
+GuestAsyncV1 携带 magic `CELASYNC`、ABI 主/次版本 1.0、schema 版本、Actor 类型身份（两个 u64）、context 与一个 resume 回调。
 
 resume 回调接收：
 

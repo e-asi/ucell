@@ -1,6 +1,6 @@
 # 远程 Actor 与 Ref 请求
 
-远程监视/链接当前状态（2026-11-13）：当前外层 UCELRPC4，接[保留槽监视](可靠节点监视与远程Actor监视.md)、[双向 link/unlink/退出](远程链接与退出信号.md)及 resident 导出根绑定。以下“远程 monitor/link 未开放”是早期范围，当前以本增量为准；任意远程 PID/spawn/进程组仍待开发。
+远程监视/链接当前状态（2026-11-13）：当前外层 CELRPC04，接[保留槽监视](可靠节点监视与远程Actor监视.md)、[双向 link/unlink/退出](远程链接与退出信号.md)及 resident 导出根绑定。以下“远程 monitor/link 未开放”是早期范围，当前以本增量为准；任意远程 PID/spawn/进程组仍待开发。
 
 2026-11-13 源码增量。动态执行器首次把节点会话、类型化远程请求、常驻 Actor 和既有 Ref 回复邮箱连接起来。编译与静态检查通过，尚未启动节点或执行网络业务；既有集中验证不覆盖本增量。
 
@@ -22,7 +22,7 @@ RemoteRef 是独立、不可手工构造的名义能力。它携带当前本地�
 
 ## 类型与代际边界
 
-请求及回复复用 ActorTypeContract 的规范 UCELWIRE/UCELRESP 编解码。外层包装保留完整 192 位 Ref，内部 wire request_id 使用 Ref 序号；两个层次同时校验，不能用内部序号替代完整关联身份。当前外层为 UCELRPC3，带独立请求/回复 credit，不自动兼容旧 v1/v2，见[节点重连与流控](节点重连流控与批量发送.md)。
+请求及回复复用 ActorTypeContract 的规范 CELWIRE1/CELRESP1 编解码。外层包装保留完整 192 位 Ref，内部 wire request_id 使用 Ref 序号；两个层次同时校验，不能用内部序号替代完整关联身份。当前外层为 CELRPC03，带独立请求/回复 credit，不自动兼容旧 v1/v2，见[节点重连与流控](节点重连流控与批量发送.md)。
 
 双方核对 Actor 类型 ID、版本、完整目录 hash、Handler、参数与返回值的递归描述符。当前要求精确契约一致，包含 Actor 状态字段与 Handler 目录；不自动执行 additive adaptation。客户端可保留同一份声明，Handler 实现体不在类型目录中。示例的 Payload 包含 String、Vec<String>、Map<String,u64> 和 Binary。
 
@@ -32,7 +32,7 @@ RemoteRef 是独立、不可手工构造的名义能力。它携带当前本地�
 
 ## 常驻远程服务
 
-`ucell/ucellc serve-node FILE --actor NAME --export NAME --export-handler HANDLER ...` 创建专用根服务，远程调用逐条处理。必须显式列出允许远程调用的 Handler，可用名称或稳定 ID；未知、重复、含能力的 Handler 在启动前拒绝。
+`cel/celc serve-node FILE --actor NAME --export NAME --export-handler HANDLER ...` 创建专用根服务，远程调用逐条处理。必须显式列出允许远程调用的 Handler，可用名称或稳定 ID；未知、重复、含能力的 Handler 在启动前拒绝。
 
 导出表在启动读线程前安装，避免连接刚建立时 lookup 早于导出发布。接收线程只校验协议/准入并放入有界队列，不执行业务；服务控制循环验证完整消息与相关身份后，调用 Session::request_values，不拼接或执行外部源码。
 

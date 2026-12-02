@@ -1,10 +1,10 @@
 //! Explicit async Actor driver; await replies are simulated, not network I/O.
 use std::sync::Arc;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{async_actor::{Actor,Plan,Poll},owned_async::Options};
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{async_actor::{Actor,Plan,Poll},owned_async::Options};
+use celc_mir::sum_layout::Value;
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../async-actor/main.cer")).unwrap();
+ let ast=celc_parser::parse(include_str!("../../../async-actor/main.cer")).unwrap();
  let plan=Arc::new(Plan::compile_external(&ast,"Cache",1,&["fetch"]).expect("async Actor plan"));
  let mut actor=Actor::new(plan,Arc::new(CodeImage::new(1,[82;32],1,())),8,Options::default()).unwrap();
  let loaded=actor.try_call(1,vec![Value::Text("key".into())]).unwrap();

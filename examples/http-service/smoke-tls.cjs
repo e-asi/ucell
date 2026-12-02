@@ -4,7 +4,7 @@
 const fs = require('fs'), path = require('path'), net = require('net'), tls = require('tls'), assert = require('assert'), { spawn } = require('child_process');
 const root = path.resolve(__dirname, '../..'), work = path.resolve(process.argv[2] || path.join(root, 'target', 'https-service-' + Date.now()));
 fs.mkdirSync(work, { recursive: true });
-const binary = path.join(root, 'target/debug/ucell.exe'), configPath = path.join(root, 'examples/http-service/service.conf');
+const binary = path.join(root, 'target/debug/cel.exe'), configPath = path.join(root, 'examples/http-service/service.conf');
 const port = 4050, caPem = fs.readFileSync(path.join(root, 'examples/http-service/tls/ca.pem'));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let child = null, original = null;
@@ -75,7 +75,7 @@ async function main() {
   let socket = await connect(server);
   const root200 = await exchange(socket, get('/'));
   assert.equal(root200.status, 200, root200.head);
-  assert.equal(root200.body, 'ucell http service\n');
+  assert.equal(root200.body, 'cel http service\n');
   const health = await exchange(socket, get('/health'));
   assert.equal(health.status, 200);
   assert.deepEqual(JSON.parse(health.body), { ok: true });

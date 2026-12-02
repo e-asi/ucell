@@ -6,7 +6,7 @@
 
 - 文件和网络操作需要 `--allow-io`。文件路径受 `--io-root DIR` 限制，网络调用还受宿主配置的字节、套接字与在途操作限额约束。
 - 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
-- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `ucell run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
+- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `cel run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
 - TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
 - 纯值操作不需要 I/O 授权。类型、燃料和内存限制按执行配置生效。
 
@@ -20,7 +20,7 @@
 | 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器，等待前后的用户计算段由 Cranelift 编译。 |
 | 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 由 Actor 宿主执行。无竞争的操作在当前执行片内完成，需要等待的锁将任务挂起，恢复后继续运行编译好的代码。 |
 
-普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
+普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/cel-nested-vm/src/cranelift_jit/tests.rs)
 
 ## 封装示例
 
@@ -338,16 +338,16 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ### 新增原语或封装
 
-1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/ucellc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/ucellc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/ucell-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
-2. **异步 `std::...` 原语**。在 [异步签名表](../../src/ucellc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/ucell-nested-vm/src/std_io.rs)。
+1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/celc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/celc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/cel-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
+2. **异步 `std::...` 原语**。在 [异步签名表](../../src/celc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/cel-nested-vm/src/std_io.rs)。
 3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `std_binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
 
 新增或修改内建签名时更新对应表行。文档测试对照两张编译器注册表核验名称、参数类型、返回类型及超时变体。纯值原语另跑后端覆盖测试，需要时为新原语补充测试参数。
 
 ```sh
-cargo test --locked -p ucellc-project --test system_api_docs
-cargo test --locked -p ucell-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
-cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
+cargo test --locked -p celc-project --test system_api_docs
+cargo test --locked -p cel-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
+cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
 ```
 
 ## Actor 回合互斥锁

@@ -57,19 +57,19 @@ const rows = keys.map(key => {
     const ir = interpMap.get(key) || null;
     const jr = jitMap.get(key) || null;
     const base = ir || jr;
-    const interpBackend = ir ? (ir.ucell_backend || (base.profile === 'process' ? 'cli-interpreter' : 'interpreter')) : null;
-    const interpMetered = ir ? (ir.ucell_metered || 'yes') : null;
-    const jitBackend = jr ? (jr.ucell_backend || (base.profile === 'process' ? 'cli-interpreter' : 'jit')) : null;
-    const jitMetered = jr ? (jr.ucell_metered || (base.profile === 'process' ? 'yes' : 'no')) : null;
-    const aotUs = num(ir?.ucell_native_us) ?? num(jr?.ucell_native_us);
+    const interpBackend = ir ? (ir.cel_backend || (base.profile === 'process' ? 'cli-interpreter' : 'interpreter')) : null;
+    const interpMetered = ir ? (ir.cel_metered || 'yes') : null;
+    const jitBackend = jr ? (jr.cel_backend || (base.profile === 'process' ? 'cli-interpreter' : 'jit')) : null;
+    const jitMetered = jr ? (jr.cel_metered || (base.profile === 'process' ? 'yes' : 'no')) : null;
+    const aotUs = num(ir?.cel_native_us) ?? num(jr?.cel_native_us);
     return {
         c: base.case,
         s: Number(base.size),
         u: base.unit,
         p: base.profile,
         vals: {
-            interp: num(ir?.ucell_us),
-            jit: base.profile === 'kernel' ? num(jr?.ucell_us) : null,
+            interp: num(ir?.cel_us),
+            jit: base.profile === 'kernel' ? num(jr?.cel_us) : null,
             aot: aotUs,
             rust: num(ir?.rust_us) ?? num(jr?.rust_us),
             erlang: num(ir?.erlang_us) ?? num(jr?.erlang_us),
@@ -114,7 +114,7 @@ const template = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ucell 四语言与分后端性能对比</title>
+<title>cel 四语言与分后端性能对比</title>
 <style>
 :root{--bg:#ffffff;--fg:#1c1c1e;--muted:#6b6b70;--line:rgba(0,0,0,.10);--surface:#f6f6f4;--card:#ffffff;--good:#0F6E56;--bad:#A32D2D;--accent:#534AB7;--warn:#9A6700}
 @media (prefers-color-scheme:dark){:root{--bg:#17171b;--fg:#e9e9e6;--muted:#a2a29c;--line:rgba(255,255,255,.13);--surface:#222228;--card:#1d1d23;--good:#5DCAA5;--bad:#F09595;--accent:#AFA9EC;--warn:#E3B341}}
@@ -168,8 +168,8 @@ footer p{margin:4px 0}
 </head>
 <body>
 <div class="wrap">
-<h1>ucell 四语言与分后端性能对比</h1>
-<p class="sub">显式分列 <code>ucell 解释器（已计量）</code>、<code>ucell JIT 原型（未计量）</code>、<code>ucell AOT（本机码）</code>，与 Rust / Erlang / C++ 对照（单位 µs，越低越好）</p>
+<h1>cel 四语言与分后端性能对比</h1>
+<p class="sub">显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ 对照（单位 µs，越低越好）</p>
 <div class="cards" id="cards"></div>
 <section>
  <div class="sechead"><h2>分后端明细表</h2><span class="hint">单列标明实际执行后端、是否命中/回退及 fuel 计量状态</span></div>
@@ -181,9 +181,9 @@ footer p{margin:4px 0}
 <script>
 /*__DATA__*/
 var COLS=[
- {k:'interp',n:'ucell 解释器',c:'#7F77DD'},
- {k:'jit',n:'ucell JIT 原型',c:'#C77DFF'},
- {k:'aot',n:'ucell AOT',c:'#1D9E75'},
+ {k:'interp',n:'cel 解释器',c:'#7F77DD'},
+ {k:'jit',n:'cel JIT 原型',c:'#C77DFF'},
+ {k:'aot',n:'cel AOT',c:'#1D9E75'},
  {k:'rust',n:'Rust',c:'#D85A30'},
  {k:'erlang',n:'Erlang',c:'#D4537E'},
  {k:'cpp',n:'C++',c:'#378ADD'}
@@ -267,7 +267,7 @@ function renderGrid(){
 
 document.getElementById('footer').innerHTML=
  '<p>数据来源：解释器 <code>target/'+DATA.source.interp+'/comparison.csv</code>；JIT 原型 <code>target/'+DATA.source.jit+'/comparison.csv</code>。样本数直接从对应 <code>samples.csv</code> 统计，无硬编码展示值。</p>'+
- '<p>环境变量规范：<code>UCELL_JIT</code> 与 <code>UCELL_JIT_POLL</code> 在缺省、空串、<code>0</code>、<code>off</code>、<code>false</code>、<code>no</code> 时关闭，仅在 <code>1</code>、<code>on</code>、<code>true</code>、<code>yes</code> 时开启，非法值立即报错。</p>'+
+ '<p>环境变量规范：<code>CEL_JIT</code> 与 <code>CEL_JIT_POLL</code> 在缺省、空串、<code>0</code>、<code>off</code>、<code>false</code>、<code>no</code> 时关闭，仅在 <code>1</code>、<code>on</code>、<code>true</code>、<code>yes</code> 时开启，非法值立即报错。</p>'+
  '<p>进程类场景无 JIT / AOT 列（仅覆盖计算内核），表中显示 —。所有数值为中位数，均通过 oracle 校验。</p>';
 
 renderCards();makeControls();renderGrid();

@@ -8,5 +8,5 @@ Demonstrates the two Redis-style shared tables built separately from the four le
 Run:
 
 ```bash
-ucell run examples/redis-tables/main.cer
+cel run examples/redis-tables/main.cer
 ```

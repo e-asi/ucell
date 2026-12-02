@@ -52,12 +52,12 @@ where C:Decode<Item=U>,U:Integer{ /* ... */ }
 Strict<C> 的泛型 impl 要求 `C:Decode<Item=Record>`；Gateway<C> 同时检查 Item 的校验/编码能力，保存 `Option<C::Item>` 并提供 Handle、Snapshot、Count、Clear。通过等式，Snapshot 可以声明为 `Option<Record>`，Count 可读取记录字段。错误 JSON、空名称、超额请求不会覆盖旧状态，清空后可以继续处理。
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service where_record_service --json
-target/debug/ucell.exe run-project examples/select-service where_record_service --json -- '{"name":"next","count":9}'
+target/debug/cel.exe run-project examples/select-service where_record_service --json
+target/debug/cel.exe run-project examples/select-service where_record_service --json -- '{"name":"next","count":9}'
 node examples/select-service/where-trait-check.cjs
 ```
 
-同源码受管与 LLVM 原生段实际执行，无 MIR 回退。有限脚本从相同声明组合单源常驻服务，根为 `Gateway<JsonRecordCodec>`；serve 仍接收一个源文件。同步 [where_values.cer](../../examples/select-service/where_values.cer) 经 ucellc build 生成 exe 并执行断言。
+同源码受管与 LLVM 原生段实际执行，无 MIR 回退。有限脚本从相同声明组合单源常驻服务，根为 `Gateway<JsonRecordCodec>`；serve 仍接收一个源文件。同步 [where_values.cer](../../examples/select-service/where_values.cer) 经 celc build 生成 exe 并执行断言。
 
 闭包与泛型 Fn 继承可确定的约束，等式 RHS 引用的类型参数也随 helper 保留；匿名 helper 身份包含保留的 where 条件。Shell 模块 reload 后继续使用保存的值/回调，收紧约束使现有回调无法编译时拒绝替换并保留旧定义，存活布局保护仍有效。没有加入外部落盘会话或发布包装。
 

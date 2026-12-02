@@ -2,9 +2,9 @@
 //! Build once with default features (V1) and once with state-v2 enabled.
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use ucell_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus,GuestV1,
- UCELL_ABI_MAGIC,UCELL_ABI_MAJOR,UCELL_ABI_MINOR};
-use ucell_schema::{decode,encode,Value,MAX_BYTES};
+use cel_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus,GuestV1,
+ CEL_ABI_MAGIC,CEL_ABI_MAJOR,CEL_ABI_MINOR};
+use cel_schema::{decode,encode,Value,MAX_BYTES};
 #[cfg(feature="state-v2")]
 const SCHEMA:u32=2;
 #[cfg(not(feature="state-v2"))]
@@ -100,10 +100,10 @@ struct ThreadSafeGuest(GuestV1);
 // null, and no guest-owned mutable static storage is shared.
 unsafe impl Sync for ThreadSafeGuest {}
 static TABLE:ThreadSafeGuest=ThreadSafeGuest(GuestV1{
- magic:UCELL_ABI_MAGIC,abi_major:UCELL_ABI_MAJOR,abi_minor:UCELL_ABI_MINOR,
+ magic:CEL_ABI_MAGIC,abi_major:CEL_ABI_MAJOR,abi_minor:CEL_ABI_MINOR,
  state_schema:SCHEMA,reserved:0,state_type_lo:10001,state_type_hi:0,
  context:std::ptr::null_mut(),
  handle:Some(handle),migrate:Some(migrate),
 });
 #[no_mangle]
-pub extern "C" fn ucell_guest_v1()->*const GuestV1{&TABLE.0}
+pub extern "C" fn cel_guest_v1()->*const GuestV1{&TABLE.0}

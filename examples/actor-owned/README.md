@@ -16,7 +16,7 @@ for and a list comprehension.
 | 7 | Last | none | Selection |
 
 Embed with `ActorPlan::compile_vm`, which uses
-`ucellc_actor::owned_actor::lower_actor_vm_plan`. The old `ActorPlan::compile`
+`celc_actor::owned_actor::lower_actor_vm_plan`. The old `ActorPlan::compile`
 and native Guest/stackless publishing entry points retain their own profile.
 The VM plan must not be passed to a native frame or descriptor API.
 

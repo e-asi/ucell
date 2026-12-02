@@ -83,7 +83,7 @@ fn run_bag_ops() -> Result<bool, String> {
     b = std_bag_table:new(16, 2048)?;
     assert(std_bag_table:insert(b, <<"tag">>, <<"rust">>)?) ;
     assert(not std_bag_table:insert(b, <<"tag">>, <<"rust">>)?) ;
-    assert(std_bag_table:insert(b, <<"tag">>, <<"ucell">>)?) ;
+    assert(std_bag_table:insert(b, <<"tag">>, <<"cel">>)?) ;
     assert(std_bag_table:size(b)? == 2);
     assert(std_bag_table:count(b, <<"tag">>) ? == 2);
     assert(std_bag_table:contains(b, <<"tag">>, <<"rust">>)?) ;

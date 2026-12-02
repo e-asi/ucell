@@ -1,6 +1,6 @@
 # Shell 语法与命令
 
-`ucell shell` 和 `ucellc shell` 进入同一种交互会话。Shell 使用 [.cer 语言语法](../language/语言参考.md)，在会话中保留变量、函数、类型、宏和已加载的模块。
+`cel shell` 和 `celc shell` 进入同一种交互会话。Shell 使用 [.cer 语言语法](../language/语言参考.md)，在会话中保留变量、函数、类型、宏和已加载的模块。
 
 - [提示符与提交](#提示符与提交)
 - [变量、表达式和定义](#变量表达式和定义)
@@ -301,11 +301,11 @@ true
 
 接收者、泛型和所有权沿用 `.cer` 的[固有方法规则](../language/语言参考.md#固有方法)。
 
-使用 `load()` 加载项目时，也可以调用以类型别名为目标定义的固有方法。以 [验证项目](../../tests/integration/projects/inherent-alias/audit/main.cer) 为例，用 `ucell shell --module-root tests/integration/projects/inherent-alias` 启动，依次输入 `load("audit.main")` 和 `audit.main.main()`。
+使用 `load()` 加载项目时，也可以调用以类型别名为目标定义的固有方法。以 [验证项目](../../tests/integration/projects/inherent-alias/audit/main.cer) 为例，用 `cel shell --module-root tests/integration/projects/inherent-alias` 启动，依次输入 `load("audit.main")` 和 `audit.main.main()`。
 
 ## 接收本地 Actor 回复
 
-启动 `ucell shell`，直接输入多行 `actor` 声明。输入结束的 `}` 后，分别提交 `spawn`、`request` 和 `receive`。
+启动 `cel shell`，直接输入多行 `actor` 声明。输入结束的 `}` 后，分别提交 `spawn`、`request` 和 `receive`。
 
 ```cer
 actor Worker {
@@ -323,7 +323,7 @@ receive reference of
 after 1000 -> -3 end
 ```
 
-最后一条提交显示 `42`。用 `definitions()` 查看会话中的 `actor Worker`。也可以从仓库根目录启动 `ucell shell --module-root examples/receive-ref`，用 `load("guards")` 加载文件中的 Actor。Shell 保留 Actor 实例及其状态、`ActorRef` 和请求 `Ref`。直接保存来自 `request` 的 Ref，或从它复制出别名后，Shell 仍能推导 `receive` 的回复类型。来源无法推导时，用 `receive reference, Worker::Reply of … after … end` 指定类型。`after 0` 可以先检查邮箱，超时后可以在后续提交用原 Ref 接收迟到回复。
+最后一条提交显示 `42`。用 `definitions()` 查看会话中的 `actor Worker`。也可以从仓库根目录启动 `cel shell --module-root examples/receive-ref`，用 `load("guards")` 加载文件中的 Actor。Shell 保留 Actor 实例及其状态、`ActorRef` 和请求 `Ref`。直接保存来自 `request` 的 Ref，或从它复制出别名后，Shell 仍能推导 `receive` 的回复类型。来源无法推导时，用 `receive reference, Worker::Reply of … after … end` 指定类型。`after 0` 可以先检查邮箱，超时后可以在后续提交用原 Ref 接收迟到回复。
 
 ### 等待最先完成的任务
 
@@ -432,7 +432,7 @@ Shell 在顶层接受整块 `-ifdef(NAME).` 或 `-ifndef(NAME).`，可用 `-else
 从仓库根目录启动下列会话，`app.math` 对应 `examples/shell/modules/app/math.cer`。
 
 ```powershell
-ucell shell --module-root examples/shell/modules
+cel shell --module-root examples/shell/modules
 ```
 
 ```text
@@ -448,19 +448,19 @@ quit()
 ## 节点与 cookie
 
 ```powershell
-ucell shell --node shell@localhost
+cel shell --node shell@localhost
 ```
 
-匿名会话的 `node()` 返回 `"nonode@nohost"`。命名会话的 `node()` 返回设置的名称，即使暂时还没有连接。`nodes()` 返回已连接的可见对端，空列表表示没有可见连接。发现服务的登记信息使用 `ucell node names IP:PORT` 查询。
+匿名会话的 `node()` 返回 `"nonode@nohost"`。命名会话的 `node()` 返回设置的名称，即使暂时还没有连接。`nodes()` 返回已连接的可见对端，空列表表示没有可见连接。发现服务的登记信息使用 `cel node names IP:PORT` 查询。
 
-连接由 `ucell-noded` 提供端口发现。启动发现服务后，可在命名会话上用 `--connect PEER` 或 `--accept PEER` 指定对端，用 `--discovery IP:PORT` 选择发现服务。启动时可以用 `--cookie-env VAR` 读取共享密钥。进入命名会话后也可以用 `setcookie("…")` 设置 16 至 512 个 UTF-8 字节的密钥，作为启动节点或后续握手的凭据。
+连接由 `cel-noded` 提供端口发现。启动发现服务后，可在命名会话上用 `--connect PEER` 或 `--accept PEER` 指定对端，用 `--discovery IP:PORT` 选择发现服务。启动时可以用 `--cookie-env VAR` 读取共享密钥。进入命名会话后也可以用 `setcookie("…")` 设置 16 至 512 个 UTF-8 字节的密钥，作为启动节点或后续握手的凭据。
 
 ## 脚本、检查与限制
 
 ```powershell
-Get-Content -Raw examples/shell/session.txt | ucell shell
-Get-Content -Raw examples/shell/session.txt | ucell shell --json
-Get-Content -Raw examples/shell/session.txt | ucell shell --check --json
+Get-Content -Raw examples/shell/session.txt | cel shell
+Get-Content -Raw examples/shell/session.txt | cel shell --json
+Get-Content -Raw examples/shell/session.txt | cel shell --check --json
 ```
 
 - 普通模式输出结果和诊断。`--json` 使用逐行 JSON，包含会话事件及带请求 ID 的提交响应。一次执行的 `print` 输出在响应的 `stdout` 中。

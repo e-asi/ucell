@@ -4,4 +4,4 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-exec cargo run --release --locked -p ucell-table --example ets_table_bench
+exec cargo run --release --locked -p cel-table --example ets_table_bench

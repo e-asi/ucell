@@ -1,16 +1,16 @@
 //! End-to-end timer load test. Run in release mode, one workload per process.
 //! Modes: same, spread, burst (real clock), callbacks (host cancellation), host-burst (real host callbacks), churn (repeated fill/cancel).
-#[path = "../../../src/ucell-distributed/examples/support/mod.rs"]
+#[path = "../../../src/cel-distributed/examples/support/mod.rs"]
 mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::wait_registry::{WaitEvent, WaitRegistry, WaitSource};
-use ucell_nested_vm::wait_timer::TimerDriver;
-use ucell_scheduler::{Runnable, Scheduler};
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::wait_registry::{WaitEvent, WaitRegistry, WaitSource};
+use cel_nested_vm::wait_timer::TimerDriver;
+use cel_scheduler::{Runnable, Scheduler};
 
 fn measure(stage: &str, metrics: support::Metrics) {
     let (wall, cpu, rss, cycles) = metrics.finish();
@@ -79,7 +79,7 @@ fn probes(registry: &WaitRegistry, code: &Arc<CodeImage>) {
 }
 
 fn callback_burst(n: usize) {
-    let mut service = ucell_timer::TimerService::start(n);
+    let mut service = cel_timer::TimerService::start(n);
     let (finished, done) = mpsc::channel();
     let completed = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(
@@ -126,7 +126,7 @@ fn callback_burst(n: usize) {
 }
 
 fn callbacks(n: usize) {
-    let mut service = ucell_timer::TimerService::start(n);
+    let mut service = cel_timer::TimerService::start(n);
     let mut handles = Vec::with_capacity(n);
     measure("base", support::Metrics::start());
     let phase = support::Metrics::start();

@@ -12,7 +12,7 @@ struct Note {
     count:i64
 }
 end
-note:Note=Note { title:"ucell",count:count };
+note:Note=Note { title:"cel",count:count };
 note.count += 1;
 note.count
 fn identity(value:String)->String { return value; }

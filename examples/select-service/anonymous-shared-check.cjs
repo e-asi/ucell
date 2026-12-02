@@ -1,7 +1,7 @@
 // Finite same-source feature verification. No throughput or full-suite run.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/anonymous-shared-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 function execute(label,args,input){const r=spawnSync(binary,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,0,r.stdout+r.stderr);return r.stdout;}
 for(const native of [false,true])for(const snapshot of [false,true]){
  const backend=native?'native':'managed',label=backend+(snapshot?'-snapshots':'-actors'),directory=path.join(work,label);
@@ -19,6 +19,6 @@ const input=[
 ].join('\n')+'\n';fs.writeFileSync(path.join(work,'shell.input.txt'),input);
 const lines=execute('shell',['shell','--json'],input).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);assert.equal(replies.length,8);
 for(let i=0;i<7;i++)assert(replies[i].ok,JSON.stringify(replies[i]));assert.equal(replies[2].result.value,'saved:1');assert.equal(replies[3].result.value,'saved:2');assert.equal(replies[6].result.value,'kept');assert.equal(replies[7].ok,false);
-assert.deepEqual(lines.find(r=>r.event==='bindings').bindings.map(b=>b.name),['prefix','callback','generic']);assert(lines.find(r=>r.event==='definitions').definitions.every(n=>!n.includes('__ucell_lambda_')));assert.equal(lines.at(-1).detail,'quit');
+assert.deepEqual(lines.find(r=>r.event==='bindings').bindings.map(b=>b.name),['prefix','callback','generic']);assert(lines.find(r=>r.event==='definitions').definitions.every(n=>!n.includes('__cel_lambda_')));assert.equal(lines.at(-1).detail,'quit');
 scenarios.push({backend:'shell',requests:8,byValueAnonymousCapturesRetained:true,genericAnonymousCapture:true,failedSubmissionPreservesState:true,privateHelpersHidden:true});
 const summary={scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

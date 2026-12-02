@@ -95,7 +95,7 @@ main() -> Result<u64,String> {
         Err(error) -> return Err(error);
     end
     print(first);
-    if not str_eq(first, "ucell http service\n")  -> 
+    if not str_eq(first, "cel http service\n")  -> 
         return Err("root body did not match the served text");
      end
     second: String = "";

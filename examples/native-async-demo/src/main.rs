@@ -6,11 +6,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
-use ucell_abi::ActorHandle;
-use ucell_arb::{sign,Bundle,Entry};
-use ucell_release::ReleaseManager;
-use ucell_runtime::Runtime;
-use ucell_schema::{decode,encode,Schema,Value};
+use cel_abi::ActorHandle;
+use cel_arb::{sign,Bundle,Entry};
+use cel_release::ReleaseManager;
+use cel_runtime::Runtime;
+use cel_schema::{decode,encode,Schema,Value};
 type DemoResult<T>=Result<T,String>;
 fn run()->DemoResult<()>{
  let argv:Vec<String>=env::args().collect();
@@ -34,7 +34,7 @@ fn run()->DemoResult<()>{
   target:target.clone(),abi_major:1,
   entries:BTreeMap::from([(name.to_string(),Entry{kind:1,bytes})]),
  },&signing,"EXAMPLE-ASYNC-ONLY",1).map_err(|e|format!("{e:?}"))?;
- let private=env::temp_dir().join(format!("ucell-native-async-demo-{}",std::process::id()));
+ let private=env::temp_dir().join(format!("cel-native-async-demo-{}",std::process::id()));
  let manager=ReleaseManager::open(Path::new(&private),
   HashMap::from([("EXAMPLE-ASYNC-ONLY".into(),signing.verifying_key())]),
   target,0,3).map_err(|e|format!("{e:?}"))?;

@@ -6,7 +6,7 @@
 
 ## 接口与顺序
 
-`ucell_nested_vm::async_actor::Actor` 与 `scheduled_actor::ScheduledActor` 提供：
+`cel_nested_vm::async_actor::Actor` 与 `scheduled_actor::ScheduledActor` 提供：
 
 - `request_upgrade(next_plan,next_image)`：返回可克隆的 Upgrade 回执。
 - `Upgrade::status()`：Pending、Applied { revision } 或 Failed(Fault)；另可查询目标代码/Schema 版本。

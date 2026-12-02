@@ -1,8 +1,8 @@
 # 用于直接编译续延的类型化异步 MIR
 
-`ucellc-async-mir` pass 位于解析器受限的 `ContinuationPlan` 与未来的直接 LLVM 异步后端之间。
+`celc-async-mir` pass 位于解析器受限的 `ContinuationPlan` 与未来的直接 LLVM 异步后端之间。
 
-    cargo run -p ucellc -- emit-async-mir examples/continuations/native-source.cer
+    cargo run -p celc -- emit-async-mir examples/continuations/native-source.cer
 
 该类型化 IR 由以下部分组成：
 

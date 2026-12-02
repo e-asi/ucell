@@ -1,7 +1,7 @@
-# UCell 全仓架构、源码质量、安全与性能总审计报告及执行计划
+# cel 全仓架构、源码质量、安全与性能总审计报告及执行计划
 
 > 文档版本：v1.1（执行版） · 2026-11-29
-> 审查对象：私有仓库 `e-asi/ucell`
+> 审查对象：私有仓库 `e-asi/cel`
 > 审查分支：`opt/actor-runtime-performance-20261129`（不是 main）
 > 固定基准：`f2908bb8479b8610dd7dc70724324d2b767bc140`
 > 文档性质：全仓入口普查 + 风险导向源码深审 + 总体修复与验收计划；不是全文件逐行审计完成证明。
@@ -32,7 +32,7 @@
 
 ## 0. 总体判断与执行摘要
 
-UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异步 I/O、类型化消息、热更新及分布式底座。当前真正的瓶颈已经不只是某个语法或某条消息热路径，而是**各层契约能否同时成立**。在继续扩展功能前，应优先收口编译器正确性、所有权与生命周期、资源边界、分布式传输信任、Native ABI、版本发布和工程可复现性。
+cel 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异步 I/O、类型化消息、热更新及分布式底座。当前真正的瓶颈已经不只是某个语法或某条消息热路径，而是**各层契约能否同时成立**。在继续扩展功能前，应优先收口编译器正确性、所有权与生命周期、资源边界、分布式传输信任、Native ABI、版本发布和工程可复现性。
 
 建议把本文件作为总入口，配合之前三份专项计划执行。原则为：正确性与安全 > 资源有界与可预测性 > 性能 > 功能扩展。性能类 P0 不得抢在其安全前置任务之前。
 
@@ -75,7 +75,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 - 不重新引入通用可变 `Shared<T>` 或全 VM 追踪式 GC；引用计数、区域分配、析构仍必须满足内存安全。
 - 不要求新增业务状态灾难恢复或 SQL 作为语言层分布式依赖。仓库已有 durable inbox、release journal、checkpoint 等必须先分类，不能无条件删除发布防回退和热更新必要元数据，也不能扩大为用户未要求的业务恢复体系。
 - 不假设受管执行是操作系统沙箱。Native/NIF 是受信任代码，必须显式授权；第三方不可信原生扩展需进程级隔离，不能靠 Rust 或签名承诺隔离。
-- 保持单文件可移植包、原生产物、热更新和稳定接口的目标。`.ucm`、`.ucp`、`.arb`、动态库和可执行文件的语义与信任边界必须分别明确。
+- 保持单文件可移植包、原生产物、热更新和稳定接口的目标。`.ccm`、`.cpl`、`.arb`、动态库和可执行文件的语义与信任边界必须分别明确。
 - 兼容现有推荐 Erlang 风格语法，不随意修改 1.0 范围冻结；重大新语义通过版本化规范和明确迁移决议引入。
 - 只在已授权的优化分支开展开发；不修改 main，不强推、不另建分支、不恢复已删除的 Issue。执行时先比较最新 HEAD 与本审计 SHA，已修复项转为验证任务。
 
@@ -134,7 +134,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-02 · AST 所有权检查不是完整借用证明（P0 / D）
 
-- 源码：[src/ucellc-ownership/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs#L1-L3)；[src/ucellc-ownership/src/lib.rs:1066-1087](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs#L1066-L1087)。
+- 源码：[src/celc-ownership/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs#L1-L3)；[src/celc-ownership/src/lib.rs:1066-1087](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs#L1066-L1087)。
 - 发现与影响：模块明确标注保守 AST 检查；公开 check 直接遍历 items，impl/trait 及泛型实例化后的覆盖需核对调用链。当前不应宣传 Rust 等价证明。
 - 实施：建立 typed CFG/MIR place、move-path、初始化、loan provenance、region、liveness 分析；方法和泛型实例化统一验证；保留原检查做早期诊断，MIR 验证作为代码生成门禁。
 - 验收：重复移动、部分字段移动、循环/分支合流、别名、错误传播、跨 await、闭包捕获、FFI、Actor 边界负例；所有适用后端差分；优化前后不降低安全拒绝能力。
@@ -142,7 +142,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-03 · 热更新快速准入与锁顺序（P0 / R）
 
-- 源码：[src/ucell-nested-vm/src/scheduled_actor_release.rs:18-25](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L18-L25)；[src/ucell-nested-vm/src/scheduled_actor_release.rs:49-60](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L49-L60)；[src/ucell-nested-vm/src/scheduled_actor.rs:609-619](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L609-L619)。
+- 源码：[src/cel-nested-vm/src/scheduled_actor_release.rs:18-25](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L18-L25)；[src/cel-nested-vm/src/scheduled_actor_release.rs:49-60](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L49-L60)；[src/cel-nested-vm/src/scheduled_actor.rs:609-619](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L609-L619)。
 - 发现与影响：Gate active=false 时无 guard；更新期间 causal continuation 持 Gate guard 进入 Actor 准入；存在在途生产者未被跟踪、潜在 Gate/Actor 锁反转。是否违反实际发布契约需跟踪全部提交点。
 - 实施：统一准入线性化点，使用关闭标记+在途令牌，排空既有准入；建立锁顺序图，不持 Gate 锁等待执行锁；保持既有 causal drain。
 - 验收：暂停生产者在读标志和发布之间；双向请求并发发布；取消、退出、commit/abort、关闭及旧/新消息顺序；Loom 或受控交错测试。
@@ -150,7 +150,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-04 · Control Handler 停驻与在线热更新（P1 / R）
 
-- 源码：[src/ucell-nested-vm/src/scheduled_actor_release.rs:36-40](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L36-L40)；[src/ucell-nested-vm/src/scheduled_actor.rs:1449-1453](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1449-L1453)；[src/ucell-nested-vm/src/scheduled_actor.rs:1027-1058](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1027-L1058)。
+- 源码：[src/cel-nested-vm/src/scheduled_actor_release.rs:36-40](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor_release.rs#L36-L40)；[src/cel-nested-vm/src/scheduled_actor.rs:1449-1453](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1449-L1453)；[src/cel-nested-vm/src/scheduled_actor.rs:1027-1058](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1027-L1058)。
 - 发现与影响：pause 判定与 settled 判定不同；普通标准库 I/O 通过 Rpc 源注册，不能只按 WaitSource::Io 分类。旧 HTTP 超时原因不能直接归为某一行。
 - 实施：用统一的可迁移等待描述和发布阶段规则；先收集等待类型、业务计数、帧指纹、代码 pin；仅在证明安全时恢复或重绑定。
 - 验收：HTTP active/passive、accept/shutdown、未消费 completion、deadline/取消与热更交错；记录 drain 停滞原因；确认旧 I/O 不被重放。
@@ -158,7 +158,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-05 · 直接 Ref 回复资源额度与通知（P1 / R）
 
-- 源码：[src/ucell-nested-vm/src/scheduled_actor.rs:1288-1328](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1288-L1328)；[src/ucell-nested-vm/src/wait_registry.rs:81-94](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/wait_registry.rs#L81-L94)。
+- 源码：[src/cel-nested-vm/src/scheduled_actor.rs:1288-1328](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1288-L1328)；[src/cel-nested-vm/src/wait_registry.rs:81-94](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/wait_registry.rs#L81-L94)。
 - 发现与影响：直接 Ref 路径限制条目数，但局部路径未见与普通 reply_budget 一致的聚合字节计量；其他调用路径可能另有预算，需端到端验证。
 - 实施：统一 reply 预留、完成/迟到/取消/消费回收与会话关闭；不因额度耗尽重新执行目标业务。
 - 验收：大量最大回复、取消洪峰、重复/迟到通知、超时后再 receive、Actor 退出；证明计量不漏、不重复归还。
@@ -166,7 +166,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-06 · 邮箱发布中断及 Worker 公平性（P1 / R）
 
-- 源码：[src/ucell-nested-vm/src/mpsc_inbox.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/mpsc_inbox.rs)；[src/ucell-nested-vm/src/scheduled_actor.rs:1432-1437](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1432-L1437)；[src/ucell-scheduler/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs#L1-L3)。
+- 源码：[src/cel-nested-vm/src/mpsc_inbox.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/mpsc_inbox.rs)；[src/cel-nested-vm/src/scheduled_actor.rs:1432-1437](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/scheduled_actor.rs#L1432-L1437)；[src/cel-scheduler/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs#L1-L3)。
 - 发现与影响：正常 direct drain 已使用 pop_ready；其他准入/fold/关闭路径是否仍等待未完成的 MPSC 发布需逐条核对。Native 同步调用仍可能占用 Worker。
 - 实施：保留有界 nonblocking drain；发布后调度 token 必须保证唤醒；测量长 native/析构对 Worker 的影响，隔离阻塞工作。
 - 验收：暂停发布者、强制退出、工作窃取、热更并发；小消息/大消息、长任务/短任务混合 P99/P999，不丢不重。
@@ -174,7 +174,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-07 · Arena 已有基础但析构边界需补齐（P0 / D）
 
-- 源码：[src/ucell-memory/src/lib.rs:26-32](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-memory/src/lib.rs#L26-L32)；[src/ucell-nested-vm/src/cranelift_jit/arena.rs:1-9](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/cranelift_jit/arena.rs#L1-L9)。
+- 源码：[src/cel-memory/src/lib.rs:26-32](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-memory/src/lib.rs#L26-L32)；[src/cel-nested-vm/src/cranelift_jit/arena.rs:1-9](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/cranelift_jit/arena.rs#L1-L9)。
 - 发现与影响：基础 ActorArena 已用 bumpalo::Bump，alloc<T> 没有限制需要 Drop 的 T；Bump reset 不能替代对象析构。现行 JIT Arena 是分配器选择，不是 Turn region。是否在生产执行路径使用前者需确认。
 - 实施：不要重新造基础 Arena；限制 dropless 类型或建立精确析构清单、region 生命周期与逃逸检查。跨挂起/邮箱/状态/返回值的对象必须迁出或保持区域所有权。
 - 验收：Arc/Vec/资源析构计数、reset 前后所有者、异常/取消、跨 Worker 与跨 await、热更新时 destructor pin；小对象和大对象压力。
@@ -182,7 +182,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-08 · Owned 计数、句柄代次及复制（P0 / R）
 
-- 源码：[src/ucellc-mir/src/heap_codec.rs:283-308](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L283-L308)；[src/ucellc-mir/src/heap_codec.rs:341-363](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L341-L363)；[src/ucellc-mir/src/heap_codec.rs:406-482](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L406-L482)；[src/ucellc-mir/src/heap_codec.rs:490-545](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L490-L545)。
+- 源码：[src/celc-mir/src/heap_codec.rs:283-308](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L283-L308)；[src/celc-mir/src/heap_codec.rs:341-363](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L341-L363)；[src/celc-mir/src/heap_codec.rs:406-482](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L406-L482)；[src/celc-mir/src/heap_codec.rs:490-545](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L490-L545)。
 - 发现与影响：全局 CellTable Mutex 内执行原子计数；代次会回绕，retain 的返回在 Clone 中未检查；创建和读取复制 Value。常规流量是否触发边界错误待证。
 - 实施：先明确计数不溢出、失效句柄失败、代次退休；再 profile 分片/独占快速路径；移入或受检借用替代 clone，保持 generation/type/fencing。
 - 验收：缩小计数/代次空间测试、重复释放、ABA、跨线程最后释放、深树、错误恢复；每 worker 扩展曲线与 clone 字节数。
@@ -190,7 +190,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-09 · Shared 旧路径与缓存生命周期（P1 / D）
 
-- 源码：[src/ucellc-async-mir/src/shared.rs:21-48](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/shared.rs#L21-L48)；[src/ucellc-async-mir/src/shared.rs:72-134](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/shared.rs#L72-L134)；[src/ucell-eval/src/shell.rs:447-468](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/shell.rs#L447-L468)；[src/ucell-nested-vm/src/shared_session.rs:84-97](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/shared_session.rs#L84-L97)；[src/ucellc-mir/src/heap_codec.rs:248-250](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L248-L250)。
+- 源码：[src/celc-async-mir/src/shared.rs:21-48](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/shared.rs#L21-L48)；[src/celc-async-mir/src/shared.rs:72-134](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/shared.rs#L72-L134)；[src/cel-eval/src/shell.rs:447-468](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/shell.rs#L447-L468)；[src/cel-nested-vm/src/shared_session.rs:84-97](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/shared_session.rs#L84-L97)；[src/celc-mir/src/heap_codec.rs:248-250](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/heap_codec.rs#L248-L250)。
 - 发现与影响：Shared 已禁用，但 Shell 旧追踪收集、空 Registry、相关文档仍存；类型 shape cache 为进程级 HashMap，未见淘汰机制。不能简单把兼容代码等同于运行中的全局 GC。
 - 实施：核实旧符号/包兼容需求，保留禁用诊断与负例，移除不可达路径；有界/弱引用/CodeImage 生命周期统一缓存。
 - 验收：所有入口及别名/impl/泛型拒绝 Shared；重复热更及 Shell 重定义后元数据趋稳，旧引用仍正确。
@@ -198,7 +198,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-10 · 分布式业务流量仅握手认证（P0 / D）
 
-- 源码：[src/ucell-distributed/src/transport.rs:7-17](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/transport.rs#L7-L17)；[src/ucell-tls/src/lib.rs:1-10](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-tls/src/lib.rs#L1-L10)。
+- 源码：[src/cel-distributed/src/transport.rs:7-17](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/transport.rs#L7-L17)；[src/cel-tls/src/lib.rs:1-10](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-tls/src/lib.rs#L1-L10)。
 - 发现与影响：Cookie HMAC 证明握手时知道共享密钥；之后明文 TCP 无逐消息密码学认证。基础 TLS 配置尚未提供 client certificate。现有 HTTP/2/3 TLS 不等于分布式传输已加密。
 - 实施：明确 LocalDev、受信局域网、生产模式；默认生产要求 TLS 及对端身份绑定，支持 mTLS/证书轮换、远程权限及认证失败限流。复用 rustls；不要自造密码协议。
 - 验收：认证拒绝、身份与证书不匹配、证书到期、明文降级拒绝、会话替换、握手资源上限；正常集群延迟与吞吐对照。
@@ -206,7 +206,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-11 · 文件根目录约束存在检查与使用窗口（P0 / R）
 
-- 源码：[src/ucell-nested-vm/src/std_io.rs:477-521](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/std_io.rs#L477-L521)；[src/ucell-eval/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/lib.rs#L1-L3)。
+- 源码：[src/cel-nested-vm/src/std_io.rs:477-521](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/std_io.rs#L477-L521)；[src/cel-eval/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/lib.rs#L1-L3)。
 - 发现与影响：先 canonicalize、starts_with 检查，再按路径 open；若允许其他用户同时修改目录或 symlink/reparse point，检查不代表原子安全打开。现有受管预算非 OS 沙箱。
 - 实施：明确受信目录前提；生产不可信文件访问采用安全目录句柄及相对打开/拒绝链接策略（按平台实现），同一文件句柄验证类型；区分读写权限、网络权限、NIF 权限。
 - 验收：受控临时目录并发改名/链接、Windows reparse point、父目录替换、设备文件、挂载边界、取消；不访问测试目录外的真实数据。
@@ -214,7 +214,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-12 · 发布计数器文件替换有非原子回退（P0 / D）
 
-- 源码：[src/ucell-eval/src/release_journal.rs:29-51](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/release_journal.rs#L29-L51)；[src/ucell-eval/src/release_journal.rs:65-93](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/release_journal.rs#L65-L93)；[src/ucell-counter/src/lib.rs:1-4](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-counter/src/lib.rs#L1-L4)。
+- 源码：[src/cel-eval/src/release_journal.rs:29-51](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/release_journal.rs#L29-L51)；[src/cel-eval/src/release_journal.rs:65-93](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/release_journal.rs#L65-L93)；[src/cel-counter/src/lib.rs:1-4](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-counter/src/lib.rs#L1-L4)。
 - 发现与影响：rename 失败后删除旧文件再 rename；存在旧文件已删除而新文件未发布的窗口。CounterStore 缺文件时以配置 floor 初始化。现有 counter journal 明确不保证抵御整个文件系统回滚。
 - 实施：使用平台匹配的原子替换，独占 writer、唯一临时文件、fsync 文件和必要目录；失败保持旧值，异常缺失 fail closed；统一现有 counter 机制，不扩大业务恢复范围。
 - 验收：注入每步失败、同进程并行写、进程终止、重新打开、旧 counter 重放；Windows/Linux 验证；不承诺抵御管理者级磁盘快照回滚。
@@ -222,7 +222,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-13 · Native 加载的校验与依赖信任（P0 / R）
 
-- 源码：[src/ucell-loader/src/lib.rs:42-86](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-loader/src/lib.rs#L42-L86)；[src/ucell-cache/src/lib.rs:31-45](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs#L31-L45)；[src/ucell-cache/src/lib.rs:61-95](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs#L61-L95)。
+- 源码：[src/cel-loader/src/lib.rs:42-86](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-loader/src/lib.rs#L42-L86)；[src/cel-cache/src/lib.rs:31-45](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs#L31-L45)；[src/cel-cache/src/lib.rs:61-95](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs#L61-L95)。
 - 发现与影响：路径和内容 hash 检查后独立动态加载；caller 必须保证私有不可变缓存及依赖可信。cache open 先 canonicalize 后查 symlink，不能证明原始路径无链接；Windows ACL 和依赖加载约束需核对。
 - 实施：统一可信加载入口，受保护 staging、拒绝不安全链接、校验依赖闭包、受控 DLL/SO 搜索、CodeImage pin；明确签名只证明来源。
 - 验收：签名错误、包/依赖不匹配、路径变化、权限配置、跨线程卸载、异步回调仍持 pin；在受控目录内测试。
@@ -230,7 +230,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-14 · NIF 全局注册表及不受限原生调用（P0 / R）
 
-- 源码：[src/ucell-nested-vm/src/nif.rs:64-100](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/nif.rs#L64-L100)；[src/ucell-nested-vm/src/nif.rs:137-169](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/nif.rs#L137-L169)。
+- 源码：[src/cel-nested-vm/src/nif.rs:64-100](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/nif.rs#L64-L100)；[src/cel-nested-vm/src/nif.rs:137-169](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/nif.rs#L137-L169)。
 - 发现与影响：按 module 字符串全局注册，覆盖旧 Arc 的 Drop 可能发生在写锁内；调用时 clone 最新模块，未见此入口绑定调用帧的代码版本；安全 Rust API 的 trusted native 前提需明确。NIF 内部工作无法由逻辑 fuel 强制抢占。
 - 实施：将注册表按 VM/CodeImage 隔离，旧模块移出锁后析构；明确受信调用 API/权限与线程安全声明，函数符号/版本 pin；阻塞 NIF 使用独立有界池，不可信扩展进程隔离。
 - 验收：同名模块多 VM、旧帧调用、卸载回调、长 NIF、返回超限、错误及 free 回调次数；恶意代码隔离测试在子进程，不能在 VM 内保证安全。
@@ -238,7 +238,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-15 · ABI 输出缓冲不足时可能重复执行（P0 / R）
 
-- 源码：[src/ucell-native-adapter/src/lib.rs:19-67](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-adapter/src/lib.rs#L19-L67)；[src/ucell-native-async/src/lib.rs:122-161](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-async/src/lib.rs#L122-L161)。
+- 源码：[src/cel-native-adapter/src/lib.rs:19-67](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-adapter/src/lib.rs#L19-L67)；[src/cel-native-async/src/lib.rs:122-161](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-async/src/lib.rs#L122-L161)。
 - 发现与影响：BufferTooSmall 时重复调用原生 handle/migrate/resume，正确性依赖 guest 在容量不足时没有已提交的外部副作用或不可重放内部状态。已有 ABI 注释限制宿主效果，需证明所有生成器及第三方契约遵守。
 - 实施：明确 BufferTooSmall 是纯探测/候选结果，不得提交效果；采用预计算尺寸、一次执行持有结果或 two-phase receipt；统一 budget 消耗与失败规则。
 - 验收：计数型 guest、每个缓冲单独不足、容量增长上限、取消、状态和输出一致；确认外部效果仅发生一次。
@@ -246,7 +246,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-16 · UCP 输入分配缺少前置总限额（P0 / D）
 
-- 源码：[src/ucellc-project/src/bundle.rs:301-345](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L301-L345)。
+- 源码：[src/celc-project/src/bundle.rs:301-345](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L301-L345)。
 - 发现与影响：load_package 先 fs::read 全文件，count 直接驱动 Vec::with_capacity；未见此入口模块数/单模块/总量预算、重复模块拒绝、尾部数据或未知 flag 校验。FNV 校验不是签名。大 count 会先尝试分配再读取正文。
 - 实施：bounded read + checked arithmetic + validate manifest/count/flags/duplicates/trailing；解析前资源预留；区别不可信 source package 与签名 native release，不允许仅凭校验和作为授权。
 - 验收：空包、合法包、边界文件、非法计数/长度、重复模块、未知 flag、截断和尾部；以小资源上限运行，检查拒绝且无 panic/OOM。
@@ -254,7 +254,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-17 · UCM 尚非真正的语义级增量编译缓存（P1 / D）
 
-- 源码：[src/ucellc-project/src/bundle.rs:93-121](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L93-L121)；[src/ucellc-project/src/bundle.rs:136-177](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L136-L177)。
+- 源码：[src/celc-project/src/bundle.rs:93-121](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L93-L121)；[src/celc-project/src/bundle.rs:136-177](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/bundle.rs#L136-L177)。
 - 发现与影响：UCM v1 写入原始源码和 FNV hash；即使命中，compile_modules 仍读源码、链接检查入口。缓存统计 compiled/cached 主要表示是否更新源码制品，不等于复用 Typed MIR 或机器码。
 - 实施：明确现有缓存层级；逐步加入 compiler/target/features、依赖导出签名、语义 hash、IR 缓存及版本验证；仅在证据显示收益时引入更深缓存。
 - 验收：冷/暖编译、修改私有函数、变更导出类型、宏、编译器版本、平台切换；错误不被缓存掩盖，结果一致。
@@ -262,7 +262,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-18 · 依赖锁文件没有真正约束当前获取路径（P1 / D）
 
-- 源码：[src/ucellc-project/src/deps.rs:44-108](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/deps.rs#L44-L108)；[src/ucellc-project/src/deps.rs:124-153](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/deps.rs#L124-L153)。
+- 源码：[src/celc-project/src/deps.rs:44-108](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/deps.rs#L44-L108)；[src/celc-project/src/deps.rs:124-153](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/deps.rs#L124-L153)。
 - 发现与影响：fetch_deps 按名称去重，已有目录直接缓存，随后取 HEAD 重写锁文件；配置错误可能被忽略；fetch --all 后 checkout 旧本地 branch 不等于更新到远端。
 - 实施：锁文件读取并校验源 URL/commit/内容；同名冲突显式报错；locked/offline 独立模式，更新时明确 remote ref 解析及 dirty checkout 政策；避免记录认证信息。
 - 验收：离线 clean checkout、配置变更、同名不同 URL/rev、transitive 解析失败、branch 移动、无网络、脏工作树。
@@ -270,7 +270,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-19 · 通用打包/检查 CLI 先读取后校验（P1 / D）
 
-- 源码：[src/ucell-cli/src/main.rs:42-85](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs#L42-L85)；[src/ucell-cli/src/main.rs:88-95](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs#L88-L95)；[src/ucell-arb/src/lib.rs:49-61](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-arb/src/lib.rs#L49-L61)。
+- 源码：[src/cel-cli/src/main.rs:42-85](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs#L42-L85)；[src/cel-cli/src/main.rs:88-95](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs#L88-L95)；[src/cel-arb/src/lib.rs:49-61](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-arb/src/lib.rs#L49-L61)。
 - 发现与影响：ARB 本身有 manifest/entry/总量限制与签名，但 CLI files、key_bytes、inspect 在限制前读取整个文件或树；递归目录遍历也需深度限制。
 - 实施：复用 bounded reader、目录遍历计数/深度/总字节额度；先检查大小后限量读；安全处理临时签名材料，拒绝特殊文件；签名和加载使用同一验证契约。
 - 验收：超限文件/目录、读取期间增长、无权限、截断、正常签名/校验；CLI 失败不遗留可误认为成功的产物。
@@ -278,7 +278,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-20 · WireRegistry 无明确历史 Schema 退休机制（P1 / D）
 
-- 源码：[src/ucell-wire/src/lib.rs:103-170](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-wire/src/lib.rs#L103-L170)；[src/ucell-code-lifetime/src/lib.rs:220-264](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-code-lifetime/src/lib.rs#L220-L264)。
+- 源码：[src/cel-wire/src/lib.rs:103-170](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-wire/src/lib.rs#L103-L170)；[src/cel-code-lifetime/src/lib.rs:220-264](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-code-lifetime/src/lib.rs#L220-L264)。
 - 发现与影响：WireRegistry 以 actor/version/handler 为键，注册时遍历历史目录；本模块未提供清理入口。CodeRegistry 已对未 pin 版本回收，但并不覆盖所有 schema/route metadata。
 - 实施：按 actor/handler 建索引，建立兼容窗口、会话版本引用和在途消息 pin；只退休无活动依赖的旧 schema，保留明确的兼容策略。
 - 验收：多版本、节点混合升级、迟到回复、重新连接、长期热更后目录容量趋稳，旧消息转换不错误。
@@ -286,7 +286,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-21 · RPC 请求序号回绕与多套实现（P1 / R）
 
-- 源码：[src/ucell-rpc/src/lib.rs:28-59](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-rpc/src/lib.rs#L28-L59)；[src/ucell-distributed/src/rpc_credit.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/rpc_credit.rs)；[src/ucell-nested-vm/src/wait_registry.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/wait_registry.rs)。
+- 源码：[src/cel-rpc/src/lib.rs:28-59](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-rpc/src/lib.rs#L28-L59)；[src/cel-distributed/src/rpc_credit.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/rpc_credit.rs)；[src/cel-nested-vm/src/wait_registry.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/wait_registry.rs)。
 - 发现与影响：旧 RpcTable 使用 fetch_add，理论上可回绕；其 wait 是阻塞接口。新 Actor/分布式路径有其他 Ref/credit 机制，需证明老路径不会占 Worker 或与当前 ID 契约冲突。
 - 实施：用 checked sequence 与代次/会话围栏，明确旧 API 仅管理/嵌入线程可用；统一 ID、取消、迟到、回复额度和清理语义，避免重复运行时。
 - 验收：缩小 ID 空间、重连、旧回复、owner exit、timeout/complete 竞争、阻塞调用限制。
@@ -294,7 +294,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-22 · HTTP/1 与 WebSocket 解析边界和重复路径（P1 / R）
 
-- 源码：[src/ucell-protocol/src/lib.rs:22-99](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs#L22-L99)；[src/ucell-protocol/src/lib.rs:104-145](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs#L104-L145)；[src/ucellc-mir/src/http.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/http.rs)。
+- 源码：[src/cel-protocol/src/lib.rs:22-99](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs#L22-L99)；[src/cel-protocol/src/lib.rs:104-145](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs#L104-L145)；[src/celc-mir/src/http.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/http.rs)。
 - 发现与影响：独立 HTTP 解析器与 MIR HTTP 辅助解析并存，限制/支持范围不同；chunks 不保留增量状态，若调用方对每次半包重试可能重复扫描和复制；WebSocket frame parser 不等于完整消息状态机。
 - 实施：标记每个生产入口使用的 parser；统一 framing contract 与安全拒绝策略，增量解析/总输入预算；使用成熟库的现有 HTTP/2/3 实现，审核 glue/配额而非重写协议。
 - 验收：分片边界、流水线、CL/TE、重复 header、chunk/trailer、慢连接、WS 分片/UTF-8/close；差分合法/非法请求矩阵。
@@ -302,7 +302,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-23 · 文件、DNS 和 Native 阻塞任务的回收与完成（P1 / R）
 
-- 源码：[src/ucell-nested-vm/src/std_io.rs:386-415](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/std_io.rs#L386-L415)；[src/ucell-effects-executor/src/lib.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-effects-executor/src/lib.rs)；[src/ucell-io/src/windows_iocp.rs:1-6](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-io/src/windows_iocp.rs#L1-L6)。
+- 源码：[src/cel-nested-vm/src/std_io.rs:386-415](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/std_io.rs#L386-L415)；[src/cel-effects-executor/src/lib.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-effects-executor/src/lib.rs)；[src/cel-io/src/windows_iocp.rs:1-6](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-io/src/windows_iocp.rs#L1-L6)。
 - 发现与影响：文件/DNS 已隔离到 blocking pool，取消不能强行停止正在执行的 OS 调用；completed.try_send 的失败处理、任务许可和保留 reply 的容量关系需证明；IOCP 明确必须等待真实 completion 才回收。
 - 实施：保留 OS completion fence，单次结果发布及有界回收；为长 DNS/磁盘任务、池耗尽和 shutdown 提供隔离、可观测性、明确超时语义。
 - 验收：部分写、读阻塞、取消/关闭竞态、completion 队列拥塞、DNS 超时、IOCP CancelIoEx、EPOLLONESHOT 重臂；不泄漏 buffer/permit/pin。
@@ -342,7 +342,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-28 · ZIP 解压累计预算和归档结构验证（P1 / R）
 
-- 源码：[src/ucellc-mir/src/codecs/zip.rs:150-213](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/codecs/zip.rs#L150-L213)；[src/ucellc-mir/src/codecs/zip.rs:235-259](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/codecs/zip.rs#L235-L259)；[stdlib/std/zip.cer:55-65](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/stdlib/std/zip.cer#L55-L65)。
+- 源码：[src/celc-mir/src/codecs/zip.rs:150-213](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/codecs/zip.rs#L150-L213)；[src/celc-mir/src/codecs/zip.rs:235-259](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/codecs/zip.rs#L235-L259)；[stdlib/std/zip.cer:55-65](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/stdlib/std/zip.cer#L55-L65)。
 - 发现与影响：已有 512KiB/1024 项和 CRC 检查；累计解压预算在当前 entry 解压后才检查，局部 header/central directory 一致性、重复路径和 flags 等仍应深审。extract_file 当前提取全部文件再查找。
 - 实施：将剩余预算传入 inflater，验证 header 一致性及支持 flags，明确重复路径拒绝策略；选择性提取避免无关解压；不取消 CRC/限额。
 - 验收：合法 Store/Deflate、多项累计超限、错误 CRC、header 冲突、截断、单文件提取；fuzz 与资源上限。
@@ -350,7 +350,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-29 · 推导式优化必须统一可观察语义（P0 / R）
 
-- 源码：[src/ucellc-mir/src/nested.rs:764-812](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/nested.rs#L764-L812)；[src/ucellc-mir/src/nested.rs:2306-2311](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/nested.rs#L2306-L2311)；[src/ucellc-mir/src/vector_liveness.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/vector_liveness.rs)。
+- 源码：[src/celc-mir/src/nested.rs:764-812](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/nested.rs#L764-L812)；[src/celc-mir/src/nested.rs:2306-2311](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/nested.rs#L2306-L2311)；[src/celc-mir/src/vector_liveness.rs](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/vector_liveness.rs)。
 - 发现与影响：普通表达式降级会构造推导式结果；需针对同步/异步各入口确认。删除容器、融合循环、提前退出不能改变原先的错误顺序、资源边界、副作用、取消和恢复位置。
 - 实施：先统一效果/异常/预算契约和 HIR lowering，再实施 discarded result、融合、容量预测、RC elision；各后端复用相同的优化证明。
 - 验收：显式丢弃、死局部、末尾返回、Map 重复键、Binary 非法字节、跨 await、?、带副作用及可能溢出的表达式；MIR 结构与结果同时检查。
@@ -366,7 +366,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-31 · 多代运行时、ABI 与持久化组件并存（P1 / R）
 
-- 源码：[src/ucell-async-vm/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-vm/src/lib.rs#L1-L3)；[src/ucellc-native-async/src/lib.rs:1-10](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-native-async/src/lib.rs#L1-L10)；[src/ucell-runtime/src/lib.rs:1-7](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-runtime/src/lib.rs#L1-L7)；[src/ucell-nested-vm/src/lib.rs:1-6](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/lib.rs#L1-L6)；[src/ucell-inbox/src/lib.rs:1-4](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-inbox/src/lib.rs#L1-L4)。
+- 源码：[src/cel-async-vm/src/lib.rs:1-3](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-vm/src/lib.rs#L1-L3)；[src/celc-native-async/src/lib.rs:1-10](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-native-async/src/lib.rs#L1-L10)；[src/cel-runtime/src/lib.rs:1-7](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-runtime/src/lib.rs#L1-L7)；[src/cel-nested-vm/src/lib.rs:1-6](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/lib.rs#L1-L6)；[src/cel-inbox/src/lib.rs:1-4](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-inbox/src/lib.rs#L1-L4)。
 - 发现与影响：多个模块仍自称 prototype/bootstrap，与生产入口并存。注释可能过期，不能据此判断完全未使用；重复 actor、async、mailbox、wire、release、durable 实现可能带来覆盖漏洞。
 - 实施：建立 Cargo feature/依赖/API/CLI 动态调用图，标记 production/compat/experimental/test-only；选择权威实现，先迁移调用与测试再删旧路径。按用户需求收敛业务持久化范围。
 - 验收：生产构建及 feature 矩阵、所有公开入口、示例、旧包兼容；不删除必要的 pin、协议版本、安全测试和发布计数机制。
@@ -374,7 +374,7 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 #### AUD-32 · 资源表回调与析构重入（P1 / R）
 
-- 源码：[src/ucell-table/src/lib.rs:58-99](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs#L58-L99)；[src/ucell-table/src/lib.rs:127-142](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs#L127-L142)；[src/ucell-nested-vm/src/concurrent/reclaim.rs:45-119](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/concurrent/reclaim.rs#L45-L119)。
+- 源码：[src/cel-table/src/lib.rs:58-99](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs#L58-L99)；[src/cel-table/src/lib.rs:127-142](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs#L127-L142)；[src/cel-nested-vm/src/concurrent/reclaim.rs:45-119](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/concurrent/reclaim.rs#L45-L119)。
 - 发现与影响：表的部分释放已移出 shard 锁；with/update 仍在锁内执行用户回调，文档禁止重入和阻塞。Table reclaimer 已持额度至实际析构，不应重复开发。
 - 实施：区分内部受信短回调与对外用户闭包；优先快照+CAS 或明确原子原语；析构不持业务锁，限制 callback 工作量及跨 Actor 调用；已有后台回收扩展时保留 credit。
 - 验收：重入、panic、长 callback、并发 close/CAS、资源额度恢复；普通读写不被慢析构拖住。
@@ -388,62 +388,62 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 
 | crate（入口链接） | .rs 数 | 覆盖 | 归属 | 深审重点 | 验收重点 |
 | --- | ---: | --- | --- | --- | --- |
-| [ucell-abi](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-abi/src/lib.rs) | 1 | K | REL/FFI | C ABI 布局、usize/对齐/目标平台、版本握手、指针/输出容量、unwind | Rust/C sizeof/offset 对照，错误 ABI、旧版本、空指针与可信扩展负例 |
-| [ucell-allocator](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-allocator/src/lib.rs) | 1 | I | MEM | mimalloc/System 混合阈值、realloc 跨阈值、对齐及释放配对 | 阈值±1、零长度、不同对齐、跨线程释放、OOM 注入 |
-| [ucell-app](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-app/src/lib.rs) | 1 | I | REL/RT | ProgramCell 状态票据、ReplayWindow 额度、状态提交/迁移、重入 | 重复 request、状态 revision、冲突、故障、升级与回执 |
-| [ucell-arb](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-arb/src/lib.rs) | 1 | K | PKG/SEC | 签名域、规范编码、path/大小、重复、counter、target/ABI | 黄金包、损坏、签名拒绝、边界、Windows 设备名与路径 |
-| [ucell-async-host](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-host/src/lib.rs) | 1 | I | ARCH/RT | 早期 async plan 驱动、timeout/exit links、清理及阻塞边界 | 旧 API 可达性、取消竞争、关闭、late completion、迁移 |
-| [ucell-async-vm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-vm/src/lib.rs) | 1 | I | ARCH/COMP | 早期 PlanMachine、snapshot/restore、受限数值/状态 | 与主执行路径差分；若仅兼容则明确 feature 和退役条件 |
-| [ucell-cache](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs) | 1 | K | SEC/REL | 可信缓存目录、ACL、文件身份、临时文件、依赖 closure | 路径变化、并发 stage、版本清理、读写权限 |
-| [ucell-cli](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs) | 1 | K | PKG | 旧管理 CLI、pack/inspect、密钥读取、诊断 | 有界输入、错误输出、无凭据泄露、与主 CLI 分工 |
-| [ucell-code-lifetime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-code-lifetime/src/lib.rs) | 1 | K | REL/MEM | CodeImage pin、发布 epoch、回收、卸载重入 | 活跃帧/异步回调 pin、旧版本退休、版本上限与并发重入 |
-| [ucell-coro](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-coro/src/lib.rs) | 1 | I | RT/COMP | Stackless 状态机、resume/cancel、预算、drop glue | 错误事件、双 resume、panic、旧代码保活 |
-| [ucell-counter](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-counter/src/lib.rs) | 1 | K | REL/SEC | append journal、sync 失败、counter floor、单 writer | 截断/失败注入、满日志、并发打开、与 CounterStore 统一 |
-| [ucell-distributed](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/lib.rs) | 37 | K | DIST | 握手、身份、RPC credit、session fencing、节点发现、监视、发布 | 双向认证、断网、重连、拥塞、重复/迟到、混合版本、权限 |
-| [ucell-effects-executor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-effects-executor/src/lib.rs) | 1 | K | NET/RT | 有界 offload、单 receiver 锁、shutdown/join、panic | 队列满、阻塞任务、关闭、取消、吞吐与公平 |
-| [ucell-eval](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/lib.rs) | 94 | K | COMP/REL/TOOLS | CLI/Shell/项目/native/resident 多入口、发布 journal、诊断与能力权限 | 同源码多入口、禁用 Shared、包/部署、跨平台、状态热更 |
-| [ucell-inbox](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-inbox/src/lib.rs) | 5 | I | ARCH/REL | durable inbox 日志、owner fencing、轮转、重放范围 | 先确认必要性；保留部分的崩溃边界、磁盘限额、重放禁止 |
-| [ucell-io](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-io/src/lib.rs) | 4 | K | NET/FFI | OpToken、completion 与 buffer pin、Windows IOCP/AcceptEx | cancel/close 与 completion 交错、句柄重用、部分 I/O |
-| [ucell-lifecycle](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-lifecycle/src/lib.rs) | 2 | I | REL/FFI | ImagePin 原因、资源析构、计数/回收 | pin 创建失败、drop、回调寿命、统计一致 |
-| [ucell-loader](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-loader/src/lib.rs) | 1 | K | SEC/REL | 动态加载、ABI、路径/依赖、trusted native | 见 AUD-13，旧帧/依赖卸载矩阵 |
-| [ucell-mailbox](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-mailbox/src/lib.rs) | 3 | K | RT | 全局/per-tag FIFO、索引、领取事务、Ref 语义 | 随机模型对照、关闭/迁移、容量、取消、20k 不相关积压 |
-| [ucell-memory](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-memory/src/lib.rs) | 1 | K | MEM | ActorArena、SharedBytes、BufferPool、析构与缓存 | dropless/Drop、零拷贝、借用越界、缓存预算、跨线程 |
-| [ucell-native-adapter](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-adapter/src/lib.rs) | 1 | K | FFI | 同步 guest output retry 与状态/回复编解码 | BufferTooSmall、错误返回、效果只执行一次 |
-| [ucell-native-async](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-async/src/lib.rs) | 1 | K | FFI/COMP | native resume ABI、输出 resize、Frame/Effect/Reply | 五种事件、重复恢复、retry 不重复效果、限额 |
-| [ucell-nested-vm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/lib.rs) | 105 | K | RT/COMP/MEM/NET | 生产 Actor、JIT、直接消息、等待、状态、NIF、协议 | 前三专项全部正确性与性能门禁；进一步逐文件审查 |
-| [ucell-net](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-net/src/lib.rs) | 25 | K | NET | mio、epoll、IOCP、socket ownership、read/write reactor | 真实 active/ passive 路径、半包、关闭、吞吐、限额 |
-| [ucell-noded](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-noded/src/main.rs) | 1 | I | DIST/TOOLS | 节点发现 daemon 配置、绑定、生命周期 | 默认 loopback、远程只读权限、关停/端口回收 |
-| [ucell-protocol](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs) | 1 | K | NET | HTTP/WS framing、增量性、重复 parser | 非法/合法协议差分、分片、限制与复杂度 |
-| [ucell-release](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-release/src/lib.rs) | 11 | I | REL/ARCH | 签名 native 发布、router、effect/async admission、durable 分支 | prepare/commit/abort/release、资源预留、旧镜像、范围取舍 |
-| [ucell-rpc](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-rpc/src/lib.rs) | 1 | K | DIST/ARCH | 旧阻塞相关表、ID、超时完成竞态 | 序号耗尽、Worker 禁止阻塞、cancel/late completion |
-| [ucell-runtime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-runtime/src/lib.rs) | 1 | I | RT/ARCH | S0 Actor/VM、token、监督/退出、shutdown、基础 scheduler API | 可达路径、Actor identity、关闭、监视、压力、锁顺序 |
-| [ucell-scheduler](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs) | 1 | K | RT | M:N、work stealing、单消费、shutdown、budget | 公平性、park/wakeup、队列上限、长 native、混合负载 |
-| [ucell-schema](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-schema/src/lib.rs) | 5 | I | REL/COMP | canonical schema、默认值、类型、递归预算、迁移 patch | golden bytes、跨平台、非法字段、未知版本、decode limits |
-| [ucell-store](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-store/src/lib.rs) | 1 | I | ARCH/REL | snapshot 文件大小、完整性、路径、恢复范围 | bounded read、截断、原子性；确认是否保留 |
-| [ucell-supervisor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-supervisor/src/lib.rs) | 1 | I | RT/OTP | one_for_one/all/rest、重启窗口、child 退出与替换 | 重启风暴、旧 ref、失败工厂、stop/drain、顺序 |
-| [ucell-table](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs) | 2 | K | STD/MEM | 分片表、键/值析构、容量、CAS、用户回调 | 并发容量、重入、clear 语义、版本比较、析构 |
-| [ucell-timer](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-timer/src/lib.rs) | 1 | I | RT | 旧 timer service、deadline、取消、pin、单线程 callbacks | 高并发到期、重入/阻塞、shutdown、ID exhausted |
-| [ucell-tls](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-tls/src/lib.rs) | 1 | K | NET/SEC | rustls 配置、证书、ALPN、握手限额、client cert | 过期/错误主机名、握手超时、mTLS、证书轮换 |
-| [ucell-upgrade](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-upgrade/src/lib.rs) | 3 | I | REL | 协调状态机、shadow state、live release、版本回滚 | 锁序、并发撤销、失败原子性、跨 VM 版本 |
-| [ucell-value-audit](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-value-audit/src/lib.rs) | 1 | I | MEM/QA | 审计 staticlib allocator、原生 leak 统计 | 工具本身开销、alloc/dealloc/realloc、DLL 卸载 |
-| [ucell-value-runtime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-value-runtime/src/lib.rs) | 5 | K | MEM/FFI | same-image ABI、malloc/free、meter、native heap/node cache | OOM、错误清理、不同 allocator、跨 DLL、配额 |
-| [ucell-wire](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-wire/src/lib.rs) | 2 | K | DIST/REL | typed envelope、schema registry、wire adapter、checksum | 格式、非法长度、版本矩阵、在途保留、退休 |
-| [ucellc-actor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-actor/src/lib.rs) | 10 | I | COMP/REL | Actor 生成、handler ID、local request/receive/select、native guest | 消息类型、版本 ID、热更、不同执行模式、拒绝不支持项 |
-| [ucellc-async-llvm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-llvm/src/lib.rs) | 1 | I | COMP | scalar async lowering、frame layout、状态 dispatch | LLVM IR verifier、错误恢复、与 Typed MIR 差分 |
-| [ucellc-async-mir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/lib.rs) | 18 | K | COMP/MEM | effects、control/liveness、callable、Shared 拒绝、续延 | 跨 await 活跃值、取消、?、source/region 指纹、非法 IR |
-| [ucellc-cli](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-cli/src/lib.rs) | 3 | I | COMP/PKG | 共享编译入口、native linker、目标配置与错误诊断 | 不同 target/flags、工具链缺失、输出安全、退出码 |
-| [ucellc-compat](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-compat/src/lib.rs) | 1 | I | REL/COMP | 加法 schema 兼容、状态/handler 演进 | 改名/增删/重排/类型/默认值、显式迁移 |
-| [ucellc-continuation](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-continuation/src/lib.rs) | 1 | I | COMP | 早期 frame lowering、fingerprint、验证器 | 无悬空槽、边/类型、await ordinal、旧版本兼容 |
-| [ucellc-effects](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-effects/src/lib.rs) | 1 | I | COMP/SEC | purity、suspend、migration effect 及调用传递 | 泛型/闭包/递归效果、假纯函数、宿主原语、拒绝未声明效果 |
-| [ucellc-hir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-hir/src/lib.rs) | 2 | K | COMP | 类型推导、聚合、标准库、后端 profile 差异 | 全语法正负例、泛型、错误位置、effect/ownership 交叉 |
-| [ucellc-lexer](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-lexer/src/lib.rs) | 1 | K | COMP | UTF-8 span、数值、转义、注释、输入资源 | 任意 UTF8/非法字节入口、极端嵌套、诊断与 fuzz |
-| [ucellc-llvm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-llvm/src/lib.rs) | 7 | I | COMP/FFI | scalar/tagged/nested/async LLVM、checked arithmetic、ABI | IR verify、优化级别差分、fuel、浮点与溢出、native cleanup |
-| [ucellc-mir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/lib.rs) | 33 | K | COMP/MEM/STD | Typed MIR、SSA、monomorphize、heap/codec、集合与数值 | 验证器、优化前后语义、资源、fuzz、跨后端 |
-| [ucellc-native-async](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-native-async/src/lib.rs) | 5 | I | COMP/REL | bootstrap/LLVM/direct native 产物、链接与 Frame ABI | 真实机器码路径证明、回归、禁止 fallback 静默改变语义 |
-| [ucellc-ownership](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs) | 1 | K | COMP/MEM | AST 所有权、借用、move path、泛型及逃逸 | AUD-02；typed MIR 所有权验证与负例 |
-| [ucellc-packager](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-packager/src/lib.rs) | 1 | K | PKG/SEC | native artifacts、metadata 验证、签名、输入上限 | 同一编译输出、错误 schema、签名 key 不入包、再验证 |
-| [ucellc-parser](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-parser/src/lib.rs) | 25 | K | COMP | Pratt、模式、宏、糖、语法兼容、错误定位 | LC-01 等；语法 fuzz、嵌套上限、宏 hygiene、兼容 |
-| [ucellc-project](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/lib.rs) | 7 | K | PKG/COMP | 多模块链接、deps、UCM/UCP、可见性、shell | AUD-16~18、循环/冲突、锁定、增量、跨平台 |
+| [cel-abi](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-abi/src/lib.rs) | 1 | K | REL/FFI | C ABI 布局、usize/对齐/目标平台、版本握手、指针/输出容量、unwind | Rust/C sizeof/offset 对照，错误 ABI、旧版本、空指针与可信扩展负例 |
+| [cel-allocator](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-allocator/src/lib.rs) | 1 | I | MEM | mimalloc/System 混合阈值、realloc 跨阈值、对齐及释放配对 | 阈值±1、零长度、不同对齐、跨线程释放、OOM 注入 |
+| [cel-app](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-app/src/lib.rs) | 1 | I | REL/RT | ProgramCell 状态票据、ReplayWindow 额度、状态提交/迁移、重入 | 重复 request、状态 revision、冲突、故障、升级与回执 |
+| [cel-arb](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-arb/src/lib.rs) | 1 | K | PKG/SEC | 签名域、规范编码、path/大小、重复、counter、target/ABI | 黄金包、损坏、签名拒绝、边界、Windows 设备名与路径 |
+| [cel-async-host](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-host/src/lib.rs) | 1 | I | ARCH/RT | 早期 async plan 驱动、timeout/exit links、清理及阻塞边界 | 旧 API 可达性、取消竞争、关闭、late completion、迁移 |
+| [cel-async-vm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-async-vm/src/lib.rs) | 1 | I | ARCH/COMP | 早期 PlanMachine、snapshot/restore、受限数值/状态 | 与主执行路径差分；若仅兼容则明确 feature 和退役条件 |
+| [cel-cache](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cache/src/lib.rs) | 1 | K | SEC/REL | 可信缓存目录、ACL、文件身份、临时文件、依赖 closure | 路径变化、并发 stage、版本清理、读写权限 |
+| [cel-cli](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-cli/src/main.rs) | 1 | K | PKG | 旧管理 CLI、pack/inspect、密钥读取、诊断 | 有界输入、错误输出、无凭据泄露、与主 CLI 分工 |
+| [cel-code-lifetime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-code-lifetime/src/lib.rs) | 1 | K | REL/MEM | CodeImage pin、发布 epoch、回收、卸载重入 | 活跃帧/异步回调 pin、旧版本退休、版本上限与并发重入 |
+| [cel-coro](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-coro/src/lib.rs) | 1 | I | RT/COMP | Stackless 状态机、resume/cancel、预算、drop glue | 错误事件、双 resume、panic、旧代码保活 |
+| [cel-counter](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-counter/src/lib.rs) | 1 | K | REL/SEC | append journal、sync 失败、counter floor、单 writer | 截断/失败注入、满日志、并发打开、与 CounterStore 统一 |
+| [cel-distributed](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-distributed/src/lib.rs) | 37 | K | DIST | 握手、身份、RPC credit、session fencing、节点发现、监视、发布 | 双向认证、断网、重连、拥塞、重复/迟到、混合版本、权限 |
+| [cel-effects-executor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-effects-executor/src/lib.rs) | 1 | K | NET/RT | 有界 offload、单 receiver 锁、shutdown/join、panic | 队列满、阻塞任务、关闭、取消、吞吐与公平 |
+| [cel-eval](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-eval/src/lib.rs) | 94 | K | COMP/REL/TOOLS | CLI/Shell/项目/native/resident 多入口、发布 journal、诊断与能力权限 | 同源码多入口、禁用 Shared、包/部署、跨平台、状态热更 |
+| [cel-inbox](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-inbox/src/lib.rs) | 5 | I | ARCH/REL | durable inbox 日志、owner fencing、轮转、重放范围 | 先确认必要性；保留部分的崩溃边界、磁盘限额、重放禁止 |
+| [cel-io](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-io/src/lib.rs) | 4 | K | NET/FFI | OpToken、completion 与 buffer pin、Windows IOCP/AcceptEx | cancel/close 与 completion 交错、句柄重用、部分 I/O |
+| [cel-lifecycle](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-lifecycle/src/lib.rs) | 2 | I | REL/FFI | ImagePin 原因、资源析构、计数/回收 | pin 创建失败、drop、回调寿命、统计一致 |
+| [cel-loader](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-loader/src/lib.rs) | 1 | K | SEC/REL | 动态加载、ABI、路径/依赖、trusted native | 见 AUD-13，旧帧/依赖卸载矩阵 |
+| [cel-mailbox](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-mailbox/src/lib.rs) | 3 | K | RT | 全局/per-tag FIFO、索引、领取事务、Ref 语义 | 随机模型对照、关闭/迁移、容量、取消、20k 不相关积压 |
+| [cel-memory](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-memory/src/lib.rs) | 1 | K | MEM | ActorArena、SharedBytes、BufferPool、析构与缓存 | dropless/Drop、零拷贝、借用越界、缓存预算、跨线程 |
+| [cel-native-adapter](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-adapter/src/lib.rs) | 1 | K | FFI | 同步 guest output retry 与状态/回复编解码 | BufferTooSmall、错误返回、效果只执行一次 |
+| [cel-native-async](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-native-async/src/lib.rs) | 1 | K | FFI/COMP | native resume ABI、输出 resize、Frame/Effect/Reply | 五种事件、重复恢复、retry 不重复效果、限额 |
+| [cel-nested-vm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-nested-vm/src/lib.rs) | 105 | K | RT/COMP/MEM/NET | 生产 Actor、JIT、直接消息、等待、状态、NIF、协议 | 前三专项全部正确性与性能门禁；进一步逐文件审查 |
+| [cel-net](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-net/src/lib.rs) | 25 | K | NET | mio、epoll、IOCP、socket ownership、read/write reactor | 真实 active/ passive 路径、半包、关闭、吞吐、限额 |
+| [cel-noded](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-noded/src/main.rs) | 1 | I | DIST/TOOLS | 节点发现 daemon 配置、绑定、生命周期 | 默认 loopback、远程只读权限、关停/端口回收 |
+| [cel-protocol](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-protocol/src/lib.rs) | 1 | K | NET | HTTP/WS framing、增量性、重复 parser | 非法/合法协议差分、分片、限制与复杂度 |
+| [cel-release](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-release/src/lib.rs) | 11 | I | REL/ARCH | 签名 native 发布、router、effect/async admission、durable 分支 | prepare/commit/abort/release、资源预留、旧镜像、范围取舍 |
+| [cel-rpc](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-rpc/src/lib.rs) | 1 | K | DIST/ARCH | 旧阻塞相关表、ID、超时完成竞态 | 序号耗尽、Worker 禁止阻塞、cancel/late completion |
+| [cel-runtime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-runtime/src/lib.rs) | 1 | I | RT/ARCH | S0 Actor/VM、token、监督/退出、shutdown、基础 scheduler API | 可达路径、Actor identity、关闭、监视、压力、锁顺序 |
+| [cel-scheduler](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-scheduler/src/lib.rs) | 1 | K | RT | M:N、work stealing、单消费、shutdown、budget | 公平性、park/wakeup、队列上限、长 native、混合负载 |
+| [cel-schema](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-schema/src/lib.rs) | 5 | I | REL/COMP | canonical schema、默认值、类型、递归预算、迁移 patch | golden bytes、跨平台、非法字段、未知版本、decode limits |
+| [cel-store](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-store/src/lib.rs) | 1 | I | ARCH/REL | snapshot 文件大小、完整性、路径、恢复范围 | bounded read、截断、原子性；确认是否保留 |
+| [cel-supervisor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-supervisor/src/lib.rs) | 1 | I | RT/OTP | one_for_one/all/rest、重启窗口、child 退出与替换 | 重启风暴、旧 ref、失败工厂、stop/drain、顺序 |
+| [cel-table](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-table/src/lib.rs) | 2 | K | STD/MEM | 分片表、键/值析构、容量、CAS、用户回调 | 并发容量、重入、clear 语义、版本比较、析构 |
+| [cel-timer](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-timer/src/lib.rs) | 1 | I | RT | 旧 timer service、deadline、取消、pin、单线程 callbacks | 高并发到期、重入/阻塞、shutdown、ID exhausted |
+| [cel-tls](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-tls/src/lib.rs) | 1 | K | NET/SEC | rustls 配置、证书、ALPN、握手限额、client cert | 过期/错误主机名、握手超时、mTLS、证书轮换 |
+| [cel-upgrade](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-upgrade/src/lib.rs) | 3 | I | REL | 协调状态机、shadow state、live release、版本回滚 | 锁序、并发撤销、失败原子性、跨 VM 版本 |
+| [cel-value-audit](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-value-audit/src/lib.rs) | 1 | I | MEM/QA | 审计 staticlib allocator、原生 leak 统计 | 工具本身开销、alloc/dealloc/realloc、DLL 卸载 |
+| [cel-value-runtime](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-value-runtime/src/lib.rs) | 5 | K | MEM/FFI | same-image ABI、malloc/free、meter、native heap/node cache | OOM、错误清理、不同 allocator、跨 DLL、配额 |
+| [cel-wire](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucell-wire/src/lib.rs) | 2 | K | DIST/REL | typed envelope、schema registry、wire adapter、checksum | 格式、非法长度、版本矩阵、在途保留、退休 |
+| [celc-actor](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-actor/src/lib.rs) | 10 | I | COMP/REL | Actor 生成、handler ID、local request/receive/select、native guest | 消息类型、版本 ID、热更、不同执行模式、拒绝不支持项 |
+| [celc-async-llvm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-llvm/src/lib.rs) | 1 | I | COMP | scalar async lowering、frame layout、状态 dispatch | LLVM IR verifier、错误恢复、与 Typed MIR 差分 |
+| [celc-async-mir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-async-mir/src/lib.rs) | 18 | K | COMP/MEM | effects、control/liveness、callable、Shared 拒绝、续延 | 跨 await 活跃值、取消、?、source/region 指纹、非法 IR |
+| [celc-cli](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-cli/src/lib.rs) | 3 | I | COMP/PKG | 共享编译入口、native linker、目标配置与错误诊断 | 不同 target/flags、工具链缺失、输出安全、退出码 |
+| [celc-compat](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-compat/src/lib.rs) | 1 | I | REL/COMP | 加法 schema 兼容、状态/handler 演进 | 改名/增删/重排/类型/默认值、显式迁移 |
+| [celc-continuation](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-continuation/src/lib.rs) | 1 | I | COMP | 早期 frame lowering、fingerprint、验证器 | 无悬空槽、边/类型、await ordinal、旧版本兼容 |
+| [celc-effects](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-effects/src/lib.rs) | 1 | I | COMP/SEC | purity、suspend、migration effect 及调用传递 | 泛型/闭包/递归效果、假纯函数、宿主原语、拒绝未声明效果 |
+| [celc-hir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-hir/src/lib.rs) | 2 | K | COMP | 类型推导、聚合、标准库、后端 profile 差异 | 全语法正负例、泛型、错误位置、effect/ownership 交叉 |
+| [celc-lexer](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-lexer/src/lib.rs) | 1 | K | COMP | UTF-8 span、数值、转义、注释、输入资源 | 任意 UTF8/非法字节入口、极端嵌套、诊断与 fuzz |
+| [celc-llvm](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-llvm/src/lib.rs) | 7 | I | COMP/FFI | scalar/tagged/nested/async LLVM、checked arithmetic、ABI | IR verify、优化级别差分、fuel、浮点与溢出、native cleanup |
+| [celc-mir](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-mir/src/lib.rs) | 33 | K | COMP/MEM/STD | Typed MIR、SSA、monomorphize、heap/codec、集合与数值 | 验证器、优化前后语义、资源、fuzz、跨后端 |
+| [celc-native-async](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-native-async/src/lib.rs) | 5 | I | COMP/REL | bootstrap/LLVM/direct native 产物、链接与 Frame ABI | 真实机器码路径证明、回归、禁止 fallback 静默改变语义 |
+| [celc-ownership](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-ownership/src/lib.rs) | 1 | K | COMP/MEM | AST 所有权、借用、move path、泛型及逃逸 | AUD-02；typed MIR 所有权验证与负例 |
+| [celc-packager](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-packager/src/lib.rs) | 1 | K | PKG/SEC | native artifacts、metadata 验证、签名、输入上限 | 同一编译输出、错误 schema、签名 key 不入包、再验证 |
+| [celc-parser](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-parser/src/lib.rs) | 25 | K | COMP | Pratt、模式、宏、糖、语法兼容、错误定位 | LC-01 等；语法 fuzz、嵌套上限、宏 hygiene、兼容 |
+| [celc-project](https://github.com/e-asi/ucell/blob/f2908bb8479b8610dd7dc70724324d2b767bc140/src/ucellc-project/src/lib.rs) | 7 | K | PKG/COMP | 多模块链接、deps、UCM/UCP、可见性、shell | AUD-16~18、循环/冲突、锁定、增量、跨平台 |
 
 矩阵共 56 个 crate、446 个 Rust 文件；K=32，I=24。K/I 是定向审查深度，不是文件覆盖百分比，不应从该数字推导已审查多少行代码。
 
@@ -643,8 +643,8 @@ UCell 已形成较完整的静态类型语言、JIT/AOT 编译、Actor VM、异�
 | 产物 | 现阶段应明确的职责 |
 | --- | --- |
 | `.cer` | 源码和语言契约 |
-| `.ucm` | 当前 source artifact cache；未来可增加验证过的 IR/cache 版本 |
-| `.ucp` | 可移植单文件源码/中间表示包；载入时完整校验，明确是否需要签名策略 |
+| `.ccm` | 当前 source artifact cache；未来可增加验证过的 IR/cache 版本 |
+| `.cpl` | 可移植单文件源码/中间表示包；载入时完整校验，明确是否需要签名策略 |
 | `.arb` | 签名 release bundle，native/metadata/schema/资源受签名保护 |
 | `.exe` / ELF | 原生 AOT 独立可执行，明确能否在线加载模块、如何进入 VM |
 | `.dll` / `.so` | 受信任 Native/NIF，限定目标/ABI、完整依赖与代码生命周期 |
@@ -824,7 +824,7 @@ Miri/ASan/TSan/Loom 等有各自覆盖边界，不保证可以直接运行 JIT �
 可用现有已读取工作流命令作为起点（不是本轮已执行的命令）：
 
 ```sh
-cargo build --locked -p ucell-value-audit
+cargo build --locked -p cel-value-audit
 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
@@ -938,7 +938,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 ## 11. 最终结论
 
-UCell 接下来的任务不应只是把三份专项计划堆上去。先把语言、编译器、Actor VM、无 GC 内存管理、系统 I/O、分布式、ABI、发布、包管理、标准库和工具链放进同一个工程契约体系，才能防止各个局部优化相互破坏。
+cel 接下来的任务不应只是把三份专项计划堆上去。先把语言、编译器、Actor VM、无 GC 内存管理、系统 I/O、分布式、ABI、发布、包管理、标准库和工具链放进同一个工程契约体系，才能防止各个局部优化相互破坏。
 
 前轮审计完成全仓目录及 56 个 crate 入口普查，并进行了多个高风险路径定向审查。本版将用户提供的总结和既有审计底稿统一为可执行总纲：32 条发现索引、16 个专项执行包、30 张执行工作单、56 个 crate 与 53 个标准库模块覆盖矩阵，以及 15 类跨子系统组合测试。其余未审文件必须按 EX-02 深入核查，所有发现依据实际 HEAD 复核后再修复。
 

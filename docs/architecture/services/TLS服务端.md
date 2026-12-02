@@ -71,7 +71,7 @@ TLS 的 `write` 只表示"明文被会话接收"，不等于"字节已上线"。
 
 | 文件 | 内容 |
 | --- | --- |
-| `ca.pem` / `ca-key.pem` | 自签 CA（`CN=ucell test CA`，`basicConstraints=critical,CA:TRUE`） |
+| `ca.pem` / `ca-key.pem` | 自签 CA（`CN=cel test CA`，`basicConstraints=critical,CA:TRUE`） |
 | `cert.pem` / `key.pem` | 服务器证书（`CN=localhost`，`CA:FALSE`，`EKU=serverAuth`，SAN 含 `DNS:localhost, IP:127.0.0.1`） |
 
 一开始示例只有一张自签证书（`req -x509` 默认带 `CA:TRUE`），rustls 正确地拒绝了它：
@@ -110,7 +110,7 @@ InvalidCertificate(Other(OtherError(CaUsedAsEndEntity)))
 
 **客户端**（`node examples/https-client/smoke.cjs`）：纯 .cer 客户端连纯 .cer 服务端，`/` 与 `/health` 都取到正确正文，换成证书未签发的名字后被拒，两个进程都退出 0。
 
-**握手期限**（`ucell-net` 单测，窗口压到 150–300 ms）：半截握手在窗口到期时被关闭且监听器仍可用；已建立的连接空闲超过窗口仍存活。
+**握手期限**（`cel-net` 单测，窗口压到 150–300 ms）：半截握手在窗口到期时被关闭且监听器仍可用；已建立的连接空闲超过窗口仍存活。
 
 **公网**：`tls_connect("104.20.23.154:443", "example.com")` 用编译进来的公共根集合完成握手、发出 `GET /`、`parse_response_head` 解出 200——这条验证过但**不在自动脚本里**（依赖外网）。
 

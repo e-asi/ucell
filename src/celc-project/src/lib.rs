@@ -1,0 +1,1711 @@
+//! Offline, closed-world multi-file .cer static-module linker.
+//!
+//! A bundled standard module resolves to embedded source. A user
+//! module `game.math` maps to ROOT/game/math.cer. Imports form a DAG.
+//! The linker rewrites every
+//! cross-module function and nominal type to distinct LLVM-safe names,
+//! respecting direct imports and AST visibility metadata, before HIR/MIR/LLVM.
+//! Source declarations currently export by default; `pub` is compatibility syntax.
+//!
+//! Owned and inline values remain inside one synchronous LLVM image.
+//! Dynamic projects also allow async main and known async std signatures.
+//! Dynamic Actor projects link into one managed program and catalog. This does
+//! not establish independently replaceable native CodeImage ABIs.
+use std::borrow::Cow;
+use std::collections::{BTreeMap,HashMap,HashSet};
+#[cfg(test)]
+use std::fs;
+use std::path::{Path,PathBuf};
+use celc_parser::{Actor,Program,Item,Function,ImplDecl,Statement,Expr,MatchArm,Pattern,Type,TypeAlias,TypeDecl,Parameter};
+use celc_parser::list_patterns;
+use celc_parser::type_aliases::{self,builtin_type};
+pub const BUILD_TARGET: &str = env!("CEL_OBSERVER_TARGET");
+pub const RUNTIME_VERSION:&str=env!("CARGO_PKG_VERSION");
+pub mod bundle;
+pub mod config;
+pub mod deps;
+mod discovery;
+mod module_info;
+pub mod code_path;
+pub mod shell;
+
+use list_patterns::MODULE as LIST_MODULE;
+const LIST_TAIL_HELPER: &str = "read_pattern_tail";
+
+fn canonical_standard_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "observer" | "std_observer" | "std.observer" => "std.observer",
+        "std.code" | "std_code" => "std.code",
+        "std.observer_assets" | "std_observer_assets" => "std.observer_assets",
+        "std.atomic" | "std_atomic" => "std.atomic",
+        "std.mutex" | "std_mutex" => "std.mutex",
+        "std.table" | "std_table" => "std.table",
+        "std.ordered_set_table" | "std_ordered_set_table" => "std.ordered_set_table",
+        "std.bag_table" | "std_bag_table" => "std.bag_table",
+        "std.duplicate_bag_table" | "std_duplicate_bag_table" => "std.duplicate_bag_table",
+        "std.zset_table" | "std_zset_table" => "std.zset_table",
+        "std.cache_table" | "std_cache_table" => "std.cache_table",
+        "std.application" | "std_application" => "std.application",
+        "std.bigint" | "std_bigint" => "std.bigint",
+        "std.binary" | "std_binary" | "binary" => "std.binary",
+        "std.base64" | "std_base64" | "base64" => "std.base64",
+        "std.calendar" | "std_calendar" | "calendar" => "std.calendar",
+        "std.config" | "std_config" => "std.config",
+        "std.crypto" | "std_crypto" | "crypto" => "std.crypto",
+        "std.decimal" | "std_decimal" => "std.decimal",
+        "std.distributed" | "std_distributed" => "std.distributed",
+        "std.dns" | "std_dns" => "std.dns",
+        "std.filename" | "std_filename" | "filename" => "std.filename",
+        "std.fs" | "std_fs" => "std.fs",
+        "std.gen_server" | "std_gen_server" => "std.gen_server",
+        "std.hex" | "std_hex" => "std.hex",
+        "std.http" | "std_http" => "std.http",
+        "std.http2" | "std_http2" => "std.http2",
+        "std.http3" | "std_http3" => "std.http3",
+        "std.ws" | "std_ws" => "std.ws",
+        "std.http1" | "std_http1" => "std.http1",
+        "std.io" | "std_io" => "std.io",
+        "std.json" | "std_json" | "json" => "std.json",
+        LIST_MODULE | "std_list" => LIST_MODULE,
+        "std.lists" | "std_lists" | "lists" => "std.lists",
+        "std.logger" | "std_logger" | "logger" => "std.logger",
+        "std.maps" | "std_maps" | "maps" => "std.maps",
+        "std.math" | "std_math" => "std.math",
+        "std.option" | "std_option" => "std.option",
+        "std.ordsets" | "std_ordsets" | "ordsets" => "std.ordsets",
+        "std.pg" | "std_pg" | "pg" => "std.pg",
+        "std.proplists" | "std_proplists" | "proplists" => "std.proplists",
+        "std.queue" | "std_queue" | "queue" => "std.queue",
+        "std.rand" | "std_rand" | "rand" => "std.rand",
+        "std.re" | "std_re" | "re" => "std.re",
+        "std.result" | "std_result" => "std.result",
+        "std.set" | "std_set" => "std.set",
+        "std.sets" | "std_sets" | "sets" => "std.sets",
+        "std.stack" | "std_stack" => "std.stack",
+        "std.string" | "std_string" | "string" => "std.string",
+        "std.supervisor" | "std_supervisor" => "std.supervisor",
+        "std.tcp" | "std_tcp" => "std.tcp",
+        "std.term" | "std_term" => "std.term",
+        "std.test" | "std_test" => "std.test",
+        "std.time" | "std_time" => "std.time",
+        "std.timer" | "std_timer" | "timer" => "std.timer",
+        "std.debug" | "std_debug" => "std.debug",
+        "std.tls" | "std_tls" => "std.tls",
+        "std.tree" | "std_tree" => "std.tree",
+        "std.uri_string" | "std_uri_string" | "uri_string" => "std.uri_string",
+        "std.zip" | "std_zip" | "zip" => "std.zip",
+        "std.zlib" | "std_zlib" | "zlib" => "std.zlib",
+        _ => return None,
+    })
+}
+
+pub const OBSERVER_ASSET_NAME:&str="std.observer_assets";
+pub const OBSERVER_ASSET_SOURCE:&str=include_str!(concat!(env!("OUT_DIR"),"/observer_assets.cer"));
+fn standard_module(name: &str) -> Option<&'static str> {
+    Some(match canonical_standard_name(name)? {
+        "std.observer" => include_str!("../../../stdlib/std/observer.cer"),
+        "std.code" => include_str!("../../../stdlib/std/code.cer"),
+        "std.observer_assets" => OBSERVER_ASSET_SOURCE,
+        "std.atomic" => include_str!("../../../stdlib/std/atomic.cer"),
+        "std.mutex" => include_str!("../../../stdlib/std/mutex.cer"),
+        "std.table" => include_str!("../../../stdlib/std/table.cer"),
+        "std.ordered_set_table" => include_str!("../../../stdlib/std/ordered_set_table.cer"),
+        "std.bag_table" => include_str!("../../../stdlib/std/bag_table.cer"),
+        "std.duplicate_bag_table" => include_str!("../../../stdlib/std/duplicate_bag_table.cer"),
+        "std.zset_table" => include_str!("../../../stdlib/std/zset_table.cer"),
+        "std.cache_table" => include_str!("../../../stdlib/std/cache_table.cer"),
+        "std.application" => include_str!("../../../stdlib/std/application.cer"),
+        "std.bigint" => include_str!("../../../stdlib/std/bigint.cer"),
+        "std.binary" => include_str!("../../../stdlib/std/binary.cer"),
+        "std.base64" => include_str!("../../../stdlib/std/base64.cer"),
+        "std.calendar" => include_str!("../../../stdlib/std/calendar.cer"),
+        "std.config" => include_str!("../../../stdlib/std/config.cer"),
+        "std.crypto" => include_str!("../../../stdlib/std/crypto.cer"),
+        "std.decimal" => include_str!("../../../stdlib/std/decimal.cer"),
+        "std.distributed" => include_str!("../../../stdlib/std/distributed.cer"),
+        "std.dns" => include_str!("../../../stdlib/std/dns.cer"),
+        "std.filename" => include_str!("../../../stdlib/std/filename.cer"),
+        "std.fs" => include_str!("../../../stdlib/std/fs.cer"),
+        "std.gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
+        "std.hex" => include_str!("../../../stdlib/std/hex.cer"),
+        "std.http" => include_str!("../../../stdlib/std/http.cer"),
+        "std.http2" => include_str!("../../../stdlib/std/http2.cer"),
+        "std.http3" => include_str!("../../../stdlib/std/http3.cer"),
+        "std.ws" => include_str!("../../../stdlib/std/ws.cer"),
+        "std.http1" => include_str!("../../../stdlib/std/http1.cer"),
+        "std.io" => include_str!("../../../stdlib/std/io.cer"),
+        "std.json" => include_str!("../../../stdlib/std/json.cer"),
+        LIST_MODULE => include_str!("../../../stdlib/std/list.cer"),
+        "std.lists" => include_str!("../../../stdlib/std/lists.cer"),
+        "std.logger" => include_str!("../../../stdlib/std/logger.cer"),
+        "std.maps" => include_str!("../../../stdlib/std/maps.cer"),
+        "std.math" => include_str!("../../../stdlib/std/math.cer"),
+        "std.option" => include_str!("../../../stdlib/std/option.cer"),
+        "std.ordsets" => include_str!("../../../stdlib/std/ordsets.cer"),
+        "std.pg" => include_str!("../../../stdlib/std/pg.cer"),
+        "std.proplists" => include_str!("../../../stdlib/std/proplists.cer"),
+        "std.queue" => include_str!("../../../stdlib/std/queue.cer"),
+        "std.rand" => include_str!("../../../stdlib/std/rand.cer"),
+        "std.re" => include_str!("../../../stdlib/std/re.cer"),
+        "std.result" => include_str!("../../../stdlib/std/result.cer"),
+        "std.set" => include_str!("../../../stdlib/std/set.cer"),
+        "std.sets" => include_str!("../../../stdlib/std/sets.cer"),
+        "std.stack" => include_str!("../../../stdlib/std/stack.cer"),
+        "std.string" => include_str!("../../../stdlib/std/string.cer"),
+        "std.supervisor" => include_str!("../../../stdlib/std/supervisor.cer"),
+        "std.tcp" => include_str!("../../../stdlib/std/tcp.cer"),
+        "std.term" => include_str!("../../../stdlib/std/term.cer"),
+        "std.test" => include_str!("../../../stdlib/std/test.cer"),
+        "std.time" => include_str!("../../../stdlib/std/time.cer"),
+        "std.timer" => include_str!("../../../stdlib/std/timer.cer"),
+        "std.debug" => include_str!("../../../stdlib/std/debug.cer"),
+        "std.tls" => include_str!("../../../stdlib/std/tls.cer"),
+        "std.tree" => include_str!("../../../stdlib/std/tree.cer"),
+        "std.uri_string" => include_str!("../../../stdlib/std/uri_string.cer"),
+        "std.zip" => include_str!("../../../stdlib/std/zip.cer"),
+        "std.zlib" => include_str!("../../../stdlib/std/zlib.cer"),
+        _ => return None,
+    })
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Error(pub String);
+pub type Result<T>=std::result::Result<T,Error>;
+fn fail<T>(reason:impl Into<String>)->Result<T>{Err(Error(reason.into()))}
+const MAX_MODULES:usize=128;
+const MAX_MODULE_BYTES:u64=16*1024*1024;
+const MAX_MODULE_NAME:usize=160;
+fn valid_segment(segment:&str)->bool{
+ let mut chars=segment.bytes();
+ chars.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&
+ chars.all(|c|c.is_ascii_alphanumeric()||c==b'_')
+}
+fn valid_module(module:&str)->bool{
+ !module.is_empty()&&module.len()<=MAX_MODULE_NAME&&
+ module.split('.').all(valid_segment)&&
+ module.split('.').count()<=16
+}
+fn filename(root:&Path,module:&str)->Result<PathBuf>{
+ if !valid_module(module){return fail("unsafe or invalid module name");}
+ let mut path=root.to_path_buf();
+ for segment in module.split('.'){path.push(segment);}
+ path.set_extension("cer");
+ Ok(path)
+}
+#[derive(Clone)]
+struct Module{
+ name:String,
+ program:Program,
+}
+struct Loader<'a>{
+ root:Option<PathBuf>,
+ directories:Vec<PathBuf>,
+ in_memory:Option<&'a BTreeMap<String,String>>,
+ visiting:HashSet<String>,
+ loaded:HashSet<String>,
+ modules:Vec<Module>,
+ exported_macros:celc_parser::MacroDefinitions,
+}
+impl<'a> Loader<'a>{
+ fn from_sources(sources:&'a BTreeMap<String,String>)->Self{
+  Self{root:None,directories:Vec::new(),in_memory:Some(sources),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default()}
+ }
+ fn visit(&mut self,module:&str)->Result<()>{
+  let module=canonical_standard_name(module).unwrap_or(module);
+  if self.loaded.contains(module){return Ok(());}
+  if self.visiting.contains(module){
+   return fail(format!("cyclic .cer import detected at {module}"));
+  }
+  if self.loaded.len()+self.visiting.len()>=MAX_MODULES{
+   return fail("multi-file project module count exceeds 64");
+  }
+  let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
+  let mut artifact_info=None;
+  let source = if let Some(source) = standard_module(module) {
+   Cow::Borrowed(source)
+  } else if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
+   target = PathBuf::from(format!("{module}.cer"));
+   Cow::Borrowed(src.as_str())
+  } else {
+   if let Some(found)=code_path::which(&self.directories,module)? {target=found;}
+   else if let Some(root)=&self.root {
+    if let Some(found) = discovery::find_flat_module_file(root, module).map_err(Error)? {
+     target = found;
+    }
+    } else {return fail(format!("module {module} is not in the bundled standard library or code path; use cel run-project for project imports"));}
+   let (source,info)=code_path::read_module(&target,module,MAX_MODULE_BYTES,&self.directories)?;
+   artifact_info=info;
+   if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
+   Cow::Owned(source)
+  };
+  if source.len() as u64>MAX_MODULE_BYTES{
+   return fail(format!("module {module} grew past 1 MiB limit"));
+  }
+  self.visiting.insert(module.into());
+  for macro_mod in discovery::scan_macro_module_refs(&source) {
+   if macro_mod != module && self.module_exists(&macro_mod)? {
+    self.visit(&macro_mod)?;
+   }
+  }
+  self.visiting.remove(module);
+  let (parsed,module_macros)=celc_parser::parse_module_file_with_macros(&source,&target,&self.exported_macros).map_err(|errors|
+   Error(errors.into_iter().map(|e|
+    format!("{module}:{}..{}: {}",e.span.start,e.span.end,e.message)
+   ).collect::<Vec<_>>().join("\n"))
+  )?;
+  self.exported_macros.import_exported(module,&module_macros);
+  if let Some(declared) = parsed.module.as_deref() {
+   if declared != module && standard_module(module).is_none() {
+    return fail(format!(
+     "module declaration does not match path: expected {module}, found {:?}",
+     parsed.module
+    ));
+   }
+  }
+  self.add_module(module,parsed,artifact_info.as_deref())
+ }
+ fn module_exists(&self, candidate: &str) -> Result<bool> {
+  if standard_module(candidate).is_some() { return Ok(true); }
+  if self.in_memory.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
+  if !valid_module(candidate) { return Ok(false); }
+  if code_path::which(&self.directories,candidate)?.is_some(){return Ok(true);}
+  let Some(root) = self.root.as_ref() else { return Ok(false); };
+  if !candidate.contains('.') {
+   return Ok(discovery::find_flat_module_file(root, candidate).map_err(Error)?.is_some());
+  }
+  Ok(false)
+ }
+ fn add_module(&mut self,module:&str,mut parsed:Program,artifact_info:Option<&str>)->Result<()>{
+  for imported in &mut parsed.imports{
+   if let Some(canon)=canonical_standard_name(imported){*imported=canon.to_owned();}
+  }
+  self.visiting.insert(module.into());
+  for candidate in discovery::referenced_modules(&parsed) {
+   let resolved=canonical_standard_name(&candidate).unwrap_or(candidate.as_str()).to_owned();
+   if resolved != module && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
+    parsed.imports.push(resolved);
+   }
+  }
+  for dependency in &parsed.imports{
+   if dependency==module{return fail("module cannot import itself");}
+   self.visit(dependency)?;
+  }
+  self.visiting.remove(module);
+  if valid_module(module) {
+   module_info::attach(module,&mut parsed,artifact_info)?;
+  }
+  self.loaded.insert(module.into());
+  self.modules.push(Module{
+   name:module.into(),program:parsed
+  });
+  Ok(())
+ }
+}
+#[derive(Clone)]
+struct Export{symbol:String,public:bool,arity:usize,parameters:Vec<String>,defaults:Vec<bool>}
+type Exports=HashMap<String,HashMap<String,Export>>;
+#[derive(Clone)]
+struct TypeExport{symbol:String,public:bool,variants:Option<HashSet<String>>,actor:bool,arity:usize,is_trait:bool}
+type TypeExports=HashMap<String,HashMap<String,TypeExport>>;
+fn reserved_linker(name:&str)->bool{name.starts_with("__cel_")}
+fn builtin(name:&str)->bool{
+ if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"|"std::debug::stacktrace"){return true;}
+ if celc_async_mir::shared::operation(name){return true;}
+ matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
+  "clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+  "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
+  "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
+  "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|
+  "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
+  "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|"vec_is_empty"|
+  "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+  "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")
+}
+// Actor type operands are syntax, not ordinary variable arguments. Keep their
+// positions explicit so a local value sharing a type name is never rewritten.
+fn actor_operand(name:&str)->Option<usize>{Some(match name{
+ "spawn"|"self"|"supervise"|"supervision"|"supervision_backoff"|"supervision_drain"|"trap_exit"|"receive_exit"|"supervision_info"|
+ "whereis"|"remote"|"remote_spawn"|"remote_group_members"|"receive_remote_exit"=>0,
+ "stop"|"exit"|"monitor"|"down"|"demonitor"|"link"|"unlink"|"child"|"unsupervise"|
+ "child_info"|"child_ready"|"child_status"|"terminate_child"|"restart_child"|
+ "register"|"unregister"|"controlling_process"|"remote_down"|"monitor_remote"|"demonitor_remote"|"link_remote"|
+ "unlink_remote"|"remote_stop"|"remote_group_join"|"remote_group_leave"=>1,
+ _=>return None,
+})}
+fn actor_operation(name:&str)->bool{
+ actor_operand(name).is_some()||matches!(name,"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"send_after"|"cancel_timer"|"call"|"request"|"receive"|"post"|"supervise_start"|
+ "remote_request"|"remote_spawn_start"|"node_name"|"nodes"|"node_info"|"monitor_node"|"node_down"|"demonitor_node")
+}
+fn encoded_module(module:&str)->String{
+ let mut encoded=String::new();
+ for segment in module.split('.'){
+  encoded.push_str(&segment.len().to_string());encoded.push('_');
+  encoded.push_str(segment);encoded.push('_');
+ }
+ encoded
+}
+fn mangle(module:&str,function:&str,entry:&str)->Result<String>{
+ if !valid_segment(function){return fail("module function needs ASCII LLVM-safe name");}
+ if module==entry&&function=="main"{return Ok("main".into());}
+ Ok(format!("__cel_mod_{}_{function}",encoded_module(module)))
+}
+fn mangle_type(module:&str,name:&str)->Result<String>{
+ if !valid_segment(name){return fail("module type needs an ASCII identifier");}
+ // The distinct type namespace length-prefixes the final component too.
+ Ok(format!("__cel_type_{}{}_{name}",encoded_module(module),name.len()))
+}
+fn declaration_name(declaration:&TypeDecl)->(&str,bool){
+ match declaration{
+  TypeDecl::Struct(declaration)=>(&declaration.name,declaration.public),
+  TypeDecl::Enum(declaration)=>(&declaration.name,declaration.public),
+ }
+}
+#[derive(Clone)]
+struct Resolver<'a>{module:&'a Module,functions:&'a Exports,types:&'a TypeExports,allow_async:bool,
+ locals:HashSet<String>,
+ parameters:Vec<String>,
+ // Only the Shell's compiler-owned AST may carry an already-linked nominal
+ // type from a retained binding. Ordinary source projects never enable this.
+ trusted_types:Option<&'a HashMap<String,TypeExport>>,
+}
+impl Resolver<'_>{
+ fn bounds(&self,values:&[Option<String>],params:&[String])->Result<Vec<Option<String>>>{values.iter().map(|v|v.as_ref().map(|v|{
+  let mut parts=celc_parser::bounds::parse(v).map_err(Error)?;
+  for part in &mut parts{if !matches!(part.name.as_str(),"Scalar"|"Integer"|"Bool"){let t=self.type_export(&part.name)?;if !t.is_trait{return fail("generic constraint must name a trait");}part.name=t.symbol.clone();}for eq in &mut part.equalities{eq.ty=self.ty(&eq.ty,params)?;}}
+  Ok(celc_parser::bounds::format(&parts))
+ }).transpose()).collect()}
+ fn predicates(&self,values:&[celc_parser::WherePredicate],params:&[String])->Result<Vec<celc_parser::WherePredicate>>{
+  values.iter().map(|p|Ok(celc_parser::WherePredicate{ty:self.ty(&p.ty,params)?,bound:self.bounds(&[Some(p.bound.clone())],params)?.pop().unwrap().unwrap()})).collect()
+ }
+ fn type_export(&self,name:&str)->Result<&TypeExport>{
+  if let Some(found)=self.trusted_types.and_then(|types|types.get(name)){return Ok(found);}
+  // Shell and standalone declarations can retain Unicode identifiers.
+  // File-module names still follow the existing ASCII linker profile.
+  if !reserved_linker(name){
+   if let Some(found)=self.types.get(&self.module.name).and_then(|table|table.get(name)){return Ok(found);}
+  }
+  let parts=name.split("::").collect::<Vec<_>>();
+  if parts.is_empty()||parts.iter().any(|part|!valid_segment(part)||reserved_linker(part)){
+   return fail(format!("invalid or reserved type reference {name}"));
+  }
+  let short=*parts.last().expect("nonempty type reference");
+  if parts.len()==1{
+   if let Some(found)=self.types.get(&self.module.name).and_then(|table|table.get(short)){
+    return Ok(found);
+   }
+   let mut matched=None;let mut private=None;
+   for imported in &self.module.program.imports{
+    if let Some(candidate)=self.types.get(imported).and_then(|table|table.get(short)){
+     if !candidate.public{private=Some(imported);continue;}
+     if matched.replace(candidate).is_some(){return fail(format!("ambiguous imported type: {short}"));}
+    }
+   }
+   if let Some(found)=matched{return Ok(found);}
+   if let Some(owner)=private{return fail(format!("private type {owner}::{short} is not importable"));}
+   return fail(format!("unresolved type {short} in module {}",self.module.name));
+  }
+  let raw_owner=parts[..parts.len()-1].join(".");
+  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
+  if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
+   return fail(format!("module {} did not import {owner}",self.module.name));
+  }
+  let found=self.types.get(&owner).and_then(|table|table.get(short))
+   .ok_or_else(||Error(format!("unknown qualified type {name}")))?;
+  if owner!=self.module.name&&!found.public{return fail(format!("private type {name}"));}
+  Ok(found)
+ }
+ fn ty(&self,ty:&Type,parameters:&[String])->Result<Type>{
+  if ty.name.split_once("::").is_some_and(|(owner,item)|parameters.iter().any(|p|p==owner)&&valid_segment(item)){
+   if !ty.arguments.is_empty(){return fail("associated types cannot have type arguments");}return Ok(ty.clone());
+  }
+  if parameters.contains(&ty.name)||ty.name==celc_parser::CODE_CHANGE_STATE{
+   if !ty.arguments.is_empty(){return fail("generic type variable cannot have type arguments");}
+   return Ok(ty.clone());
+  }
+  if builtin_type(&ty.name){
+   let mut arguments=Vec::new();
+   for (index,argument) in ty.arguments.iter().enumerate(){
+    if ty.name=="Array"&&index==1{
+     let length=argument.name.parse::<usize>().map_err(|_|Error("array length must be a decimal constant".into()))?;
+     if !argument.arguments.is_empty()||length>isize::MAX as usize{return fail("invalid array length or unexpected type arguments");}
+     arguments.push(Type{name:length.to_string(),arguments:Vec::new()});
+    }else{arguments.push(self.ty(argument,parameters)?);}
+   }
+   return Ok(Type{name:ty.name.clone(),arguments});
+  }
+  let found=self.type_export(&ty.name)?;
+  if found.is_trait{return fail("trait cannot be used as a stored value type");}
+  if found.arity!=ty.arguments.len(){return fail(format!("type {} requires {} type arguments",ty.name,found.arity));}
+  Ok(Type{name:found.symbol.clone(),arguments:ty.arguments.iter().map(|t|self.ty(t,parameters)).collect::<Result<_>>()?})
+ }
+ fn function(&self,name:&[String])->Result<String>{
+  if name.len()==1&&(celc_parser::is_anonymous_name(&name[0])||celc_parser::is_default_helper_name(&name[0])){
+    return self.functions.get(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone())
+     .ok_or_else(||Error("compiler helper is missing".into()));
+   }
+  let qualified=name.join("::");
+  if qualified=="std::debug::stacktrace"||celc_parser::value_builtins::signature(&qualified).is_some(){return Ok(qualified);}
+  if self.allow_async&&celc_async_mir::builtins::is_builtin(&qualified){return Ok(qualified);}
+  if self.allow_async&&name.len()==1&&actor_operation(&qualified){return Ok(qualified);}
+  if self.allow_async&&name.len()==1&&matches!(qualified.as_str(),"receive_call"|"call_error"){return Ok(qualified);}
+  if self.allow_async&&name.len()==2&&name[0]=="__cel_infer_actor__"{return Ok(qualified);}
+  if name.len()==1&&!reserved_linker(&name[0]){
+   if let Some(found)=self.functions.get(&self.module.name).and_then(|table|table.get(&name[0])){
+    return Ok(found.symbol.clone());
+   }
+  }
+  if name.is_empty()||name.iter().enumerate().any(|(index,part)|!valid_segment(part)||
+   reserved_linker(part)&&(index+1!=name.len()||celc_parser::constant_name(part).is_none())){
+   return fail("empty, invalid or reserved function reference");
+  }
+  let function=name.last().expect("nonempty function reference");
+  if name.len()==1{
+   // Compiler builtins never participate in imported-name resolution.
+   if builtin(function){return Ok(function.clone());}
+   if let Some(found)=self.functions.get(&self.module.name).and_then(|table|table.get(function)){
+    return Ok(found.symbol.clone());
+   }
+   let mut matched=None;let mut private=None;
+   for imported in &self.module.program.imports{
+    if let Some(candidate)=self.functions.get(imported).and_then(|table|table.get(function)){
+     if !candidate.public{private=Some(imported);continue;}
+     if matched.replace(candidate.symbol.clone()).is_some(){return fail(format!("ambiguous imported function: {function}"));}
+    }
+   }
+   if let Some(symbol)=matched{return Ok(symbol);}
+   if let Some(owner)=private{return fail(format!("private function {owner}.{function} is not importable"));}
+   return fail(format!("unresolved function {function} in module {}",self.module.name));
+  }
+  let raw_owner=name[..name.len()-1].join(".");
+  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
+  if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
+   return fail(format!("module {} did not import {owner}",self.module.name));
+  }
+  let found=self.functions.get(&owner).and_then(|table|table.get(function))
+   .ok_or_else(||Error(format!("unknown qualified function {owner}.{function}")))?;
+  if owner!=self.module.name&&!found.public{return fail(format!("private function {owner}.{function}"));}
+  Ok(found.symbol.clone())
+ }
+ /// Resolve calls using exact name/arity before a declaration-owned
+ /// default adapter; preserve local visibility and imported ambiguity checks.
+ fn function_call(&self,name:&[String],arguments:&[Expr])->Result<String>{
+  let argc=arguments.len();
+  let Some(short)=name.last()else{return self.function(name);};
+  // System primitives must bypass std module wrappers, including wrappers
+  // that invoke the same-named intrinsic. Otherwise the wrapper recurses.
+  let qualified=name.join("::");
+  if qualified=="std::debug::stacktrace"||celc_parser::value_builtins::signature(&qualified).is_some()
+   ||self.allow_async&&(celc_async_mir::builtins::is_builtin(&qualified)
+    ||name.len()==1&&(actor_operation(short)||matches!(short.as_str(),"receive_call"|"call_error"))
+    ||name.len()==2&&name[0]=="__cel_infer_actor__"){
+   return self.function(name);
+  }
+  if reserved_linker(short)||short.contains("__cel_arity_")||short.contains(celc_parser::DEFAULT_ARITY_MARKER){
+   return self.function(name);
+  }
+  let named=arguments.iter().any(|a|celc_parser::call_lowering::named_argument(a).is_some());
+  let exact=format!("{short}__cel_arity_{argc}");
+  let lookup=|owner:&str,external:bool|->Result<Option<&Export>>{
+   let Some(table)=self.functions.get(owner)else{return Ok(None);};
+   if !named{
+    if let Some(e)=table.get(short).filter(|e|e.arity==argc).or_else(||table.get(&exact)){
+     if external&&!e.public{return fail(format!("private function {owner}.{short}/{argc}"));}
+     return Ok(Some(e));
+    }
+   }
+   let mut best=None;let mut ambiguous=false;let mut best_exact=false;
+   for (raw,e) in table{
+    if celc_parser::call_lowering::base_name(raw)!=short||external&&!e.public{continue;}
+    if celc_parser::call_lowering::bind_arguments(&e.parameters,&e.defaults,arguments).is_err(){continue;}
+    let exact=e.arity==argc;
+    if best.is_none()||exact&&!best_exact{best=Some(e);best_exact=exact;ambiguous=false;}
+    else if exact==best_exact{ambiguous=true;}
+   }
+   if ambiguous{return fail(format!("ambiguous function overload: {owner}.{short}/{argc}"));}
+   Ok(best)
+  };
+  if name.len()==1{
+   if let Some(local)=lookup(&self.module.name,false)?{return Ok(local.symbol.clone());}
+   if self.functions.get(&self.module.name).is_some_and(|table|table.contains_key(short)||table.keys().any(|n|celc_parser::call_lowering::base_name(n)==short)){
+    return self.function(name);
+   }
+   if builtin(short)||actor_operation(short){return self.function(name);}
+   let mut found=None;
+   for owner in &self.module.program.imports{
+    // Unqualified imports skip private declarations, as ordinary lookup does.
+    if let Some(export)=lookup(owner,false)?.filter(|e|e.public){
+     if found.replace(export.symbol.clone()).is_some(){return fail(format!("ambiguous imported function: {short}/{argc}"));}
+    }
+   }
+   if let Some(symbol)=found{return Ok(symbol);}
+  }else{
+   let raw=name[..name.len()-1].join(".");
+   let owner=canonical_standard_name(&raw).unwrap_or(&raw);
+   if owner==self.module.name||self.module.program.imports.iter().any(|m|m==owner){
+    if let Some(export)=lookup(owner,owner!=self.module.name)?{return Ok(export.symbol.clone());}
+   }
+  }
+
+  self.function(name)
+ }
+ fn constructor(&self,name:&str)->Result<String>{
+  let (owner,variant)=name.rsplit_once("::").ok_or_else(||Error("enum constructor must name its type".into()))?;
+  let found=self.type_export(owner)?;
+  let variants=found.variants.as_ref().ok_or_else(||Error(format!("{owner} is not an enum or Actor")))?;
+  if !found.is_trait&&!variants.contains(variant){return fail(format!("unknown enum variant or Actor Handler {name}"));}
+  Ok(format!("{}::{variant}",found.symbol))
+ }
+ fn constructor_candidate(&self,name:&str)->bool{
+  let Some((owner,_))=name.rsplit_once("::")else{return false;};
+  if self.trusted_types.is_some_and(|types|types.contains_key(owner)){return true;}
+  if let Some((module,short))=owner.rsplit_once("::"){
+   let dotted=module.replace("::",".");
+   let canon=canonical_standard_name(&dotted).unwrap_or(&dotted);
+   return self.types.get(canon).is_some_and(|table|table.contains_key(short));
+  }
+  self.types.get(&self.module.name).is_some_and(|table|table.contains_key(owner))||
+   self.module.program.imports.iter().any(|imported|
+    self.types.get(imported).is_some_and(|table|table.contains_key(owner)))
+ }
+}
+fn segments(expr:&Expr)->Option<Vec<String>>{
+ match expr{
+  Expr::Variable(name)=>Some(name.split("::").map(str::to_owned).collect()),
+  Expr::Field{base,name}=>{let mut parts=segments(base)?;parts.push(name.clone());Some(parts)},
+  Expr::Group(inner)=>segments(inner),
+  _=>None,
+ }
+}
+fn qualified_callee(expr:&Expr)->bool{
+ match expr{
+  Expr::Group(inner)=>qualified_callee(inner),
+  Expr::Variable(name)=>name.contains("::"),
+  _=>false,
+ }
+}
+fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
+ if let Expr::Typed{ty,expression}=expr{
+  let mapped=resolver.ty(ty,&resolver.parameters)?;
+  let expression=if matches!(expression.as_ref(),Expr::Variable(n)if n==&ty.name){Expr::Variable(mapped.name.clone())}else{rewrite_expr(expression,resolver)?};
+  return Ok(Expr::Typed{ty:mapped,expression:Box::new(expression)});
+ }
+ if let Expr::Comprehension{output,qualifiers}=expr{
+  use celc_parser::{Qualifier as Q,ComprehensionOutput as O};
+  let mut scope=resolver.clone();let mut rewritten=Vec::new();
+  for q in qualifiers{rewritten.push(match q{
+   Q::Generate{name,iterable}=>{let iterable=rewrite_expr(iterable,&scope)?;scope.locals.insert(name.clone());Q::Generate{name:name.clone(),iterable}},
+   Q::BinaryGenerate{name,iterable}=>{let iterable=rewrite_expr(iterable,&scope)?;scope.locals.insert(name.clone());Q::BinaryGenerate{name:name.clone(),iterable}},
+   Q::MapGenerate{key,value,iterable}=>{let iterable=rewrite_expr(iterable,&scope)?;scope.locals.insert(key.clone());scope.locals.insert(value.clone());Q::MapGenerate{key:key.clone(),value:value.clone(),iterable}},
+   Q::Filter(e)=>Q::Filter(rewrite_expr(e,&scope)?),
+  });}
+  let output=match output{O::List(e)=>O::List(Box::new(rewrite_expr(e,&scope)?)),O::Map{key,value}=>O::Map{key:Box::new(rewrite_expr(key,&scope)?),value:Box::new(rewrite_expr(value,&scope)?)},O::Binary(v)=>O::Binary(v.iter().map(|e|rewrite_expr(e,&scope)).collect::<Result<_>>()?)};
+  return Ok(Expr::Comprehension{output,qualifiers:rewritten});
+ }
+ if let Some(rewritten)=celc_parser::comprehension::map_children(expr,&mut |child|rewrite_expr(child,resolver)){
+  return rewritten;
+ }
+ Ok(match expr{
+  Expr::Case{scrutinee,arms}=>Expr::Case{
+   scrutinee:Box::new(rewrite_expr(scrutinee,resolver)?),
+   arms:rewrite_arms(arms,resolver,&resolver.parameters)?,
+  },
+  Expr::Array(values)=>Expr::Array(values.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<Vec<_>>>()?),
+  Expr::Index{base,index}=>Expr::Index{
+   base:Box::new(rewrite_expr(base,resolver)?),index:Box::new(rewrite_expr(index,resolver)?),
+  },
+  Expr::Slice{base,start,end}=>Expr::Slice{
+   base:Box::new(rewrite_expr(base,resolver)?),
+   start:start.as_deref().map(|value|rewrite_expr(value,resolver).map(Box::new)).transpose()?,
+   end:end.as_deref().map(|value|rewrite_expr(value,resolver).map(Box::new)).transpose()?,
+  },
+  Expr::Call{callee,arguments}=>{
+   let indirect=||Ok(Expr::Call{
+    callee:Box::new(rewrite_expr(callee,resolver)?),
+    arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?,
+   });
+   if let Expr::Variable(name)=callee.as_ref(){
+    if celc_parser::is_defer_marker_name(name)||celc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
+      list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
+      list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
+      list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|
+      list_patterns::VARIANT_PROBE){
+     return Ok(Expr::Call{callee:callee.clone(),arguments:arguments.iter()
+      .map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?});
+    }
+    let list_helper=match name.as_str(){
+     list_patterns::CONSTRUCT=>Some(list_patterns::BUILD_HELPER),
+     _=>None,
+    };
+    if let Some(name)=list_helper{
+     let helper=resolver.functions.get(LIST_MODULE).and_then(|functions|functions.get(name))
+      .ok_or_else(||Error("list construction and patterns require List<T> from std.list".into()))?;
+     return Ok(Expr::Call{callee:Box::new(Expr::Variable(helper.symbol.clone())),
+      arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<Vec<_>>>()?});
+    }
+   }
+   if matches!(callee.as_ref(),Expr::Typed{..}){return indirect();}
+   let callee_path=segments(callee);
+   if callee_path.as_ref().is_some_and(|path|path.len()==1&&path[0]=="fn_ref"){
+    let Some((target,captures))=arguments.split_first()else{return fail("fn_ref expects a named function and optional captures");};
+    let path=segments(target).ok_or_else(||Error("fn_ref expects a named function".into()))?;
+    let mut arguments=vec![Expr::Variable(resolver.function(&path)?)];arguments.extend(captures.iter().map(|e|rewrite_expr(e,resolver)).collect::<Result<Vec<_>>>()?);
+    return Ok(Expr::Call{callee:callee.clone(),arguments});
+   }
+   let Some(name)=callee_path.filter(|path|!resolver.locals.contains(&path[0])) else{
+    return indirect();
+   };
+   let qualified=name.join("::");
+   let function=resolver.function_call(&name,arguments);
+   let symbol=match function{
+    Ok(symbol)=>symbol,
+    Err(_) if qualified_callee(callee)&&resolver.constructor_candidate(&qualified)=>resolver.constructor(&qualified)?,
+    Err(_) if !qualified_callee(callee)&&name.len()>2&&
+     resolver.constructor_candidate(&name[..name.len()-1].join("::"))=>return indirect(),
+    Err(error)=>return Err(error),
+   };
+   Expr::Call{callee:Box::new(Expr::Variable(symbol)),
+    arguments:arguments.iter().enumerate().map(|(index,value)|{
+     if resolver.allow_async&&name.len()==1&&actor_operand(&qualified)==Some(index){
+      if let Expr::Typed{ty,..}=value{if !resolver.type_export(&ty.name)?.actor{return fail("Actor operand requires an Actor type");}return rewrite_expr(value,resolver);}
+      let Expr::Variable(actor)=value else{return fail(format!("Actor operand for {qualified} must be a type name"));};
+      let found=resolver.type_export(actor)?;
+      if !found.actor{return fail(format!("{actor} is not an Actor"));}
+      return Ok(Expr::Variable(found.symbol.clone()));
+     }
+     rewrite_expr(value,resolver)
+    }).collect::<Result<Vec<_>>>()?}
+  }
+  Expr::Binary{operator,left,right}=>Expr::Binary{
+   operator:operator.clone(),left:Box::new(rewrite_expr(left,resolver)?),right:Box::new(rewrite_expr(right,resolver)?),
+  },
+  Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(rewrite_expr(operand,resolver)?)},
+  Expr::Group(inner)=>Expr::Group(Box::new(rewrite_expr(inner,resolver)?)),
+  Expr::Field{base,name}=>{
+   if let Some(mut path)=segments(base){
+    let owner=path.join(".");
+    let constant=format!("{}{name}",celc_parser::CONSTANT_PREFIX);
+    if !resolver.locals.contains(&path[0])&&resolver.functions.get(&owner).is_some_and(|exports|exports.contains_key(&constant)){
+     path.push(constant);
+     return Ok(Expr::Call{callee:Box::new(Expr::Variable(resolver.function(&path)?)),arguments:vec![]});
+    }
+   }
+   Expr::Field{base:Box::new(rewrite_expr(base,resolver)?),name:name.clone()}
+  },
+  Expr::Record{name,fields}=>{
+   if matches!(name.as_str(),celc_parser::TUPLE_TYPE|celc_parser::CODE_CHANGE_STATE){
+    return Ok(Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|
+     Ok((name.clone(),rewrite_expr(value,resolver)?))).collect::<Result<Vec<_>>>()?});
+   }
+   let found=resolver.type_export(name)?;
+   if found.variants.is_some(){return fail("record literal requires a struct type");}
+   Expr::Record{name:found.symbol.clone(),fields:fields.iter().map(|(name,value)|
+    Ok((name.clone(),rewrite_expr(value,resolver)?))).collect::<Result<Vec<_>>>()?}
+  }
+  Expr::Variable(name) if name.contains("::")=>Expr::Variable(resolver.constructor(name)?),
+  other=>other.clone(),
+ })
+}
+fn rewrite_body(body:&[Statement],resolver:&Resolver<'_>,parameters:&[String])->Result<Vec<Statement>>{
+ let mut scope=resolver.clone();
+ body.iter().map(|statement|{let resolver=&scope;let result=match statement{
+  Statement::Let{name,ty,value}=>Statement::Let{
+   name:name.clone(),ty:ty.as_ref().map(|ty|resolver.ty(ty,parameters)).transpose()?,value:rewrite_expr(value,resolver)?,
+  },
+  Statement::Return(value)=>Statement::Return(value.as_ref().map(|value|rewrite_expr(value,resolver)).transpose()?),
+  Statement::Expr(value)=>Statement::Expr(rewrite_expr(value,resolver)?),
+  Statement::Block(body)=>Statement::Block(rewrite_body(body,resolver,parameters)?),
+  Statement::If{condition,then_body,else_body}=>Statement::If{
+   condition:rewrite_expr(condition,resolver)?,then_body:rewrite_body(then_body,resolver,parameters)?,
+   else_body:rewrite_body(else_body,resolver,parameters)?,
+  },
+  Statement::While{condition,body}=>Statement::While{
+   condition:rewrite_expr(condition,resolver)?,body:rewrite_body(body,resolver,parameters)?,
+  },
+  Statement::For{name,iterable,body}=>Statement::For{
+   name:name.clone(),iterable:rewrite_expr(iterable,resolver)?,
+   body:{let mut scope=resolver.clone();scope.locals.insert(name.clone());rewrite_body(body,&scope,parameters)?},
+  },
+  Statement::Break=>Statement::Break,Statement::Continue=>Statement::Continue,
+  Statement::Match{scrutinee,arms}=>Statement::Match{
+   scrutinee:rewrite_expr(scrutinee,resolver)?,arms:rewrite_arms(arms,resolver,parameters)?,
+  },
+ };if let Statement::Let{name,..}=statement{scope.locals.insert(name.clone());}Ok(result)}).collect()
+}
+fn rewrite_arms(arms:&[MatchArm],resolver:&Resolver<'_>,parameters:&[String])->Result<Vec<MatchArm>>{
+ arms.iter().map(|arm|Ok(MatchArm{
+    pattern:match &arm.pattern{
+     Pattern::Variant{name,binding} if name.contains("::")=>Pattern::Variant{
+      name:resolver.constructor(name)?,binding:binding.clone(),
+     },
+     other=>other.clone(),
+    },
+    body:{let mut scope=resolver.clone();if let Pattern::Variant{binding:Some(name),..}=&arm.pattern{scope.locals.insert(name.clone());}rewrite_body(&arm.body,&scope,parameters)?},
+ })).collect()
+}
+fn rewrite_function_body(function:&Function,resolver:&Resolver<'_>)->Result<Vec<Statement>>{
+ let mut scope=resolver.clone();scope.locals.extend(function.params.iter().map(|p|p.name.clone()));scope.locals.insert("state".into());
+ scope.parameters.extend(function.type_params.iter().cloned());
+ rewrite_body(&function.body,&scope,&scope.parameters)
+}
+fn rewrite_declaration(declaration:&TypeDecl,resolver:&Resolver<'_>)->Result<TypeDecl>{
+ let (name,_)=declaration_name(declaration);let symbol=resolver.type_export(name)?.symbol.clone();
+ Ok(match declaration{
+  TypeDecl::Struct(declaration)=>{
+   let mut emitted=declaration.clone();emitted.name=symbol;emitted.type_bounds=resolver.bounds(&declaration.type_bounds,&declaration.type_params)?;emitted.where_clause=resolver.predicates(&declaration.where_clause,&declaration.type_params)?;
+   emitted.fields=declaration.fields.iter().map(|field|Ok(Parameter{
+    name:field.name.clone(),ty:resolver.ty(&field.ty,&declaration.type_params)?,
+   })).collect::<Result<Vec<_>>>()?;
+   TypeDecl::Struct(emitted)
+  }
+  TypeDecl::Enum(declaration)=>{
+   let mut emitted=declaration.clone();emitted.name=symbol;emitted.type_bounds=resolver.bounds(&declaration.type_bounds,&declaration.type_params)?;emitted.where_clause=resolver.predicates(&declaration.where_clause,&declaration.type_params)?;
+   for variant in &mut emitted.variants{
+    variant.payload=variant.payload.as_ref().map(|ty|resolver.ty(ty,&declaration.type_params)).transpose()?;
+   }
+   TypeDecl::Enum(emitted)
+  }
+ })
+}
+fn rewrite_alias(alias:&TypeAlias,resolver:&Resolver<'_>)->Result<TypeAlias>{
+ Ok(TypeAlias{
+  name:resolver.type_export(&alias.name)?.symbol.clone(),
+  target:resolver.ty(&alias.target,&alias.type_params)?,
+  ..alias.clone()
+ })
+}
+fn check_public_interfaces(types:&[TypeDecl],items:&[Item])->Result<()>{
+ let definitions=types.iter().map(|declaration|(declaration_name(declaration).0,declaration))
+  .collect::<HashMap<_,_>>();
+ fn check_type(ty:&Type,parameters:&[String],definitions:&HashMap<&str,&TypeDecl>,seen:&mut HashSet<String>)->Result<()>{
+  // Nominal reference chains can be much deeper than a single parsed
+  // type expression. Walk iteratively before the layout pass bounds them.
+  let mut pending=vec![ty];
+  while let Some(ty)=pending.pop(){
+   if parameters.contains(&ty.name){continue;}
+   if let Some(declaration)=definitions.get(ty.name.as_str()){
+    if !declaration_name(declaration).1{return fail(format!("public interface leaks private type {}",ty.name));}
+    if seen.insert(ty.name.clone()){
+     match declaration{
+      TypeDecl::Struct(declaration)=>pending.extend(declaration.fields.iter().map(|field|&field.ty)),
+      TypeDecl::Enum(declaration)=>pending.extend(declaration.variants.iter().filter_map(|variant|variant.payload.as_ref())),
+     }
+    }
+   }
+   pending.extend(&ty.arguments);
+  }
+  Ok(())
+ }
+ let mut seen=HashSet::new();
+ for declaration in types{
+  let (name,public)=declaration_name(declaration);
+  if public{check_type(&Type{name:name.into(),arguments:Vec::new()},&[],&definitions,&mut seen)?;}
+ }
+ for item in items{
+  if let Item::Actor(actor)=item{
+   for ty in actor.params.iter().map(|p|&p.ty).chain(actor.state.iter().map(|s|&s.ty))
+    .chain(actor.handlers.iter().flat_map(|h|h.params.iter().map(|p|&p.ty).chain(h.output.iter()))){
+    check_type(ty,&[],&definitions,&mut seen)?;
+   }
+   continue;
+  }
+  let Item::Function(function)=item else{unreachable!()};
+  if !function.public{continue;}
+  for parameter in &function.params{check_type(&parameter.ty,&function.type_params,&definitions,&mut seen)?;}
+  if let Some(output)=&function.output{check_type(output,&function.type_params,&definitions,&mut seen)?;}
+ }
+ Ok(())
+}
+/// Link a closed-world synchronous project into one LLVM image. Type
+/// identities remain nominal; scalar generic templates keep their variables
+/// for the subsequent monomorphization pass. No dynamic CodeImage ABI is used.
+pub fn load(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,true)}
+/// The Typed MIR runner can return any supported concrete value from main.
+/// Source path, module DAG, symbol and type identity checks match native load.
+pub fn load_dynamic(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,false)}
+fn resolve_standard_imports(program:&mut Program) {
+ for name in &mut program.imports {
+  if let Some(canonical)=canonical_standard_name(name){*name=canonical.into();}
+ }
+ let owner=program.module.as_deref().and_then(canonical_standard_name);
+ for candidate in discovery::referenced_modules(program) {
+  if let Some(name)=canonical_standard_name(&candidate) {
+   if Some(name)!=owner && !program.imports.iter().any(|import|import==name) {
+    program.imports.push(name.into());
+   }
+  }
+ }
+}
+/// Link a parsed standalone program against the bundled standard library.
+/// Keep the entry's own names so selectors, diagnostics and nominal types
+/// still refer to the declarations in the input file.
+pub fn link_standard_imports(program:Program)->Result<Program>{link_code_imports(program,Vec::new())}
+pub fn link_code_imports(program:Program,directories:Vec<PathBuf>)->Result<Program>{link_code_image(program,directories).map(|(p,_)|p)}
+pub fn link_code_image(program:Program,directories:Vec<PathBuf>)->Result<(Program,Vec<String>)>{
+ link_source_image(program,directories,"<source>")
+}
+const SNIPPET_MODULE:&str="<snippet>";
+pub const EVAL_SNIPPET_ENTRY:&str="__cel_eval_entry";
+pub fn link_standard_snippet(program:Program)->Result<(Program,Vec<String>)>{
+ link_source_image(program,Vec::new(),SNIPPET_MODULE)
+}
+fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str)->Result<(Program,Vec<String>)>{
+ resolve_standard_imports(&mut program);
+ if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
+ if program.imports.is_empty()&&!directories.is_empty() {
+  for name in discovery::referenced_modules(&program){
+   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&code_path::which(&directories,&name)?.is_some(){program.imports.push(name);}
+  }
+ }
+ if program.imports.is_empty(){
+  if let Some(module)=program.module.as_deref(){
+   let info=module_info::describe(module,&program)?;
+   module_info::install(&mut program,&info);
+  }
+  type_aliases::expand(&mut program,&mut celc_parser::ReplySelectors::new()).map_err(Error)?;
+  let names=program.module.iter().cloned().collect();return Ok((program,names));
+ }
+ let module=program.module.clone();
+ if module.as_deref().and_then(standard_module).is_some(){
+  return fail("standalone module name shadows a bundled standard module");
+ }
+ let entry=module.as_deref().unwrap_or(anonymous);
+ let mut loader=Loader{root:None,directories,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default()};
+ loader.add_module(entry,program,None)?;
+ let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
+ Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
+}
+pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
+ load_in_memory_profile(modules,entry,false)
+}
+pub fn load_in_memory_native(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
+ load_in_memory_profile(modules,entry,true)
+}
+fn load_in_memory_profile(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<Program>{load_memory_image(modules,entry,native_entry).map(|(p,_)|p)}
+pub fn load_memory_image(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<(Program,Vec<String>)>{
+ if !valid_module(entry){return fail("invalid root module");}
+ let mut loader=Loader::from_sources(modules);
+ loader.visit(entry)?;
+ let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
+ ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
+ if entry_main.is_async&&native_entry||!entry_main.type_params.is_empty()||!entry_main.params.is_empty(){
+  return fail("project main must be parameterless and non-generic; native main must be synchronous");
+ }
+ let linked=link_modules(&loader.modules,entry,native_entry,None)?;
+ if native_entry{
+  celc_parser::native_entry::validate_main_return(&linked)
+   .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
+ }
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
+}
+fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{load_on_path(root,entry,native_entry,&Default::default())}
+pub fn load_on_path(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<Program>{load_path_image(root,entry,native_entry,path).map(|(p,_)|p)}
+pub fn load_path_image(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<(Program,Vec<String>)>{
+ if !valid_module(entry){return fail("invalid root module");}
+ let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
+ if !root.is_dir(){return fail("project root must be a directory");}
+ let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default()};
+ loader.visit(entry)?;
+ let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
+ ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
+ if entry_main.is_async&&native_entry||!entry_main.type_params.is_empty()||!entry_main.params.is_empty(){
+  return fail("project main must be parameterless and non-generic; native main must be synchronous");
+ }
+ let linked=link_modules(&loader.modules,entry,native_entry,None)?;
+ if native_entry{
+  celc_parser::native_entry::validate_main_return(&linked)
+   .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
+ }
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
+}
+fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<Program>{
+ let (functions,types)=exports_for(modules,entry,native_entry,unmangled)?;
+ let (mut program,impl_modules)=rewrite_modules(modules,&functions,&types,!native_entry)?;
+ celc_parser::ast_budget::validate_program(&program).map_err(|e|Error(e.message))?;
+ program.module=modules.last().and_then(|entry|entry.program.module.clone());
+ type_aliases::expand(&mut program,&mut celc_parser::ReplySelectors::new()).map_err(Error)?;
+ check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
+ check_public_interfaces(&program.types,&program.items)?;
+ prune_unreachable_imported(&mut program,entry,&functions,unmangled==Some(entry));
+ Ok(program)
+}
+/// Function-level tree-shaking: drop unreachable functions belonging to imported
+/// modules before typechecking, monomorphization, MIR lowering, and LLVM IR.
+/// Entry-module functions, Actors, impl/trait methods, and compiler list helpers
+/// are always preserved as roots.
+fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports,keep_reflection:bool){
+ fn collect_expr(expr:&Expr,out:&mut HashSet<String>){
+  match expr{
+   Expr::Variable(name)=>{out.insert(name.clone());}
+   Expr::Call{callee,arguments}=>{collect_expr(callee,out);for a in arguments{collect_expr(a,out);}}
+   Expr::Unary{operand,..}=>collect_expr(operand,out),
+   Expr::Binary{left,right,..}=>{collect_expr(left,out);collect_expr(right,out);}
+   Expr::Field{base,..}=>collect_expr(base,out),
+   Expr::Record{fields,..}=>{for (_,v) in fields{collect_expr(v,out);}}
+   Expr::Array(vals)=>for v in vals{collect_expr(v,out);},
+   Expr::Group(v)|Expr::Typed{expression:v,..}=>collect_expr(v,out),
+   Expr::Index{base,index}=>{collect_expr(base,out);collect_expr(index,out);}
+   Expr::Slice{base,start,end}=>{
+    collect_expr(base,out);
+    if let Some(s)=start{collect_expr(s,out);}
+    if let Some(e)=end{collect_expr(e,out);}
+   }
+   Expr::Case{scrutinee,arms}=>{
+    collect_expr(scrutinee,out);
+    for arm in arms{collect_stmts(&arm.body,out);}
+   }
+   Expr::MapLiteral(entries)=>for (k,v) in entries{collect_expr(k,out);collect_expr(v,out);},
+   Expr::BinaryLiteral(elems)=>for e in elems{collect_expr(e,out);},
+   Expr::Comprehension{output,qualifiers,..}=>{
+    match output{
+     celc_parser::ComprehensionOutput::List(e)=>collect_expr(e,out),
+     celc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr(key,out);collect_expr(value,out);}
+     celc_parser::ComprehensionOutput::Binary(elems)=>for e in elems{collect_expr(e,out);},
+    }
+    for q in qualifiers{
+     match q{
+      celc_parser::Qualifier::Generate{iterable,..}|celc_parser::Qualifier::MapGenerate{iterable,..}|celc_parser::Qualifier::BinaryGenerate{iterable,..}=>collect_expr(iterable,out),
+      celc_parser::Qualifier::Filter(e)=>collect_expr(e,out),
+     }
+    }
+   }
+   _=>{}
+  }
+ }
+ fn collect_stmts(stmts:&[Statement],out:&mut HashSet<String>){
+  for stmt in stmts{
+   match stmt{
+    Statement::Let{value,..}=>collect_expr(value,out),
+    Statement::Return(Some(v))|Statement::Expr(v)=>collect_expr(v,out),
+    Statement::Block(inner)=>collect_stmts(inner,out),
+    Statement::If{condition,then_body,else_body}=>{
+     collect_expr(condition,out);collect_stmts(then_body,out);collect_stmts(else_body,out);
+    }
+    Statement::While{condition,body}=>{collect_expr(condition,out);collect_stmts(body,out);}
+    Statement::For{iterable,body,..}=>{collect_expr(iterable,out);collect_stmts(body,out);}
+    Statement::Match{scrutinee,arms}=>{
+     collect_expr(scrutinee,out);
+     for arm in arms{collect_stmts(&arm.body,out);}
+    }
+    _=>{}
+   }
+  }
+ }
+ let mut by_name:HashMap<String,usize>=HashMap::new();
+ for (idx,item) in program.items.iter().enumerate(){
+  if let Item::Function(f)=item{by_name.insert(f.name.clone(),idx);}
+ }
+ let mut reachable:HashSet<String>=HashSet::new();
+ let mut queue:Vec<String>=Vec::new();
+ // 1. Keep all entry-module functions (main, test_*, helpers).
+ if let Some(entry_fns)=functions.get(entry){
+  for (name,exp) in entry_fns{
+   if !keep_reflection && module_info::is_generated(name){continue;}
+   if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
+  }
+ }
+ // 2. Keep compiler list-pattern helpers if std.list was linked.
+ if let Some(list_fns)=functions.get(LIST_MODULE){
+  for helper in [LIST_TAIL_HELPER,"scan_pattern_prefix","skip_pattern_prefix","build_literal_link"]{
+   if let Some(exp)=list_fns.get(helper){
+    if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
+   }
+  }
+ }
+ // 3. Seed everything referenced from Actors, impl methods, and trait defaults.
+ let mut extra_refs=HashSet::new();
+ for item in &program.items{
+  if let Item::Actor(actor)=item{
+   for h in &actor.handlers{collect_stmts(&h.body,&mut extra_refs);}
+   for u in &actor.upgrades{collect_stmts(&u.body,&mut extra_refs);}
+  }
+ }
+ for imp in &program.impls{
+  for m in &imp.methods{collect_stmts(&m.body,&mut extra_refs);}
+ }
+ for tr in &program.traits{
+  for m in &tr.methods{collect_stmts(&m.function.body,&mut extra_refs);}
+ }
+ for name in extra_refs{
+  if by_name.contains_key(&name)&&reachable.insert(name.clone()){queue.push(name);}
+ }
+ // 4. BFS transitive closure.
+ while let Some(name)=queue.pop(){
+  let Some(&idx)=by_name.get(&name) else{continue;};
+  let Item::Function(f)=&program.items[idx] else{continue;};
+  let mut refs=HashSet::new();
+  collect_stmts(&f.body,&mut refs);
+  for r in refs{
+   if by_name.contains_key(&r)&&reachable.insert(r.clone()){queue.push(r);}
+  }
+ }
+ program.items.retain(|item|match item{
+  Item::Actor(_)=>true,
+  Item::Function(f)=>reachable.contains(&f.name),
+ });
+}
+fn public_function(module:&str,function:&Function)->bool {
+ function.public && !celc_parser::is_default_helper_name(&function.name) &&
+ !(module==LIST_MODULE && matches!(function.name.as_str(),
+    LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER))
+}
+fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<(Exports,TypeExports)>{
+ let mut functions=Exports::new();let mut types=TypeExports::new();let mut symbols=HashSet::new();
+ for module in modules{
+  let preserve_names=unmangled==Some(module.name.as_str());
+  let type_symbol=|name:&str|if preserve_names{Ok(name.to_owned())}else{mangle_type(&module.name,name)};
+  let declared_functions:HashSet<&str>=module.program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(f.name.as_str()),_=>None}).collect();
+  let mut function_table=HashMap::new();let mut type_table=HashMap::new();let mut local_names=HashSet::new();
+  for declaration in &module.program.types{
+   let (name,public)=declaration_name(declaration);
+   if reserved_linker(name)||builtin(name)||builtin_type(name){return fail("module type uses a reserved compiler name");}
+   if !local_names.insert(name.to_owned()){return fail(format!("duplicate type or function {name} in {}",module.name));}
+   let symbol=type_symbol(name)?;
+   if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
+   let variants=match declaration{
+    TypeDecl::Struct(_)=>None,
+    TypeDecl::Enum(declaration)=>Some(declaration.variants.iter().map(|variant|variant.name.clone()).collect()),
+   };
+   let arity=match declaration{TypeDecl::Struct(s)=>s.type_params.len(),TypeDecl::Enum(e)=>e.type_params.len()};
+   type_table.insert(name.to_owned(),TypeExport{symbol,public,variants,actor:false,arity,is_trait:false});
+  }
+  for alias in &module.program.aliases{
+   let name=&alias.name;
+   if reserved_linker(name)||builtin(name)||builtin_type(name)||!local_names.insert(name.clone()){
+    return fail(format!("duplicate or reserved type alias {name}"));
+   }
+   let symbol=type_symbol(name)?;
+   if !symbols.insert(symbol.clone()){return fail("type alias linker symbol collision");}
+   type_table.insert(name.clone(),TypeExport{symbol,public:alias.public,variants:None,actor:false,
+    arity:alias.type_params.len(),is_trait:false});
+  }
+  for t in &module.program.traits{
+   if reserved_linker(&t.name)||builtin_type(&t.name)||!local_names.insert(t.name.clone()){return fail("duplicate or reserved trait export");}
+   let symbol=type_symbol(&t.name)?;if !symbols.insert(symbol.clone()){return fail("trait linker symbol collision");}
+   type_table.insert(t.name.clone(),TypeExport{symbol,public:true,variants:Some(t.methods.iter().map(|m|m.function.name.clone()).collect()),actor:false,arity:0,is_trait:true});
+  }
+  for item in &module.program.items{
+   if let Item::Actor(actor)=item{
+    if native_entry{return fail("static native project does not support Actor declarations; use run-project for managed Actor services");}
+    if reserved_linker(&actor.name)||builtin(&actor.name)||builtin_type(&actor.name)||actor_operation(&actor.name){return fail("Actor uses a reserved compiler name");}
+    if !local_names.insert(actor.name.clone()){return fail(format!("duplicate type, Actor or function {} in {}",actor.name,module.name));}
+    let symbol=type_symbol(&actor.name)?;
+    if !symbols.insert(symbol.clone()){return fail("Actor linker symbol collision");}
+    type_table.insert(actor.name.clone(),TypeExport{symbol,public:true,
+     variants:Some(actor.handlers.iter().map(|handler|handler.name.clone()).collect()),actor:true,is_trait:false,arity:actor.type_params.len()});
+    continue;
+   }
+   let Item::Function(function)=item else{unreachable!()};
+   if function.is_async&&native_entry{return fail("static native project does not support async function ABI");}
+   let qualified=format!("{}::{}",module.name.replace('.',"::"),function.name);
+   // Bundled wrappers use a mangled symbol even when their dotted alias
+   // matches the name of the intrinsic they call.
+   if standard_module(&module.name).is_none() &&
+    (celc_async_mir::builtins::is_builtin(&qualified)||celc_parser::value_builtins::signature(&qualified).is_some()){
+    return fail("module declaration shadows a standard-library function");
+   }
+   if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!celc_parser::is_anonymous_name(&function.name)&&!celc_parser::is_default_helper_name(&function.name)&&celc_parser::constant_name(&function.name).is_none()||
+     function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
+    return fail("module function or generic parameter uses reserved linker prefix");
+   }
+   if builtin(&function.name)||!native_entry&&actor_operation(&function.name){return fail("module function uses a reserved compiler builtin name");}
+   if !local_names.insert(function.name.clone()){
+    return fail(format!("duplicate type or function {} in {}",function.name,module.name));
+   }
+   let symbol=if let Some((owner,index))=celc_parser::record_lowering::field_helper_parts(&function.name){
+    celc_parser::record_lowering::field_helper_name(&type_symbol(owner)?,index)
+   }else if preserve_names{function.name.clone()}else{mangle(&module.name,&function.name,entry)?};
+   if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
+   let public=public_function(&module.name,function);
+   let defaults=(0..function.params.len()).map(|i|declared_functions.contains(celc_parser::call_lowering::default_helper_name(&function.name,i).as_str())).collect();
+   function_table.insert(function.name.clone(),Export{symbol,public,arity:function.params.len(),parameters:function.params.iter().map(|p|p.name.clone()).collect(),defaults});
+  }
+  functions.insert(module.name.clone(),function_table);types.insert(module.name.clone(),type_table);
+ }
+ Ok((functions,types))
+}
+fn rewrite_traits(module:&Module,resolver:&Resolver<'_>)->Result<(Vec<celc_parser::TraitDecl>,Vec<celc_parser::ImplDecl>)>{
+ let mut traits=Vec::new();let mut impls=Vec::new();
+  for t in &module.program.traits{let mut t=t.clone();t.name=resolver.type_export(&t.name)?.symbol.clone();t.supertraits=resolver.bounds(std::slice::from_ref(&t.supertraits),&["Self".into()])?.pop().unwrap();t.where_clause=resolver.predicates(&t.where_clause,&["Self".into()])?;for a in &mut t.associated_types{a.bound=resolver.bounds(std::slice::from_ref(&a.bound),&["Self".into()])?.pop().unwrap();}let mut scope=resolver.clone();scope.parameters=vec!["Self".into()];for m in &mut t.methods{for p in &mut m.function.params{p.ty=scope.ty(&p.ty,&scope.parameters)?;}m.function.output=m.function.output.as_ref().map(|t|scope.ty(t,&scope.parameters)).transpose()?;m.function.body=rewrite_function_body(&m.function,&scope)?;}traits.push(t);}
+  for declaration in &module.program.impls{
+   let mut implementation=declaration.clone();
+   implementation.for_type=resolver.ty(&declaration.for_type,&declaration.type_params)?;
+   if !declaration.is_inherent(){
+    let trait_export=resolver.type_export(&declaration.trait_name)?;
+    if !trait_export.is_trait{return fail("impl must name a trait");}
+    implementation.trait_name=trait_export.symbol.clone();
+   }
+   let mut scope=resolver.clone();
+   scope.parameters=implementation.type_params.clone();
+   scope.parameters.push("Self".into());
+   implementation.type_bounds=resolver.bounds(&implementation.type_bounds,&scope.parameters)?;
+   implementation.where_clause=resolver.predicates(&implementation.where_clause,&scope.parameters)?;
+   for associated in &mut implementation.associated_types{
+    associated.ty=scope.ty(&associated.ty,&scope.parameters)?;
+   }
+   for method in &mut implementation.methods{
+    for parameter in &mut method.params{parameter.ty=scope.ty(&parameter.ty,&scope.parameters)?;}
+    method.output=method.output.as_ref().map(|ty|scope.ty(ty,&scope.parameters)).transpose()?;
+    method.body=rewrite_function_body(method,&scope)?;
+   }
+   impls.push(implementation);
+  }
+ Ok((traits,impls))
+}
+fn check_inherent_impls<'a>(
+ implementations:impl Iterator<Item=(&'a ImplDecl,&'a Module)>,types:&TypeExports,
+)->Result<()>{
+ // An alias has no ownership of its own. Check the linked nominal target
+ // after alias expansion, using the original module of the implementation.
+ for (implementation,module) in implementations.filter(|(implementation,_)|implementation.is_inherent()){
+  let local=module.program.types.iter().any(|ty|{
+   let (name,_)=declaration_name(ty);
+   types[&module.name][name].symbol==implementation.for_type.name
+  });
+  if !local{return fail("inherent impl must target a struct or enum declared in its module");}
+ }
+ Ok(())
+}
+fn rewrite_actor(actor:&Actor,resolver:&Resolver<'_>)->Result<Actor>{
+ let mut scope=resolver.clone();
+ scope.parameters=actor.type_params.clone();
+ let mut emitted=actor.clone();
+ emitted.name=scope.type_export(&actor.name)?.symbol.clone();
+ emitted.type_bounds=scope.bounds(&actor.type_bounds,&actor.type_params)?;
+ emitted.where_clause=scope.predicates(&actor.where_clause,&actor.type_params)?;
+ for parameter in &mut emitted.params{parameter.ty=scope.ty(&parameter.ty,&actor.type_params)?;}
+ for field in &mut emitted.state{
+  field.ty=scope.ty(&field.ty,&actor.type_params)?;
+  field.initial=rewrite_expr(&field.initial,&scope)?;
+ }
+ for handler in &mut emitted.handlers{
+  for parameter in &mut handler.params{parameter.ty=scope.ty(&parameter.ty,&actor.type_params)?;}
+  handler.output=handler.output.as_ref().map(|ty|scope.ty(ty,&actor.type_params)).transpose()?;
+  handler.body=rewrite_function_body(handler,&scope)?;
+ }
+ for upgrade in &mut emitted.upgrades{upgrade.body=rewrite_body(&upgrade.body,&scope,std::slice::from_ref(&upgrade.old_parameter))?;}
+ Ok(emitted)
+}
+fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExports,allow_async:bool)->Result<(Program,Vec<&'a Module>)>{
+ let mut items=Vec::new();let mut declarations=Vec::new();let mut aliases=Vec::new();let mut traits=Vec::new();let mut impls=Vec::new();
+ let mut impl_modules=Vec::new();let mut spans=HashMap::new();
+ for module in modules{
+  let resolver=Resolver{module,functions,types,allow_async,trusted_types:None,locals:HashSet::new(),parameters:Vec::new()};
+  for declaration in &module.program.types{declarations.push(rewrite_declaration(declaration,&resolver)?);}
+  for alias in &module.program.aliases{aliases.push(rewrite_alias(alias,&resolver)?);}
+  let(t,i)=rewrite_traits(module,&resolver)?;
+  impl_modules.extend(std::iter::repeat_n(module,i.len()));
+  traits.extend(t);impls.extend(i);
+  for item in &module.program.items{
+   if let Item::Actor(actor)=item{
+    items.push(Item::Actor(rewrite_actor(actor,&resolver)?));continue;
+   }
+   let Item::Function(function)=item else{unreachable!()};
+   let mut emitted:Function=function.clone();emitted.type_bounds=resolver.bounds(&function.type_bounds,&function.type_params)?;emitted.where_clause=resolver.predicates(&function.where_clause,&function.type_params)?;
+   emitted.name=functions[&module.name][&function.name].symbol.clone();
+   for parameter in &mut emitted.params{parameter.ty=resolver.ty(&parameter.ty,&function.type_params)?;}
+   emitted.output=function.output.as_ref().map(|ty|resolver.ty(ty,&function.type_params)).transpose()?;
+   emitted.body=rewrite_function_body(function,&resolver)?;
+   if let Some(source)=module.program.spans.get(&function.name){
+    let mut source=source.clone();
+    for (name,_) in &mut source.calls{if let Some(export)=functions[&module.name].get(name){*name=export.symbol.clone();}}
+    spans.insert(emitted.name.clone(),source);
+   }
+   items.push(Item::Function(emitted));
+  }
+ }
+ Ok((Program{module:None,imports:vec![],types:declarations,aliases,items,traits,impls,spans},impl_modules))
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ fn folder()->PathBuf{
+  let stamp=SystemTime::now().duration_since(UNIX_EPOCH)
+   .unwrap().as_nanos();
+  let root=std::env::temp_dir().join(format!(
+   "cel-project-{}-{stamp}",std::process::id()
+  ));
+  fs::create_dir_all(root.join("app")).unwrap();
+  root
+ }
+ fn write(root:&Path,name:&str,source:&str){
+  let target=filename(root,name).unwrap();
+  fs::create_dir_all(target.parent().unwrap()).unwrap();
+  fs::write(target,source).unwrap();
+ }
+ #[test]
+ fn imported_inherent_methods_preserve_the_receivers_nominal_type(){
+  let root=folder();
+  write(&root,"app.model",
+   "module app.model; struct Point<T> { x: T } enum Signal { Ready }
+    type View<T> = Point<T>; type Alias<T> = View<T>; type ReadySignal = Signal;
+    impl<T> Alias<T> { get(self): T -> self.x. }
+    impl ReadySignal { get(self): u64 -> 2. }
+    make(value: u64): Alias<u64> -> Point { x: value }.");
+  write(&root,"app.main",
+   "module app.main; import app.model;
+    main(): u64 -> app.model.make(40).get() + app::model::Signal::Ready.get().");
+  let program=load(&root,"app.main").unwrap();
+  celc_llvm::emit_ir(&program).unwrap();
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn inherent_impl_cannot_use_an_alias_to_extend_a_foreign_type(){
+  let root=folder();
+  write(&root,"app.model","module app.model; struct Point { x: u64 } type View = Point;");
+  write(&root,"app.main",
+   "module app.main; import app.model;
+    struct Point { x: u64 } type Alias = app::model::View;
+    impl Alias { get(self): u64 -> self.x. }
+    main(): u64 -> 42.");
+  let message="inherent impl must target a struct or enum declared in its module";
+  assert_eq!(load(&root,"app.main").unwrap_err().0,message);
+  assert_eq!(load_dynamic(&root,"app.main").unwrap_err().0,message);
+  let foreign=shell::Snapshot::load(&root,&["app.main".into()],&|_|Ok(())).err().unwrap();
+  assert_eq!(foreign.0,message);
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn native_project_entry_rejects_float_after_alias_resolution(){
+  let root=folder();
+  write(&root,"app.types","module app.types; type Real = f64;");
+  write(&root,"app.main","module app.main; import app.types; main() :app::types::Real -> 42.5.");
+  let managed=load_dynamic(&root,"app.main").unwrap();
+  let Item::Function(main)=&managed.items[0] else{panic!("main")};
+  assert_eq!(main.output.as_ref().unwrap().name,"f64");
+  let error=load(&root,"app.main").unwrap_err();
+  assert!(error.0.starts_with("MainFloatReturn:"),"{error:?}");
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_aliases_resolve_their_targets_in_the_declaring_module(){
+  let root=folder();
+  write(&root,"app.types","module app.types; type Id = u64; type Items<T> = Vec<T>;");
+  write(&root,"app.main",
+   "module app.main; import app.types; type Id = bool; type Values = app::types::Items<app::types::Id>;
+    main(): app::types::Id -> values: Values = vec_new(), vec_push(values, 42), values[0].");
+  for program in [load(&root,"app.main"),load_dynamic(&root,"app.main")]{
+   let program=program.unwrap();
+   assert!(program.aliases.is_empty());
+   let Item::Function(main)=&program.items[0]else{panic!("main")};
+   assert_eq!(main.output.as_ref().unwrap().name,"u64");
+  }
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn standalone_lookup_rejects_non_bundled_and_indirect_imports(){
+  let missing=celc_parser::parse("import app.math; main(): i64 -> 0.").unwrap();
+  let error=link_standard_imports(missing).unwrap_err();
+  assert!(error.0.contains("app.math")&&error.0.contains("run-project"),"{error:?}");
+
+  let indirect=celc_parser::parse(r#"
+   import std.decimal;
+   main(): Result<std::bigint::BigInt, String> -> std.bigint.parse("42").
+  "#).unwrap();
+  let error=link_standard_imports(indirect).unwrap_err();
+  assert!(error.0.contains("did not import std.bigint"),"{error:?}");
+ }
+ #[test]
+ fn module_type_declarations_are_linked_with_nominal_names(){
+  for declaration in ["struct Point{x:i64}","enum Choice{Empty,Value(i64)}"]{
+   let root=folder();
+   write(&root,"app.api",&format!("module app.api; {declaration} fn value()->i64{{return 7;}}"));
+   write(&root,"app.main","module app.main;import app.api;fn main()->i64{return value();}");
+   let linked=load(&root,"app.main").unwrap();
+   assert_eq!(linked.types.len(),1);
+   assert!(declaration_name(&linked.types[0]).0.starts_with("__cel_type_"));
+   fs::remove_dir_all(root).unwrap();
+  }
+ }
+ #[test]
+ fn project_links_sequence_and_text_native_abis(){
+  for body in [
+   "fn helper(value:[u64;1])->[u64;1]{return value;} fn main()->i64{return 0;}",
+   "fn helper(value:[u64])->u64{return 0;} fn main()->i64{return 0;}",
+   "fn helper(value:String)->String{return value;} fn main()->i64{return 0;}",
+   "fn main()->i64{values=[1];return values[0];}",
+   "fn main()->i64{value=\"text\";return 0;}",
+  ]{
+   let root=folder();
+   write(&root,"app.main",&format!("module app.main;{body}"));
+   assert!(load(&root,"app.main").is_ok());
+   fs::remove_dir_all(root).unwrap();
+  }
+ }
+ #[test]
+ fn two_module_public_call_links_to_native_llvm_symbol(){
+  let root=folder();
+  write(&root,"app.math",
+   "module app.math; pub fn twice(x:i64)->i64{return x*2;}");
+  write(&root,"app.main",
+   "module app.main; import app.math; fn main()->i64{return twice(21);}");
+  let project=load(&root,"app.main").unwrap();
+  assert_eq!(project.items.len(),2);
+  assert!(project.imports.is_empty());
+  let ir=celc_llvm::emit_ir(&project).unwrap();
+  assert!(ir.contains("define i64 @cel___cel_mod_3_app_4_math__twice"));
+  assert!(ir.contains("call i64 @cel___cel_mod_3_app_4_math__twice"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_void_function_is_a_typed_statement_call(){
+  let root=folder();
+  write(&root,"app.util",
+   "module app.util; pub fn ping(x:i64){copied:i64=x;}");
+  write(&root,"app.main",
+   "module app.main; import app.util; \
+    fn main()->i64{ping(8);return 0;}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define void @cel___cel_mod_3_app_4_util__ping"));
+  assert!(ir.contains("call void @cel___cel_mod_3_app_4_util__ping"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn module_mangling_disambiguates_dotted_and_underscored_paths(){
+  let root=folder();
+  write(&root,"app.math",
+   "module app.math; pub fn f(x:i64)->i64{return x+1;}");
+  write(&root,"app__math",
+   "module app__math; pub fn f(x:i64)->i64{return x+2;}");
+  write(&root,"app.main",
+   "module app.main; import app.math; import app__math; \
+    fn main()->i64{return app.math.f(2)+app__math.f(3);}");
+  let linked=load(&root,"app.main").unwrap();
+  let llvm=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(llvm.contains("@cel___cel_mod_3_app_4_math__f"));
+  assert!(llvm.contains("@cel___cel_mod_9_app__math__f"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_modules_can_pack_and_unpack_owned_values(){
+  let sources=BTreeMap::from([
+   ("helpers".into(),"module helpers. export [roundtrip/1].
+    roundtrip(n:u64): Result<u64,String> -> h:Owned<u64>=own_new(n)?, own_unbox(h).".into()),
+   ("main".into(),"module main. main(): Result<u64,String> -> helpers:roundtrip(42).".into()),
+  ]);
+  load_in_memory_dynamic(&sources,"main").unwrap();
+ }
+ #[test]
+ fn imported_scalar_generic_specializes_into_a_real_native_symbol(){
+  let root=folder();
+  write(&root,"app.util",
+   "module app.util; pub fn id<T>(x:T)->T{return x;}");
+  write(&root,"app.main",
+   "module app.main; import app.util; fn main()->i64{return id(21);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains(
+   "define i64 @cel___cel_mono___cel_mod_3_app_4_util__id__i64"
+  ));
+  assert!(ir.contains(
+   "call i64 @cel___cel_mono___cel_mod_3_app_4_util__id__i64"
+  ));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_default_adapters_link_in_declaration_scope(){
+  let root=folder();
+  write(&root,"app.util","module app.util; fn seed()->i64{7} pub fn add(x:i64,y:i64=seed())->i64{x+y}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return add(35);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("add__cel_default_param_1"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_named_defaults_preserve_typed_generic_context(){
+  let root=folder();
+  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return app.util.choose(x=>42);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("choose__cel_default_arity_1"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn imported_generic_default_adapters_specialize(){
+  let root=folder();
+  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
+  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return choose(42);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("choose__cel_default_arity_1"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn circular_import_private_symbol_and_ambiguous_import_fail(){
+  let root=folder();
+  write(&root,"app.a","module app.a; import app.b; pub fn a()->i64{return 1;}");
+  write(&root,"app.b","module app.b; import app.a; pub fn b()->i64{return 2;}");
+  assert!(load(&root,"app.a").is_err());
+  // Functions are public by default now: a plain definition is
+  // importable, so only circular and ambiguous imports stay fatal.
+  write(&root,"app.b","module app.b; fn secret()->i64{return 2;}");
+  write(&root,"app.a","module app.a; import app.b; fn main()->i64{return secret();}");
+  assert!(load(&root,"app.a").is_ok());
+  write(&root,"app.b","module app.b; pub fn same()->i64{return 2;}");
+  write(&root,"app.c","module app.c; pub fn same()->i64{return 3;}");
+  write(&root,"app.a",
+   "module app.a; import app.b; import app.c; fn main()->i64{return same();}");
+  assert!(load(&root,"app.a").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn tagged_constructors_are_not_resolved_as_imported_functions(){
+  let root=folder();
+  write(&root,"app.main",
+   "module app.main; fn main()->Option<i64>{return Some(7);}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("insertvalue { i8, i64 }"));
+  write(&root,"app.main",
+   "module app.main; fn Some(v:i64)->Option<i64>{return None();} \
+    fn main()->Option<i64>{return Some(7);}");
+  assert!(load(&root,"app.main").is_err(),
+   "reserved constructors cannot be shadowed by project exports");
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn static_imported_tagged_function_uses_aggregate_llvm_abi(){
+  let root=folder();
+  write(&root,"app.api",
+   "module app.api; \
+    pub fn read()->Result<i64,bool>{return Ok(7);} \
+    pub fn relay(value:Result<i64,bool>)->Result<i64,bool>{return value;}");
+  write(&root,"app.main",
+   "module app.main; import app.api; \
+    fn main()->Result<i64,bool>{ \
+      incoming:Result<i64,bool>=read(); \
+      saved:Result<i64,bool>=relay(incoming); \
+      n:i64=saved?;return Ok(n+2);}");
+  let project=load(&root,"app.main").unwrap();
+  let llvm=celc_llvm::emit_ir(&project).unwrap();
+  assert!(llvm.contains(
+   "define { i8, i64 } @cel___cel_mod_3_app_3_api__relay({ i8, i64 } %r0)"
+  ));
+  assert!(llvm.contains(
+   "call { i8, i64 } @cel___cel_mod_3_app_3_api__relay({ i8, i64 } %r"
+  ));
+  assert!(llvm.contains("extractvalue { i8, i64 }"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn tagged_project_supports_mixed_scalar_return_signatures(){
+  let root=folder();
+  write(&root,"app.api",
+   "module app.api; pub fn twice(x:i64)->i64{return x+x;}");
+  write(&root,"app.main",
+   "module app.main; import app.api; \
+    fn get()->Result<i64,bool>{return Ok(twice(21));} \
+    fn main()->Result<i64,bool>{n:i64=get()?;return Ok(twice(n));}");
+  let linked=load(&root,"app.main").unwrap();
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define i64 @cel___cel_mod_3_app_3_api__twice(i64 %r0)"));
+  assert!(ir.contains("call i64 @cel___cel_mod_3_app_3_api__twice"));
+  assert!(ir.contains("define { i8, i64 } @cel_main()"));
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn entry_must_be_a_concrete_parameterless_native_main(){
+  let root=folder();
+  write(&root,"app.main","module app.main; fn helper()->i64{return 5;}");
+  assert!(load(&root,"app.main").is_err());
+  write(&root,"app.main",
+   "module app.main; async fn main()->i64{return 0;}");
+  assert!(load(&root,"app.main").is_err());
+  write(&root,"app.main",
+   "module app.main; fn main<T>(a:T)->T{return a;}");
+  assert!(load(&root,"app.main").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn path_module_mismatch_and_implicit_dependencies_fail(){
+  let root=folder();
+  write(&root,"app.main","module app.other; fn main()->i64{return 0;}");
+  assert!(load(&root,"app.main").is_err());
+  write(&root,"app.main","module app.main; fn main()->i64{return app.other.run();}");
+  assert!(load(&root,"app.main").is_err());
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]
+ fn flat_erlang_style_modules_colon_calls_and_exports_work(){
+  let root=folder();
+  let math_dir=root.join("sub").join("math");
+  fs::create_dir_all(&math_dir).unwrap();
+  fs::write(math_dir.join("math.cer"), r#"
+export [twice/1, Point].
+struct Point { x: i64, y: i64 }
+twice(n: i64): i64 -> helper(n) + n.
+helper(n: i64): i64 -> n.
+"#).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 ->
+    p: math::Point = math::Point { x: 10, y: 11 },
+    math:twice(p.x + p.y).
+"#).unwrap();
+  let linked=load(&root,"main").expect("flat module without import should link");
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("call i64 @cel___cel_mod_4_math__twice"));
+
+  // Calling an unexported function must fail closed.
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> math:helper(21).
+"#).unwrap();
+  let err=load(&root,"main").expect_err("private function call must fail");
+  assert!(err.0.contains("private function math.helper"), "unexpected error: {}", err.0);
+
+  // Cross-module exported macro `?common:ADD(a, b)` and `?common:BASE` work,
+  // while unexported `?common:SECRET` is rejected.
+  fs::write(root.join("common.cer"), r#"
+module common.
+export [?BASE, ?ADD/2].
+-define(BASE, 10).
+-define(ADD(A, B), (A) + (B)).
+-define(SECRET, 999).
+"#).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> ?common:ADD(?common:BASE, 32).
+"#).unwrap();
+  let linked=load(&root,"main").expect("exported cross-module macro should expand");
+  let ir=celc_llvm::emit_ir(&linked).unwrap();
+  assert!(ir.contains("define i64 @cel_main()"));
+
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> ?common:SECRET.
+"#).unwrap();
+  let err=load(&root,"main").expect_err("unexported remote macro must fail");
+  assert!(err.0.contains("undefined macro ?common:SECRET"), "unexpected error: {}", err.0);
+
+  // Built-in `std_term` dynamic Term/Any module works without explicit `import`.
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): Result<i64, String> ->
+    cfg = std_term:empty_map(),
+    cfg = std_term:put(cfg, 'port', std_term:int(8080))?,
+    cfg = std_term:put(cfg, 'host', std_term:str("localhost"))?,
+    cfg = std_term:put(cfg, 'debug', std_term:bool(true))?,
+    port_opt = std_term:get(cfg, 'port')?,
+    case port_opt of
+        Some(t) ->
+            case std_term:as_int(t) of
+                Some(p) -> Ok(p);
+                None -> Err("not int")
+            end;
+        None -> Err("missing port")
+    end.
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("std_term project should link cleanly");
+  assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
+  fs::remove_dir_all(root).unwrap();
+ }
+
+ #[test]
+ fn std_math_all_integer_widths_and_f32_abs_link_cleanly(){
+  let root=std::env::temp_dir().join(format!("cel_std_math_{}",std::process::id()));
+  let _=fs::remove_dir_all(&root);
+  fs::create_dir_all(&root).unwrap();
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): bool ->
+    a_i8: i8 = std_math:abs(-5),
+    g_i8: i8 = std_math:gcd(-12, 8),
+    l_i8: i8 = std_math:lcm(4, 6),
+    a_i16: i16 = std_math:abs(-5),
+    g_i16: i16 = std_math:gcd(-12, 8),
+    l_i16: i16 = std_math:lcm(4, 6),
+    a_i32: i32 = std_math:abs(-5),
+    g_i32: i32 = std_math:gcd(-12, 8),
+    l_i32: i32 = std_math:lcm(4, 6),
+    a_i64: i64 = std_math:abs(-5),
+    g_i64: i64 = std_math:gcd(-12, 8),
+    l_i64: i64 = std_math:lcm(4, 6),
+    a_i128: i128 = std_math:abs(-5),
+    g_i128: i128 = std_math:gcd(-12, 8),
+    l_i128: i128 = std_math:lcm(4, 6),
+    a_u8: u8 = std_math:abs(5),
+    g_u8: u8 = std_math:gcd(12, 8),
+    l_u8: u8 = std_math:lcm(4, 6),
+    a_u16: u16 = std_math:abs(5),
+    g_u16: u16 = std_math:gcd(12, 8),
+    l_u16: u16 = std_math:lcm(4, 6),
+    a_u32: u32 = std_math:abs(5),
+    g_u32: u32 = std_math:gcd(12, 8),
+    l_u32: u32 = std_math:lcm(4, 6),
+    a_u64: u64 = std_math:abs(5),
+    g_u64: u64 = std_math:gcd(12, 8),
+    l_u64: u64 = std_math:lcm(4, 6),
+    a_u128: u128 = std_math:abs(5),
+    g_u128: u128 = std_math:gcd(12, 8),
+    l_u128: u128 = std_math:lcm(4, 6),
+    f32_ok = std_math:abs_f32(-3.5) == 3.5,
+    f64_ok = std_math:abs_f64(-3.5) == 3.5,
+    (a_i8 == 5) andalso (g_i8 == 4) andalso (l_i8 == 12)
+    andalso (a_i16 == 5) andalso (g_i16 == 4) andalso (l_i16 == 12)
+    andalso (a_i32 == 5) andalso (g_i32 == 4) andalso (l_i32 == 12)
+    andalso (a_i64 == 5) andalso (g_i64 == 4) andalso (l_i64 == 12)
+    andalso (a_i128 == 5) andalso (g_i128 == 4) andalso (l_i128 == 12)
+    andalso (a_u8 == 5) andalso (g_u8 == 4) andalso (l_u8 == 12)
+    andalso (a_u16 == 5) andalso (g_u16 == 4) andalso (l_u16 == 12)
+    andalso (a_u32 == 5) andalso (g_u32 == 4) andalso (l_u32 == 12)
+    andalso (a_u64 == 5) andalso (g_u64 == 4) andalso (l_u64 == 12)
+    andalso (a_u128 == 5) andalso (g_u128 == 4) andalso (l_u128 == 12)
+    andalso f32_ok andalso f64_ok.
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("std_math all widths should link and typecheck");
+  assert!(linked.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == "main")));
+  fs::remove_dir_all(root).unwrap();
+ }
+
+ #[test]
+ fn canonical_aliases_deduplicate_and_tree_shaking_prunes_unused_imports(){
+  let root=std::env::temp_dir().join(format!("cel_alias_dedup_treeshake_{}",std::process::id()));
+  let _=fs::remove_dir_all(&root);
+  fs::create_dir_all(&root).unwrap();
+  fs::write(root.join("a.cer"),r#"
+module a.
+export [run/0].
+
+run(): Vec<i64> ->
+    lists:reverse([1, 2, 3]).
+"#).unwrap();
+  fs::write(root.join("main.cer"),r#"
+module main.
+export [main/0].
+
+main(): Vec<i64> ->
+    std_lists:reverse(a:run()).
+"#).unwrap();
+  let linked=load_dynamic(&root,"main").expect("alias dedup + tree shaking should link");
+  let fn_names: Vec<&str> = linked.items.iter().filter_map(|item| match item {
+   Item::Function(f) => Some(f.name.as_str()),
+   _ => None,
+  }).collect();
+  let reverse_defs = fn_names.iter().filter(|n| n.ends_with("__reverse")).count();
+  assert_eq!(reverse_defs, 1, "lists and std_lists should canonicalize to one module; got: {:?}", fn_names);
+  assert!(fn_names.len() <= 5, "unused std_lists functions should be tree-shaken; got {} functions: {:?}", fn_names.len(), fn_names);
+  fs::remove_dir_all(root).unwrap();
+ }
+}
+
+#[cfg(test)]
+mod linked_record_default_review_tests{
+ use super::*;
+ #[test]
+ fn record_defaults_and_update_use_declaring_module(){
+  let modules=BTreeMap::from([
+   ("app.model".to_owned(),"module app.model; struct C { x: u64 = 7, y: u64 }".to_owned()),
+   ("app.main".to_owned(),"module app.main; import app.model; main(): u64 -> c = app::model::C { y: 3 }, d = app::model::C { y: 5, ..c }, d.x + d.y.".to_owned()),
+  ]);
+  let program=load_in_memory_native(&modules,"app.main").unwrap();
+  celc_llvm::emit_ir(&program).unwrap();
+ }
+}

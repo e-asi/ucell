@@ -12,7 +12,7 @@ Push-Location (Join-Path $PSScriptRoot '../..')
 $originalTmp, $originalTemp = $env:TMP, $env:TEMP
 try {
     $env:TMP = $env:TEMP = (New-Item -ItemType Directory target/tmp -Force).FullName
-    cargo build --locked --release --target-dir target -p ucell-eval --example managed_table_crud
+    cargo build --locked --release --target-dir target -p cel-eval --example managed_table_crud
     if ($LASTEXITCODE) { throw 'Release build failed' }
     $executables = @{ current = (Resolve-Path target/release/examples/managed_table_crud.exe).Path }
     if ($BaselineExe) { $executables.before = (Resolve-Path -LiteralPath $BaselineExe).Path }

@@ -44,7 +44,7 @@ fn main() -> Result<u64, String> {
     tags = std_bag_table:new(64, 8192)?;
     assert(std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?) ;
     assert(not std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?) ;
-    assert(std_bag_table:insert(tags, <<"post:1">>, <<"ucell">>)?) ;
+    assert(std_bag_table:insert(tags, <<"post:1">>, <<"cel">>)?) ;
 
     events = std_duplicate_bag_table:new(64, 8192)?;
     assert(std_duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?) ;

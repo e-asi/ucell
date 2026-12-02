@@ -4,7 +4,7 @@
 
 `std::text`、`std::binary::hex_*`、`std::json` 的全部 21 个纯函数已接入 LLVM AOT。普通函数、泛型具体实例、Vec/Map/Json、Option/Result 沿用现有类型检查和 LLVM 所有权计划；`build`、`run-native` 和 `build-project` 按需链接原生值库。源码函数仍生成 LLVM 机器码，值原语在静态链接的 Rust 库内执行，不解释 MIR。
 
-私有入口 `ucell_value_codec_v1(operation,argc,input_pointers,output_pointer)` 只接收编译器创建的、同一进程内已知类型的内存；操作号按当前 `value_builtins::NAMES` 顺序定义。它不是对任意外部指针安全的接口，编译器和库必须配套，布局/操作表改变时应更新 ABI 版本。它不作为网络协议或稳定跨 CodeImage ABI。
+私有入口 `cel_value_codec_v1(operation,argc,input_pointers,output_pointer)` 只接收编译器创建的、同一进程内已知类型的内存；操作号按当前 `value_builtins::NAMES` 顺序定义。它不是对任意外部指针安全的接口，编译器和库必须配套，布局/操作表改变时应更新 ABI 版本。它不作为网络协议或稳定跨 CodeImage ABI。
 
 每个参数按精确 ValueShape 放在函数入口分配的 scratch 中，循环复用；bool 转为规范字节。输入只读，返回值独立分配。原生缓冲与 LLVM 共用 C malloc/free 及 refcount/length/capacity 三个 u64 的 24 字节头；返回值由现有 LLVM 深释放规则接管，编码失败时事务回收未发布分配。Windows 链接显式选择 MSVC DLL CRT。
 
@@ -14,7 +14,7 @@
 
 ## 受管多文件 Actor
 
-`ucell run-project ROOT ENTRY --allow-io` 现可链接函数、类型与 Actor，由入口 async main 启动完整服务。Actor 和普通名义类型使用包含模块路径的独立符号，Handler ID、字段 ID、state_version 与升级声明保持。改写范围包括 Actor 参数、状态、初值、Handler/升级体、ActorRef 等类型、消息选择器以及 spawn/stop 等操作的类型实参。
+`cel run-project ROOT ENTRY --allow-io` 现可链接函数、类型与 Actor，由入口 async main 启动完整服务。Actor 和普通名义类型使用包含模块路径的独立符号，Handler ID、字段 ID、state_version 与升级声明保持。改写范围包括 Actor 参数、状态、初值、Handler/升级体、ActorRef 等类型、消息选择器以及 spawn/stop 等操作的类型实参。
 
 Actor 源码默认导出；本模块优先，只允许直接导入访问，短名歧义要求限定。支持 `module::Actor::Handler(...)` 和 `ActorRef<module::Actor>`；不把普通局部值错误当作 Actor 类型重写。路径限制、64 模块/每文件 1 MiB、导入 DAG、重复名、保留名和类型身份检查沿用；标准纯函数不能被模块导出静默覆盖。
 

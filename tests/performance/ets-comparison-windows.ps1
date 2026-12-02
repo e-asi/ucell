@@ -47,12 +47,12 @@ function Invoke-Ets($mode, $kind, $count, $workers) {
     }
 }
 
-function Invoke-UCell($mode, $kind, $count, $workers) {
+function Invoke-cel($mode, $kind, $count, $workers) {
     $memory = [ordered]@{}
     switch ($mode) {
         native {
             $lines = @(& "$examples/table_scale.exe" $kind --count $count --actors $workers | ConvertFrom-Json)
-            if ($LASTEXITCODE -or $lines[-1].phase -ne 'Drop') { throw "UCell native $kind failed" }
+            if ($LASTEXITCODE -or $lines[-1].phase -ne 'Drop') { throw "cel native $kind failed" }
             $memory.base = $lines[0].baseline_rss
             $memory.full = $lines[1].rss
             $stages = $lines[1..5]
@@ -60,24 +60,24 @@ function Invoke-UCell($mode, $kind, $count, $workers) {
         managed {
             if ($kind -eq 'cache-plain') { $kind = 'cache' }
             $stages = @(& "$examples/managed_table_crud.exe" $kind --count $count --actors $workers | ConvertFrom-Json)
-            if ($LASTEXITCODE) { throw "UCell managed $kind failed" }
+            if ($LASTEXITCODE) { throw "cel managed $kind failed" }
             $memory.base = $stages[0].baseline_rss
             $memory.full = $stages[0].rss
         }
         batch {
             $line = & "$examples/managed_table_scale.exe" --count $count | ConvertFrom-Json
-            if ($LASTEXITCODE -or $line.rows -ne $count) { throw 'UCell batch failed' }
+            if ($LASTEXITCODE -or $line.rows -ne $count) { throw 'cel batch failed' }
             $memory.base = $line.baseline_rss
             $memory.full = $line.full_rss
             $stages = @(@{phase='Insert'; mops=$count / $line.put_seconds / 1e6})
         }
         hot {
             $stages = @(& "$examples/ets_table_bench.exe" --hot-bag $count --json | ConvertFrom-Json)
-            if ($LASTEXITCODE) { throw 'UCell hot bag failed' }
+            if ($LASTEXITCODE) { throw 'cel hot bag failed' }
         }
         ops {
             $stages = @(& "$examples/ets_table_bench.exe" --paired-ops $count | ConvertFrom-Json)
-            if ($LASTEXITCODE) { throw 'UCell ETS operation checks failed' }
+            if ($LASTEXITCODE) { throw 'cel ETS operation checks failed' }
         }
     }
     return @{stages=$stages; memory=$memory}
@@ -85,10 +85,10 @@ function Invoke-UCell($mode, $kind, $count, $workers) {
 
 function Measure-Case($mode, $kind, $count, $workers, $trial, $order) {
     $paired = $withEts -and $kind -notin 'cache','zset'
-    $runtimes = if (!$paired) { 'ucell' } elseif ($order % 2) { 'erlang','ucell' } else { 'ucell','erlang' }
+    $runtimes = if (!$paired) { 'cel' } elseif ($order % 2) { 'erlang','cel' } else { 'cel','erlang' }
     foreach ($runtime in $runtimes) {
-        $data = if ($runtime -eq 'ucell') {
-            Invoke-UCell $mode $kind $count $workers
+        $data = if ($runtime -eq 'cel') {
+            Invoke-cel $mode $kind $count $workers
         } else {
             $etsKind = if ($kind -eq 'cache-plain') { 'set' } else { $kind }
             Invoke-Ets $mode $etsKind $count $workers
@@ -143,15 +143,15 @@ try {
     } elseif ($ActorSetOnly) {
         throw '-ActorSetOnly requires Erlang/OTP 27+ with erl and erlc for the ETS comparison.'
     } else {
-        Write-Host 'Erlang/OTP 27+ with erl and erlc is required for ETS samples. Running UCell workloads only.'
+        Write-Host 'Erlang/OTP 27+ with erl and erlc is required for ETS samples. Running cel workloads only.'
     }
     $extraExamples = @(
         if (!$ActorSetOnly) { '--example','table_scale' }
         if (!$ActorSetOnly -and !$OrderedAndActorSet) {
-            '-p','ucell-table','--example','managed_table_scale','--example','ets_table_bench','--example','redis_table_bench'
+            '-p','cel-table','--example','managed_table_scale','--example','ets_table_bench','--example','redis_table_bench'
         }
     )
-    cargo build --locked --release --target-dir $target -p ucell-eval --example managed_table_crud @extraExamples
+    cargo build --locked --release --target-dir $target -p cel-eval --example managed_table_crud @extraExamples
     if ($LASTEXITCODE) { throw 'Cargo build failed' }
     [ordered]@{utc=[datetime]::UtcNow.ToString('o'); erlang=$version; rust=(rustc -V); os=[Environment]::OSVersion.VersionString;
         cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim();
@@ -184,7 +184,7 @@ try {
         Measure-Case hot bag $HotCount 1 $trial ($order++)
         Measure-Case ops set $ManagedCount 1 $trial ($order++)
         & "$examples/redis_table_bench.exe" > "$run/redis-standalone-$trial.txt"
-        if ($LASTEXITCODE) { throw 'UCell Redis microbenchmark failed' }
+        if ($LASTEXITCODE) { throw 'cel Redis microbenchmark failed' }
     }
     $samples = @(Get-Content -LiteralPath $raw | ForEach-Object { $_ | ConvertFrom-Json })
     $summary = foreach ($group in ($samples | Group-Object mode,table,rows,actors)) {
@@ -199,12 +199,12 @@ try {
                     default {'set'}
                 }
             }
-            foreach ($runtime in 'ucell','erlang') {
+            foreach ($runtime in 'cel','erlang') {
                 $runs = @($group.Group | Where-Object runtime -eq $runtime)
                 $row["${runtime}_mops"] = Median @($runs | ForEach-Object { ($_.stages | Where-Object phase -eq $phase).mops })
                 $row["${runtime}_full_delta_mib"] = Median @($runs | Where-Object {$_.memory.full} | ForEach-Object { ($_.memory.full-$_.memory.base)/1MB })
             }
-            $row.ratio_ucell_to_ets = if ($row.erlang_mops) { $row.ucell_mops / $row.erlang_mops }
+            $row.ratio_cel_to_ets = if ($row.erlang_mops) { $row.cel_mops / $row.erlang_mops }
             [pscustomobject]$row
         }
     }
@@ -212,11 +212,11 @@ try {
     Write-Output $run
     if ($RequireFaster) {
         $misses = @($summary | Where-Object {
-            $_.phase -in 'Insert','Read','Update' -and $_.ratio_ucell_to_ets -le 1
+            $_.phase -in 'Insert','Read','Update' -and $_.ratio_cel_to_ets -le 1
         })
         if ($misses.Count) {
             $details = ($misses | ForEach-Object {
-                '{0} actor(s) {1} {2:P1} of ETS' -f $_.actors,$_.phase,$_.ratio_ucell_to_ets
+                '{0} actor(s) {1} {2:P1} of ETS' -f $_.actors,$_.phase,$_.ratio_cel_to_ets
             }) -join ', '
             throw "Managed Set throughput target missed ($details). Results: $run/comparison.csv"
         }

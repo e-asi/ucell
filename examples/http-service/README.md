@@ -4,9 +4,9 @@
 
 从解压的 Windows x64 候选包启动时，使用[候选包部署说明](../../docs/release/Windows候选包.md)。
 
-    cargo build -p ucell -p ucellc --locked --offline
-    target/debug/ucell.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000
-    target/debug/ucell.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --native-segments target/http-native
+    cargo build -p cel -p celc --locked --offline
+    target/debug/cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000
+    target/debug/cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --native-segments target/http-native
 
 可在末尾加 -- target/my-service.conf 指定配置；默认读取本目录 service.conf。CLI 输出仍是执行结果中的捕获输出，就绪以 /health 确认。
 
@@ -26,19 +26,19 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
 
 沿用已有的 source bundle 和发布参数，没有新增 HTTP 管理接口。替换包目录包含：
 
-    ucell.toml                  name/version 清单
+    cel.toml                  name/version 清单
     metadata/spawn-entries.txt  签名源条目描述
     src/main.cer                本服务完整的新版本源码
 
 条目描述内容：
 
-    UCELL-SOURCE-SPAWN-1
+    CEL-SOURCE-SPAWN-1
     http|src/main.cer|Server|1|Run|io|-
 
 使用部署者自己的密钥与递增 counter 签名，再启动监听该包的服务：
 
-    ucell bundle sign PATH_TO_PACKAGE ucell-source-v1 E:/keys/publisher.seed publisher 2 E:/releases/http-next.arb
-    ucell run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --upgrade-bundle E:/releases/http-next.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry http --upgrade-min-counter 2
+    cel bundle sign PATH_TO_PACKAGE cel-source-v1 E:/keys/publisher.seed publisher 2 E:/releases/http-next.arb
+    cel run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --upgrade-bundle E:/releases/http-next.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry http --upgrade-min-counter 2
 
 追加 --native-segments target/http-native 即使用 LLVM 原生执行与在线更新。原有配置参数仍放在命令末尾的 -- 之后。发布包可在启动后放入；先写完整临时包，再替换监听路径。内容改变时尝试一次，验签、兼容性或编译失败保留当前服务，不对同一失败内容反复编译。单文件 run --service 支持此监听；run-project 暂不接该监听。初始化与启动配置不会重新执行。
 
@@ -129,13 +129,13 @@ server.tls=true 时使用 server.cert/server.key 指定的 PEM 文件，句柄�
 
 ```powershell
 # 发现进程
-target/debug/ucell-noded.exe --listen 127.0.0.1:45369
+target/debug/cel-noded.exe --listen 127.0.0.1:45369
 
 # Records 后端；main.cer 的 main 不会在 serve-node 中执行
-target/debug/ucell.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env UCELL_NODE_COOKIE --native-segments target/http-records-native
+target/debug/cel.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env CEL_NODE_COOKIE --native-segments target/http-records-native
 
 # HTTP 前端；target/http-remote.conf 使用下述配置
-target/debug/ucell.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --node alpha@127.0.0.1 --connect beta@127.0.0.1 --cookie-env UCELL_NODE_COOKIE --native-segments target/http-front-native -- target/http-remote.conf
+target/debug/cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --node alpha@127.0.0.1 --connect beta@127.0.0.1 --cookie-env CEL_NODE_COOKIE --native-segments target/http-front-native -- target/http-remote.conf
 ```
 
 前端配置：
@@ -168,7 +168,7 @@ Shared、Fn/闭包、ActorRef/Ref 等本地能力（包括嵌套值与 Heap 隐�
 有限功能检查（动态回环端口，公开固定测试 cookie/签名密钥，只用于检查）：
 
 ```powershell
-cargo build -p ucell -p ucell-noded --locked --offline
+cargo build -p cel -p cel-noded --locked --offline
 node examples/http-service/node-check.cjs
 node examples/http-service/node-check.cjs --managed
 ```
@@ -177,18 +177,18 @@ node examples/http-service/node-check.cjs --managed
 
 ## 部署与节点排错闭环（F5）
 
-本节沿用上面的回环配置和三个进程：发现进程、Records 后端、HTTP 前端。两端由部署者配置同一个 UCELL_NODE_COOKIE 环境变量，不把值写入参数或服务配置。先启动发现，再启动后端与前端；后端可能等待前端握手，成功登记不等于服务已就绪。
+本节沿用上面的回环配置和三个进程：发现进程、Records 后端、HTTP 前端。两端由部署者配置同一个 CEL_NODE_COOKIE 环境变量，不把值写入参数或服务配置。先启动发现，再启动后端与前端；后端可能等待前端握手，成功登记不等于服务已就绪。
 
 先静态检查后端，再启动。--check 会报告所选 Actor 的 contract.actorType / schemaVersion / directory；不读取 cookie、不监听、不启动标准输入线程或信号回调，也不生成原生产物：
 
 ```powershell
-target/debug/ucell.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env UCELL_NODE_COOKIE --service-status-ms 1000 --control-stdin --grace-ms 3000 --native-segments target/http-records-native --check
+target/debug/cel.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env CEL_NODE_COOKIE --service-status-ms 1000 --control-stdin --grace-ms 3000 --native-segments target/http-records-native --check
 
 # 后端：同一命令移除 --check
-target/debug/ucell.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env UCELL_NODE_COOKIE --service-status-ms 1000 --control-stdin --grace-ms 3000 --native-segments target/http-records-native
+target/debug/cel.exe serve-node examples/http-service/main.cer --actor Records --export records --export-handler Handle --node beta@127.0.0.1 --accept alpha@127.0.0.1 --cookie-env CEL_NODE_COOKIE --service-status-ms 1000 --control-stdin --grace-ms 3000 --native-segments target/http-records-native
 
 # 前端：配置文件内容见上一节
-target/debug/ucell.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --node alpha@127.0.0.1 --connect beta@127.0.0.1 --cookie-env UCELL_NODE_COOKIE --service-status-ms 1000 --native-segments target/http-front-native -- target/http-remote.conf
+target/debug/cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --node alpha@127.0.0.1 --connect beta@127.0.0.1 --cookie-env CEL_NODE_COOKIE --service-status-ms 1000 --native-segments target/http-front-native -- target/http-remote.conf
 ```
 
 后端 stdout 的 ready 表示握手、导出与 Actor 附着完成；前端仍以 GET /health 的 200 为就绪条件。stderr 的 service_started 只表示 VM/入口已提交。静态 checked 不执行服务配置读取或业务初始化。
@@ -198,8 +198,8 @@ target/debug/ucell.exe run examples/http-service/main.cer --allow-io --service -
 发现记录可以用已有命令独立确认：
 
 ```powershell
-target/debug/ucell.exe node names 127.0.0.1:45369
-target/debug/ucell.exe node lookup 127.0.0.1:45369 beta@127.0.0.1
+target/debug/cel.exe node names 127.0.0.1:45369
+target/debug/cel.exe node lookup 127.0.0.1:45369 beta@127.0.0.1
 ```
 
 启用 --control-stdin 的后端终端可输入 :info，stdout 返回一份 service_status 和 node_status；它只读状态，不执行 CER。:info 在宿主下一次处理控制队列时响应；查看长请求中的实时状态应启用周期诊断。输入 :stop（或 :quit）会直接通知共享停机上下文，忙请求也能看到；同名命令也可由管理该进程的父程序写入 stdin。该通道默认关闭，最多排队 16 条命令，溢出报告 control_commands_lost；未知命令不回显原文。过长/非法 UTF-8 输入会停用控制读取，EOF 只结束读取，不退出服务。
@@ -237,19 +237,19 @@ node examples/http-service/deployment-check.cjs --native
 先构建宿主，然后执行固定服务的完整组合（不是性能基准）：
 
 ```powershell
-cargo build -p ucell -p ucell-noded --locked --offline
+cargo build -p cel -p cel-noded --locked --offline
 node examples/http-service/acceptance-check.cjs target/f6-service-debug
-cargo build -p ucell -p ucell-noded --release --locked --offline
-$env:UCELL_TEST_BINARY=(Resolve-Path target/release/ucell.exe).Path
-$env:UCELL_TEST_NODED=(Resolve-Path target/release/ucell-noded.exe).Path
+cargo build -p cel -p cel-noded --release --locked --offline
+$env:CEL_TEST_BINARY=(Resolve-Path target/release/cel.exe).Path
+$env:CEL_TEST_NODED=(Resolve-Path target/release/cel-noded.exe).Path
 node examples/http-service/acceptance-check.cjs target/f6-service-release
 ```
 
 脚本串行运行 15 组场景，包括 TCP/TLS、空闲后接入、日志/失败定位、连续 4 次签名更新、双节点重连/契约切换、发现恢复和停机。每组保存 stdout/stderr，汇总保留退出码和耗时；失败不会省略后续场景。原生段仍使用现有构建器的运行库配置，release 宿主不意味着所有生成段都使用独立 release ABI。
 
-resource-check.cjs 在同一服务的 Records 中注入每请求临时 Shared<String>，默认有节奏地运行 60 秒，检查空闲 Actor/Ref/socket/Shared 计数和有界到期索引，停机后根和到期索引释放并能重新绑定端口。可用 UCELL_RESOURCE_SECONDS=10..3600 调整时长。这里的 shared.roots 是包含空租约的观测数量，活跃服务不要求为零；业务临时单元回收后 shared.live=0，服务完全停止后两者为零。该检查不证明 OS 私有堆无增长，也不替代小时/天级浸泡或跨机器测试。
+resource-check.cjs 在同一服务的 Records 中注入每请求临时 Shared<String>，默认有节奏地运行 60 秒，检查空闲 Actor/Ref/socket/Shared 计数和有界到期索引，停机后根和到期索引释放并能重新绑定端口。可用 CEL_RESOURCE_SECONDS=10..3600 调整时长。这里的 shared.roots 是包含空租约的观测数量，活跃服务不要求为零；业务临时单元回收后 shared.live=0，服务完全停止后两者为零。该检查不证明 OS 私有堆无增长，也不替代小时/天级浸泡或跨机器测试。
 
-所有脚本支持 UCELL_TEST_BINARY / UCELL_TEST_NODED 覆盖宿主路径，未设置时保持 target/debug 默认值。单独复现连续更新可运行 online-update-check.cjs --native --status --events --revisions 4。工作区回归和严格 Clippy 仍须单独运行并记录；服务矩阵通过不代表整个发布门禁通过。
+所有脚本支持 CEL_TEST_BINARY / CEL_TEST_NODED 覆盖宿主路径，未设置时保持 target/debug 默认值。单独复现连续更新可运行 online-update-check.cjs --native --status --events --revisions 4。工作区回归和严格 Clippy 仍须单独运行并记录；服务矩阵通过不代表整个发布门禁通过。
 
 
 ## Windows 长驻资源与连续更新
@@ -257,8 +257,8 @@ resource-check.cjs 在同一服务的 Records 中注入每请求临时 Shared<St
 soak-check.cjs 使用同一 HTTP 服务的验收夹具：一个保存在 Records 状态中的 Shared<String> 跨升级存活，每请求创建临时 Shared，并穿插坏 JSON、半包断连、断言失败和请求超时。请求有固定间隔，不测吞吐。服务状态和 Windows 进程采样分别保存，避免把活跃业务数据或观测程序自身内存当作服务占用。
 
 ```powershell
-cargo build -p ucell -p ucell-noded --release --locked --offline
-$env:UCELL_TEST_BINARY=(Resolve-Path target/release/ucell.exe).Path
+cargo build -p cel -p cel-noded --release --locked --offline
+$env:CEL_TEST_BINARY=(Resolve-Path target/release/cel.exe).Path
 node examples/http-service/soak-check.cjs --seconds 1800 --warmup-seconds 120 --sample-seconds 30 --updates 8
 node examples/http-service/soak-check.cjs --native --seconds 1800 --warmup-seconds 120 --sample-seconds 30 --updates 8
 ```
@@ -276,23 +276,23 @@ node examples/http-service/soak-check.cjs --native --seconds 3600 --warmup-secon
 node examples/http-service/soak-check.cjs --native --seconds 3600 --warmup-seconds 120 --sample-seconds 30 --updates 16 --stable-schema --prime-watch --observe-memory
 ```
 
-两组使用相同 UCELL_TEST_BINARY。--stable-schema 从初始版本就加入迁移字段，使两组初始源码及状态布局相同；--prime-watch 让零更新组也持续读取同样大小的签名包。--observe-memory 保留超界样本直至结束，但不改变阈值：有内存违规时 summary.ok=false，脚本仍以非零退出；functionalOk 只表示业务、更新和清理检查完成。硬内存上限、句柄、线程和资源身份异常仍立即失败。时长从服务就绪后开始，原生编译准备时间另计。
+两组使用相同 CEL_TEST_BINARY。--stable-schema 从初始版本就加入迁移字段，使两组初始源码及状态布局相同；--prime-watch 让零更新组也持续读取同样大小的签名包。--observe-memory 保留超界样本直至结束，但不改变阈值：有内存违规时 summary.ok=false，脚本仍以非零退出；functionalOk 只表示业务、更新和清理检查完成。硬内存上限、句柄、线程和资源身份异常仍立即失败。时长从服务就绪后开始，原生编译准备时间另计。
 
-区分活对象与分配器保留页时，可单独构建 cargo build -p ucell-eval --example memory_watch --release --locked --offline，将 UCELL_TEST_BINARY 指向该诊断宿主，并用 UCELL_TEST_SIGNER 指向正常 ucell.exe。它沿用正式 RuntimeAllocator，额外输出 host-rust-layouts 存活布局字节和块数，检查点在业务静止后等待新分配快照。统计不覆盖原生 DLL 内部的 C 分配、模块映射或分配器缓存，不能作为进程总堆字节。诊断宿主有计数开销，不用于性能比较；正式小时级对照使用正常宿主。
+区分活对象与分配器保留页时，可单独构建 cargo build -p cel-eval --example memory_watch --release --locked --offline，将 CEL_TEST_BINARY 指向该诊断宿主，并用 CEL_TEST_SIGNER 指向正常 cel.exe。它沿用正式 RuntimeAllocator，额外输出 host-rust-layouts 存活布局字节和块数，检查点在业务静止后等待新分配快照。统计不覆盖原生 DLL 内部的 C 分配、模块映射或分配器缓存，不能作为进程总堆字节。诊断宿主有计数开销，不用于性能比较；正式小时级对照使用正常宿主。
 
-诊断宿主还可通过 UCELL_MEMORY_RECLAIM_FILE 指向独立实验标记文件，写入 windows 后请求 Windows LFH 空闲资源回收，写入 mimalloc 后请求编译主线程执行一次 mi_collect(true)。仅当文件内容改变时触发；这是定位空闲页保留的实验开关，不属于正式宿主的回收策略，也不应在正在记录基线的对照进程中启用。
+诊断宿主还可通过 CEL_MEMORY_RECLAIM_FILE 指向独立实验标记文件，写入 windows 后请求 Windows LFH 空闲资源回收，写入 mimalloc 后请求编译主线程执行一次 mi_collect(true)。仅当文件内容改变时触发；这是定位空闲页保留的实验开关，不属于正式宿主的回收策略，也不应在正在记录基线的对照进程中启用。
 
 继续追踪 DLL 内部分配时，使用默认关闭的 native-memory-audit feature 和独立静态运行库：
 
 ```powershell
-cargo build -p ucell-value-audit --locked --offline --target-dir target/native-audit-runtime
-cargo build -p ucell-eval --example memory_watch --features native-memory-audit --release --locked --offline --target-dir target/native-audit-host
-$env:UCELL_VALUE_RUNTIME_LIBRARY=(Resolve-Path target/native-audit-runtime/debug/ucell_value_audit.lib).Path
-$env:UCELL_TEST_BINARY=(Resolve-Path target/native-audit-host/release/examples/memory_watch.exe).Path
-$env:UCELL_TEST_SIGNER=(Resolve-Path target/release/ucell.exe).Path
+cargo build -p cel-value-audit --locked --offline --target-dir target/native-audit-runtime
+cargo build -p cel-eval --example memory_watch --features native-memory-audit --release --locked --offline --target-dir target/native-audit-host
+$env:CEL_VALUE_RUNTIME_LIBRARY=(Resolve-Path target/native-audit-runtime/debug/cel_value_audit.lib).Path
+$env:CEL_TEST_BINARY=(Resolve-Path target/native-audit-host/release/examples/memory_watch.exe).Path
+$env:CEL_TEST_SIGNER=(Resolve-Path target/release/cel.exe).Path
 node examples/http-service/soak-check.cjs --native --seconds 900 --warmup-seconds 60 --sample-seconds 30 --updates 16 --stable-schema --prime-watch --observe-memory --audit-native
 ```
 
-ucell-value-audit 仅用来链接诊断 DLL：它为 DLL 内部 Rust 分配沿用 System 分配器，额外追踪布局；宿主仍用原来的 RuntimeAllocator。共享观察回调同时追踪原生 C 缓冲区的创建与跨 DLL/宿主释放，按分配来源版本归账，旧 DLL 卸载后仍未释放的块不会从记录中消失。--audit-native 要求实际观测到 C 与 DLL Rust 分配，空闲时 C 缓冲归零、卸载版本存活字节归零、分配/释放和调用作用域配对；停机还要求最后版本卸载、所有追踪块归零。--observe-memory 下旧 DLL 泄漏会继续记录直至结束，最终仍返回失败。
+cel-value-audit 仅用来链接诊断 DLL：它为 DLL 内部 Rust 分配沿用 System 分配器，额外追踪布局；宿主仍用原来的 RuntimeAllocator。共享观察回调同时追踪原生 C 缓冲区的创建与跨 DLL/宿主释放，按分配来源版本归账，旧 DLL 卸载后仍未释放的块不会从记录中消失。--audit-native 要求实际观测到 C 与 DLL Rust 分配，空闲时 C 缓冲归零、卸载版本存活字节归零、分配/释放和调用作用域配对；停机还要求最后版本卸载、所有追踪块归零。--observe-memory 下旧 DLL 泄漏会继续记录直至结束，最终仍返回失败。
 
-native_allocation_stopped 是诊断宿主在 cli::run 返回后的最后账本；正式宿主不输出此事件。64 字节 DLL Rust 分配附带有限数量的栈地址用于本轮 TLS 定位，可设置 UCELL_NATIVE_AUDIT_PDB=1 生成诊断符号，再结合 samples.jsonl 的 nativeModuleMappings 离线解析。它不属于正式发布配置。UCELL_MEMORY_WINDOWS_HEAP=1 可只读统计本进程及 CRT 的永久堆，堆锁期间不分配内存，不遍历可能被第三方销毁的私有堆；该调试操作会短暂阻塞分配，不用于性能比较。所有上述追踪均不改变正式默认构建，也不覆盖 OS 加载器及 CRT 自身未经过这些分配入口的内部对象。
+native_allocation_stopped 是诊断宿主在 cli::run 返回后的最后账本；正式宿主不输出此事件。64 字节 DLL Rust 分配附带有限数量的栈地址用于本轮 TLS 定位，可设置 CEL_NATIVE_AUDIT_PDB=1 生成诊断符号，再结合 samples.jsonl 的 nativeModuleMappings 离线解析。它不属于正式发布配置。CEL_MEMORY_WINDOWS_HEAP=1 可只读统计本进程及 CRT 的永久堆，堆锁期间不分配内存，不遍历可能被第三方销毁的私有堆；该调试操作会短暂阻塞分配，不用于性能比较。所有上述追踪均不改变正式默认构建，也不覆盖 OS 加载器及 CRT 自身未经过这些分配入口的内部对象。

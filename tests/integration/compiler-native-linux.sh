@@ -3,22 +3,22 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-CLANG_BIN="${UCELL_CLANG:-clang}"
+CLANG_BIN="${CEL_CLANG:-clang}"
 if ! command -v "$CLANG_BIN" >/dev/null 2>&1; then
-  echo "error: clang not found (set UCELL_CLANG or install clang >= 15)" >&2
+  echo "error: clang not found (set CEL_CLANG or install clang >= 15)" >&2
   exit 1
 fi
 CLANG_PATH="$(command -v "$CLANG_BIN")"
-export UCELL_CLANG="$CLANG_PATH"
+export CEL_CLANG="$CLANG_PATH"
 "$CLANG_PATH" --version
 
-TIMEOUT_SECONDS="${UCELL_NATIVE_TIMEOUT:-10}"
+TIMEOUT_SECONDS="${CEL_NATIVE_TIMEOUT:-10}"
 
-cargo build --locked -p ucellc -p ucell
+cargo build --locked -p celc -p cel
 
 TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-COMPILER="$TARGET_DIR/debug/ucellc"
-UCELL="$TARGET_DIR/debug/ucell"
+COMPILER="$TARGET_DIR/debug/celc"
+CEL="$TARGET_DIR/debug/cel"
 OUT_DIR="$TARGET_DIR/compiler-smoke-linux"
 mkdir -p "$OUT_DIR"
 
@@ -79,7 +79,7 @@ while IFS=$'\t' read -r src expected quota; do
   name="native-checks-$(basename "$src" .cer)"
   ll="$OUT_DIR/${name}.ll"
   if [ -n "$quota" ]; then
-    UCELL_MAX_HEAP_BYTES="$quota" "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
+    CEL_MAX_HEAP_BYTES="$quota" "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
   else
     "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
   fi
@@ -97,27 +97,27 @@ count=$((count + 1))
 
 MUTUAL_LL="$OUT_DIR/mutual-tail.ll"
 "$COMPILER" emit-llvm tests/integration/mutual-tail.cer "$MUTUAL_LL"
-if grep -q 'call i64 @ucell_rotate(' "$MUTUAL_LL"; then
-  echo "error: native mutual tail calls must lower to jumps (found call to @ucell_rotate)" >&2
+if grep -q 'call i64 @cel_rotate(' "$MUTUAL_LL"; then
+  echo "error: native mutual tail calls must lower to jumps (found call to @cel_rotate)" >&2
   exit 1
 fi
-walk_calls="$(grep -c 'call i64 @ucell_walk(' "$MUTUAL_LL" || true)"
+walk_calls="$(grep -c 'call i64 @cel_walk(' "$MUTUAL_LL" || true)"
 if [ "$walk_calls" -ne 1 ]; then
-  echo "error: expected exactly 1 call to @ucell_walk, got ${walk_calls}" >&2
+  echo "error: expected exactly 1 call to @cel_walk, got ${walk_calls}" >&2
   exit 1
 fi
 run_case "mutual-tail" "$MUTUAL_LL" 42
 count=$((count + 1))
 
-# 5. Public `ucell build` end-to-end checks (including float math & value-runtime linking)
-"$UCELL" build examples/hello-stdout/main.cer "$OUT_DIR/hello-stdout"
+# 5. Public `cel build` end-to-end checks (including float math & value-runtime linking)
+"$CEL" build examples/hello-stdout/main.cer "$OUT_DIR/hello-stdout"
 hello_out="$("$OUT_DIR/hello-stdout")"
-if [ "$hello_out" != "hello from ucell" ]; then
+if [ "$hello_out" != "hello from cel" ]; then
   echo "error: unexpected hello-stdout output: $hello_out" >&2
   exit 1
 fi
 
-"$UCELL" build examples/native-checks/floats.cer "$OUT_DIR/floats-e2e"
+"$CEL" build examples/native-checks/floats.cer "$OUT_DIR/floats-e2e"
 set +e
 "$OUT_DIR/floats-e2e" >/dev/null 2>&1
 floats_rc=$?
@@ -127,14 +127,14 @@ if [ "$floats_rc" -ne 42 ]; then
   exit 1
 fi
 
-"$UCELL" build examples/dynamic-values/main.cer "$OUT_DIR/dynamic-values"
+"$CEL" build examples/dynamic-values/main.cer "$OUT_DIR/dynamic-values"
 dyn_out="$("$OUT_DIR/dynamic-values")"
 if [ "$dyn_out" != "removed=99; last=38; clone length=21; heap string bytes=1280" ]; then
   echo "error: unexpected dynamic-values output: $dyn_out" >&2
   exit 1
 fi
 
-"$UCELL" build examples/comprehensions/main.cer "$OUT_DIR/comprehensions"
+"$CEL" build examples/comprehensions/main.cer "$OUT_DIR/comprehensions"
 "$OUT_DIR/comprehensions" >/dev/null
 
 # 6. Parity rejection check for float main
@@ -153,4 +153,4 @@ if [ "$build_rc" -ne 1 ] || [ "$built" != "$checked" ]; then
   exit 1
 fi
 
-echo "Linux native AOT smoke passed: ${count} O0/O2 cases + 4 ucell build e2e checks + float-main parity check."
+echo "Linux native AOT smoke passed: ${count} O0/O2 cases + 4 cel build e2e checks + float-main parity check."

@@ -1,0 +1,12 @@
+[package]
+name = "cel-app"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-runtime = { path = "../cel-runtime" }
+cel-schema = { path = "../cel-schema" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-wire = { path = "../cel-wire" }
+sha2 = "0.10"

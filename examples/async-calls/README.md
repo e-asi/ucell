@@ -3,10 +3,10 @@
 `main.cer` 包含 main→relay→suffix 调用链、`void` 子函数、同步 helper 打印，以及 Trace.Run Actor Handler。`io.cer` 把文件读取封装进普通 async 函数。默认执行源码 async 函数体；宿主效果需要嵌入方用 compile_external 显式保留为外部意图。
 
 ```text
-ucell run examples/async-calls/main.cer --check --json
-ucellc owned-async-check examples/async-calls/main.cer main
-ucell run examples/async-calls/io.cer --allow-io --check --json
-ucell run-project examples/dynamic-async/project app.main --check --json
+cel run examples/async-calls/main.cer --check --json
+celc owned-async-check examples/async-calls/main.cer main
+cel run examples/async-calls/io.cer --allow-io --check --json
+cel run-project examples/dynamic-async/project app.main --check --json
 ```
 
 本批上述入口只做静态检查；未执行程序。去掉 --check 才进入实际运行，JSON stdout 收集整个 async 调用链的 print，--output-bytes 限制整次输出。计数、输出和状态的运行验收留到集中调试。

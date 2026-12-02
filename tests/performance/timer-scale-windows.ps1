@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
     if (!$Binary) {
-        cargo build --locked --release -p ucell-eval --example timer_scale
+        cargo build --locked --release -p cel-eval --example timer_scale
         if ($LASTEXITCODE) { throw 'Timer benchmark build failed' }
         $metadata = cargo metadata --locked --format-version=1 --no-deps | ConvertFrom-Json
         $Binary = Join-Path $metadata.target_directory 'release/examples/timer_scale.exe'

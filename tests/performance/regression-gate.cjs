@@ -19,8 +19,8 @@ function sha256Text(text) {
 
 function cleanEnv(extra = {}) {
     const env = { ...process.env, ...extra };
-    delete env.UCELL_JIT;
-    delete env.UCELL_JIT_POLL;
+    delete env.CEL_JIT;
+    delete env.CEL_JIT_POLL;
     return env;
 }
 
@@ -45,22 +45,22 @@ function runCmd(executable, args, opts = {}) {
 
 function buildWorker(outExe) {
     fs.mkdirSync(path.dirname(outExe), { recursive: true });
-    const cargo = runCmd('cargo', ['build', '--release', '--locked', '--offline', '-p', 'ucell', '--message-format=json']);
+    const cargo = runCmd('cargo', ['build', '--release', '--locked', '--offline', '-p', 'cel', '--message-format=json']);
     const artifacts = cargo.stdout
         .trim()
         .split(/\r?\n/)
         .filter(Boolean)
         .map(JSON.parse)
         .filter(x => x.reason === 'compiler-artifact');
-    const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1', '-C', 'target-cpu=native', '--cfg', 'ucell_vm'];
-    for (const crate of ['ucell_nested_vm', 'ucellc_mir', 'ucellc_parser', 'ucell_allocator', 'ucellc_llvm']) {
+    const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1', '-C', 'target-cpu=native', '--cfg', 'cel_vm'];
+    for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm']) {
         const files = artifacts
             .filter(x => x.target.name.replaceAll('-', '_') === crate)
             .flatMap(x => x.filenames)
             .filter(file => file.endsWith('.rlib'));
         if (files.length !== 1) throw new Error(`expected one Release rlib for ${crate}, got ${files.length}`);
         rustFlags.push('--extern', `${crate}=${files[0]}`);
-        if (crate === 'ucell_nested_vm') rustFlags.push('-L', `dependency=${path.dirname(files[0])}`);
+        if (crate === 'cel_nested_vm') rustFlags.push('-L', `dependency=${path.dirname(files[0])}`);
     }
     const workerSrc = path.join(__dirname, 'four-language', 'worker.rs');
     runCmd('rustc', [...rustFlags, workerSrc, '-o', outExe]);
@@ -165,7 +165,7 @@ function parseWorkerCase(spec) {
 }
 
 function runWorkerOnce(exe, item, cfg, isAfter = false) {
-    const env = cleanEnv({ UCELL_REPORT_RSS: '1' });
+    const env = cleanEnv({ CEL_REPORT_RSS: '1' });
     const res = runCmd(exe, [
         item.engine,
         item.name,
@@ -411,7 +411,7 @@ function main() {
     const report = {
         timestamp: new Date().toISOString(),
         host: { platform: process.platform, arch: process.arch, cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model },
-        env: { UCELL_JIT: 'unset', UCELL_JIT_POLL: 'unset' },
+        env: { CEL_JIT: 'unset', CEL_JIT_POLL: 'unset' },
         before: { path: cfg.before, sha256: sha256File(cfg.before) },
         after: { path: cfg.after, sha256: sha256File(cfg.after) },
         config: {

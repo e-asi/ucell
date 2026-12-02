@@ -4,16 +4,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-CLANG="${UCELL_CLANG:-clang}"
+CLANG="${CEL_CLANG:-clang}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-10}"
-export UCELL_CLANG="$(command -v "$CLANG")"
+export CEL_CLANG="$(command -v "$CLANG")"
 
-cargo build -q -p ucellc --locked
+cargo build -q -p celc --locked
 
 TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-UCELLC="$TARGET_DIR/debug/ucellc"
-if [[ ! -x "$UCELLC" ]]; then
-  echo "missing $UCELLC" >&2
+CELC="$TARGET_DIR/debug/celc"
+if [[ ! -x "$CELC" ]]; then
+  echo "missing $CELC" >&2
   exit 1
 fi
 
@@ -21,14 +21,14 @@ OUT="$TARGET_DIR/stdout-checks-linux/$$"
 mkdir -p "$OUT"
 trap 'rm -rf "$OUT"' EXIT
 
-python3 - "$UCELLC" "$OUT" "$TIMEOUT_SECONDS" << 'PYEOF'
+python3 - "$CELC" "$OUT" "$TIMEOUT_SECONDS" << 'PYEOF'
 import os, subprocess, sys
 
-ucellc, out_dir, timeout_s = sys.argv[1], sys.argv[2], int(sys.argv[3])
+celc, out_dir, timeout_s = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 cases = [
-    ("examples/hello-stdout/main.cer", b"hello from ucell\n"),
-    ("examples/hello-stdout/multi.cer", b"[ucell] multiple strings!\n"),
+    ("examples/hello-stdout/main.cer", b"hello from cel\n"),
+    ("examples/hello-stdout/multi.cer", b"[cel] multiple strings!\n"),
     ("examples/hello-stdout/escapes.cer", b'q:"x" end'),
     ("examples/hello-stdout/numbers.cer", b"sum(10) = 45\nu64 max  = 18446744073709551615\nbool     = 1\n"),
     ("examples/user-types/main.cer", b"42"),
@@ -42,7 +42,7 @@ failed = 0
 for idx, (src, expected) in enumerate(cases):
     stem = os.path.splitext(os.path.basename(src))[0]
     exe = os.path.join(out_dir, f"{idx:02d}-{stem}")
-    build = subprocess.run([ucellc, "build", src, exe], capture_output=True, timeout=120)
+    build = subprocess.run([celc, "build", src, exe], capture_output=True, timeout=120)
     if build.returncode != 0:
         print(f"FAIL  {src}  [native build failed: {build.stderr.decode('utf-8', 'replace')}]")
         failed += 1

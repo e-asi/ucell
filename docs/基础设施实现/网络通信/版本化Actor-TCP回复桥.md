@@ -5,9 +5,9 @@
 集成起来。每条入站规范 `WireEnvelope` 都被直接准入版本化 Actor 的有界邮箱。
 邮箱满时把原始信封退还给 `WireIngress` 做 FIFO 重试，同时 TCP 读 credit 继续扣住不放。
 
-在派发时刻，`ucell-app` 会在**与热迁移相同的** actor 状态互斥锁下执行既有的
+在派发时刻，`cel-app` 会在**与热迁移相同的** actor 状态互斥锁下执行既有的
 `WireRegistry` 适配，然后提交 handler 结果。派发后的回调要么通过原本绑定到该连接的
-回复端口发出 `UCELRPLY Ok(result)`，要么发出 `GuestFailure(Null)`。
+回复端口发出 `CELRPLY1 Ok(result)`，要么发出 `GuestFailure(Null)`。
 Actor 线程**从不**调用阻塞式 TCP 套接字写，也不等待完成通道。
 
 响应头回显的是原始 wire Schema 版本，**不是**新的内部 Actor 状态版本。

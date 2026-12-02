@@ -1,6 +1,6 @@
 //! End-to-end SOURCE-ONLY .cer V1/V2 native guest upgrade demonstration.
 //! Uses a publicly known DEVELOPMENT signing key; no production security claim.
-//! Run only with trusted libraries produced by ucellc actor-build.
+//! Run only with trusted libraries produced by celc actor-build.
 use std::collections::{BTreeMap,HashMap};
 use std::env;
 use std::fs;
@@ -11,11 +11,11 @@ use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 use std::thread;
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
-use ucell_app::{self,VersionedActorRef};
-use ucell_arb::{sign,Bundle,Entry};
-use ucell_wire::WireRegistry;
-use ucell_release::ReleaseManager;
-use ucell_schema::{decode,Field,Kind,Schema,Value};
+use cel_app::{self,VersionedActorRef};
+use cel_arb::{sign,Bundle,Entry};
+use cel_wire::WireRegistry;
+use cel_release::ReleaseManager;
+use cel_schema::{decode,Field,Kind,Schema,Value};
 type Result<T>=std::result::Result<T,String>;
 fn schema(version:u32)->Schema{
  let mut fields=vec![Field{id:1,name:"gold".into(),kind:Kind::I64,default:Some(Value::I64(0))}];
@@ -25,7 +25,7 @@ fn schema(version:u32)->Schema{
  // Must match compiler deterministic Actor type ID.
  let mut h=sha2::Sha256::new();
  use sha2::Digest;
- h.update(b"ucell.Actor.type_id.v1\0");
+ h.update(b"cel.Actor.type_id.v1\0");
  h.update(b"game\0Player");
  let digest:[u8;32]=h.finalize().into();
  let type_id=u128::from_le_bytes(digest[..16].try_into().expect("sha256"));
@@ -98,7 +98,7 @@ fn main_impl()->Result<()>{
  }
  let signer=SigningKey::from_bytes(&[83;32]);
  let target=format!("{}-{}",env::consts::ARCH,env::consts::OS);
- let cache=env::temp_dir().join(format!("ucell-cer-demo-{}",std::process::id()));
+ let cache=env::temp_dir().join(format!("cel-cer-demo-{}",std::process::id()));
  let trusted=HashMap::from([
   ("EXAMPLE-CER-ONLY".to_string(),signer.verifying_key())
  ]);
@@ -116,8 +116,8 @@ fn main_impl()->Result<()>{
  let first=manager.activate(release1).map_err(|e|format!("activate v1: {e:?}"))?;
  let initial=decode(&fs::read(&args[3]).map_err(|e|e.to_string())?)
   .map_err(|e|format!("decode initial state: {e:?}"))?;
- let runtime=ucell_runtime::Runtime::new(2,32).map_err(|e|format!("{e:?}"))?;
- let actor=ucell_app::spawn(&runtime,1024,first,initial)
+ let runtime=cel_runtime::Runtime::new(2,32).map_err(|e|format!("{e:?}"))?;
+ let actor=cel_app::spawn(&runtime,1024,first,initial)
   .map_err(|e|format!("spawn: {e:?}"))?;
  let listener=TcpListener::bind("127.0.0.1:0").map_err(|e|e.to_string())?;
  let addr=listener.local_addr().map_err(|e|e.to_string())?;

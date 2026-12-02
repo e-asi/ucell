@@ -1,4 +1,4 @@
-%% P0/P2 comparisons against the UCell VM.
+%% P0/P2 comparisons against the cel VM.
 %%
 %% Rules this module follows, because the earlier table did not:
 %%   1. Pin the scheduler count to the VM worker count. OTP defaults to one

@@ -1,0 +1,262 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use celc_parser::{Expr, Function, Item, MatchArm, Pattern, Program, Statement, Type, TypeDecl};
+
+/// Pre-scan raw source for `?mod:MACRO` references so peer modules exporting
+/// macros are loaded before parsing this module.
+pub(super) fn scan_macro_module_refs(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'?' {
+            let start = i + 1;
+            let mut j = start;
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' && bytes.get(j + 1) != Some(&b':') {
+                    let mod_name = &source[start..j];
+                    if seen.insert(mod_name.to_owned()) {
+                        out.push(mod_name.to_owned());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Scan `root` recursively (bounded) for a flat module `<name>.cer`.
+/// Rejects duplicate module files with the same flat name in different directories.
+pub(super) fn find_flat_module_file(root: &Path, module: &str) -> Result<Option<PathBuf>, String> {
+    if module.contains('.') {
+        return Ok(None);
+    }
+    let target_name = format!("{module}.cer");
+    let mut stack = vec![root.to_path_buf()];
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut visited_dirs = 0usize;
+    while let Some(dir) = stack.pop() {
+        visited_dirs += 1;
+        if visited_dirs > 256 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(target_name.as_str()) {
+                found.push(path);
+            }
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.into_iter().next()),
+        _ => Err(format!(
+            "duplicate module {module} found in multiple paths: {}",
+            found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Collect candidate flat module prefixes referenced via `mod:func(...)`,
+/// `mod:CONST`, or `mod::Type` so callers do not need explicit `import` lines.
+pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
+    let mut locals: HashSet<&str> = HashSet::new();
+    for item in &program.items {
+        match item {
+            Item::Function(f) => { locals.insert(f.name.as_str()); }
+            Item::Actor(a) => { locals.insert(a.name.as_str()); }
+        }
+    }
+    for decl in &program.types {
+        match decl {
+            TypeDecl::Struct(s) => { locals.insert(s.name.as_str()); }
+            TypeDecl::Enum(e) => { locals.insert(e.name.as_str()); }
+        }
+    }
+    for alias in &program.aliases {
+        locals.insert(alias.name.as_str());
+    }
+    for t in &program.traits {
+        locals.insert(t.name.as_str());
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut record = |candidate: &str| {
+        if !candidate.is_empty()
+            && !locals.contains(candidate.split('.').next().unwrap_or(candidate))
+            && !matches!(candidate, "std" | "Self" | "Option" | "Result" | "Vec" | "Map" | "Binary")
+            && seen.insert(candidate.to_owned())
+        {
+            out.push(candidate.to_owned());
+        }
+    };
+    for decl in &program.types {
+        match decl {
+            TypeDecl::Struct(s) => {
+                for field in &s.fields { scan_type(&field.ty, &mut record); }
+            }
+            TypeDecl::Enum(e) => {
+                for v in &e.variants {
+                    if let Some(ty) = &v.payload { scan_type(ty, &mut record); }
+                }
+            }
+        }
+    }
+    for alias in &program.aliases {
+        scan_type(&alias.target, &mut record);
+    }
+    for imp in &program.impls {
+        scan_type(&imp.for_type, &mut record);
+        for m in &imp.methods { scan_function(m, &mut record); }
+    }
+    for item in &program.items {
+        match item {
+            Item::Function(f) => scan_function(f, &mut record),
+            Item::Actor(a) => {
+                for p in &a.params { scan_type(&p.ty, &mut record); }
+                for f in &a.state {
+                    scan_type(&f.ty, &mut record);
+                    scan_expr(&f.initial, &mut record);
+                }
+                for h in &a.handlers { scan_function(h, &mut record); }
+                for u in &a.upgrades {
+                    for s in &u.body { scan_stmt(s, &mut record); }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Names can designate a dotted module or an enum in that module. The caller
+// resolves only prefixes that actually exist on the code path.
+fn scan_qualified(name:&str,record:&mut impl FnMut(&str)){
+    let Some((owner,_))=name.rsplit_once("::") else{return;};
+    if owner=="std"||owner.starts_with("std::"){return;}
+    let mut prefix=String::new();
+    for part in owner.split("::"){
+        if !prefix.is_empty(){prefix.push('.');}
+        prefix.push_str(part);record(&prefix);
+    }
+}
+fn scan_type(ty: &Type, record: &mut impl FnMut(&str)) {
+    scan_qualified(&ty.name,record);
+    for arg in &ty.arguments {
+        scan_type(arg, record);
+    }
+}
+
+fn scan_function(f: &Function, record: &mut impl FnMut(&str)) {
+    for p in &f.params { scan_type(&p.ty, record); }
+    if let Some(out) = &f.output { scan_type(out, record); }
+    for s in &f.body { scan_stmt(s, record); }
+}
+
+fn scan_stmt(stmt: &Statement, record: &mut impl FnMut(&str)) {
+    match stmt {
+        Statement::Let { ty, value, .. } => {
+            if let Some(t) = ty { scan_type(t, record); }
+            scan_expr(value, record);
+        }
+        Statement::Return(expr) => {
+            if let Some(e) = expr { scan_expr(e, record); }
+        }
+        Statement::Block(body) => {
+            for s in body { scan_stmt(s, record); }
+        }
+        Statement::If { condition, then_body, else_body } => {
+            scan_expr(condition, record);
+            for s in then_body { scan_stmt(s, record); }
+            for s in else_body { scan_stmt(s, record); }
+        }
+        Statement::While { condition, body } => {
+            scan_expr(condition, record);
+            for s in body { scan_stmt(s, record); }
+        }
+        Statement::For { iterable, body, .. } => {
+            scan_expr(iterable, record);
+            for s in body { scan_stmt(s, record); }
+        }
+        Statement::Match { scrutinee, arms } => {
+            scan_expr(scrutinee, record);
+            for arm in arms { scan_arm(arm, record); }
+        }
+        Statement::Expr(e) => scan_expr(e, record),
+        Statement::Break | Statement::Continue => {}
+    }
+}
+
+fn scan_arm(arm: &MatchArm, record: &mut impl FnMut(&str)) {
+    if let Pattern::Variant { name, .. } = &arm.pattern {
+        scan_qualified(name,record);
+    }
+    for s in &arm.body { scan_stmt(s, record); }
+}
+
+fn scan_expr(expr: &Expr, record: &mut impl FnMut(&str)) {
+    match expr {
+        Expr::Variable(name) => {
+            scan_qualified(name,record);
+        }
+        Expr::Field { base, .. } => {
+            if let Expr::Variable(mod_name) = base.as_ref() {
+                record(mod_name);
+            } else {
+                scan_expr(base, record);
+            }
+        }
+        Expr::Call { callee, arguments } => {
+            scan_expr(callee, record);
+            for a in arguments { scan_expr(a, record); }
+        }
+        Expr::Binary { left, right, .. } => { scan_expr(left, record); scan_expr(right, record); }
+        Expr::Unary { operand, .. } | Expr::Group(operand) => {
+            scan_expr(operand, record);
+        }
+        Expr::Typed { ty, expression } => {
+            scan_type(ty, record);
+            scan_expr(expression, record);
+        }
+        Expr::Record { name, fields } => {
+            scan_qualified(name,record);
+            for (_, v) in fields { scan_expr(v, record); }
+        }
+        Expr::Array(items) => {
+            for item in items { scan_expr(item, record); }
+        }
+        Expr::Index { base, index } => {
+            scan_expr(base, record);
+            scan_expr(index, record);
+        }
+        Expr::Slice { base, start, end } => {
+            scan_expr(base, record);
+            if let Some(s) = start { scan_expr(s, record); }
+            if let Some(e) = end { scan_expr(e, record); }
+        }
+        Expr::Case { scrutinee, arms } => {
+            scan_expr(scrutinee, record);
+            for arm in arms { scan_arm(arm, record); }
+        }
+        Expr::MapLiteral(_) | Expr::BinaryLiteral(_) | Expr::Comprehension { .. } => {
+            for child in celc_parser::comprehension::children(expr) {
+                scan_expr(child, record);
+            }
+        }
+        _ => {}
+    }
+}

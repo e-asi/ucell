@@ -6,11 +6,11 @@
 在延后的构建/测试阶段之后运行：
 
 ```shell
-cargo run -p ucellc -- actor-llvm-generate examples/cer-llvm-actor/main.cer Wallet 1 /tmp/ucell-wallet-llvm
-cargo run -p ucellc -- actor-llvm-build examples/cer-llvm-actor/main.cer Wallet 1 /tmp/ucell-wallet-llvm
+cargo run -p celc -- actor-llvm-generate examples/cer-llvm-actor/main.cer Wallet 1 /tmp/cel-wallet-llvm
+cargo run -p celc -- actor-llvm-build examples/cer-llvm-actor/main.cer Wallet 1 /tmp/cel-wallet-llvm
 ```
 
-Windows 上请把 `/tmp/ucell-wallet-llvm` 换成一个 Windows 路径。
+Windows 上请把 `/tmp/cel-wallet-llvm` 换成一个 Windows 路径。
 `actor-llvm-generate` 只产出源码；`actor-llvm-build` 会运行 Cargo 与 Clang，
 在当前"代码优先"阶段**有意不执行**。
 

@@ -87,12 +87,12 @@ serve 的串行请求仍等待全部已接受工作收尾，因此 Create 返回
 
 - `examples/actor-lifecycle/startup.cer`：初始化状态/名字、就绪等待、故障后恢复、拒绝启动、状态和显式重启。
 - `examples/actor-lifecycle/startup-io.cer`：启动时读取文件；沿可达启动 Handler 图检查 --allow-io。
-- `src/ucell-eval/examples/actor_startup.rs`：嵌入接口源码，仅编译。
+- `src/cel-eval/examples/actor_startup.rs`：嵌入接口源码，仅编译。
 
 ```text
-ucellc serve examples/actor-lifecycle/startup.cer --actor Manager --check --request 'Configure()' --request 'Create(5,"counter")' --request 'Recover(0)' --request 'Inspect(0)' --request 'Info()'
-ucellc serve examples/actor-lifecycle/startup-io.cer --actor Host --check --allow-io --request 'Open("document.txt")'
-cargo check -p ucell-eval --example actor_startup --locked
+celc serve examples/actor-lifecycle/startup.cer --actor Manager --check --request 'Configure()' --request 'Create(5,"counter")' --request 'Recover(0)' --request 'Inspect(0)' --request 'Info()'
+celc serve examples/actor-lifecycle/startup-io.cer --actor Host --check --allow-io --request 'Open("document.txt")'
+cargo check -p cel-eval --example actor_startup --locked
 ```
 
 十个 Manager Handler 和 I/O 入口通过静态检查，缺少 I/O 授权在创建 VM 前拒绝。日志 `target/actor-startup-*-check.log`、`target/actor-startup-io-rejection.log`；工作区与嵌入编译日志为 `target/actor-startup-workspace-check.log`、`target/actor-startup-embedding-check.log`。没有实际读取文件、启动服务、运行回调/退避/重启或测试。

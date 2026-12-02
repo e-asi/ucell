@@ -1,15 +1,15 @@
-# UCell 无 GC 内存管理与回收性能专项执行计划
+# cel 无 GC 内存管理与回收性能专项执行计划
 
 > 文档版本：v1.0（2026-11-29 讨论汇总）  
 > 用途：作为内存架构、编译器所有权优化、运行时开发和性能验收的专项执行依据。  
-> 审查基准：`e-asi/ucell` / `opt/actor-runtime-performance-20261129` / `f2908bb8479b8610dd7dc70724324d2b767bc140`；实施前重新确认实际 HEAD。  
+> 审查基准：`e-asi/cel` / `opt/actor-runtime-performance-20261129` / `f2908bb8479b8610dd7dc70724324d2b767bc140`；实施前重新确认实际 HEAD。  
 > 配套文档：`UCell_01_Runtime_Performance_Execution_Plan.md`、`UCell_02_Language_Compiler_Execution_Plan.md`。
 
 ---
 
 ## 0. 执行摘要
 
-UCell 应坚持 **静态所有权 + 精确生命周期 + 必要的引用计数 + 独占内存复用 + 有界延迟析构** 的内存架构，不重新引入扫描整个 VM 或整个 Actor 域的通用追踪式 GC，不恢复已禁用的任意可变 `Shared<T>`。
+cel 应坚持 **静态所有权 + 精确生命周期 + 必要的引用计数 + 独占内存复用 + 有界延迟析构** 的内存架构，不重新引入扫描整个 VM 或整个 Actor 域的通用追踪式 GC，不恢复已禁用的任意可变 `Shared<T>`。
 
 无传统 GC 不等于不自动回收，也不意味着没有暂停、内存碎片或泄漏。当前主要问题是 Owned/Heap 对象表的共享锁与重复复制、引用计数成本、临时对象的分配和释放、Actor 冷态保留、大对象析构尾延迟、长期缓存及热更新版本生命周期。目标是在保持正确性、资源配额和可预测延迟的前提下减少这些开销。
 
@@ -69,7 +69,7 @@ UCell 应坚持 **静态所有权 + 精确生命周期 + 必要的引用计数 +
 ### 2.1 分层内存模型
 
 ```text
-UCell VM（配额、统计、生命周期协调；不是每次分配的全局锁）
+cel VM（配额、统计、生命周期协调；不是每次分配的全局锁）
 ├─ CodeImage / 类型布局 / JIT 机器码（版本 pin）
 ├─ 不可变共享数据（Frozen / Binary backing，必要时 RC）
 ├─ Worker 分配设施（allocator / 有界 slab / frame buffer）
@@ -381,7 +381,7 @@ std_memory:trim()
 
 ### MEM-17：循环引用防护与所有权验证（P0）
 
-引用计数不能自动回收任意强引用环。UCell 不重新引入通用 GC 的前提，是限制可构造的强引用图，并明确宿主资源生命周期。
+引用计数不能自动回收任意强引用环。cel 不重新引入通用 GC 的前提，是限制可构造的强引用图，并明确宿主资源生命周期。
 
 - 递归类型本身不等于引用环。审查 `Heap<T>`/`Owned<T>` 不可变构造、递归聚合、闭包、Frozen、ActorRef、FFI 和可变借用是否允许构造实际强引用环；已有 data-only 校验继续保留。
 - ActorRef 是目标身份，不应通过互相保存 ActorRef 让整个 Actor 永不退出；生命期由现有 owner/lifecycle 管理。审查 runtime Arc/Weak 和 callback capture，避免宿主强环。
@@ -490,9 +490,9 @@ M00/M01/M02 可以与运行时正确性审查协调推进；不建议在已有�
 git status --short --branch
 git rev-parse HEAD
 cargo check --workspace --locked
-cargo test --locked -p ucellc-mir
-cargo test --locked -p ucell-nested-vm
-cargo test --locked -p ucell-value-runtime
+cargo test --locked -p celc-mir
+cargo test --locked -p cel-nested-vm
+cargo test --locked -p cel-value-runtime
 ```
 
 正式修改前确认相关 native feature/toolchain 与现有集成脚本；上述命令不能替代全仓及跨平台验收。内存/性能改动不能以先堆积大量无关任务、最后一次性跑测试的方式进行；每个独立优化至少需要相应正确性门禁，正式跑分可集中在阶段结束执行。
@@ -525,8 +525,8 @@ A/B 原始数据路径、样本、中位数、波动：
 
 ## 7. 最终目标
 
-UCell 应当以明确的所有权和生命周期避免传统追踪式 GC 的全域扫描，并同时降低引用计数、分配、复制和同步成本。对于不可避免的共享数据采用受控 RC，对于不逃逸临时对象采用区域分配，对于大型对象使用有界延迟析构，对于 Actor 私有数据使用独立逻辑所有权与可验证配额。
+cel 应当以明确的所有权和生命周期避免传统追踪式 GC 的全域扫描，并同时降低引用计数、分配、复制和同步成本。对于不可避免的共享数据采用受控 RC，对于不逃逸临时对象采用区域分配，对于大型对象使用有界延迟析构，对于 Actor 私有数据使用独立逻辑所有权与可验证配额。
 
 最终验收并非宣称“没有 GC，所以一定快”，而是证明：正常程序无需全域追踪收集，内存安全契约保持成立，释放成本和尾延迟可观测、可解释，真实业务与百万 Actor 负载的内存和性能在同机 A/B 中得到验证。
 
-> 本文件是第三份专项开发计划，当前只完成方案整理。未修改 UCell 仓库，未实施新增内存机制，也未运行新编译或性能测试。
+> 本文件是第三份专项开发计划，当前只完成方案整理。未修改 cel 仓库，未实施新增内存机制，也未运行新编译或性能测试。

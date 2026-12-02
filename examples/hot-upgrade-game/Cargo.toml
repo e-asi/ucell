@@ -4,6 +4,6 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 [dependencies]
-ucell-upgrade = { path = "../../src/ucell-upgrade" }
-ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
-ucell-schema = { path = "../../src/ucell-schema" }
+cel-upgrade = { path = "../../src/cel-upgrade" }
+cel-code-lifetime = { path = "../../src/cel-code-lifetime" }
+cel-schema = { path = "../../src/cel-schema" }

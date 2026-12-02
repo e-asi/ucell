@@ -5,10 +5,10 @@
 `main.cer` 为带定时器和同步 helper 的 async main；`io.cer` 为显式启用 I/O 后的文件读取；`project/` 为多模块 async main。
 
 ```text
-ucell run examples/dynamic-async/main.cer --json
-ucell eval "await std::time::sleep_ms(1); 7" --async --json
-ucell run-project examples/dynamic-async/project app.main --json
-ucell run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
+cel run examples/dynamic-async/main.cer --json
+cel eval "await std::time::sleep_ms(1); 7" --async --json
+cel run-project examples/dynamic-async/project app.main --json
+cel run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
 ```
 
 完整程序/stdin 自动识别 async main。Actor 使用 `--actor NAME --handler NAME_OR_ID` 与重复 `--arg CONSTANT`，示例可选已有 `examples/async-timer/main.cer` 的 Clock.After 或 `examples/async-io/main.cer` 的 IoService.LoadText。每次调用从默认状态开始，命令间不保留 Actor。

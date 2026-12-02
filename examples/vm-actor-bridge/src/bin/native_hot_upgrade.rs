@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::sync::mpsc::{TryRecvError,sync_channel};
 use std::time::{Duration,Instant};
 use ed25519_dalek::SigningKey;
-use ucell_cache::ImageCache;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_nested_vm::vm_actor_upgrade_batch::{CooperativeBatchError,PausedCooperativeUpgradeBatch};
-use ucell_release::{prepare_signed_stackless,PreparedStacklessRelease};
-use ucell_runtime::{ActorDecision,Vm};
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_cache::ImageCache;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_nested_vm::vm_actor_upgrade_batch::{CooperativeBatchError,PausedCooperativeUpgradeBatch};
+use cel_release::{prepare_signed_stackless,PreparedStacklessRelease};
+use cel_runtime::{ActorDecision,Vm};
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 const KEY_ID:&str="LOCAL-NATIVE-TEST-ONLY";
 const LIB_NAME:&str=if cfg!(windows){"actor-stackless.dll"}else{"actor-stackless.so"};
@@ -59,7 +59,7 @@ fn signed_release(
 fn main()->Result<(),String>{
     let args=std::env::args_os().skip(1).map(PathBuf::from).collect::<Vec<_>>();
     if !(4..=5).contains(&args.len()){
-        return Err("usage: native_hot_upgrade UCELLC V1_PROJECT V2_PROJECT NEW_RUN_DIR [CODE_CHANGE_PROJECT]".into());
+        return Err("usage: native_hot_upgrade CELC V1_PROJECT V2_PROJECT NEW_RUN_DIR [CODE_CHANGE_PROJECT]".into());
     }
     let compiler=args[0].canonicalize().map_err(|e|e.to_string())?;
     let v1=args[1].canonicalize().map_err(|e|e.to_string())?;

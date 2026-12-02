@@ -3,11 +3,11 @@
 //! and resumes from the exact SSA instruction position after each yield.
 use std::sync::Arc;
 use std::time::{Duration,Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::{ActorPlan,ActorStore};
-use ucell_scheduler::Scheduler;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::{ActorPlan,ActorStore};
+use cel_scheduler::Scheduler;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 fn main(){
  let ast=parse(include_str!("../../actor/recursive-native-budgeted.cer"))

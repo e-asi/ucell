@@ -3,12 +3,12 @@ param([ValidateRange(1, 120)][int]$TimeoutSeconds = 10)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
-    & cargo build --locked -q -p ucell
+    & cargo build --locked -q -p cel
     if ($LASTEXITCODE -ne 0) { throw 'Dynamic CLI build failed' }
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate dynamic CLI' }
     $metadata = $metadataJson | ConvertFrom-Json
-    $script:runtimeCli = Join-Path $metadata.target_directory 'debug/ucell.exe'
+    $script:runtimeCli = Join-Path $metadata.target_directory 'debug/cel.exe'
     $script:checks = 0
     function Assert-Equal($actual, $expected, [string]$label) {
         if ($actual -cne $expected) { throw "${label}: expected [$expected], got [$actual]" }

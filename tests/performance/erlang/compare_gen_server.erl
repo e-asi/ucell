@@ -37,9 +37,9 @@ local()->
     halt(0).
 remote()->
     BeamDir=filename:dirname(code:which(?MODULE)),
-    {ok,Peer,Node}=peer:start_link(#{name=>peer:random_name("ucell_gen_compare"),
+    {ok,Peer,Node}=peer:start_link(#{name=>peer:random_name("cel_gen_compare"),
         host=>"127.0.0.1",longnames=>true,connection=>standard_io,
-        args=>["-setcookie","ucell_comparison_only","-pa",BeamDir],wait_boot=>20000}),
+        args=>["-setcookie","cel_comparison_only","-pa",BeamDir],wait_boot=>20000}),
     try
         true=net_kernel:connect_node(Node),
         lists:foreach(fun(Trial)->

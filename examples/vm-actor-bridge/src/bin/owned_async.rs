@@ -1,14 +1,14 @@
 //! Cooperative Owned async frames with explicitly handled await requests.
 //! Source development example; no external I/O or native image is loaded.
 use std::sync::Arc;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::owned_async::{Frame,Options,Poll};
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::owned_async::{Frame,Options,Poll};
+use celc_mir::sum_layout::Value;
 
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../async-owned/main.cer"))
+ let ast=celc_parser::parse(include_str!("../../../async-owned/main.cer"))
   .expect("Owned async source");
- let plan=Arc::new(ucellc_async_mir::owned::lower(&ast,"workflow").expect("Owned async plan"));
+ let plan=Arc::new(celc_async_mir::owned::lower(&ast,"workflow").expect("Owned async plan"));
  let image=Arc::new(CodeImage::new(1,[72;32],1,()));
  let mut frame=Frame::new(image,plan,&[Value::Text("a".into())],Options::default())
   .expect("Owned async frame");

@@ -9,9 +9,9 @@
 仅在返回类型出现的参数可以从上下文推断，例如 `values:Vec<String>=empty();`。缺少上下文的 `empty()` 仍不能猜出元素类型。数组、Map、推导式输出和 Some/None/Ok/Err 的上下文会向内传递，已有 i64 变量不会被当作 u64 隐式转换。
 
 ```text
-ucellc check examples/generic-owned/main.cer
-ucellc check-project examples/generic-owned app.main
-ucellc emit-project-mir examples/generic-owned app.main
+celc check examples/generic-owned/main.cer
+celc check-project examples/generic-owned app.main
+celc emit-project-mir examples/generic-owned app.main
 ```
 
 本批只提供源码，尚未运行这些命令。当前仍不提供泛型 struct/enum 声明、trait/方法派发、函数值/闭包、Actor/async 泛型或跨 CodeImage 泛型 ABI。容器键、Copy 元素、布局与容量限制沿用具体类型的现有规则；单态化仍有 256 个实例、类型嵌套深度 16 和有界类型描述符限制，无法无限扩张实例。

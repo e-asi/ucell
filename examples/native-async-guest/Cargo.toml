@@ -8,5 +8,5 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-ucell-abi = { path = "../../src/ucell-abi" }
-ucell-schema = { path = "../../src/ucell-schema" }
+cel-abi = { path = "../../src/cel-abi" }
+cel-schema = { path = "../../src/cel-schema" }

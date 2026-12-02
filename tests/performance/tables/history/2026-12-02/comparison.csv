@@ -1,4 +1,4 @@
-"mode","table","rows","actors","phase","trials","ucell_mops","ucell_full_delta_mib","erlang_mops","erlang_full_delta_mib","ratio_ucell_to_ets"
+"mode","table","rows","actors","phase","trials","cel_mops","cel_full_delta_mib","erlang_mops","erlang_full_delta_mib","ratio_cel_to_ets"
 "native","set","100000","1","Insert","3","11.28592","10.45703125","4.659311167437005","13.21875","2.4222292940800005"
 "native","set","100000","1","Read","3","29.71768","10.45703125","8.163065394316874","13.21875","3.64050495304"
 "native","set","100000","1","Update","3","21.19138","10.45703125","9.831681610822715","13.21875","2.15541764256"

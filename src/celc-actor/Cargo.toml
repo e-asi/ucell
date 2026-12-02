@@ -1,0 +1,18 @@
+[package]
+name = "celc-actor"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+celc-parser = { path = "../celc-parser" }
+cel-schema = { path = "../cel-schema" }
+sha2 = "0.10"
+cel-wire = { path = "../cel-wire" }
+celc-mir = { path = "../celc-mir" }
+celc-llvm = { path = "../celc-llvm" }
+celc-native-async = { path = "../celc-native-async" }
+celc-hir = { path = "../celc-hir" }
+celc-effects = { path = "../celc-effects" }
+celc-ownership = { path = "../celc-ownership" }
+celc-async-mir = { path = "../celc-async-mir" }

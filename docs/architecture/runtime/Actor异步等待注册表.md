@@ -1,8 +1,8 @@
-# ucell Actor 异步等待与唤醒注册表（SRC）
+# cel Actor 异步等待与唤醒注册表（SRC）
 
-本轮新增 `ucell-nested-vm::wait_registry::WaitRegistry`，用于把已暂停的 Actor 续体和异步 I/O、RPC 回复或定时器事件关联起来。等待期间不占用 Scheduler worker；完成事件触发有界的一次性入队，执行者从自己的续体状态恢复。
+本轮新增 `cel-nested-vm::wait_registry::WaitRegistry`，用于把已暂停的 Actor 续体和异步 I/O、RPC 回复或定时器事件关联起来。等待期间不占用 Scheduler worker；完成事件触发有界的一次性入队，执行者从自己的续体状态恢复。
 
-它补齐的是 **Host 等待/唤醒协调层**，并非重新实现 `ucell-async-host`、`ucell-timer`、`ucell-io`、Mio、epoll 或 IOCP。还没有将所有 `.cer await` 表达式统一接入该注册表。
+它补齐的是 **Host 等待/唤醒协调层**，并非重新实现 `cel-async-host`、`cel-timer`、`cel-io`、Mio、epoll 或 IOCP。还没有将所有 `.cer await` 表达式统一接入该注册表。
 
 ## 接口
 
@@ -23,7 +23,7 @@ let delivery = waits.take_ready(ticket);
 
 ## 关键状态约束
 
-- 等待票据按单调 `u64` 分配，耗尽拒绝，不循环复用。I/O 使用 `ucell-io::OpToken { slot, generation }` 防止 OS 操作槽复用后误命中旧等待。
+- 等待票据按单调 `u64` 分配，耗尽拒绝，不循环复用。I/O 使用 `cel-io::OpToken { slot, generation }` 防止 OS 操作槽复用后误命中旧等待。
 - 同一个 Source 在消费完成事件前只能有一个注册。重复完成、超时、取消或 RPC 回包采用先到先得的终结竞争规则；已经产生事件的等待不会再次入队。
 - 等待注册及完成事件在短锁内确定状态，**Scheduler 的 enqueue 在锁外调用**。若 Scheduler 停止或拒绝任务，事件保留在 Ready 状态，可通过 `retry_wake` 重试或手动 `take_ready` 消费。
 - 带截止时间的等待由最小堆驱动 `expire_due(now,limit)`；每个 Host poll turn 最多处理 limit 条，过期但已完成的堆节点忽略。大量长期过期节点通过有界比例触发重建，不随重复注册无限累积。
@@ -33,7 +33,7 @@ let delivery = waits.take_ready(ticket);
 
 ## 原生 I/O 安全边界
 
-`complete_confirmed_io` 接受 `ucell-io::ConfirmedCompletion`，在原 NativeIo 回调 pin 保护的 `dispatch` 作用域内执行唤醒，同时核对等待任务的 **CodeImage version 与 release ID**。只有内核真正结束缓冲使用权后才允许这种确认；取消 I/O 意图不能直接释放内核仍可能引用的 `KernelBuffer`。
+`complete_confirmed_io` 接受 `cel-io::ConfirmedCompletion`，在原 NativeIo 回调 pin 保护的 `dispatch` 作用域内执行唤醒，同时核对等待任务的 **CodeImage version 与 release ID**。只有内核真正结束缓冲使用权后才允许这种确认；取消 I/O 意图不能直接释放内核仍可能引用的 `KernelBuffer`。
 
 若 OS 确认结果表明 `cancel_requested`，唤醒事件为 Cancelled，即便 OS 最终给出了 Bytes 数量。不同发布版本的确认事件被拒绝，不会唤醒错误镜像的 Handler。
 
@@ -47,7 +47,7 @@ let delivery = waits.take_ready(ticket);
 
 ## 源级 `.cer await` 连接层（本轮补充）
 
-已有 `WaitRegistry` 现在通过 `ucell-nested-vm::async_wake::AsyncWakeTask` 接到 `ucellc-continuation`、`ucell-async-vm::PlanMachine` 和 `ucell-coro::Frame`。`AsyncWakeTask` 的首次入队与后续唤醒使用此注册表的同一个 Scheduler；收到 `Step::Waiting` 后注册 RPC Source，释放工作线程；Host 通过 `take_effect` 领取已注册的单次效果意图，`complete_rpc` 将规范化响应准确送回原 Frame。多个 `await` 可顺序执行，不需要重复执行前序计算。
+已有 `WaitRegistry` 现在通过 `cel-nested-vm::async_wake::AsyncWakeTask` 接到 `celc-continuation`、`cel-async-vm::PlanMachine` 和 `cel-coro::Frame`。`AsyncWakeTask` 的首次入队与后续唤醒使用此注册表的同一个 Scheduler；收到 `Step::Waiting` 后注册 RPC Source，释放工作线程；Host 通过 `take_effect` 领取已注册的单次效果意图，`complete_rpc` 将规范化响应准确送回原 Frame。多个 `await` 可顺序执行，不需要重复执行前序计算。
 
 RPC 结果发送者需要在背压时保留原 payload，因此额外新增 `try_complete_rpc_owned(id,Vec<u8>)`；在 `BufferFull`、不存在的请求 ID、错误长度和重复完成时将**原始 Vec** 与错误一起返回，避免外部效果成功后因队列容量失去响应。老接口 `complete_rpc` 保持不变供无需保留原 Vec 的调用方使用。
 

@@ -4,7 +4,7 @@ const {spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..');
 const work=path.resolve(process.argv[2]||path.join(root,'target/service-lifecycle-smoke'));
 fs.mkdirSync(work,{recursive:true});
-const binary=path.join(root,'target/debug/ucell'+(process.platform==='win32'?'.exe':''));
+const binary=path.join(root,'target/debug/cel'+(process.platform==='win32'?'.exe':''));
 const children=[],sockets=[];
 const watchdog=setTimeout(()=>{
  console.error('service lifecycle checks timed out');process.exitCode=1;

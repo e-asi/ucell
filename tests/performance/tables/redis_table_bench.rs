@@ -1,11 +1,11 @@
 //! Release micro-benchmark for Redis-style `CacheTable` (TTL + sampled LRU) and `ZSetTable`.
-//! Run: `cargo run --release --locked -p ucell-table --example redis_table_bench`
+//! Run: `cargo run --release --locked -p cel-table --example redis_table_bench`
 
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
-use ucell_table::cache::CacheTable;
-use ucell_table::zset::ZSetTable;
+use cel_table::cache::CacheTable;
+use cel_table::zset::ZSetTable;
 
 fn main() {
     let n = 100_000usize;

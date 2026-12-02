@@ -1,6 +1,6 @@
 # 有界 Mio accept/read Actor 传输（源码原型）
 
-`ucell-net::read_reactor` 自己持有真实的非阻塞监听套接字，以及面向多条 TCP 客户端
+`cel-net::read_reactor` 自己持有真实的非阻塞监听套接字，以及面向多条 TCP 客户端
 连接的 Mio Poll 循环。新连接与收到的数据都以类型化 `ReadEvent` 消息投递给指定的
 `ActorRef<ReadEvent>`，**每个客户端都不占一个 worker 线程**。
 

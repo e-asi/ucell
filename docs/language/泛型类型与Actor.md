@@ -40,10 +40,10 @@ Actor 类型操作数和 Handler 选择器显式写类型参数；模式 `Lookup
 ## 可运行服务
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service generic_repository --json
-target/debug/ucell.exe run-project examples/select-service generic_values --json
-target/debug/ucell.exe serve examples/select-service/generic_resident.cer --actor Root
-target/debug/ucell.exe serve examples/select-service/generic_resident.cer --actor "Holder<String>"
+target/debug/cel.exe run-project examples/select-service generic_repository --json
+target/debug/cel.exe run-project examples/select-service generic_values --json
+target/debug/cel.exe serve examples/select-service/generic_resident.cer --actor Root
+target/debug/cel.exe serve examples/select-service/generic_resident.cer --actor "Holder<String>"
 node examples/select-service/generic-nominal-check.cjs
 ```
 

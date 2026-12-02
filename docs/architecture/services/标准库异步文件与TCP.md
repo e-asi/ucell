@@ -39,7 +39,7 @@ Rust 嵌入方使用 `scheduled_actor::Service::attach_with_io(&vm,actor_config,
 
 文件操作复用 `EffectExecutor`，默认两个 worker。每个操作从队列取出后再检查精确等待票据和截止；读写按 16 KiB 分块检查取消。同步磁盘调用始终在该池中执行，不占 Actor worker 或 TCP Reactor。写入不创建父目录，不保证原子替换或 fsync；错误或取消可能留下截断/部分写入的文件。
 
-TCP 使用新增 `ucell_net::exchange::Reactor`：一个 Mio Poll owner 管理所有连接，无用户/原生回调；命令与文件完成通过 Waker 唤醒该 owner。只接受数字 IP 和端口（IPv6 使用 `[::1]:port`），不进行 DNS。每个 TCP 请求使用一条独立连接，写完后 shutdown(Write)，响应须由对端关闭写方向/连接形成 EOF。它适合有此协议约定的一次请求，不自动处理 HTTP、TLS、帧协议、流式双工或连接池。
+TCP 使用新增 `cel_net::exchange::Reactor`：一个 Mio Poll owner 管理所有连接，无用户/原生回调；命令与文件完成通过 Waker 唤醒该 owner。只接受数字 IP 和端口（IPv6 使用 `[::1]:port`），不进行 DNS。每个 TCP 请求使用一条独立连接，写完后 shutdown(Write)，响应须由对端关闭写方向/连接形成 EOF。它适合有此协议约定的一次请求，不自动处理 HTTP、TLS、帧协议、流式双工或连接池。
 
 每次连接服务最多 32 次 syscall / 64 KiB 数据；预算耗尽的连接进入 dirty 队列继续处理，避免边沿 readiness 丢失。token 单调分配、不复用；readiness、截止、错误和取消都只操作当前注册。网络取消会在驱动下一轮关闭连接，已经被 socket 接受的字节不承诺撤回。
 
@@ -60,8 +60,8 @@ VM/service 关闭先取消 Actor 等待，再封闭 I/O 准入、唤醒并加入
 - `examples/async-io/main.cer`：5 个文件/网络 Handler。
 - `examples/vm-actor-bridge/src/bin/standard_io.rs`：宿主启用 I/O，调用文本保存/加载和回环 TCP 请求的源码。仅编译，没有执行。
 - `cargo check --workspace --all-features --locked`：编译衔接通过，日志 `target/standard-io-workspace-check.log`。
-- `ucellc actor-async-vm-check examples/async-io/main.cer IoService 1`：5 个 Handler 静态 lowering 通过，日志 `target/standard-io-source-check.log`；运行的是编译器检查入口，没有执行 Handler。
+- `celc actor-async-vm-check examples/async-io/main.cer IoService 1`：5 个 Handler 静态 lowering 通过，日志 `target/standard-io-source-check.log`；运行的是编译器检查入口，没有执行 Handler。
 
 按当前开发安排，没有跑测试、Clippy、示例程序、原生或 Linux 验收。本机仍有旧增量缓存锁清理权限提示。
 
-普通 `ucell run/eval` 尚未启动 Actor/async 服务；TCP listen/accept 和持久连接的 read/write/close、DNS/TLS、监督树绑定、自动 async callee、嵌套 await 与 native Owned ABI 继续开发。
+普通 `cel run/eval` 尚未启动 Actor/async 服务；TCP listen/accept 和持久连接的 read/write/close、DNS/TLS、监督树绑定、自动 async callee、嵌套 await 与 native Owned ABI 继续开发。

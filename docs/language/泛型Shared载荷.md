@@ -1,4 +1,4 @@
-> **状态说明（已禁用）**：通用可变 `Shared<T>` 已在 Program / Resident / Shell 三端禁用（见 `src/ucell-eval/src/shared_disabled_tests.rs`），本文仅作历史设计归档，不再作为当前语言能力承诺。
+> **状态说明（已禁用）**：通用可变 `Shared<T>` 已在 Program / Resident / Shell 三端禁用（见 `src/cel-eval/src/shared_disabled_tests.rs`），本文仅作历史设计归档，不再作为当前语言能力承诺。
 
 # 泛型 Shared 载荷
 
@@ -33,8 +33,8 @@ T 可实例化为标量、String、Vec、Map、Binary、符合现有 Copy/大小
 ## 示例
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service generic_shared --json
-target/debug/ucell.exe run-project examples/select-service generic_shared_values --json
+target/debug/cel.exe run-project examples/select-service generic_shared --json
+target/debug/cel.exe run-project examples/select-service generic_shared_values --json
 node examples/select-service/generic-shared-check.cjs
 ```
 

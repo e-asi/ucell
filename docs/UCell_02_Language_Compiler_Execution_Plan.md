@@ -1,15 +1,15 @@
-# UCell .cer 语言扩展、表达能力与编译器性能优化专项执行计划
+# cel .cer 语言扩展、表达能力与编译器性能优化专项执行计划
 
 > 文档版本：v1.0（2026-11-29 讨论汇总）  
 > 用途：供语言设计、编译器开发、标准库开发、编程智能体和验收人员直接执行。  
-> 审查基准：`e-asi/ucell`，`opt/actor-runtime-performance-20261129`，前次实际读取的 HEAD 为 `f2908bb8479b8610dd7dc70724324d2b767bc140`；实际执行前重新核对 HEAD。  
-> 配套文档：《UCell VM / Actor 运行时性能优化专项执行计划》。
+> 审查基准：`e-asi/cel`，`opt/actor-runtime-performance-20261129`，前次实际读取的 HEAD 为 `f2908bb8479b8610dd7dc70724324d2b767bc140`；实际执行前重新核对 HEAD。  
+> 配套文档：《cel VM / Actor 运行时性能优化专项执行计划》。
 
 ---
 
 ## 0. 目标与设计原则
 
-UCell 的目标是：**Erlang 的表达能力、Actor 与热更新 + 静态类型与所有权安全 + 现代语言的简洁表达 + JIT/AOT 原生效率**。
+cel 的目标是：**Erlang 的表达能力、Actor 与热更新 + 静态类型与所有权安全 + 现代语言的简洁表达 + JIT/AOT 原生效率**。
 
 设计重点不只是增加关键字，而是让高级表达式自动生成高效的执行路径。典型目标包括：不需要的集合不构造、不必要的中间容器不分配、能移动的数据不复制、能静态确定的调用不做动态查找、能够证明安全的检查不重复执行。
 
@@ -432,7 +432,7 @@ reverse = [x || x <- 100..=1 by -1]
 pairs = [a + b || a <- list1 && b <- list2]
 ```
 
-Range 是小型惰性值：start/end/step/是否闭区间，无需生成实际数组；明确零步长拒绝、方向、空区间、最大值溢出和长度计算。`&&` 在现有 UCell 不是布尔运算（布尔用 andalso/orelse），可作为推导式内的 Zip 候选；若 lexer/语法冲突，优先提供 `zip(...)`/`zip_exact(...)` 显式函数。截断最短或严格等长应明确区分，不把 Zip 称为线程并行。普通逗号生成器保留笛卡尔积语义。
+Range 是小型惰性值：start/end/step/是否闭区间，无需生成实际数组；明确零步长拒绝、方向、空区间、最大值溢出和长度计算。`&&` 在现有 cel 不是布尔运算（布尔用 andalso/orelse），可作为推导式内的 Zip 候选；若 lexer/语法冲突，优先提供 `zip(...)`/`zip_exact(...)` 显式函数。截断最短或严格等长应明确区分，不把 Zip 称为线程并行。普通逗号生成器保留笛卡尔积语义。
 
 追加 `[head, ...items]`、`#{...defaults, "port" => 8080}`、解构 for、带步长切片、Vec::repeat、反向索引等候选；必须定义展开时所有权/覆盖顺序、负索引边界与溢出、集合容量。`[1..=1000]` 是否表示收集 Range 易产生单元素/展开歧义，建议使用 `[x || x <- 1..=1000]` 或显式 `collect(range)`，不要静默将 Range 放入列表的语义改成展开。
 
@@ -736,7 +736,7 @@ end.
 
 ## 23. LC-20：函数效果系统（P1）
 
-UCell 已推导挂起属性；扩展为声明约束与可推导效果：
+cel 已推导挂起属性；扩展为声明约束与可推导效果：
 
 ```cer
 pure calculate_damage(a: i64, b: i64): i64 -> max(1, a - b).
@@ -906,20 +906,20 @@ SIMD 提供跨平台显式向量类型与算术/比较/掩码/加载，生成 Cr
 
 ## 31. LC-28：模块、工程工具及优化诊断（P1）
 
-模块：完善 alias/选择性 import/re-export、明确默认私有与显式 export、包内可见性、跨模块宏和协议/类型可见性。保留旧扁平模块名/调用形式兼容，正式决定层次命名空间与文件映射。包管理支持依赖版本、锁文件、可重复构建、离线依赖与单文件 `.ucp`/现有产物集成；热更新需要版本/schema 对照，不引入不受限运行时依赖装载。
+模块：完善 alias/选择性 import/re-export、明确默认私有与显式 export、包内可见性、跨模块宏和协议/类型可见性。保留旧扁平模块名/调用形式兼容，正式决定层次命名空间与文件映射。包管理支持依赖版本、锁文件、可重复构建、离线依赖与单文件 `.cpl`/现有产物集成；热更新需要版本/schema 对照，不引入不受限运行时依赖装载。
 
 开发工具：统一 formatter 的主语法、语义诊断、LSP（跳转、补全、重构、悬停、导入、编译错误、Actor 协议/消息查询）、API docs、测试属性、lint（未使用的返回值、意外拷贝、未消费 Ref、隐式分配、挂起借用）。优先复用编译器的 AST/HIR 与符号身份，不单独写出不一致的解析器。
 
 优化诊断建议先检查现有 CLI 能力，再增加缺失的命令，例如（目标 CLI，不保证当前可运行）：
 
 ```powershell
-ucellc build game.cer --explain-opt
-ucellc build game.cer --emit=mir
-ucellc build game.cer --emit=llvm-ir
-ucellc build game.cer --emit=asm
+celc build game.cer --explain-opt
+celc build game.cer --emit=mir
+celc build game.cer --emit=llvm-ir
+celc build game.cer --emit=asm
 ```
 
-也可以按项目主 `ucell` CLI 的命令规范提供等价参数。建议输出源码位置、pass、结果用途、成功/拒绝原因、消除的分配/复制/检查；默认不输出业务敏感内容。
+也可以按项目主 `cel` CLI 的命令规范提供等价参数。建议输出源码位置、pass、结果用途、成功/拒绝原因、消除的分配/复制/检查；默认不输出业务敏感内容。
 
 ```text
 [OPT] player.cer:42 unused comprehension output eliminated (VecNew/VecPush)
@@ -1021,17 +1021,17 @@ ucellc build game.cer --emit=asm
 
 | 方向 | 前次读取的源码或文档入口 |
 |---|---|
-| 词法/AST | `src/ucellc-lexer/src/lib.rs`、`src/ucellc-parser/src/lib.rs` |
-| 语法糖/闭包/导出 | `src/ucellc-parser/src/syntax_sugar.rs`、`anonymous.rs`、`exports.rs` |
-| 模式与 Binary | `src/ucellc-parser/src/list_patterns.rs`、`list_patterns/bytes.rs`、`seg_spec.rs` |
-| 推导式 | `src/ucellc-parser/src/comprehension.rs`、`src/ucellc-mir/src/nested.rs` |
-| 类型与集合 | `src/ucellc-hir/src/lib.rs`、`aggregates.rs` |
-| 泛型/trait/所有权 | `src/ucellc-mir/src/monomorphize.rs`、`nominal*.rs`、`traits.rs`、`owned_boundary.rs` |
-| MIR 优化 | `src/ucellc-mir/src/vector_liveness.rs`、`vector_liveness/private_vec.rs`、`const_table.rs` |
-| Async lowering | `src/ucellc-async-mir/src/control.rs`、`control_propagation.rs`、`owned*.rs` |
-| Actor 协议/Ref | `src/ucellc-actor/src/local_actor.rs`、`local_receive_calls.rs`、`nested_contract.rs`、`select.rs` |
-| LLVM / Cranelift | `src/ucellc-llvm/src/*`、`src/ucell-nested-vm/src/cranelift_jit*`、`resumable_jit*` |
-| 项目、Shell、CLI | `src/ucellc-project/src/*`、`src/ucell-eval/src/*` |
+| 词法/AST | `src/celc-lexer/src/lib.rs`、`src/celc-parser/src/lib.rs` |
+| 语法糖/闭包/导出 | `src/celc-parser/src/syntax_sugar.rs`、`anonymous.rs`、`exports.rs` |
+| 模式与 Binary | `src/celc-parser/src/list_patterns.rs`、`list_patterns/bytes.rs`、`seg_spec.rs` |
+| 推导式 | `src/celc-parser/src/comprehension.rs`、`src/celc-mir/src/nested.rs` |
+| 类型与集合 | `src/celc-hir/src/lib.rs`、`aggregates.rs` |
+| 泛型/trait/所有权 | `src/celc-mir/src/monomorphize.rs`、`nominal*.rs`、`traits.rs`、`owned_boundary.rs` |
+| MIR 优化 | `src/celc-mir/src/vector_liveness.rs`、`vector_liveness/private_vec.rs`、`const_table.rs` |
+| Async lowering | `src/celc-async-mir/src/control.rs`、`control_propagation.rs`、`owned*.rs` |
+| Actor 协议/Ref | `src/celc-actor/src/local_actor.rs`、`local_receive_calls.rs`、`nested_contract.rs`、`select.rs` |
+| LLVM / Cranelift | `src/celc-llvm/src/*`、`src/cel-nested-vm/src/cranelift_jit*`、`resumable_jit*` |
+| 项目、Shell、CLI | `src/celc-project/src/*`、`src/cel-eval/src/*` |
 | 现有测试/示例 | `tests/integration/syntax-audit-probes.json`、`syntax-audit-windows.cjs`、`tests/stdlib/syntax_expr_block_test.cer`、`examples/comprehensions/main.cer` |
 | 现有规范 | `docs/language/语言参考.md`、`语法审计.md`、`挂起推导式与函数值.md`、`错误传播与复杂挂起表达式.md`、`Ref与选择性接收.md` |
 

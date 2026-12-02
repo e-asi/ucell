@@ -32,7 +32,7 @@ Actor 的 .cer 源码
 
 ## 原生标量核心的调用约定
 
-每个处理器对应的 LLVM 核心恰好导出一个带 `i32` 状态的 `ucell_actor_<Actor>_<Handler>_core` 符号。参数依次为：
+每个处理器对应的 LLVM 核心恰好导出一个带 `i32` 状态的 `cel_actor_<Actor>_<Handler>_core` 符号。参数依次为：
 
 1. 全部 Actor 状态字段，按源码/schema 顺序，每个值一个 `i64` 位模式。
 2. 全部消息参数，按声明顺序，每个一个 `i64`。
@@ -40,7 +40,7 @@ Actor 的 .cer 源码
 
 Rust ABI 包装层会把 bool 规范化为 0/1；无符号 `u64` 在原生 FFI 边界上与相同的 64 位 `i64` 位模式一一对应。在内部，LLVM 把 bool 类型检查为 `i1`，并对 `u64` 使用正确的无符号带检查算术与比较。
 
-成功完成时，LLVM 把更新后的状态字段与可选回复写入提供的私有栈单元并返回 0。规范的 Rust 桥接把标量转回 `ucell_schema::Value`，并序列化完整的下一状态与回复。Actor 状态或邮箱数据中不存储任何原生指针。
+成功完成时，LLVM 把更新后的状态字段与可选回复写入提供的私有栈单元并返回 0。规范的 Rust 桥接把标量转回 `cel_schema::Value`，并序列化完整的下一状态与回复。Actor 状态或邮箱数据中不存储任何原生指针。
 
 带检查的溢出/除法错误与循环预算耗尽返回状态 3，而不是调用 LLVM `trap`：一条畸形的 Actor 消息绝不能终止整个多 Actor 虚拟机。每条错误路径都在原生输出存储**之前**到达状态返回。Rust 桥接会拒绝非零状态，且不提交任何规范状态。
 
@@ -63,8 +63,8 @@ Rust ABI 包装层会把 bool 规范化为 0/1；无符号 `u64` 在原生 FFI �
 ## 新增命令与产物
 
 ```shell
-ucellc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
-ucellc actor-llvm-build    input.cer ACTOR VERSION OUT_DIR
+celc actor-llvm-generate input.cer ACTOR VERSION OUT_DIR
+celc actor-llvm-build    input.cer ACTOR VERSION OUT_DIR
 ```
 
 生成器会创建 `src/lib.rs`、`actor.ll`、`build.rs`、`Cargo.toml`、`initial-state.bin`、`state-schema.txt` 与 `message-catalog.bin`。

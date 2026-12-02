@@ -8,15 +8,15 @@
 
 ```powershell
 # 把 examples/http-service/service.conf 里的 tls = false 改成 true
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run examples/http-service/main.cer --allow-io --timeout-ms 300000
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run examples/http-service/main.cer --allow-io --timeout-ms 300000
 ```
 
 另开一个终端：
 
 ```powershell
-target/debug/ucell.exe run examples/https-client/main.cer --allow-io
-# ucell http service
+target/debug/cel.exe run examples/https-client/main.cer --allow-io
+# cel http service
 # {"ok":true}
 # certificate mismatch rejected
 ```
@@ -25,7 +25,7 @@ target/debug/ucell.exe run examples/https-client/main.cer --allow-io
 
 | 请求 | 断言 |
 | --- | --- |
-| `GET /`（`server_name = localhost`） | 200，正文等于 `ucell http service\n` |
+| `GET /`（`server_name = localhost`） | 200，正文等于 `cel http service\n` |
 | `GET /health` | 200，正文等于 `{"ok":true}\n` |
 | `GET /`（`server_name = not-the-owner.test`） | **`tls_connect` 本身必须失败**，否则证明前两个请求没做校验 |
 

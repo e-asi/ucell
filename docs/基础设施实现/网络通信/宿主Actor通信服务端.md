@@ -1,6 +1,6 @@
 # Host 集成的 Actor Wire TCP 服务
 
-`ucell-net::wire_service::ActorWireServer` 是给这批非阻塞网络组件提供的
+`cel-net::wire_service::ActorWireServer` 是给这批非阻塞网络组件提供的
 具体编排层：
 
 - 一个 Mio TCP accept/read 反应器，带每连接显式 credit。

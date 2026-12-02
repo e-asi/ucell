@@ -3,16 +3,16 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{
     local_actor::Catalog,
     scheduled_actor::{Config, ScheduledActor, Service},
 };
-use ucell_runtime::Vm;
-use ucell_schema::Value as Reply;
-use ucellc_mir::sum_layout::Value;
+use cel_runtime::Vm;
+use cel_schema::Value as Reply;
+use celc_mir::sum_layout::Value;
 
-#[path = "../../../src/ucell-distributed/examples/support/mod.rs"]
+#[path = "../../../src/cel-distributed/examples/support/mod.rs"]
 mod support;
 
 mod read_path;
@@ -46,8 +46,8 @@ fn main() {
     } else {
         crud_program(name)
     };
-    let ast = ucellc_parser::parse(&program).unwrap();
-    let prepared = ucellc_actor::local_actor::prepare(&ast).unwrap();
+    let ast = celc_parser::parse(&program).unwrap();
+    let prepared = celc_actor::local_actor::prepare(&ast).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let catalog = Arc::new(Catalog::compile_managed(&prepared, image.clone()).unwrap());
     let mut vm = Vm::new(workers, 128).unwrap();
@@ -55,7 +55,7 @@ fn main() {
         &vm,
         Config {
             max_actors: workers + 1,
-            frame: ucell_nested_vm::owned_async::Options {
+            frame: cel_nested_vm::owned_async::Options {
                 fuel: (count as u64).saturating_mul(10_000),
                 ..Default::default()
             },

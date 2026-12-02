@@ -1,0 +1,14 @@
+[package]
+name = "celc-async-mir"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+celc-parser = { path = "../celc-parser" }
+celc-continuation = { path = "../celc-continuation" }
+celc-mir = { path = "../celc-mir" }
+celc-hir = { path = "../celc-hir" }
+celc-effects = { path = "../celc-effects" }
+celc-ownership = { path = "../celc-ownership" }
+sha2 = "0.10"

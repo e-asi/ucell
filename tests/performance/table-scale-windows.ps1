@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
     if (!$Binary) {
-        cargo build --release --locked -p ucell-eval --example table_scale
+        cargo build --release --locked -p cel-eval --example table_scale
         if ($LASTEXITCODE) { throw 'Table benchmark build failed' }
         $metadata = cargo metadata --locked --format-version=1 --no-deps | ConvertFrom-Json
         $Binary = Join-Path $metadata.target_directory 'release/examples/table_scale.exe'

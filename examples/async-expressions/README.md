@@ -11,9 +11,9 @@ if await number(4)>3 { return total+await number(1); }
 保留从左到右的求值顺序与布尔短路。较早的同步参数在后续参数等待之前执行；前面失败时不执行后面的 await。集合变更调用保留简单局部接收者，例如 `vec_push(values,await load())` 修改原集合。
 
 ```powershell
-target/debug/ucell.exe run examples/async-expressions/main.cer --json
-target/debug/ucell.exe run examples/async-expressions/actor.cer --actor Counter --handler Add --json
-Get-Content examples/async-expressions/session.txt -Raw | target/debug/ucell.exe shell --json
+target/debug/cel.exe run examples/async-expressions/main.cer --json
+target/debug/cel.exe run examples/async-expressions/actor.cer --actor Counter --handler Add --json
+Get-Content examples/async-expressions/session.txt -Raw | target/debug/cel.exe shell --json
 ```
 
 main 返回 50，输出 `abcdefghijk`；Actor 首次返回 6（常驻连续调用为 6、11）；Shell 最终返回 11，仅保留用户绑定 total。

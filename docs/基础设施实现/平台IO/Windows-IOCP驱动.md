@@ -1,7 +1,7 @@
 # Windows IOCP 原生 TCP 全双工后端 —— 源码里程碑
 
 工作分支：`feature/runtime-s0`。本设计描述新增的仅 Windows 的
-`ucell_io::windows_iocp::IocpWriter` 与 `ucell_net::{IocpWriter, iocp_actor}` 接口面。
+`cel_io::windows_iocp::IocpWriter` 与 `cel_net::{IocpWriter, iocp_actor}` 接口面。
 
 **验证状态：** 仅提交了源码。**未做** Windows 编译、网络集成执行、测试结果、
 sanitizer、QPS 测量或生产级健壮性认证。
@@ -51,7 +51,7 @@ sanitizer、QPS 测量或生产级健壮性认证。
 调用 `poll_kernel`，然后排空 `try_take_ready`。为此提供了一个
 Actor 兼容适配层：
 
-`ucell_net::iocp_actor::try_forward_one`
+`cel_net::iocp_actor::try_forward_one`
 
 它消费一个已确认的完成，在该完成 Callback 分类的镜像 pin 下执行一个原生 Guest
 映射器，并**把 `PinnedResource<Message>` 本身作为邮箱值**提交。

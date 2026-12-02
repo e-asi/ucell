@@ -1,7 +1,7 @@
 # 多套接字非阻塞 TCP 写反应器
 
-`ucell-net::write_reactor` 用**一个** Mio 操作系统就绪通知轮询线程服务**多个**已注册的
-TCP 套接字。它接受有界的跨线程命令，用一份共享的 `ucell-io::OperationTable`
+`cel-net::write_reactor` 用**一个** Mio 操作系统就绪通知轮询线程服务**多个**已注册的
+TCP 套接字。它接受有界的跨线程命令，用一份共享的 `cel-io::OperationTable`
 做带代数标记的 `OpToken` 追踪，并在每个已排队或活跃的原生自有缓冲区上持有
 `RetainReason::NativeIo` pin，直到收到确认的发送完成。
 

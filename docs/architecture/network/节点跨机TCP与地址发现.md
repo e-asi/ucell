@@ -1,6 +1,6 @@
 # 节点跨机 TCP 与地址发现
 
-后续进度（2026-11-13）：[节点重连、credit 与批量发送](节点重连流控与批量发送.md) 已实现 UCELRPC3、请求/回复独立窗口、默认自动重连、原地 session 替换和多消息 gather batch；原累计会话额度仅保留在独立 transport。下文保留跨机配置初版的实现与验证记录，旧“待开发”以新增量为准；仍未完成双机与性能验收。
+后续进度（2026-11-13）：[节点重连、credit 与批量发送](节点重连流控与批量发送.md) 已实现 CELRPC03、请求/回复独立窗口、默认自动重连、原地 session 替换和多消息 gather batch；原累计会话额度仅保留在独立 transport。下文保留跨机配置初版的实现与验证记录，旧“待开发”以新增量为准；仍未完成双机与性能验收。
 
 2026-11-13 源码增量，沿用可信内网的 Cookie 认证 + 明文 TCP。节点跨机配置、按主机发现、聚集写与服务端入站唤醒已接入源码；只做编译和静态检查，尚未执行双机连接、网络业务或性能验收。
 
@@ -20,17 +20,17 @@ IPv4/IPv6 地址字面量均可配置，监听和通告使用相同地址族；�
 
 ## 每台主机一个发现服务
 
-`ucell-noded --listen 0.0.0.0:45369 --allow-remote-queries` 显式允许可信内网 LOOKUP/LIST，注册连接仍只允许 loopback。网络模式可登记非回环的业务地址；默认模式维持原有回环限制。网络查询本身不使用 Cookie，返回元数据不构成节点认证，实际业务连接仍要完成双向 Cookie 握手。
+`cel-noded --listen 0.0.0.0:45369 --allow-remote-queries` 显式允许可信内网 LOOKUP/LIST，注册连接仍只允许 loopback。网络模式可登记非回环的业务地址；默认模式维持原有回环限制。网络查询本身不使用 Cookie，返回元数据不构成节点认证，实际业务连接仍要完成双向 Cookie 握手。
 
 本机节点通过 127.0.0.1 向自己的发现服务登记，持有 TCP 租约；对端通过 --peer-discovery 查询它。业务消息始终节点直接传输，发现进程不转发。
 
-DiscoveryClient::with_timeout 保持本机控制客户端，新增 for_queries 接受远程地址并禁止注册。NodeManager::bind 保留原用法，新增 bind_with_peer_discovery 分离本机登记与对端查询。ucell node names/lookup 使用只读客户端，可查询显式指定的对端地址。
+DiscoveryClient::with_timeout 保持本机控制客户端，新增 for_queries 接受远程地址并禁止注册。NodeManager::bind 保留原用法，新增 bind_with_peer_discovery 分离本机登记与对端查询。cel node names/lookup 使用只读客户端，可查询显式指定的对端地址。
 
 握手前再次查验对端身份、地址与注册 generation；节点重启或注册替换会使旧结果失效，不自动连接同名新实例。LocalDev 在拨号前拒绝发现表中的非回环地址。原 connection_id、NodeId/incarnation、导出代际和 Ref fencing 保持不变。
 
 ## 静态模式
 
-`ucell-noded ... --check` 验证配置后直接返回，不绑定端口。run/serve-node 的 --check 校验新的地址配置、源码与导出白名单，不读取 Cookie、生成身份、登记发现、创建 VM 或连接网络。无通告的通配监听、通配通告、不同地址族、远程登记控制地址和 LocalDev 的非回环配置均提前拒绝。
+`cel-noded ... --check` 验证配置后直接返回，不绑定端口。run/serve-node 的 --check 校验新的地址配置、源码与导出白名单，不读取 Cookie、生成身份、登记发现、创建 VM 或连接网络。无通告的通配监听、通配通告、不同地址族、远程登记控制地址和 LocalDev 的非回环配置均提前拒绝。
 
 serve-node 的 checked/ready 元数据增加 transport=tcp、encrypted=false、本机监听/通告、登记与对端发现地址。checked 中端口 0 是尚未绑定的配置；ready 中输出实际 bound/published 地址，不把静态检查当作可达性证明。
 

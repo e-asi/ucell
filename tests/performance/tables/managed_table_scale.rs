@@ -1,9 +1,9 @@
 //! Capacity acceptance through compiled .cer handlers and the resident Actor service.
-#[path = "../../../src/ucell-distributed/examples/support/mod.rs"]
+#[path = "../../../src/cel-distributed/examples/support/mod.rs"]
 mod support;
 use std::time::{Duration, Instant};
-use ucell_eval::resident::{Plan, Session};
-use ucellc_mir::sum_layout::Value;
+use cel_eval::resident::{Plan, Session};
+use celc_mir::sum_layout::Value;
 
 const PROGRAM: &str = include_str!("managed_table_scale.cer");
 

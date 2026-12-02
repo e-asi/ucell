@@ -55,7 +55,7 @@ fn main() -> Result<u64, String> {
 
 这个程序返回 `Ok(1)`。复制 `data` 让调用方可以继续用原 Binary。传给 `Add` 的则是指向同一个计数 cell 的句柄。
 
-实现入口见[邮箱准入与建帧](../../src/ucell-nested-vm/src/async_actor.rs#L189)、[类型化编解码](../../src/ucellc-actor/src/nested_contract.rs#L59)和[拥有型值的边界编码](../../src/ucellc-mir/src/owned_boundary.rs)。
+实现入口见[邮箱准入与建帧](../../src/cel-nested-vm/src/async_actor.rs#L189)、[类型化编解码](../../src/celc-actor/src/nested_contract.rs#L59)和[拥有型值的边界编码](../../src/celc-mir/src/owned_boundary.rs)。
 
 ## Shared GC 会停住哪些 Actor
 
@@ -65,7 +65,7 @@ fn main() -> Result<u64, String> {
 
 包含 Shared cell 类型的本地服务会启用收集。启用后，本地控制循环在处理命令或等待到期后尝试扫描。通常遇到正在执行的 Actor 就跳过本轮。连续因执行锁争用推迟 8 次后，会等到执行片边界再收集。执行片约束的是 Actor 让出锁的时机，整轮收集仍要扫描当前根图，其耗时随 Actor 数量、可检查的状态和帧、可达 cell 与回复的数量变化。当前实现没有按固定时间切分标记工作，也没有已验证的 GC 停顿上界。宿主的 `shared_stats()` 可以看到收集轮数、活跃和已回收 cell 数，延迟需结合实际服务负载测量。
 
-查看[根图与回收触发](../architecture/services/服务Shared跨Actor自动回收.md)、[收集器实现](../../src/ucell-nested-vm/src/shared_gc.rs#L8)及[争用推迟阈值](../../src/ucell-nested-vm/src/shared_resources.rs#L31)。
+查看[根图与回收触发](../architecture/services/服务Shared跨Actor自动回收.md)、[收集器实现](../../src/cel-nested-vm/src/shared_gc.rs#L8)及[争用推迟阈值](../../src/cel-nested-vm/src/shared_resources.rs#L31)。
 
 ## 按数据归属选择存储
 
@@ -102,4 +102,4 @@ API、限额和等待语义见[共享表](../api/std_table.md)、[原子量](../
 
 ## Term 的字节快照
 
-`std_term:term_to_binary` 将动态纯值写为 ucell 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/std_term.md)
+`std_term:term_to_binary` 将动态纯值写为 cel 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/std_term.md)

@@ -352,7 +352,7 @@ pub fn process_case(name: &str) -> u64 {
 }
 
 pub fn tcp_echo(port: &str) -> u64 {
-    let payload = b"ucell-bench:loopback\n";
+    let payload = b"cel-bench:loopback\n";
     let mut socket = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))

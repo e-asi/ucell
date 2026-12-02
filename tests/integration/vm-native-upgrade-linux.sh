@@ -4,13 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-CLANG="${UCELL_CLANG:-clang}"
-export UCELL_CLANG="$(command -v "$CLANG")"
+CLANG="${CEL_CLANG:-clang}"
+export CEL_CLANG="$(command -v "$CLANG")"
 
-cargo build --locked -p ucellc -p ucell-vm-actor-bridge-demo --bins
+cargo build --locked -p celc -p cel-vm-actor-bridge-demo --bins
 
 TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-COMPILER="$TARGET_DIR/debug/ucellc"
+COMPILER="$TARGET_DIR/debug/celc"
 DEMO="$TARGET_DIR/debug/native_hot_upgrade"
 
 WORK_ROOT="$TARGET_DIR/native actor smoke linux/$$"

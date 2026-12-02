@@ -7,8 +7,8 @@
 生产包使用部署者自己的密钥签名：
 
 ```powershell
-ucell bundle sign examples/signed-hot-update/package ucell-source-v1 E:/keys/publisher.seed publisher 7 E:/releases/counter-7.arb
-ucell serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle E:/releases/counter-7.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry counter --upgrade-min-counter 7
+cel bundle sign examples/signed-hot-update/package cel-source-v1 E:/keys/publisher.seed publisher 7 E:/releases/counter-7.arb
+cel serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle E:/releases/counter-7.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry counter --upgrade-min-counter 7
 ```
 
 随后输入 session.txt 中的各行。Add(5) 返回 5；`:upgrade` 发布成功，counter 为 7、Schema 为 2；Add(7) 返回 112，Label() 仍为 kept；重复升级同一包被拒绝，Total() 仍为 112。
@@ -16,8 +16,8 @@ ucell serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle E
 也可生成公开固定测试密钥签名的临时样例。此密钥只能用于本例：
 
 ```powershell
-cargo run -p ucell-eval --example signed_publication_fixture -- target/signed-update-demo
-Get-Content examples/signed-hot-update/session.txt -Raw | target/debug/ucell.exe serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle target/signed-update-demo/counter-7.arb --upgrade-trust fixture-only=target/signed-update-demo/fixture.pub --upgrade-entry counter
+cargo run -p cel-eval --example signed_publication_fixture -- target/signed-update-demo
+Get-Content examples/signed-hot-update/session.txt -Raw | target/debug/cel.exe serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle target/signed-update-demo/counter-7.arb --upgrade-trust fixture-only=target/signed-update-demo/fixture.pub --upgrade-entry counter
 ```
 
 生成器不覆盖已有产物；再次运行时选择一个新输出目录。生产密钥不要使用此固定测试密钥。
@@ -25,7 +25,7 @@ Get-Content examples/signed-hot-update/session.txt -Raw | target/debug/ucell.exe
 远程服务采用相同参数，并显式配置公开 Handler：
 
 ```powershell
-ucell serve-node examples/signed-hot-update/v1.cer --actor Counter --export counter --export-handler Add --export-handler Total --export-handler Label --node beta@host-b --accept alpha@host-a --cookie-env UCELL_CLUSTER_COOKIE --upgrade-bundle E:/releases/counter-next.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry counter --upgrade-min-counter 7 --check
+cel serve-node examples/signed-hot-update/v1.cer --actor Counter --export counter --export-handler Add --export-handler Total --export-handler Label --node beta@host-b --accept alpha@host-a --cookie-env CEL_CLUSTER_COOKIE --upgrade-bundle E:/releases/counter-next.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry counter --upgrade-min-counter 7 --check
 ```
 
 `--check` 验签、编译、检查兼容性及公开集合，不读取 Cookie、不启动 VM/节点。运行时移除 `--check`，使用原有发现服务和节点部署流程；服务监视指定本地文件，内容改变后在请求间隙尝试一次。包可在启动后放入路径；缺失/损坏会输出失败回执并保留原服务，修正文件内容后再次尝试。部署时宜先写完整临时文件，再替换指定路径。

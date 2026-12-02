@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build and package the ucell Linux release archive (.tar.gz + .sha256).
+# Build and package the cel Linux release archive (.tar.gz + .sha256).
 #
 # Prerequisites (Linux build host):
 #   1. Rust toolchain (rustup) with target (default: x86_64-unknown-linux-gnu)
 #   2. C compiler & linker: gcc or clang, plus libc dev headers (build-essential / gcc)
 #   3. Standard archive/hash utilities: tar, gzip, sha256sum (or shasum)
-#   4. Optional: clang in PATH (only needed if validating `ucell build` native AOT)
+#   4. Optional: clang in PATH (only needed if validating `cel build` native AOT)
 #
 # Usage:
 #   ./scripts/release-linux.sh
@@ -124,7 +124,7 @@ else
 fi
 
 echo "==> Building ${PACKAGE_NAME} (${TARGET_TRIPLE})..."
-CARGO_ARGS=(build -p cel -p cel-noded -p ucell-value-runtime --release --target "$TARGET_TRIPLE" --locked --target-dir "$BUILD_DIR")
+CARGO_ARGS=(build -p cel -p cel-noded -p cel-value-runtime --release --target "$TARGET_TRIPLE" --locked --target-dir "$BUILD_DIR")
 if [[ "$OFFLINE" -eq 1 ]]; then
   CARGO_ARGS+=(--offline)
 fi
@@ -147,7 +147,7 @@ for bin in cel cel-noded; do
   fi
 done
 
-cp "${RELEASE_DIR}/libucell_value_runtime.a" "${STAGING}/lib/libucell_value_runtime.a"
+cp "${RELEASE_DIR}/libcel_value_runtime.a" "${STAGING}/lib/libcel_value_runtime.a"
 cp stdlib/std/*.cer "${STAGING}/stdlib/std/"
 cp stdlib/README.md "${STAGING}/stdlib/README.md"
 cp examples/http-service/main.cer examples/http-service/service.conf "${STAGING}/examples/http-service/"
@@ -165,7 +165,7 @@ fi
   echo "cel workspace Cargo license declaration: MIT OR Apache-2.0"
   echo ""
   echo "Cargo dependencies resolved for ${TARGET_TRIPLE}:"
-  TREE_ARGS=(tree -p cel -p cel-noded -p ucell-value-runtime --target "$TARGET_TRIPLE" --edges normal,build --prefix none --format '{p}  ({l})' --locked)
+  TREE_ARGS=(tree -p cel -p cel-noded -p cel-value-runtime --target "$TARGET_TRIPLE" --edges normal,build --prefix none --format '{p}  ({l})' --locked)
   if [[ "$OFFLINE" -eq 1 ]]; then TREE_ARGS+=(--offline); fi
   cargo "${TREE_ARGS[@]}" | sort -u
 } > "${STAGING}/THIRD-PARTY-NOTICES.txt"

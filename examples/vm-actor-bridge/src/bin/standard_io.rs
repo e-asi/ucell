@@ -4,21 +4,21 @@ use std::sync::Arc;
 use std::time::{Duration,SystemTime,UNIX_EPOCH};
 use std::io::{Read,Write};
 use std::net::TcpListener;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config,Call},std_io};
-use ucell_runtime::Vm;
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config,Call},std_io};
+use cel_runtime::Vm;
+use celc_mir::sum_layout::Value;
 
 fn receive(plan:&Plan,id:u32,call:Call)->Value{
  let wire=call.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
  let shape=plan.contract().handlers.iter().find(|handler|handler.id==id).unwrap().output.as_ref().unwrap();
- ucellc_actor::nested_contract::decode_typed(shape,&wire).unwrap()
+ celc_actor::nested_contract::decode_typed(shape,&wire).unwrap()
 }
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../async-io/main.cer")).unwrap();
+ let ast=celc_parser::parse(include_str!("../../../async-io/main.cer")).unwrap();
  let plan=Arc::new(Plan::compile(&ast,"IoService",1).unwrap());
  let suffix=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
- let root=std::env::temp_dir().join(format!("ucell-io-{}-{suffix}",std::process::id()));
+ let root=std::env::temp_dir().join(format!("cel-io-{}-{suffix}",std::process::id()));
  std::fs::create_dir(&root).unwrap();
  let mut vm=Vm::new(2,4).unwrap();
  let service=Service::attach_with_io(&vm,Config::default(),std_io::Config{root:root.clone(),..Default::default()}).unwrap();

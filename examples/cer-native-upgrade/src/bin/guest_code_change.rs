@@ -6,16 +6,16 @@ use std::time::{Duration,Instant};
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest,Sha256};
-use ucell_app::{CallError,GuestBatchError,GuestError,VersionedActorRef};
-use ucell_release::{CommitProgress,Error,ReleaseManager,RoutedActorMessage};
-use ucell_runtime::{ActorDecision,Runtime};
-use ucell_schema::{Field,Kind,Schema,Value,decode,encode};
-use ucell_wire::WireEnvelope;
+use cel_app::{CallError,GuestBatchError,GuestError,VersionedActorRef};
+use cel_release::{CommitProgress,Error,ReleaseManager,RoutedActorMessage};
+use cel_runtime::{ActorDecision,Runtime};
+use cel_schema::{Field,Kind,Schema,Value,decode,encode};
+use cel_wire::WireEnvelope;
 
 const TIMEOUT:Duration=Duration::from_secs(10);
 
 fn schema(version:u32)->Schema{
-    let digest=Sha256::digest(b"ucell.Actor.type_id.v1\0\0Checkpoint");
+    let digest=Sha256::digest(b"cel.Actor.type_id.v1\0\0Checkpoint");
     let type_id=u128::from_le_bytes(digest[..16].try_into().unwrap());
     let (name,kind,default)=if version==1{
         ("count",Kind::U64,Value::U64(0))
@@ -103,7 +103,7 @@ fn main(){
     let next=prepare(2);
     let program=releases.activate(old).unwrap();
     let mut runtime=Runtime::new(1,1).unwrap();
-    let spawn=|count|ucell_app::spawn(&runtime,8,program.clone(),
+    let spawn=|count|cel_app::spawn(&runtime,8,program.clone(),
         record([(1,Value::U64(count))])).unwrap();
     let first=spawn(17);
     let second=spawn(99);

@@ -12,7 +12,7 @@ main()->i64 {
     original=clone(notes);
 
     str_insert(notes[0].text,6,",");
-    str_replace_range(notes[0].text,8,13,"ucell");
+    str_replace_range(notes[0].text,8,13,"cel");
     str_push(notes[0].text,"!");
     removed=str_remove_range(notes[0].text,6,8);
     print("removed=");
@@ -23,7 +23,7 @@ main()->i64 {
     print(original[0].text);
     print("\n");
 
-    found:Option<u64>=str_find(notes[0].text,"ucell");
+    found:Option<u64>=str_find(notes[0].text,"cel");
     case found of
         Some(position) -> print_u64(position);
         None -> print("missing")

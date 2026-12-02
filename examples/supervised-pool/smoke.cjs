@@ -16,7 +16,7 @@ const watchdog=setTimeout(()=>{console.error('pool check timed out');if(child)ch
 async function main(){
  await new Promise(resolve=>peer.listen(0,'127.0.0.1',resolve));
  const address='127.0.0.1:'+peer.address().port;
- child=spawn(path.join(root,'target/debug/ucell.exe'),['run-project',__dirname,'app','--allow-io','--json','--timeout-ms','12000','--',address],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
+ child=spawn(path.join(root,'target/debug/cel.exe'),['run-project',__dirname,'app','--allow-io','--json','--timeout-ms','12000','--',address],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
  let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
  const status=await new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',resolve);});
  fs.writeFileSync(path.join(work,'service.stdout.log'),stdout);fs.writeFileSync(path.join(work,'service.stderr.log'),stderr);

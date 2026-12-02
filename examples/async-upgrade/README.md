@@ -3,7 +3,7 @@
 这是可信 Rust 宿主的功能示例，使用实际 M:N 调度器与外部等待票据；不是签名发布 CLI。v1.cer 和 v2.cer 是同一 Actor 的两个版本。宿主以 `hold` 为外部等待点，在旧回合等待时排队一个升级和下一条消息。
 
 ```powershell
-cargo run -p ucell-eval --example async_live_upgrade --locked --offline
+cargo run -p cel-eval --example async_live_upgrade --locked --offline
 ```
 
 预期结果：

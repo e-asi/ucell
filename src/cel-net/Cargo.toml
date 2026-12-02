@@ -1,0 +1,23 @@
+[package]
+name = "cel-net"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-tls = { path = "../cel-tls" }
+mio = { version = "1", features = ["os-poll", "net"] }
+cel-io = { path = "../cel-io" }
+cel-lifecycle = { path = "../cel-lifecycle" }
+cel-runtime = { path = "../cel-runtime" }
+cel-wire = { path = "../cel-wire" }
+cel-app = { path = "../cel-app" }
+cel-schema = { path = "../cel-schema" }
+sha2 = "0.10"
+getrandom = "0.3"
+
+[dev-dependencies]
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

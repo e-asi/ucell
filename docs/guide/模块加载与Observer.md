@@ -2,28 +2,28 @@
 
 ## 模块从哪里加载
 
-`ucell run FILE.cer` 和 `ucell serve FILE.cer` 默认搜索入口文件的目录。`run-project` 使用项目根目录。`shell` 使用 `--module-root DIR`，默认为当前目录。模块名 `domain.math` 对应目录中的 `domain/math.cer`。
+`cel run FILE.cer` 和 `cel serve FILE.cer` 默认搜索入口文件的目录。`run-project` 使用项目根目录。`shell` 使用 `--module-root DIR`，默认为当前目录。模块名 `domain.math` 对应目录中的 `domain/math.cer`。
 
 ```console
-ucell run main.cer -pa lib -pz vendor
-ucell run-project . main -pa lib
-ucell shell --module-root src -pz vendor
+cel run main.cer -pa lib -pz vendor
+cel run-project . main -pa lib
+cel shell --module-root src -pz vendor
 ```
 
-搜索顺序为最后一次指定的 `-pa` 优先，其后是入口目录，再按顺序搜索 `-pz` 和环境变量 `UCELL_CODE_PATH` 中的目录。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号。命中第一个文件后即校验其声明和依赖，错误会指出该文件。随包标准库使用保留名称。使用 `.ucp` 时，包内模块优先于外部目录。
+搜索顺序为最后一次指定的 `-pa` 优先，其后是入口目录，再按顺序搜索 `-pz` 和环境变量 `CEL_CODE_PATH` 中的目录。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号。命中第一个文件后即校验其声明和依赖，错误会指出该文件。随包标准库使用保留名称。使用 `.cpl` 时，包内模块优先于外部目录。
 
 源码中的 `peer:calc(3)` 或 `domain::math::identity(8)` 会自动查找相应模块。程序启动时链接静态引用，Shell 在提交时解析首次引用。Shell 也支持 `load("peer").`、`reload().` 和 `modules().`。
 
 ## 部署编译模块与查询编译信息
 
-`ucell compile` 默认把每个模块写入项目的 `ebin` 目录。部署时可以只复制依赖的 `.ucm` 文件。点分模块 `domain.math` 的产物是 `domain.math.ucm`。搜索每个目录时先查 `domain/math.cer`，再查 `domain.math.ucm`。目录之间仍遵循 `-pa` 和 `-pz` 的优先级。
+`cel compile` 默认把每个模块写入项目的 `cbin` 目录。部署时可以只复制依赖的 `.ccm` 文件。点分模块 `domain.math` 的产物是 `domain.math.ccm`。搜索每个目录时先查 `domain/math.cer`，再查 `domain.math.ccm`。目录之间仍遵循 `-pa` 和 `-pz` 的优先级。
 
 ```console
-ucell compile . --out-dir ebin --debug-info --deterministic
-ucell shell -pa ebin
+cel compile . --out-dir ebin --debug-info --deterministic
+cel shell -pa ebin
 ```
 
-每个编译模块自动导出 `module_info/0` 和 `module_info/1`。它们返回 UCell 的 `Json`，可以直接交给 `std::json::get` 或 `std::json::stringify`。在 Shell 中可以逐项查询。
+每个编译模块自动导出 `module_info/0` 和 `module_info/1`。它们返回 cel 的 `Json`，可以直接交给 `std::json::get` 或 `std::json::stringify`。在 Shell 中可以逐项查询。
 
 ```erlang
 domain::math::module_info().
@@ -51,7 +51,7 @@ domain::math::module_info('debug_info').
 | `--force` | 重编命中缓存的模块 |
 | `-v`、`--verbose` | 在标准错误中逐模块列出产物路径，可与 `--json` 同用 |
 
-`ucell compile --help` 可查看命令行用法。切换调试或确定性选项会使旧产物缓存失效。UCM 当前仍包含源码，便于 VM 重新链接；关闭调试信息仅省略行列索引。
+`cel compile --help` 可查看命令行用法。切换调试或确定性选项会使旧产物缓存失效。UCM 当前仍包含源码，便于 VM 重新链接；关闭调试信息仅省略行列索引。
 
 ## 在运行中的 VM 加载模块
 
@@ -65,7 +65,7 @@ domain::math::module_info('debug_info').
 | `is_loaded(name)`、`all_loaded()` | 查询入口已链接的模块以及动态加载的模块和依赖 |
 | `ensure_loaded(name)` | 已加载时直接返回，否则查找并校验模块 |
 | `load_file(name)` | 重新读取并校验完整依赖图。成功后发布新版本，失败后旧版本仍可调用 |
-| `apply(name, function, arguments)` | 首次调用时加载模块，调用同步模块中的公开、具体函数。参数为 UCell 常量文本，结果为 CLI 约定的 JSON 文本 |
+| `apply(name, function, arguments)` | 首次调用时加载模块，调用同步模块中的公开、具体函数。参数为 cel 常量文本，结果为 CLI 约定的 JSON 文本 |
 
 ```rust
 async fn main()->Result<String,String>{
@@ -79,7 +79,7 @@ async fn main()->Result<String,String>{
 
 ## 启动浏览器监控
 
-运行中的 VM 可以随时开启监控。在 `ucell shell` 输入以下任一调用，末尾的句点提交命令。
+运行中的 VM 可以随时开启监控。在 `cel shell` 输入以下任一调用，末尾的句点提交命令。
 
 ```erlang
 observer:start().
@@ -92,14 +92,14 @@ observer:start(0).
 也可以在启动时指定监听地址。
 
 ```console
-ucell serve service.cer --actor Counter --observer 127.0.0.1:0
-ucell pack . --out dist/app.ucp
-ucell run dist/app.ucp --observer 127.0.0.1:8080
+cel serve service.cer --actor Counter --observer 127.0.0.1:0
+cel pack . --out dist/app.cpl
+cel run dist/app.cpl --observer 127.0.0.1:8080
 ```
 
 打开 stderr 打印的完整链接。端口 `0` 会选择空闲端口。页面通过同一端口的 HTTP 加载并连接 WebSocket。访问凭据位于 URL 的 `#` 后，浏览器在建立连接后用它鉴权。进程退出时监控随之关闭。跨机器访问可使用受控网络，或通过支持 WebSocket 的 HTTPS 反向代理访问。
 
-构建 UCell 时，前端 HTML、CSS 和 JavaScript 被编入只导出 `page()` 的 `std.observer_assets` 模块。`pack` 和 `escriptize` 均把这份 `.cer` 源码写入 `.ucp`。服务启动时读取模块中的字符串常量并复用页面字节。源码运行以及旧包使用 VM 内置资源。发布只需分发 UCell 运行时和应用包。
+构建 cel 时，前端 HTML、CSS 和 JavaScript 被编入只导出 `page()` 的 `std.observer_assets` 模块。`pack` 和 `escriptize` 均把这份 `.cer` 源码写入 `.cpl`。服务启动时读取模块中的字符串常量并复用页面字节。源码运行以及旧包使用 VM 内置资源。发布只需分发 cel 运行时和应用包。
 
 ## 监控指标与分页
 

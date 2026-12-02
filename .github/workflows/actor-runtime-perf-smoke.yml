@@ -42,54 +42,54 @@ jobs:
       - name: Actor request correctness regression
         run: |
           set -o pipefail
-          cargo test --locked -p ucell-nested-vm --lib mutual_concurrent_direct_requests_never_deadlock_workers -- --test-threads=1 |& tee target/actor-perf-smoke/mutual-request.log
-          cargo test --locked -p ucell-nested-vm --lib direct_cancel_retires_parked_turn_and_queued_call_without_target_lock -- --test-threads=1 |& tee target/actor-perf-smoke/direct-cancel.log
-          cargo test --locked -p ucell-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
-          cargo test --locked -p ucell-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
-          cargo test --locked -p ucell-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
-          cargo test --locked -p ucell-nested-vm --lib cooperative_word_loop_observes_shared_cancellation_while_running -- --test-threads=1 |& tee target/actor-perf-smoke/shared-cancel.log
-          cargo test --locked -p ucell-nested-vm --lib aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-differential.log
-          cargo test --locked -p ucell-nested-vm --lib scalar_kernel_differential_fuzz_matches_generic_jit -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-fuzz.log
-          cargo test --locked -p ucell-nested-vm --lib readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-views.log
-          cargo test --locked -p ucell-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
-          cargo test --locked -p ucell-nested-vm --lib vyukov_mpsc_ -- --test-threads=1 |& tee target/actor-perf-smoke/mpsc.log
-          cargo test --locked -p ucell-nested-vm --lib eager_request_ -- --test-threads=1 |& tee target/actor-perf-smoke/eager-request.log
-          cargo test --locked -p ucell-nested-vm --lib mailbox_quota_ -- --test-threads=1 |& tee target/actor-perf-smoke/mailbox-quota.log
-          cargo test --locked -p ucell-nested-vm --lib detached_send_default_elision_checks_all_execution_limits -- --test-threads=1 |& tee target/actor-perf-smoke/send-limits.log
-          cargo test --locked -p ucell-nested-vm --lib coordinated_upgrade_refreshes_new_direct_send_routes -- --test-threads=1 |& tee target/actor-perf-smoke/upgrade-routes.log
-          cargo test --locked -p ucell-net --lib native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned -- --test-threads=1 |& tee target/actor-perf-smoke/linux-duplex.log
+          cargo test --locked -p cel-nested-vm --lib mutual_concurrent_direct_requests_never_deadlock_workers -- --test-threads=1 |& tee target/actor-perf-smoke/mutual-request.log
+          cargo test --locked -p cel-nested-vm --lib direct_cancel_retires_parked_turn_and_queued_call_without_target_lock -- --test-threads=1 |& tee target/actor-perf-smoke/direct-cancel.log
+          cargo test --locked -p cel-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
+          cargo test --locked -p cel-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
+          cargo test --locked -p cel-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
+          cargo test --locked -p cel-nested-vm --lib cooperative_word_loop_observes_shared_cancellation_while_running -- --test-threads=1 |& tee target/actor-perf-smoke/shared-cancel.log
+          cargo test --locked -p cel-nested-vm --lib aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-differential.log
+          cargo test --locked -p cel-nested-vm --lib scalar_kernel_differential_fuzz_matches_generic_jit -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-fuzz.log
+          cargo test --locked -p cel-nested-vm --lib readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-views.log
+          cargo test --locked -p cel-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
+          cargo test --locked -p cel-nested-vm --lib vyukov_mpsc_ -- --test-threads=1 |& tee target/actor-perf-smoke/mpsc.log
+          cargo test --locked -p cel-nested-vm --lib eager_request_ -- --test-threads=1 |& tee target/actor-perf-smoke/eager-request.log
+          cargo test --locked -p cel-nested-vm --lib mailbox_quota_ -- --test-threads=1 |& tee target/actor-perf-smoke/mailbox-quota.log
+          cargo test --locked -p cel-nested-vm --lib detached_send_default_elision_checks_all_execution_limits -- --test-threads=1 |& tee target/actor-perf-smoke/send-limits.log
+          cargo test --locked -p cel-nested-vm --lib coordinated_upgrade_refreshes_new_direct_send_routes -- --test-threads=1 |& tee target/actor-perf-smoke/upgrade-routes.log
+          cargo test --locked -p cel-net --lib native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned -- --test-threads=1 |& tee target/actor-perf-smoke/linux-duplex.log
       - name: Actor fast path and resource retirement regression
         run: |
           set -o pipefail
-          cargo test --locked -p ucell-nested-vm --lib owner_index_retirement_preserves_foreign_handles_and_exact_reservations -- --test-threads=1 |& tee target/actor-perf-smoke/owner-index.log
-          cargo test --locked -p ucell-nested-vm --lib local_request_payload_transfers_and_restores_without_losing_receiver -- --test-threads=1 |& tee target/actor-perf-smoke/request-payload.log
-          cargo test --locked -p ucell-nested-vm --lib handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids -- --test-threads=1 |& tee target/actor-perf-smoke/handler-index.log
-          cargo test --locked -p ucell-nested-vm --lib owner_exit_starts_a_worker_only_for_collectively_large_batches -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
+          cargo test --locked -p cel-nested-vm --lib owner_index_retirement_preserves_foreign_handles_and_exact_reservations -- --test-threads=1 |& tee target/actor-perf-smoke/owner-index.log
+          cargo test --locked -p cel-nested-vm --lib local_request_payload_transfers_and_restores_without_losing_receiver -- --test-threads=1 |& tee target/actor-perf-smoke/request-payload.log
+          cargo test --locked -p cel-nested-vm --lib handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids -- --test-threads=1 |& tee target/actor-perf-smoke/handler-index.log
+          cargo test --locked -p cel-nested-vm --lib owner_exit_starts_a_worker_only_for_collectively_large_batches -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
       - name: Compact directory, Worker reuse, lifecycle and native message regressions
         run: |
           set -o pipefail
-          cargo test --locked -p ucell-mailbox --lib reference_ -- --test-threads=1 |& tee target/actor-perf-smoke/ref-blocks.log
-          cargo test --locked -p ucell-net --lib linux_stream::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/epoll-queue.log
-          cargo test --locked -p ucell-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
-          cargo test --locked -p ucell-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
-          cargo test --locked -p ucell-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
-          cargo test --locked -p ucell-nested-vm --lib scalar_hot_state_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
-          cargo test --locked -p ucell-nested-vm --lib hot_burst_never_reuses_old_code_after_upgrade -- --test-threads=1 |& tee target/actor-perf-smoke/burst-upgrade.log
-          cargo test --locked -p ucell-scheduler --lib -- --test-threads=1 |& tee target/actor-perf-smoke/scheduler.log
+          cargo test --locked -p cel-mailbox --lib reference_ -- --test-threads=1 |& tee target/actor-perf-smoke/ref-blocks.log
+          cargo test --locked -p cel-net --lib linux_stream::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/epoll-queue.log
+          cargo test --locked -p cel-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
+          cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
+          cargo test --locked -p cel-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
+          cargo test --locked -p cel-nested-vm --lib scalar_hot_state_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
+          cargo test --locked -p cel-nested-vm --lib hot_burst_never_reuses_old_code_after_upgrade -- --test-threads=1 |& tee target/actor-perf-smoke/burst-upgrade.log
+          cargo test --locked -p cel-scheduler --lib -- --test-threads=1 |& tee target/actor-perf-smoke/scheduler.log
       - name: Standard library integration regression
         run: |
           set -o pipefail
-          cargo test --locked --no-fail-fast -p ucell-eval --test mutex_std --test term_wire -- --test-threads=1 |& tee target/actor-perf-smoke/stdlib-integration.log
+          cargo test --locked --no-fail-fast -p cel-eval --test mutex_std --test term_wire -- --test-threads=1 |& tee target/actor-perf-smoke/stdlib-integration.log
       - name: Build Release benchmarks
         run: |
-          cargo build --release --locked -p ucell-eval --example p0_p2_bench --example p1_bench
+          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench
           erlc +recv_opt_info -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl |& tee target/actor-perf-smoke/erlc.log
       - name: Matched workload smoke (2 workers, no speed threshold)
         run: |
           set -o pipefail
-          timeout 180s target/release/examples/p0_p2_bench --workers 2 --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/ucell-p0-p2.jsonl
+          timeout 180s target/release/examples/p0_p2_bench --workers 2 --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/cel-p0-p2.jsonl
           timeout 180s erl -noshell +S 2:2 +P 2000000 -pa target/erl-bench -eval 'p0_p2_compare:main().' -extra --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/erlang-p0-p2.jsonl
-          timeout 180s target/release/examples/p1_bench --workers 2 | tee target/actor-perf-smoke/ucell-p1.jsonl
+          timeout 180s target/release/examples/p1_bench --workers 2 | tee target/actor-perf-smoke/cel-p1.jsonl
           timeout 180s erl -noshell +S 2:2 -pa target/erl-bench -eval 'p1_compare:main().' | tee target/actor-perf-smoke/erlang-p1.jsonl
       - name: Preserve smoke diagnostics
         if: always()

@@ -16,12 +16,12 @@ end;
 直接来自 `request`、`remote_request` 或 `try_request(...)?` 的 Ref 可以省略回复选择器。编译器也能沿着同一函数里未重新赋值的局部别名找到原请求。Ref 来自函数参数、`make_ref()` 或可被重新赋值的变量时，写成 `receive reference, Worker::Double of …`。
 
 ```text
-ucell run examples/receive-ref/clauses.cer --json
+cel run examples/receive-ref/clauses.cer --json
 ```
 
 [clauses.cer](clauses.cer) 演示 Client Actor 先做一次零毫秒接收，再等待同一 Ref 的迟到回复。
 
-[guards.cer](guards.cer) 演示对 `Option<i64>` 回复跳过未命中的模式，并在第一个守卫失败后执行下一条回复分支。运行 `ucell run-project examples/receive-ref guards --json` 查看结果 `42`。[在 Shell 中运行](../../docs/guide/Shell.md#接收本地-actor-回复)
+[guards.cer](guards.cer) 演示对 `Option<i64>` 回复跳过未命中的模式，并在第一个守卫失败后执行下一条回复分支。运行 `cel run-project examples/receive-ref guards --json` 查看结果 `42`。[在 Shell 中运行](../../docs/guide/Shell.md#接收本地-actor-回复)
 
 这里的 `Ref` 标识一次关联；消息种类或回复类型单独表示。
 
@@ -38,10 +38,10 @@ result=receive(reference,Worker::Double,1000);
 这些源码使用隐式挂起，入口和普通 helper 的挂起属性由编译器传播。
 
 ```text
-ucell run examples/receive-ref/main.cer --check --json
-ucell run examples/receive-ref/post.cer --check --json
-ucell run examples/receive-ref/timeout.cer --check --json
-cargo run -p ucell-eval --example receive_ref_check --locked
+cel run examples/receive-ref/main.cer --check --json
+cel run examples/receive-ref/post.cer --check --json
+cel run examples/receive-ref/timeout.cer --check --json
+cargo run -p cel-eval --example receive_ref_check --locked
 ```
 
 这里的 `receive` 按显式 Ref 和回复类型接收。详细语义见[说明](../../docs/language/Ref与选择性接收.md)。
