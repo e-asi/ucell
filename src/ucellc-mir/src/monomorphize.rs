@@ -31,7 +31,9 @@ pub(super) fn fail<T>(message:impl Into<String>)->Result<T>{Err(Error(message.in
 /// Validate ALL template signatures, including unused functions.
 /// Delayed code generation is not permission to silently accept a
 /// free, unbound or unsupported type parameter in a public ABI.
-const MAX_GENERIC_TYPE_DEPTH:usize=16;
+fn max_generic_type_depth()->usize{
+ crate::sum_layout::max_type_depth()
+}
 // Callable layouts are materialized by the next compiler pass. Validate their
 // full parameter/result trees here, while using a scalar placeholder solely
 // for the pre-layout generic registry. HIR checks real environments afterward.
@@ -42,7 +44,7 @@ fn callable_placeholder(ty:&Type)->Type{
 fn validate_concrete_callable(ty:&Type,definitions:&[TypeDecl],traits:&crate::traits::Registry)->Result<()>{
  if nominal::has_types(definitions){return nominal::validate_layout(ty,definitions,traits);}
  fn check(t:&Type,definitions:&[TypeDecl],depth:usize)->Result<()>{
-  if depth>MAX_GENERIC_TYPE_DEPTH{return fail("callable type nesting exceeds maximum depth");}
+  if depth>max_generic_type_depth(){return fail("callable type nesting exceeds maximum depth");}
   if t.name=="Fn"&&t.arguments.is_empty(){return fail("Fn requires parameter types followed by a result");}
   if t.name=="Shared"&&t.arguments.len()!=1{return fail("Shared requires one payload type");}
   if t.name=="Heap"&&t.arguments.len()!=1{return fail("Heap requires one payload type");}
@@ -58,7 +60,7 @@ fn validate_profile_type(
  fn validate(ty:&Type,declared:&HashSet<String>,
   used:&mut HashSet<String>,definitions:&[TypeDecl],traits:&crate::traits::Registry,depth:usize
  )->Result<()>{
-  if depth>MAX_GENERIC_TYPE_DEPTH{
+  if depth>max_generic_type_depth(){
    return fail("generic sum type exceeds maximum nesting depth");
   }
   if declared.contains(&ty.name){
@@ -178,7 +180,7 @@ pub(super) fn bound_allows(bound:Option<&str>,kind:&str)->bool{
 // intact; the HIR declaration registry validates their existence/layout.
 pub(super) fn type_name(ty:&Type)->Result<String>{
  fn canonical(ty:&Type,depth:usize)->Result<String>{
-  if depth>MAX_GENERIC_TYPE_DEPTH{
+  if depth>max_generic_type_depth(){
    return fail("concrete generic type exceeds maximum depth");
   }
   match (ty.name.as_str(),ty.arguments.as_slice()){
@@ -198,7 +200,7 @@ pub(super) fn type_name(ty:&Type)->Result<String>{
    )),
    ("Array",[element,length]) if length.arguments.is_empty()=>{
     let length=length.name.parse::<usize>().map_err(|_|Error("invalid array length".into()))?;
-    if length>32{return fail("array length exceeds 32");}
+    if length>isize::MAX as usize{return fail("array length overflow");}
     Ok(format!("Array<{};{length}>",canonical(element,depth+1)?))
    },
    ("Slice",[element])=>Ok(format!("Slice<{}>",canonical(element,depth+1)?)),
@@ -213,19 +215,21 @@ pub(super) fn type_name(ty:&Type)->Result<String>{
    _=>fail(format!("invalid concrete generic type {}",ty.name)),
   }
  }
+ let max_name=ucellc_parser::value_limits::max_wire_descriptor_bytes().unwrap_or(ucellc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES);
  let name=canonical(ty,0)?;
- if name.len()>1024{return fail("concrete generic type descriptor too long");}Ok(name)
+ if name.len()>max_name{return fail("concrete generic type descriptor too long");}Ok(name)
 }
 pub(super) fn typ(name:&str)->Type{Type{name:name.into(),arguments:Vec::new()}}
 /// Parse our own canonical type spellings, including nested Result
 /// commas. This is NOT the source lexer/parser: it receives only
 /// internal signatures produced by type_name().
 pub(super) fn concrete(name:&str)->Result<Type>{
- if name.len()>1024{
+ let max_name=ucellc_parser::value_limits::max_wire_descriptor_bytes().unwrap_or(ucellc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES);
+ if name.len()>max_name{
   return fail("concrete generic type descriptor too long");
  }
  fn parse(name:&str,depth:usize)->Result<Type>{
-  if depth>MAX_GENERIC_TYPE_DEPTH{
+  if depth>max_generic_type_depth(){
    return fail("concrete generic type exceeds maximum depth");
   }
   if scalar(name)||crate::traits::projection(name).is_some(){return Ok(typ(name));}
@@ -241,7 +245,7 @@ pub(super) fn concrete(name:&str)->Result<Type>{
   if let Some(inner)=name.strip_prefix("Array<").and_then(|s|s.strip_suffix('>')){
    let (element,length)=inner.rsplit_once(';').ok_or_else(||Error("Array descriptor requires a length".into()))?;
    let length=length.parse::<usize>().map_err(|_|Error("invalid array length".into()))?;
-   if length>32{return fail("array length exceeds 32");}
+   if length>isize::MAX as usize{return fail("array length overflow");}
    return Ok(Type{name:"Array".into(),arguments:vec![parse(element,depth+1)?,typ(&length.to_string())]});
   }
   if let Some(inner)=name.strip_prefix("Slice<").and_then(|s|s.strip_suffix('>')){
@@ -1583,10 +1587,11 @@ mod tests{
  }
  #[test]
  fn generic_type_nesting_budget_is_explicit(){
+  let depth=crate::sum_layout::max_type_depth();
   let mut ty="T".to_string();
-  for _ in 0..17{ty=format!("Option<{ty}>");}
+  for _ in 0..=depth{ty=format!("Option<{ty}>");}
   let source=format!("fn deep<T>(value:{ty})->i64{{return 1;}}");
-  assert!(specialize(&parse(&source).unwrap()).is_err());
+  assert!(parse(&source).is_err()||specialize(&parse(&source).unwrap()).is_err());
  }
  #[test]
  fn shallow_option_result_templates_specialize_to_concrete_native_abi(){

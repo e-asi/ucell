@@ -178,7 +178,7 @@ fn freeze_value(shape: &S, value: &V, depth: usize) -> Result<V, String> {
         (S::Result(ok, _), V::Ok(item)) => V::Ok(Box::new(freeze_value(ok, item, next)?)),
         (S::Result(_, error), V::Err(item)) => V::Err(Box::new(freeze_value(error, item, next)?)),
         (S::Enum { variants, .. }, V::Variant { tag, payload }) => {
-            let (_, child) = variants.get(usize::from(*tag))
+            let (_, child) = variants.get(*tag as usize)
                 .ok_or("frozen enum has an invalid tag".to_string())?;
             let payload = match (child, payload) {
                 (None, None) => None,
@@ -234,7 +234,7 @@ fn thaw_value(shape: &S, value: &V, depth: usize) -> Result<V, String> {
         (S::Result(ok, _), V::Ok(item)) => V::Ok(Box::new(thaw_value(ok, item, next)?)),
         (S::Result(_, error), V::Err(item)) => V::Err(Box::new(thaw_value(error, item, next)?)),
         (S::Enum { variants, .. }, V::Variant { tag, payload }) => {
-            let (_, child) = variants.get(usize::from(*tag))
+            let (_, child) = variants.get(*tag as usize)
                 .ok_or("thawed enum has an invalid tag".to_string())?;
             let payload = match (child, payload) {
                 (None, None) => None,

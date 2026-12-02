@@ -71,7 +71,7 @@ pub struct Diagnostic{pub code:&'static str,pub message:String}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
  Diagnostic{code,message:message.into()}
 }
-const STRING_HEAP_LIMIT:usize=16*1024*1024;
+fn string_heap_limit()->usize{ucellc_parser::value_limits::max_heap_bytes().unwrap_or(ucellc_parser::value_limits::DEFAULT_MAX_HEAP_BYTES)}
 // Constant text facts are an optimization, not a language capacity limit.
 // Keep large heap strings as length facts instead of cloning compiler data.
 const TRACKED_TEXT_LIMIT:usize=4096;
@@ -142,8 +142,8 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
   errors.push(err("InvalidValueLayout","Option/Result value exceeds the configured layout budget or depth limit"));
  }
  let inline=match &resolved{
-  Ty::Array(..)|Ty::Slice(_)=>types.copy_layout(ty),
-  Ty::Tuple(_)=>types.value_layout(ty),
+  Ty::Array(..)=>types.copy_layout(ty),
+  Ty::Slice(_)|Ty::Tuple(_)=>types.value_layout(ty),
   Ty::Other(name) if types.contains(name)=>types.value_layout(ty),
   _=>return,
  };
@@ -300,9 +300,13 @@ impl Context<'_>{
     self.diagnostics.push(err("InvalidValueLayout","Vec element graph exceeds the native value depth/layout limits"));
    }
   }
-  if matches!(ty,Ty::Array(..)|Ty::Slice(_))&&self.types.copy_layout(&ty.to_ast()).is_none(){
+  if matches!(ty,Ty::Array(..))&&self.types.copy_layout(&ty.to_ast()).is_none(){
    self.diagnostics.push(err("SequenceLayout",
-    "arrays/slices require nonzero Copy elements and a valid bounded layout"));
+    "arrays require nonzero Copy elements and a valid bounded layout"));
+  }
+  if matches!(ty,Ty::Slice(_))&&self.types.value_layout(&ty.to_ast()).is_none(){
+   self.diagnostics.push(err("SequenceLayout",
+    "slices require nonzero elements and a valid bounded layout"));
   }
  }
  fn array_value(&mut self,values:&[Expr],expected:Option<&Ty>)->Ty{
@@ -897,7 +901,7 @@ impl Context<'_>{
    Expr::Atom(_)=>Ty::Atom,
    Expr::Char(_)=>Ty::Char,
    Expr::String(value)=>{
-    if value.len()>STRING_HEAP_LIMIT{self.diagnostics.push(err("StringCapacity","String literal exceeds the 16 MiB heap resource limit"));}
+    if value.len()>string_heap_limit(){self.diagnostics.push(err("StringCapacity","String literal exceeds the configured heap resource limit"));}
     Ty::String
    }
    Expr::Array(values)=>self.array_value(values,None),
@@ -1112,7 +1116,7 @@ impl Context<'_>{
      }
      if name=="str_concat"&&arguments.len()==2{
       if let (Some(left),Some(right))=(self.known_length(&arguments[0]),self.known_length(&arguments[1])){
-       if left.checked_add(right).is_none_or(|length|length>STRING_HEAP_LIMIT){self.diagnostics.push(err("StringCapacity","str_concat exceeds the 16 MiB heap resource limit"));}
+       if left.checked_add(right).is_none_or(|length|length>string_heap_limit()){self.diagnostics.push(err("StringCapacity","str_concat exceeds the configured heap resource limit"));}
       }
      }
      return match name.as_str(){
@@ -1246,7 +1250,7 @@ impl Context<'_>{
      "+"|"-"|"*"|"/"|"%"=>{
       if operator=="+"&&left_ty==Ty::String&&right_ty==Ty::String{
        if self.restricted_aggregates{self.diagnostics.push(err("SequenceBackendUnsupported","String concatenation requires the synchronous heap-value profile"));}
-       if self.known_length(expr).is_some_and(|length|length>STRING_HEAP_LIMIT){
+       if self.known_length(expr).is_some_and(|length|length>string_heap_limit()){
         self.diagnostics.push(err("StringCapacity","String concatenation exceeds the 16 MiB heap resource limit"));
        }
        return Ty::String;
@@ -2215,13 +2219,14 @@ mod tests{
    let p=parse(&format!("fn f(value:{source}){{}}")).unwrap();
    let Item::Function(f)=&p.items[0] else{panic!()};f.params[0].ty.clone()
   };
-  assert_eq!(types.copy_layout(&ty("[i64]")).unwrap().size,264);
-  assert_eq!(types.copy_layout(&ty("[bool]")).unwrap().size,40);
+  assert_eq!(types.value_layout(&ty("[i64]")).unwrap().size,8);
+  assert_eq!(types.value_layout(&ty("[bool]")).unwrap().size,8);
   assert_eq!(types.copy_layout(&ty("[i64;0]")).unwrap().size,0);
-  assert!(types.copy_layout(&ty("[[i64;0]]")).is_none());
+  assert!(types.value_layout(&ty("[[i64;0]]")).is_none());
   assert!(types.copy_layout(&ty("[[i64];1]")).is_none());
   assert!(check(&parse("struct Snapshot{values:[i64]}").unwrap()).is_empty());
-  assert!(check(&parse("struct Owned{values:[String]}").unwrap()).iter().any(|e|e.code=="NonCopySequenceElement"));
+  assert!(check(&parse("struct Owned{values:[String;1]}").unwrap()).iter().any(|e|e.code=="NonCopySequenceElement"));
+  assert!(check(&parse("struct Owned{values:[String]}").unwrap()).is_empty());
   assert!(check(&parse("struct Owned{values:Vec<String>}").unwrap()).is_empty());
  }
  #[test]
@@ -2371,10 +2376,11 @@ mod tests{
   let wrapped=parse(&format!("struct Fits{{{}}} fn f(x:Option<Fits>){{}}",fields(32))).unwrap();
   // A built-in sum may add its tag to a 256-byte Copy payload.
   assert!(check(&wrapped).is_empty());
+  let depth=ucellc_parser::value_limits::max_type_depth().unwrap();
   let mut source=String::from("struct N0{x:i64}");
-  for i in 1..16{source.push_str(&format!("struct N{i}{{x:N{}}}",i-1));}
+  for i in 1..depth{source.push_str(&format!(" struct N{i}{{x:N{}}}",i-1));}
   assert!(check(&parse(&source).unwrap()).is_empty());
-  source.push_str("struct N16{x:N15}");
+  source.push_str(&format!(" struct N{depth}{{x:N{}}}",depth-1));
   assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="AggregateDepth"));
  }
  #[test]

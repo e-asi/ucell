@@ -2032,9 +2032,10 @@ mod vector_tests{
   args[0]=Value::Bytes(vec![0;ucellc_mir::sum_layout::MAX_HEAP_BYTES].into());
   args[1]=Value::I64(0);
   let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
-  let overflow=run(&args,options);
-  assert_eq!(overflow.error,Some(Error::InvalidValue("Binary exceeds its allocation quota".into())));
-  assert_eq!(overflow.output,b"before");
+  let grown=run(&args,options);
+  assert_eq!(grown.error,None);
+  assert_eq!(grown.output,b"before");
+  assert!(matches!(grown.reply,Some(Value::Bytes(ref b)) if b.len()==ucellc_mir::sum_layout::MAX_HEAP_BYTES+1));
  }
 
  #[test]
@@ -2082,11 +2083,12 @@ mod vector_tests{
   assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
 
   let half=ucellc_mir::sum_layout::MAX_HEAP_BYTES/2;
-  let oversized=[Value::Bytes(vec![0;half].into()),Value::Bytes(vec![0;half+1].into())];
+  let large=[Value::Bytes(vec![0;half].into()),Value::Bytes(vec![0;half+1].into())];
   let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
-  let overflow=run("join",&oversized,options);
-  assert_eq!(overflow.error,Some(Error::InvalidValue("Binary concatenation exceeds its allocation quota".into())));
-  assert_eq!(overflow.output,b"before");
+  let joined=run("join",&large,options);
+  assert_eq!(joined.error,None);
+  assert_eq!(joined.output,b"before");
+  assert!(matches!(joined.reply,Some(Value::Bytes(ref b)) if b.len()==ucellc_mir::sum_layout::MAX_HEAP_BYTES+1));
  }
 
  #[test]

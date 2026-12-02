@@ -82,7 +82,7 @@ impl Transfer {
             }
             (Action::Byte(r), Value::Bytes(bytes))
                 if bytes.len() < bytes.capacity()
-                    && bytes.len() < ucellc_mir::sum_layout::MAX_HEAP_BYTES =>
+                    && bytes.len() < ucellc_mir::sum_layout::max_heap_bytes() =>
             {
                 Some(Change::Byte(u8::try_from(number(*r)?).ok()?))
             }

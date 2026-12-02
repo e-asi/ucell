@@ -23,29 +23,32 @@ fn align_up(size:usize,align:usize)->Result<usize,Diagnostic>{
  size.checked_add(align-1).map(|n|n&!(align-1))
   .ok_or_else(||err("AggregateLayout","inline layout overflow"))
 }
+fn max_type_depth()->Result<usize,Diagnostic>{
+ value_limits::max_type_depth().map_err(|e|err("AggregateDepth",e))
+}
 fn bounded(layout:InlineLayout)->Result<InlineLayout,Diagnostic>{
- if layout.depth>16{return Err(err("AggregateDepth","inline type nesting exceeds 16"));}
+ let max_depth=max_type_depth()?;
+ if layout.depth>max_depth{return Err(err("AggregateDepth",format!("inline type nesting exceeds configured depth budget ({max_depth})")));}
  let limit=value_limits::max_inline_bytes().map_err(|e|err("AggregateSize",e))?;
  if layout.size>limit{return Err(err("AggregateSize",format!("inline value exceeds configured {limit}-byte layout budget")));}
  Ok(layout)
 }
-fn tagged(payloads:&[InlineLayout])->Result<InlineLayout,Diagnostic>{
- let align=payloads.iter().map(|p|p.align).max().unwrap_or(1);
+fn tagged(tag_bytes:usize,payloads:&[InlineLayout])->Result<InlineLayout,Diagnostic>{
+ let align=payloads.iter().map(|p|p.align).max().unwrap_or(1).max(tag_bytes);
  let size=payloads.iter().map(|p|p.size).max().unwrap_or(0);
  let depth=payloads.iter().map(|p|p.depth).max().unwrap_or(0)+1;
- let end=align_up(1,align)?.checked_add(size)
+ let end=align_up(tag_bytes,align)?.checked_add(size)
   .ok_or_else(||err("AggregateLayout","inline enum size overflow"))?;
  bounded(InlineLayout{size:align_up(end,align)?,align,depth})
 }
 fn sequence(element:InlineLayout,count:Option<usize>)->Result<InlineLayout,Diagnostic>{
- if element.size==0{return Err(err("SequenceElementLayout","array/slice elements require nonzero inline Copy storage"));}
+ if element.size==0{return Err(err("SequenceElementLayout","array/slice elements require nonzero value storage"));}
  let (size,align)=if let Some(count)=count{
   let size=element.size.checked_mul(count).ok_or_else(||err("ArrayLayout","array layout overflow"))?;
   (size,element.align)
  }else{
-  if element.size>256{return Err(err("SequenceElementLayout","inline Slice elements exceed the 256-byte snapshot layout"));}
-  let capacity=32.min(256/element.size);
-  (align_up(8+capacity*element.size,8)?,8)
+  // Slice<T> uses a dynamic heap-backed storage reference, not a fixed inline snapshot.
+  (8,8)
  };
  bounded(InlineLayout{size,align,depth:element.depth+1})
 }
@@ -113,7 +116,8 @@ impl AggregateTypes{
  )->Result<TypeInfo,Diagnostic>{
   if invalid.contains(key){return Err(err("InvalidAggregate",format!("invalid type declaration {key}")));}
   if let Some(cached)=cache.get(key){return cached.clone();}
-  if visiting.len()>16{return Err(err("AggregateDepth","inline type nesting exceeds 16"));}
+  let max_depth=max_type_depth()?;
+  if visiting.len()>max_depth{return Err(err("AggregateDepth",format!("inline type nesting exceeds configured depth budget ({max_depth})")));}
   if !visiting.insert(key.to_owned()){
    return Err(err("RecursiveAggregate",format!("recursive by-value type {key}")));
   }
@@ -141,8 +145,8 @@ impl AggregateTypes{
      InlineLayout{size:align_up(size,align)?,align,depth:depth+1}
     }
     TypeDecl::Enum(e)=>{
-     if e.variants.is_empty()||e.variants.len()>64{
-      return Err(err("AggregateVariantCount",format!("enum {key} requires 1..64 variants")));
+     if e.variants.is_empty()||u32::try_from(e.variants.len()).is_err(){
+      return Err(err("AggregateVariantCount",format!("enum {key} requires at least one variant")));
      }
      let mut payloads=Vec::new();
      for variant in &e.variants{
@@ -153,7 +157,8 @@ impl AggregateTypes{
        payloads.push(info.layout);
       }
      }
-     tagged(&payloads)?
+     let tag_bytes=if e.variants.len()>256{4}else{1};
+     tagged(tag_bytes,&payloads)?
     }
    };
    let layout=bounded(layout)?;
@@ -192,12 +197,12 @@ impl AggregateTypes{
    }
    ("Option",[payload])=>{
     let child=self.layout_type(payload,invalid,visiting,cache)?;
-    Ok(TypeInfo{layout:tagged(&[child.layout])?,copy:child.copy})
+    Ok(TypeInfo{layout:tagged(1,&[child.layout])?,copy:child.copy})
    }
    ("Result",[ok,error])=>{
     let ok=self.layout_type(ok,invalid,visiting,cache)?;
     let error=self.layout_type(error,invalid,visiting,cache)?;
-    Ok(TypeInfo{layout:tagged(&[ok.layout,error.layout])?,copy:ok.copy&&error.copy})
+    Ok(TypeInfo{layout:tagged(1,&[ok.layout,error.layout])?,copy:ok.copy&&error.copy})
    }
    ("Array",[element,count])=>{
     let child=self.layout_type(element,invalid,visiting,cache)?;
@@ -207,8 +212,7 @@ impl AggregateTypes{
    }
    ("Slice",[element])=>{
     let child=self.layout_type(element,invalid,visiting,cache)?;
-    if !child.copy{return Err(err("NonCopySequenceElement","Slice elements must be transitively Copy"));}
-    Ok(TypeInfo{layout:sequence(child.layout,None)?,copy:true})
+    Ok(TypeInfo{layout:sequence(child.layout,None)?,copy:false})
    }
    (key,[]) if self.definitions.contains_key(key)=>
     self.layout_decl(key,invalid,visiting,cache),
@@ -243,7 +247,7 @@ impl AggregateTypes{
  }
  pub fn copy_layout(&self,ty:&Type)->Option<InlineLayout>{
   fn inner(types:&AggregateTypes,ty:&Type,depth:usize)->Option<InlineLayout>{
-   if depth>16{return None;}
+   if depth>value_limits::max_type_depth().unwrap_or(value_limits::DEFAULT_MAX_TYPE_DEPTH){return None;}
    match (ty.name.as_str(),ty.arguments.as_slice()){
     ("i64"|"u64"|"f64",[])=>Some(InlineLayout{size:8,align:8,depth:0}),
     ("f32"|"char",[])=>Some(InlineLayout{size:4,align:4,depth:0}),
@@ -254,12 +258,11 @@ impl AggregateTypes{
     (ucellc_parser::TUPLE_TYPE,args)=>tuple_layout(args.iter().map(|element|inner(types,element,depth+1))
      .collect::<Option<Vec<_>>>()?).ok(),
     ("bool",[])=>Some(InlineLayout{size:1,align:1,depth:0}),
-    ("Option",[value])=>tagged(&[inner(types,value,depth+1)?]).ok(),
-    ("Result",[ok,error])=>tagged(&[
+    ("Option",[value])=>tagged(1,&[inner(types,value,depth+1)?]).ok(),
+    ("Result",[ok,error])=>tagged(1,&[
      inner(types,ok,depth+1)?,inner(types,error,depth+1)?,
     ]).ok(),
     ("Array",[element,count])=>sequence(inner(types,element,depth+1)?,Some(array_count(count)?)).ok(),
-    ("Slice",[element])=>sequence(inner(types,element,depth+1)?,None).ok(),
     (key,[]) if types.is_copy_nominal(key)=>types.layout(key),_=>None,
    }
   }
@@ -276,8 +279,8 @@ impl AggregateTypes{
  }
  pub fn contains_owned(&self,ty:&Ty)->bool{
   match ty{
-   Ty::String|Ty::Vec(_)|Ty::Map(_,_)|Ty::Binary=>true,
-   Ty::Option(value)|Ty::Array(value,_)|Ty::Slice(value)=>self.contains_owned(value),
+   Ty::String|Ty::Vec(_)|Ty::Slice(_)|Ty::Map(_,_)|Ty::Binary=>true,
+   Ty::Option(value)|Ty::Array(value,_)=>self.contains_owned(value),
    Ty::Result(ok,error)=>self.contains_owned(ok)||self.contains_owned(error),
    Ty::Tuple(elements)=>elements.iter().any(|element|self.contains_owned(element)),
    Ty::Other(name)=>self.is_valid_nominal(name)&&!self.is_copy_nominal(name),
@@ -288,7 +291,7 @@ impl AggregateTypes{
  /// layouts never grant Copy to a field, array element or Vec element.
  pub fn value_layout(&self,ty:&Type)->Option<InlineLayout>{
   fn inner(types:&AggregateTypes,ty:&Type,depth:usize)->Option<InlineLayout>{
-   if depth>16{return None;}
+   if depth>value_limits::max_type_depth().unwrap_or(value_limits::DEFAULT_MAX_TYPE_DEPTH){return None;}
    match (ty.name.as_str(),ty.arguments.as_slice()){
     (ucellc_parser::TUPLE_TYPE,args)=>tuple_layout(args.iter().map(|element|inner(types,element,depth+1))
      .collect::<Option<Vec<_>>>()?).ok(),
@@ -297,13 +300,13 @@ impl AggregateTypes{
      if !map_key(key){return None;}
      map_layout(inner(types,key,depth+1)?,inner(types,value,depth+1)?).ok()
     }
-    ("Vec",[element])=>{
+    ("Vec",[element])|("Slice",[element])=>{
      let child=inner(types,element,depth+1)?;
      if child.size==0{return None;}
      bounded(InlineLayout{size:8,align:8,depth:child.depth+1}).ok()
     }
-    ("Option",[value])=>tagged(&[inner(types,value,depth+1)?]).ok(),
-    ("Result",[ok,error])=>tagged(&[
+    ("Option",[value])=>tagged(1,&[inner(types,value,depth+1)?]).ok(),
+    ("Result",[ok,error])=>tagged(1,&[
      inner(types,ok,depth+1)?,inner(types,error,depth+1)?,
     ]).ok(),
     (key,[]) if types.is_valid_nominal(key)=>types.layout(key),

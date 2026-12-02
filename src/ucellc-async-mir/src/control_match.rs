@@ -14,7 +14,7 @@ pub(crate) fn binding(ty:&Type,pattern:&ast::Pattern,types:&[ast::TypeDecl])->Re
  Ok(Some(Parameter{name:binding.clone(),ty:payload}))
 }
 pub(crate) fn packet(scrutinee:Expr,arms:Vec<MatchTarget>,types:&mut Vec<ast::TypeDecl>,index:usize)->Result<(Type,Statement,Vec<usize>)>{
- if arms.is_empty()||arms.len()>64{return fail("async match supports 1..64 arms");}
+ if arms.is_empty(){return fail("async match requires at least one arm");}
  let name=format!("{PREFIX}packet{index}");let mut variants=vec![];let mut body=vec![];let mut targets=vec![];
  for(ordinal,arm)in arms.into_iter().enumerate(){
   let record=format!("{name}_arm{ordinal}");let variant=format!("Arm{ordinal}");
@@ -37,7 +37,7 @@ pub(crate) fn packet(scrutinee:Expr,arms:Vec<MatchTarget>,types:&mut Vec<ast::Ty
 }
 pub(crate) fn verify<'a>(shape:Option<&ValueShape>,targets:&[usize],mut parameters:impl FnMut(usize)->Option<&'a [ValueShape]>)->Result<()>{
  let Some(ValueShape::Enum{variants,..})=shape else{return fail("async match boundary requires a tagged packet")};
- if targets.is_empty()||targets.len()>64||targets.len()!=variants.len(){return fail("async match arm count mismatch");}
+ if targets.is_empty()||targets.len()!=variants.len(){return fail("async match arm count mismatch");}
  for((_,payload),target)in variants.iter().zip(targets){
   let parameters=parameters(*target).ok_or_else(||Error("async match target out of range".into()))?;
   let Some(ValueShape::Struct{fields,..})=payload else{return fail("async match payload requires an input record")};

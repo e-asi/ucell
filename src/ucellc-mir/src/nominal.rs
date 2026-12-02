@@ -65,7 +65,7 @@ fn bounds(params:&[String],constraints:&[Option<String>],predicates:&[ucellc_par
  }Ok(())
 }
 fn schema_type(t:&Type,vars:&[String],types:&[TypeDecl],actors:&HashMap<String,Actor>,depth:usize)->Result<()>{
- if depth>16{return fail("nominal type nesting exceeds 16");}
+ if depth>crate::sum_layout::max_type_depth(){return fail("nominal type nesting exceeds configured depth budget");}
  if vars.contains(&t.name){if !t.arguments.is_empty(){return fail("generic variable cannot have arguments");}return Ok(());}
  if crate::traits::projection(&t.name).is_some_and(|(owner,_)|vars.iter().any(|v|v==owner)){
   if !t.arguments.is_empty(){return fail("associated types cannot have type arguments");}return Ok(());
@@ -78,7 +78,7 @@ fn schema_type(t:&Type,vars:&[String],types:&[TypeDecl],actors:&HashMap<String,A
   "Fn" if !t.arguments.is_empty()=>t.arguments.len(),"Heap"|"Owned"|"Option"|"Vec"|"Slice"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RemoteMonitorRef"=>1,"Result"|"Map"|"Array"=>2,_=>return fail(format!("unknown nominal field/signature type {}",t.name))};
   if t.arguments.len()!=arity{return fail(format!("type {} has wrong type argument count",t.name));}
  }
- for(i,t2)in t.arguments.iter().enumerate(){if t.name=="Array"&&i==1{if !t2.arguments.is_empty()||t2.name.parse::<usize>().map_or(true,|n|n>32){return fail("invalid generic array length");}}else{schema_type(t2,vars,types,actors,depth+1)?;}}
+ for(i,t2)in t.arguments.iter().enumerate(){if t.name=="Array"&&i==1{if !t2.arguments.is_empty()||t2.name.parse::<usize>().map_or(true,|n|n>isize::MAX as usize){return fail("invalid generic array length");}}else{schema_type(t2,vars,types,actors,depth+1)?;}}
  Ok(())
 }
 pub(crate) fn validate_signature_type(t:&Type,vars:&[String],p:&Program)->Result<()>{let actors=p.items.iter().filter_map(|i|if let Item::Actor(a)=i{Some((a.name.clone(),a.clone()))}else{None}).collect();schema_type(t,vars,&p.types,&actors,0)}
@@ -157,7 +157,7 @@ impl<'a> Expansion<'a>{
    if self.cache.len()>=256{return fail("nominal instance budget exceeds 256");}
    let name=if t.name=="Owned"{heap::owned_identity(t,self.source)?}else{heap::identity(t,self.source)?};if let Some(old)=self.identities.insert(name.clone(),key.clone()){if old!=key{return fail("Heap identity collision");}}let result=typ(&name);self.cache.insert(key,result.clone());self.types.push(if t.name=="Owned"{heap::owned_carrier(name.clone())}else{heap::carrier(name.clone())});self.heaps.push((t.clone(),result.clone(),t.arguments[0].clone()));return Ok(result);
   }
-  if self.active.len()>16{return fail("nominal instance nesting exceeds 16");}
+  if self.active.len()>crate::sum_layout::max_type_depth(){return fail("nominal instance nesting exceeds configured depth budget");}
   let definition=self.source.types.iter().find(|d|declaration(d).0==t.name).cloned();
   let actor=self.source.items.iter().find_map(|i|if let Item::Actor(a)=i{(a.name==t.name).then(||a.clone())}else{None});
   let params=definition.as_ref().map(|d|declaration(d).1).or_else(||actor.as_ref().map(|a|a.type_params.as_slice()));

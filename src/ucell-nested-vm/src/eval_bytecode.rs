@@ -2267,7 +2267,7 @@ fn variant_code(variant: SumVariant) -> Option<u16> {
         SumVariant::Some => 1,
         SumVariant::Ok => 2,
         SumVariant::Err => 3,
-        SumVariant::Named(tag) => 4 + u16::from(tag),
+        SumVariant::Named(tag) => u16::try_from(tag).ok()?.checked_add(4)?,
     })
 }
 
@@ -2311,7 +2311,7 @@ fn payload_shape(shape: &ValueShape, variant: SumVariant) -> Option<&ValueShape>
         (ValueShape::Result(ok, _), SumVariant::Ok) => Some(ok),
         (ValueShape::Result(_, err), SumVariant::Err) => Some(err),
         (ValueShape::Enum { variants, .. }, SumVariant::Named(tag)) => {
-            variants.get(usize::from(tag))?.1.as_ref()
+            variants.get(tag as usize)?.1.as_ref()
         }
         _ => None,
     }

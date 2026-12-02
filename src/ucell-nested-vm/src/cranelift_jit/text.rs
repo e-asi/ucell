@@ -4,7 +4,7 @@
 //! - Bit 63 set (`CONST_TEXT_TAG`): immutable index into `CompiledProgram::const_texts` (zero-copy).
 //! - Bit 63 clear: mutable index into `JitContext::texts` (dropped with `JitContext`).
 
-use ucellc_mir::sum_layout::{MAX_HEAP_BYTES, MAX_TEXT_BYTES};
+use ucellc_mir::sum_layout::{max_heap_bytes, MAX_TEXT_BYTES};
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
@@ -89,7 +89,7 @@ pub(super) extern "C" fn jit_text_concat(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { MAX_HEAP_BYTES };
+    let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { max_heap_bytes() };
     if moved != 0 && left & CONST_TEXT_TAG == 0 && left != right {
         let idx = left as usize;
         let pair = if right & CONST_TEXT_TAG != 0 {
@@ -148,7 +148,7 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
     if left & CONST_TEXT_TAG != 0 {
         let Some(src) = resolve_str(ctx, left) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
         let len = src.len() + suffix.len();
-        if len > MAX_HEAP_BYTES { ctx.fault = FAULT_INVALID_VALUE; return 0; }
+        if len > max_heap_bytes() { ctx.fault = FAULT_INVALID_VALUE; return 0; }
         let mut text = String::with_capacity(len);
         text.push_str(src);
         text.push_str(suffix);
@@ -161,7 +161,7 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
     let Some(dst) = ctx.texts.get_mut(index) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
     let len = dst.len();
     let new_len = len + suffix.len();
-    if new_len > MAX_HEAP_BYTES { ctx.fault = FAULT_INVALID_VALUE; return 0; }
+    if new_len > max_heap_bytes() { ctx.fault = FAULT_INVALID_VALUE; return 0; }
     ctx.string_key_cache[index % super::map::KEY_CACHE_SIZE] = None;
     let capacity = dst.capacity();
     if capacity - len >= bytes.len() {
@@ -236,7 +236,7 @@ pub(super) extern "C" fn jit_text_splice(
         .len()
         .checked_sub(end - start)
         .and_then(|n| n.checked_add(rep.len()))
-        .filter(|&n| n <= MAX_HEAP_BYTES)
+        .filter(|&n| n <= max_heap_bytes())
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;

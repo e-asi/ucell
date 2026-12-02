@@ -38,10 +38,10 @@ pub(super) fn ty(shape:&ValueShape)->Result<String>{
   ValueShape::Wide(_)=>"i128".into(),
   ValueShape::Char=>"i32".into(),
   ValueShape::Bool=>"i1".into(),
-  ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>"ptr".into(),
+  ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>"ptr".into(),
   ValueShape::Option(_)|ValueShape::Result(_,_)|
   ValueShape::Struct{..}|ValueShape::Enum{..}|ValueShape::Text|
-  ValueShape::Array(_,_)|ValueShape::Slice(_)=>format!("[{} x i8]",size(shape)?),
+  ValueShape::Array(_,_)=>format!("[{} x i8]",size(shape)?),
  })
 }
 /// Native-only aggregate of a Handler reply followed by all state
@@ -60,7 +60,9 @@ fn return_ty(f:&Function)->Result<String>{
 fn reg(r:Reg)->String{format!("%r{}",r.0)}
 /// Private process-local buffers. Payload capacity is bounded separately
 /// from the 24-byte reference-count/length/capacity header.
-fn heap_runtime()->&'static str{r#"
+fn heap_runtime()->String{
+ let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
+ r#"
 declare ptr @malloc(i64)
 declare void @free(ptr)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
@@ -72,7 +74,9 @@ define internal i64 @.ucell.heap.vec.storage(i64 %cap, i64 %limit) {
 entry:
   %round = icmp ule i64 %cap, %limit
   %positive = icmp ugt i64 %cap, 1
-  %valid = and i1 %round, %positive
+  %safe = icmp ule i64 %cap, 4611686018427387904
+  %valid0 = and i1 %round, %positive
+  %valid = and i1 %valid0, %safe
   br i1 %valid, label %rounded, label %original
 rounded:
   %previous = sub i64 %cap, 1
@@ -91,7 +95,7 @@ entry:
   %bytes = extractvalue { i64, i1 } %pair, 0
   %overflow = extractvalue { i64, i1 } %pair, 1
   %nooverflow = xor i1 %overflow, true
-  %byteok = icmp ule i64 %bytes, 16777216
+  %byteok = icmp ule i64 %bytes, __MAX_HEAP_BYTES__
   %itemok = icmp ule i64 %storage, %limit
   %capok = icmp ule i64 %cap, %storage
   %lenok = icmp ule i64 %len, %cap
@@ -149,7 +153,7 @@ header:
   %bytes = extractvalue { i64, i1 } %pair, 0
   %overflow = extractvalue { i64, i1 } %pair, 1
   %nooverflow = xor i1 %overflow, true
-  %byteok = icmp ule i64 %bytes, 16777216
+  %byteok = icmp ule i64 %bytes, __MAX_HEAP_BYTES__
   %itemok = icmp ule i64 %cap, %limit
   %lenok = icmp ule i64 %len, %cap
   %a = and i1 %nooverflow, %byteok
@@ -226,7 +230,8 @@ ordinary:
 done:
   ret void
 }
-"#}
+"#.replace("__MAX_HEAP_BYTES__",&max_heap.to_string())
+}
 
 fn contains_map(shape:&ValueShape)->bool{
  match shape{
@@ -443,10 +448,10 @@ impl Writer{
   let result=self.temp();
   self.line(format!("{result} = getelementptr i8, ptr {pointer}, i64 {offset}"));result
  }
- fn heap(shape:&ValueShape)->bool{matches!(shape,ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary)}
+ fn heap(shape:&ValueShape)->bool{matches!(shape,ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary)}
  fn data_offset(shape:&ValueShape)->usize{
-  match shape{ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>24,
-   ValueShape::Slice(_)|ValueShape::Text=>8,_=>0}
+  match shape{ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>24,
+   ValueShape::Text=>8,_=>0}
  }
  fn const_table_lookup(&mut self,name:&str,table:&ucellc_mir::const_table::ConstTable,key:Reg,dest:Reg)->Result<()>{
   let row=self.temp();
@@ -491,13 +496,15 @@ impl Writer{
   if Self::heap(shape){Ok(reg(source))}else{self.stack_value(shape,&reg(source))}
  }
  fn heap_stride(shape:&ValueShape)->Result<(usize,usize)>{
+  let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
+  let max_items=ucellc_mir::sum_layout::max_container_items().min(i64::MAX as usize);
   match shape{
-   ValueShape::HeapText|ValueShape::Binary=>Ok((1,16*1024*1024)),
+   ValueShape::HeapText|ValueShape::Binary=>Ok((1,max_heap)),
    ValueShape::Atom=>Ok((1,ucellc_mir::sum_layout::MAX_ATOM_BYTES)),
-   ValueShape::Vector(child)=>Ok((size(child)?,1_048_576)),
+   ValueShape::Vector(child)|ValueShape::Slice(child)=>Ok((size(child)?,max_items)),
    ValueShape::Map(child)=>{
     shape.map_parts().map_err(|e|CodegenError(e.0))?;
-    Ok((size(child)?,1_048_576))
+    Ok((size(child)?,max_items.min(1<<30)))
    }
    _=>fail("native operation requires a heap String or Vec"),
   }
@@ -515,7 +522,8 @@ impl Writer{
  }
  fn vector_storage(&mut self,capacity:&str,stride:usize,limit:usize)->String{
   let storage=self.temp();
-  let limit=limit.min((16*1024*1024)/stride.max(1));
+  let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
+  let limit=limit.min(max_heap/stride.max(1));
   self.line(format!("{storage} = call i64 @.ucell.heap.vec.storage(i64 {capacity}, i64 {limit})"));
   storage
  }
@@ -1139,7 +1147,8 @@ impl Writer{
   let unique=self.temp();self.line(format!("{unique} = icmp eq i64 {refs}, 1"));
   // Physical storage rounds up to the next power of two, capped by the
   // byte/item limit. At logical capacity a non-power of two still has room.
-  let effective_limit=limit.min((16*1024*1024)/stride.max(1));
+  let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
+  let effective_limit=limit.min(max_heap/stride.max(1));
   let below=self.temp();let previous=self.temp();let bits=self.temp();
   let spare=self.temp();let within=self.temp();let rounded=self.temp();let room=self.temp();
   self.line(format!("{below} = icmp ult i64 {length}, {capacity}"));
@@ -1208,7 +1217,7 @@ impl Writer{
  /// A buffer owns references only for its active prefix. Capacity bytes
  /// and temporary byte-swaps carry no independent ownership obligation.
  fn manage_elements(&mut self,shape:&ValueShape,pointer:&str,length:&str,retain:bool)->Result<()>{
-  let child=match shape{ValueShape::Vector(child)|ValueShape::Map(child)=>child,_=>return Ok(())};
+  let child=match shape{ValueShape::Vector(child)|ValueShape::Slice(child)|ValueShape::Map(child)=>child,_=>return Ok(())};
   if !child.contains_heap(){return Ok(());}
   let stride=size(child)?;let id=self.next;self.next+=1;
   let map=matches!(shape,ValueShape::Map(_))&&!self.native_profile;
@@ -1262,7 +1271,7 @@ impl Writer{
   // once the caller grows large. Small routines keep their normal inline IR.
   if self.lines.len()>=OUTLINE_OWNERSHIP_AFTER && !self.literal_prefix.is_empty() && !self.native_profile && !self.recoverable && !self.poll{
    let compound=match shape{
-    ValueShape::Vector(child)|ValueShape::Map(child)=>!retain && child.contains_heap(),
+    ValueShape::Vector(child)|ValueShape::Slice(child)|ValueShape::Map(child)=>!retain && child.contains_heap(),
     _=>!Self::heap(shape),
    };
    if compound{
@@ -1271,7 +1280,7 @@ impl Writer{
     return Ok(());
    }
   }
-  if let ValueShape::Vector(child)|ValueShape::Map(child)=shape{
+  if let ValueShape::Vector(child)|ValueShape::Slice(child)|ValueShape::Map(child)=shape{
    if !retain && child.contains_heap(){
     // Shared headers share the same child references. Only the final
     // owner destroys elements, immediately before freeing the buffer.
@@ -1300,15 +1309,17 @@ impl Writer{
     let variants=match shape{
      ValueShape::Option(_)=>vec![SumVariant::None,SumVariant::Some],
      ValueShape::Result(_,_)=>vec![SumVariant::Ok,SumVariant::Err],
-     ValueShape::Enum{variants,..}=>(0..variants.len()).map(|n|SumVariant::Named(n as u8)).collect(),
+     ValueShape::Enum{variants,..}=>(0..variants.len()).map(|n|SumVariant::Named(n as u32)).collect(),
      _=>unreachable!(),
     };
-    let tag=self.temp();self.line(format!("{tag} = load i8, ptr {pointer}, align 1"));
+    let tag_ty=if shape.tag_size()==4{"i32"}else{"i8"};
+    let tag_align=shape.tag_size().max(1);
+    let tag=self.temp();self.line(format!("{tag} = load {tag_ty}, ptr {pointer}, align {tag_align}"));
     for variant in variants{
      let slot=shape.variant_slot(variant).map_err(|e|CodegenError(e.0))?;
      let Some(child)=slot.payload.filter(|child|child.contains_heap())else{continue;};
      let id=self.next;self.next+=1;
-     let active=self.temp();self.line(format!("{active} = icmp eq i8 {tag}, {}",slot.tag));
+     let active=self.temp();self.line(format!("{active} = icmp eq {tag_ty} {tag}, {}",slot.tag));
      self.line(format!("br i1 {active}, label %managedchild{id}, label %managednext{id}"));
      self.label(format!("managedchild{id}"));
      let address=self.byte_pointer(&pointer,&slot.payload_offset.unwrap().to_string());
@@ -1534,6 +1545,9 @@ impl Writer{
   }
   self.check_false_traps(&valid);
  }
+ fn tag_type(shape:&ValueShape)->&'static str{
+  if shape.tag_size()==4{"i32"}else{"i8"}
+ }
  fn tag(&mut self,shape:&ValueShape,source:Reg)->Result<String>{
   let max=match shape{
    ValueShape::Option(_)|ValueShape::Result(_,_)=>1,
@@ -1541,10 +1555,25 @@ impl Writer{
    _=>return fail("native tag test requires a nonempty enum or sum"),
   };
   let aggregate=ty(shape)?;
-  let tag=self.temp();
-  self.line(format!("{tag} = extractvalue {aggregate} {}, 0",reg(source)));
+  let tag_ty=Self::tag_type(shape);
+  let tag=if shape.tag_size()==4{
+   let mut combined="0".to_string();
+   for byte in 0..4{
+    let raw=self.temp();self.line(format!("{raw} = extractvalue {aggregate} {}, {byte}",reg(source)));
+    let wide=self.temp();self.line(format!("{wide} = zext i8 {raw} to i32"));
+    let part=if byte==0{wide}else{
+     let shifted=self.temp();self.line(format!("{shifted} = shl i32 {wide}, {}",byte*8));shifted
+    };
+    let next=self.temp();self.line(format!("{next} = or i32 {combined}, {part}"));combined=next;
+   }
+   combined
+  }else{
+   let tag=self.temp();
+   self.line(format!("{tag} = extractvalue {aggregate} {}, 0",reg(source)));
+   tag
+  };
   let valid=self.temp();
-  self.line(format!("{valid} = icmp ule i8 {tag}, {max}"));
+  self.line(format!("{valid} = icmp ule {tag_ty} {tag}, {max}"));
   self.check_false_traps(&valid);
   Ok(tag)
  }
@@ -1569,7 +1598,7 @@ impl Writer{
     let narrow=self.temp();
     self.line(format!("{narrow} = zext i1 {} to i8",reg(source)));narrow
    }
-   ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>{
+   ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>{
     let bits=self.temp();self.line(format!("{bits} = ptrtoint ptr {} to i64",reg(source)));
     let shifted=if byte==0{bits}else{
      let shifted=self.temp();self.line(format!("{shifted} = lshr i64 {bits}, {}",byte*8));shifted
@@ -1587,10 +1616,22 @@ impl Writer{
   payload:Option<Reg>,kinds:&[ValueShape])->Result<()>{
   let slot=shape.variant_slot(variant).map_err(|e|CodegenError(e.0))?;
   let aggregate=ty(shape)?;
-  let first=if payload.is_some(){self.temp()}else{reg(dest)};
-  self.line(format!(
-   "{first} = insertvalue {aggregate} zeroinitializer, i8 {}, 0",slot.tag
-  ));
+  let first=if shape.tag_size()==4{
+   let mut cur="zeroinitializer".to_string();
+   let tag_bytes=slot.tag.to_le_bytes();
+   for (idx,&b) in tag_bytes.iter().enumerate(){
+    let next=if idx==3&&payload.is_none(){reg(dest)}else{self.temp()};
+    self.line(format!("{next} = insertvalue {aggregate} {cur}, i8 {b}, {idx}"));
+    cur=next;
+   }
+   cur
+  }else{
+   let first=if payload.is_some(){self.temp()}else{reg(dest)};
+   self.line(format!(
+    "{first} = insertvalue {aggregate} zeroinitializer, i8 {}, 0",slot.tag
+   ));
+   first
+  };
   let Some(child)=slot.payload else{return Ok(());};
   let payload=payload.ok_or_else(||CodegenError("missing native nested payload".into()))?;
   if kinds.get(payload.0)!=Some(child){
@@ -1635,7 +1676,7 @@ impl Writer{
   }
   let tag=self.tag(shape,source)?;
   let selected=self.temp();
-  self.line(format!("{selected} = icmp eq i8 {tag}, {}",slot.tag));
+  self.line(format!("{selected} = icmp eq {} {tag}, {}",Self::tag_type(shape),slot.tag));
   self.check_false_traps(&selected);
   let offset=slot.payload_offset.ok_or_else(||
    CodegenError("nested extraction has no offset".into())
@@ -1646,7 +1687,7 @@ impl Writer{
   offset:usize,dest:Reg)->Result<()>{
   let outer=ty(shape)?;
   match child{
-   ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary=>{
+   ValueShape::HeapText|ValueShape::Atom|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>{
     let mut combined="0".to_string();
     for byte in 0..8{
      let raw=self.temp();self.line(format!("{raw} = extractvalue {outer} {}, {}",reg(source),offset+byte));
@@ -1697,7 +1738,7 @@ impl Writer{
    }
    ValueShape::Option(_)|ValueShape::Result(_,_)|
    ValueShape::Struct{..}|ValueShape::Enum{..}|ValueShape::Text|
-   ValueShape::Array(_,_)|ValueShape::Slice(_)=>{
+   ValueShape::Array(_,_)=>{
     let inner=ty(child)?;
     let length=size(child)?;
     if length==0{
@@ -2104,7 +2145,7 @@ impl Writer{
     let tag_value=shape.variant_slot(*variant)
      .map_err(|e|CodegenError(e.0))?.tag;
     self.line(format!(
-     "{} = icmp eq i8 {tag}, {tag_value}",reg(*dest)
+     "{} = icmp eq {} {tag}, {tag_value}",reg(*dest),Self::tag_type(shape)
     ));
    }
    Op::Extract{dest,source,variant}=>{
@@ -2691,7 +2732,12 @@ grow:
 "#.into());
  }
  if !native_profile&&functions.iter().any(|f|f.kinds.iter().any(contains_map)){
-  out.push(include_str!("map_runtime.ll").replace("__SMALL_MAP_LIMIT__",&ucellc_mir::ordered_map::SMALL_MAP_LIMIT.to_string()));
+  let max_heap=ucellc_mir::sum_layout::max_heap_bytes().min((i64::MAX as usize)-24);
+  let max_map_items=ucellc_mir::sum_layout::max_container_items().min(1<<30);
+  out.push(include_str!("map_runtime.ll")
+   .replace("__SMALL_MAP_LIMIT__",&ucellc_mir::ordered_map::SMALL_MAP_LIMIT.to_string())
+   .replace("__MAX_HEAP_BYTES__",&max_heap.to_string())
+   .replace("__MAX_MAP_ITEMS__",&max_map_items.to_string()));
  }
  if functions.iter().flat_map(|f|&f.blocks).flat_map(|block|&block.operations).any(|op|
   matches!(op,Op::TextQuery{query:nested::TextQuery::Find|nested::TextQuery::Contains,..})){
@@ -2901,7 +2947,7 @@ mod tests{
    }
   "#).unwrap();
   let ir=super::super::emit_ir(&program).unwrap();
-  assert!(ir.contains("define [264 x i8] @ucell_returned()"),"{ir}");
+  assert!(ir.contains("define ptr @ucell_returned()"),"{ir}");
   assert!(ir.contains("define ptr @ucell_text(ptr %r0)"),"{ir}");
   for opcode in ["icmp sge i64","icmp ult i64","getelementptr i8",
    "call void @llvm.memcpy.p0.p0.i64","call i32 @putchar","call i32 @memcmp",
@@ -3362,10 +3408,20 @@ mod large_aggregate_codegen_tests{
   assert!(ir.lines().count()<10_000);
  }
  #[test]
- fn large_array_slice_checks_output_capacity_before_copy(){
+ fn large_array_slice_allocates_dynamic_heap_storage(){
   let p=parse("fn slice(x:[u64;1024],n:u64)->[u64]{return x[..n];} fn main()->u64{return 0;}").unwrap();
   let ir=super::super::emit_ir(&p).unwrap();
-  assert!(ir.lines().any(|l|l.contains("icmp ule i64")&&l.ends_with(", 32")));
+  assert!(ir.contains("define ptr @ucell_slice([8192 x i8] %r0, i64 %r1)"),"{ir}");
+  assert!(ir.contains("@.ucell.heap.alloc("),"{ir}");
+  assert!(!ir.lines().any(|l|l.contains("icmp ule i64")&&l.ends_with(", 32")));
+ }
+ #[test]
+ fn large_enum_over_256_variants_lowers_with_32bit_tag(){
+  let variants=(0..300).map(|i|if i==299{format!("V{i}(u64)")}else{format!("V{i}")}).collect::<Vec<_>>().join(",");
+  let p=parse(&format!("enum Big{{{variants}}} fn main()->u64{{x=Big::V299(42);return case x of Big::V0 -> 1; Big::V299(n) -> n; _ -> 0 end;}}")).unwrap();
+  let ir=super::super::emit_ir(&p).unwrap();
+  assert!(ir.contains("icmp ule i32"),"{ir}");
+  assert!(ir.contains("icmp eq i32"),"{ir}");
  }
  #[test]
  fn native_scratch_budget_counts_multiple_allocations(){
@@ -3378,7 +3434,6 @@ mod large_aggregate_codegen_tests{
 
 #[cfg(test)]
 mod large_collection_stride_tests {
- use super::*;
  use ucellc_parser::parse;
  #[test]
  fn native_heap_uses_verified_large_element_stride(){

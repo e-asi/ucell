@@ -302,8 +302,8 @@ fn slot(shape:&ValueShape,which:SumVariant)
 fn vector_element(shape:&ValueShape)->Result<&ValueShape>{
  let ValueShape::Vector(element)=shape else{return fail("operation requires Vec<T>");};
  let layout=element.layout().map_err(|error|Error(error.0))?;
- if layout.size==0||layout.size>256{
-  return fail("Vec elements must be nonzero values of at most 256 bytes");
+ if layout.size==0{
+  return fail("Vec elements must be nonzero values");
  }
  shape.layout().map_err(|error|Error(error.0))?;
  Ok(element)
@@ -1847,14 +1847,14 @@ impl<'program> Lower<'program>{
    (Expr::Variable(vname),ValueShape::Enum{name:ename,variants})=>{
     let short=vname.strip_prefix(&format!("{ename}::"))?;
     let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
-    if payload.is_none(){Some(Value::Variant{tag:tag as u8,payload:None})}else{None}
+    if payload.is_none(){Some(Value::Variant{tag:tag as u32,payload:None})}else{None}
    }
    (Expr::Call{callee,arguments},ValueShape::Enum{name:ename,variants}) if arguments.len()==1=>{
     let Expr::Variable(vname)=callee.as_ref() else{return None;};
     let short=vname.strip_prefix(&format!("{ename}::"))?;
     let (tag,(_,payload))=variants.iter().enumerate().find(|(_, (n,_))|n==short)?;
     let pshape=payload.as_ref()?;
-    Some(Value::Variant{tag:tag as u8,payload:Some(Box::new(Self::try_eval_const_expr(&arguments[0],pshape)?))})
+    Some(Value::Variant{tag:tag as u32,payload:Some(Box::new(Self::try_eval_const_expr(&arguments[0],pshape)?))})
    }
    _=>None,
   }
@@ -3668,8 +3668,8 @@ mod tests{
   ]{
    assert!(lower(&parse(source).unwrap()).is_err(),"accepted {source}");
   }
-  let oversized=format!("fn main(){{print(\"{}\");}}","x".repeat(crate::sum_layout::MAX_HEAP_BYTES+1));
-  assert!(lower(&parse(&oversized).unwrap()).is_err());
+  let large=format!("fn main(){{print(\"{}\");}}","x".repeat(crate::sum_layout::MAX_HEAP_BYTES+1));
+  assert!(lower(&parse(&large).unwrap()).is_ok());
  }
  #[test]
  fn zero_length_arrays_and_inferred_sequence_literals_keep_exact_shapes(){

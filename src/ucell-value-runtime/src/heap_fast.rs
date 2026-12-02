@@ -38,18 +38,21 @@ const _: () = assert!(
 /// references need their typed destructor when their last owner disappears.
 struct Child {
     offset: usize,
-    guards: Box<[(usize, u8)]>,
+    guards: Box<[(usize, u32, u8)]>,
     container: Option<Box<ValueShape>>,
 }
 impl Child {
     unsafe fn active(&self, data: *const u8) -> bool {
-        self.guards.iter().all(|&(off, tag)| *data.add(off) == tag)
+        self.guards.iter().all(|&(off, tag, width)| {
+            if width == 4 { ptr::read_unaligned(data.add(off).cast::<u32>()) == tag }
+            else { u32::from(*data.add(off)) == tag }
+        })
     }
 
     fn collect(
         shape: &ValueShape,
         base: usize,
-        guards: &mut Vec<(usize, u8)>,
+        guards: &mut Vec<(usize, u32, u8)>,
         children: &mut Vec<Self>,
     ) -> Result<()> {
         if !shape.contains_heap() {
@@ -60,9 +63,13 @@ impl Child {
             | ValueShape::Atom
             | ValueShape::Binary
             | ValueShape::Vector(_)
+            | ValueShape::Slice(_)
             | ValueShape::Map(_) => {
-                let typed =
-                    matches!(shape,ValueShape::Vector(c)|ValueShape::Map(c) if c.contains_heap());
+                let typed = matches!(
+                    shape,
+                    ValueShape::Vector(c) | ValueShape::Slice(c) | ValueShape::Map(c)
+                        if c.contains_heap()
+                );
                 children.push(Child {
                     offset: base,
                     guards: guards.clone().into_boxed_slice(),
@@ -82,10 +89,11 @@ impl Child {
                 }
             }
             ValueShape::Enum { .. } | ValueShape::Result(_, _) | ValueShape::Option(_) => {
+                let tag_width = shape.tag_size() as u8;
                 let mut variant = |v| -> Result<()> {
                     let slot = shape.variant_slot(v).map_err(|_| ())?;
                     if let (Some(payload), Some(offset)) = (slot.payload, slot.payload_offset) {
-                        guards.push((base, slot.tag));
+                        guards.push((base, slot.tag, tag_width));
                         Self::collect(payload, base + offset, guards, children)?;
                         guards.pop();
                     }
@@ -94,7 +102,7 @@ impl Child {
                 match shape {
                     ValueShape::Enum { variants, .. } => {
                         for i in 0..variants.len() {
-                            variant(SumVariant::Named(i as u8))?;
+                            variant(SumVariant::Named(i as u32))?;
                         }
                     }
                     ValueShape::Option(_) => variant(SumVariant::Some)?,
@@ -180,7 +188,7 @@ pub(super) unsafe fn resolve(name: *const u8, len: usize) -> Option<&'static Pla
         return None;
     }
     let size = shape.layout().ok()?.size;
-    if size == 0 || size > MAX_WORK {
+    if size == 0 || size > max_work() {
         return None;
     }
     let result = prepared.result_shape()?;
@@ -191,7 +199,7 @@ pub(super) unsafe fn resolve(name: *const u8, len: usize) -> Option<&'static Pla
         digest: *prepared.digest(),
         operation: prepared.operation_code(),
         size,
-        tag: slot.tag,
+        tag: slot.tag as u8,
         offset: slot.payload_offset?,
         out_size: result.layout().ok()?.size,
         children,
@@ -539,7 +547,7 @@ mod tests {
                     charge,
                     emit,
                     ptr::from_mut(&mut fuel).cast(),
-                    MAX_WORK as u64,
+                    max_work() as u64,
                     0,
                     64
                 ),

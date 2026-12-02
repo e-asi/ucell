@@ -458,7 +458,7 @@ mod tests {
         let entry = &plan.functions["entry"];
         assert_eq!(entry.segments[0].plan.bindings.len(), 3);
         assert!(entry.segments[0].plan.bindings[1].layout().unwrap().size >= 256);
-        assert!(entry.segments[0].plan.bindings[2].layout().unwrap().size > 256);
+        assert_eq!(entry.segments[0].plan.bindings[2].layout().unwrap().size, 8);
         plan.verify().unwrap();
     }
 

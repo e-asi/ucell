@@ -375,7 +375,7 @@ impl Machine{
   let Value::Bytes(mut bytes)=self.operand(source,moved)? else{
    return Err(Fault::InvalidPlan("binary append requires Binary".into()));
   };
-  if bytes.len()>=ucellc_mir::sum_layout::MAX_HEAP_BYTES{
+  if bytes.len()>=ucellc_mir::sum_layout::max_heap_bytes(){
    return Err(Fault::InvalidValue("Binary exceeds its allocation quota".into()));
   }
   bytes.push(byte);self.write(dest,Value::Bytes(bytes))

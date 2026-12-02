@@ -1036,3 +1036,32 @@ fn large_vec_elements_and_map_entries_have_backend_parity(){
  let(i,b,j)=run_sync_engines(source);
  for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(14)));}
 }
+
+#[test]
+fn large_enum_over_256_variants_has_backend_parity(){
+ let variants=(0..300).map(|i|if i==299{format!("V{i}(i64)")}else{format!("V{i}")}).collect::<Vec<_>>().join(",");
+ let source=format!("enum Big{{{variants}}} fn main()->i64{{ x=Big::V299(42); return case x of Big::V0 -> 1; Big::V299(n) -> n; _ -> 0 end; }}");
+ let(i,b,j)=run_sync_engines(&source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
+}
+
+#[test]
+fn large_slice_over_32_items_and_256_bytes_has_backend_parity(){
+ let source=r#"struct Large{data:[i64;64]} fn main()->i64{a:[i64;128]=[7;128];a[99]=42;s=a[10..110];b:[Large;4]=[Large{data:[3;64]};4];t=b[1..3];return s[89]+t[0].data[63];}"#;
+ let(i,b,j)=run_sync_engines(source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(45)));}
+}
+
+#[test]
+fn deep_type_nesting_over_16_levels_has_backend_parity(){
+ let mut decls=String::from("struct L0{v:i64}");
+ for i in 1..=24{decls.push_str(&format!(" struct L{i}{{inner:L{}}}",i-1));}
+ let mut expr=String::from("L0{v:42}");
+ for i in 1..=24{expr=format!("L{i}{{inner:{expr}}}");}
+ let mut access=String::from("x");
+ for _ in 0..24{access.push_str(".inner");}
+ access.push_str(".v");
+ let source=format!("{decls} fn main()->i64{{ x={expr}; return {access}; }}");
+ let(i,b,j)=run_sync_engines(&source);
+ for result in [i,b,j]{assert_eq!(result.reply,Some(V::I64(42)));}
+}

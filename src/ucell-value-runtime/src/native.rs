@@ -28,7 +28,7 @@ impl Buffer{
   // Ownership transfers on native success, including when bounded decoding
   // rejects a valid but oversized result. Drop must still release its roots.
   self.owned=true;
-  let mut budget=Budget{bytes:MAX_WORK,nodes:65536};
+  let mut budget=Budget{bytes:max_work(),nodes:max_nodes()};
   let value=super::decode(&self.shape,self.as_ptr(),&mut budget).map_err(|_|"native result decoding failed")?;
   self.shape.validate_value(&value).map_err(|e|e.0)?;Ok(value)
  }
@@ -39,7 +39,7 @@ impl Buffer{
 }
 pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
  match shape{
-  ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Map(_)=>{
+  ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)=>{
    let pointer=ptr::read_unaligned(source.cast::<*mut u8>());if pointer.is_null()||super::is_vm_cell_handle_ptr(pointer){return;}
    debug_assert_eq!((pointer as usize) % std::mem::align_of::<u64>(), 0);
    let atomic_refs = std::sync::atomic::AtomicU64::from_ptr(pointer.cast::<u64>());
@@ -70,7 +70,7 @@ pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
      for i in 0..storage.used{if storage.active(i){release(child,storage.data.add(i*stride));}}
     }
    }
-   if let ValueShape::Vector(child)=shape{let stride=child.layout().unwrap().size;let len=ptr::read_unaligned(pointer.add(8).cast::<u64>()) as usize;let cap=ptr::read_unaligned(pointer.add(16).cast::<u64>()) as usize;if len<=cap&&cap.checked_mul(stride).is_some_and(|size|size<=MAX_WORK){for i in 0..len{release(child,pointer.add(24+i*stride));}}}
+   if let ValueShape::Vector(child)|ValueShape::Slice(child)=shape{let stride=child.layout().unwrap().size;let len=ptr::read_unaligned(pointer.add(8).cast::<u64>()) as usize;let cap=ptr::read_unaligned(pointer.add(16).cast::<u64>()) as usize;if len<=cap&&cap.checked_mul(stride).is_some_and(|size|size<=max_work()){for i in 0..len{release(child,pointer.add(24+i*stride));}}}
    super::free(pointer.cast());
   },
   ValueShape::Struct{..}=>for slot in shape.field_slots().expect("verified struct layout"){
@@ -78,11 +78,12 @@ pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
    if child.contains_heap(){release(child,source.add(offset));}
   },
   ValueShape::Option(_)|ValueShape::Result(_,_)|ValueShape::Enum{..}=>{
-   let tag=*source;let variant=match shape{ValueShape::Option(_)=>if tag==0{SumVariant::None}else{SumVariant::Some},ValueShape::Result(_,_)=>if tag==0{SumVariant::Ok}else{SumVariant::Err},_=>SumVariant::Named(tag)};
+   let tag=if shape.tag_size()==4{ptr::read_unaligned(source.cast::<u32>())}else{u32::from(*source)};
+   let variant=match shape{ValueShape::Option(_)=>if tag==0{SumVariant::None}else{SumVariant::Some},ValueShape::Result(_,_)=>if tag==0{SumVariant::Ok}else{SumVariant::Err},_=>SumVariant::Named(tag)};
    if let Ok(slot)=shape.variant_slot(variant){if let Some(child)=slot.payload{release(child,source.add(slot.payload_offset.unwrap()));}}
   },
-  ValueShape::Array(child,_)|ValueShape::Slice(child)=>{
-   let(offset,len)=if matches!(shape,ValueShape::Slice(_)){(8,ptr::read_unaligned(source.cast::<u64>()) as usize)}else{(0,if let ValueShape::Array(_,len)=shape{*len}else{0})};if len>shape.sequence_capacity().unwrap_or(0){return;}let stride=child.layout().unwrap().size;for i in 0..len{release(child,source.add(offset+i*stride));}
+  ValueShape::Array(child,len)=>{
+   let stride=child.layout().unwrap().size;for i in 0..*len{release(child,source.add(i*stride));}
   },_=>{},
  }
 }
@@ -168,7 +169,7 @@ impl<'a> BorrowedBuffer<'a>{
    _=>{}
   }
   self.owned=true;
-  let mut budget=Budget{bytes:MAX_WORK,nodes:65536};
+  let mut budget=Budget{bytes:max_work(),nodes:max_nodes()};
   let value=super::decode(self.shape,self.as_ptr(),&mut budget).map_err(|_|"native result decoding failed")?;
   self.shape.validate_value(&value).map_err(|e|e.0)?;
   Ok(value)
@@ -219,11 +220,15 @@ impl Drop for BorrowedBuffer<'_>{
    assert_eq!(decoded,expected);
   }
  }
- #[test]fn native_owned_bridge_rejects_slice_length_outside_inline_layout(){
+ #[test]fn native_owned_bridge_roundtrips_large_heap_slice_and_rejects_null(){
   let pair=ValueShape::Struct{name:"Pair".into(),fields:vec![("left".into(),ValueShape::U64),("right".into(),ValueShape::U64)]};
-  let shape=ValueShape::Slice(Box::new(pair));let capacity=shape.sequence_capacity().unwrap();
-  let mut buffer=Buffer::empty(shape).unwrap();buffer.words[0]=(capacity+1) as u64;
-  assert!(unsafe{buffer.accept()}.is_err());
+  let shape=ValueShape::Slice(Box::new(pair));
+  let mut empty=Buffer::empty(shape.clone()).unwrap();
+  assert!(unsafe{empty.accept()}.is_err());
+  let items=(0..64u64).map(|i|Value::Record(vec![Value::U64(i),Value::U64(i+1)])).collect();
+  let value=Value::Slice(items);
+  let mut buffer=Buffer::encode(shape,&value).unwrap();
+  assert_eq!(unsafe{buffer.accept().unwrap()},value);
  }
  #[test]
  fn native_atom_bridge_retains_name_abi_and_local_identity(){

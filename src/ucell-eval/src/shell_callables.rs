@@ -77,12 +77,12 @@ pub(super) fn remap(value: &Value, a: &S, b: &S) -> Value {
             let (name, old) = &a[*tag as usize];
             let Some((next, (_, new))) = b.iter().enumerate().find(|(_, (n, _))| n == name) else {
                 return Value::Variant {
-                    tag: u8::MAX,
+                    tag: u32::MAX,
                     payload: None,
                 };
             };
             Value::Variant {
-                tag: next as u8,
+                tag: next as u32,
                 payload: payload
                     .as_ref()
                     .map(|v| Box::new(remap(v, old.as_ref().unwrap(), new.as_ref().unwrap()))),

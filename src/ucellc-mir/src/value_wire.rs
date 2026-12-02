@@ -4,14 +4,22 @@
 //! bytes enter this format. The expected full logical descriptor is checked
 //! before decoding. The existing inline codec remains a separate format.
 use std::collections::{HashMap,HashSet};
-use crate::sum_layout::{ValueShape,Value,AtomId,MAX_HEAP_BYTES,MAX_VECTOR_ITEMS,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
+use crate::sum_layout::{ValueShape,Value,AtomId,max_heap_bytes,max_container_items,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
 use crate::owned_boundary;
 use ucellc_parser::Expr;
 
-pub const MAX_BYTES:usize=8*1024*1024;
-pub const MAX_DESCRIPTOR_BYTES:usize=64*1024;
-pub const MAX_NODES:usize=65_536;
-pub const MAX_DEPTH:usize=32;
+pub const MAX_BYTES:usize=ucellc_parser::value_limits::DEFAULT_MAX_WIRE_BYTES;
+pub const MAX_DESCRIPTOR_BYTES:usize=ucellc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES;
+pub const MAX_NODES:usize=ucellc_parser::value_limits::DEFAULT_MAX_WIRE_NODES;
+pub const MAX_DEPTH:usize=ucellc_parser::value_limits::DEFAULT_MAX_TYPE_DEPTH;
+#[inline]
+pub fn max_wire_bytes()->usize{ucellc_parser::value_limits::max_wire_bytes().unwrap_or(MAX_BYTES)}
+#[inline]
+pub fn max_descriptor_bytes()->usize{ucellc_parser::value_limits::max_wire_descriptor_bytes().unwrap_or(MAX_DESCRIPTOR_BYTES)}
+#[inline]
+pub fn max_wire_nodes()->usize{ucellc_parser::value_limits::max_wire_nodes().unwrap_or(MAX_NODES)}
+#[inline]
+pub fn max_wire_depth()->usize{crate::sum_layout::max_type_depth()}
 // Type descriptors share the compiler's graph resource budget. The wire
 // descriptor byte budget is checked separately as bytes are emitted.
 const MAX_SHAPE_NODES:usize=ucellc_parser::ast_budget::MAX_AST_NODES;
@@ -31,9 +39,9 @@ fn fail<T>(message:&str)->Result<T>{Err(Error(message.into()))}
 
 struct Budget{remaining:usize,literal_bytes:usize}
 impl Budget{
- fn new(remaining:usize)->Self{Self{remaining,literal_bytes:MAX_BYTES}}
+ fn new(remaining:usize)->Self{Self{remaining,literal_bytes:max_wire_bytes()}}
  fn visit(&mut self,depth:usize)->Result<()>{
-  if depth>MAX_DEPTH||self.remaining==0{return fail("portable value depth/node limit exceeded");}
+  if depth>max_wire_depth()||self.remaining==0{return fail("portable value depth/node limit exceeded");}
   self.remaining-=1;Ok(())
  }
  fn count(&self,count:usize)->Result<()>{
@@ -112,7 +120,7 @@ pub fn descriptor(shape:&ValueShape)->Result<String>{
   }
  }
  validate_shape(shape)?;
- let mut out=Output::new(MAX_DESCRIPTOR_BYTES);out.text("UCELL-VALUE-TYPE-v1:")?;write(shape,&mut out)?;
+ let mut out=Output::new(max_descriptor_bytes());out.text("UCELL-VALUE-TYPE-v1:")?;write(shape,&mut out)?;
  String::from_utf8(out.bytes).map_err(|_|Error("invalid portable descriptor UTF-8".into()))
 }
 #[derive(PartialEq,Eq,Hash)]
@@ -137,7 +145,7 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    out.number(name.len())?;out.put(name.as_bytes())
   }
   (ValueShape::Text|ValueShape::HeapText,Value::Text(value))=>{
-   if value.len()>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{MAX_HEAP_BYTES}{return fail("portable String exceeds its quota");}
+   if value.len()>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{max_heap_bytes()}{return fail("portable String exceeds its quota");}
    out.number(value.len())?;out.put(value.as_bytes())
   }
   (ValueShape::Binary,Value::Bytes(value))=>{out.number(value.len())?;out.put(value)}
@@ -155,7 +163,7 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
   }
   (ValueShape::Vector(child),Value::Vector{elements,capacity})=>{
    let stride=child.layout().map_err(|error|Error(error.0))?.size;
-   if elements.len()>*capacity||*capacity>MAX_VECTOR_ITEMS||capacity.checked_mul(stride).is_none_or(|bytes|bytes>MAX_HEAP_BYTES){
+   if elements.len()>*capacity||*capacity>max_container_items()||capacity.checked_mul(stride).is_none_or(|bytes|bytes>max_heap_bytes()){
     return fail("portable Vec violates its length/capacity quota");
    }
    write_sequence(child,elements,out,budget,depth)
@@ -182,8 +190,8 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
   (ValueShape::Result(ok,_),Value::Ok(value))=>{out.put(&[0])?;write_value(ok,value,out,budget,depth+1)}
   (ValueShape::Result(_,error),Value::Err(value))=>{out.put(&[1])?;write_value(error,value,out,budget,depth+1)}
   (ValueShape::Enum{variants,..},Value::Variant{tag,payload})=>{
-   let (_,child)=variants.get(usize::from(*tag)).ok_or_else(||Error("invalid portable enum tag".into()))?;
-   out.put(&[*tag])?;
+   let (_,child)=variants.get(*tag as usize).ok_or_else(||Error("invalid portable enum tag".into()))?;
+   if variants.len()>256{out.number(*tag as usize)?;}else{out.put(&[*tag as u8])?;}
    match (child,payload){
     (None,None)=>Ok(()),(Some(child),Some(value))=>write_value(child,value,out,budget,depth+1),
     _=>fail("portable enum payload does not match active variant"),
@@ -230,10 +238,10 @@ pub fn descriptor_digest(descriptor:&[u8])->[u8;16]{
  digest
 }
 pub fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<Vec<u8>>{
- let mut out=Output::new(MAX_BYTES);
+ let mut out=Output::new(max_wire_bytes());
  out.put(MAGIC2)?;out.number(0)?;out.put(digest)?;
  let payload=out.bytes.len();
- write_value(shape,value,&mut out,&mut Budget::new(MAX_NODES),0)?;
+ write_value(shape,value,&mut out,&mut Budget::new(max_wire_nodes()),0)?;
  let length=u32::try_from(out.bytes.len()-payload).map_err(|_|Error("portable length overflow".into()))?;
  out.bytes[8..12].copy_from_slice(&length.to_le_bytes());
  Ok(out.bytes)
@@ -272,7 +280,7 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
   }
   ValueShape::Text|ValueShape::HeapText=>{
    let count=input.number()?;
-   if count>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{MAX_HEAP_BYTES}{return fail("portable String exceeds quota");}
+   if count>if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{max_heap_bytes()}{return fail("portable String exceeds quota");}
    let text=std::str::from_utf8(input.take(count)?).map_err(|_|Error("portable String is not UTF-8".into()))?;
    Value::Text(text.to_owned())
   }
@@ -309,7 +317,8 @@ fn read_value(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,depth:us
   ValueShape::Option(child)=>match input.byte()?{0=>Value::None,1=>Value::Some(Box::new(read_value(child,input,budget,depth+1)?)),_=>return fail("invalid portable Option tag")},
   ValueShape::Result(ok,error)=>match input.byte()?{0=>Value::Ok(Box::new(read_value(ok,input,budget,depth+1)?)),1=>Value::Err(Box::new(read_value(error,input,budget,depth+1)?)),_=>return fail("invalid portable Result tag")},
   ValueShape::Enum{variants,..}=>{
-   let tag=input.byte()?;let (_,child)=variants.get(usize::from(tag)).ok_or_else(||Error("invalid portable enum tag".into()))?;
+   let tag=if variants.len()>256{u32::try_from(input.number()?).map_err(|_|Error("invalid portable enum tag".into()))?}else{u32::from(input.byte()?)};
+   let (_,child)=variants.get(tag as usize).ok_or_else(||Error("invalid portable enum tag".into()))?;
    Value::Variant{tag,payload:child.as_ref().map(|child|read_value(child,input,budget,depth+1).map(Box::new)).transpose()?}
   }
  })
@@ -334,7 +343,7 @@ pub(crate) fn legacy_encoding(descriptor: &str, bytes: &[u8]) -> bool {
     if &magic == MAGIC {
         let Ok(descriptor_length) = input.number() else { return false; };
         let Ok(length) = input.number() else { return false; };
-        if descriptor_length > MAX_DESCRIPTOR_BYTES { return false; }
+        if descriptor_length > max_descriptor_bytes() { return false; }
         let Ok(inlined) = input.take(descriptor_length) else { return false; };
         return descriptor_digest(inlined) == expected
             && input.take(length).is_ok()
@@ -343,7 +352,7 @@ pub(crate) fn legacy_encoding(descriptor: &str, bytes: &[u8]) -> bool {
     false
 }
 fn payload_input<'a>(expected:&[u8;16],bytes:&'a [u8])->Result<Input<'a>>{
- if bytes.len()<HEADER||bytes.len()>MAX_BYTES{return fail("portable carrier byte limit/header mismatch");}
+ if bytes.len()<HEADER||bytes.len()>max_wire_bytes(){return fail("portable carrier byte limit/header mismatch");}
  let mut input=Input{bytes,position:0};
  let magic=input.array::<8>()?;
  if &magic==MAGIC2{
@@ -355,7 +364,7 @@ fn payload_input<'a>(expected:&[u8;16],bytes:&'a [u8])->Result<Input<'a>>{
  if &magic!=MAGIC{return fail("unsupported portable carrier version");}
  // Version 1 carriers inline the descriptor; accept them by digest.
  let descriptor_length=input.number()?;let payload_length=input.number()?;
- if descriptor_length>MAX_DESCRIPTOR_BYTES{return fail("portable descriptor identity mismatch");}
+ if descriptor_length>max_descriptor_bytes(){return fail("portable descriptor identity mismatch");}
  if descriptor_digest(input.take(descriptor_length)?)!=*expected{return fail("portable descriptor identity mismatch");}
  let payload=input.take(payload_length)?;input.end()?;
  Ok(Input{bytes:payload,position:0})
@@ -381,7 +390,7 @@ pub(crate) fn decode_described(shape:&ValueShape,descriptor:&str,bytes:&[u8])->R
 }
 pub(crate) fn decode_digested(shape:&ValueShape,digest:&[u8;16],bytes:&[u8])->Result<Value>{
  let mut input=payload_input(digest,bytes)?;
- let value=read_value(shape,&mut input,&mut Budget::new(MAX_NODES),0)?;input.end()?;Ok(value)
+ let value=read_value(shape,&mut input,&mut Budget::new(max_wire_nodes()),0)?;input.end()?;Ok(value)
 }
 
 /// Read a heap-backed list one link at a time, keeping the encoded tail in
@@ -417,7 +426,7 @@ impl<'shape> ListReader<'shape> {
             1 => {
                 if input.number()? != 2 { return fail("portable list link field count mismatch"); }
                 // Account for the enum, link struct, tail carrier and Binary.
-                let head = read_value(self.head_shape, &mut input, &mut Budget::new(MAX_NODES - 4), 2)?;
+                let head = read_value(self.head_shape, &mut input, &mut Budget::new(max_wire_nodes().saturating_sub(4)), 2)?;
                 if input.number()? != 1 { return fail("portable list tail field count mismatch"); }
                 let length = input.number()?;
                 Some((head, input.take(length)?))
@@ -435,7 +444,7 @@ impl<'shape> ListReader<'shape> {
 const MAX_EQUAL_DEPTH: usize = 4096;
 
 pub(crate) fn pattern_equal(shape: &ValueShape, left: &Value, right: &Value, lists: &[String]) -> Result<bool> {
-    let mut nodes = MAX_NODES;
+    let mut nodes = max_wire_nodes();
     equal(shape, left, right, lists, 0, &mut nodes)
 }
 
@@ -544,7 +553,7 @@ fn equal(
             return Ok(true);
         }
         (S::Enum { variants, .. }, V::Variant { tag, payload: left }, V::Variant { tag: right_tag, payload: right }) if tag == right_tag => {
-            match (variants.get(usize::from(*tag)), left, right) {
+            match (variants.get(*tag as usize), left, right) {
                 (Some((_, Some(child))), Some(left), Some(right)) => (child, left, right),
                 (Some((_, None)), None, None) => return Ok(true),
                 _ => return fail("invalid variant in pattern comparison"),
@@ -574,7 +583,7 @@ fn equal(
 /// literal container constructors below. No Handler or arbitrary call runs.
 pub fn constant_value(shape:&ValueShape,expr:&Expr)->Result<Value>{
  validate_shape(shape)?;
- let value=constant(shape,expr,&mut Budget::new(MAX_NODES),0)?;
+ let value=constant(shape,expr,&mut Budget::new(max_wire_nodes()),0)?;
  // Also bound encoded bytes before a contract retains this default value.
  encode(shape,&value)?;Ok(value)
 }
@@ -656,7 +665,7 @@ fn constant(shape:&ValueShape,expr:&Expr,budget:&mut Budget,depth:usize)->Result
    if owner!=name{return fail("constant enum nominal identity mismatch");}
    let (tag,(_,child))=variants.iter().enumerate().find(|(_, (name,_))|name==member).ok_or_else(||Error("unknown constant enum variant".into()))?;
    let payload=match (child,args){(None,[])=>None,(Some(child),[value])=>Some(Box::new(constant(child,value,budget,depth+1)?)),_=>return fail("constant enum payload arity mismatch")};
-   Value::Variant{tag:tag as u8,payload}
+   Value::Variant{tag:tag as u32,payload}
   }
   (ValueShape::Vector(child),_)=>match call(expr){
    Some(("vec_new",[]))=>Value::Vector{elements:Vec::new(),capacity:0},
@@ -740,7 +749,7 @@ mod equality_budget_tests {
     #[test]
     fn logical_equality_bounds_depth_and_visited_nodes() {
         let value = Value::U64(1);
-        let mut nodes = MAX_NODES;
+        let mut nodes = max_wire_nodes();
         assert!(equal(&ValueShape::U64, &value, &value, &[], MAX_EQUAL_DEPTH + 1, &mut nodes).is_err());
         let mut nodes = 0;
         assert!(equal(&ValueShape::U64, &value, &value, &[], 0, &mut nodes).is_err());

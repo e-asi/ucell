@@ -638,14 +638,6 @@ fn lower_single_op(
             Ok(Some((*dest, vec![h])))
         }
         Op::Slice { dest, source, start, end } => {
-            // The output snapshot may have lower capacity than a large
-            // fixed array. Reject oversized slices before copying data.
-            if matches!(func.kinds[dest.0],ValueShape::Slice(_)){
-                let capacity=func.kinds[dest.0].sequence_capacity().map_err(|e|e.0)?;
-                let count=builder.ins().isub(regs[end.0][0],regs[start.0][0]);
-                let invalid=builder.ins().icmp_imm(IntCC::UnsignedGreaterThan,count,capacity as i64);
-                trap_if(builder,invalid,fault_block,FAULT_INVALID_VALUE);
-            }
             let s_signed = builder
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[start.0], ValueShape::I64)));
@@ -778,7 +770,7 @@ fn lower_single_op(
             let (k_shape, v_shape) = map_shape.map_parts().map_err(|e| e.0)?;
             let k_slots = ShapeLayout::of(k_shape).ok_or("unsupported map key")?.slots.len() as i64;
             let v_slots = ShapeLayout::of(v_shape).ok_or("unsupported map val")?.slots.len() as i64;
-            let max_len = map_shape.sequence_capacity().unwrap_or(1_048_576) as i64;
+            let max_len = map_shape.sequence_capacity().unwrap_or_else(|_| ucellc_mir::sum_layout::max_container_items()) as i64;
             let ks = builder.ins().iconst(types::I32, k_slots);
             let vs = builder.ins().iconst(types::I32, v_slots);
             let ml = builder.ins().iconst(types::I64, max_len);
@@ -958,7 +950,7 @@ fn lower_single_op(
             let (tag, payload_shape) = ShapeLayout::variant_info(dest_shape, *variant)
                 .ok_or("invalid sum variant")?;
             let mut vals = Vec::with_capacity(layout.slots.len());
-            vals.push(builder.ins().iconst(types::I8, i64::from(tag)));
+            vals.push(builder.ins().iconst(layout.slots[0], i64::from(tag)));
             if let (Some(p_reg), Some(p_shape)) = (payload, payload_shape) {
                 let p_layout = ShapeLayout::of(p_shape).ok_or("unsupported payload shape")?;
                 for (&v, &ty) in regs[p_reg.0].iter().zip(p_layout.slots.iter()) {

@@ -214,8 +214,8 @@ impl Registry {
         }
         impl Resolution<'_> {
             fn resolve(&self, t: &Type, active: &mut HashSet<String>, depth: usize) -> Result<Type> {
-                if depth > 16 {
-                    return fail("symbolic inherited type nesting exceeds 16");
+                if depth > crate::sum_layout::max_type_depth() {
+                    return fail("symbolic inherited type nesting exceeds configured depth budget");
                 }
                 if let Some((base, item)) = projection(&t.name) {
                     if base == "Self" {

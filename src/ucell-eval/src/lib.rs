@@ -72,7 +72,6 @@ pub use ucell_nested_vm::eval::{Options,Outcome};
 pub const MAX_SOURCE_BYTES:usize=64*1024;
 const MAX_SOURCE_TOKENS:usize=4096;
 const MAX_SOURCE_NESTING:usize=64;
-const MAX_STATEMENT_TOKENS:usize=256;
 const SNIPPET_ENTRY:&str="__ucell_eval_entry";
 const SNIPPET_PREFIX:&str="fn __ucell_eval_entry(){\n";
 
@@ -144,12 +143,11 @@ fn checked_conditionals<'a>(
 )->Result<std::borrow::Cow<'a,[ucellc_lexer::Token]>>{
  let tokens=ucellc_parser::select_conditionals(tokens,macros,0).map_err(|error|vec![
   Diagnostic::source("parse","E_PARSE",error.diagnostic.message,source,error.diagnostic.span)])?;
- let mut delimiters=Vec::new();let mut statement=0usize;
+ let mut delimiters=Vec::new();
  for (index,token) in tokens.iter().enumerate(){
   if matches!(&token.kind,ucellc_lexer::Kind::Ident(name) if name.starts_with(ucellc_actor::local_actor::PREFIX)){
    return Err(vec![Diagnostic::source("input","E_RESERVED", "reserved local Actor identifier".into(),source,token.span.clone())]);
   }
-  statement+=1;
   if ucellc_parser::starts_receive_block(&tokens[index..]){delimiters.push("end");}
   if let ucellc_lexer::Kind::Symbol(symbol)|ucellc_lexer::Kind::Keyword(symbol)=token.kind{
    match symbol{
@@ -159,13 +157,10 @@ fn checked_conditionals<'a>(
     ")"|"]"|"}"|">>"|"end" if delimiters.last()==Some(&symbol)=>{delimiters.pop();},
     _=>{},
    }
-   let form_end=symbol=="." && delimiters.is_empty() && !tokens.get(index+1).is_some_and(|next|
-    matches!(next.kind,ucellc_lexer::Kind::Ident(_)) && token.span.end==next.span.start);
-   if form_end||matches!(symbol,";"|"{"|"}"|"begin"|"of"|"end"){statement=0;}
   }
-  if delimiters.len()>MAX_SOURCE_NESTING||statement>MAX_STATEMENT_TOKENS{
+  if delimiters.len()>MAX_SOURCE_NESTING{
    return Err(vec![Diagnostic::source("input","E_SOURCE_LIMIT",
-    "dynamic source exceeds nesting or single-statement token limit".into(),source,token.span.clone())]);
+    "dynamic source exceeds nesting limit".into(),source,token.span.clone())]);
   }
  }
  Ok(tokens)

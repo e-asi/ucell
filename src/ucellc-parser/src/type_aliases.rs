@@ -22,8 +22,9 @@ struct Aliases<'a> {
 }
 
 fn limit(depth: usize, remaining: &mut usize) -> Result<(), String> {
-    if depth >= 32 || *remaining == 0 {
-        return Err("expanded type alias exceeds maximum depth of 32 or 4096 type nodes".into());
+    let max_depth = crate::value_limits::max_type_depth().unwrap_or(crate::value_limits::DEFAULT_MAX_TYPE_DEPTH);
+    if depth >= max_depth || *remaining == 0 {
+        return Err(format!("expanded type alias exceeds configured depth ({max_depth}) or node budget"));
     }
     *remaining -= 1;
     Ok(())

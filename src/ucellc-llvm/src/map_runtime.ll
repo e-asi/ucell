@@ -23,8 +23,8 @@ check:
   %bytes = mul i64 %cap, %stride
   %len_ok = icmp ule i64 %len, %used
   %used_ok = icmp ule i64 %used, %cap
-  %cap_ok = icmp ule i64 %cap, 1048576
-  %bytes_ok = icmp ule i64 %bytes, 16777216
+  %cap_ok = icmp ule i64 %cap, __MAX_MAP_ITEMS__
+  %bytes_ok = icmp ule i64 %bytes, __MAX_HEAP_BYTES__
   %a = and i1 %len_ok, %used_ok
   %b = and i1 %cap_ok, %bytes_ok
   %valid = and i1 %a, %b
@@ -54,7 +54,7 @@ entry:
 
 define internal i64 @.ucell.map.buckets(i64 %cap) alwaysinline {
 entry:
-  %rounded = call i64 @.ucell.heap.vec.storage(i64 %cap, i64 1048576)
+  %rounded = call i64 @.ucell.heap.vec.storage(i64 %cap, i64 __MAX_MAP_ITEMS__)
   %count = shl i64 %rounded, 1
   ret i64 %count
 }
@@ -125,8 +125,8 @@ done:
 lengths:
   %a = inttoptr i64 %left to ptr
   %b = inttoptr i64 %right to ptr
-  %alen = call i64 @.ucell.heap.length(ptr %a, i64 1, i64 16777216)
-  %blen = call i64 @.ucell.heap.length(ptr %b, i64 1, i64 16777216)
+  %alen = call i64 @.ucell.heap.length(ptr %a, i64 1, i64 __MAX_HEAP_BYTES__)
+  %blen = call i64 @.ucell.heap.length(ptr %b, i64 1, i64 __MAX_HEAP_BYTES__)
   %fits = icmp eq i64 %alen, %blen
   br i1 %fits, label %content, label %miss
 content:
@@ -151,7 +151,7 @@ scalar:
   br label %mix
 string:
   %p = inttoptr i64 %key to ptr
-  %len = call i64 @.ucell.heap.length(ptr %p, i64 1, i64 16777216)
+  %len = call i64 @.ucell.heap.length(ptr %p, i64 1, i64 __MAX_HEAP_BYTES__)
   %data = getelementptr i8, ptr %p, i64 24
   br label %bytes
 bytes:
@@ -316,14 +316,18 @@ define internal ptr @.ucell.map.allocate(i64 %cap, i64 %stride, i1 %indexed) {
 entry:
   br i1 %indexed, label %large, label %small
 small:
-  %buffer = call ptr @.ucell.heap.alloc(i64 0, i64 %cap, i64 %stride, i64 1048576)
+  %buffer = call ptr @.ucell.heap.alloc(i64 0, i64 %cap, i64 %stride, i64 __MAX_MAP_ITEMS__)
   ret ptr %buffer
 large:
-  %bytes = mul i64 %cap, %stride
+  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
+  %bytes = extractvalue { i64, i1 } %pair, 0
+  %overflow = extractvalue { i64, i1 } %pair, 1
+  %nooverflow = xor i1 %overflow, true
   %positive = icmp ugt i64 %cap, 0
-  %items_ok = icmp ule i64 %cap, 1048576
-  %bytes_ok = icmp ule i64 %bytes, 16777216
-  %a = and i1 %positive, %items_ok
+  %items_ok = icmp ule i64 %cap, __MAX_MAP_ITEMS__
+  %bytes_ok = icmp ule i64 %bytes, __MAX_HEAP_BYTES__
+  %a0 = and i1 %positive, %items_ok
+  %a = and i1 %a0, %nooverflow
   %valid = and i1 %a, %bytes_ok
   br i1 %valid, label %allocate, label %bad
 allocate:
@@ -403,9 +407,9 @@ done:
 
 define internal ptr @.ucell.map.copy(ptr %source, i64 %len, i64 %stride, i64 %key_offset, i32 %kind, i64 %need) {
 entry:
-  %max_bytes = udiv i64 16777216, %stride
-  %limited = icmp ult i64 %max_bytes, 1048576
-  %limit = select i1 %limited, i64 %max_bytes, i64 1048576
+  %max_bytes = udiv i64 __MAX_HEAP_BYTES__, %stride
+  %limited = icmp ult i64 %max_bytes, __MAX_MAP_ITEMS__
+  %limit = select i1 %limited, i64 %max_bytes, i64 __MAX_MAP_ITEMS__
   %cap = call i64 @.ucell.heap.vec.storage(i64 %need, i64 %limit)
   %small_limit = load i64, ptr @.ucell.map.small_limit, align 8
   %indexed = icmp ugt i64 %need, %small_limit

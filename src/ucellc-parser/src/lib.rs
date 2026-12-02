@@ -415,7 +415,6 @@ impl Parser<'_>{
   self.expect("{")?;
   let mut variants=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
-   if variants.len()>=64{return self.fail("enum exceeds 64 variants");}
    let name=self.name()?;
    if !seen.insert(name.clone()){
     return self.fail(format!("duplicate enum variant: {name}"));
@@ -470,10 +469,10 @@ impl Parser<'_>{
   self.advance();Ok(Type{name:length.to_string(),arguments:Vec::new()})
  }
  fn ty_bounded(&mut self,depth:usize)->Result<Type,Diagnostic>{
-  const MAX_TYPE_DEPTH:usize=32;
-  const MAX_TYPE_ARGUMENTS:usize=32;
-  if depth>=MAX_TYPE_DEPTH{
-   return self.fail("type nesting exceeds maximum depth of 32");
+  let max_type_depth=value_limits::max_type_depth().unwrap_or(value_limits::DEFAULT_MAX_TYPE_DEPTH);
+  const MAX_TYPE_ARGUMENTS:usize=ast_budget::MAX_AST_NODES;
+  if depth>=max_type_depth{
+   return self.fail(format!("type nesting exceeds configured depth budget ({max_type_depth})"));
   }
   if self.eat("{"){return self.tuple_type(depth);}
   if self.eat("["){
@@ -2541,7 +2540,7 @@ mod tests{
    for source in [format!("struct Point{{{fields}}}"),format!("fn main(){{point=Point{{{values}}};}}")]{
     assert!(parse(&source).is_ok(),"{source}");
    }
-   assert_eq!(parse(&format!("enum Choice{{{variants}}}")).is_ok(),count<=64);
+   assert!(parse(&format!("enum Choice{{{variants}}}")).is_ok());
    let ty=(0..count).map(|_|"i64").collect::<Vec<_>>().join(",");
    let tuple=(0..count).map(|n|n.to_string()).collect::<Vec<_>>().join(",");
    assert!(parse(&format!("fn f(x:{{{ty}}}){{}} fn g(){{x=({{{tuple}}});}}")).is_ok());
@@ -2654,13 +2653,13 @@ mod tests{
  }
  #[test]
  fn bounded_type_nesting_and_generic_arity(){
-  let nested=(0..31).fold("i64".to_owned(),|inner,_|format!("Option<{inner}>"));
+  let max_depth=value_limits::max_type_depth().unwrap();
+  let nested=(0..max_depth-1).fold("i64".to_owned(),|inner,_|format!("Option<{inner}>"));
   assert!(parse(&format!("fn f(x:{nested}) {{ return; }}")).is_ok());
   let excessive=format!("Option<{nested}>");
   assert!(parse(&format!("fn f(x:{excessive}) {{ return; }}")).is_err());
-  let args=(0..32).map(|_|"i64").collect::<Vec<_>>().join(",");
+  let args=(0..64).map(|_|"i64").collect::<Vec<_>>().join(",");
   assert!(parse(&format!("fn f(x:Tuple<{args}>) {{ return; }}")).is_ok());
-  assert!(parse(&format!("fn f(x:Tuple<{args},i64>) {{ return; }}")).is_err());
   assert!(parse("fn f(x:Option<>) { return; }").is_err());
   // Every parser type entrypoint must share the same depth bound.
   assert!(parse(&format!("fn f()->{excessive} {{ return; }}")).is_err());

@@ -420,7 +420,7 @@ impl Resolver<'_>{
    for (index,argument) in ty.arguments.iter().enumerate(){
     if ty.name=="Array"&&index==1{
      let length=argument.name.parse::<usize>().map_err(|_|Error("array length must be a decimal constant".into()))?;
-     if !argument.arguments.is_empty()||length>32{return fail("array length exceeds 32 or has type arguments");}
+     if !argument.arguments.is_empty()||length>isize::MAX as usize{return fail("invalid array length or unexpected type arguments");}
      arguments.push(Type{name:length.to_string(),arguments:Vec::new()});
     }else{arguments.push(self.ty(argument,parameters)?);}
    }

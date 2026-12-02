@@ -15,7 +15,11 @@ const OWNED_PACK: &str = "__ucell_owned_pack_";
 const OWNED_UNPACK: &str = "__ucell_owned_unpack_";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation { Pack, Unpack, Match, OwnedPack, OwnedUnpack }
-pub const MAX_SCHEMA: usize = 16 * 1024;
+pub const MAX_SCHEMA: usize = ucellc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES;
+#[inline]
+fn max_schema_bytes() -> usize {
+    ucellc_parser::value_limits::max_wire_descriptor_bytes().unwrap_or(MAX_SCHEMA)
+}
 pub fn is_builtin(name: &str) -> bool {
     name.starts_with(PACK) || name.starts_with(UNPACK) || name.starts_with(MATCH)
         || name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
@@ -68,7 +72,7 @@ fn encode(s: &S) -> J {
     }
 }
 fn decode(j: &J, depth: usize, nodes: &mut usize) -> Result<S, String> {
-    if depth > 16 || *nodes == 0 {
+    if depth > crate::sum_layout::max_type_depth() || *nodes == 0 {
         return Err("heap schema budget exceeded".into());
     }
     *nodes -= 1;
@@ -174,8 +178,8 @@ pub fn match_name(shape: &S, list_names: &[String]) -> Result<String, String> {
 }
 fn encoded_name(prefix: &str, schema: &J) -> Result<String, String> {
     let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_SCHEMA {
-        return Err("heap schema exceeds 16KiB".into());
+    if bytes.len() > max_schema_bytes() {
+        return Err("heap schema exceeds configured descriptor budget".into());
     }
     let name = format!(
         "{}{}",
@@ -199,7 +203,7 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
     } else {
         return Err("unknown heap intrinsic".into());
     };
-    if hex.len() > MAX_SCHEMA * 2 || hex.len() % 2 != 0 {
+    if hex.len() > max_schema_bytes().saturating_mul(2) || hex.len() % 2 != 0 {
         return Err("invalid heap schema encoding".into());
     }
     let bytes = hex

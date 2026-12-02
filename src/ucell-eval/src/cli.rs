@@ -548,7 +548,7 @@ impl Json{
    (ValueShape::Result(_,error),Value::Err(value))=>self.variant("Err",Some((error,value))),
    (ValueShape::Enum{name,..},Value::Variant{..})if name.starts_with("Fn<")||name.starts_with("__ucell_callable_")&&!name.ends_with("_env")=>self.string("<function>"),
    (ValueShape::Enum{variants,..},Value::Variant{tag,payload})=>{
-    let (name,shape)=variants.get(usize::from(*tag)).ok_or(())?;
+    let (name,shape)=variants.get(*tag as usize).ok_or(())?;
     self.variant(name,shape.as_ref().zip(payload.as_deref()))
    },
    _=>Err(()),

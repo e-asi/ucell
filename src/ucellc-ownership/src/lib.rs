@@ -97,13 +97,14 @@ impl Scanner{
     if ok==Kind::Copy&&error==Kind::Copy{Kind::Copy}else{Kind::Result(Box::new(ok),Box::new(error))}
    }
    "Vec" if ty.arguments.len()==1&&types.value_layout(&ty.arguments[0])
-    .is_some_and(|layout|layout.size>0&&layout.size<=256)=>
+    .is_some_and(|layout|layout.size>0)=>
      Kind::Vector(Box::new(Self::ty(&ty.arguments[0],types))),
    "Map" if ty.arguments.len()==2&&types.value_layout(ty).is_some()=>
     Kind::Map(Box::new(Self::ty(&ty.arguments[0],types)),Box::new(Self::ty(&ty.arguments[1],types))),
    "Binary" if ty.arguments.is_empty()=>Kind::Bytes,
    ucellc_parser::TUPLE_TYPE=>Kind::tuple(ty.arguments.iter().map(|arg|Self::ty(arg,types)).collect()),
-   "Array"|"Slice" if types.is_copy_type(ty)=>Kind::Copy,
+   "Array" if types.is_copy_type(ty)=>Kind::Copy,
+   "Slice" if ty.arguments.len()==1&&types.value_layout(&ty.arguments[0]).is_some_and(|layout|layout.size>0)=>Kind::Copy,
    name if ty.arguments.is_empty()&&types.is_copy_nominal(name)=>Kind::Copy,
    name if ty.arguments.is_empty()&&types.is_valid_nominal(name)=>Kind::Nominal(name.to_owned()),
    name if name.starts_with('&')=>Kind::Borrow,

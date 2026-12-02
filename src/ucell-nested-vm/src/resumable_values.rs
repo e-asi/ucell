@@ -109,7 +109,7 @@ primitives!(machine,moved;
     let (Value::Bytes(mut left),Value::Bytes(right))=(machine.operand(*left,moved)?,machine.read_ref(*right)?) else{
      return Err(Fault::InvalidPlan("binary concatenation requires Binary operands".into()));
     };
-    if left.len().checked_add(right.len()).is_none_or(|length|length>ucellc_mir::sum_layout::MAX_HEAP_BYTES){
+    if left.len().checked_add(right.len()).is_none_or(|length|length>ucellc_mir::sum_layout::max_heap_bytes()){
      return Err(Fault::InvalidValue("Binary concatenation exceeds its allocation quota".into()));
     }
     left.extend_from_slice(right);machine.write(*dest,Value::Bytes(left))
@@ -246,7 +246,7 @@ primitives!(machine,moved;
      return Err(Fault::InvalidPlan("String concatenation requires String operands".into()));
     };
     let right=machine.text(*right)?;
-    let limit=if *machine.kind(*dest)?==ValueShape::Text{ucellc_mir::sum_layout::MAX_TEXT_BYTES}else{ucellc_mir::sum_layout::MAX_HEAP_BYTES};
+    let limit=if *machine.kind(*dest)?==ValueShape::Text{ucellc_mir::sum_layout::MAX_TEXT_BYTES}else{ucellc_mir::sum_layout::max_heap_bytes()};
     if left.len()+right.len()>limit{
      return Err(Fault::InvalidValue("String concatenation exceeds its allocation quota".into()));
     }
@@ -261,7 +261,7 @@ primitives!(machine,moved;
      return Err(Fault::InvalidValue("String edit exceeds bounds or UTF-8 boundaries".into()));
     }
     let length=text.len().checked_sub(end-start).and_then(|n|n.checked_add(replacement.len()))
-     .filter(|n|*n<=ucellc_mir::sum_layout::MAX_HEAP_BYTES)
+     .filter(|n|*n<=ucellc_mir::sum_layout::max_heap_bytes())
      .ok_or_else(||Fault::InvalidValue("String edit exceeds its allocation quota".into()))?;
     let mut result=String::with_capacity(length);
     result.push_str(&text[..start]);result.push_str(replacement);result.push_str(&text[end..]);

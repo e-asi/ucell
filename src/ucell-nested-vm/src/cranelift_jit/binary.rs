@@ -8,7 +8,7 @@
 
 use std::ops::Deref;
 use std::sync::Arc;
-use ucellc_mir::sum_layout::MAX_HEAP_BYTES;
+use ucellc_mir::sum_layout::max_heap_bytes;
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
@@ -140,7 +140,7 @@ pub(super) extern "C" fn jit_binary_push(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    if len >= MAX_HEAP_BYTES {
+    if len >= max_heap_bytes() {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
@@ -223,7 +223,7 @@ pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64,
         return;
     };
     let len = slot.len();
-    if (a | b) <= 255 && len <= MAX_HEAP_BYTES - 2 && slot.end == slot.data.len() {
+    if (a | b) <= 255 && len <= max_heap_bytes().saturating_sub(2) && slot.end == slot.data.len() {
         if let Some(bytes) = Arc::get_mut(&mut slot.data) {
             if bytes.capacity() - bytes.len() >= 2 {
                 bytes.extend_from_slice(&[a as u8, b as u8]);
@@ -260,7 +260,7 @@ pub(super) extern "C" fn jit_binary_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    if total > MAX_HEAP_BYTES {
+    if total > max_heap_bytes() {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }

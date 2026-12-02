@@ -346,14 +346,14 @@ impl ShapeLayout {
     pub fn variant_info(
         shape: &ValueShape,
         variant: SumVariant,
-    ) -> Option<(u8, Option<&ValueShape>)> {
+    ) -> Option<(u32, Option<&ValueShape>)> {
         match (shape, variant) {
             (ValueShape::Option(_), SumVariant::None) => Some((0, None)),
             (ValueShape::Option(inner), SumVariant::Some) => Some((1, Some(inner))),
             (ValueShape::Result(ok, _), SumVariant::Ok) => Some((0, Some(ok))),
             (ValueShape::Result(_, err), SumVariant::Err) => Some((1, Some(err))),
             (ValueShape::Enum { variants, .. }, SumVariant::Named(tag)) => {
-                let (_, payload) = variants.get(usize::from(tag))?;
+                let (_, payload) = variants.get(tag as usize)?;
                 Some((tag, payload.as_ref()))
             }
             _ => None,
@@ -421,7 +421,7 @@ fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
                     max_len = max_len.max(ShapeLayout::of(p)?.slots.len());
                 }
             }
-            out.push(types::I8);
+            out.push(if variants.len() > 256 { types::I32 } else { types::I8 });
             for _ in 0..max_len {
                 out.push(types::I64);
             }
@@ -509,7 +509,7 @@ pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut impl Slo
         (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
             let layout = ShapeLayout::of(shape)?;
             let max_p = layout.slots.len() - 1;
-            let (_, p_shape) = variants.get(usize::from(*tag))?;
+            let (_, p_shape) = variants.get(*tag as usize)?;
             out.push(u64::from(*tag));
             let start = out.len();
             match (p_shape, payload) {
@@ -585,8 +585,8 @@ pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, 
         }
         ValueShape::Enum { variants, .. } => {
             let layout = ShapeLayout::of(shape)?;
-            let tag = *slots.first()? as u8;
-            let (_, p_shape) = variants.get(usize::from(tag))?;
+            let tag = u32::try_from(*slots.first()?).ok()?;
+            let (_, p_shape) = variants.get(tag as usize)?;
             let payload = match p_shape {
                 Some(ps) => {
                     let (v, _) = decode_value(ps, &slots[1..])?;
@@ -1862,7 +1862,7 @@ fn encode_entry_value(
             let (k_shape, v_shape) = shape.map_parts().ok()?;
             let k_slots = ShapeLayout::of(k_shape)?.slots.len();
             let v_slots = ShapeLayout::of(v_shape)?.slots.len();
-            let max_len = shape.sequence_capacity().unwrap_or(1_048_576);
+            let max_len = shape.sequence_capacity().unwrap_or_else(|_| ucellc_mir::sum_layout::max_container_items());
             let map = if k_slots == 1 && v_slots == 1 {
                 let mut hm = map::OrderedTable::with_capacity(entries.len());
                 for (k, v) in entries {
@@ -1939,7 +1939,7 @@ fn encode_entry_value(
         (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
             let layout = ShapeLayout::of(shape)?;
             let max_payload = layout.slots.len() - 1;
-            let (_, payload_shape) = variants.get(usize::from(*tag))?;
+            let (_, payload_shape) = variants.get(*tag as usize)?;
             out.push(u64::from(*tag));
             let start = out.len();
             match (payload_shape, payload) {
@@ -2068,8 +2068,8 @@ fn decode_entry_value(
         }
         ValueShape::Enum { variants, .. } => {
             let layout = ShapeLayout::of(shape)?;
-            let tag = *slots.first()? as u8;
-            let (_, pshape) = variants.get(usize::from(tag))?;
+            let tag = u32::try_from(*slots.first()?).ok()?;
+            let (_, pshape) = variants.get(tag as usize)?;
             let payload = match pshape {
                 Some(ps) => Some(Box::new(decode_entry_value(ctx, ps, &slots[1..])?.0)),
                 None => None,

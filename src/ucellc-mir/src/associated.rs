@@ -101,8 +101,8 @@ impl Registry {
             active: &mut HashSet<String>,
             depth: usize,
         ) -> Result<Type> {
-            if depth > 16 {
-                return fail("associated type nesting exceeds 16");
+            if depth > crate::sum_layout::max_type_depth() {
+                return fail("associated type nesting exceeds configured depth budget");
             }
             if let Some((owner, item)) = projection(&t.name) {
                 if !t.arguments.is_empty() {
@@ -262,8 +262,8 @@ impl Registry {
 /// owners retain their projections until concrete specialization supplies them.
 pub(super) fn impl_bindings(i: &ImplDecl) -> Result<HashMap<String, String>> {
     fn resolve(t: &Type, i: &ImplDecl, active: &mut HashSet<String>, depth: usize) -> Result<Type> {
-        if depth > 16 {
-            return fail("associated type nesting exceeds 16");
+        if depth > crate::sum_layout::max_type_depth() {
+            return fail("associated type nesting exceeds configured depth budget");
         }
         if t.name == "Self" && t.arguments.is_empty() {
             return Ok(i.for_type.clone());

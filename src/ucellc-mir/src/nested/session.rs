@@ -188,7 +188,7 @@ mod tests {
         let Item::Function(function) = &ast.items[0] else { panic!("expected entry"); };
         let plan = lower(&ast, "entry", &function.params).unwrap();
         assert_eq!(plan.bindings.len(), 64);
-        assert!(plan.bindings[0].layout().unwrap().size > 256);
+        assert_eq!(plan.bindings[0].layout().unwrap().size, 8);
         assert_eq!(plan.functions[0].signature.result, Some(ValueShape::I64));
         assert!(plan.functions[0].captures.is_empty());
         assert!(!plan.functions[0].recoverable);
