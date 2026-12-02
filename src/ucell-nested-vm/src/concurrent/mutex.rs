@@ -196,7 +196,7 @@ impl Waiters {
         &self,
         mutex: Option<Arc<ActorMutex>>,
         mut effect: Effect,
-    ) -> Result<(), Fault> {
+    ) -> Result<bool, Fault> {
         let [Value::U64(_), Value::U64(ms)] = effect.request().arguments.as_slice() else {
             return Err(Fault::InvalidValue("invalid mutex wait arguments".into()));
         };
@@ -245,12 +245,12 @@ impl Waiters {
             active.insert(Arc::as_ptr(&mutex) as usize, mutex);
             self.has_work.store(true, Ordering::Release);
         }
-        Ok(())
+        Ok(needs_clock)
     }
 
-    pub(super) fn poll(&self) {
+    pub(super) fn poll(&self) -> bool {
         if !self.has_work.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let mut active = lock(&self.active);
         active.retain(|_, mutex| {
@@ -259,6 +259,7 @@ impl Waiters {
             state.needs_clock()
         });
         self.has_work.store(!active.is_empty(), Ordering::Release);
+        !active.is_empty()
     }
 }
 

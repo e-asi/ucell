@@ -23,6 +23,11 @@ fn manager(config:&config::Common,peer_discovery:Option<std::net::SocketAddr>)->
  NodeManager::bind_with_peer_discovery(settings,discovery,peers).map_err(|error|error.to_string())
 }
 fn cookie(config:&config::Common)->Result<Cookie>{let mut secret=std::env::var(&config.cookie_env).map_err(|_|"cookie environment variable missing or not UTF-8")?.into_bytes();let cookie=Cookie::new(&secret);secret.fill(0);cookie.map_err(|_|"cookie must contain 16..512 bytes".into())}
+pub(super) fn apply_upgrade(config: &Path, bundle: PathBuf, release: [u8;32]) -> Result<()> {
+ let mut batch = config::Batch::load(config)?;
+ batch.common.bundle = bundle;
+ client::apply(batch, false, Some(release))
+}
 pub(super) fn run(args:&[String])->i32{
  if args.is_empty()||args.iter().any(|argument|argument=="--help"){println!("{HELP}");return 0;}
  let result=(||{
@@ -41,7 +46,7 @@ pub(super) fn run(args:&[String])->i32{
      }
     }
     if let Some(limit)=limit{ucellc_mir::atom::configure_limit(limit).map_err(|e|e.to_string())?;}
-    if command=="serve"{host::run(config::Node::load(Path::new(file))?,check)}else{client::apply(config::Batch::load(Path::new(file))?,check)}
+    if command=="serve"{host::run(config::Node::load(Path::new(file))?,check)}else{client::apply(config::Batch::load(Path::new(file))?,check,None)}
    },
    "request"=>client::request(args),_=>Err(HELP.into()),
   }

@@ -3,7 +3,7 @@ use super::*;
 use crate::control;
 
 pub(super) fn lower(program:&ast::Program,source:&ast::Function,retained:&[Parameter],parameters:Vec<ValueShape>,result:Option<ValueShape>,helpers:&[ast::Function])->Result<Function>{
-    let graph=control::lower(program,&source.name,retained)?;
+    let graph=control::lower(program,&source.name,retained,false)?;
     let mut segments=Vec::new();
     for (index,node) in graph.into_iter().enumerate(){
         let mut body=node.body;let mut carried=Vec::new();

@@ -29,7 +29,7 @@ mod fmt_cli;
 pub const USAGE:&str="Direct source execution & project toolchain:
   ucell new NAME
   ucell get-deps [DIR] [--update] [--json]   fetch Git/path deps & write ucell.lock
-  ucell compile [DIR] [--json]               Way 2: auto-fetch deps + incremental ebin/*.ucm
+  ucell compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
   ucell pack [DIR] [--out FILE.ucp] [--json] Way 3: single-file VM package
   ucell escriptize [DIR] [--out FILE.ucp] [--json] Way 4: executable .ucp
   ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable
@@ -50,6 +50,8 @@ pub const USAGE:&str="Direct source execution & project toolchain:
 Options: --memory-bytes N --output-bytes N --max-depth N
   --max-atoms N              process-wide Atom name limit (default 1048576)
   --max-actors N --mailbox-capacity N   local Actor group limits (64/64)
+  -pa DIR / -pz DIR        prepend / append a module search directory (repeatable)
+  --observer IP:PORT       serve the live VM Observer over HTTP and WebSocket
   --service                trusted long-running run/run-project entry
   --control-handler Actor::Handler    repeatable service control allowlist
   --request-timeout-ms N    bounded service business turn, 1..86400000 (30000)
@@ -148,6 +150,12 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       ucellc_mir::atom::validate_limit(limit).map_err(|e|e.to_string())?;result.max_atoms=Some(limit);
      },
      "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--program"=>result.program=true,
+    "-pa"|"-pz"=>{
+     index+=1;let dir=std::path::PathBuf::from(args.get(index).ok_or("code path option requires a directory")?);
+     if value=="-pa"{result.runtime.code_path.prepend.push(dir)}else{result.runtime.code_path.append.push(dir)}
+    }
+    "--observer"=>{index+=1;let addr=args.get(index).ok_or("--observer requires IP:PORT")?.parse().map_err(|_|"invalid Observer listen address")?;
+     if result.runtime.observer.replace(addr).is_some(){return Err("duplicate --observer".into());}}
     "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--check"=>result.runtime.check_only=true,
     "--service"=>{if result.runtime.service.is_some(){return Err("duplicate --service".into());}result.runtime.service=Some(Default::default());},
     "--control-stdin"=>{if result.control_stdin{return Err("duplicate --control-stdin".into());}result.control_stdin=true;},
@@ -290,6 +298,11 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
   _=>false,
  };
  if !valid{return Err(USAGE.into());}
+ if result.runtime.observer.is_some()&&!matches!(result.command.as_str(),"run"|"run-project"|"serve"|"serve-node"){return Err("--observer requires run, run-project, serve or serve-node".into());}
+ if let Some(paths)=std::env::var_os("UCELL_CODE_PATH"){result.runtime.code_path.append.extend(std::env::split_paths(&paths).filter(|p|!p.as_os_str().is_empty()));}
+ if matches!(result.command.as_str(),"run"|"serve"|"serve-node")&&result.input.first().is_some_and(|f|f!="-"){
+  result.runtime.code_root=result.input.first().and_then(|f|Path::new(f).parent()).map(|p|if p.as_os_str().is_empty(){Path::new(".")}else{p}.to_path_buf());
+ }
  if result.runtime.native.is_some()&&!matches!(result.command.as_str(),"run"|"run-project"|"eval"|"serve"|"serve-node"){return Err("--native-segments supports run, run-project, eval, serve or serve-node".into());}
  if result.runtime.service.is_some()&&(!matches!(result.command.as_str(),"run"|"run-project")||actor.is_some()){return Err("--service supports run/run-project without --actor".into());}
  if result.command=="serve-node"{crate::service_status::validate_resident(&result.runtime)}else{crate::service_status::validate(&result.runtime)}.map_err(|errors|errors[0].message.clone())?;
@@ -451,6 +464,11 @@ fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
 }
 const MAX_JSON_BYTES:usize=8*1024*1024;
 pub(crate) fn quote_json(value:&str)->std::result::Result<String,()>{let mut json=Json::new();json.string(value)?;Ok(json.text)}
+pub(crate) fn json_result(shape:&ValueShape,value:&Value)->std::result::Result<String,String>{
+ let mut json=Json::new();
+ json.value(shape,value).map_err(|_|"cannot encode dynamic call result".to_string())?;
+ Ok(json.text)
+}
 struct Json{text:String}
 impl Json{
  fn new()->Self{Self{text:String::new()}}

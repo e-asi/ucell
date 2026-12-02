@@ -287,6 +287,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     // CowBinary view directly and charge only the bytes actually read (<= 8 bytes)
     // instead of billing 44x the entire parent buffer and materializing a Vec<u8>.
     match *op {
+        ValueBuiltin::BinaryUnpackU64 => {
+            if let Err(status) = preflight(ctx, Some(*op), 8, 8) { return status; }
+            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else { return FAULT_INVALID_VALUE as u8; };
+            let Ok(word) = <[u8; 8]>::try_from(bin.as_slice()) else {
+                ctx.codec_error = Some("unpack_u64 requires exactly eight bytes".into());
+                return FAULT_CODEC as u8;
+            };
+            ctx.ret_slots[0] = if ctx.arg_slots[1] != 0 { u64::from_le_bytes(word) } else { u64::from_be_bytes(word) };
+            return jit_safepoint(ctx);
+        }
         ValueBuiltin::BinaryReadI64 => {
             if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
                 return status;
@@ -410,6 +420,27 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
     if let Err(status) = preflight(ctx, Some(*op), bytes, work) {
         return status;
+    }
+
+    if matches!(op, ValueBuiltin::BinaryPackI64 | ValueBuiltin::BinaryPackU64) {
+        let little = match ctx.arg_slots[1] {
+            0 => false,
+            1 => true,
+            _ => return FAULT_INVALID_VALUE as u8,
+        };
+        let bytes = match ucellc_mir::codecs::pack_word(ctx.arg_slots[0], little) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                ctx.codec_error = Some(message);
+                return FAULT_CODEC as u8;
+            }
+        };
+        if !super::map::check_mem(ctx, bytes.len()) { return FAULT_MEMORY as u8; }
+        let Some(handle) = super::binary::push_buffer(ctx, bytes.to_vec()) else {
+            return FAULT_MEMORY as u8;
+        };
+        ctx.ret_slots[0] = handle;
+        return jit_safepoint(ctx);
     }
 
     if *op == ValueBuiltin::BinaryConcat {

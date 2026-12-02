@@ -11,6 +11,7 @@ pub(super) struct Runtime {
     vm: Vm,
     service: Service,
     entry: Arc<ScheduledActor>,
+    _observer:crate::observer::Registration,
 }
 
 fn runtime_error(message: impl Into<String>) -> Vec<Diagnostic> {
@@ -26,15 +27,16 @@ fn frame_options(options: &Options, deadline: Option<Instant>) -> owned_async::O
 }
 
 impl Runtime {
-    fn new(prepared: &Prepared, options: &Options) -> Result<Self> {
+    fn new(prepared: &Prepared, options: &Options, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Self> {
         let vm = Vm::new(1, 256).map_err(|error| runtime_error(format!("{error:?}")))?;
         let service = Service::attach_local(&vm, Config {
             max_actors: 64, frame: frame_options(options, None), ..Default::default()
         }, Arc::clone(prepared.catalog.as_ref().expect("Shell Actor catalog")), 64, None)
             .map_err(|error| runtime_error(format!("{error:?}")))?;
+        let observer=attach(&service);
         let entry = service.spawn(Arc::clone(&prepared.plan), Arc::clone(&prepared.image), 1)
             .map_err(|error| runtime_error(format!("{error:?}")))?;
-        Ok(Self { vm, service, entry })
+        Ok(Self { vm, service, entry, _observer:observer })
     }
 
     pub(super) fn install_catalog(&self, prepared: &Prepared, options: &Options, deadline: Instant) -> Result<()> {
@@ -49,7 +51,7 @@ impl Runtime {
     pub(super) fn actor_types(&self) -> Vec<String> { self.service.shell_actor_types() }
     pub(super) fn align_member_ids(&self, program: &mut ucellc_parser::Program) { self.service.align_shell_member_ids(program); }
 
-    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options) -> Result<Outcome> {
+    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
         let mut outcome = asynchronous::empty_outcome();
         let control = || {
             if options.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) { Some(Error::Cancelled) }
@@ -57,11 +59,21 @@ impl Runtime {
             else { None }
         };
         if let Some(error) = control() { outcome.error = Some(error); return Ok(outcome); }
-        if runtime.is_none() { *runtime = Some(Self::new(prepared, &options)?); }
-        let runtime = runtime.as_mut().expect("initialized Shell Actor runtime");
-        runtime.install_catalog(prepared, &options, options.deadline.expect("Shell submission deadline"))?;
-        runtime.entry.replace_shell_entry(Arc::clone(&prepared.plan), Arc::clone(&prepared.image))
-            .map_err(|error| runtime_error(format!("{error:?}")))?;
+        let runtime=match runtime{
+            Some(existing)=>{
+                let update=existing.install_catalog(prepared,&options,options.deadline.expect("Shell submission deadline"));
+                if let Err(errors)=update{
+                    if let Some(stopped)=control(){outcome.error=Some(stopped);return Ok(outcome);}
+                    return Err(errors);
+                }
+                existing.entry.replace_shell_entry(Arc::clone(&prepared.plan),Arc::clone(&prepared.image))
+                    .map_err(|error|runtime_error(format!("{error:?}")))?;
+                existing
+            }
+            // The new service already owns this exact catalog and entry image.
+            None=>runtime.insert(Self::new(prepared,&options,attach)?),
+        };
+        if let Some(stopped)=control(){outcome.error=Some(stopped);return Ok(outcome);}
         let mut frame = frame_options(&options, options.deadline);
         frame.shared = Some(Arc::new(owned_async::SharedBudget::new(options.fuel, options.max_output_bytes)));
         let call = runtime.entry.try_call_with_options(prepared.handler, parameters, frame)

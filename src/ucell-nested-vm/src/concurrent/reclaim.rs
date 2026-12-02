@@ -1,7 +1,7 @@
 //! One lazily started destructor thread per Actor group. Each queued or
 //! running table holds an existing resource slot and both of its group
 //! reservations. The sender never waits for a queue slot on an Actor worker.
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use ucell_table::bag::BagTable;
@@ -69,6 +69,13 @@ impl ManagedTable {
         }
     }
 
+    pub(super) fn reservations(&self) -> (usize, usize) {
+        match self.limits() {
+            (usize::MAX, usize::MAX) => (0, 0),
+            limits => limits,
+        }
+    }
+
     pub(super) fn reclamation_size(&mut self) -> (usize, usize) {
         match self {
             Self::Set(t) => t.reclamation_size(),
@@ -119,17 +126,17 @@ impl Tables {
     }
 
     // Return credits only after the last contained value has been destroyed.
-    pub(super) fn destroy(self) -> (usize, (usize, usize)) {
+    pub(super) fn destroy(self) -> (usize, (u128, u128)) {
         match self {
-            Self::One(table) => (1, table.limits()),
+            Self::One(table) => { let (rows, bytes) = table.reservations(); (1, (rows as u128, bytes as u128)) },
             Self::Batch(tables) => {
                 let mut rows = 0;
                 let mut bytes = 0;
                 let count = tables.len();
                 for table in tables {
-                    let limits = table.limits();
-                    rows += limits.0;
-                    bytes += limits.1;
+                    let limits = table.reservations();
+                    rows += limits.0 as u128;
+                    bytes += limits.1 as u128;
                 }
                 (count, (rows, bytes))
             }
@@ -157,6 +164,7 @@ enum Worker {
 pub(super) struct Reclaimer {
     worker: Mutex<Worker>,
     pending_tables: Arc<AtomicUsize>,
+    detached_busy: Arc<AtomicBool>,
 }
 
 impl Reclaimer {
@@ -168,7 +176,7 @@ impl Reclaimer {
     // when an owner first retires a group of collectively large small tables.
     pub(super) fn prepare(
         &self,
-        release: impl Fn(usize, (usize, usize)) + Send + 'static,
+        release: impl Fn(usize, (u128, u128)) + Send + 'static,
     ) -> Result<(), String> {
         let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
         match *worker {
@@ -178,6 +186,7 @@ impl Reclaimer {
         }
         let (send, receive) = mpsc::channel::<ReclaimWork>();
         let pending = Arc::clone(&self.pending_tables);
+        let busy = Arc::clone(&self.detached_busy);
         let thread = thread::Builder::new()
             .name("ucell-table-reclaim".into())
             .spawn(move || {
@@ -190,6 +199,7 @@ impl Reclaimer {
                         }
                         ReclaimWork::Detached(payloads) => {
                             drop(payloads);
+                            busy.store(false, Ordering::Release);
                         }
                     }
                 }
@@ -229,8 +239,14 @@ impl Reclaimer {
         let fallback = {
             let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
             match &*worker {
-                Worker::Running(send, _) => send.send(ReclaimWork::Detached(payloads)).err().map(|e| e.0),
-                Worker::Dormant | Worker::Finished => Some(ReclaimWork::Detached(payloads)),
+                Worker::Running(send, _) if self.detached_busy.compare_exchange(
+                    false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() => {
+                    send.send(ReclaimWork::Detached(payloads)).err().map(|e| {
+                        self.detached_busy.store(false, Ordering::Release);
+                        e.0
+                    })
+                }
+                _ => Some(ReclaimWork::Detached(payloads)),
             }
         };
         drop(fallback);

@@ -377,7 +377,8 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 
 | 系统原语 | 行为 |
 | --- | --- |
-| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。 |
+| `std::table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。 |
 | `std::table::close(table: u64) -> Result<bool, String>` | 创建者关闭表并使别名失效。重复关闭返回 false。 |
 | `std::table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | 读取独立字节快照。缺少该键返回 None。 |
 | `std::table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | 一次读取同一条目的版本号和字节快照。 |
@@ -458,6 +459,7 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `table` 共享表原语 `set_heir`。 |
 | `std::table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `table` 共享表原语 `give_away`。 |
 | `std::table::scan(table: u64, cursor: u64, limit: u64) -> Result<{u64, Vec<{Binary, Binary}>}, String>` | `table` 共享表原语 `scan`。 |
+| `std::ordered_set_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
 | `std::ordered_set_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `new`。 |
 | `std::ordered_set_table::close(table: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `close`。 |
 | `std::ordered_set_table::len(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `len`。 |
@@ -487,6 +489,7 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::ordered_set_table::range(table: u64, start: Binary, end: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `range`。 |
 | `std::ordered_set_table::prefix(table: u64, prefix: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prefix`。 |
 | `std::ordered_set_table::remove_range(table: u64, start: Binary, end: Binary) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `remove_range`。 |
+| `std::bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
 | `std::bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `new`。 |
 | `std::bag_table::close(table: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `close`。 |
 | `std::bag_table::len(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `len`。 |
@@ -505,6 +508,7 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `count`。 |
 | `std::bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_key`。 |
 | `std::bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_object`。 |
+| `std::duplicate_bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
 | `std::duplicate_bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `new`。 |
 | `std::duplicate_bag_table::close(table: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `close`。 |
 | `std::duplicate_bag_table::len(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `len`。 |

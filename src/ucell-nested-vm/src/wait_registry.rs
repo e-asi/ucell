@@ -6,6 +6,9 @@
 //! This is a host scheduling bridge, not native I/O submission. Owned .cer
 //! Actor integration is provided by scheduled_actor.
 use std::collections::HashMap;
+use std::num::NonZeroU64;
+mod registrations;
+use registrations::Registrations;
 use crate::timing_wheel::{TimerHandle,TimingWheel};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::Instant;
@@ -37,7 +40,7 @@ pub enum Wake{Scheduled,Deferred}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct WaitStats{
  pub registered:usize,pub pending:usize,pub ready:usize,
- /// Heap slots for deadlines and clock timers, including stale slots.
+ /// Number of armed deadlines and clock timers. Equal deadlines may share a heap head.
  pub deadline_entries:usize,pub closed:bool,
  pub reply_bytes:usize,pub reply_budget:usize,
 }
@@ -54,35 +57,82 @@ enum RpcEffectPhase{Unclaimed,Claimed,Submitting}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
  runnable:Arc<dyn Runnable>,deadline:Option<Instant>,
- wheel_handle:Option<TimerHandle>,
+ wheel_handle:Option<TimerHandle>,deadline_wins:bool,
  phase:Phase,
  rpc_effect:RpcEffectPhase,
 }
+// Timer IDs are u64. A separate index avoids widening every timer key to the
+// alignment and size of the RPC variant (u128).
+#[derive(Default)]
+struct Sources {
+ timers: HashMap<u64,WaitTicket>,
+ other: HashMap<WaitSource,WaitTicket>,
+}
+impl Sources {
+ fn get(&self, source: &WaitSource) -> Option<&WaitTicket> {
+  match source { WaitSource::Timer(id) => self.timers.get(id), _ => self.other.get(source) }
+ }
+ fn insert(&mut self, source: WaitSource, ticket: WaitTicket) {
+  match source { WaitSource::Timer(id) => self.timers.insert(id,ticket), _ => self.other.insert(source,ticket) };
+ }
+ fn remove(&mut self, source: &WaitSource) {
+  fn remove<K: std::hash::Hash + Eq>(map: &mut HashMap<K,WaitTicket>, key: &K) {
+   map.remove(key);
+   if map.len() <= 1024 && map.capacity() >= 65_536 { map.shrink_to_fit(); }
+  }
+  match source { WaitSource::Timer(id) => remove(&mut self.timers,id), _ => remove(&mut self.other,source) }
+ }
+}
 struct State{
  next:u64,
- entries:HashMap<WaitTicket,Registration>,
- sources:HashMap<WaitSource,WaitTicket>,
- wheel:TimingWheel<(WaitTicket,bool)>,
+ entries:Registrations,
+ sources:Sources,
+ ready:usize,
+ wheel:TimingWheel<NonZeroU64>,
  reply_bytes:usize,
  closed:bool,
 }
+#[derive(Default)]
+pub(crate) struct Sweep {
+ fired: Vec<NonZeroU64>,
+ jobs: Vec<Arc<dyn Runnable>>,
+}
 impl State{
+ fn compact_timers(&mut self) {
+  self.wheel.compact_if_sparse(|id, handle| {
+   self.entries.get_mut(&WaitTicket(id.get())).expect("live timer registration").wheel_handle=Some(handle);
+  });
+ }
+ fn remove(&mut self, ticket: WaitTicket) -> Option<Registration> {
+  let mut entry = self.entries.remove(ticket)?;
+  Self::disarm_entry(&mut self.wheel,&mut entry);
+  self.sources.remove(&entry.source);
+  if let Phase::Ready{event,..}=&entry.phase {
+   self.ready-=1;
+   if let WaitEvent::Rpc(bytes)=event { self.reply_bytes-=bytes.len(); }
+  }
+  self.compact_timers();
+  Some(entry)
+ }
  #[inline]
- fn disarm_entry(wheel:&mut TimingWheel<(WaitTicket,bool)>,entry:&mut Registration){
+ fn disarm_entry(wheel:&mut TimingWheel<NonZeroU64>,entry:&mut Registration){
   if let Some(h)=entry.wheel_handle.take(){wheel.remove(h);}
  }
  #[inline]
  fn mark_ready(&mut self,ticket:WaitTicket,event:WaitEvent){
   if let Some(entry)=self.entries.get_mut(&ticket){
    Self::disarm_entry(&mut self.wheel,entry);
+   self.ready += 1;
    entry.phase=Phase::Ready{event,notified:false};
+   self.compact_timers();
   }
  }
 }
 pub struct WaitRegistry{
  scheduler:SchedulerHandle,capacity:usize,
- reply_budget:usize,state:Mutex<State>,
+ reply_budget:usize,state:Mutex<State>,pub(crate) clock:Arc<crate::wait_timer::Clock>,
 }
+impl Drop for WaitRegistry { fn drop(&mut self) { self.clock.notify(false); } }
 impl WaitRegistry{
  pub(crate) fn prepare_image_rebind(&self,updates:Vec<(WaitTicket,Arc<CodeImage>,Arc<CodeImage>)>)->Result<ImageRebind<'_>,WaitError>{
   let state=lock(&self.state);if state.closed{return Err(WaitError::Closed);}
@@ -102,8 +152,8 @@ impl WaitRegistry{
      reply_budget==0||reply_budget>MAX_READY_BYTES{
    return Err(WaitError::InvalidCapacity);
   }
-  Ok(Self{scheduler,capacity,reply_budget,state:Mutex::new(State{
-   next:1,entries:HashMap::new(),sources:HashMap::new(),
+  Ok(Self{scheduler,capacity,reply_budget,clock:Arc::default(),state:Mutex::new(State{
+   next:1,entries:Registrations::default(),sources:Sources::default(),ready:0,
    wheel:TimingWheel::new(),reply_bytes:0,closed:false,
   })})
  }
@@ -124,7 +174,7 @@ impl WaitRegistry{
  )->Result<WaitTicket,WaitError>{
   let mut s=lock(&self.state);
   if s.closed{return Err(WaitError::Closed);}
-  if s.sources.contains_key(&source){return Err(WaitError::DuplicateSource);}
+  if s.sources.get(&source).is_some(){return Err(WaitError::DuplicateSource);}
   if s.entries.len()>=self.capacity{return Err(WaitError::Full);}
   let ticket=WaitTicket(s.next);
   s.next=s.next.checked_add(1).ok_or(WaitError::SequenceExhausted)?;
@@ -138,9 +188,14 @@ impl WaitRegistry{
    (None,Some(t))=>Some((t,false)),
    (None,None)=>None,
   };
-  let wheel_handle=effective.map(|(at,is_deadline)|s.wheel.insert(at,(ticket,is_deadline)));
+  let wheel_handle=effective.map(|(at,_)|{
+   let earlier = s.wheel.next_due().is_none_or(|old| at < old);
+   let handle = s.wheel.insert(at,NonZeroU64::new(ticket.0).expect("nonzero wait ticket"));
+   if earlier { self.clock.notify(false); }
+   handle
+  });
   s.entries.insert(ticket,Registration{
-   source,code,runnable,deadline,wheel_handle,
+   source,code,runnable,deadline,wheel_handle,deadline_wins:effective.is_some_and(|(_,is_deadline)|is_deadline),
    phase:Phase::Pending,rpc_effect:RpcEffectPhase::Unclaimed,
   });
   Ok(ticket)
@@ -155,15 +210,8 @@ impl WaitRegistry{
  /// Retire an owner's wait without enqueueing work. Drop code/task pins
  /// outside the registry lock. Exact tickets cannot affect replacement waits.
  pub fn discard(&self,ticket:WaitTicket)->bool{
-  let removed={
-   let mut s=lock(&self.state);
-   let Some(mut entry)=s.entries.remove(&ticket) else{return false;};
-   State::disarm_entry(&mut s.wheel,&mut entry);
-   s.sources.remove(&entry.source);
-   if let Phase::Ready{event:WaitEvent::Rpc(bytes),..}=&entry.phase{s.reply_bytes-=bytes.len();}
-   entry
-  };
-  drop(removed);true
+  let removed=lock(&self.state).remove(ticket);
+  removed.is_some()
  }
  fn ticket_for(&self,source:WaitSource)->Result<WaitTicket,WaitError>{
   lock(&self.state).sources.get(&source).copied()
@@ -362,7 +410,7 @@ impl WaitRegistry{
   self.signal(ticket,WaitEvent::Cancelled)
  }
  /// Host cleanup must preserve an already-elapsed deadline even if the
- /// periodic clock has not visited its heap slot yet.
+ /// clock driver has not processed it yet.
  pub(crate) fn cancel_or_expire(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   {
    let mut state=lock(&self.state);
@@ -451,33 +499,37 @@ impl WaitRegistry{
  /// Expire at most `limit` due timing-wheel entries in one bounded sweep;
  /// return the number of waits transitioned.
  pub fn expire_due(&self,now:Instant,limit:usize)->usize{
-  if limit==0{return 0;}
-  // Claim deadline/timer winners under the same lock as RPC completion and
-  // cancellation. Never enqueue scheduler work while holding the registry mutex.
-  let due={
-   let mut s=lock(&self.state);
-   let mut fired=Vec::with_capacity(limit.min(64));
-   s.wheel.expire_due(now,limit,&mut fired);
-   let mut ids=Vec::with_capacity(fired.len());
-   for (ticket,is_deadline) in fired{
-    if let Some(entry)=s.entries.get_mut(&ticket){
-     let _=is_deadline;entry.wheel_handle=None;
-     if matches!(&entry.phase,Phase::Pending){
-      let event=if is_deadline{WaitEvent::Deadline}else{WaitEvent::Timer};
-      s.mark_ready(ticket,event);
-      ids.push(ticket);
+  self.expire_batch(now, limit, &mut Sweep::default())
+ }
+ pub(crate) fn expire_batch(&self, now:Instant, limit:usize, sweep:&mut Sweep)->usize {
+  sweep.fired.clear();
+  {
+   let mut state=lock(&self.state);
+   state.wheel.expire_due(now,limit,&mut sweep.fired);
+   for id in &sweep.fired {
+    let entry=state.entries.get_mut(&WaitTicket(id.get())).expect("armed timer has a registration");
+    debug_assert!(matches!(entry.phase,Phase::Pending));
+    entry.wheel_handle=None;
+    let event=if entry.deadline_wins { WaitEvent::Deadline } else { WaitEvent::Timer };
+    entry.phase=Phase::Ready{event,notified:true};
+    sweep.jobs.push(Arc::clone(&entry.runnable));
+   }
+   state.ready+=sweep.fired.len();
+   state.compact_timers();
+  }
+  let count=sweep.fired.len();
+  if !self.scheduler.enqueue_batch(&mut sweep.jobs) {
+   {
+    let mut state=lock(&self.state);
+    for id in &sweep.fired {
+     if let Some(Registration{phase:Phase::Ready{notified,..},..})=state.entries.get_mut(&WaitTicket(id.get())) {
+      *notified=false;
      }
     }
    }
-   ids
-  };
-  let notified=due.len();
-  for ticket in due{
-   // A closed scheduler retains the Ready event for explicit retry.
-   // Another thread may consume the event before this notification.
-   let _=self.schedule(ticket);
+   sweep.jobs.clear();
   }
-  notified
+  count
  }
  /// Remove a signalled wait and transfer its CodeImage pin to caller.
  /// The task itself must independently hold any native code pin it uses.
@@ -487,13 +539,7 @@ impl WaitRegistry{
    if !matches!(&s.entries.get(&ticket)?.phase,Phase::Ready{..}){
     return None;
    }
-   let mut entry=s.entries.remove(&ticket)?;
-   State::disarm_entry(&mut s.wheel,&mut entry);
-   s.sources.remove(&entry.source);
-   if let Phase::Ready{event:WaitEvent::Rpc(data),..}=&entry.phase{
-    s.reply_bytes-=data.len();
-   }
-   entry
+   s.remove(ticket)?
   };
   let Registration{source,code,phase,..}=entry;
   let Phase::Ready{event,..}=phase else{unreachable!()};
@@ -512,13 +558,14 @@ impl WaitRegistry{
    // Closure makes every pending wait Ready below. Clear the wheel immediately.
    s.wheel.clear();
    let mut ids=Vec::new();
-   for (id,entry) in &mut s.entries{
+   for (id,entry) in s.entries.iter_mut(){
     entry.wheel_handle=None;
     if matches!(&entry.phase,Phase::Pending){
      entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
-     ids.push(*id);
+     ids.push(id);
     }
    }
+   s.ready=s.entries.len();
    ids
   };
   let transitioned=ids.len();
@@ -529,12 +576,12 @@ impl WaitRegistry{
   transitioned
  }
  pub fn stats(&self)->WaitStats{
-  let s=lock(&self.state);
-  let pending=s.entries.values().filter(|e|
-   matches!(&e.phase,Phase::Pending)
-  ).count();
+  self.stats_locked(&lock(&self.state))
+ }
+ pub fn try_stats(&self)->Option<WaitStats>{Some(self.stats_locked(&*self.state.try_lock().ok()?))}
+ fn stats_locked(&self,s:&State)->WaitStats{
   WaitStats{
-   registered:s.entries.len(),pending,ready:s.entries.len()-pending,
+   registered:s.entries.len(),pending:s.entries.len()-s.ready,ready:s.ready,
    deadline_entries:s.wheel.len(),closed:s.closed,
    reply_bytes:s.reply_bytes,reply_budget:self.reply_budget,
   }
@@ -569,6 +616,101 @@ mod tests{
    assert!(Instant::now()<end,"scheduler did not dispatch signal");
    thread::yield_now();
   }
+ }
+
+ #[test]
+ fn clock_requests_during_poll_are_retained_and_idle_work_stops() {
+  use std::sync::mpsc;
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=Arc::new(WaitRegistry::new(scheduler.handle(),1).unwrap());
+  let (tx,rx)=mpsc::channel();
+  let (resume_tx,resume_rx)=mpsc::channel();
+  let mut clock=crate::wait_timer::TimerDriver::start_with_poll(&registry,Duration::from_millis(2),1,move||{
+    tx.send(()).unwrap();
+    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    false
+  }).unwrap();
+  rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  registry.clock.notify(true);
+  resume_tx.send(()).unwrap();
+  rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  resume_tx.send(()).unwrap();
+  assert!(rx.recv_timeout(Duration::from_millis(45)).is_err());
+  let weak=Arc::downgrade(&registry);
+  drop(registry);
+  let limit=Instant::now()+Duration::from_secs(1);
+  while weak.upgrade().is_some(){assert!(Instant::now()<limit);thread::yield_now();}
+  clock.stop();
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn concurrent_timer_sweep_and_cancellation_publish_one_event_per_ticket() {
+  use std::sync::Barrier;
+  const N:usize=8192;
+  let mut scheduler=Scheduler::new(2,64);
+  let registry=WaitRegistry::new(scheduler.handle(),N).unwrap();
+  let now=Instant::now();
+  let code=image();
+  let jobs:Vec<_>=(0..N).map(|_|CountJob::new()).collect();
+  let tickets:Vec<_>=jobs.iter().enumerate().map(|(i,job)|
+    registry.register_timer(i as u64,code.clone(),job.clone(),now,None).unwrap()).collect();
+  let barrier=Barrier::new(5);
+  let winners=thread::scope(|scope|{
+   let mut cancels=Vec::new();
+   for group in tickets.chunks(N/4) {
+    let (registry,barrier)=(&registry,&barrier);
+    cancels.push(scope.spawn(move || {
+     barrier.wait();
+     group.iter().map(|ticket|registry.cancel(*ticket).is_ok()).collect::<Vec<_>>()
+    }));
+   }
+   barrier.wait();
+   while registry.expire_due(now,31)>0 {}
+   cancels.into_iter().flat_map(|t|t.join().unwrap()).collect::<Vec<_>>()
+  });
+  assert_eq!(registry.stats().ready,N);
+  let timeout=Instant::now()+Duration::from_secs(5);
+  while jobs.iter().any(|j|j.count()==0) { assert!(Instant::now()<timeout);thread::yield_now(); }
+  for ((ticket,cancelled),job) in tickets.into_iter().zip(winners).zip(jobs) {
+   assert_eq!(registry.take_ready(ticket).unwrap().event,if cancelled{WaitEvent::Cancelled}else{WaitEvent::Timer});
+   assert!(registry.take_ready(ticket).is_none());
+   assert_eq!(job.count(),1);
+  }
+  assert_eq!(registry.stats().ready,0);
+  assert_eq!(registry.stats().deadline_entries,0);
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn stopped_scheduler_leaves_entire_expiry_batch_ready() {
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=WaitRegistry::new(scheduler.handle(),70).unwrap();
+  let now=Instant::now();
+  let tickets:Vec<_>=(0..70).map(|id|registry.register_timer(id,image(),CountJob::new(),now,None).unwrap()).collect();
+  scheduler.shutdown();
+  assert_eq!(registry.expire_due(now,70),70);
+  for ticket in tickets {
+   assert_eq!(registry.retry_wake(ticket),Ok(Wake::Deferred));
+   assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Timer);
+  }
+ }
+
+ #[test]
+ fn inserting_an_earlier_deadline_wakes_the_clock() {
+  let mut scheduler=Scheduler::new(1,1);
+  let registry=Arc::new(WaitRegistry::new(scheduler.handle(),4).unwrap());
+  let mut clock=crate::wait_timer::TimerDriver::start(&registry,Duration::from_secs(1),4).unwrap();
+  let job=CountJob::new();
+  registry.register_timer(1,image(),job.clone(),Instant::now()+Duration::from_secs(5),None).unwrap();
+  std::thread::sleep(Duration::from_millis(20));
+  let due=Instant::now()+Duration::from_millis(5);
+  registry.register_timer(2,image(),job.clone(),due,None).unwrap();
+  let until=Instant::now()+Duration::from_millis(600);
+  while job.0.load(Ordering::Acquire)==0 && Instant::now()<until {std::thread::sleep(Duration::from_millis(1));}
+  assert_eq!(job.0.load(Ordering::Acquire),1);
+  clock.stop();
+  scheduler.shutdown();
  }
  #[test]
  fn io_completion_wakes_once_and_rejects_stale_generation(){
@@ -693,7 +835,7 @@ mod tests{
   let t2=registry.register_timer(2,image(),job.clone(),Instant::now()+Duration::from_secs(60),None)
    .unwrap();
   registry.complete_rpc(1,vec![9]).unwrap();
-  // O(1) timing-wheel disarm immediately removes t1's deadline; only t2 remains.
+  // Disarming t1 removes its deadline immediately. Only t2 remains.
   assert_eq!(registry.stats().deadline_entries,1);
   assert_eq!(registry.close(),1);
   assert_eq!(registry.stats().deadline_entries,0);

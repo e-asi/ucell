@@ -6,7 +6,11 @@
 module std_ordered_set_table.
 export_all.
 
-/// 创建当前 Actor 拥有的有序表。上限分别为 1,048,576 条和 64 MiB。
+/// 创建按需增长的表，容量由可用内存决定。
+new(): Result<u64, String> ->
+    std::ordered_set_table::new_unbounded().
+
+/// 创建当前 Actor 拥有的有序表。容量按调用者显式指定的条数和键值字节数执行。
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
     std::ordered_set_table::new(max_entries, max_bytes).
 

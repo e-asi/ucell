@@ -59,12 +59,12 @@ impl Catalog{
    let old_fields:HashMap<_,_>=old.state.iter().map(|field|(field.name.as_str(),field.id)).collect();
    let old_handlers:HashMap<_,_>=old.handlers.iter().map(|handler|(handler.name.as_str(),handler.id)).collect();
    for field in &new.state{
-    if old_fields.get(field.name.as_str()).is_none()&&field.id<=field_floor{
+    if !old_fields.contains_key(field.name.as_str())&&field.id<=field_floor{
      return Err(invalid(format!("Actor {name} state field {} reuses a historical ID {}",field.name,field.id)));
     }
    }
    for handler in &new.handlers{
-    if old_handlers.get(handler.name.as_str()).is_none()&&handler.id<=handler_floor{
+    if !old_handlers.contains_key(handler.name.as_str())&&handler.id<=handler_floor{
      return Err(invalid(format!("Actor {name} Handler {} reuses a historical ID {}",handler.name,handler.id)));
     }
    }
@@ -153,14 +153,17 @@ impl Catalog{
  pub(crate) fn source_schema(&self,name:&str)->Option<&ActorSourceSchema>{self.sources.get(name)}
  pub(crate) fn actor_image(&self,name:&str)->Arc<CodeImage>{self.sources.get(name).map_or_else(||self.image(),|schema|Arc::clone(&schema.image))}
  pub fn compile(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,false)
+  Self::compile_profile(source,image,false,Plan::compile)
+ }
+ pub fn compile_managed(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
+  Self::compile_profile(source,image,false,Plan::compile_managed)
  }
  pub fn compile_aligned(source:&Prepared,image:Arc<CodeImage>,previous:Option<&Self>)->Result<Self,Fault>{
   let compiled=Self::compile(source,image)?;
   if let Some(previous)=previous{compiled.inherit_member_history(previous)}else{Ok(compiled)}
  }
  pub fn compile_shell(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,true)
+  Self::compile_profile(source,image,true,Plan::compile)
  }
  pub fn compile_code_change_source(mut program:ucellc_parser::Program,previous:Option<&Self>)->Result<Self,Fault>{
   if let Some(previous)=previous{previous.align_member_ids(&mut program);}
@@ -175,7 +178,7 @@ impl Catalog{
   Migration::prepare(name,previous.0.contract(),target.0.contract(),previous.1,target.1)?;
   Ok(())
  }
- fn compile_profile(source:&Prepared,image:Arc<CodeImage>,shell:bool)->Result<Self,Fault>{
+ fn compile_profile(source:&Prepared,image:Arc<CodeImage>,shell:bool,compile_plan:fn(&ucellc_parser::Program,&str,u32)->Result<Plan,Fault>)->Result<Self,Fault>{
   let mut schemas=BTreeMap::new();
   let program=Arc::new(source.program().clone());
   for item in &program.items{match item{
@@ -191,7 +194,7 @@ impl Catalog{
    }else{Arc::clone(&image)};
    schemas.insert(actor.name.clone(),ActorSourceSchema{image:actor_image,program:Arc::clone(&program),upgrades:source.code_changes(&actor.name).to_vec()});
   }}
-  let plans=source.actors().iter().map(|name|Plan::compile(source.program(),name,schemas.get(name).map_or(image.state_schema,|schema|schema.image.state_schema))
+  let plans=source.actors().iter().map(|name|compile_plan(source.program(),name,schemas.get(name).map_or(image.state_schema,|schema|schema.image.state_schema))
    .map(|plan|(name.clone(),Arc::new(plan))).map_err(|fault|match fault{Fault::InvalidPlan(message)=>Fault::InvalidPlan(format!("Actor {name}: {message}")),other=>other})).collect::<Result<BTreeMap<_,_>,_>>()?;
   let mut operations=BTreeMap::new();
   for (name,operation) in source.operations(){

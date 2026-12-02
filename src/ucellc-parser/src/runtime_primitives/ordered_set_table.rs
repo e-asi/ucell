@@ -1,5 +1,6 @@
 use super::ProtocolOp;
 pub(super) const OPS: &[ProtocolOp] = &[
+    ("new_unbounded", &[], "u64"),
     (
         "new",
         &[("max_entries", "u64"), ("max_bytes", "u64")],

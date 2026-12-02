@@ -35,6 +35,27 @@ fn atomic_write_file(target: &Path, tag: &str, bytes: &[u8]) -> Result<(), Strin
 }
 
 const UCM_MAGIC: &[u8; 4] = b"UCM1";
+const UCM_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Default)]
+pub struct CompileOptions {
+    pub force: bool,
+    pub deterministic: bool,
+    pub debug_info: bool,
+}
+
+impl CompileOptions {
+    fn metadata(&self, root: &Path, path: &Path, source: &str) -> serde_json::Value {
+        let mut meta = serde_json::json!({"compiler":"ucellc-project", "version":env!("CARGO_PKG_VERSION"),
+            "format":"ucm", "format_version":UCM_VERSION, "deterministic":self.deterministic,
+            "debug_info":self.debug_info, "source_fnv1a64":format!("{:016x}", fnv1a64(source.as_bytes()))});
+        if !self.deterministic {
+            let name = path.strip_prefix(root).unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()));
+            meta["source"] = serde_json::Value::String(name.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
+        }
+        meta
+    }
+}
 const UCP_MAGIC: &[u8; 4] = b"UCP1";
 const FORMAT_VERSION: u32 = 1;
 const FLAG_EXECUTABLE: u8 = 1;
@@ -107,48 +128,66 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
     Ok(val)
 }
 
-fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+fn read_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
     let len = read_u32(bytes, pos)? as usize;
     let end = pos.checked_add(len).ok_or_else(|| "string length overflow".to_owned())?;
     if end > bytes.len() {
         return Err("unexpected EOF reading string".into());
     }
     let s = std::str::from_utf8(&bytes[*pos..end])
-        .map_err(|_| "invalid UTF-8 in artifact".to_owned())?
-        .to_owned();
+        .map_err(|_| "invalid UTF-8 in artifact".to_owned())?;
     *pos = end;
     Ok(s)
 }
 
-fn encode_ucm(module_name: &str, source: &str) -> Vec<u8> {
+fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    read_field(bytes, pos).map(str::to_owned)
+}
+
+fn encode_ucm(module_name: &str, source: &str, info: &str) -> Vec<u8> {
     let src_hash = fnv1a64(source.as_bytes());
     let mut buf = Vec::with_capacity(64 + module_name.len() + source.len());
     buf.extend_from_slice(UCM_MAGIC);
-    write_u32(&mut buf, FORMAT_VERSION);
+    write_u32(&mut buf, UCM_VERSION);
     write_u64(&mut buf, src_hash);
     write_str(&mut buf, module_name);
     write_str(&mut buf, source);
+    write_str(&mut buf, info);
     let checksum = fnv1a64(&buf);
     write_u64(&mut buf, checksum);
     buf
 }
 
-fn check_ucm_cache(path: &Path, expected_hash: u64) -> bool {
-    let Ok(bytes) = read_bounded_file(path, MAX_UCP_BYTES) else { return false; };
-    if bytes.len() < 4 + 4 + 8 + 8 {
-        return false;
+// All fields borrow the same checked buffer, including cache-hit comparisons.
+fn decode_ucm<'a>(raw: &'a [u8], module: &str) -> Result<(&'a str, Option<&'a str>), String> {
+    if raw.len() < 32 || !raw.starts_with(UCM_MAGIC) {
+        return Err("invalid .ucm header".into());
     }
-    if &bytes[..4] != UCM_MAGIC {
-        return false;
+    let (body, checksum) = raw.split_at(raw.len() - 8);
+    if fnv1a64(body).to_le_bytes() != checksum {
+        return Err(".ucm checksum mismatch".into());
     }
-    let body = &bytes[..bytes.len() - 8];
-    let stored_checksum = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-    if fnv1a64(body) != stored_checksum {
-        return false;
+    let mut pos = 4;
+    let version = read_u32(body, &mut pos)?;
+    if version != 1 && version != UCM_VERSION {
+        return Err(format!("unsupported .ucm version {version}"));
     }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let src_hash = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    version == FORMAT_VERSION && src_hash == expected_hash
+    let source_hash = &body[pos..pos+8];
+    pos += 8;
+    if read_field(body, &mut pos)? != module { return Err(".ucm module name mismatch".into()); }
+    let source = read_field(body, &mut pos)?;
+    let info = if version == UCM_VERSION { Some(read_field(body, &mut pos)?) } else { None };
+    if pos != body.len() || fnv1a64(source.as_bytes()).to_le_bytes() != source_hash {
+        return Err("invalid .ucm source or trailing data".into());
+    }
+    Ok((source, info))
+}
+
+pub(super) fn read_ucm(path: &Path, module: &str, limit: u64) -> Result<(String, Option<String>), String> {
+    let raw = read_bounded_file(path, MAX_UCP_BYTES)?;
+    let (source, info) = decode_ucm(&raw, module)?;
+    if source.len() as u64 > limit { return Err(format!("module {module} exceeds source size limit")); }
+    Ok((source.into(), info.map(str::to_owned)))
 }
 
 /// Way 2 (`ucell compile`): Automatically fetch missing dependencies, then
@@ -160,13 +199,17 @@ pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
 /// Validate the linked entry before publishing any module cache updates.
 /// Cached sources also need validation against the current backend.
 pub fn compile_project_checked(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<(), String>) -> Result<CompileReport, String> {
-    compile_modules(cfg, check).map(|(report, _)| report)
+    compile_with_options(cfg, &CompileOptions::default(), check)
 }
 
-fn compile_modules(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<(), String>)
+pub fn compile_with_options(cfg: &ProjectConfig, options: &CompileOptions, check: impl FnOnce(Program) -> Result<(), String>) -> Result<CompileReport, String> {
+    compile_modules(cfg, false, options, check).map(|(report, _)| report)
+}
+
+fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOptions, check: impl FnOnce(Program) -> Result<(), String>)
     -> Result<(CompileReport, BTreeMap<String, String>), String> {
     crate::deps::ensure_deps(cfg)?;
-    let discovered = cfg.discover_modules()?;
+    let discovered = cfg.collect_modules(require_entry)?;
     if discovered.is_empty() {
         return Err(format!("no .cer modules found under {}", cfg.root.display()));
     }
@@ -177,29 +220,55 @@ fn compile_modules(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<()
     let mut compiled = 0usize;
     let mut cached = 0usize;
     let mut sources = BTreeMap::new();
-    let mut needs_write: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut needs_write = Vec::new();
 
     for (name, path) in &discovered {
         let source = fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let hash = fnv1a64(source.as_bytes());
         let ucm_path = out_dir.join(format!("{name}.ucm"));
-        if check_ucm_cache(&ucm_path, hash) {
+        let compile = options.metadata(&cfg.root, path, &source);
+        if !options.force && read_bounded_file(&ucm_path, MAX_UCP_BYTES).ok().is_some_and(|raw| {
+            let Ok((cached, Some(info))) = decode_ucm(&raw, name) else { return false };
+            cached == source && serde_json::from_str::<serde_json::Value>(info)
+                .is_ok_and(|saved| saved.get("compile") == Some(&compile))
+        }) {
             cached += 1;
         } else {
             compiled += 1;
-            needs_write.push((name.clone(), ucm_path, source.clone()));
+            needs_write.push((name, ucm_path, path, compile));
         }
         sources.insert(name.clone(), source);
     }
 
+    if require_entry && !sources.contains_key(&cfg.entry) {
+        return Err(format!("missing package entry module {}", cfg.entry));
+    }
     if sources.contains_key(&cfg.entry) {
         check(load_in_memory_dynamic(&sources, &cfg.entry).map_err(|e| e.0)?)?;
     }
 
-    for (name, ucm_path, source) in needs_write {
-        let encoded = encode_ucm(&name, &source);
-        atomic_write_file(&ucm_path, "ucm", &encoded)?;
+    let mut loader = super::Loader::from_sources(&sources);
+    let mut ready = Vec::with_capacity(needs_write.len());
+    for (name, output, path, compile) in needs_write {
+        let source = &sources[name];
+        // Macro providers must be available before parsing an otherwise independent library.
+        for owner in super::discovery::scan_macro_module_refs(source) {
+            if &owner != name && loader.module_exists(&owner).map_err(|e| e.0)? {
+                loader.visit(&owner).map_err(|e| e.0)?;
+            }
+        }
+        let (program, _) = ucellc_parser::parse_module_file_with_macros(source, path, &loader.exported_macros)
+            .map_err(|errors| format!("{name}: {}", errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("\n")))?;
+        if program.module.as_ref().is_some_and(|declared| declared != name) {
+            return Err(format!("module declaration does not match artifact name {name}: {}", path.display()));
+        }
+        let mut info = super::module_info::describe(name, &program).map_err(|e| e.0)?;
+        info["compile"] = compile;
+        if options.debug_info { info["debug_info"] = super::module_info::debug_info(&program); }
+        ready.push((output, name, info.to_string()));
+    }
+    for (output, name, info) in ready {
+        atomic_write_file(&output, "ucm", &encode_ucm(name, &sources[name], &info))?;
     }
 
     Ok((CompileReport {
@@ -230,7 +299,11 @@ pub fn pack_project_checked(
     check: impl FnOnce(Program) -> Result<(), String>,
 ) -> Result<PackReport, String> {
     // Package the same bytes that passed linking and backend validation.
-    let (_, modules) = compile_modules(cfg, check)?;
+    let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), check)?;
+    if modules.len()>MAX_UCP_MODULES{return Err("too many modules for .ucp".into());}
+    if modules.insert(super::OBSERVER_ASSET_NAME.into(),super::OBSERVER_ASSET_SOURCE.into()).is_some(){
+        return Err("std.observer_assets is reserved for the packaged Observer frontend".into());
+    }
 
     let dist_dir = cfg.root.join(&cfg.dist_dir);
     let output = match explicit_out {
@@ -370,7 +443,8 @@ pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
     let vsn = read_str(body, &mut pos)?;
     let entry = read_str(body, &mut pos)?;
     let count = read_u32(body, &mut pos)? as usize;
-    if count > MAX_UCP_MODULES {
+    // A bundled system asset does not consume an application module slot.
+    if count > MAX_UCP_MODULES + 1 {
         return Err(format!("too many modules in .ucp package: {count} (max {MAX_UCP_MODULES})"));
     }
     let mut modules = BTreeMap::new();
@@ -382,6 +456,9 @@ pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
             return Err(format!("duplicate module `{name}` in .ucp package"));
         }
         module_names.push(name);
+    }
+    if count>MAX_UCP_MODULES && !modules.contains_key(super::OBSERVER_ASSET_NAME){
+        return Err(format!("too many application modules in .ucp: {count}"));
     }
     if pos != body.len() {
         return Err("unexpected trailing bytes in .ucp package".into());
@@ -436,6 +513,42 @@ mod ucp_security_tests {
         buf.extend_from_slice(s.as_bytes());
     }
 
+    #[test]
+    fn ucm_checks_identity_version_lengths_and_checksums_and_reads_v1() {
+        let mut old = UCM_MAGIC.to_vec();
+        write_u32(&mut old, 1);
+        write_u64(&mut old, fnv1a64(b"module old."));
+        write_str(&mut old, "old");
+        write_str(&mut old, "module old.");
+        let checksum = fnv1a64(&old);
+        write_u64(&mut old, checksum);
+        assert_eq!(decode_ucm(&old, "old"), Ok(("module old.", None)));
+        let current = encode_ucm("old", "module old.", "{}");
+        assert_eq!(decode_ucm(&current, "old"), Ok(("module old.", Some("{}"))));
+        assert!(decode_ucm(&current, "other").is_err());
+        for length in 0..current.len() { assert!(decode_ucm(&current[..length], "old").is_err()); }
+        for (offset, byte) in [(4, 99), (8, 0), (16, 255)] {
+            let mut damaged = current[..current.len()-8].to_vec();
+            damaged[offset] = byte;
+            let checksum = fnv1a64(&damaged);
+            write_u64(&mut damaged, checksum);
+            assert!(decode_ucm(&damaged, "old").is_err());
+        }
+    }
+
+    #[test]
+    fn packaged_observer_preserves_application_module_capacity(){
+        let mut body=UCP_MAGIC.to_vec();write_u32(&mut body,FORMAT_VERSION);body.push(0);
+        for field in ["app","1.0","main"]{push_str(&mut body,field);}
+        write_u32(&mut body,(MAX_UCP_MODULES+1) as u32);
+        for i in 0..MAX_UCP_MODULES{push_str(&mut body,&format!("m{i}"));push_str(&mut body,"");}
+        for (name,valid) in [(crate::OBSERVER_ASSET_NAME,true),("extra",false)]{
+            let mut made=body.clone();push_str(&mut made,name);push_str(&mut made,"");
+            let path=write_raw_ucp("observer-capacity",&made);
+            assert_eq!(load_package(&path).is_ok(),valid);
+            fs::remove_file(path).unwrap();
+        }
+    }
     #[test]
     fn rejects_unknown_flags_excessive_count_duplicate_module_and_trailing_bytes() {
         // 1. Unknown flag bit

@@ -98,7 +98,7 @@ pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut record = |candidate: &str| {
         if !candidate.is_empty()
-            && !locals.contains(candidate)
+            && !locals.contains(candidate.split('.').next().unwrap_or(candidate))
             && !matches!(candidate, "std" | "Self" | "Option" | "Result" | "Vec" | "Map" | "Binary")
             && seen.insert(candidate.to_owned())
         {
@@ -143,10 +143,19 @@ pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
     out
 }
 
-fn scan_type(ty: &Type, record: &mut impl FnMut(&str)) {
-    if let Some((prefix, _)) = ty.name.split_once("::") {
-        record(prefix);
+// Names can designate a dotted module or an enum in that module. The caller
+// resolves only prefixes that actually exist on the code path.
+fn scan_qualified(name:&str,record:&mut impl FnMut(&str)){
+    let Some((owner,_))=name.rsplit_once("::") else{return;};
+    if owner=="std"||owner.starts_with("std::"){return;}
+    let mut prefix=String::new();
+    for part in owner.split("::"){
+        if !prefix.is_empty(){prefix.push('.');}
+        prefix.push_str(part);record(&prefix);
     }
+}
+fn scan_type(ty: &Type, record: &mut impl FnMut(&str)) {
+    scan_qualified(&ty.name,record);
     for arg in &ty.arguments {
         scan_type(arg, record);
     }
@@ -194,9 +203,7 @@ fn scan_stmt(stmt: &Statement, record: &mut impl FnMut(&str)) {
 
 fn scan_arm(arm: &MatchArm, record: &mut impl FnMut(&str)) {
     if let Pattern::Variant { name, .. } = &arm.pattern {
-        if let Some((prefix, _)) = name.split_once("::") {
-            record(prefix);
-        }
+        scan_qualified(name,record);
     }
     for s in &arm.body { scan_stmt(s, record); }
 }
@@ -204,9 +211,7 @@ fn scan_arm(arm: &MatchArm, record: &mut impl FnMut(&str)) {
 fn scan_expr(expr: &Expr, record: &mut impl FnMut(&str)) {
     match expr {
         Expr::Variable(name) => {
-            if let Some((prefix, _)) = name.split_once("::") {
-                record(prefix);
-            }
+            scan_qualified(name,record);
         }
         Expr::Field { base, .. } => {
             if let Expr::Variable(mod_name) = base.as_ref() {
@@ -228,7 +233,7 @@ fn scan_expr(expr: &Expr, record: &mut impl FnMut(&str)) {
             scan_expr(expression, record);
         }
         Expr::Record { name, fields } => {
-            if let Some((prefix, _)) = name.split_once("::") { record(prefix); }
+            scan_qualified(name,record);
             for (_, v) in fields { scan_expr(v, record); }
         }
         Expr::Array(items) => {

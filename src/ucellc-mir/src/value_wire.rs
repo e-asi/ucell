@@ -555,6 +555,51 @@ impl<'shape> ListReader<'shape> {
     }
 }
 
+/// Cursor retaining the current list tail in its original representation.
+pub struct ListTail(ListStorage);
+enum ListStorage {
+    Wire(crate::sum_layout::SharedBytes, std::ops::Range<usize>),
+    Local(crate::heap_codec::OwnedHandle),
+}
+impl ListTail {
+    pub fn first(value: &Value) -> Result<Option<(&Value, Self)>> {
+        if matches!(value, Value::Variant { tag: 0, payload: None }) { return Ok(None); }
+        if let Value::Variant { tag: 1, payload: Some(link) } = value {
+            if let Value::Record(fields) = link.as_ref() {
+                if let [head, Value::Record(carrier)] = fields.as_slice() {
+                    let tail = match carrier.as_slice() {
+                        [Value::Bytes(bytes)] => ListStorage::Wire(bytes.clone(), 0..bytes.len()),
+                        [Value::Owned(handle)] => ListStorage::Local(handle.clone()),
+                        _ => return fail("invalid list tail carrier"),
+                    };
+                    return Ok(Some((head, Self(tail))));
+                }
+            }
+        }
+        fail("invalid list value")
+    }
+
+    pub fn next(self, reader: &ListReader<'_>) -> Result<Option<(Value, Self)>> {
+        match self.0 {
+            ListStorage::Wire(bytes, range) => {
+                let Some((head, rest)) = reader.read(&bytes[range])? else { return Ok(None); };
+                let offset = rest.as_ptr() as usize - bytes.as_ptr() as usize;
+                let range = offset..offset + rest.len();
+                Ok(Some((head, Self(ListStorage::Wire(bytes, range)))))
+            }
+            ListStorage::Local(handle) => {
+                let (_, digest, value) = crate::heap_codec::lazy_heap_cell(handle.raw()).map_err(Error)?;
+                if digest != reader.digest { return fail("portable list digest mismatch"); }
+                Ok(Self::first(&value)?.map(|(head, tail)| (head.clone(), tail)))
+            }
+        }
+    }
+
+    fn same_local_node(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (ListStorage::Local(a), ListStorage::Local(b)) if a.raw() == b.raw())
+    }
+}
+
 /// Logical equality dereferences `Owned<T>` carriers into another value tree,
 /// so recursion depth and total visited nodes are both bounded: a hostile or
 /// deeply linked chain must not turn a comparison into unbounded recursion.
@@ -589,39 +634,7 @@ fn equal(
     }
     let pair = match (shape, left, right) {
         (S::Enum { name, .. }, _, _) if lists.contains(name) => {
-            enum Tail<'a> { Borrowed(&'a [u8]), Owned(Vec<u8>), Lazy(u64) }
-            fn first(value: &V) -> Result<Option<(&V, Tail<'_>)>> {
-                if matches!(value, V::Variant { tag: 0, payload: None }) { return Ok(None); }
-                if let V::Variant { tag: 1, payload: Some(link) } = value {
-                    if let V::Record(fields) = link.as_ref() {
-                        if let [head, V::Record(tail)] = fields.as_slice() {
-                            match tail.as_slice() {
-                                [V::Bytes(bytes)] => return Ok(Some((head, Tail::Borrowed(bytes)))),
-                                [V::Owned(handle)] => return Ok(Some((head, Tail::Lazy(handle.raw())))),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                fail("invalid list value in pattern comparison")
-            }
-            fn step<'a>(reader: &ListReader<'_>, tail: Tail<'a>) -> Result<Option<(V, Tail<'a>)>> {
-                match tail {
-                    Tail::Borrowed(bytes) => Ok(reader.read(bytes)?.map(|(h, rest)| (h, Tail::Borrowed(rest)))),
-                    Tail::Owned(bytes) => Ok(reader.read(&bytes)?.map(|(h, rest)| (h, Tail::Owned(rest.to_vec())))),
-                    Tail::Lazy(handle) => {
-                        let (_, digest, value) = crate::heap_codec::lazy_heap_cell(handle).map_err(Error)?;
-                        if digest != reader.digest { return fail("portable list digest mismatch"); }
-                        match first(&value)? {
-                            None => Ok(None),
-                            Some((head, Tail::Borrowed(bytes))) => Ok(Some((head.clone(), Tail::Owned(bytes.to_vec())))),
-                            Some((head, Tail::Owned(bytes))) => Ok(Some((head.clone(), Tail::Owned(bytes)))),
-                            Some((head, Tail::Lazy(next))) => Ok(Some((head.clone(), Tail::Lazy(next)))),
-                        }
-                    }
-                }
-            }
-            let (left, right) = match (first(left)?, first(right)?) {
+            let (left, right) = match (ListTail::first(left)?, ListTail::first(right)?) {
                 (Some(left), Some(right)) => (left, right),
                 (None, None) => return Ok(true),
                 _ => return Ok(false),
@@ -630,10 +643,8 @@ fn equal(
             if !equal(reader.head_shape, left.0, right.0, lists, depth + 1, nodes)? { return Ok(false); }
             let (mut left, mut right) = (left.1, right.1);
             loop {
-                if let (Tail::Lazy(a), Tail::Lazy(b)) = (&left, &right) {
-                    if a == b { return Ok(true); }
-                }
-                match (step(&reader, left)?, step(&reader, right)?) {
+                if left.same_local_node(&right) { return Ok(true); }
+                match (left.next(&reader)?, right.next(&reader)?) {
                     (None, None) => return Ok(true),
                     (Some((left_head, left_tail)), Some((right_head, right_tail))) => {
                         if !equal(reader.head_shape, &left_head, &right_head, lists, depth + 1, nodes)? { return Ok(false); }

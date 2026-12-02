@@ -15,7 +15,7 @@ pub mod wide;
 mod exports;
 mod lc_sugar;
 mod lc_sugar_ext;
-mod ast_walk;
+pub mod ast_walk;
 pub mod call_lowering;
 pub mod record_lowering;
 pub mod ast_budget;
@@ -1126,15 +1126,24 @@ impl Parser<'_>{
    Some(version)
   }else{None};
   self.expect("{")?;
+  let mut field_id = 0u32;
   let mut state=Vec::new();let mut handlers=Vec::new();let mut upgrades=Vec::new();
   while !self.at("}")&&!self.eof(){
    if self.eat("state"){
     self.expect("{")?;
     while !self.at("}")&&!self.eof(){
      if self.at("@"){return self.fail("Actor state field IDs are assigned by the compiler");}
-     let name=self.name()?;self.expect(":")?;let ty=self.ty()?;
-     self.expect("=")?;let initial=self.expression(0)?;
-     state.push(StateField{id:Some(state.len() as u32+1),name,ty,initial});
+     let Some(id) = field_id.checked_add(1) else { return self.fail("too many Actor state fields"); };
+     field_id = id;
+     let name=self.name()?;
+     // A standalone reserved slot preserves subsequent wire IDs across native builds.
+     if name != "reserved" || self.at(":") {
+      self.expect(":")?;let ty=self.ty()?;
+      self.expect("=")?;let initial=self.expression(0)?;
+      state.push(StateField{id:Some(field_id),name,ty,initial});
+     } else if !self.at(",") && !self.at(";") && !self.at("}") {
+      return self.fail("expected a separator after reserved Actor state slot");
+     }
      if !self.eat(","){self.eat(";");}
     }
     self.expect("}")?;
@@ -1919,6 +1928,11 @@ if !self.eat(","){break;}}
    if self.at("(")&&30>=min_power{
     let call_offset=self.tokens[self.pos.saturating_sub(1)].span.start;
     let arguments=self.call_arguments()?;
+    if arguments.is_empty(){
+     if let Expr::Variable(name)=&mut lhs{
+      if matches!(name.as_str(),"std::table::new"|"std::ordered_set_table::new"|"std::bag_table::new"|"std::duplicate_bag_table::new"){name.push_str("_unbounded");}
+     }
+    }
     if let Expr::Variable(name)=&lhs{
      if let Some(loc)=self.source_loc(call_offset){
       if let Some(spans)=&mut self.current_spans{spans.calls.push((name.clone(),loc));}
@@ -1985,8 +1999,8 @@ if !self.eat(","){break;}}
    _=>self.fail("the right side of |> must be a function call"),
   }
  }
- fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
-  let module=if self.eat("module"){
+ fn module_header(&mut self)->Result<Option<String>,Vec<Diagnostic>>{
+  Ok(if self.eat("module"){
    let mut name=match self.name(){Ok(name)=>name,Err(e)=>return Err(vec![e])};
    if self.is_dotted_module_with_semicolon(){
     while self.eat("."){
@@ -1998,7 +2012,10 @@ if !self.eat(","){break;}}
     return Err(vec![Diagnostic{span:self.current().span.clone(),message:"expected '.' after module name".into()}]);
    }
    Some(name)
-  }else{None};
+  }else{None})
+ }
+ fn program(&mut self)->Result<Program,Vec<Diagnostic>>{
+  let module=self.module_header()?;
   self.macros.module=module.clone();
   let mut imports=Vec::new();
   let mut export_spec=exports::ExportSpec::default();
@@ -2175,6 +2192,11 @@ if !self.eat(","){break;}}
   if self.diagnostics.is_empty(){Ok(Program{traits,impls,module,imports,types,items,aliases:std::mem::take(&mut self.aliases),spans:std::mem::take(&mut self.function_spans)})}
   else{Err(std::mem::take(&mut self.diagnostics))}
  }
+}
+/// Read a module declaration without expanding the body or needing its macro providers.
+pub fn declared_module(source:&str)->Result<Option<String>,Vec<Diagnostic>>{
+ let tokens=tokenize(source).map_err(|errors|errors.into_iter().map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ Parser::new(tokens).module_header()
 }
 pub fn parse(source:&str)->Result<Program,Vec<Diagnostic>>{
  parse_with_constants(source,false,&[])

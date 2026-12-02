@@ -95,12 +95,16 @@ mod tests{
   // several microseconds of hex, JSON and schema work on every heap call.
   drop(first);
   let p=allocate(128);assert!(!p.is_null());
+  #[cfg(feature="native-memory-audit")]let first_serial=crate::audit::allocation_serial(p).unwrap();
   assert_eq!(ucell_native_begin_v2(charge_ok,emit_ok,ptr::null_mut(),4096,0,16),2);
   let mut peak=0;  assert_eq!(ucell_native_end_v1(0,&mut peak),0);assert_eq!(peak,128);
+  #[cfg(feature="native-memory-audit")]assert_ne!(crate::audit::allocation_serial(p),Some(first_serial));
   assert!(ACTIVE.with(|a|a.borrow().is_none()));
   assert_eq!(ucell_native_begin_v2(charge_ok,emit_ok,ptr::null_mut(),4096,0,16),0);
-  let p=allocate(256);assert!(!p.is_null());release(p);
+  let p=allocate(256);assert!(!p.is_null());
+  #[cfg(feature="native-memory-audit")]let second_serial=crate::audit::allocation_serial(p).unwrap();
+  release(p);
   assert_eq!(ucell_native_end_v1(1,&mut peak),0);assert!(ACTIVE.with(|a|a.borrow().is_none()));
-  #[cfg(feature="native-memory-audit")]assert!(crate::audit::snapshot_json().contains("\"cLiveBytes\":0,"));
+  #[cfg(feature="native-memory-audit")]assert_ne!(crate::audit::allocation_serial(p),Some(second_serial));
  }}
 }

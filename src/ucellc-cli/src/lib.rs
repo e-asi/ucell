@@ -64,6 +64,12 @@ pub fn program(path: &Path) -> Result<Program, String> {
 }
 
 pub fn project_program(root: &Path, entry: &str) -> Result<Program, String> {
+    let mut cfg = ucellc_project::config::ProjectConfig::load(root)?;
+    if cfg.config_source.is_some() {
+        cfg.entry = entry.to_owned();
+        ucellc_project::deps::ensure_deps(&cfg)?;
+        return check_program(ucellc_project::bundle::link_project_for_native(&cfg)?);
+    }
     let linked = ucellc_project::load(root, entry)
         .map_err(|error| format!("module import/link: {}", error.0))?;
     check_program(linked)

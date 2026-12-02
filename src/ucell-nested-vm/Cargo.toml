@@ -9,6 +9,7 @@ actor-profile = []
 native-memory-audit = ["ucell-value-runtime/native-memory-audit"]
 
 [dependencies]
+ucell-timer = { path = "../ucell-timer" }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 ucell-table = { path = "../ucell-table" }
 ucell-tls = { path = "../ucell-tls" }

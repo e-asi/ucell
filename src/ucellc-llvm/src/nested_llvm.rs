@@ -2702,7 +2702,7 @@ exit:
  let uses_owned=functions.iter().flat_map(|f|&f.blocks).flat_map(|b|&b.operations)
   .any(|op|matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if ucellc_mir::heap_codec::is_owned(name)));
  if uses_owned||functions.iter().any(|f|f.kinds.iter().any(ValueShape::contains_heap)){
-  let heap=if native_profile{heap_runtime().replace("call ptr @malloc(i64 %total)","call ptr @ucell_native_alloc_v1(i64 %total)").replace("call void @free(ptr %memory)","call void @ucell_native_free_v1(ptr %memory)").replacen("bad:\n  call void @llvm.trap()\n  unreachable\n}","bad:\n  ret ptr null\n}",1)}else{heap_runtime().into()};out.push(heap);
+  let heap=if native_profile{heap_runtime().replace("call ptr @malloc(i64 %total)","call ptr @ucell_native_alloc_v1(i64 %total)").replace("call void @free(ptr %memory)","call void @ucell_native_free_v1(ptr %memory)").replacen("bad:\n  call void @llvm.trap()\n  unreachable\n}","bad:\n  ret ptr null\n}",1)}else{heap_runtime()};out.push(heap);
  }
  if uses_owned{
   // One bump arena per compiled image. `Owned<T>` nodes are never freed

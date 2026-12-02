@@ -71,7 +71,7 @@ struct Queue<M,K>{
  nodes:HashMap<u64,Node<M,K>>,
  by_tag:HashMap<K,TagList>,
  first:Option<u64>,last:Option<u64>,
- next_sequence:u64,closed:bool,capacity:usize,claimed:usize,
+ next_sequence:u64,closed:bool,capacity:usize,claimed:usize,waiters:usize,
 }
 pub struct TaggedMailbox<M,K=Tag> where K:Copy+Eq+Hash+Ord{
  state:Mutex<Queue<M,K>>,wake:Condvar,
@@ -87,8 +87,14 @@ impl<M,K:Copy+Eq+Hash+Ord> ReceiveClaim<M,K>{
  pub fn value(&self)->&M{self.value.as_ref().expect("live receive claim")}
  pub fn sequence(&self)->u64{self.sequence}
  pub fn commit(mut self)->M{
-  let retired={let mut state=lock(&self.mailbox.state);state.detach(self.sequence)};
-  drop(retired);self.mailbox.wake.notify_all();self.value.take().expect("live receive claim")
+  let retired = {
+   let mut state = lock(&self.mailbox.state);
+   let retired = state.detach(self.sequence);
+   self.mailbox.notify_receivers(&state);
+   retired
+  };
+  drop(retired);
+  self.value.take().expect("live receive claim")
  }
 }
 impl<M,K:Copy+Eq+Hash+Ord> Drop for ReceiveClaim<M,K>{
@@ -100,8 +106,9 @@ impl<M,K:Copy+Eq+Hash+Ord> Drop for ReceiveClaim<M,K>{
    if let Some(node)=state.nodes.get_mut(&self.sequence){
     debug_assert!(node.value.is_none());node.value=value.take();state.claimed-=1;
    }
+   self.mailbox.notify_receivers(&state);
   }
-  self.mailbox.wake.notify_all();drop(value);
+  drop(value);
  }
 }
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
@@ -240,7 +247,7 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
    state:Mutex::new(Queue{
     nodes:HashMap::new(),by_tag:HashMap::new(),
     first:None,last:None,next_sequence:1,
-    closed:false,capacity,claimed:0,
+    closed:false,capacity,claimed:0,waiters:0,
    }),wake:Condvar::new(),
   }
  }
@@ -313,11 +320,20 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
   debug_assert!(pending.is_empty());
   messages
  }
+ // Hold the mutex through notify_one so a newly sleeping, nonmatching waiter
+ // cannot take a wakeup intended for the sole registered receiver.
+ fn notify_receivers(&self, state:&MutexGuard<'_,Queue<M,K>>) {
+  match state.waiters {
+   0 => {},
+   1 => self.wake.notify_one(),
+   // Predicates can select different tags. Every matching waiter must get a chance.
+   _ => self.wake.notify_all(),
+  }
+ }
  pub fn try_send(&self,tag:K,message:M)->Result<(),SendError<M>>{
   let mut state=lock(&self.state);
   state.append(tag,message)?;
-  drop(state);
-  self.wake.notify_all();
+  self.notify_receivers(&state);
   Ok(())
  }
  /// Append all tagged messages under one lock, preserving both global
@@ -343,9 +359,7 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
   for (tag,message) in messages{
    state.append_unchecked(tag,message);
   }
-  drop(state);
-  // No wakeup is ever sent on a failed batch.
-  self.wake.notify_all();
+  self.notify_receivers(&state);
   Ok(())
  }
  /// Transfer ALL pending messages from this mailbox into another
@@ -496,8 +510,10 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
    if state.closed&&state.claimed==0{return Err(RecvError::Closed);}
    let now=Instant::now();
    if now>=deadline{return Err(RecvError::Timeout);}
+   state.waiters+=1;
    state=self.wake.wait_timeout(state,deadline.duration_since(now))
     .unwrap_or_else(|p|p.into_inner()).0;
+   state.waiters-=1;
   }
  }
  /// Wait for the globally-oldest message matching one of several

@@ -45,7 +45,7 @@ pub fn needs_recursive_values(program:&Program)->bool{
      "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
      "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")||n.starts_with("vec_"))||
      expr(callee)||arguments.iter().any(expr),
-   Expr::Unary{operator,operand}=>operator=="bnot"||ucellc_parser::narrow::checked_cast_target(operator).is_some()||expr(operand),
+   Expr::Unary{operator,operand}=>operator=="bnot"||ucellc_parser::list_patterns::pack_word_endian(operator).is_some()||ucellc_parser::narrow::checked_cast_target(operator).is_some()||expr(operand),
    Expr::Group(operand)|Expr::Field{base:operand,..}=>expr(operand),
    Expr::Binary{operator,left,right}=>Bitwise::from_operator(operator).is_some()||expr(left)||expr(right),
    _=>false,
@@ -1155,6 +1155,12 @@ mod text_output{
   // caller; silently stringifying them would hide a type error.
   let ast=parse("fn main()->i64{ print(1); return 0; }").unwrap();
   assert!(lower_functions(&ast).is_err());
+ }
+ #[test]
+ fn word_pack_selects_recursive_abi_with_scalar_signature(){
+  let ast=parse("fn main()->bool{a=<<1:64/big>>;return true;}").unwrap();
+  assert!(needs_recursive_values(&ast));
+  nested::lower(&ast).unwrap();
  }
  #[test]
  fn main_cannot_return_a_string(){

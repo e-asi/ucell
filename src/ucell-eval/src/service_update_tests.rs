@@ -14,13 +14,22 @@ fn request(address:&str,method:&str,target:&str,body:&str)->String{
  let mut text=String::new();socket.read_to_string(&mut text).unwrap();assert!(text.starts_with("HTTP/1.1 200"),"{text}");text
 }
 fn event(watch:&mut Watch,service:&Service,current:&mut Prepared)->Result<crate::resident::Publication>{
- let until=Instant::now()+PUBLICATION_WAIT;loop{if let Some(event)=watch.poll(service,current){return event;}assert!(Instant::now()<until,"update stalled at {:?}, local {:?}, I/O {:?}",service.publication_phase(),service.local_stats(),service.io_stats());std::thread::sleep(Duration::from_millis(1));}
+ let mut until=Instant::now()+PUBLICATION_WAIT;
+ loop {
+  let was_pending=watch.pending.is_some();
+  if let Some(event)=watch.poll(service,current){return event;}
+  // poll() builds native code synchronously before installing the drain fence.
+  if !was_pending && watch.pending.is_some(){until=Instant::now()+PUBLICATION_WAIT;}
+  assert!(Instant::now()<until,"update stalled at {:?}, local {:?}, I/O {:?}",service.publication_phase(),service.local_stats(),service.io_stats());
+  std::thread::sleep(Duration::from_millis(1));
+ }
 }
 fn exercise(native:bool){
  let workspace=root();let name=if native{"native"}else{"managed"};let relative=PathBuf::from(format!("target/frozen-online-http/{}-{name}",std::process::id()));let directory=workspace.join(&relative);fs::create_dir_all(&directory).unwrap();
  let port=TcpListener::bind("127.0.0.1:0").unwrap();let address=port.local_addr().unwrap();drop(port);
  // The partially received body spans the whole publication and native build.
- let request_ms=(PUBLICATION_WAIT+Duration::from_secs(5)).as_millis();
+ // Use the example service's supported 60 s request window for the native cold build.
+ let request_ms=if native{60_000}else{(PUBLICATION_WAIT+Duration::from_secs(5)).as_millis()};
  fs::write(directory.join("service.conf"),format!("[server]\nhost=127.0.0.1\nport={}\ntls=false\n[service]\nworkers=2\nrequest_ms={request_ms}\nwrite_ms=1000\n",address.port())).unwrap();
  let key=ed25519_dalek::SigningKey::from_bytes(&[91;32]);let keyfile=directory.join("publisher.pub");let bundle=directory.join("next.arb");fs::write(&keyfile,key.verifying_key().as_bytes()).unwrap();fs::write(&bundle,b"invalid").unwrap();
  let update=crate::spawn::Options{bundles:vec![bundle.clone()],trusted:vec![("publisher".into(),keyfile)],allow:["http".into()].into_iter().collect(),..Default::default()};

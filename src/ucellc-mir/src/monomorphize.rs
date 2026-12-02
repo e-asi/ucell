@@ -587,6 +587,7 @@ impl State{
    },
    Expr::Group(inner)=>self.infer(inner,locals),
    Expr::Unary{operator,operand}=>match operator.as_str(){
+    op if ucellc_parser::list_patterns::pack_word_endian(op).is_some()=>Some("Binary".into()),
     "!"=>Some("bool".into()),
     "-"=>ucellc_parser::wide::inferred_kind(expr).map(|kind|kind.name().to_owned()).or_else(||self.infer(operand,locals)),
     "await"|"bnot"=>self.infer(operand,locals),
@@ -956,6 +957,9 @@ impl State{
      }
     }
     Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr(operand,locals,hint.as_deref())?)}
+   },
+   Expr::Unary{operator,operand} if ucellc_parser::list_patterns::pack_word_endian(operator).is_some()=>Expr::Unary{
+    operator:operator.clone(),operand:Box::new(self.expr(operand,locals,None)?)
    },
    Expr::Unary{operator,operand}=>Expr::Unary{
     operator:operator.clone(),operand:Box::new(self.expr(operand,locals,expected)?)

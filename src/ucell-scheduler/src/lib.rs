@@ -14,6 +14,7 @@ thread_local! {
  // that worker thread: `(Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)`.
  static ACTIVE_WORKER: Cell<Option<(usize, *const Worker<Job>)>> = const { Cell::new(None) };
 }
+mod observer_clock;
 struct WorkerGuard;
 impl Drop for WorkerGuard {
  fn drop(&mut self) {
@@ -47,6 +48,8 @@ struct Shared{
  // Initialized exactly once before Scheduler::new returns.
  // Hot-path wakeups never contend on an auxiliary threads mutex.
  threads:OnceLock<Vec<Thread>>,
+ observer_queues:OnceLock<Vec<Stealer<Job>>>,
+ observer_clocks:OnceLock<Vec<observer_clock::Clock>>,
  // One bit per worker between its last ready-queue check and parking.
  idle:CachePadded<Vec<AtomicUsize>>,
 }
@@ -55,24 +58,37 @@ impl Shared{
  fn is_stopped(&self)->bool{
   (self.admission.0.load(Ordering::Acquire)&STOPPED_BIT)!=0
  }
- fn wake_idle(&self){
-  let Some(threads)=self.threads.get() else{return};
+ fn wake_idle(&self)->bool{
+  let Some(threads)=self.threads.get() else{return false};
   for (group,word) in self.idle.0.iter().enumerate(){
    let mut bits=word.load(Ordering::SeqCst);
    while bits!=0{
     let bit=bits.trailing_zeros() as usize;
     let mask=1usize<<bit;
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{threads[group*usize::BITS as usize+bit].unpark();return;}
+     Ok(_)=>{threads[group*usize::BITS as usize+bit].unpark();return true;}
      Err(now)=>bits=now,
     }
    }
   }
+  false
  }
 }
 #[derive(Clone)]
 pub struct SchedulerHandle{shared:Arc<Shared>}
 impl SchedulerHandle{
+ /// Instantaneous queue depths and parked flags without scheduler locks.
+ pub fn observer_workers(&self)->(usize,Vec<(usize,bool)>){
+  let workers=self.shared.observer_queues.get().into_iter().flatten().enumerate().map(|(i,q)|{
+   let bits=self.shared.idle.0[i/usize::BITS as usize].load(Ordering::Relaxed);
+   (q.len(),bits&(1usize<<(i%usize::BITS as usize))!=0)
+  }).collect();(self.shared.injector.len(),workers)
+ }
+ pub fn worker_cpu_micros(&self,start:usize,limit:usize)->Vec<Option<u64>>{
+  if self.shared.is_stopped(){return Vec::new();}
+  self.shared.observer_clocks.get().into_iter().flatten().skip(start).take(limit.min(65)).map(observer_clock::Clock::micros).collect()
+ }
+ pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
  /// Scheduler identity is the shared scheduling domain, not the number
  /// of worker threads or an Actor ID (which can overlap across VMs).
  pub fn same_scheduler(&self,other:&SchedulerHandle)->bool{
@@ -105,6 +121,19 @@ impl SchedulerHandle{
   self.shared.wake_idle();
   true
  }
+ /// Publish a bounded caller-owned batch under one shutdown admission.
+ /// On rejection the caller retains every runnable and can retry the notification.
+ pub fn enqueue_batch(&self, jobs: &mut Vec<Arc<dyn Runnable>>) -> bool {
+  if jobs.is_empty() { return true; }
+  if self.shared.admission.0.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+   if current & STOPPED_BIT == 0 { Some(current + 1) } else { None }
+  }).is_err() { return false; }
+  let wake = self.shared.threads.get().map_or(0, |workers| workers.len().min(jobs.len()));
+  for job in jobs.drain(..) { self.shared.injector.push(job); }
+  self.shared.admission.0.fetch_sub(1, Ordering::Release);
+  for _ in 0..wake { if !self.shared.wake_idle() { break; } }
+  true
+ }
  /// Advisory ready-work hint, not an admission or synchronization fence.
  pub fn has_ready_backlog(&self)->bool{
   let id=Arc::as_ptr(&self.shared) as usize;
@@ -124,7 +153,7 @@ impl Scheduler{
   let shared=Arc::new(Shared{
    injector:Injector::new(),
    admission:CachePadded(AtomicUsize::new(0)),
-   threads:OnceLock::new(),
+   threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -133,6 +162,7 @@ impl Scheduler{
    let local=Worker::new_fifo();
    stealers.push(local.stealer());locals.push(local);
   }
+  let _=shared.observer_queues.set(stealers.clone());
   let stealers=Arc::new(stealers);
   let mut workers=Vec::with_capacity(worker_count);
   for (index,local) in locals.into_iter().enumerate(){
@@ -140,6 +170,7 @@ impl Scheduler{
    let peers=Arc::clone(&stealers);
    workers.push(thread::spawn(move||worker_loop(index,local,peers,context,budget)));
   }
+  let _=shared.observer_clocks.set(workers.iter().map(observer_clock::Clock::new).collect());
   shared.threads.set(workers.iter().map(|join|join.thread().clone())
    .collect()).expect("scheduler thread list initialized exactly once");
   Self{handle:SchedulerHandle{shared},workers}

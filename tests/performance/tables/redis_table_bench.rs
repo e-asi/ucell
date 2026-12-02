@@ -16,9 +16,10 @@ fn main() {
     let cache = Arc::new(CacheTable::new(32, n * 2, 64 * 1024 * 1024));
     let t0 = Instant::now();
     for k in &keys {
-        cache.put_ex(k, val, 60_000).unwrap();
+        assert!(cache.put_ex(k, val, 60_000).unwrap());
     }
     let dt_put = t0.elapsed();
+    assert!(matches!(cache.ttl(&keys[0]), Some(1..=60_000)));
     let t1 = Instant::now();
     let mut hits = 0usize;
     for k in &keys {
@@ -73,10 +74,11 @@ fn main() {
     let lru = CacheTable::new(32, 4096, 16 * 1024 * 1024);
     let t3 = Instant::now();
     for k in &keys {
-        lru.put(k, val).unwrap();
+        assert!(lru.put(k, val).unwrap());
     }
     let dt_lru = t3.elapsed();
     assert!(lru.len() <= 4096);
+    assert_eq!(lru.stats().evictions, (n - lru.len()) as u64);
     println!(
         "cache::lru_evict (1T, {} ops, cap=4096): {:.2}M ops/s ({:.2?}, evictions={})",
         n,
@@ -89,7 +91,7 @@ fn main() {
     let zset = ZSetTable::new(n * 2, 64 * 1024 * 1024);
     let t4 = Instant::now();
     for (i, k) in keys.iter().enumerate() {
-        zset.zadd(k, (i % 10_000) as f64).unwrap();
+        assert!(zset.zadd(k, (i % 10_000) as f64).unwrap());
     }
     let dt_zadd = t4.elapsed();
     let t5 = Instant::now();
@@ -117,14 +119,11 @@ fn main() {
     );
 
     let t6 = Instant::now();
-    let mut rank_sum = 0usize;
-    for k in &keys {
-        if let Some(r) = zset.zrevrank(k) {
-            rank_sum = rank_sum.wrapping_add(r);
-        }
+    for (i, k) in keys.iter().enumerate() {
+        let ascending = (i % 10_000) * (n / 10_000) + i / 10_000;
+        assert_eq!(zset.zrevrank(k), Some(n - 1 - ascending));
     }
     let dt_zrank = t6.elapsed();
-    assert!(rank_sum > 0);
     println!(
         "zset::zrevrank(1T, {} ops, N={}): {:.2}M ops/s ({:.2?})",
         n,

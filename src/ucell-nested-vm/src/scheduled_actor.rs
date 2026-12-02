@@ -69,7 +69,10 @@ pub const SHELL_ENTRY_ACTOR:&str="__ucell_shell_actor_entry";
 type ActorDirectory=actor_directory::Directory<ScheduledActor>;
 struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>}
 
+#[path="scheduled_actor/observer_trace.rs"] pub(crate) mod observer_trace;
 struct ActorEnv{
+ trace:Arc<observer_trace::Trace>,
+ code:code::Driver,
  concurrent:Arc<crate::concurrent::Registry>,
  scheduler:SchedulerHandle,
  waits:Arc<WaitRegistry>,
@@ -106,6 +109,7 @@ impl Owner{
   lock(&self.exits).clear();
   self.collect_start_reports(starts.into_iter().map(|call|{call.cancel();call.report()}).collect());
   self.waits.close();
+  self.env.code.close();
   self.config.process.poll();
   let local=lock(&self.local).take();drop(local);
   let io=lock(&self.io).take();drop(io);
@@ -197,6 +201,10 @@ impl Owner{
  pub(crate) fn spawn(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   self.spawn_managed(plan,image,capacity,false,false)
  }
+ pub(crate) fn publish_actor(&self,actor:&Arc<ScheduledActor>){
+  self.directory.insert(actor.id,Arc::clone(actor));
+  self.env.trace.record(actor.id,"create",None);
+ }
  pub(crate) fn build_actor(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor_type=plan.contract().actor_type_id;
   let mut core=Actor::new_shared(plan,image,capacity,Arc::clone(&self.defaults)).map_err(Error::Actor)?;
@@ -214,7 +222,7 @@ impl Owner{
   if state.closed||self.scheduler.is_stopped(){return Err(Error::Closed);}
   if state.actors.len()>=self.config.max_actors{return Err(Error::Full);}
   state.actors.insert(actor.id,Arc::clone(&actor));
-  self.directory.insert(actor.id,Arc::clone(&actor));
+  self.publish_actor(&actor);
   Ok(actor)
  }
  fn pending(&self)->usize{
@@ -240,6 +248,8 @@ impl Drop for Owner{fn drop(&mut self){self.close();}}
 /// handles surviving the service cannot admit work after its closure.
 #[derive(Clone)]
 pub struct Service{owner:Arc<Owner>}
+pub mod observer;
+pub mod code;
 impl Service{
  pub(crate) fn domain(&self)->u64{self.owner.domain()}
  pub fn attach(vm:&Vm,config:Config)->Result<Self,Error>{
@@ -301,13 +311,14 @@ impl Service{
   let process=config.process.clone();
   let concurrent=Arc::new(crate::concurrent::Registry::default());
   let waiters=Arc::clone(&concurrent);
-  let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{process.poll();waiters.poll();}).map_err(|error|Error::Clock(error.to_string()))?;
+  let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{let process_pending=process.poll();let mutex_pending=waiters.poll();process_pending||mutex_pending}).map_err(|error|Error::Clock(error.to_string()))?;
   let exits=Arc::new(Mutex::new(Vec::new()));
   let defaults=Arc::new(config.frame.clone());
   let gate=Arc::new(release::Gate::default());
   let io_handle=io.as_ref().map(|d|d.handle());
-  let env=Arc::new(ActorEnv{concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
-  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events:Arc::new(Default::default()),directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+  let events=Arc::new(crate::service_events::Journal::default());
+  let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -640,11 +651,19 @@ impl Runnable for WakeActor{
 }
 impl ScheduledActor{
  fn diagnostic(&self)->ActorDiagnostic{
+  match self.state.try_lock(){
+   Ok(state)=>self.diagnostic_locked(Some(&state)),
+   Err(std::sync::TryLockError::Poisoned(error))=>self.diagnostic_locked(Some(&error.into_inner())),
+   Err(std::sync::TryLockError::WouldBlock)=>self.diagnostic_locked(None),
+  }
+ }
+ fn diagnostic_locked(&self,state:Option<&State>)->ActorDiagnostic{
   let mut diagnostic=ActorDiagnostic{directory_hash:None,turn_id:None,id:self.id,actor_type:self.actor_type,status:"busy",pending:None,handler:None,code_version:None,schema_version:None,release:None,deadline_ms:None,stack:vec![]};
-  let state=match self.state.try_lock(){Ok(state)=>state,Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),Err(std::sync::TryLockError::WouldBlock)=>return diagnostic};
+  let Some(state)=state else{return diagnostic};
+  let pending=self.pending_locked(state);
   let image=state.core.code_image();let(handler,stack)=state.core.diagnostic_stack();
-  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some(){"waiting"}else if state.core.pending()>0{"runnable"}else{"idle"};
-  diagnostic.pending=Some(state.core.pending());diagnostic.handler=handler;diagnostic.stack=stack;
+  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some(){"waiting"}else if pending>0{"runnable"}else{"idle"};
+  diagnostic.pending=Some(pending);diagnostic.handler=handler;diagnostic.stack=stack;
   diagnostic.turn_id=state.core.current_turn_id();
   diagnostic.directory_hash=Some(state.core.contract().directory_hash);
   diagnostic.code_version=Some(image.version);diagnostic.schema_version=Some(image.state_schema);diagnostic.release=Some(image.release_id);
@@ -665,7 +684,13 @@ impl ScheduledActor{
  pub fn pending(&self)->usize{
   if self.closed_atomic.load(Ordering::Acquire){return 0;}
   if let Some(quota)=&self.mailbox_quota{return quota.count();}
-  let state=lock(&self.state);state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}
+  self.pending_locked(&lock(&self.state))
+ }
+ fn pending_locked(&self,state:&State)->usize{
+  self.mailbox_quota.as_ref().map_or_else(||{
+   // The state guard serializes the inbox consumer cursor with the worker.
+   state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}
+  },|quota|quota.count())
  }
  /// Admission closes before teardown. A live query never waits for execution.
  pub fn is_closed(&self)->bool{self.closed_atomic.load(Ordering::Acquire)}
@@ -737,6 +762,7 @@ impl ScheduledActor{
   let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_reported(handler,arguments,options.clone())?;
+  self.env.trace.record(self.id,"admit",Some(handler));
   if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    // The atomic token also covers direct inbox producers which do not
    // take state. Reserving it prevents a competing scheduler execution.
@@ -763,6 +789,7 @@ impl ScheduledActor{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
+  self.env.trace.record(self.id,"send",Some(handler));
   self.schedule_atomic();
   Ok(())
  }
@@ -814,6 +841,7 @@ impl ScheduledActor{
  }
  fn close_locked(&self,state:&mut State){
   if state.closed{return;}
+  self.env.trace.record(self.id,"exit",None);
   if state.exit.is_none(){state.exit=Some(Box::new(ExitReason::Shutdown));}
   if state.exit_context.is_none(){state.exit_context=state.core.current_options().or_else(||state.core.last_options()).map(Box::new);}
   // An idle Actor's previous successful turn no longer owns that request.
@@ -1151,7 +1179,7 @@ impl ScheduledActor{
   if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));}
   if mutex_wait{
    let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.env.concurrent.wait_mutex(effect));
-   if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
+   match result{Ok(true)=>self.env.waits.clock.notify(true),Ok(false)=>{},Err(fault)=>{self.retire_wait(state);return Err(fault);}}
   }
   if standard_io{
    let effect=self.claim_effect(state).ok_or_else(||invalid("standard I/O wait expired before admission"));
@@ -1163,9 +1191,13 @@ impl ScheduledActor{
    let result=effect.and_then(|effect|self.env.local.get().unwrap().try_submit(self.id,effect).map_err(|(fault,_)|fault));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}
   }
+  if state.effect.as_ref().is_some_and(|request|ucellc_async_mir::builtins::uses_host_driver(&request.callee)){
+   let effect=self.claim_effect(state).ok_or(Fault::Cancelled)?;
+   if let Err(fault)=self.env.code.submit(effect){self.retire_wait(state);return Err(fault);}
+  }
   if state.effect.as_ref().is_some_and(|request|ucellc_async_mir::builtins::is_process(&request.callee)){
    let effect=self.claim_effect(state).ok_or_else(||invalid("process wait expired before admission"))?;
-   if let Err(fault)=self.env.process.submit(effect){self.retire_wait(state);return Err(fault);}
+   match self.env.process.submit(effect){Ok(true)=>self.env.waits.clock.notify(true),Ok(false)=>{},Err(fault)=>{self.retire_wait(state);return Err(fault);}}
   }
   Ok(())
  }
@@ -1329,6 +1361,17 @@ impl<'a> InlineSendCtx<'a>{
  fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val.map(|value| *value);}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
+ fn table_point(&self,name:&str,args:&mut [Value],result:Option<&ucellc_mir::sum_layout::ValueShape>)->Result<Option<Value>,Fault>{
+  let Some(point)=ucellc_async_mir::owned::table_point(name) else{return Ok(None)};
+  if !crate::concurrent::accepts(point.output,result){return Err(invalid("shared resource effect reply signature mismatch"));}
+  // Point operations cannot create resources or register a mutex waiter. Registry
+  // lookup, ownership/access checks and quota enforcement are shared with register().
+  let result=match self.actor.env.concurrent.table_point(self.actor.id,point,args){
+   Ok(v)=>Value::Ok(Box::new(v)),
+   Err(e)=>Value::Err(Box::new(Value::Text(e))),
+  };
+  Ok(Some(result))
+ }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
@@ -1546,18 +1589,13 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
 }
 impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=self.env.local.get(){local.wake_if_inflight();}}
- /// A call admitted while fire-and-forget messages are still sitting in the
- /// lock-free inbox must run after them: they were sent before it. Folding the
- /// inbox into the FIFO keeps per-sender order without giving up the wait-free
- /// direct path in the steady state. Called with `state` already locked, which
- /// also guarantees the Actor is not concurrently draining the inbox.
- /// Acquire `self.state` and fold the direct inbox snapshot without ever
- /// spinning or yielding while holding the execution mutex.
+ /// Admit after already published directs. Capture the FIFO boundary under the
+ /// consumer lock; the token survives another worker draining while we yield.
  fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,State>{
-  let boundary=self.direct_inbox.snapshot_boundary();
+  let mut state=lock(&self.state);
+  let boundary=unsafe{self.direct_inbox.snapshot_boundary()};
   let mut spins=0u32;
   loop{
-   let mut state=lock(&self.state);
    if state.closed||state.stopping||unsafe{self.direct_inbox.try_drain_until(boundary,|msg|{
     let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
    })}{
@@ -1565,6 +1603,7 @@ impl ScheduledActor{
    }
    drop(state);
    if spins<32{std::hint::spin_loop();spins+=1;}else{std::thread::yield_now();}
+   state=lock(&self.state);
   }
  }
  fn fold_directs_if_ready(&self,state:&mut State)->bool{
@@ -1627,6 +1666,9 @@ impl ScheduledActor{
     drop(burst);state.core.flush_hot_state();
     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
+   // A synchronous effect can return after only a few reductions. Charge this
+   // poll's actual work, including size-dependent fuel, against the shared burst.
+   let fuel_before=if state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
    let polled=if state.core.can_fast_direct(){
     if let Some(msg)=unsafe{self.direct_inbox.pop_ready()}{
      match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options,slice,send_host,&mut burst){
@@ -1645,12 +1687,10 @@ impl ScheduledActor{
    }else{
     state.core.poll_with_send(slice,send_host)
    };
-   let charged=match &polled{
-    Poll::Finished{..}=>state.core.statistics().steps.max(1),
-    Poll::Idle=>0,
-    _=>slice as u64,
-   };
-   burst_remaining=burst_remaining.saturating_sub(charged);
+   let charge_turn=|remaining:u64, used:u64|remaining.saturating_sub(used.saturating_sub(fuel_before).max(1));
+   if !matches!(polled,Poll::Idle|Poll::Awaiting(_)){
+    burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
+   }
    if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
    if self.close_failed_turn(state){return (false,true);}
    state.core.apply_pending_upgrade();
@@ -1658,7 +1698,10 @@ impl ScheduledActor{
     Poll::Awaiting(_)=>{
      if let Some(request)=state.core.take_request(){
       if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
-      if let Err(fault)=self.register(state,request){
+      let registration=self.register(state,request);
+      // An immediate reply can also charge for loading its continuation.
+      burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
+      if let Err(fault)=registration{
        state.core.abort_current(fault);
        if self.close_failed_turn(state){return (false,true);}
       }else if state.wait.is_none()&&state.direct_receive.is_none(){
@@ -1704,6 +1747,7 @@ impl ScheduledActor{
 }
 impl Runnable for ScheduledActor{
  fn run(&self,budget:usize)->bool{
+  self.env.trace.record(self.id,"schedule",None);
   let(again,notify_local)=self.drive_locked(&mut lock(&self.state),budget);
   if notify_local{self.wake_local();}
   again
@@ -1941,5 +1985,52 @@ mod direct_ref_budget_and_slot_tests{
   assert!(is_parkable_wait(WaitSource::Timer(1),false));
   assert!(!is_parkable_wait(WaitSource::Rpc(1),true));
   assert!(!is_parkable_wait(WaitSource::Io(ucell_io::OpToken{slot:0,generation:1}),false));
+ }
+}
+
+#[cfg(test)]
+mod concurrent_request_tests {
+ use super::*;
+ use crate::local_actor::Catalog;
+
+ #[test]
+ fn concurrent_senders_receive_their_own_replies_in_mailbox_order() {
+  const SENDERS: usize = 16;
+  const CALLS: usize = 128;
+  const STRIDE: u64 = (SENDERS * CALLS) as u64;
+  let source = "actor Counter { state { n:u64=0; } on Add(tag:u64)->u64 { state.n+=1; return state.n*2048+tag; } }";
+  let ast = ucellc_actor::local_actor::prepare(&ucellc_parser::parse(source).unwrap()).unwrap();
+  let image = Arc::new(CodeImage::new(1,[1;32],1,()));
+  let catalog = Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+  let mut vm = Vm::new(4,32).unwrap();
+  let service = Service::attach_local(&vm,Config::default(),Arc::clone(&catalog),0,None).unwrap();
+  let actor = service.spawn(Arc::clone(&catalog.plans()["Counter"]),image,SENDERS*CALLS).unwrap();
+  let start = std::sync::Barrier::new(SENDERS);
+  let mut serials = std::thread::scope(|scope| {
+   let threads: Vec<_> = (0..SENDERS).map(|sender| {
+    let actor = &actor;
+    let start = &start;
+    scope.spawn(move || {
+     start.wait();
+     let calls: Vec<_> = (0..CALLS).map(|i| {
+      let tag = (sender*CALLS+i) as u64;
+      (tag,actor.try_call(1,vec![Value::U64(tag)]).unwrap())
+     }).collect();
+     let mut seen = Vec::with_capacity(CALLS);
+     for (tag, call) in calls {
+      let WireValue::U64(reply) = call.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap() else { panic!("wrong reply type"); };
+      assert_eq!(reply % STRIDE,tag);
+      seen.push(reply / STRIDE);
+     }
+     assert!(seen.windows(2).all(|pair|pair[0]<pair[1]));
+     seen
+    })
+   }).collect();
+   threads.into_iter().flat_map(|thread|thread.join().unwrap()).collect::<Vec<_>>()
+  });
+  serials.sort_unstable();
+  assert!(serials.into_iter().eq(1..=STRIDE));
+  service.shutdown();
+  vm.shutdown();
  }
 }

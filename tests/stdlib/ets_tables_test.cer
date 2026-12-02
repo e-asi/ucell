@@ -140,3 +140,18 @@ test_ets_bag_and_duplicate_bag_ops(): bool ->
 
 test_ets_access_heir_and_give_away(): bool ->
     case run_heir_ops() of Ok(ok) -> ok; Err(_) -> false end.
+
+test_ordinary_tables_grow_without_declaring_capacity(): bool ->
+    t = case std_table:new() of Ok(h) -> h; Err(_) -> 0 end,
+    o = case std_ordered_set_table:new() of Ok(h) -> h; Err(_) -> 0 end,
+    b = case std_bag_table:new() of Ok(h) -> h; Err(_) -> 0 end,
+    d = case std_duplicate_bag_table:new() of Ok(h) -> h; Err(_) -> 0 end,
+    set_ok = case std_table:put(t, <<1>>, <<2>>) of Ok(v) -> v; _ -> false end,
+    ordered_ok = case std_ordered_set_table:put(o, <<1>>, <<2>>) of Ok(v) -> v; _ -> false end,
+    bag_ok = case std_bag_table:insert(b, <<1>>, <<2>>) of Ok(v) -> v; _ -> false end,
+    dup_ok = case std_duplicate_bag_table:insert(d, <<1>>, <<2>>) of Ok(v) -> v; _ -> false end,
+    _ = std_table:close(t),
+    _ = std_ordered_set_table:close(o),
+    _ = std_bag_table:close(b),
+    _ = std_duplicate_bag_table:close(d),
+    set_ok andalso ordered_ok andalso bag_ok andalso dup_ok.

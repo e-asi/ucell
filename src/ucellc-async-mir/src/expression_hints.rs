@@ -43,6 +43,7 @@ impl<'a> Hints<'a>{
   Expr::Variable(name)=>self.locals.get(name).cloned().or_else(||expected.cloned()),
   Expr::Unary{operator,operand}if matches!(operator.as_str(),"await"|"bnot")=>self.ty(operand,expected),
   Expr::Unary{operator,operand}if operator=="try"=>child(self.ty(operand,self.result.as_ref()).as_ref(),0),
+  Expr::Unary{operator,..}if ucellc_parser::list_patterns::pack_word_endian(operator).is_some()=>Some(plain("Binary")),
   Expr::Unary{operator,..}if operator=="!"=>Some(plain("bool")),
   Expr::Unary{operator,..}if ucellc_parser::narrow::checked_cast_target(operator).is_some()=>{
    let t=ucellc_parser::narrow::checked_cast_target(operator).unwrap();

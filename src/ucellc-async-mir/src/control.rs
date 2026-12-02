@@ -127,7 +127,7 @@ fn await_call(expr: &Expr) -> Result<Option<(String, Vec<Expr>)>> {
 }
 #[derive(Clone, Copy)]
 struct Loop { exit: usize, header: usize }
-struct Builder<'a> { nodes: Vec<Node>, functions: HashMap<&'a str, &'a ast::Function>, types:&'a [ast::TypeDecl], awaits: usize, result: Option<Type> }
+struct Builder<'a> { keep_sync_tails: bool, nodes: Vec<Node>, functions: HashMap<&'a str, &'a ast::Function>, types:&'a [ast::TypeDecl], awaits: usize, result: Option<Type> }
 impl Builder<'_> {
     fn node(&mut self, parameters: Vec<Parameter>) -> Result<usize> {
         if self.nodes.len() == MAX_SEGMENTS { return fail("async control flow exceeds 1024 segments"); }
@@ -137,7 +137,17 @@ impl Builder<'_> {
     }
     fn sequence(&mut self, source: &[Statement], mut env: Vec<Parameter>, end: Option<usize>, loop_: Option<Loop>) -> Result<usize> {
         let entry = self.node(env.clone())?;
+        let sync_tail = if self.keep_sync_tails && loop_.is_none() && matches!(source.last(), Some(Statement::Return(_))) {
+            // An explicit final return gives the entire suffix the source ABI, including
+            // early returns inside its loops. A surrounding loop could own break/continue.
+            Some(source.iter().rposition(statement_await).map_or(0, |index| index + 1))
+        } else { None };
         for (index, statement) in source.iter().enumerate() {
+            if sync_tail == Some(index) {
+                self.nodes[entry].body.extend_from_slice(&source[index..]);
+                self.nodes[entry].available = env;
+                return Ok(entry);
+            }
             match statement {
                 Statement::If { condition, then_body, else_body } => {
                     if has_await(condition) { return fail("await in a condition is not supported"); }
@@ -262,7 +272,7 @@ fn opaque_reads(statement: &Statement, used: &mut HashSet<String>, defined: &Has
     for expr in expressions(statement) { reads(expr, used, &mut defined.clone()); }
     for child in bodies(statement) { opaque_reads(child, used, defined); }
 }
-pub(crate) fn lower(program: &ast::Program, function: &str, retained: &[Parameter]) -> Result<Vec<Segment>> {
+pub(crate) fn lower(program: &ast::Program, function: &str, retained: &[Parameter], keep_sync_tails: bool) -> Result<Vec<Segment>> {
     let mut normalized = program.clone();
     let source = normalized.items.iter_mut().find_map(|item| match item {
         Item::Function(source) if source.name == function => Some(source), _ => None,
@@ -287,7 +297,7 @@ pub(crate) fn lower(program: &ast::Program, function: &str, retained: &[Paramete
     let functions = program.items.iter().filter_map(|item| match item {
         Item::Function(function) => Some((function.name.as_str(), function)), _ => None,
     }).collect();
-    let mut builder = Builder { nodes: vec![], functions, types:&program.types, awaits: 0, result: source.output.clone() };
+    let mut builder = Builder { keep_sync_tails, nodes: vec![], functions, types:&program.types, awaits: 0, result: source.output.clone() };
     builder.sequence(&source.body, source.params.clone(), None, None)?;
     let mut reachable = HashSet::new(); let mut queue = vec![0];
     while let Some(index) = queue.pop() { if reachable.insert(index) { queue.extend(builder.nodes[index].end.targets()); } }

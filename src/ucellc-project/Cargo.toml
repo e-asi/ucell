@@ -1,10 +1,11 @@
 [package]
 name = "ucellc-project"
-version = "0.0.1"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json = "1"
 ucellc-parser = { path = "../ucellc-parser" }
 ucellc-async-mir = { path = "../ucellc-async-mir" }
 

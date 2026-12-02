@@ -35,28 +35,25 @@ impl Plan{
   if schema==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
   Self::compile_image(source,file,actor,config,Arc::new(CodeImage::new(1,[0;32],schema,())))
  }
- pub(crate) fn compile_verified_schema(source:&str,file:&str,actor:&str,config:Config,release:[u8;32],counter:u64,schema:u32)->Result<Self>{
-  Self::compile_verified_schema_aligned(source,file,actor,config,release,counter,schema,None)
- }
- pub(crate) fn compile_verified_schema_aligned(source:&str,file:&str,actor:&str,config:Config,release:[u8;32],counter:u64,schema:u32,previous:Option<&Catalog>)->Result<Self>{
-  Self::compile_image_aligned(source,file,actor,config,Arc::new(CodeImage::new(counter,release,schema,())),previous)
- }
  fn compile_image(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>)->Result<Self>{
   Self::compile_image_aligned(source,file,actor,config,image,None)
  }
- fn compile_image_aligned(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>,previous:Option<&Catalog>)->Result<Self>{
+ pub(crate) fn compile_image_aligned(source:&str,file:&str,actor:&str,config:Config,image:Arc<CodeImage>,previous:Option<&Catalog>)->Result<Self>{
   crate::check_source(source)?;
   crate::service_status::validate_resident(&config.runtime)?;
   if let Some(node)=&config.runtime.node{node.validate().map_err(|e|error("arguments","E_NODE_CONFIG",e))?;}
   if config.attached_node&&config.runtime.node.is_some(){return Err(error("arguments","E_NODE_CONFIG","select owned or attached node context"));}
   if config.options.deadline.is_some(){return Err(error("arguments","E_ARGUMENTS","resident requests use request_timeout instead of an absolute options deadline"));}
-  if config.runtime.async_snippet||config.runtime.actor.is_some()||config.runtime.service.is_some()||config.runtime.service_update.is_some()||config.runtime.max_actors==0||config.runtime.max_actors>128||
+  if config.runtime.async_snippet||config.runtime.actor.is_some()||config.runtime.service.is_some()||config.runtime.service_update.is_some()||config.runtime.max_actors==0||
    config.runtime.mailbox_capacity==0||config.runtime.mailbox_capacity>4096||config.request_timeout<Duration::from_millis(1)||config.request_timeout>Duration::from_secs(86400)||config.runtime.shutdown_grace.is_zero()||config.runtime.shutdown_grace>Duration::from_secs(600){
    return Err(error("arguments","E_ARGUMENTS","invalid resident Actor configuration"));
   }
   let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
   let (ast,_)=ucellc_parser::parse_source(source,context,&[],&Default::default())
    .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
+  let mut config=config;
+  let (ast,names)=config.runtime.code_path.directories(config.runtime.code_root.as_deref()).and_then(|paths|ucellc_project::link_code_image(ast,paths)).map_err(|e|error("link","E_LINK",e.0))?;
+  config.runtime.code_modules=names.into();
   let display_name=actor.to_owned();
   let(mut ast,entry)=ucellc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
   if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
@@ -112,6 +109,8 @@ impl Plan{
     max_output_bytes:self.config.options.max_output_bytes,..Default::default()},..Default::default()};
   let service=Service::attach_local_with_node(&vm,config,Arc::clone(&self.catalog),self.config.runtime.mailbox_capacity,self.config.runtime.io.clone(),node)
    .map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
+  let observer=crate::code_server::attach(&service,&self.config.runtime.code_path,self.config.runtime.code_root.clone(),self.config.runtime.code_modules.clone(),self.config.runtime.package_modules.clone(),self.config.runtime.application.clone());
+  observer.start_configured(self.config.runtime.observer)?;
   if self.config.runtime.service_status_interval.is_some(){service.enable_events();}
   let root=service.spawn(Arc::clone(&self.root),Arc::clone(&self.image),self.config.runtime.mailbox_capacity)
    .map_err(|e|error("runtime","E_ACTOR",format!("{e:?}")))?;
@@ -119,11 +118,11 @@ impl Plan{
   let mut status=self.config.runtime.service_status_interval.map(crate::service_status::Watch::new);
   if let Some(status)=&mut status{status.emit("service_started",&service,self.status_view(),None);}
   if let(Some(status),Some(node))=(&mut status,node_diagnostics){status.attach_node(node);}
-  Ok(Session{plan:self,root,service,vm,stopped:false,closed_reason:None,node_attached,pool_mode:false,status})
+  Ok(Session{observer:Some(observer),plan:self,root,service,vm,stopped:false,closed_reason:None,node_attached,pool_mode:false,status})
  }
  fn status_view(&self)->crate::service_status::View<'_>{crate::service_status::View{catalog:Some(&self.catalog),image:&self.image,native:self.native.is_some()}}
 }
-pub struct Session{plan:Plan,root:Arc<ScheduledActor>,service:Service,vm:Vm,stopped:bool,closed_reason:Option<&'static str>,node_attached:bool,pool_mode:bool,status:Option<crate::service_status::Watch>}
+pub struct Session{observer:Option<crate::observer::Registration>,plan:Plan,root:Arc<ScheduledActor>,service:Service,vm:Vm,stopped:bool,closed_reason:Option<&'static str>,node_attached:bool,pool_mode:bool,status:Option<crate::service_status::Watch>}
 impl Session{
  pub(crate) fn attach_node_diagnostics(&mut self,source:crate::node_status::Source){if let Some(status)=&mut self.status{status.attach_node(source);}}
  pub(crate) fn report_node_diagnostics(&mut self){if let Some(status)=&mut self.status{status.emit_node();}}
@@ -218,7 +217,18 @@ impl Session{
    }
   }
   let root_report=call.report();self.service.collect_report(root_report.clone());
-  match self.service.take_local_report_when_idle(){
+  // A terminating turn can publish lifecycle work after the first idle observation.
+  // Only taking the report successfully resets it. Wait for the new work to settle.
+  let completed = loop {
+   match self.service.take_local_report_when_idle() {
+    Err(_) if !self.stopped && Instant::now() < deadline => {
+     self.poll_diagnostics();
+     std::thread::sleep(Duration::from_millis(1));
+    }
+    result => break result,
+   }
+  };
+  match completed {
    Ok(Some((report,stats)))=>{
     outcome.stats=report.stats;outcome.output=report.output;
     if outcome.error.is_none(){outcome.error=stats.first_failure.map(Into::into);}
@@ -235,7 +245,7 @@ if !self.pool_mode{self.shutdown();}
   if let Some(native)=&self.plan.native{native.write_usage().map_err(|message|error("native","E_NATIVE_REPORT",message))?;}
   self.poll_diagnostics();Ok(Execution{outcome,result_type:request.result,checked_only:false})
  }
- pub fn shutdown(&mut self){if self.stopped{return;}self.stopped=true;if self.closed_reason.is_none(){self.closed_reason=Some("shutdown");}self.service.shutdown();self.vm.shutdown();if let Some(status)=&mut self.status{status.events(&self.service,self.plan.status_view());let error=(self.closed_reason==Some("shutdown_timeout")).then_some(ucell_nested_vm::eval::Error::ShutdownTimeout);status.emit("service_stopped",&self.service,self.plan.status_view(),error.as_ref());}}
+ pub fn shutdown(&mut self){if self.stopped{return;}self.stopped=true;self.observer.take();if self.closed_reason.is_none(){self.closed_reason=Some("shutdown");}self.service.shutdown();self.vm.shutdown();if let Some(status)=&mut self.status{status.events(&self.service,self.plan.status_view());let error=(self.closed_reason==Some("shutdown_timeout")).then_some(ucell_nested_vm::eval::Error::ShutdownTimeout);status.emit("service_stopped",&self.service,self.plan.status_view(),error.as_ref());}}
 }
 impl Drop for Session{fn drop(&mut self){self.shutdown();}}
 /// One verified entry shares one VM/catalog across all its instances.

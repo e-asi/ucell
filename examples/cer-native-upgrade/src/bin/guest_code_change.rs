@@ -22,10 +22,12 @@ fn schema(version:u32)->Schema{
     }else{
         ("enabled",Kind::Bool,Value::Bool(false))
     };
-    Schema{type_id,version,fields:vec![
-        Field{id:1,name:name.into(),kind,default:Some(default)},
+    let mut fields = vec![
+        Field{id:if version==1{1}else{3},name:name.into(),kind,default:Some(default)},
         Field{id:2,name:"touched".into(),kind:Kind::Bool,default:Some(Value::Bool(false))},
-    ]}
+    ];
+    fields.sort_by_key(|field|field.id);
+    Schema{type_id,version,fields}
 }
 
 fn record(fields:impl IntoIterator<Item=(u32,Value)>)->Value{
@@ -196,9 +198,9 @@ fn main(){
     }
     let first_flag=profile.starts_with("async:");
     assert_eq!(decode(&first.snapshot().unwrap()).unwrap(),
-        record([(1,Value::Bool(first_flag)),(2,Value::Bool(false))]));
+        record([(3,Value::Bool(first_flag)),(2,Value::Bool(false))]));
     assert_eq!(decode(&second.snapshot().unwrap()).unwrap(),
-        record([(1,Value::Bool(false)),(2,Value::Bool(profile=="hybrid"))]));
+        record([(3,Value::Bool(false)),(2,Value::Bool(profile=="hybrid"))]));
     if let Some(mut pending)=admitted_commit{
         let mut session=until(||pending.try_start_for_commit_allocated(&releases,&runtime,8,128,|request,reply|{
             reply.reply(request.request_id,encode(&Value::Bool(true)).unwrap()).unwrap();
@@ -209,7 +211,7 @@ fn main(){
             _=>None,
         });
         assert_eq!(decode(&first.snapshot().unwrap()).unwrap(),
-            record([(1,Value::Bool(false)),(2,Value::Bool(true))]));
+            record([(3,Value::Bool(false)),(2,Value::Bool(true))]));
     }
     runtime.shutdown();
     println!("signed {profile}: code_change rename and type conversion, group rollback/retry, FIFO and replies preserved");

@@ -2,6 +2,92 @@
 
 这些 PowerShell 脚本从仓库根目录执行。Rust 侧测量程序由 Cargo 构建为 Release。部分对照需要 Erlang 的 `erl` 和 `erlc`。
 
+## Web Observer
+
+从仓库根目录运行。参数依次为真实 Actor 数和 Set 行数。程序分别报告 Actor 翻页和并发覆盖写入期间的 Set 翻页 P50、P99，以及遇锁次数。
+
+```powershell
+cargo run --release --locked -p ucell-eval --example observer_scale -- 10000 1000000
+```
+
+浏览器回归会生成应用包，实际打开 Chrome 或 Edge，验证 WebSocket 101 握手、九个页签、当前页采样、Actor 详情、表行翻页和暂停。两个可执行文件路径之后可指定表行数，例如追加 `1000000`，默认 111。应用默认在写入数据后调用 `observer:start(0)` 开启监控。在行数之后追加 `cli` 可验证 `--observer` 启动方式。临时包及独立浏览器配置放在仓库 `target/tmp` 下，结束时清理。
+
+```powershell
+cargo build --locked -p ucell
+node tests/performance/observer-browser.mjs target/debug/ucell.exe "C:/Program Files/Google/Chrome/Application/chrome.exe"
+```
+
+## 共享表和定时器
+
+Windows 上使用 PowerShell 7 和仓库的 Rust 工具链。默认跑一轮快速检查，首次执行会编译 Release，后续复用仓库 `target/release`。清空 `target` 后用同一条命令即可重新构建。
+
+```powershell
+pwsh -NoProfile -File tests/performance/run-table-timer.ps1
+pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Tables -Full
+pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Timers -Full
+```
+
+| 场景 | 快速检查 | 完整压测（默认三轮，可用 `-Trials 1` 改为一轮） |
+| --- | --- | --- |
+| [7 种表的原生 Actor 增删查改](tables/table_scale.rs) | 每表 1,024 条，1 和 8 个 Actor | 每表 10 万、100 万、1,000 万条，1 和 8 个 Actor，记录各阶段吞吐、工作集和采样峰值 |
+| [6 种表的 .cer Actor 增删查改](tables/managed_table_crud.rs) | 每表 1,024 条，1 和 8 个 Actor | 每表 10 万条，验证插入、读回、修改、复查、删除和表长 |
+| [普通表批量容量验收](tables/managed_table_scale.cer)和 [Bag 热键](tables/ets_table_bench.rs) | 1,024 条 | 普通表写入 1,000 万条，核对表长、首中末值和清表。Bag 在同一个键下逐个删除 2 万个值 |
+| [ETS 微基准](tables/ets_table_bench.rs)和 [Redis 风格微基准](tables/redis_table_bench.rs) | 各跑一轮固定负载 | 每轮记录扫描、计数器、TTL 写入、LRU 淘汰、ZSet 排名等操作耗时 |
+| [定时器](timers/timer_scale.rs) | 每场景 1,024 个，覆盖相同到期时间、并发注册和宿主取消 | 每场景 100 万个，增加分散到期、真实时钟到期洪峰、宿主回调洪峰、反复注册和取消，记录 CPU、工作集与延迟 |
+
+每次运行的原始结果保存在 `artifacts/performance/<运行编号>/`。工作集以字节计，`mops` 表示每秒百万次操作。每个场景独立启动进程，断言或构建失败时脚本返回错误。用 `-ResultsRoot` 可指定结果目录。编译和链接的临时文件放在仓库的 `target/tmp`。
+
+只测指定表、规模、定时器场景或单个语言入口时，可直接运行下列命令。在 PowerShell 7 会话中直接调用脚本即可传入数组。
+
+```powershell
+./tests/performance/table-scale-windows.ps1 -Tables set,cache -Counts 100000,1000000 -Actors 1,8 -Trials 1
+./tests/performance/timer-scale-windows.ps1 -Workloads spread -Count 1000000 -IdleMs 10000 -Trials 1
+cargo run --locked --release -p ucell-eval --example managed_table_crud -- set --count 100000 --actors 8
+cargo run --locked --release -p ucell-eval --example managed_table_scale -- --count 10000000
+```
+
+### 普通 Set 的语言层读取分解
+
+在 PowerShell 7 中运行。默认使用 10 万个不同键、1 和 8 个 Actor、每种配置三个新进程。每个 Actor 负责一段连续独立键。每条调用均等待回复并校验处理行数。
+
+```powershell
+./tests/performance/set-read-windows.ps1
+./tests/performance/set-read-windows.ps1 -Confirm -Count 1000000 -Trials 1
+```
+
+四组读测量分别为空消息往返（P50、P99）、8 字节大端构造与解码、预构造键向量的逐条命中检查，以及每消息 1、8、64 行的完整读取和解码校验。预构造键向量在计时前生成，消息传参和 VM 处理向量的时间计入结果。另测每消息 64 行的更新，计时后逐行复查更新值和表长。`-Confirm` 在大规模下只计完整读取和更新。`-BaselineExe` 可传入旧版支持 `read-path` 的可执行文件，逐轮交换前后版顺序。结果写到 `artifacts/performance/set-read-*/samples.jsonl`。[实测结果](tables/history/2026-12-02/set-read.md)
+
+### 与 Erlang/OTP ETS 对照
+
+Windows 上安装有 `erl` 和 `erlc` 的 Erlang/OTP 27+ 后，`Compare` 会依次启动两个运行时。每种配置各用一个新进程，同一轮内交替安排先后顺序。机器缺少对应 OTP 工具链时，同一个入口会运行 UCell 的测试，并在结果中留空 ETS 列。已启动的基准发生编译错误、断言失败或采样异常时会报错退出。
+
+```powershell
+# 快速检查，包含跨进程内存采样和双方结果校验
+pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare
+# 跑一次 10 万、100 万、1,000 万条原生表，两端各用 1 和 8 个 Actor
+pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full -Trials 1
+# 在 PowerShell 会话中指定规模；语言层每条消息处理最多 64 行
+./tests/performance/ets-comparison-windows.ps1 -Counts 100000,1000000 -Actors 1,8 -ManagedCount 100000 -HotCount 20000 -Trials 3
+# 专测原生 OrderedSet 和语言层 Actor Set，两端执行相同的 CRUD 和复查
+./tests/performance/ets-comparison-windows.ps1 -OrderedAndActorSet -Counts 1000000,10000000 -ManagedCount 100000 -Trials 3
+# 只测普通 Actor Set。如需用退出码验收读、插入和覆盖写均超过 ETS，追加 -RequireFaster。
+./tests/performance/ets-comparison-windows.ps1 -ActorSetOnly -ManagedCount 100000 -Actors 1,8 -Trials 5
+```
+
+| 结果中的模式 | 两端实际执行的工作 |
+| --- | --- |
+| `native` | UCell 原生 Actor 与 Erlang 进程各处理一段互不重叠的数据，每个阶段每个工作者收一条消息。二进制 set、ordered_set、bag、duplicate_bag 使用 8 字节大端值。Bag 每键最多 8 个对象，更新时先删除指定旧对象再插入新对象。读阶段 UCell 调用 `contains`，ETS 用 `lookup` 加 `lists:member` 检验同一个对象。 |
+| `managed` | 编译的 UCell `.cer` 处理函数与 Erlang 消息处理函数都按 64 行分批，同一工作者同时只有一条待回复请求，每条消息解析一次具名表。校验完整值和每阶段表长，包含语言执行和消息往返耗时。 |
+| `typed` 和 `cache-plain` 表 | 原生 `u64` 键值与 ETS 整数 set 对照，更新后的 64 位补码值在 BEAM 中可能占用大整数。CacheTable 关闭 TTL，容量容纳全部记录，只比较普通增删查改。 |
+| `batch`、`hot`、`ops` | 两端分别测每消息最多 256 条的批量插入、同一 Bag 键下逐个删除、单键原子计数、每页 256 条的遍历、有序首行与后继遍历、Bag 整组读取和相同对象重复插入。Bag 整组读取以每秒查询次数计，其他操作以每秒处理对象数计。 |
+| UCell 独立项目 | 原生 `cache` 带 TTL，`zset` 包含按分数更新。单独的 Redis 风格微基准还记录实际 LRU 淘汰和排名查询。这些列只报告 UCell 自身成绩。 |
+
+跨进程比较使用双方的满表工作集减去空表工作集，原始记录另存 ETS 自身的分配字节数。计时排除进程启动、内存采样和阶段间表长检查。ETS 在单工作者时使用默认并发设置，多工作者时使用 `read_concurrency=true` 和 `write_concurrency=auto`，普通 BEAM 调度器数与 UCell 工作者数相同。[Erlang ETS 选项](https://www.erlang.org/doc/apps/stdlib/ets.html#new/2)
+
+结果保存在 `artifacts/performance/ets-<运行编号>/`。查看 `comparison.csv` 中每个阶段的中位吞吐和内存，`ratio_ucell_to_ets` 大于 1 表示该阶段 UCell 吞吐较高。`samples.jsonl` 保留每次独立测量，`environment.json` 记录运行时和参数。[普通 Actor Set 最新逐条读写与千万行实测](tables/history/2026-12-02/actor-set.md) · [各表 10 万至 1,000 万条实测与原始数据](tables/history/2026-12-02/README.md) · [对照脚本](ets-comparison-windows.ps1) · [Erlang 工作负载](erlang/ets_compare.erl)
+
+## 其他性能测试
+
 | 场景 | 入口 |
 | --- | --- |
 | Rust、Erlang、ucell、C++ 四语言基础与端到端对照 | `node tests/performance/four-language/run.cjs` |

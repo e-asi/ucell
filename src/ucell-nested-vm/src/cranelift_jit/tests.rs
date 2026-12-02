@@ -466,7 +466,11 @@ fn packed_push_length_survives_growth_clear_and_a_live_alias() {
     assert_eq!(ok.reply, Some(Value::U64(129)));
     let peak = ok.stats.peak_memory_bytes;
     assert_eq!(run(Options { max_memory_bytes: peak, ..Options::default() }).reply, ok.reply);
-    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error, Some(Error::MemoryExceeded));
+    let tight = run(Options { max_memory_bytes: peak - 1, ..Options::default() });
+    assert_eq!(tight.reply, ok.reply);
+    assert!(tight.stats.peak_memory_bytes < peak);
+    let insufficient = run(Options { max_memory_bytes: 129 * 2 * 8 - 1, ..Options::default() });
+    assert_eq!(insufficient.error, Some(Error::MemoryExceeded));
 }
 
 #[test]
@@ -651,7 +655,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(),
                 "std::http::chunk_size" => b"2",
                 "std::http::decode_chunked" => b"2\r\nok\r\n0\r\n\r\n",
-                "std::binary::read_f64" => b"12345678",
+                "std::binary::read_f64" | "std::binary::unpack_u64" => b"12345678",
                 _ => b"ok",
             }.to_vec().into()),
             "Json" => json(match name {
@@ -2100,7 +2104,13 @@ fn inserting_a_string_key_obeys_the_jit_memory_budget() {
     let at_limit = run(Options { max_memory_bytes: limit, ..Options::default() });
     assert_eq!(at_limit.stats.backend, "cranelift-jit");
     assert_eq!(at_limit.reply, Some(Value::U64(1)));
-    let below = run(Options { max_memory_bytes: limit - 1, ..Options::default() });
+    // A smaller budget trades spare table capacity for an exact reservation.
+    let tight = run(Options { max_memory_bytes: limit - 1, ..Options::default() });
+    assert_eq!(tight.reply, Some(Value::U64(1)));
+    assert!(tight.stats.peak_memory_bytes < limit);
+    let minimum = tight.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: minimum, ..Options::default() }).reply, tight.reply);
+    let below = run(Options { max_memory_bytes: minimum - 1, ..Options::default() });
     assert_eq!(below.stats.backend, "cranelift-jit");
     assert_eq!(below.error, Some(Error::MemoryExceeded));
 }

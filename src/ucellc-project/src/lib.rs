@@ -13,15 +13,20 @@
 //! not establish independently replaceable native CodeImage ABIs.
 use std::borrow::Cow;
 use std::collections::{BTreeMap,HashMap,HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path,PathBuf};
 use ucellc_parser::{Actor,Program,Item,Function,ImplDecl,Statement,Expr,MatchArm,Pattern,Type,TypeAlias,TypeDecl,Parameter};
 use ucellc_parser::list_patterns;
 use ucellc_parser::type_aliases::{self,builtin_type};
+pub const BUILD_TARGET: &str = env!("UCELL_OBSERVER_TARGET");
+pub const RUNTIME_VERSION:&str=env!("CARGO_PKG_VERSION");
 pub mod bundle;
 pub mod config;
 pub mod deps;
 mod discovery;
+mod module_info;
+pub mod code_path;
 pub mod shell;
 
 use list_patterns::MODULE as LIST_MODULE;
@@ -29,6 +34,9 @@ const LIST_TAIL_HELPER: &str = "read_pattern_tail";
 
 fn canonical_standard_name(name: &str) -> Option<&'static str> {
     Some(match name {
+        "observer" | "std_observer" | "std.observer" => "std.observer",
+        "std.code" | "std_code" => "std.code",
+        "std.observer_assets" | "std_observer_assets" => "std.observer_assets",
         "std.atomic" | "std_atomic" => "std.atomic",
         "std.mutex" | "std_mutex" => "std.mutex",
         "std.table" | "std_table" => "std.table",
@@ -91,8 +99,13 @@ fn canonical_standard_name(name: &str) -> Option<&'static str> {
     })
 }
 
+pub const OBSERVER_ASSET_NAME:&str="std.observer_assets";
+pub const OBSERVER_ASSET_SOURCE:&str=include_str!(concat!(env!("OUT_DIR"),"/observer_assets.cer"));
 fn standard_module(name: &str) -> Option<&'static str> {
     Some(match canonical_standard_name(name)? {
+        "std.observer" => include_str!("../../../stdlib/std/observer.cer"),
+        "std.code" => include_str!("../../../stdlib/std/code.cer"),
+        "std.observer_assets" => OBSERVER_ASSET_SOURCE,
         "std.atomic" => include_str!("../../../stdlib/std/atomic.cer"),
         "std.mutex" => include_str!("../../../stdlib/std/mutex.cer"),
         "std.table" => include_str!("../../../stdlib/std/table.cer"),
@@ -186,13 +199,17 @@ struct Module{
 }
 struct Loader<'a>{
  root:Option<PathBuf>,
+ directories:Vec<PathBuf>,
  in_memory:Option<&'a BTreeMap<String,String>>,
  visiting:HashSet<String>,
  loaded:HashSet<String>,
  modules:Vec<Module>,
  exported_macros:ucellc_parser::MacroDefinitions,
 }
-impl Loader<'_>{
+impl<'a> Loader<'a>{
+ fn from_sources(sources:&'a BTreeMap<String,String>)->Self{
+  Self{root:None,directories:Vec::new(),in_memory:Some(sources),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default()}
+ }
  fn visit(&mut self,module:&str)->Result<()>{
   let module=canonical_standard_name(module).unwrap_or(module);
   if self.loaded.contains(module){return Ok(());}
@@ -203,36 +220,23 @@ impl Loader<'_>{
    return fail("multi-file project module count exceeds 64");
   }
   let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
+  let mut artifact_info=None;
   let source = if let Some(source) = standard_module(module) {
    Cow::Borrowed(source)
   } else if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
    target = PathBuf::from(format!("{module}.cer"));
    Cow::Borrowed(src.as_str())
   } else {
-   let root=self.root.as_ref().ok_or_else(||Error(format!(
-    "module {module} is not in the bundled standard library; use ucell run-project for project imports"
-   )))?;
-   if !target.exists() && !module.contains('.') {
+   if let Some(found)=code_path::which(&self.directories,module)? {target=found;}
+   else if let Some(root)=&self.root {
     if let Some(found) = discovery::find_flat_module_file(root, module).map_err(Error)? {
      target = found;
     }
-   }
-   let metadata=fs::symlink_metadata(&target).map_err(|e|
-    Error(format!("cannot stat module {module}: {e}"))
-   )?;
-   if !metadata.is_file()||metadata.file_type().is_symlink()||
-      metadata.len()>MAX_MODULE_BYTES{
-    return fail(format!("module {module} is not a bounded regular file"));
-   }
-   let actual=target.canonicalize().map_err(|e|
-    Error(format!("module canonicalization failed: {e}"))
-   )?;
-   if !actual.starts_with(root){
-    return fail("module attempts to escape project source root");
-   }
-   Cow::Owned(fs::read_to_string(&target).map_err(|e|
-    Error(format!("cannot read module {module}: {e}"))
-   )?)
+   } else {return fail(format!("module {module} is not in the bundled standard library or code path; use ucell run-project for project imports"));}
+   let (source,info)=code_path::read_module(&target,module,MAX_MODULE_BYTES,&self.directories)?;
+   artifact_info=info;
+   if target.extension().is_some_and(|ext|ext=="ucm"){target.set_extension("cer");}
+   Cow::Owned(source)
   };
   if source.len() as u64>MAX_MODULE_BYTES{
    return fail(format!("module {module} grew past 1 MiB limit"));
@@ -258,20 +262,20 @@ impl Loader<'_>{
     ));
    }
   }
-  self.add_module(module,parsed)
+  self.add_module(module,parsed,artifact_info.as_deref())
  }
  fn module_exists(&self, candidate: &str) -> Result<bool> {
   if standard_module(candidate).is_some() { return Ok(true); }
   if self.in_memory.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
-  let Some(root) = self.root.as_ref() else { return Ok(false); };
   if !valid_module(candidate) { return Ok(false); }
-  if filename(root, candidate)?.exists() { return Ok(true); }
+  if code_path::which(&self.directories,candidate)?.is_some(){return Ok(true);}
+  let Some(root) = self.root.as_ref() else { return Ok(false); };
   if !candidate.contains('.') {
    return Ok(discovery::find_flat_module_file(root, candidate).map_err(Error)?.is_some());
   }
   Ok(false)
  }
- fn add_module(&mut self,module:&str,mut parsed:Program)->Result<()>{
+ fn add_module(&mut self,module:&str,mut parsed:Program,artifact_info:Option<&str>)->Result<()>{
   for imported in &mut parsed.imports{
    if let Some(canon)=canonical_standard_name(imported){*imported=canon.to_owned();}
   }
@@ -287,6 +291,9 @@ impl Loader<'_>{
    self.visit(dependency)?;
   }
   self.visiting.remove(module);
+  if valid_module(module) {
+   module_info::attach(module,&mut parsed,artifact_info)?;
+  }
   self.loaded.insert(module.into());
   self.modules.push(Module{
    name:module.into(),program:parsed
@@ -815,28 +822,57 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,true
 /// The Typed MIR runner can return any supported concrete value from main.
 /// Source path, module DAG, symbol and type identity checks match native load.
 pub fn load_dynamic(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,false)}
+fn resolve_standard_imports(program:&mut Program) {
+ for name in &mut program.imports {
+  if let Some(canonical)=canonical_standard_name(name){*name=canonical.into();}
+ }
+ let owner=program.module.as_deref().and_then(canonical_standard_name);
+ for candidate in discovery::referenced_modules(program) {
+  if let Some(name)=canonical_standard_name(&candidate) {
+   if Some(name)!=owner && !program.imports.iter().any(|import|import==name) {
+    program.imports.push(name.into());
+   }
+  }
+ }
+}
 /// Link a parsed standalone program against the bundled standard library.
 /// Keep the entry's own names so selectors, diagnostics and nominal types
 /// still refer to the declarations in the input file.
-pub fn link_standard_imports(mut program:Program)->Result<Program>{
- for candidate in discovery::referenced_modules(&program) {
-  if standard_module(&candidate).is_some() {
-   let canon=canonical_standard_name(&candidate).unwrap_or(&candidate).to_owned();
-   if !program.imports.contains(&canon){program.imports.push(canon);}
+pub fn link_standard_imports(program:Program)->Result<Program>{link_code_imports(program,Vec::new())}
+pub fn link_code_imports(program:Program,directories:Vec<PathBuf>)->Result<Program>{link_code_image(program,directories).map(|(p,_)|p)}
+pub fn link_code_image(program:Program,directories:Vec<PathBuf>)->Result<(Program,Vec<String>)>{
+ link_source_image(program,directories,"<source>")
+}
+const SNIPPET_MODULE:&str="<snippet>";
+pub const EVAL_SNIPPET_ENTRY:&str="__ucell_eval_entry";
+pub fn link_standard_snippet(program:Program)->Result<(Program,Vec<String>)>{
+ link_source_image(program,Vec::new(),SNIPPET_MODULE)
+}
+fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str)->Result<(Program,Vec<String>)>{
+ resolve_standard_imports(&mut program);
+ if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
+ if program.imports.is_empty()&&!directories.is_empty() {
+  for name in discovery::referenced_modules(&program){
+   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&code_path::which(&directories,&name)?.is_some(){program.imports.push(name);}
   }
  }
  if program.imports.is_empty(){
+  if let Some(module)=program.module.as_deref(){
+   let info=module_info::describe(module,&program)?;
+   module_info::install(&mut program,&info);
+  }
   type_aliases::expand(&mut program,&mut ucellc_parser::ReplySelectors::new()).map_err(Error)?;
-  return Ok(program);
+  let names=program.module.iter().cloned().collect();return Ok((program,names));
  }
  let module=program.module.clone();
  if module.as_deref().and_then(standard_module).is_some(){
   return fail("standalone module name shadows a bundled standard module");
  }
- let entry=module.as_deref().unwrap_or("<source>");
- let mut loader=Loader{root:None,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
- loader.add_module(entry,program)?;
- link_modules(&loader.modules,entry,false,Some(entry))
+ let entry=module.as_deref().unwrap_or(anonymous);
+ let mut loader=Loader{root:None,directories,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ loader.add_module(entry,program,None)?;
+ let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
+ Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
 }
 pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
  load_in_memory_profile(modules,entry,false)
@@ -844,9 +880,10 @@ pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Resu
 pub fn load_in_memory_native(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
  load_in_memory_profile(modules,entry,true)
 }
-fn load_in_memory_profile(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<Program>{
+fn load_in_memory_profile(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<Program>{load_memory_image(modules,entry,native_entry).map(|(p,_)|p)}
+pub fn load_memory_image(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool)->Result<(Program,Vec<String>)>{
  if !valid_module(entry){return fail("invalid root module");}
- let mut loader=Loader{root:None,in_memory:Some(modules),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ let mut loader=Loader::from_sources(modules);
  loader.visit(entry)?;
  let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|
@@ -860,13 +897,15 @@ fn load_in_memory_profile(modules:&BTreeMap<String,String>,entry:&str,native_ent
   ucellc_parser::native_entry::validate_main_return(&linked)
    .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
  }
- Ok(linked)
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
-fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{
+fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{load_on_path(root,entry,native_entry,&Default::default())}
+pub fn load_on_path(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<Program>{load_path_image(root,entry,native_entry,path).map(|(p,_)|p)}
+pub fn load_path_image(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<(Program,Vec<String>)>{
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
  if !root.is_dir(){return fail("project root must be a directory");}
- let mut loader=Loader{root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
+ let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:ucellc_parser::MacroDefinitions::default()};
  loader.visit(entry)?;
  let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|
@@ -880,7 +919,7 @@ fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{
   ucellc_parser::native_entry::validate_main_return(&linked)
    .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
  }
- Ok(linked)
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
 fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<Program>{
  let (functions,types)=exports_for(modules,entry,native_entry,unmangled)?;
@@ -890,14 +929,14 @@ fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<
  type_aliases::expand(&mut program,&mut ucellc_parser::ReplySelectors::new()).map_err(Error)?;
  check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
  check_public_interfaces(&program.types,&program.items)?;
- prune_unreachable_imported(&mut program,entry,&functions);
+ prune_unreachable_imported(&mut program,entry,&functions,unmangled==Some(entry));
  Ok(program)
 }
 /// Function-level tree-shaking: drop unreachable functions belonging to imported
 /// modules before typechecking, monomorphization, MIR lowering, and LLVM IR.
 /// Entry-module functions, Actors, impl/trait methods, and compiler list helpers
 /// are always preserved as roots.
-fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports){
+fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports,keep_reflection:bool){
  fn collect_expr(expr:&Expr,out:&mut HashSet<String>){
   match expr{
    Expr::Variable(name)=>{out.insert(name.clone());}
@@ -963,7 +1002,8 @@ fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports
  let mut queue:Vec<String>=Vec::new();
  // 1. Keep all entry-module functions (main, test_*, helpers).
  if let Some(entry_fns)=functions.get(entry){
-  for exp in entry_fns.values(){
+  for (name,exp) in entry_fns{
+   if !keep_reflection && module_info::is_generated(name){continue;}
    if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
   }
  }
@@ -1006,6 +1046,11 @@ fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports
   Item::Actor(_)=>true,
   Item::Function(f)=>reachable.contains(&f.name),
  });
+}
+fn public_function(module:&str,function:&Function)->bool {
+ function.public && !ucellc_parser::is_default_helper_name(&function.name) &&
+ !(module==LIST_MODULE && matches!(function.name.as_str(),
+    LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER))
 }
 fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<(Exports,TypeExports)>{
  let mut functions=Exports::new();let mut types=TypeExports::new();let mut symbols=HashSet::new();
@@ -1062,7 +1107,7 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
     (ucellc_async_mir::builtins::is_builtin(&qualified)||ucellc_parser::value_builtins::signature(&qualified).is_some()){
     return fail("module declaration shadows a standard-library function");
    }
-   if reserved_linker(&function.name)&&!ucellc_parser::is_anonymous_name(&function.name)&&!ucellc_parser::is_default_helper_name(&function.name)&&ucellc_parser::constant_name(&function.name).is_none()||
+   if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!ucellc_parser::is_anonymous_name(&function.name)&&!ucellc_parser::is_default_helper_name(&function.name)&&ucellc_parser::constant_name(&function.name).is_none()||
      function.type_params.iter().any(|name|reserved_linker(name)&&!ucellc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
@@ -1074,10 +1119,9 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
     ucellc_parser::record_lowering::field_helper_name(&type_symbol(owner)?,index)
    }else if preserve_names{function.name.clone()}else{mangle(&module.name,&function.name,entry)?};
    if !symbols.insert(symbol.clone()){return fail("two module declarations map to the same linker symbol");}
-   let public=function.public&&!(module.name==LIST_MODULE&&
-    matches!(function.name.as_str(),LIST_TAIL_HELPER|list_patterns::SCAN_HELPER|list_patterns::SKIP_HELPER|list_patterns::BUILD_HELPER));
+   let public=public_function(&module.name,function);
    let defaults=(0..function.params.len()).map(|i|declared_functions.contains(ucellc_parser::call_lowering::default_helper_name(&function.name,i).as_str())).collect();
-   function_table.insert(function.name.clone(),Export{symbol,public:public&&!ucellc_parser::is_default_helper_name(&function.name),arity:function.params.len(),parameters:function.params.iter().map(|p|p.name.clone()).collect(),defaults});
+   function_table.insert(function.name.clone(),Export{symbol,public,arity:function.params.len(),parameters:function.params.iter().map(|p|p.name.clone()).collect(),defaults});
   }
   functions.insert(module.name.clone(),function_table);types.insert(module.name.clone(),type_table);
  }

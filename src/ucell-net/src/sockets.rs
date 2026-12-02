@@ -97,6 +97,7 @@ enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usi
 enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
 enum Progress{Complete(Value),Blocked,More}
+pub struct SocketInfo {pub descriptor:u64,pub protocol:&'static str,pub kind:&'static str,pub local:Option<SocketAddr>,pub peer:Option<SocketAddr>,pub reads:usize,pub writing:bool,pub buffered:usize,pub handshake:bool}
 enum Socket{Listener(TcpListener),Stream(TcpStream),Tls(Box<TlsStream<TcpStream>>)}
 /// Shared count of live TCP, TLS and application-protocol handles in a VM.
 #[derive(Clone)]
@@ -163,6 +164,17 @@ impl Reactor{
  }
  fn done(&mut self,id:u64,result:io::Result<Value>){self.active_reads.remove(&id);self.ids.remove(&id);self.completed.push(Completion{id,result});}
  fn queue(&mut self,handle:u64){if self.resources.contains_key(&handle)&&self.queued.insert(handle){self.dirty.push_back(handle);}}
+ /// Read one live socket on its owning I/O thread.
+ pub fn observer_socket(&self,id:u64)->Option<SocketInfo>{
+  let r=self.resources.get(&id)?;
+  let (protocol,kind)=match &r.socket{Socket::Listener(_) =>(if r.tls.is_some(){"TLS"}else{"TCP"},"listener"),Socket::Stream(_)=>("TCP","stream"),Socket::Tls(_)=>("TLS","stream")};
+  #[cfg(windows)]
+  fn descriptor(s:&impl std::os::windows::io::AsRawSocket)->u64{s.as_raw_socket() as u64}
+  #[cfg(unix)]
+  fn descriptor(s:&impl std::os::fd::AsRawFd)->u64{s.as_raw_fd() as u64}
+  let descriptor=match &r.socket{Socket::Listener(s)=>descriptor(s),Socket::Stream(s)=>descriptor(s),Socket::Tls(s)=>descriptor(s.transport())};
+  Some(SocketInfo{descriptor,protocol,kind,local:self.address(id,false).ok(),peer:self.address(id,true).ok(),reads:r.accepts.len()+usize::from(r.read.is_some()),writing:r.write.is_some(),buffered:r.buffer.len(),handshake:r.handshake.is_some()})
+ }
  fn address(&self,handle:u64,peer:bool)->io::Result<SocketAddr>{
   match &self.resources.get(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?.socket{
    Socket::Listener(socket)if !peer=>socket.local_addr(),

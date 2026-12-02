@@ -10,6 +10,38 @@ pub(super) fn record_fields(fields: &[Reg], mut read: impl FnMut(Reg) -> Result<
     fields.iter().map(|r| read(*r)).collect()
 }
 
+impl Machine {
+    // Extracting a nested sum preserves the outer register. On a repeated
+    // projection, reuse the destination box and clone just its child. Charge
+    // the cloned child: cloning a Vec or String can discard spare capacity.
+    fn extract_payload(&mut self, dest: Reg, source: Reg, variant: SumVariant) -> Result<(), Fault> {
+        let (matches, payload) = self.variant(source, variant)?;
+        if !matches { return Err(Fault::WrongVariant); }
+        let payload = payload.ok_or(Fault::WrongVariant)?;
+        if let Some((tag, Some(child))) = Self::sum_parts(payload) {
+            let old = self.registers.get(dest.0).and_then(Option::as_ref).and_then(Self::sum_parts);
+            if old.is_some_and(|(old_tag, old_child)| old_tag == tag && old_child.is_some()) {
+                self.kind(dest)?.validate_built_value(payload).map_err(|e| Fault::InvalidValue(e.0))?;
+                let child = child.clone();
+                if let Some(memory) = &mut self.memory {
+                    let bytes = crate::eval::logical_value_bytes(&child)?.checked_add(std::mem::size_of::<Value>())
+                        .ok_or(Fault::MemoryExceeded)?;
+                    memory.replace_cost(dest, bytes, self.calls.as_ref().map_or(0, |calls| calls.bytes()))?;
+                    if let Some(cache) = &mut memory.views { cache.invalidate(dest); }
+                }
+                let target = match self.registers[dest.0].as_mut() {
+                    Some(Value::Some(v) | Value::Ok(v) | Value::Err(v) | Value::Variant { payload: Some(v), .. }) => v,
+                    _ => unreachable!("destination sum was checked before the projection"),
+                };
+                **target = child;
+                return Ok(());
+            }
+        }
+        let value = payload.clone();
+        self.write_built(dest, value)
+    }
+}
+
 macro_rules! primitives {
  ($machine:ident,$moved:ident; $( $kind:ident { $($field:ident),* } => $operation:expr, )*) => {
   impl Machine {
@@ -324,12 +356,7 @@ primitives!(machine,moved;
     let (matches,_)=machine.variant(*source,*variant)?;
     machine.write(*dest,Value::Bool(matches))
    },
- Extract{dest,source,variant} => {
-    let (matches,payload)=machine.variant(*source,*variant)?;
-    if !matches{return Err(Fault::WrongVariant);}
-    let payload=payload.cloned().ok_or(Fault::WrongVariant)?;
-    machine.write_built(*dest,payload)
-   },
+ Extract{dest,source,variant} => machine.extract_payload(*dest,*source,*variant),
  Equal{dest,left,right} => {
     let left=machine.read_ref(*left)?;let right=machine.read_ref(*right)?;
     let equal=match (left,right){

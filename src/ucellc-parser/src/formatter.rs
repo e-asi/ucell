@@ -91,6 +91,13 @@ mod tests{
         assert!(output.contains("record.field"));
     }
     #[test]
+    fn packed_words_reparse_after_formatting(){
+        let source="fn pack(n:i64)->Binary { return  <<(n+1):64/little-signed>>; }";
+        let formatted=format_source(source).unwrap();
+        assert_eq!(crate::parse(source).unwrap().items,crate::parse(&formatted).unwrap().items);
+        assert!(formatted.contains("<<") && formatted.contains(":64/little-signed>>"));
+    }
+    #[test]
     fn invalid_source_is_not_rewritten(){
         assert!(format_source("f() -> \"unterminated.").is_err());
     }

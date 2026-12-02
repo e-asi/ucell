@@ -702,6 +702,12 @@ impl BinaryPattern {
                             if bname != "_" {
                                 let val = if spec.signed {
                                     decode_signed(&name, cur_pos, bits, spec.little)
+                                } else if bits == 64 && segs.len() == 1 {
+                                    // The pattern guard already proved the entire binary is eight bytes.
+                                    call("std::binary::unpack_u64", vec![
+                                        call("clone", vec![Expr::Variable(name.clone())]),
+                                        Expr::Boolean(spec.little),
+                                    ])
                                 } else {
                                     decode_unsigned(&name, cur_pos, byte_count, spec.little)
                                 };

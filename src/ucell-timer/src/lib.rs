@@ -1,8 +1,11 @@
 //! Dedicated bounded timer service with cancellation and ordered deadlines.
 //! Timer callbacks must be nonblocking; delivery is at-most-once (not durable).
+pub mod clock;
+use clock::DeadlineParker;
 use std::collections::{BTreeMap,HashMap};
-use std::sync::atomic::{AtomicU64,Ordering};
-use std::sync::{Arc,Condvar,Mutex,MutexGuard};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc,Mutex,MutexGuard};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
 use std::panic::{catch_unwind,AssertUnwindSafe};
@@ -21,10 +24,19 @@ fn discard_untrusted<T>(value:T){
 struct State{
  entries:BTreeMap<(Instant,u64),Action>,
  index:HashMap<u64,Instant>,
- stopping:bool,
+ next:u64,stopping:bool,
+}
+impl State {
+ fn trim_index(&mut self) {
+  if self.index.len() <= 1024 && self.index.capacity() >= 65_536 {
+   self.index.shrink_to_fit();
+  } else if self.index.is_empty() && self.index.capacity() >= 4096 {
+   self.index=HashMap::new();
+  }
+ }
 }
 struct Shared{
- state:Mutex<State>,wake:Condvar,next:AtomicU64,capacity:usize,
+ state:Mutex<State>,wake:DeadlineParker,capacity:usize,
 }
 pub struct TimerService{shared:Arc<Shared>,worker:Option<JoinHandle<()>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -34,8 +46,8 @@ pub enum TimerError{Full,Shutdown,DeadlineOverflow,IdExhausted,InvalidPinReason}
 impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
-   state:Mutex::new(State{entries:BTreeMap::new(),index:HashMap::new(),stopping:false}),
-   wake:Condvar::new(),next:AtomicU64::new(1),capacity,
+   state:Mutex::new(State{entries:BTreeMap::new(),index:HashMap::new(),next:1,stopping:false}),
+   wake:DeadlineParker::default(),capacity,
   });
   let context=Arc::clone(&shared);
   let worker=thread::spawn(move||worker_loop(context));
@@ -53,15 +65,16 @@ impl TimerService{
    else if state.entries.len()>=self.shared.capacity{Err(TimerError::Full)}
    else{
     // IDs never wrap, preserving stale TimerId cancellation safety.
-    match self.shared.next.try_update(
-     Ordering::Relaxed,Ordering::Relaxed,|current|current.checked_add(1)
-    ){
-     Err(_)=>Err(TimerError::IdExhausted),
-     Ok(id)=>{
+    match state.next.checked_add(1) {
+     None=>Err(TimerError::IdExhausted),
+     Some(next)=>{
+      let id=state.next;
+      state.next=next;
       let key=(deadline,id);
+      let earlier=state.entries.first_key_value().is_none_or(|(first,_)|deadline<first.0);
       state.index.insert(id,deadline);
       state.entries.insert(key,task.take().expect("task owned by admission"));
-      self.shared.wake.notify_one();
+      if earlier { self.shared.wake.notify(); }
       Ok(TimerId(id))
      }
     }
@@ -76,7 +89,8 @@ impl TimerService{
   let mut state=lock(&self.shared.state);
   let Some(deadline)=state.index.remove(&id.0) else{return false;};
   let cancelled=state.entries.remove(&(deadline,id.0));
-  self.shared.wake.notify_one();
+  // The old wake is safe: new earlier insertions still signal the worker.
+  state.trim_index();
   drop(state);
   // A cancelled timer's captured native callback/drop glue must NEVER
   // run under the timer service's mutex: it may re-enter scheduling.
@@ -123,8 +137,8 @@ impl TimerService{
   let pending={
    let mut state=lock(&self.shared.state);
    state.stopping=true;
-   state.index.clear();
-   self.shared.wake.notify_all();
+   state.index=HashMap::new();
+   self.shared.wake.notify();
    // Take all callback captures out of the lock. They may own native
    // CodeImage pins and their destructors can re-enter TimerService.
    std::mem::take(&mut state.entries)
@@ -148,23 +162,17 @@ fn worker_loop(shared:Arc<Shared>){
  loop{
   let action={
    let mut state=lock(&shared.state);
-   loop{
-    if state.stopping{return;}
-    let next=state.entries.keys().next().copied();
-    match next{
-     Some(key) if key.0<=Instant::now()=>{
-      state.index.remove(&key.1);
-      break state.entries.remove(&key);
-     },
-     Some(key)=>{
-      let delay=key.0.saturating_duration_since(Instant::now());
-      state=shared.wake.wait_timeout(state,delay)
-       .unwrap_or_else(|poisoned|poisoned.into_inner()).0;
-     }
-     None=>{
-      state=shared.wake.wait(state).unwrap_or_else(|poisoned|poisoned.into_inner());
-     }
-    }
+   if state.stopping { return; }
+   let next=state.entries.first_key_value().map(|(key,_)|*key);
+   if next.is_some_and(|(at,_)|at<=Instant::now()) {
+    let ((_,id),action)=state.entries.pop_first().unwrap();
+    state.index.remove(&id);
+    state.trim_index();
+    Some(action)
+   } else {
+    drop(state);
+    shared.wake.wait_until(next.map(|(at,_)|at));
+    None
    }
   };
   if let Some(action)=action{
@@ -179,6 +187,38 @@ fn worker_loop(shared:Arc<Shared>){
 mod tests{
  use super::*;
  use std::sync::mpsc;
+ #[test]
+ fn earlier_callback_interrupts_long_sleep_and_cancel_has_one_winner() {
+  let mut service=TimerService::start(1025);
+  let far=service.schedule(Duration::from_secs(3600),||panic!("cancelled long timer ran")).unwrap();
+  let (tx,rx)=mpsc::channel();
+  let due=Instant::now()+Duration::from_millis(40);
+  let handles:Vec<_>=(0..1024).map(|id|{
+   let tx=tx.clone();
+   service.schedule(due.saturating_duration_since(Instant::now()),move||{
+    tx.send((id,Instant::now())).unwrap();
+   }).unwrap()
+  }).collect();
+  drop(tx);
+  let cancelled:Vec<_>=std::thread::scope(|scope|{
+   let producers:Vec<_>=handles.chunks(128).map(|chunk| {
+    let service=&service;
+    scope.spawn(move||chunk.iter().enumerate().map(|(i,id)| i%2==0 && service.cancel(*id)).collect::<Vec<_>>())
+   }).collect();
+   producers.into_iter().flat_map(|p|p.join().unwrap()).collect()
+  });
+  let mut seen=[false;1024];
+  for _ in 0..cancelled.iter().filter(|&&cancelled|!cancelled).count() {
+   let (id,observed)=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+   assert!(observed>=due);
+   assert!(!cancelled[id]&&!seen[id]);
+   seen[id]=true;
+  }
+  assert!(service.cancel(far));
+  service.shutdown();
+  assert!(rx.try_recv().is_err());
+ }
+
  struct ReenterOnDrop{
   state:Arc<Shared>,
  }

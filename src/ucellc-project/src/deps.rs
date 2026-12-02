@@ -44,6 +44,11 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
     let mut names = Vec::new();
 
     while let Some((name, spec, owner_root)) = queue.pop_front() {
+        let spec = match spec {
+            DepSpec::Path(ref path) => DepSpec::Path(owner_root.join(path).canonicalize()
+                .map_err(|e| format!("local dependency `{name}` not found at {}: {e}", owner_root.join(path).display()))?),
+            other => other,
+        };
         if let Some(prev) = resolved_specs.get(&name) {
             if prev != &spec {
                 return Err(format!(

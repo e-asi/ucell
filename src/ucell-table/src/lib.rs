@@ -149,7 +149,12 @@ impl<K:Hash+Eq,V> ShardedTable<K,V>{
   let mut map=write(&self.shards[self.shard(key)].0);
   // Remove the owned key WITHOUT destructing it under the shard lock.
   let entry=map.remove_entry(key);
-  if entry.is_some(){self.size.fetch_sub(1,Ordering::AcqRel);}
+  if entry.is_some(){
+   self.size.fetch_sub(1,Ordering::AcqRel);
+   if map.is_empty() && map.capacity() >= 8192 {
+    *map=HashMap::with_hasher(self.shard_hash);
+   }
+  }
   drop(map);
   entry.map(|(owned,value)|{
    drop(owned);

@@ -44,7 +44,7 @@ try {
             $records = @($text -split '\r?\n' | Where-Object { $_.Length -gt 0 } | ConvertFrom-Json)
             foreach ($record in $records) {
                 if ($record.PSObject.Properties['ok']) {
-                    Assert-Equal $record.ok $true 'Execution succeeded'
+                    if (!$record.ok) { throw "Execution failed for $Arguments, request $($record.requestId): $($record.diagnostics | ConvertTo-Json -Compress)" }
                     $expectedCheckOnly = ($Arguments -contains '--check') -or ($CheckOnlyRequests -contains $record.requestId)
                     Assert-Equal $record.checkedOnly $expectedCheckOnly 'Execution mode'
                 }
@@ -209,8 +209,8 @@ add(n: i64): i64 ->
     result = n + 1,
     result.
 add(41).
-20 |>.
-    add() |>.
+20 |>
+    add() |>
     add().
 twice: Fn<i64, i64> = fn (n) ->
     n * 2 end.
@@ -240,7 +240,7 @@ quit().
     Assert-Equal $submissions[-2].result.value 'kept!branch' 'Shell state across awaits'
     $records = @(Invoke-Dynamic @('shell', '--json') @'
 const ANSWER: u8 = 40 + 2;
-{number, ready} = {ANSWER, true};
+{number, ready} = {ANSWER, true}.
 {number, ready}.
 quit().
 '@)
@@ -249,9 +249,9 @@ quit().
     Assert-Equal $submissions[-1].result.value[0] '42' 'Shell narrow constant'
     Assert-Equal $submissions[-1].result.value[1] $true 'Shell tuple second member'
     $records = @(Invoke-Dynamic @('shell', '--json') @'
-ready = 42;
+ready = 42.
 {tag, value} = {'ready', ready}.
-tag
+tag.
 {tag, value}.
 case tag of
     'ready' -> value;
@@ -274,7 +274,6 @@ quit().
 -define(a(value),
     {value}
 ).
-.
 -define(show(value), {??value, value}).
 {?a, ?a(42), ?show(20 + 22), ?LINE, ?MODULE, ?FILE}.
 quit().
@@ -300,7 +299,7 @@ quit().
 -else.
     fn inactive( {
 -endif.
-?RESULT
+?RESULT.
 -ifdef(DEBUG).
     -define(ABORTED, 0).
 abort()
@@ -339,7 +338,7 @@ quit().
     $records = @(Invoke-Dynamic @('shell', '--json') @'
 3.14.
 x: f32 = 1.25.
-x *= 2.0;
+x *= 2.0.
 {1.0 + x, x >= 2.5}.
 1.0 / 0.0.
 quit().
@@ -473,7 +472,7 @@ items: List<i64> = [1, 2, 3].
 items.
 [0 | clone(items)].
 nested: List<List<i64>> = [[1, 2], [], [3]].
-nested
+nested.
 {clone(items), clone(nested)}.
 names: List<String> = ["line\n", "text"].
 names.
@@ -596,8 +595,8 @@ quit().
     $assignmentSession = @'
 n: u64 =
 40.
-n = n + 2
-{n, extra}: {u64, bool} = {n, true}
+n = n + 2.
+{n, extra}: {u64, bool} = {n, true}.
 {n, extra}.
 quit().
 '@
@@ -612,7 +611,7 @@ case "你好" of "ready" -> 0; "你好" -> 42; _ -> 0 end.
 c'λ' = c'λ'.
 case c'你' of c'你' -> 42; _ -> 0 end.
 <<head,
-  rest/binary>> = <<42, 0, 255>>
+  rest/binary>> = <<42, 0, 255>>.
 {head, rest[1], len(rest)}.
 quit().
 '@
@@ -639,7 +638,7 @@ quit().
     $typeAliasSession = @'
 type Id = u64;.
 type Items<T> =
-    Vec<T>.
+    Vec<T>;.
 const ANSWER: Id = 42;.
 first<T>(items: Items<T>): T -> items[0].
 ids: Items<Id> = vec_new().
@@ -729,7 +728,7 @@ xs: [i64; 2] = [20, 22].
 vector: Vec<i64> = vec_from(xs).
 case clone(vector) of [] -> 0; [a, b] -> a + b; [a | _] -> a end.
 [] = rest[1..].
-[ignored | suffix] = clone(vector)
+[ignored | suffix] = clone(vector).
 {head, last, suffix[0]}.
 quit().
 '@

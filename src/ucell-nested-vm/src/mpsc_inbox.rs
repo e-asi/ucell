@@ -3,7 +3,7 @@
 //! Allocation and first-use initialization are not formally wait-free.
 //! The scheduler's consumer never spins on an incomplete producer publication.
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -75,7 +75,7 @@ fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
     };
     unsafe {
         ptr.write(DataNode {
-            header: NodeHeader { next: AtomicPtr::new(ptr::null_mut()) },
+            header: NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) },
             value: Some(value),
         });
     }
@@ -113,7 +113,14 @@ pub(crate) enum PushError { Full, Closed }
 #[repr(align(64))]
 struct CachePadded<T>(T);
 #[repr(C)]
-pub(crate) struct NodeHeader { next: AtomicPtr<NodeHeader> }
+struct NodeHeader {
+    next: AtomicPtr<NodeHeader>,
+    // Only the exclusive consumer accesses this field after head publication.
+    boundary: Cell<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DrainBoundary(u64);
 #[repr(C)]
 struct DataNode<T> { header: NodeHeader, value: Option<T> }
 
@@ -121,6 +128,8 @@ pub(crate) struct MpscInbox<T> {
     head: CachePadded<AtomicPtr<NodeHeader>>,
     tail: UnsafeCell<*mut NodeHeader>,
     tail_is_stub: UnsafeCell<bool>,
+    issued_boundary: Cell<u64>,
+    consumed_boundary: Cell<u64>,
     initialized: OnceLock<()>,
     len: AtomicUsize,
     capacity: usize,
@@ -137,6 +146,8 @@ impl<T> MpscInbox<T> {
             head: CachePadded(AtomicPtr::new(ptr::null_mut())),
             tail: UnsafeCell::new(ptr::null_mut()),
             tail_is_stub: UnsafeCell::new(true),
+            issued_boundary: Cell::new(0),
+            consumed_boundary: Cell::new(0),
             initialized: OnceLock::new(),
             len: AtomicUsize::new(0),
             capacity,
@@ -150,6 +161,7 @@ impl<T> MpscInbox<T> {
         self.initialized.get_or_init(|| {
             let stub = Box::into_raw(Box::new(NodeHeader {
                 next: AtomicPtr::new(ptr::null_mut()),
+                boundary: Cell::new(0),
             }));
             // No consumer reads tail before observing the once-cell fence.
             // No producer exchanges head until initialization completes.
@@ -201,6 +213,8 @@ impl<T> MpscInbox<T> {
         let next = unsafe { (*tail).next.load(Ordering::Acquire) };
         if next.is_null() { return None; }
         unsafe {
+            let marker = (*next).boundary.get();
+            if marker != 0 { self.consumed_boundary.set(marker); }
             let was_stub = *self.tail_is_stub.get();
             *self.tail.get() = next;
             *self.tail_is_stub.get() = false;
@@ -224,28 +238,42 @@ impl<T> MpscInbox<T> {
         }
     }
 
-    /// Capture the current head pointer as a fixed snapshot boundary.
-    #[inline]
-    pub(crate) fn snapshot_boundary(&self) -> *mut NodeHeader {
-        if self.initialized.get().is_none() { return ptr::null_mut(); }
-        self.head.0.load(Ordering::Acquire)
+    /// Mark the latest published head while holding exclusive consumer access.
+    /// Tokens follow FIFO order and remain valid when another consumer drains
+    /// and recycles that node before the caller reacquires the execution lock.
+    pub(crate) unsafe fn snapshot_boundary(&self) -> DrainBoundary {
+        let head = self.head.0.load(Ordering::Acquire);
+        if head.is_null() || head == unsafe { *self.tail.get() } {
+            return DrainBoundary(self.consumed_boundary.get());
+        }
+        let marker = unsafe { &(*head).boundary };
+        if marker.get() == 0 {
+            let next = self.issued_boundary.get().checked_add(1).expect("drain boundary exhausted");
+            self.issued_boundary.set(next);
+            marker.set(next);
+        }
+        DrainBoundary(marker.get())
     }
 
-    /// Fold up to a previously captured fixed `boundary` without chasing newer producers.
-    pub(crate) unsafe fn try_drain_until(&self, boundary: *mut NodeHeader, mut consume: impl FnMut(T)) -> bool {
-        if boundary.is_null() || self.initialized.get().is_none() { return true; }
-        while unsafe { *self.tail.get() } != boundary {
+    /// The caller holds exclusive consumer access for the duration of this pass.
+    pub(crate) unsafe fn try_drain_until(&self, boundary: DrainBoundary, mut consume: impl FnMut(T)) -> bool {
+        while self.consumed_boundary.get() < boundary.0 {
             let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
             consume(value);
         }
         true
     }
 
-    /// Fold a ready prefix without waiting on an incomplete publisher.
-    /// False preserves the already consumed FIFO prefix for the next retry.
-    pub(crate) unsafe fn try_drain_snapshot(&self, consume: impl FnMut(T)) -> bool {
-        let boundary = self.snapshot_boundary();
-        unsafe { self.try_drain_until(boundary, consume) }
+    /// This snapshot does not survive the current exclusive access. Comparing
+    /// live pointers here needs no persistent marker.
+    pub(crate) unsafe fn try_drain_snapshot(&self, mut consume: impl FnMut(T)) -> bool {
+        let head = self.head.0.load(Ordering::Acquire);
+        if head.is_null() { return true; }
+        while unsafe { *self.tail.get() } != head {
+            let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
+            consume(value);
+        }
+        true
     }
     /// Fold exactly the prefix present at entry, not messages published
     /// later by unrelated producers. Caller holds exclusive consumer access.
@@ -366,6 +394,22 @@ mod tests {
         assert_eq!(values, vec![1, 2, 3]);
         assert!(unsafe { inbox.is_empty_consumer() });
     }
+    #[test]
+    fn snapshot_retry_recognizes_a_boundary_passed_by_another_consumer() {
+        let inbox = MpscInbox::new(0);
+        inbox.push(1).unwrap();
+        let first = unsafe { inbox.snapshot_boundary() };
+        inbox.push(2).unwrap();
+        let second = unsafe { inbox.snapshot_boundary() };
+        // The worker takes the actor lock between admission attempts.
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(1));
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(2));
+        inbox.push(3).unwrap();
+        assert!(unsafe { inbox.try_drain_until(first, |_| panic!("consumed a later message")) });
+        assert!(unsafe { inbox.try_drain_until(second, |_| panic!("consumed a later message")) });
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(3));
+    }
+
     #[test]
     fn vyukov_mpsc_snapshot_does_not_consume_later_appends() {
         let inbox = MpscInbox::<u64>::new(0);

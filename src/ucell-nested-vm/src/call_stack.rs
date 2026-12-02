@@ -358,8 +358,13 @@ impl Machine{
    let prepared=ucellc_mir::heap_codec::prepared(name).map_err(Fault::InvalidValue)?;
    return self.heap_builtin(&prepared,args,destination);
   }
-  let signature=nested::value_intrinsic_signature(name).ok_or_else(||invalid("unknown value intrinsic"))?;
-  self.execute_value_builtin(&signature,args,destination,|values|ucellc_mir::codecs::execute(name,values))
+  use ucellc_parser::value_builtins::{ValueBuiltin,NAMES};
+  let op=ValueBuiltin::from_name(name).ok_or_else(||invalid("unknown value intrinsic"))?;
+  // Builtin ABI shapes are fixed. Materialize each signature once, outside the
+  // per-row binary packing/decoding path. Heap codecs above have dynamic shapes.
+  static SIGNATURES:[OnceLock<Signature>;NAMES.len()]=[const {OnceLock::new()};NAMES.len()];
+  let signature=SIGNATURES[op as usize].get_or_init(||nested::value_intrinsic_signature(name).expect("registered value intrinsic"));
+  self.execute_value_builtin(signature,args,destination,|values|ucellc_mir::codecs::execute_builtin(op,values))
  }
  pub(crate) fn heap_builtin(&mut self,prepared:&ucellc_mir::heap_codec::Prepared,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
   self.execute_value_builtin(prepared.signature(),args,destination,|values|prepared.execute_lazy(values))
@@ -368,9 +373,17 @@ impl Machine{
   execute:impl FnOnce(&[&Value])->Result<Value,String>)->Result<(),Fault>{
   let destination=destination.ok_or_else(||invalid("value intrinsic needs a result"))?;
   if signature.result.as_ref()!=self.function.kinds.get(destination.0)||args.len()!=signature.parameters.len(){return Err(invalid("value intrinsic signature mismatch"));}
-  let values=args.iter().map(|reg|self.read_ref(*reg)).collect::<Result<Vec<_>,_>>()?;
+  let mut inline=[&Value::None;6];
+  let overflow;
+  let values:&[&Value]=if let Some(slots)=inline.get_mut(..args.len()){
+   for (slot,reg) in slots.iter_mut().zip(args){*slot=self.read_ref(*reg)?;}
+   slots
+  }else{
+   overflow=args.iter().map(|reg|self.read_ref(*reg)).collect::<Result<Vec<_>,_>>()?;
+   &overflow
+  };
   for(value,shape)in values.iter().zip(&signature.parameters){shape.validate_value(value).map_err(|error|invalid(error.0))?;}
-  let value=execute(&values).map_err(Fault::InvalidValue)?;
+  let value=execute(values).map_err(Fault::InvalidValue)?;
   self.write(destination,value)?;self.cursor.next_op+=1;Ok(())
  }
  pub(crate) fn return_ordinary(&mut self,value:Option<Value>)->Result<Option<Completed>,Fault>{

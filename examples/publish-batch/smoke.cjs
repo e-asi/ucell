@@ -27,7 +27,8 @@ async function main(){
  await run('check-batch',['publish','apply',path.join(work,'batch2.conf'),'--check'],0,noCookie);
  write('bad.conf',batchText(2)+'\nunknown_option=bad');await run('reject-unknown-config',['publish','apply',path.join(work,'bad.conf'),'--check'],1,noCookie);
  const discovery=start('registry',registry,['--listen',address]);await waitFor(discovery,'listening on');
- const servers=['beta','gamma'].map(name=>start('server-'+name,binary,['publish','serve',path.join(work,name+'.conf')]));
+ const nodeEnv=name=>({...process.env,UCELL_PUBLISH_FIXTURE_COOKIE:'publish-fixture-cookie-only-2026',UCELL_PUBLISH_STATE_DIR:path.join(work,name+'-state')});
+ const servers=['beta','gamma'].map(name=>start('server-'+name,binary,['publish','serve',path.join(work,name+'.conf')],nodeEnv(name)));
  await Promise.all(servers.map(server=>waitFor(server,'"event":"listening"')));
  const observed=[];
  async function request(name,node,exportName,entry,source,version,expected){
@@ -47,12 +48,18 @@ async function main(){
  await request('v2-beta-ledger','beta','ledger','ledger','Add(1)',2,204);
  await request('v2-gamma','gamma','counter.1','counter','Add(1)',2,108);
  fs.copyFileSync(path.join(work,'v3.arb'),path.join(work,'candidate.arb'));
+ for(const name of ['beta','gamma']){
+  const config=fs.readFileSync(path.join(work,name+'.conf'),'utf8');
+  write(name+'-restart.conf',config.replace('bundle=v1.arb','bundle=v2.arb'));
+  await run('restart-check-'+name,['publish','serve',path.join(work,name+'-restart.conf'),'--check'],0,nodeEnv(name));
+  await run('reject-old-installed-'+name,['publish','serve',path.join(work,name+'.conf'),'--check'],1,nodeEnv(name));
+ }
  const second=await run('apply-v3',['publish','apply',path.join(work,'batch3.conf')]);assert(second.some(line=>line.event==='published'));
  await request('v3-beta-first','beta','counter.1','counter','Add(1)',3,1107);
  await request('v3-beta-ledger','beta','ledger','ledger','Add(1)',3,2205);
  const stale=await run('reject-stale-release',['publish','apply',path.join(work,'batch2.conf')],1);assert(stale.some(line=>line.phase==='Aborted'));
  await request('preserved-after-rejection','beta','counter.1','counter','Total()',3,1107);
- const summary={applicationProcesses:2,entriesPerNode:2,instancesPerNode:3,successiveReleases:2,checksWithoutCredentials:3,unknownConfigRejected:true,wrongScopeNeverCommitted:true,reachableParticipantResumed:true,staleReleaseRejected:true,oldStatePreserved:true,cliChecks:serial,observed,benchmarks:false,fullTests:false};
+ const summary={applicationProcesses:2,entriesPerNode:2,instancesPerNode:3,successiveReleases:2,persistedRestartChecks:2,checksWithoutCredentials:3,unknownConfigRejected:true,wrongScopeNeverCommitted:true,reachableParticipantResumed:true,staleReleaseRejected:true,oldStatePreserved:true,cliChecks:serial,observed,benchmarks:false,fullTests:false};
  fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));
 }
 main().catch(error=>{console.error(error.stack);process.exitCode=1;}).finally(async()=>{for(const item of children)if(!item.done)item.child.kill();await Promise.allSettled(children.map(item=>item.exit));});

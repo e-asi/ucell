@@ -7,7 +7,7 @@ mod http3;
 mod http_fields;
 mod ws;
 
-type Resources = Arc<Mutex<HashMap<u64, Entry>>>;
+type Resources = Arc<Mutex<BTreeMap<u64, Entry>>>;
 /// Close the selected handles and their accepted request streams. Accepted
 /// connections have their own lifetime independent of the listener.
 fn retire_entries(table: &Resources, predicate: impl Fn(u64, &Entry) -> bool) {
@@ -159,6 +159,11 @@ impl Driver {
             slots,
             pending: vec![],
         }
+    }
+    pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
+        use std::ops::Bound::{Excluded,Unbounded};
+        Some(self.table.try_lock().ok()?.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,e)|
+            ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}).collect())
     }
     pub(super) fn len(&self) -> usize {
         lock(&self.table).len()

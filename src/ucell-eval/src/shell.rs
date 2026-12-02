@@ -23,12 +23,13 @@ pub struct Config {
     pub request_timeout: Duration,
     /// Validate a transcript with symbolic bindings; never execute its MIR.
     pub check_only: bool,
-    /// Offline module source root, read only by explicit load/reload calls.
+    /// Primary module source root for automatic discovery and explicit loading.
     pub module_root: PathBuf,
+    pub code_path: ucellc_project::code_path::CodePath,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, module_root: ".".into() }
+        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into() }
     }
 }
 struct Binding { parameter: Parameter, shape: ValueShape }
@@ -47,6 +48,7 @@ impl StoredDefinition {
     }
 }
 pub struct Session {
+    code_names: std::sync::Arc<std::sync::RwLock<std::sync::Arc<[String]>>>,
     config: Config,
     bindings: Vec<Binding>,
     values: Vec<Value>,
@@ -218,12 +220,12 @@ enum SessionProgram {
 }
 impl SessionProgram {
     fn run(self, parameters: Vec<Value>, options: Options,backend:Option<&mut ucell_nested_vm::shared_session::Backend>,
-        runtime: &mut Option<actors::Runtime>) -> Result<ucell_nested_vm::eval::SessionOutcome> {
+        runtime: &mut Option<actors::Runtime>,attach:impl FnOnce(&ucell_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<ucell_nested_vm::eval::SessionOutcome> {
         Ok(match self {
             Self::Synchronous(program) => program.run(&parameters, options),
             Self::Asynchronous(program) => program.run_with_effects(&parameters, options,backend.map(|b|b as &mut dyn ucell_nested_vm::async_session::Effects)),
             Self::Managed { prepared, packed, has_output } => {
-                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options)?;
+                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options,attach)?;
                 let mut bindings = Vec::new();
                 if packed && outcome.error.is_none() {
                     let Some(Value::Record(values)) = outcome.reply.take() else {
@@ -288,7 +290,7 @@ impl Session {
         if config.options.fuel == 0 || config.options.max_depth == 0 || config.options.max_memory_bytes == 0 || config.options.max_output_bytes == 0 {
             return error("E_ARGUMENTS", "Shell budgets must be positive");
         }
-        Ok(Self { config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })
+        Ok(Self { code_names:Default::default(), config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })
     }
     pub fn check_only(&self) -> bool { self.config.check_only }
     pub(crate) fn conditional_tokens<'a>(&self, tokens: &'a [ucellc_lexer::Token]) -> std::result::Result<Cow<'a, [ucellc_lexer::Token]>, ucellc_parser::ConditionalError> {
@@ -345,7 +347,7 @@ impl Session {
             _ => shape.clone(),
         }
     }
-    pub fn reset(&mut self) { self.actor_runtime=None;self.reply_selectors.clear();self.shared_backend=None;self.shared=Default::default();self.bindings.clear(); self.values.clear(); self.definitions.clear(); self.macros = MacroDefinitions::default(); self.stored_bytes = 0; self.modules = None; self.callables=Default::default(); }
+    pub fn reset(&mut self) { self.actor_runtime=None;self.code_names=Default::default();self.reply_selectors.clear();self.shared_backend=None;self.shared=Default::default();self.bindings.clear(); self.values.clear(); self.definitions.clear(); self.macros = MacroDefinitions::default(); self.stored_bytes = 0; self.modules = None; self.callables=Default::default(); }
     pub fn shared_stats(&self)->ucell_nested_vm::shared_session::ResourceStats{self.shared_backend.as_ref().map(|b|b.stats()).unwrap_or_default()}
     fn collect_shared(&mut self)->Result<()>{
         if let Some(runtime)=self.actor_runtime.as_mut(){runtime.publish_bindings(self.bindings.iter().zip(&self.values).map(|(b,v)|(&b.shape,v)));}
@@ -366,21 +368,21 @@ impl Session {
     pub fn load_module(&mut self, module: &str) -> Result<Execution> {
         let mut imports = self.module_imports().to_vec();
         if !imports.iter().any(|name| name == module) { imports.push(module.into()); }
-        self.replace_modules(&imports)
+        self.replace_modules(&imports, false)
     }
     pub fn reload_modules(&mut self) -> Result<Execution> {
         let imports = self.module_imports().to_vec();
         if imports.is_empty() { return error("E_SHELL_MODULES", "no modules loaded; use load(\"app.math\") first"); }
-        self.replace_modules(&imports)
+        self.replace_modules(&imports, false)
     }
-    fn replace_modules(&mut self, imports: &[String]) -> Result<Execution> {
+    fn replace_modules(&mut self, imports: &[String], extend:bool) -> Result<Execution> {
         // Once a load succeeds, subsequent reloads use that canonical root.
         let root = self.modules.as_ref().map_or(self.config.module_root.as_path(), |modules| modules.root());
-        let candidate = ucellc_project::shell::Snapshot::load(root, imports, &|source| {
+        let candidate = ucellc_project::shell::Snapshot::load_on_path(root, &self.config.code_path, imports, &|source| {
             crate::source_tokens(source).and_then(|tokens| shell_tokens(source, &tokens, &MacroDefinitions::default()).map(|_| ()))
                 .map_err(|diagnostics| diagnostics.into_iter()
                 .map(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message)).collect::<Vec<_>>().join("\n"))
-        }).map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
+        }, if extend{self.modules.as_ref()}else{None}).map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
         let mut program = self.program();
         program.items.push(Item::Function(entry(self.bindings.iter().map(|b|b.parameter.clone()).collect(), Vec::new())));
         self.restore_parameters(&mut program);
@@ -388,6 +390,7 @@ impl Session {
             .map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
         let prepared=self.prepare_candidate(program)?;let bindings=self.validate_bindings(&prepared.program)?;let values=self.remap_values(&bindings);
         self.verify_candidate(&prepared)?;self.shared=prepared.shared;self.publish_callables(prepared.registry,bindings,values);
+        *self.code_names.write().unwrap_or_else(|e|e.into_inner())=candidate.modules().into_iter().map(str::to_owned).collect();
         self.modules = Some(candidate);
         Ok(Execution { outcome: crate::asynchronous::empty_outcome(), result_type: None, checked_only: true })
     }
@@ -446,7 +449,7 @@ impl Session {
         }
         ucellc_async_mir::shared::validate_source(&program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
         let mut prepared=ucellc_async_mir::callables::prepare_registered(&program,&self.callables).map_err(|e|vec![Diagnostic::new("type","E_SHELL_CALLABLE",e.0)])?;
-        let managed = has_actors || ucellc_actor::local_actor::uses_select_tasks(&prepared.program);
+        let managed = has_actors || ucellc_actor::local_actor::uses_select_tasks(&prepared.program)||ucellc_actor::local_actor::uses_host_driver(&prepared.program);
         if managed || ucellc_async_mir::shared::needed(&prepared.program){
             let (mut program,mut shared)=ucellc_async_mir::shared::expand_registered(&prepared.program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
             if let Some(runtime)=&self.actor_runtime{runtime.align_member_ids(&mut program);}
@@ -556,6 +559,21 @@ impl Session {
         }).collect();
         let (parsed, macros, mut selectors) = parse(&selected, source, declarations, (&constants, &aliases), &self.macros, parameters, &self.reply_selectors)?;
         let source = selected.as_ref();
+        let mut imports=self.module_imports().to_vec();
+        let old_count=imports.len();
+        let candidates=ucellc_project::code_path::referenced(&parsed);
+        if !candidates.is_empty(){
+            let dirs=self.config.code_path.directories(Some(&self.config.module_root)).map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
+            for candidate in candidates {
+                let module=ucellc_project::code_path::canonical(&candidate);
+                if imports.iter().any(|name|name==module){continue;}
+                if ucellc_project::code_path::bundled(module)||ucellc_project::code_path::which(&dirs,module)
+                    .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?.is_some(){
+                    imports.push(module.to_owned());
+                }
+            }
+        }
+        if imports.len()!=old_count{self.replace_modules(&imports,true)?;}
         if declarations { return self.define(source, parsed, macros).map(|execution| (execution, None)); }
         let mut function=None;let mut pending_lambdas=BTreeMap::new();
         for item in parsed.items{match item{
@@ -681,7 +699,11 @@ impl Session {
         self.shared=prepared.shared;
         let resource_bytes=if asynchronous{0}else{self.shared_stats().retained_bytes};
         options.max_memory_bytes=options.max_memory_bytes.saturating_sub(resource_bytes);
-        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime)?;
+        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,|service|{
+            let names=self.code_names.clone();
+            crate::code_server::attach_live(service,&self.config.code_path,Some(self.config.module_root.clone()),
+                move||names.read().unwrap_or_else(|e|e.into_inner()).clone(),None,None)
+        })?;
         let mut outcome = returned.outcome;
         outcome.stats.peak_memory_bytes = outcome.stats.peak_memory_bytes.saturating_add(self.stored_bytes).saturating_add(resource_bytes);
         if outcome.error.is_none() {

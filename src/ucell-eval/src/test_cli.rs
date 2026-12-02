@@ -318,28 +318,15 @@ fn run_suite(args: TestArgs) -> i32 {
 
     // Run independent test files in parallel while preserving deterministic output order.
     let per_file: Vec<(Vec<CaseResult>, usize)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .iter()
-            .map(|file| {
-                let project_modules = project_modules.as_ref();
-                let project_macros = &project_macros;
-                let filter = args.filter.as_deref();
-                let base_options = base_options.clone();
-                let allow_io = args.allow_io;
-                scope.spawn(move || {
-                    run_test_file(
-                        file,
-                        project_modules,
-                        project_macros,
-                        filter,
-                        &base_options,
-                        timeout,
-                        allow_io,
-                    )
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let chunk_size = files.len().div_ceil(workers).max(1);
+        let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| {
+            scope.spawn(|| chunk.iter().map(|file| run_test_file(
+                file, project_modules.as_ref(), &project_macros, args.filter.as_deref(),
+                &base_options, timeout, args.allow_io,
+            )).collect::<Vec<_>>())
+        }).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
 
     let mut results: Vec<CaseResult> = Vec::new();

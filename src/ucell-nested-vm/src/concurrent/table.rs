@@ -48,12 +48,16 @@ pub(super) fn is_write_op(module: &str, op: &str) -> bool {
     }
 }
 
-pub(super) fn create(module: &str, args: &[Value]) -> Result<ManagedTable, String> {
-    let [Value::U64(rows @ 1..=1_048_576), Value::U64(bytes @ 1..=67_108_864)] = args else {
-        return Err("table needs 1..1048576 rows and 1..67108864 bytes".into());
+pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTable, String> {
+    let (rows, bytes) = match (op, args) {
+        ("new_unbounded", []) if matches!(module, "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table") =>
+            (usize::MAX, usize::MAX),
+        ("new", [Value::U64(rows @ 1..), Value::U64(bytes @ 1..)]) => (
+            usize::try_from(*rows).map_err(|_| "row capacity exceeds native address space")?,
+            usize::try_from(*bytes).map_err(|_| "byte capacity exceeds native address space")?,
+        ),
+        _ => return Err("invalid table constructor or non-positive capacity".into()),
     };
-    let rows = *rows as usize;
-    let bytes = *bytes as usize;
     Ok(match module {
         "table" => ManagedTable::Set(SnapshotTable::new(32.min(rows), rows, bytes)),
         "ordered_set_table" => ManagedTable::OrderedSet(OrderedSetTable::new(rows, bytes)),
@@ -74,11 +78,24 @@ fn bytes(v: &Value, limit: usize) -> Result<&[u8], String> {
     }
 }
 
+// Shared keys can be compared in place. Move a unique allocation so insertion
+// can adopt it without copying even when the key was constructed for this call.
+fn set_key(v: &mut Value) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if matches!(v, Value::Bytes(b) if b.len() <= MAX_KEY && b.is_unique_vec())
+    {
+        let Value::Bytes(b) = std::mem::replace(v, Value::None) else {
+            unreachable!()
+        };
+        return Ok(std::borrow::Cow::Owned(b.into_vec()));
+    }
+    Ok(std::borrow::Cow::Borrowed(bytes(v, MAX_KEY)?))
+}
+
 fn take_bytes(v: &mut Value) -> Box<[u8]> {
-    let Value::Bytes(b) = v else {
+    let Value::Bytes(b) = std::mem::replace(v, Value::None) else {
         unreachable!("validated binary");
     };
-    std::mem::take(b).into_vec().into_boxed_slice()
+    b.into_vec().into_boxed_slice()
 }
 
 fn message(e: Error) -> String {
@@ -94,7 +111,7 @@ fn message(e: Error) -> String {
 
 fn snapshot(row: Option<Row>, versioned: bool) -> Value {
     row.map_or(Value::None, |r| {
-        let value = Value::Bytes(r.bytes.to_vec().into());
+        let value = Value::Bytes(r.bytes.into());
         Value::Some(Box::new(if versioned {
             Value::Record(vec![Value::U64(r.version), value])
         } else {
@@ -107,7 +124,7 @@ fn pair_option(entry: Option<(Box<[u8]>, Row)>) -> Value {
     entry.map_or(Value::None, |(k, r)| {
         Value::Some(Box::new(Value::Record(vec![
             Value::Bytes(k.into_vec().into()),
-            Value::Bytes(r.bytes.to_vec().into()),
+            Value::Bytes(r.bytes.into()),
         ])))
     })
 }
@@ -118,7 +135,7 @@ fn pair_vec(entries: Vec<(Box<[u8]>, Row)>) -> Value {
         .map(|(k, r)| {
             Value::Record(vec![
                 Value::Bytes(k.into_vec().into()),
-                Value::Bytes(r.bytes.to_vec().into()),
+                Value::Bytes(r.bytes.into()),
             ])
         })
         .collect();
@@ -140,8 +157,8 @@ pub(super) fn execute(
             ManagedTable::Set(t) => t.clear_detached(),
             ManagedTable::Bag(t) | ManagedTable::DuplicateBag(t) => t.clear_detached(),
             ManagedTable::Cache(t) => t.clear_detached(),
-            ManagedTable::OrderedSet(t) => (t.clear(), Vec::new()),
-            ManagedTable::ZSet(t) => (t.clear(), Vec::new()),
+            ManagedTable::OrderedSet(t) => t.clear_detached(),
+            ManagedTable::ZSet(t) => t.clear_detached(),
         };
         let pending = if detached.is_empty() {
             None
@@ -160,7 +177,7 @@ pub(super) fn execute(
     Ok((val, None))
 }
 
-fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
+pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Value, String> {
     use Value::{Bool, Vector, I64, U64};
     Ok(match (op, args) {
         ("len", []) => U64(table.len() as u64),
@@ -176,42 +193,30 @@ fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Va
             snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
         }
         ("put" | "put_if_absent", [key, value]) => {
-            bytes(key, MAX_KEY)?;
-            bytes(value, MAX_PAYLOAD)?;
+            let key = set_key(key)?;
+            let value = bytes(value, MAX_PAYLOAD)?;
             let condition = if op == "put" {
                 Condition::Any
             } else {
                 Condition::Absent
             };
-            Bool(
-                table
-                    .put(take_bytes(key), take_bytes(value), condition)
-                    .map_err(message)?,
-            )
+            Bool(table.put_bytes(key, value, condition).map_err(message)?)
         }
         ("compare_exchange", [key, U64(version), value]) => {
-            bytes(key, MAX_KEY)?;
-            bytes(value, MAX_PAYLOAD)?;
+            let key = set_key(key)?;
+            let value = bytes(value, MAX_PAYLOAD)?;
             Bool(
                 table
-                    .put(
-                        take_bytes(key),
-                        take_bytes(value),
-                        Condition::Version(*version),
-                    )
+                    .put_bytes(key, value, Condition::Version(*version))
                     .map_err(message)?,
             )
         }
         ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?, None)),
         ("init_counter", [key, I64(initial)]) => {
-            bytes(key, MAX_KEY)?;
+            let key = set_key(key)?;
             Bool(
                 table
-                    .put(
-                        take_bytes(key),
-                        Box::new(initial.to_be_bytes()),
-                        Condition::Absent,
-                    )
+                    .put_bytes(key, &initial.to_be_bytes(), Condition::Absent)
                     .map_err(message)?,
             )
         }
@@ -253,8 +258,8 @@ fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -> Result<Va
                     .ok_or("batch input exceeds 512 KiB")?;
             }
             let mut count = 0;
-            for (k, v) in keys.iter_mut().zip(values.iter_mut()) {
-                match table.put(take_bytes(k), take_bytes(v), Condition::Any) {
+            for (k, v) in keys.iter_mut().zip(values.iter()) {
+                match table.put_bytes(set_key(k)?, bytes(v, MAX_PAYLOAD)?, Condition::Any) {
                     Ok(_) => count += 1,
                     Err(Error::Full | Error::ByteLimit) => break,
                     Err(e) => return Err(message(e)),

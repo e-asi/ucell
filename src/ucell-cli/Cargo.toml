@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["fast-alloc"]
-fast-alloc = ["dep:ucell-allocator"]
+fast-alloc = ["dep:ucell-allocator", "ucell-eval/fast-alloc"]
 
 [dependencies]
 ucell-allocator = { path = "../ucell-allocator", optional = true }

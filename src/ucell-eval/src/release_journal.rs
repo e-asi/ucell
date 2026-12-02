@@ -27,7 +27,15 @@ fn digest_hex(payload: &str) -> String {
     out
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+pub(super) fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic(path, content, false)
+}
+
+pub(super) fn atomic_write_private(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic(path, content, true)
+}
+
+fn write_atomic(path: &Path, content: &[u8], private: bool) -> Result<(), String> {
     static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("create journal dir: {e}"))?;
@@ -35,12 +43,18 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{nonce}", std::process::id()));
     let write_res = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)
             .map_err(|e| format!("open temp state file: {e}"))?;
-        file.write_all(content.as_bytes())
+        file.write_all(content)
             .map_err(|e| format!("write temp state file: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("sync temp state file: {e}"))?;
@@ -126,7 +140,7 @@ impl CounterStore {
         let floor = persisted.max(configured_floor);
         let store = Self { path, floor };
         if floor > persisted || !store.path.is_file() {
-            store.persist()?;
+            store.persist(floor)?;
         }
         Ok(store)
     }
@@ -152,16 +166,16 @@ impl CounterStore {
         let next = committed_counter
             .checked_add(1)
             .ok_or_else(|| "release counter floor overflow".to_string())?;
-        self.floor = self.floor.max(next);
-        self.persist()?;
+        self.persist(next)?;
+        self.floor = next;
         Ok(self.floor)
     }
 
-    fn persist(&self) -> Result<(), String> {
-        let raw = self.floor.to_string();
+    fn persist(&self, floor: u64) -> Result<(), String> {
+        let raw = floor.to_string();
         let mac = digest_hex(&format!("counter:v1:{raw}"));
         let content = format!("floor={raw}\ndigest={mac}\n");
-        atomic_write(&self.path, &content)
+        atomic_write(&self.path, content.as_bytes())
     }
 }
 
@@ -504,6 +518,19 @@ mod tests {
         writeln!(f, "v1|tx-9|deadbeef|1|Released|999;n1@svc|mac=00000000000000000000000000000000")
             .unwrap();
         assert!(TxJournal::open(&dir).is_err());
+    }
+
+    #[test]
+    fn failed_counter_write_can_be_retried() {
+        let dir = temp_dir("counter-retry");
+        let mut store = CounterStore::load_or_init(&dir, 1).unwrap();
+        let path = store.path.clone();
+        store.path = dir.clone(); // A directory cannot be replaced by a state file.
+        assert!(store.advance_after_commit(7).is_err());
+        assert_eq!(store.floor(), 1);
+        store.path = path;
+        assert_eq!(store.advance_after_commit(7).unwrap(), 8);
+        assert_eq!(CounterStore::load_or_init(&dir, 1).unwrap().floor(), 8);
     }
 
     #[test]

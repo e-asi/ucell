@@ -43,11 +43,16 @@ impl FastBuildHasher {
         Self { seed0, seed1 }
     }
 
-    /// Hash a key once and select a shard index using rotated mid-bits
-    /// uncorrelated with `HashMap`'s low bucket bits and top 7 H2 tag bits.
+    /// Remix the map hash before selecting a shard. A fixed bit slice would
+    /// also select bucket bits once individual shard maps grow large.
     #[inline(always)]
     pub(crate) fn shard_index<Q: Hash + ?Sized>(&self, key: &Q, shards: usize) -> usize {
-        let mixed = self.hash_one(key).rotate_right(17) as usize;
+        self.shard_from_hash(self.hash_one(key), shards)
+    }
+
+    #[inline(always)]
+    pub(crate) fn shard_from_hash(&self, hash: u64, shards: usize) -> usize {
+        let mixed = wymix(hash ^ self.seed1, K1) as usize;
         if shards.is_power_of_two() {
             mixed & (shards - 1)
         } else {
@@ -171,6 +176,17 @@ mod tests {
                 assert_ne!(h1, h2, "tail byte flip did not change hash for len={len}");
             }
         }
+    }
+
+    #[test]
+    fn large_shards_distribute_across_their_own_bucket_groups() {
+        let hasher = FastBuildHasher { seed0: K0, seed1: K1 };
+        let mut groups = [[false; 32]; 32];
+        for key in 0..65_536u64 {
+            let bucket_group = ((hasher.hash_one(key) >> 17) & 31) as usize;
+            groups[hasher.shard_index(&key, 32)][bucket_group] = true;
+        }
+        assert!(groups.iter().all(|group| group.iter().all(|&seen| seen)));
     }
 
     #[test]

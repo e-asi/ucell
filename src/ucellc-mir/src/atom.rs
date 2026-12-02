@@ -75,6 +75,7 @@ struct Forward{
 }
 #[derive(Default)]
 struct Shard{
+    name_bytes:AtomicUsize,
     forward:RwLock<Forward>,
     root:OnceLock<Root>,
 }
@@ -108,13 +109,20 @@ impl Shard{
         owned.try_reserve_exact(name.len()).map_err(|_|AtomError::Allocation)?;
         owned.push_str(name);
         // One global atomic admission per new name, not per Atom access.
-        total.fetch_update(Ordering::AcqRel,Ordering::Acquire,|count|
-            (count<limit).then(||count+1)).map_err(|_|AtomError::Quota)?;
+        let mut count = total.load(Ordering::Acquire);
+        loop {
+            if count >= limit { return Err(AtomError::Quota); }
+            match total.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => count = actual,
+            }
+        }
         let index=(at+1) as u64;
         let raw=((name.len() as u64)<<LEN_SHIFT)|(index<<SHARD_BITS)|shard as u64;
         let id=AtomId(NonZeroU64::new(raw).expect("nonzero atom index"));
         let name:&'static str=Box::leak(owned.into_boxed_str());
         assert!(cell.set(name).is_ok());
+        self.name_bytes.fetch_add(name.len(),Ordering::Relaxed);
         forward.ids.insert(name,id);
         forward.count+=1;
         Ok(id)
@@ -133,6 +141,8 @@ fn table()->&'static Table{
         total:AtomicUsize::new(0),limit:configured_limit(),
     })
 }
+/// UTF-8 payload retained for interned names, excluding index allocations.
+pub fn atom_name_bytes()->usize{table().shards.iter().map(|s|s.name_bytes.load(Ordering::Relaxed)).sum()}
 pub fn atom_count()->usize{table().total.load(Ordering::Acquire)}
 impl AtomId{
     pub fn try_intern(name:&str)->Result<Self,AtomError>{

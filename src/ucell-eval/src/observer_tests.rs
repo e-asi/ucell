@@ -1,0 +1,316 @@
+use super::*;
+use ucell_code_lifetime::CodeImage;
+use ucell_nested_vm::{async_actor::Plan, scheduled_actor::Config};
+use ucell_runtime::Vm;
+fn observer_reply(run: crate::Execution) -> Result<String, String> {
+    use ucellc_mir::sum_layout::Value;
+    assert_eq!(run.outcome.error, None);
+    match run.outcome.reply.unwrap() {
+        Value::Ok(v) => match *v {
+            Value::Text(url) => Ok(url),
+            v => panic!("unexpected URL {v:?}"),
+        },
+        Value::Err(v) => match *v {
+            Value::Text(error) => Err(error),
+            v => panic!("unexpected error {v:?}"),
+        },
+        v => panic!("unexpected Observer reply {v:?}"),
+    }
+}
+fn parts(url: &str) -> (SocketAddr, &str) {
+    let (addr, token) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/#")
+        .unwrap();
+    assert_eq!(token.len(), 48);
+    (addr.parse().unwrap(), token)
+}
+#[test]
+fn shell_start_retries_and_keeps_the_listener_until_vm_shutdown() {
+    let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let call = format!("observer:start({}).", addr.port());
+    let mut shell = crate::shell::Session::new(Default::default()).unwrap();
+    let error = observer_reply(shell.submit(&call).unwrap()).unwrap_err();
+    assert!(error.contains(&addr.to_string()));
+    drop(reserved);
+    let url = observer_reply(shell.submit(&call).unwrap()).unwrap();
+    assert_eq!(parts(&url).0, addr);
+    assert_eq!(observer_reply(shell.submit(&call).unwrap()).unwrap(), url);
+    assert_eq!(
+        observer_reply(shell.submit("observer:start(0).").unwrap()).unwrap(),
+        url
+    );
+    assert!(observer_reply(shell.submit("observer:start(65536).").unwrap()).is_err());
+    let other = if addr.port() == 9001 { 9002 } else { 9001 };
+    let error =
+        observer_reply(shell.submit(&format!("observer:start({other}).")).unwrap()).unwrap_err();
+    assert!(error.contains("already listening"));
+    assert!(std::net::TcpStream::connect(addr).is_ok());
+    drop(shell);
+    assert!(
+        TcpListener::bind(addr).is_ok(),
+        "Shell shutdown must release the port"
+    );
+}
+#[test]
+fn default_start_uses_8080_in_an_expression() {
+    let res =
+        crate::evaluate("observer:start()", crate::Mode::Snippet, Default::default()).unwrap();
+    match observer_reply(res) {
+        Ok(url) => assert_eq!(parts(&url).0, SocketAddr::from(([127, 0, 0, 1], 8080))),
+        // Test hosts can already have a service on the documented default port.
+        Err(error) => {
+            assert!(error.contains("127.0.0.1:8080"));
+            assert!(TcpListener::bind(("127.0.0.1", 8080)).is_err());
+        }
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
+    let configured = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config = crate::resident::Config {
+        runtime: crate::Runtime {
+            observer: Some(configured),
+            io: Some(Default::default()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plan = crate::resident::Plan::compile(
+        r#"actor Probe{
+           on Open()->Result<String,String>{return observer:start(0);}
+           async on Listen()->Result<u64,String>{return await std::net::tcp_listen("127.0.0.1:0");}
+           async on Protocol()->Result<u64,String>{return await std::ws::listen("127.0.0.1:0","","");}
+        }"#,
+        "Probe",
+        config,
+    )
+    .unwrap();
+    let mut session = plan.start().unwrap();
+    let url = observer_reply(session.request("Open()").unwrap()).unwrap();
+    let (addr, token) = parts(&url);
+    assert_eq!(addr, configured);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/stream"))
+        .await
+        .unwrap();
+    ws.send(Message::text(json!({"token":token}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().to_text().unwrap(),
+        r#"{"auth":true}"#
+    );
+    ws.send(Message::text(r#"{"view":"actors"}"#))
+        .await
+        .unwrap();
+    let page = ws.next().await.unwrap().unwrap();
+    let page: Json = serde_json::from_str(page.to_text().unwrap()).unwrap();
+    assert_eq!(page["metrics"][0], 1);
+    assert_eq!(page["rows"][0]["cells"][1], "Probe");
+    assert_eq!(page["rows"][0]["cells"].as_array().unwrap().len(), 4);
+    let actor = page["rows"][0]["cells"][0].clone();
+    let mut trace = json!({"v":2,"view":"trace","watch":true,"actor":actor});
+    assert!(request_view(&mut ws, &trace).await["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    for (call, view) in [("Listen()", "sockets"), ("Protocol()", "ports")] {
+        use ucellc_mir::sum_layout::Value;
+        let run = session.request(call).unwrap();
+        assert_eq!(run.outcome.error, None);
+        let Some(Value::Ok(handle)) = run.outcome.reply else {
+            panic!("failed to open {view}")
+        };
+        let Value::U64(id) = *handle else {
+            panic!("unexpected handle")
+        };
+        let events = request_view(&mut ws, &trace).await;
+        let events = events["rows"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|r| r["cells"][2] == actor && r["cells"][3] == "admit"),
+            "{events:?}"
+        );
+        let resources = request_view(&mut ws, &json!({"v":2,"view":view})).await;
+        let cells = &resources["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["cells"][0] == id.to_string())
+            .expect("live handle")["cells"];
+        if view == "sockets" {
+            assert_eq!(cells[1], actor);
+            assert_eq!(cells[3], "listener");
+            assert!(cells[4].as_str().unwrap().starts_with("127.0.0.1:"));
+            assert_eq!(cells[10], "IPv4");
+        } else {
+            assert_eq!(cells[2], actor);
+        }
+        // Changing tabs releases this connection's capture; starting again sees a fresh ring.
+        assert!(request_view(&mut ws, &trace).await["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+    trace["watch"] = false.into();
+    assert!(request_view(&mut ws, &trace).await["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let actors = request_view(&mut ws, &json!({"v":2,"view":"actors"})).await;
+    assert!(actors.get("metrics").is_none());
+    assert_eq!(actors["rows"][0]["id"], actor);
+    drop(ws);
+    session.shutdown();
+    assert!(
+        TcpListener::bind(addr).is_ok(),
+        "resident shutdown must release the port"
+    );
+}
+async fn request_view(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    query: &Json,
+) -> Json {
+    for _ in 0..8 {
+        ws.send(Message::text(query.to_string())).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let page: Json = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        if page.get("error").is_none() {
+            return page;
+        }
+        assert!(page["error"].as_str().unwrap().contains("busy"), "{page}");
+    }
+    panic!("busy for eight consecutive samples of {}", query["view"])
+}
+#[test]
+fn concurrent_start_shares_one_listener_and_cannot_restart_a_stopped_vm() {
+    let mut vm = Vm::new(1, 128).unwrap();
+    let service = Service::attach(&vm, Default::default()).unwrap();
+    let owner = Registration::new(&service, None);
+    let urls = std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|_| {
+                let start = owner.starter();
+                scope.spawn(move || start(0).unwrap())
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(urls.len(), 1);
+    let late = owner.starter();
+    drop(owner);
+    assert!(late(0).is_err());
+    service.shutdown();
+    vm.shutdown();
+}
+#[test]
+fn pagination_bursts_remain_bounded_after_idle() {
+    let now = tokio::time::Instant::now();
+    let mut next = now;
+    for _ in 0..4 {
+        assert_eq!(reserve_sample(&mut next, now), now);
+    }
+    for i in 1..12 {
+        assert_eq!(reserve_sample(&mut next, now), now + SAMPLE_INTERVAL * i);
+    }
+    let idle = now + Duration::from_secs(60);
+    for _ in 0..4 {
+        assert_eq!(reserve_sample(&mut next, idle), idle);
+    }
+    assert_eq!(reserve_sample(&mut next, idle), idle + SAMPLE_INTERVAL);
+}
+#[tokio::test(flavor = "current_thread")]
+async fn packaged_page_authentication_and_live_cursor() {
+    let expected = include_str!("../../ucellc-project/assets/observer.html").replace("\r\n", "\n");
+    assert_eq!(page(None).unwrap().as_ref(), expected);
+    let mut vm = Vm::new(1, 128).unwrap();
+    let service = Service::attach(
+        &vm,
+        Config {
+            max_actors: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ast =
+        ucellc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&ast, "Leaf", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    for _ in 0..55 {
+        service.spawn(plan.clone(), image.clone(), 0).unwrap();
+    }
+    let module = "module std_observer_assets; pub fn page()->String{return \"packaged-ui\";}";
+    let server = listen(
+        "127.0.0.1:0".parse().unwrap(),
+        service.observer(),
+        Default::default(),
+        Some(module),
+        Default::default(),
+    )
+    .unwrap();
+    let (addr, token) = server
+        .url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/#")
+        .unwrap();
+    let mut http = TcpStream::connect(addr).await.unwrap();
+    http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut body = String::new();
+    http.read_to_string(&mut body).await.unwrap();
+    assert!(body.ends_with("packaged-ui"));
+    let url = format!("ws://{addr}/stream");
+    let (mut bad, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    bad.send(Message::text(r#"{"token":"bad"}"#)).await.unwrap();
+    assert!(
+        matches!(bad.next().await,Some(Ok(Message::Close(Some(frame)))) if frame.code==CloseCode::Policy)
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws.send(Message::text(json!({"token":token}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().to_text().unwrap(),
+        r#"{"auth":true}"#
+    );
+    let mut cursor = Json::Null;
+    let mut ids = std::collections::BTreeSet::new();
+    for n in [PAGE, 55 - PAGE] {
+        ws.send(Message::text(
+            json!({"view":"actors","cursor":cursor}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        let data: Json = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(data["metrics"][0], 55);
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), n);
+        for row in rows {
+            assert!(ids.insert(row["cells"][0].to_string()));
+        }
+        cursor = data["next"].clone();
+    }
+    assert!(cursor.is_null());
+    assert_eq!(ids.len(), 55);
+    drop(server);
+    service.shutdown();
+    vm.shutdown();
+}

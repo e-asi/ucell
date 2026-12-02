@@ -757,6 +757,12 @@ pub fn uses_operations(program:&Program,configured_runtime:bool)->bool{
  uses_calls(program,&|name,_|
   name=="select"||managed_callables&&name=="fn_ref"||ucellc_async_mir::shared::operation(name)||operation(name).is_some()||ucellc_async_mir::builtins::is_builtin(name))
 }
+pub fn uses_host_driver(program:&Program)->bool{
+ uses_calls(program,&|name,_|ucellc_async_mir::builtins::uses_host_driver(name))
+}
+pub fn uses_code_server(program:&Program)->bool{
+ uses_calls(program,&|name,_|ucellc_async_mir::builtins::is_code(name))
+}
 pub fn uses_select_tasks(program:&Program)->bool{
  uses_calls(program,&|name,args|name=="select"&&crate::select::is_task_selection(args))
 }

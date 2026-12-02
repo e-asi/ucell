@@ -81,12 +81,19 @@ pub fn memory(value: Option<usize>) -> String {
 }
 #[cfg(target_os = "linux")]
 fn process() -> (Option<f64>, Option<usize>) {
-    let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
-        let mut fields = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?.split_whitespace();
-        let kib: usize = fields.next()?.parse().ok()?;
-        if fields.next()? != "kB" { return None; }
-        kib.checked_mul(1024)
-    });
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let mut fields = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))?
+                .split_whitespace();
+            let kib: usize = fields.next()?.parse().ok()?;
+            if fields.next()? != "kB" {
+                return None;
+            }
+            kib.checked_mul(1024)
+        });
     (None, rss)
 }
 #[cfg(not(any(windows, target_os = "linux")))]

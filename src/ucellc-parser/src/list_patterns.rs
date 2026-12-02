@@ -5,6 +5,17 @@ pub(crate) mod seg_spec;
 use bytes::{BinaryCoverage, BinaryPattern};
 
 pub const PREFIX: &str = "__ucell_list_pattern";
+/// Internal unary operators preserve the source integer type until typed MIR.
+pub const PACK_WORD_BE: &str = "__ucell_pack_word_be";
+pub const PACK_WORD_LE: &str = "__ucell_pack_word_le";
+pub fn pack_word_endian(operator: &str) -> Option<bool> {
+    match operator {
+        PACK_WORD_BE => Some(false),
+        PACK_WORD_LE => Some(true),
+        _ => None,
+    }
+}
+
 pub const MATCH_EQUAL: &str = "__ucell_list_pattern_equal";
 pub const MATCH_SHAPE: &str = "__ucell_list_pattern_shape";
 pub const MATCH_UNWRAP: &str = "__ucell_list_pattern_unwrap";

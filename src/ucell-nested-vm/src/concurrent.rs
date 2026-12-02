@@ -17,8 +17,6 @@ use std::sync::{
 use ucellc_mir::sum_layout::{Value, ValueShape};
 
 const MAX_RESOURCES: usize = 4096;
-const MAX_ROWS: usize = 1_048_576;
-const MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TABLE_NAME_BYTES: usize = 128;
 
 const ACCESS_PUBLIC: u8 = 0;
@@ -84,7 +82,7 @@ impl Resource {
     }
     fn limits(&self) -> (usize, usize) {
         match self {
-            Self::Table(entry) => entry.table.limits(),
+            Self::Table(entry) => entry.table.reservations(),
             _ => (0, 0),
         }
     }
@@ -97,6 +95,7 @@ impl Resource {
 #[derive(Default)]
 struct Resources {
     entries: HashMap<u64, (u64, Resource)>,
+    table_ids: std::collections::BTreeSet<u64>,
     // Reverse ownership index, maintained under the same write guard as
     // entries. Actor retirement visits only that owner's live handles.
     by_owner: HashMap<u64, HashSet<u64>>,
@@ -111,11 +110,11 @@ struct Resources {
     names: HashMap<String, u64>,
     by_id_name: HashMap<u64, String>,
     reserved: usize,
-    rows: usize,
-    bytes: usize,
+    rows: u128,
+    bytes: u128,
 }
 impl Resources {
-    fn release(&mut self, count: usize, (rows, bytes): (usize, usize)) {
+    fn release(&mut self, count: usize, (rows, bytes): (u128, u128)) {
         self.reserved -= count;
         self.rows -= rows;
         self.bytes -= bytes;
@@ -241,8 +240,8 @@ impl Registry {
         let mut out = TableMemoryAttribution {
             named_tables: state.names.len(),
             active_heirs: state.heirs.len(),
-            reserved_entries: state.rows,
-            reserved_bytes: state.bytes,
+            reserved_entries: usize::try_from(state.rows).unwrap_or(usize::MAX),
+            reserved_bytes: usize::try_from(state.bytes).unwrap_or(usize::MAX),
             pending_reclaim_tables: self.reclaimer.pending_tables(),
             ..TableMemoryAttribution::default()
         };
@@ -284,10 +283,7 @@ impl Registry {
         }
         let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
         let (rows, bytes) = resource.limits();
-        if state.reserved >= MAX_RESOURCES
-            || rows > MAX_ROWS - state.rows
-            || bytes > MAX_BYTES - state.bytes
-        {
+        if state.reserved >= MAX_RESOURCES {
             return Err("Actor group shared resource limit reached".into());
         }
         // Randomize the starting namespace across process restarts. The odd
@@ -298,12 +294,13 @@ impl Registry {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "shared resource identities exhausted")?
             .wrapping_mul(*stride);
+        if matches!(resource,Resource::Table(_)){state.table_ids.insert(id);}
         state.entries.insert(id, (owner, resource));
         state.by_owner.entry(owner).or_default().insert(id);
         state.known_live_actors.insert(owner);
         state.reserved += 1;
-        state.rows += rows;
-        state.bytes += bytes;
+        state.rows += rows as u128;
+        state.bytes += bytes as u128;
         Ok(Value::U64(id))
     }
     fn remove(&self, owner: u64, module: &str, id: u64) -> Result<Value, String> {
@@ -315,6 +312,7 @@ impl Registry {
             return Err("only the owner can close a matching resource".into());
         }
         let (_, resource) = state.entries.remove(&id).unwrap();
+        state.table_ids.remove(&id);
         state.unregister_name(id);
         state.clear_heir(id);
         let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
@@ -370,6 +368,7 @@ impl Registry {
             }
             state.clear_heir(id);
             let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
+            state.table_ids.remove(&id);
             debug_assert_eq!(creator, owner);
             state.unregister_name(id);
             match resource {
@@ -419,6 +418,47 @@ impl Registry {
     pub(crate) fn finish(&self) {
         self.reclaimer.finish();
     }
+    pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
+        use std::ops::Bound::{Excluded,Unbounded};
+        let state=self.resources.try_read().ok()?;
+        let rows=state.table_ids.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|id|{
+            let (owner,Resource::Table(entry))=state.entries.get(id)? else{return None};
+            let (count,bytes)=match &entry.table{ManagedTable::OrderedSet(t)=>t.try_usage()?,t=>t.live_usage()};
+            Some(crate::scheduled_actor::observer::TableInfo{id:*id,owner:*owner,name:state.by_id_name.get(id).cloned(),kind:entry.table.module(),
+                rows:count,bytes,limits:entry.table.limits(),access:match entry.access.load(Ordering::Acquire){ACCESS_PRIVATE=>"private",ACCESS_PROTECTED=>"protected",_=>"public"},browse:entry.access.load(Ordering::Acquire)!=ACCESS_PRIVATE})
+        }).collect::<Option<Vec<_>>>()?;
+        Some((state.table_ids.len(),rows))
+    }
+    pub(crate) fn observer_rows(&self,id:u64,cursor:u64,limit:usize,key:Option<&[u8]>)->Result<Option<(Option<u64>,Vec<ucell_table::snapshots::RowPreview>)>, &'static str>{
+        let Ok(state)=self.resources.try_read() else{return Ok(None)};
+        let Some((_,Resource::Table(entry)))=state.entries.get(&id) else{return Err("Table closed")};
+        if entry.access.load(Ordering::Acquire)==ACCESS_PRIVATE{return Err("Private table");}
+        Ok(match &entry.table{
+            ManagedTable::Set(t)=>t.preview(cursor,limit),
+            ManagedTable::Cache(t)=>t.preview(cursor,limit),
+            ManagedTable::OrderedSet(t)=>t.preview(cursor,limit),
+            ManagedTable::ZSet(t)=>t.preview(cursor,limit),
+            ManagedTable::Bag(t)|ManagedTable::DuplicateBag(t)=>t.preview_key(key.ok_or("请选择要查看的键")?,cursor,limit),
+        })
+    }
+    pub(crate) fn table_point(
+        &self, owner: u64, point: &ucellc_async_mir::owned::TablePoint, args: &mut [Value],
+    ) -> Result<Value, String> {
+        let Some((Value::U64(id), args)) = args.split_first_mut() else {
+            return Err("expected a shared resource handle".into());
+        };
+        // Hold the same registry read guard as execute() until the operation
+        // completes. Close and ownership transfers must observe this ordering.
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let Some((creator, Resource::Table(entry))) = state.entries.get(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let ManagedTable::Set(set) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        entry.check_access(owner, *creator, table::is_write_op("table", point.operation))?;
+        table::execute_set(set, point.operation, args)
+    }
     pub(crate) fn execute(
         &self,
         owner: u64,
@@ -430,7 +470,7 @@ impl Registry {
     ) -> Result<Action, String> {
         if op == "new" || op.starts_with("new_") {
             let resource = match module {
-                m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, args)?))),
+                m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, op, args)?))),
                 "atomic" => Resource::Atomic(atomic::create(op, args)?),
                 "mutex" if args.is_empty() => Resource::Mutex(Arc::default()),
                 _ => return Err("invalid shared resource constructor".into()),
@@ -619,10 +659,10 @@ impl Registry {
         };
         Ok(Action::Reply(value))
     }
-    pub(crate) fn poll(&self) {
-        self.waiters.poll();
+    pub(crate) fn poll(&self) -> bool {
+        self.waiters.poll()
     }
-    pub(crate) fn wait_mutex(&self, effect: Effect) -> Result<(), Fault> {
+    pub(crate) fn wait_mutex(&self, effect: Effect) -> Result<bool, Fault> {
         let lock = match effect.request().arguments.as_slice() {
             [Value::U64(id), Value::U64(_)] => {
                 let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
@@ -637,6 +677,8 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+#[path="concurrent/observer_tests.rs"] mod observer_tests;
 #[cfg(test)]
 mod reclaim_tests {
     use super::*;
@@ -710,7 +752,7 @@ mod reclaim_tests {
                 resources.write().unwrap().release(count, limits);
             })
             .unwrap();
-        let table = SnapshotTable::new(32, MAX_ROWS, 64 * 1024 * 1024);
+        let table = SnapshotTable::new(32, 1_048_576, 64 * 1024 * 1024);
         for i in 0..8192u64 {
             table
                 .put(i.to_be_bytes().into(), Box::new([]), Condition::Absent)
@@ -733,15 +775,15 @@ mod reclaim_tests {
             assert!(state.entries.is_empty());
             assert_eq!(
                 (state.rows, state.bytes, state.reserved),
-                (MAX_ROWS, 64 * 1024 * 1024, 1)
+                (1_048_576, 64 * 1024 * 1024, 1)
             );
         }
-        assert!(pool
-            .insert(
-                23,
-                Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(SnapshotTable::new(1, 1, 1)))))
-            )
-            .is_err());
+        let next = pool.insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(
+            SnapshotTable::new(1, usize::MAX - 1, usize::MAX - 1),
+        ))))).unwrap();
+        let Value::U64(id) = next else { panic!("table handle"); };
+        assert_eq!(pool.memory_attribution().reserved_entries, usize::MAX);
+        assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(true));
         std::thread::scope(|threads| {
             let (started, starting) = mpsc::channel();
             let (finished, stopped) = mpsc::channel();

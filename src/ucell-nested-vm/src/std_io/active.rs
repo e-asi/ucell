@@ -27,9 +27,18 @@ impl SocketEvent {
     }
     fn from_args(args: Vec<Value>) -> Self {
         let mut it = args.into_iter();
-        let socket = match it.next() { Some(Value::U64(v)) => v, _ => 0 };
-        let kind = match it.next() { Some(Value::U64(v)) => v, _ => 0 };
-        let body = match it.next() { Some(Value::Bytes(b)) => b, _ => Default::default() };
+        let socket = match it.next() {
+            Some(Value::U64(v)) => v,
+            _ => 0,
+        };
+        let kind = match it.next() {
+            Some(Value::U64(v)) => v,
+            _ => 0,
+        };
+        let body = match it.next() {
+            Some(Value::Bytes(b)) => b,
+            _ => Default::default(),
+        };
         Self { socket, kind, body }
     }
 }
@@ -42,9 +51,33 @@ struct ReceiverState {
     limit: usize,
     read: Option<u64>,
     events: VecDeque<SocketEvent>,
+    queued_bytes: usize,
+    scheduled: bool,
 }
 impl ReceiverState {
+    fn charge(&self) -> usize {
+        if matches!(self.mode, Mode::Passive) {
+            self.queued_bytes
+        } else {
+            self.limit.max(self.queued_bytes)
+        }
+    }
+    fn schedule(&mut self, handle: u64, ready: &mut VecDeque<u64>) {
+        if !self.scheduled {
+            self.scheduled = true;
+            ready.push_back(handle);
+        }
+    }
+    fn expired(&self, now: Instant) -> bool {
+        self.options.deadline.is_some_and(|at| at <= now)
+            || self
+                .options
+                .shared
+                .as_ref()
+                .is_some_and(|b| b.failure().is_some())
+    }
     fn push(&mut self, socket: u64, kind: u64, body: Vec<u8>) {
+        self.queued_bytes += body.len();
         self.events.push_back(SocketEvent {
             socket,
             kind,
@@ -67,6 +100,8 @@ impl ReceiverState {
 #[derive(Default)]
 pub(super) struct Subscriptions {
     sockets: HashMap<u64, ReceiverState>,
+    ready: VecDeque<u64>,
+    reserved: usize,
     reads: HashMap<u64, u64>,
     calls: Vec<crate::scheduled_actor::Call>,
 }
@@ -79,7 +114,7 @@ impl Subscriptions {
     pub(super) fn configure(
         &mut self,
         effect: &Effect,
-        owners: &HashMap<u64, SocketOwner>,
+        owners: &BTreeMap<u64, SocketOwner>,
         reactor: &mut sockets::Reactor,
         config: &Config,
     ) -> Result<Value, String> {
@@ -125,22 +160,15 @@ impl Subscriptions {
             return Err("active requires a connected stream without a passive read".into());
         }
         let limit = *limit as usize;
+        let previous = self.sockets.get(h);
+        let other_bytes = self.reserved - previous.map_or(0, ReceiverState::charge);
         if !paused {
-            let mut reserved = limit;
-            for (&handle, s) in &self.sockets {
-                let queued = s
-                    .events
-                    .iter()
-                    .map(|e| e.body.len())
-                    .sum();
-                reserved = reserved.saturating_add(if handle == *h {
-                    queued
-                } else {
-                    s.limit.max(queued)
-                });
-            }
-            if reserved > config.request_budget
-                || !self.sockets.contains_key(h) && self.sockets.len() >= config.max_inflight
+            let queued = previous.map_or(0, |s| s.queued_bytes);
+            if other_bytes
+                .checked_add(limit)
+                .and_then(|sum| sum.checked_add(queued))
+                .is_none_or(|sum| sum > config.request_budget)
+                || previous.is_none() && self.sockets.len() >= config.max_inflight
             {
                 return Err("active subscription capacity reached".into());
             }
@@ -169,8 +197,14 @@ impl Subscriptions {
                     limit,
                     read: None,
                     events: VecDeque::new(),
+                    queued_bytes: 0,
+                    scheduled: false,
                 },
             );
+        }
+        if let Some(s) = self.sockets.get_mut(h) {
+            self.reserved = other_bytes + s.charge();
+            s.schedule(*h, &mut self.ready);
         }
         Ok(Value::Bool(true))
     }
@@ -181,6 +215,7 @@ impl Subscriptions {
         let Some(s) = self.sockets.get_mut(&h) else {
             return;
         };
+        self.reserved -= s.charge();
         s.read = None;
         match result {
             Ok(sockets::Value::Bytes(b)) if !b.is_empty() => s.data(h, b),
@@ -194,6 +229,17 @@ impl Subscriptions {
                 s.push(h, 3, e.to_string().into_bytes());
             }
             _ => unreachable!(),
+        }
+        self.reserved += s.charge();
+        s.schedule(h, &mut self.ready);
+    }
+    // Socket ownership is already polled by the reactor. Wake parked reads there
+    // when their subscription scope expires, without a second scan of all sockets.
+    pub(super) fn check_scope(&mut self, h: u64, now: Instant, retiring: bool) {
+        if let Some(s) = self.sockets.get_mut(&h) {
+            if retiring || s.expired(now) {
+                s.schedule(h, &mut self.ready);
+            }
         }
     }
     pub(super) fn has_read(&self, id: u64) -> bool {
@@ -213,74 +259,115 @@ impl Subscriptions {
             call.finish_scope();
             false
         });
-        self.sockets.retain(|&h, s| {
-            let Some(actor) = s.actor.upgrade().filter(|a| !a.is_closed()) else {
-                if let Some(id) = s.read {
-                    reactor.pause_read(id);
-                    self.reads.remove(&id);
+        if process.requested() {
+            for (&h, s) in &mut self.sockets {
+                s.schedule(h, &mut self.ready);
+            }
+        }
+        let now = Instant::now();
+        for _ in 0..self.ready.len() {
+            let h = self.ready.pop_front().unwrap();
+            let s = self.sockets.get_mut(&h).unwrap();
+            self.reserved -= s.charge();
+            s.scheduled = false;
+            if Self::poll_socket(
+                h,
+                s,
+                reactor,
+                next,
+                process,
+                max_inflight,
+                &mut self.calls,
+                &mut self.reads,
+                now,
+            ) {
+                self.reserved += s.charge();
+                if s.read.is_none() {
+                    s.schedule(h, &mut self.ready);
                 }
+            } else {
+                self.sockets.remove(&h);
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn poll_socket(
+        h: u64,
+        s: &mut ReceiverState,
+        reactor: &mut sockets::Reactor,
+        next: &mut u64,
+        process: &crate::process::Context,
+        max_inflight: usize,
+        calls: &mut Vec<crate::scheduled_actor::Call>,
+        reads: &mut HashMap<u64, u64>,
+        now: Instant,
+    ) -> bool {
+        let Some(actor) = s.actor.upgrade().filter(|a| !a.is_closed()) else {
+            if let Some(id) = s.read {
+                reactor.pause_read(id);
+                reads.remove(&id);
+            }
+            return false;
+        };
+        if s.expired(now) {
+            if let Some(id) = s.read {
+                reactor.pause_read(id);
+                reads.remove(&id);
+            }
+            return false;
+        }
+        while let Some(event) = s.events.pop_front() {
+            if calls.len() == max_inflight {
+                s.events.push_front(event);
+                return true;
+            }
+            let bytes = event.body.len();
+            match actor.admit_tcp_event(s.handler, event.into_args(), s.options.clone()) {
+                Ok(call) => {
+                    calls.push(call);
+                    s.queued_bytes -= bytes;
+                }
+                Err(rejected) => {
+                    s.events
+                        .push_front(SocketEvent::from_args(rejected.arguments));
+                    return !process.requested() && !matches!(rejected.fault, Fault::Cancelled);
+                }
+            }
+        }
+        if matches!(s.mode, Mode::Passive) {
+            return false;
+        }
+        if process.requested() {
+            if let Some(id) = s.read {
+                reactor.pause_read(id);
+                reads.remove(&id);
+            }
+            return false;
+        }
+        if s.read.is_none() {
+            let id = *next;
+            let Some(after) = next.checked_add(1) else {
                 return false;
             };
-            if s.options
-                .shared
-                .as_ref()
-                .is_some_and(|b| b.failure().is_some())
-                || s.options.deadline.is_some_and(|at| Instant::now() >= at)
-            {
-                if let Some(id) = s.read {
-                    reactor.pause_read(id);
-                    self.reads.remove(&id);
+            *next = after;
+            let request = match s.packet {
+                Packet::Raw => sockets::Request::Read(h, s.limit),
+                Packet::Line => sockets::Request::ReadLine(h, s.limit),
+                Packet::Frame2 => sockets::Request::ReadFrame2(h, s.limit),
+                Packet::Frame4 => sockets::Request::ReadFrame(h, s.limit),
+            };
+            match reactor.active_read(id, request) {
+                Ok(()) => {
+                    reads.insert(id, h);
+                    s.read = Some(id);
                 }
-                return false;
-            }
-            while let Some(event) = s.events.pop_front() {
-                if self.calls.len() == max_inflight {
-                    s.events.push_front(event);
-                    return true;
-                }
-                match actor.admit_tcp_event(s.handler, event.into_args(), s.options.clone()) {
-                    Ok(call) => self.calls.push(call),
-                    Err(rejected) => {
-                        s.events.push_front(SocketEvent::from_args(rejected.arguments));
-                        return !process.requested() && !matches!(rejected.fault, Fault::Cancelled);
-                    }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    s.mode = Mode::Passive;
+                    s.push(h, 3, e.to_string().into_bytes());
                 }
             }
-            if matches!(s.mode, Mode::Passive) {
-                return false;
-            }
-            if process.requested() {
-                if let Some(id) = s.read {
-                    reactor.pause_read(id);
-                    self.reads.remove(&id);
-                }
-                return false;
-            }
-            if s.read.is_none() {
-                let id = *next;
-                let Some(after) = next.checked_add(1) else {
-                    return false;
-                };
-                *next = after;
-                let request = match s.packet {
-                    Packet::Raw => sockets::Request::Read(h, s.limit),
-                    Packet::Line => sockets::Request::ReadLine(h, s.limit),
-                    Packet::Frame2 => sockets::Request::ReadFrame2(h, s.limit),
-                    Packet::Frame4 => sockets::Request::ReadFrame(h, s.limit),
-                };
-                match reactor.active_read(id, request) {
-                    Ok(()) => {
-                        self.reads.insert(id, h);
-                        s.read = Some(id);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        s.mode = Mode::Passive;
-                        s.push(h, 3, e.to_string().into_bytes());
-                    }
-                }
-            }
-            true
-        });
+        }
+        true
     }
 }

@@ -7,6 +7,21 @@ use std::alloc::{GlobalAlloc, Layout, System};
 pub const SMALL_LIMIT: usize = 512 * 1024;
 pub struct RuntimeAllocator;
 
+/// Collect mimalloc's native report on the calling Observer thread.
+pub fn observer_report()->String {
+    use std::ffi::{c_char,c_void,CStr};
+    unsafe extern "C" { fn mi_stats_print_out(out:extern "C" fn(*const c_char,*mut c_void),user:*mut c_void); }
+    extern "C" fn append(msg:*const c_char,user:*mut c_void) {
+        if msg.is_null(){return;}
+        // mimalloc invokes this callback synchronously with a NUL-terminated message.
+        let (buf,text)=unsafe{(&mut *user.cast::<Vec<u8>>(),CStr::from_ptr(msg).to_bytes())};
+        let n=text.len().min(8192-buf.len());buf.extend_from_slice(&text[..n]);
+    }
+    let mut buf=Vec::with_capacity(8192);
+    unsafe{mi_stats_print_out(append,(&mut buf as *mut Vec<u8>).cast())}
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 // SAFETY: Both backends implement GlobalAlloc. Rust supplies the original
 // allocation Layout to dealloc/realloc, so size selects the same backend even
 // when ownership moves to another thread. No pointer headers are required.

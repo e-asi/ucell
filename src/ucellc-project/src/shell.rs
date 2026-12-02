@@ -5,7 +5,6 @@
 //! on disk change. The caller checks the complete candidate's types, effects,
 //! ownership and retained value shapes before publishing a replacement.
 use super::*;
-use std::io::Read;
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024;
 const MAX_GRAPH_BYTES: usize = 1024 * 1024;
@@ -25,6 +24,8 @@ fn shell_identifier(name: &str) -> bool {
 pub struct Snapshot {
     root: PathBuf,
     imports: Vec<String>,
+    source_bytes: usize,
+    exported_macros: ucellc_parser::MacroDefinitions,
     modules: Vec<Module>,
     functions: Exports,
     types: TypeExports,
@@ -34,10 +35,11 @@ pub struct Snapshot {
 }
 
 struct SnapshotLoader<'a> {
-    root: &'a Path,
+    directories: &'a [PathBuf],
     validate_source: &'a dyn Fn(&str) -> std::result::Result<(), String>,
     visiting: HashSet<String>,
     loaded: HashSet<String>,
+    exported_macros: ucellc_parser::MacroDefinitions,
     modules: Vec<Module>,
     source_bytes: usize,
 }
@@ -51,24 +53,16 @@ impl SnapshotLoader<'_> {
         if self.loaded.len() + self.visiting.len() >= MAX_SHELL_MODULES {
             return fail("Shell module count exceeds 64");
         }
-        let target = filename(self.root, module)?;
+        let mut target = if standard_module(module).is_some(){ filename(Path::new(""),module)? }
+            else {code_path::which(self.directories,module)?.ok_or_else(||Error(format!("cannot stat module {module}: not found on code path")))?};
+        let compiled=target.extension().is_some_and(|ext|ext=="ucm");
+        let mut artifact_info=None;
         let source = if let Some(source) = standard_module(module) {
             Cow::Borrowed(source)
         } else {
-            let metadata = fs::symlink_metadata(&target)
-                .map_err(|error| Error(format!("cannot stat module {module}: {error}")))?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > MAX_SOURCE_BYTES {
-                return fail(format!("module {module} is not a regular file bounded to 64 KiB"));
-            }
-            let actual = target.canonicalize()
-                .map_err(|error| Error(format!("module canonicalization failed: {error}")))?;
-            if !actual.starts_with(self.root) {
-                return fail("module attempts to escape project source root");
-            }
-            let mut source = String::new();
-            fs::File::open(&actual)
-                .and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_string(&mut source))
-                .map_err(|error| Error(format!("cannot read module {module}: {error}")))?;
+            let (source,info)=code_path::read_module(&target,module,MAX_SOURCE_BYTES,self.directories)?;
+            artifact_info=info;
+            if target.extension().is_some_and(|ext|ext=="ucm"){target.set_extension("cer");}
             Cow::Owned(source)
         };
         if source.len() as u64 > MAX_SOURCE_BYTES {
@@ -80,21 +74,32 @@ impl SnapshotLoader<'_> {
         }
         (self.validate_source)(&source)
             .map_err(|error| Error(format!("module {module}: {error}")))?;
-        let program = ucellc_parser::parse_module_file(&source,&target).map_err(|errors| Error(errors.into_iter()
+        self.visiting.insert(module.into());
+        for owner in discovery::scan_macro_module_refs(&source) {
+            if owner != module && (standard_module(&owner).is_some() || code_path::which(self.directories,&owner)?.is_some()) {
+                self.visit(code_path::canonical(&owner))?;
+            }
+        }
+        let (mut program,macros) = ucellc_parser::parse_module_file_with_macros(&source,&target,&self.exported_macros).map_err(|errors| Error(errors.into_iter()
             .map(|error| format!("{module}:{}..{}: {}", error.span.start, error.span.end, error.message))
             .collect::<Vec<_>>().join("\n")))?;
         let bundled_alias = matches!(source, Cow::Borrowed(_))
             && program.module.as_deref() == Some(module.replace('.', "_").as_str());
-        if program.module.as_deref() != Some(module) && !bundled_alias {
+        if program.module.as_deref() != Some(module) && !bundled_alias && !(compiled && program.module.is_none()) {
             return fail(format!("module declaration does not match path: expected {module}, found {:?}", program.module));
         }
-        self.visiting.insert(module.into());
+        resolve_standard_imports(&mut program);
+        for name in discovery::referenced_modules(&program) {
+            if valid_module(&name) && name!=module && !program.imports.contains(&name) && code_path::which(self.directories,&name)?.is_some(){program.imports.push(name);}
+        }
+        self.exported_macros.import_exported(module,&macros);
         for dependency in &program.imports {
             if dependency == module { return fail("module cannot import itself"); }
             self.visit(dependency)?;
         }
         self.visiting.remove(module);
         self.loaded.insert(module.into());
+        module_info::attach(module,&mut program,artifact_info.as_deref())?;
         self.modules.push(Module { name: module.into(), program });
         Ok(())
     }
@@ -105,18 +110,24 @@ impl Snapshot {
     /// validator runs before parsing every file and can apply the Shell's input
     /// depth, token and reserved-name limits.
     pub fn load(root: &Path, imports: &[String], validate_source: &dyn Fn(&str) -> std::result::Result<(), String>) -> Result<Self> {
+        Self::load_on_path(root,&Default::default(),imports,validate_source,None)
+    }
+    pub fn load_on_path(root:&Path,path:&code_path::CodePath,imports:&[String],validate_source:&dyn Fn(&str)->std::result::Result<(),String>,previous:Option<&Self>)->Result<Self>{
         if imports.len() > MAX_MODULES { return fail("Shell direct import count exceeds 64"); }
+        let imports: Vec<String> = imports.iter().map(|name| canonical_standard_name(name).unwrap_or(name).to_owned()).collect();
         let mut unique = HashSet::new();
-        for module in imports {
+        for module in &imports {
             if !valid_module(module) { return fail("unsafe or invalid module name"); }
-            if !unique.insert(module) { return fail(format!("duplicate Shell import {module}")); }
+            if !unique.insert(module.as_str()) { return fail(format!("duplicate Shell import {module}")); }
         }
         let root = root.canonicalize()
             .map_err(|error| Error(format!("cannot canonicalize project root: {error}")))?;
         if !root.is_dir() { return fail("project root must be a directory"); }
-        let mut loader = SnapshotLoader { root: &root, validate_source, visiting: HashSet::new(),
-            loaded: HashSet::new(), modules: Vec::new(), source_bytes: 0 };
-        for module in imports { loader.visit(module)?; }
+        let directories=path.directories(Some(&root))?;
+        let modules=previous.map_or_else(Vec::new,|s|s.modules.clone());
+        let mut loader = SnapshotLoader { exported_macros: previous.map(|s|s.exported_macros.clone()).unwrap_or_default(), directories: &directories, validate_source, visiting: HashSet::new(),
+            loaded: modules.iter().map(|m|m.name.clone()).collect(), modules, source_bytes: previous.map_or(0,|s|s.source_bytes) };
+        for module in &imports { loader.visit(module)?; }
         let modules = loader.modules;
         // No module is an executable entry: even a function called main keeps
         // its distinct module symbol and has no special return signature.
@@ -141,7 +152,7 @@ impl Snapshot {
                 display_types.insert(export.symbol.clone(), format!("{}::{name}", module.replace('.', "::")));
             }
         }
-        Ok(Self { root, imports: imports.to_vec(), modules, functions, types, linked, trusted_types, display_types })
+        Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, trusted_types, display_types })
     }
 
     /// Resolve compiler-owned Shell AST against this immutable graph. User

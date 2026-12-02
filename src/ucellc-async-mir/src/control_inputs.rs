@@ -241,6 +241,15 @@ mod tests {
         }
     }
     #[test]
+    fn packed_word_uses_the_awaited_integer_type_through_a_case() {
+        let ast=ucellc_parser::parse(r#"async fn number()->i64{return -2;}
+            async fn entry(flag:bool)->Binary {
+                return <<(case flag of true -> await number(); false -> 3 end):64/little>>;
+            }"#).unwrap();
+        crate::owned::lower_program(&ast,"entry").unwrap();
+    }
+
+    #[test]
     fn awaited_inputs_have_a_static_expansion_limit() {
         let source=format!("async fn yes()->bool{{true}} async fn entry(){{{}}}","if await yes() -> begin end end ".repeat(257));
         let ast=ucellc_parser::parse(&source).unwrap();

@@ -28,7 +28,7 @@ pub struct Image {
     completed: u64,
     failed: u64,
 }
-struct Allocation { bytes: usize, image: u64, rust: bool, stack:[usize;16], frames:usize }
+struct Allocation { #[cfg(test)] serial: u64, bytes: usize, image: u64, rust: bool, stack:[usize;16], frames:usize }
 #[derive(Default)]
 struct Ledger {
     live: HashMap<usize, Allocation>,
@@ -43,13 +43,17 @@ static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.get_or_init(Default::default).lock().unwrap_or_else(|e|e.into_inner())
 }
+#[cfg(test)]
+pub(super) fn allocation_serial(pointer: *mut c_void) -> Option<u64> {
+    ledger().live.get(&(pointer as usize)).map(|entry| entry.serial)
+}
 impl Ledger {
     fn event(&mut self, event: u32, pointer: usize, bytes: usize, image: u64) {
         match event {
             C_ALLOC | RUST_ALLOC => {
                 if self.live.contains_key(&pointer) { self.duplicates+=1;return; }
                 let rust=event==RUST_ALLOC;
-                self.live.insert(pointer,Allocation{bytes,image,rust,stack:[0;16],frames:0});
+                self.live.insert(pointer,Allocation{#[cfg(test)] serial: self.allocated,bytes,image,rust,stack:[0;16],frames:0});
                 let owner=self.images.entry(image).or_default();
                 if rust { owner.rust_bytes+=bytes;owner.rust_blocks+=1;owner.rust_allocated+=bytes as u64; }
                 else { owner.c_bytes+=bytes;owner.c_blocks+=1;owner.c_allocated+=bytes as u64; }

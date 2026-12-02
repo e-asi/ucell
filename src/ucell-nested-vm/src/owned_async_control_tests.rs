@@ -170,6 +170,46 @@ fn awaited_inputs_execute_empty_bodies_and_preserve_cancellation(){
  execution.take_request().unwrap();flag.store(true,Ordering::Release);assert!(execution.resume(ticket,None).is_err());
 }
 #[test]
+fn nested_sum_projection_reuses_only_the_destination_box_and_keeps_clone_costs() {
+    use ucellc_mir::sum_layout::SumVariant;
+    let source="async fn entry(a:Result<Option<String>,String>,b:Option<String>)->bool{return true;}";
+    let some=|s:&str| Value::Some(Box::new(Value::Text(s.to_owned())));
+    let initial=Value::Ok(Box::new(some("source")));
+    let mut f=frame(source,&[initial,some("old")],Options::default());
+    let m=f.machine.as_mut().unwrap().for_jit();
+    let (src,dest)=(m.function.parameters[0],m.function.parameters[1]);
+    let address=|v:&Value| match v {
+        Value::Some(child)=>std::ptr::from_ref(child.as_ref()) as usize,
+        _=>panic!("expected a boxed Option"),
+    };
+    let old_box=address(m.read_ref(dest).unwrap());
+    let mut padded=String::with_capacity(128);
+    padded.push_str("fresh");
+    m.write(src,Value::Ok(Box::new(Value::Some(Box::new(Value::Text(padded)))))).unwrap();
+    let source_bytes=m.register_bytes(src).unwrap();
+    let op=nested::Op::Extract{dest,source:src,variant:SumVariant::Ok};
+    m.operation_moving(&op,false).unwrap();
+    assert_eq!(address(m.read_ref(dest).unwrap()),old_box);
+    assert_eq!(m.read(dest).unwrap(),some("fresh"));
+    assert_eq!(m.register_bytes(dest).unwrap(),crate::eval::logical_value_bytes(&some("fresh")).unwrap());
+    assert_eq!(m.register_bytes(src).unwrap(),source_bytes);
+    let Value::Ok(inner)=m.read_ref(src).unwrap() else {unreachable!()};
+    assert_ne!(address(inner),old_box);
+    assert_eq!(m.operation_moving(&nested::Op::Extract{dest,source:src,variant:SumVariant::Err},false),Err(Fault::WrongVariant));
+    assert_eq!(address(m.read_ref(dest).unwrap()),old_box);
+
+    // Exercise failure before changing the destination or its shared budget.
+    m.write(src,Value::Ok(Box::new(some("larger replacement")))).unwrap();
+    m.memory.as_mut().unwrap().live=crate::MAX_MANAGED_FRAME_BYTES;
+    let old_bytes=m.register_bytes(dest).unwrap();
+    assert!(matches!(m.operation_moving(&op,false),Err(Fault::InvalidValue(_))));
+    assert_eq!(m.read(dest).unwrap(),some("fresh"));
+    assert_eq!(address(m.read_ref(dest).unwrap()),old_box);
+    assert_eq!(m.register_bytes(dest).unwrap(),old_bytes);
+    assert_eq!(m.memory.as_ref().unwrap().live,crate::MAX_MANAGED_FRAME_BYTES);
+}
+
+#[test]
 fn borrowed_projection_keeps_aggregate_sources_and_copy_outputs_independent(){
  let source="struct Item{values:[i64;3],label:String} async fn entry(item:Item)->i64{saved:[i64;3]=item.values;item.values[1]+=10;if item.label!=\"same\" -> begin return 0; end end return saved[1]+item.values[1]+item.values[0];}";
  let argument=Value::Record(vec![Value::Array(vec![Value::I64(1),Value::I64(2),Value::I64(3)]),Value::Text("same".into())]);
@@ -357,7 +397,7 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
     loop{
      let mut host=FrameHost{frame:&mut f,error:None,send_host:None};let mut one=1;
      match body.run(&mut host,&mut one){
-      Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply).unwrap(),
+      Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply,None).unwrap(),
       Ok(crate::resumable_jit::Stop::Yielded|crate::resumable_jit::Stop::Switched)=>{},
       Ok(crate::resumable_jit::Stop::Await)=>panic!("unexpected inline await"),
       Err(error)=>break Poll::Failed(host.error.unwrap_or(Error::Machine(error))),
@@ -421,7 +461,7 @@ fn check_scalar_yields(source: &str, n: u64, cases: &[(u64,u64)], slices: &[u32]
                     match body.run(&mut host, &mut 1) {
                         Ok(crate::resumable_jit::Stop::Yielded) => (),
                         Ok(crate::resumable_jit::Stop::Complete(done)) => {
-                            expected = reference.complete_segment(done.reply).unwrap(); break;
+                            expected = reference.complete_segment(done.reply,None).unwrap(); break;
                         }
                         Err(e) => { expected = Poll::Failed(host.error.unwrap_or(Error::Machine(e))); break; }
                         Ok(crate::resumable_jit::Stop::Switched) => panic!("unexpected guest call"),
@@ -483,7 +523,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Yielded => (),
                     crate::resumable_jit::Stop::Complete(done) => {
-                        expected = reference.complete_segment(done.reply).unwrap();
+                        expected = reference.complete_segment(done.reply,None).unwrap();
                         break;
                     }
                     crate::resumable_jit::Stop::Switched => panic!("unexpected guest call"),
@@ -563,7 +603,7 @@ fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
             loop {
                 let mut host = FrameHost {frame: &mut frame, error: None, send_host: None};
                 match body.run(&mut host, &mut 1).unwrap() {
-                    crate::resumable_jit::Stop::Complete(done) => break frame.complete_segment(done.reply).unwrap(),
+                    crate::resumable_jit::Stop::Complete(done) => break frame.complete_segment(done.reply,None).unwrap(),
                     crate::resumable_jit::Stop::Yielded => (),
                     _ => panic!("unexpected frame switch"),
                 }
@@ -909,7 +949,7 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
                 let mut host = FrameHost { frame: &mut f, error: None, send_host: None };
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Complete(done) => {
-                        break match f.complete_segment(done.reply).unwrap() {
+                        break match f.complete_segment(done.reply,None).unwrap() {
                             Poll::Complete(Some(v)) => v,
                             other => panic!("unexpected generic outcome: {other:?}"),
                         };
@@ -2261,4 +2301,167 @@ fn detached_send_default_elision_checks_all_execution_limits(){
   Options{deadline:Some(Instant::now()),..defaults.clone()},
   Options{shared:Some(Arc::new(SharedBudget::new(defaults.fuel,defaults.max_output_bytes))),..defaults.clone()},
  ]{assert!(!options.same_detached_limits(&defaults));}
+}
+
+#[test]
+fn prepared_binary_word_sites_keep_endianness_faults_and_slice_charges() {
+    let source = "async fn entry(s:i64,u:u64,little:bool,big:u64)->bool {
+        a=std::binary::pack_i64(s,little);
+        b=std::binary::pack_u64(u,little);
+        return std::binary::unpack_u64(a,false)==big andalso std::binary::unpack_u64(b,little)==u;
+    }";
+    for little in [true,false] {
+        let word=u64::MAX-1;
+        let args=[Value::I64(-2),Value::U64(word),Value::Bool(little),Value::U64(if little{word.swap_bytes()}else{word})];
+        let mut baseline=frame(source,&args,Options::default());
+        assert_eq!(baseline.poll(4096),Poll::Complete(Some(Value::Bool(true))));
+        let peak=baseline.statistics().peak_memory_bytes;
+        let fuel=baseline.statistics().fuel_used;
+        for (memory,credit,expected) in [
+            (peak,fuel,Poll::Complete(Some(Value::Bool(true)))),
+            (peak-1,fuel,Poll::Failed(Error::MemoryExceeded)),
+            (peak,fuel-1,Poll::Failed(Error::FuelExceeded)),
+        ] {
+            let opts=Options{max_memory_bytes:memory,fuel:credit,..Options::default()};
+            for slice in [1,4096] {
+                let fast=frame(source,&args,opts.clone());
+                let reference=frame(source,&args,opts.clone());
+                assert_eq!(compare_frames(fast,reference,slice),expected);
+            }
+        }
+    }
+    let source="async fn entry(k:Binary)->u64{return std::binary::unpack_u64(k,false);}";
+    for n in [0,7,9] {
+        let mut f=frame(source,&[Value::bytes(vec![0;n])],Options::default());
+        assert!(matches!(f.poll(1024),Poll::Failed(Error::Machine(Fault::InvalidValue(msg))) if msg.contains("eight bytes")));
+    }
+}
+
+fn managed_table_frame(source:&str,parameters:&[Value],options:Options)->Frame{
+    let ast=ucellc_parser::parse(source).unwrap();
+    let program=Arc::new(ucellc_async_mir::owned::lower_managed_program(&ast,"entry").unwrap());
+    Frame::with_program(Arc::new(CodeImage::new(1,[0;32],1,())),program,parameters,options).unwrap()
+}
+
+#[test]
+fn managed_table_point_reply_matches_ticketed_resume_and_fuel() {
+    check_table_point_reply(managed_table_frame);
+}
+
+#[test]
+fn synchronous_table_reply_matches_ticketed_resume_and_fuel() {
+    check_table_point_reply(frame);
+}
+
+fn check_table_point_reply(make_frame:fn(&str,&[Value],Options)->Frame) {
+    struct Host {
+        reply: Value,
+        calls: std::cell::Cell<usize>,
+    }
+    impl DirectSendHost for Host {
+        fn send_inline(&self, _: &str, _: u64, _: u64, _: DirectArgs, _: &Options) -> Result<(), Fault> {
+            unreachable!()
+        }
+        fn table_point(&self, name: &str, args: &mut [Value], _: Option<&ValueShape>) -> Result<Option<Value>, Fault> {
+            assert_eq!(name, "std::table::get");
+            assert_eq!(args, &[Value::U64(47), Value::bytes(vec![5])]);
+            self.calls.set(self.calls.get()+1);
+            Ok(Some(self.reply.clone()))
+        }
+    }
+    let source = "async fn entry()->Result<Option<Binary>,String>{return await std::table::get(47,<<5>>);}";
+    for reply in [
+        Value::Ok(Box::new(Value::Some(Box::new(Value::bytes(vec![1; 128]))))),
+        Value::Ok(Box::new(Value::None)),
+        Value::Err(Box::new(Value::Text("closed".into()))),
+    ] {
+        let host=Host{reply:reply.clone(),calls:std::cell::Cell::new(0)};
+        let mut inline=make_frame(source,&[],Options::default());
+        let mut external=make_frame(source,&[],Options::default());
+        let done=loop {
+            match inline.poll_with_send(8,Some(&host)) {
+                Poll::Yielded=>continue, result=>break result,
+            }
+        };
+        assert_eq!(host.calls.get(),1);
+        assert_eq!(done,Poll::Complete(Some(reply.clone())));
+        let mut requests=0;
+        loop {
+            match external.poll(8) {
+                Poll::Yielded=>continue,
+                Poll::Awaiting(ticket)=>{
+                    let request=external.take_request().unwrap();
+                    assert_eq!(request.ticket,ticket);
+                    assert_eq!(request.callee,"std::table::get");
+                    assert_eq!(request.arguments,&[Value::U64(47),Value::bytes(vec![5])]);
+                    assert!(matches!(external.resume(ticket,Some(Value::Bool(false))),Err(Error::ReplyType(_))));
+                    external.resume(ticket,Some(reply.clone())).unwrap();
+                    requests+=1;
+                }
+                result=>{assert_eq!(result,done);break;}
+            }
+        }
+        assert_eq!(requests,1);
+        assert_eq!(inline.statistics().fuel_used,external.statistics().fuel_used);
+    }
+}
+
+#[test]
+fn managed_table_point_loop_yields_and_writes_once() {
+    struct Writes(std::cell::RefCell<Vec<u8>>);
+    impl DirectSendHost for Writes {
+        fn send_inline(&self, _: &str, _: u64, _: u64, _: DirectArgs, _: &Options) -> Result<(), Fault> {
+            unreachable!()
+        }
+        fn table_point(&self, name: &str, args: &mut [Value], _: Option<&ValueShape>) -> Result<Option<Value>, Fault> {
+            assert_eq!(name,"std::table::put");
+            let [Value::U64(7), Value::Bytes(key), Value::Bytes(value)] = args else { panic!("bad put arguments") };
+            assert_eq!(key,value);
+            self.0.borrow_mut().push(key[0]);
+            Ok(Some(Value::Ok(Box::new(Value::Bool(true)))))
+        }
+    }
+    let source=r#"async fn entry()->u64{
+        i:u64=0;
+        while i<8{
+            reply=await std::table::put(7,<<i:8>>,<<i:8>>);
+            case reply of Ok(ok)->begin assert(ok); end; Err(_)->begin return 0; end end
+            i+=1;
+        }
+        return i;
+    }"#;
+    let host=Writes(Default::default());
+    let mut f=managed_table_frame(source,&[],Options::default());
+    let mut yields=0;
+    loop {
+        let before=host.0.borrow().len();
+        match f.poll_with_send(1,Some(&host)) {
+            Poll::Yielded=>yields+=1,
+            done=>{assert_eq!(done,Poll::Complete(Some(Value::U64(8))));break;}
+        }
+        assert!(host.0.borrow().len()-before<=1);
+        assert!(yields<1000);
+    }
+    assert!(yields>=8);
+    assert_eq!(&*host.0.borrow(),&[0,1,2,3,4,5,6,7]);
+}
+
+#[test]
+fn managed_table_point_checks_large_input_before_publishing_and_large_reply_on_resume() {
+    let source="async fn entry(k:Binary)->Result<Option<Binary>,String>{return await std::table::get(7,k);}";
+    let mut f=managed_table_frame(source,&[Value::bytes(vec![0;4096])],Options::default());
+    // Limit the already initialized frame to its live storage. Copying the
+    // key for dispatch must fail before an external caller can observe it.
+    f.options.max_memory_bytes=f.machine.as_ref().unwrap().managed_memory_bytes().unwrap();
+    assert_eq!(f.poll(1024),Poll::Failed(Error::MemoryExceeded));
+    assert!(f.take_request().is_none());
+
+    let mut f=managed_table_frame(source,&[Value::bytes(vec![0])],Options{max_memory_bytes:4096,..Default::default()});
+    let Poll::Awaiting(ticket)=f.poll(1024) else { panic!("expected external get"); };
+    let request=f.take_request().unwrap();
+    assert_eq!(request.callee,"std::table::get");
+    let reply=Value::Ok(Box::new(Value::Some(Box::new(Value::bytes(vec![0;8192])))));
+    assert_eq!(f.resume(ticket,Some(reply)),Err(Error::MemoryExceeded));
+    assert!(f.finished);
+    assert!(f.take_request().is_none());
 }

@@ -21,6 +21,9 @@ use ucellc_mir::sum_layout::ValueShape;
 use super::{Error,Result,fail};
 #[path="owned_control.rs"]
 mod control_lower;
+#[path="owned_table_points.rs"]
+mod table_points;
+pub use table_points::{table_point, table_point_callee, TablePoint};
 
 const PREFIX:&str="__ucell_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
@@ -85,7 +88,14 @@ impl OwnedProgram{
  }
 }
 pub fn lower_program(program:&Program,entry:&str)->Result<OwnedProgram>{lower_program_external(program,entry,&[])}
+/// Lower point table operations as synchronous calls for a managed host.
+pub fn lower_managed_program(program:&Program,entry:&str)->Result<OwnedProgram>{
+ lower_program_impl(program,entry,&[],true)
+}
 pub fn lower_program_external(program:&Program,entry:&str,external:&[&str])->Result<OwnedProgram>{
+ lower_program_impl(program,entry,external,false)
+}
+fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)->Result<OwnedProgram>{
  let specialized=program.items.iter().any(|item|matches!(item,Item::Function(function) if !function.type_params.is_empty()))
   .then(||ucellc_mir::monomorphize::specialize(program).map_err(|error|Error(error.0))).transpose()?;
  let program=specialized.as_ref().unwrap_or(program);
@@ -96,7 +106,7 @@ pub fn lower_program_external(program:&Program,entry:&str,external:&[&str])->Res
  }
  let mut queue=VecDeque::from([entry.to_owned()]);let mut selected=HashSet::from([entry.to_owned()]);let mut functions=BTreeMap::new();
  while let Some(name)=queue.pop_front(){
-  let plan=lower(program,&name)?;
+  let plan=lower_function(program,&name,managed)?;
   for segment in plan.segments(){
    if let SegmentExit::Await{callee,..}=&segment.exit{
     if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||external.contains(callee.as_str()){continue;}
@@ -268,7 +278,8 @@ fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>
 /// Lower an already concrete program. Await callees must have declared exact
 /// signatures; the host receives an intent and supplies the typed reply. This
 /// function never invokes a callee or automatically retries an effect.
-pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
+pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{lower_function(program,function,false)}
+fn lower_function(program:&Program,function:&str,managed:bool)->Result<OwnedPlan>{
  if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
  let builtin_program=crate::builtins::inject(program)?;
  let program=&builtin_program;
@@ -283,7 +294,22 @@ pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
  if !source.is_async||!source.type_params.is_empty(){return fail("Owned async requires a concrete async function");}
  let inferred=ucellc_hir::infer_async_locals(program,function)
   .map_err(|errors|Error(errors.into_iter().map(|error|error.message).collect::<Vec<_>>().join("; ")))?;
- let source=&inferred;
+ // Preserve validation on the source CFG, including reserved identifiers and
+ // await budgets. A legal plan still runs if ordinary MIR cannot represent a region.
+ let canonical=lower_validated(program,&inferred,&functions,false)?;
+ if managed && canonical.segments.iter().any(|seg|matches!(&seg.exit,
+  SegmentExit::Await{callee,..} if table_points::is_table_point(callee))) {
+  if let Some(rewritten)=table_points::rewrite(program,&inferred) {
+   if let Some(source)=rewritten.items.iter().find_map(|item|match item{
+    Item::Function(f) if f.name==function=>Some(f),_=>None,
+   }){
+    if let Ok(inline)=lower_validated(&rewritten,source,&functions,true){return Ok(inline);}
+   }
+  }
+ }
+ Ok(canonical)
+}
+fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&str,&ast::Function>,inline:bool)->Result<OwnedPlan>{
  if program.types.iter().any(|definition|match definition{TypeDecl::Struct(d)=>d.name.starts_with(PREFIX),TypeDecl::Enum(d)=>d.name.starts_with(PREFIX)}){
   return fail("reserved Owned async frame type prefix");
  }
@@ -294,7 +320,17 @@ pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
   nested::lower(&Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:program.types.clone(),
    items:helpers.iter().cloned().map(Item::Function).collect(),spans:program.spans.clone()}).map_err(|error|Error(error.0))?
  };
- if crate::control::needed(source){return control_lower::lower(program,source,parameters,result,&helpers,helper_mir);}
+ if inline && !source.body.iter().any(crate::control::statement_await) {
+  // All exits, including '?' and returns inside loops, now have the source result ABI.
+  // Ordinary MIR can preserve the complete loop and perform its normal fuel checks.
+  if let Ok(function)=compile_segment(program.types.clone(),source.params.clone(),source.output.clone(),
+   source.body.clone(),0,&helpers,program.spans.get(&source.name).cloned()){
+   let plan=OwnedPlan{name:source.name.clone(),parameters,result,
+    segments:vec![Segment{function,exit:SegmentExit::Complete,await_loc:None}],helpers:helper_mir};
+   plan.verify()?;return Ok(plan);
+  }
+ }
+ if crate::control::needed(source){return control_lower::lower(program,source,parameters,result,&helpers,helper_mir,inline);}
  let source_spans=program.spans.get(&source.name).cloned();
  let mut await_calls:HashMap<String,VecDeque<nested::SourceLoc>>=HashMap::new();
  if let Some(s)=&source_spans{for (callee,loc) in &s.calls{await_calls.entry(callee.clone()).or_default().push_back(*loc);}}

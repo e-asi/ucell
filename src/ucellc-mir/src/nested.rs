@@ -1147,6 +1147,20 @@ impl<'program> Lower<'program>{
     self.op(Op::Field{dest,source,index})?;Ok(dest)
    }
    Expr::Unary{operator,operand}=>{
+    if let Some(little)=ucellc_parser::list_patterns::pack_word_endian(operator){
+     if *expected!=ValueShape::Binary{return fail("integer segment produces Binary");}
+     let shape=self.infer(operand)?;
+     let name=match shape{
+      ValueShape::I64=>"std::binary::pack_i64",
+      ValueShape::U64=>"std::binary::pack_u64",
+      _=>return fail("64-bit binary segments require i64 or u64"),
+     };
+     let word=self.expr(operand,&shape)?;
+     let endian=self.expr(&Expr::Boolean(little),&ValueShape::Bool)?;
+     let dest=self.reg(ValueShape::Binary)?;
+     self.op(Op::Call{dest,name:name.into(),args:vec![word,endian]})?;
+     return Ok(dest);
+    }
     if operator=="try"{return self.try_value(operand,expected);}
     if let Some(target)=ucellc_parser::narrow::checked_cast_target(operator){
      return self.checked_int_cast(operand,target,expected);
@@ -1577,6 +1591,7 @@ impl<'program> Lower<'program>{
    Expr::Typed{..}=>fail("unexpanded nominal specialization in MIR"),
    Expr::Group(inner)=>self.infer(inner),
    Expr::Unary{operator,operand}=>match operator.as_str(){
+    op if ucellc_parser::list_patterns::pack_word_endian(op).is_some()=>Ok(ValueShape::Binary),
     "try"=>match self.try_input_shape(operand,None)?{
      ValueShape::Option(value)|ValueShape::Result(value,_)=>Ok(*value),
      _=>fail("? requires an Option/Result operand"),

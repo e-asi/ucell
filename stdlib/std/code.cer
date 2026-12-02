@@ -1,0 +1,12 @@
+//! Per-VM module discovery and versioned loading.
+module std_code;
+pub async fn add_patha(directory:String)->Result<bool,String>{return await std::code::add_patha(directory);}
+pub async fn add_pathz(directory:String)->Result<bool,String>{return await std::code::add_pathz(directory);}
+pub async fn del_path(directory:String)->Result<bool,String>{return await std::code::del_path(directory);}
+pub async fn get_path()->Result<Vec<String>,String>{return await std::code::get_path();}
+pub async fn which(module_name:String)->Result<String,String>{return await std::code::which(module_name);}
+pub async fn is_loaded(module_name:String)->Result<bool,String>{return await std::code::is_loaded(module_name);}
+pub async fn all_loaded()->Result<Vec<String>,String>{return await std::code::all_loaded();}
+pub async fn ensure_loaded(module_name:String)->Result<String,String>{return await std::code::ensure_loaded(module_name);}
+pub async fn load_file(module_name:String)->Result<String,String>{return await std::code::load_file(module_name);}
+pub async fn apply(module_name:String,function_name:String,arguments:Vec<String>)->Result<String,String>{return await std::code::apply(module_name,function_name,arguments);}

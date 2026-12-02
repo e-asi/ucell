@@ -139,6 +139,16 @@ pub struct Machine{
  pub(crate) vectors:Option<Arc<ucellc_mir::vector_liveness::VectorPlan>>,
 }
 struct RegisterBudget{costs:Vec<usize>,live:usize,views:Option<resumable_jit::ViewCache>}
+impl RegisterBudget{
+ #[inline]
+ fn replace_cost(&mut self,r:Reg,cost:usize,caller_bytes:usize)->Result<(),Fault>{
+  let previous=self.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
+  let live=self.live.checked_sub(*previous).and_then(|n|n.checked_add(cost))
+   .filter(|n|n.checked_add(caller_bytes).is_some_and(|total|total<=MAX_MANAGED_FRAME_BYTES))
+   .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+  self.live=live;*previous=cost;Ok(())
+ }
+}
 #[derive(Default)]
 struct RegisterBuffers{registers:Vec<Option<Value>>,costs:Vec<usize>}
 const REGISTER_POOL_BYTES:usize=256*1024;
@@ -397,11 +407,7 @@ impl Machine{
   if let Some(memory)=&mut self.memory{
    let shape=self.function.kinds.get(r.0).ok_or_else(||Fault::InvalidPlan("unknown typed register".into()))?;
    let cost=match known_cost{Some(bytes)=>bytes,None=>eval::typed_logical_bytes(&value,shape)?};
-   let previous=memory.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
-   let live=memory.live.checked_sub(*previous).and_then(|live|live.checked_add(cost))
-    .filter(|total|total.checked_add(self.calls.as_ref().map_or(0,|calls|calls.bytes())).is_some_and(|sum|sum<=MAX_MANAGED_FRAME_BYTES))
-    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
-   memory.live=live;*previous=cost;
+   memory.replace_cost(r,cost,self.calls.as_ref().map_or(0,|calls|calls.bytes()))?;
   }
   let dest=self.registers.get_mut(r.0)
    .ok_or_else(||Fault::InvalidPlan("SSA destination out of bounds".into()))?;

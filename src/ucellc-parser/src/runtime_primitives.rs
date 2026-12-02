@@ -104,7 +104,22 @@ pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (_,ops)=CONCURRENT.iter().find(|(candidate,_)|*candidate==module)?;
  ops.iter().find(|(candidate,_,_)|*candidate==op).map(|(_,_,result)|(module,op,*result))
 }
-pub fn is_builtin(name:&str)->bool{name==SLEEP_MS||is_io(name)||is_process(name)||concurrent_operation(name).is_some()}
+pub const CODE_OPERATIONS: &[(&str,&[(&str,&str)],&str)] = &[
+ ("std::code::add_patha",&[("directory","String")],"bool"),
+ ("std::code::add_pathz",&[("directory","String")],"bool"),
+ ("std::code::del_path",&[("directory","String")],"bool"),
+ ("std::code::get_path",&[],"Vec<String>"),
+ ("std::code::which",&[("module","String")],"String"),
+ ("std::code::is_loaded",&[("module","String")],"bool"),
+ ("std::code::all_loaded",&[],"Vec<String>"),
+ ("std::code::load_file",&[("module","String")],"String"),
+ ("std::code::ensure_loaded",&[("module","String")],"String"),
+ ("std::code::apply",&[("module","String"),("function","String"),("arguments","Vec<String>")],"String"),
+];
+pub fn is_code(name:&str)->bool{name.starts_with("std::code::")&&CODE_OPERATIONS.iter().any(|(op,_,_)|*op==name)}
+pub const OBSERVER_LISTEN:&str="std::observer::listen";
+pub fn uses_host_driver(name:&str)->bool{name==OBSERVER_LISTEN||is_code(name)}
+pub fn is_builtin(name:&str)->bool{uses_host_driver(name)||name==SLEEP_MS||is_io(name)||is_process(name)||concurrent_operation(name).is_some()}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ActorOperation{NodeInfo,NodeName,Nodes,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,SendAfter,CancelTimer,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,Child,ChildStatus,ChildInfo,ChildReady,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}

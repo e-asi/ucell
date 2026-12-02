@@ -9,12 +9,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use ucell_arb::{sign, verify, Bundle, Entry};
 use ucellc_parser::{Item, Program};
 use ucellc_project::bundle::compile_project_checked;
 use ucellc_project::config::ProjectConfig;
-use crate::release_journal::CounterStore;
+use crate::release_journal::{atomic_write, atomic_write_private, CounterStore};
 
 pub fn run(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
@@ -134,33 +134,35 @@ fn load_or_create_signing_key(
             let text = std::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 signing key")?;
             decode_hex_key(text)?
         };
-        let pub_path = key_path.with_extension("pub");
-        return Ok((SigningKey::from_bytes(&bytes), pub_path));
+        let signing = SigningKey::from_bytes(&bytes);
+        let public = signing.verifying_key().to_bytes();
+        let mut pub_path = key_path.with_extension("pub");
+        if fs::read(&pub_path).ok().as_deref() != Some(&public) {
+            let fingerprint: String = public.iter().map(|b| format!("{b:02x}")).collect();
+            pub_path = release_dir.join(format!("{fingerprint}.pub"));
+            atomic_write(&pub_path, &public)?;
+        }
+        return Ok((signing, pub_path));
     }
     if !opts.dev_key {
         return Err("missing signing key: pass --key KEY_FILE or --dev-key for local dev signing".into());
     }
     let key_path = release_dir.join("dev.key");
     let pub_path = release_dir.join("dev.pub");
-    if key_path.is_file() {
+    let signing = if key_path.is_file() {
         let raw = fs::read(&key_path).map_err(|e| format!("cannot read dev.key: {e}"))?;
         let bytes: [u8; 32] = raw.try_into().map_err(|_| "corrupted dev.key length")?;
-        return Ok((SigningKey::from_bytes(&bytes), pub_path));
+        SigningKey::from_bytes(&bytes)
+    } else {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| format!("cannot generate development signing key: {e}"))?;
+        atomic_write_private(&key_path, &seed)?;
+        SigningKey::from_bytes(&seed)
+    };
+    let public = signing.verifying_key().to_bytes();
+    if fs::read(&pub_path).ok().as_deref() != Some(&public) {
+        atomic_write(&pub_path, &public)?;
     }
-    // Deterministic dev seed derived from release_dir path + timestamp nanos (dev-only).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    let mut seed = [0u8; 32];
-    let tag = format!("ucell-dev-key:{}:{nanos}", release_dir.display());
-    for (i, b) in tag.as_bytes().iter().enumerate() {
-        seed[i % 32] ^= b.wrapping_mul((i as u8).wrapping_add(31));
-    }
-    let signing = SigningKey::from_bytes(&seed);
-    let verifying: VerifyingKey = signing.verifying_key();
-    fs::write(&key_path, signing.to_bytes()).map_err(|e| format!("write dev.key: {e}"))?;
-    fs::write(&pub_path, verifying.to_bytes()).map_err(|e| format!("write dev.pub: {e}"))?;
     Ok((signing, pub_path))
 }
 
@@ -223,7 +225,7 @@ fn check_actor_upgrades(
                     .state
                     .iter()
                     .zip(new_actor.state.iter())
-                    .any(|(a, b)| a.name != b.name || a.ty != b.ty)
+                    .any(|(a, b)| a.id != b.id || a.name != b.name || a.ty != b.ty)
             {
                 return Err(format!(
                     "actor {} changed state layout without bumping `version` from {old_v}",
@@ -249,10 +251,17 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     let release_dir = cfg.root.join("_build").join("releases");
     fs::create_dir_all(&release_dir)
         .map_err(|e| format!("cannot create {}: {e}", release_dir.display()))?;
+    // OS-owned lock is released even if another tool invocation crashes.
+    let release_lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(release_dir.join("publish.lock")).map_err(|e| format!("open release lock: {e}"))?;
+    release_lock.lock().map_err(|e| format!("lock release directory: {e}"))?;
+    let mut counter_store = CounterStore::load_or_init(&release_dir, 1)?;
+    let previous_revision = release_dir.join("snapshots").join(counter_store.floor().saturating_sub(1).to_string());
     let last_snapshot = release_dir.join("last");
     let compare_base = opts
         .from
         .as_deref()
+        .or_else(|| previous_revision.is_dir().then_some(previous_revision.as_path()))
         .or_else(|| last_snapshot.is_dir().then_some(last_snapshot.as_path()));
     let checked_actors = if let Some(prev) = compare_base {
         check_actor_upgrades(prev, &discovered)?
@@ -260,8 +269,35 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         Vec::new()
     };
 
-    // 3. Load durable anti-replay counter store and determine next release counter.
-    let mut counter_store = CounterStore::load_or_init(&release_dir, 1)?;
+    // Use the same explicit export/permission manifest as the runtime's signed bundle loader.
+    let descriptor_path = cfg.root.join(crate::spawn::DESCRIPTOR);
+    let mut entries = BTreeMap::new();
+    let mut source_paths = BTreeMap::new();
+    for (name, path) in &discovered {
+        let flat = format!("{name}.cer");
+        if let Ok(relative) = path.strip_prefix(&cfg.root) {
+            source_paths.insert(relative.to_string_lossy().replace('\\', "/"), flat.clone());
+        }
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        entries.insert(flat, Entry { kind: 2, bytes });
+    }
+    if descriptor_path.is_file() {
+        let metadata = crate::spawn::bounded_file(&descriptor_path, 8192)
+            .map_err(|e| format!("invalid deployment descriptor: {e:?}"))?;
+        for source in crate::spawn::deployment_sources(&metadata).map_err(|e| format!("invalid deployment descriptor: {e:?}"))? {
+            if entries.contains_key(&source) { continue; }
+            let flat = source_paths.get(&source).ok_or_else(|| format!("deployment source {source} is outside the project's module set"))?;
+            let bytes = entries[flat].bytes.clone();
+            entries.insert(source, Entry { kind: 2, bytes });
+        }
+        entries.insert(crate::spawn::DESCRIPTOR.into(), Entry { kind: 2, bytes: metadata });
+    } else if opts.batch.is_some() || discovered.values().any(|path| fs::read_to_string(path).ok()
+        .and_then(|src| ucellc_parser::parse_file(&src, path).ok())
+        .is_some_and(|program| program.items.iter().any(|item| matches!(item, Item::Actor(_))))) {
+        return Err(format!("Actor publication requires {} declaring the exported actors and handlers", descriptor_path.display()));
+    }
+
+    // 3. Choose a release counter while holding the project lock.
     let counter = match opts.explicit_counter {
         Some(c) => {
             counter_store.check_counter(c)?;
@@ -298,12 +334,6 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         cfg.app, cfg.vsn, cfg.entry, counter
     )
     .into_bytes();
-    let mut entries = BTreeMap::new();
-    for (mod_name, path) in &discovered {
-        let bytes = fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        entries.insert(format!("{mod_name}.cer"), Entry { kind: 2, bytes });
-    }
     let bundle = Bundle {
         manifest,
         target: crate::spawn::TARGET.to_owned(),
@@ -324,19 +354,22 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     let arb_path = opts.output.unwrap_or_else(|| {
         dist_dir.join(format!("{}-v{}-r{}.arb", cfg.app, cfg.vsn, counter))
     });
-    fs::write(&arb_path, &signed_bytes)
+    // Publish the source snapshot before advancing the counter. A failed attempt
+    // can retry this same revision; only the persisted floor selects a snapshot.
+    let snapshot = release_dir.join("snapshots").join(counter.to_string());
+    if snapshot.exists() {
+        fs::remove_dir_all(&snapshot).map_err(|e| format!("clear incomplete snapshot: {e}"))?;
+    }
+    fs::create_dir_all(&snapshot).map_err(|e| format!("create release snapshot: {e}"))?;
+    for name in discovered.keys() {
+        let flat = format!("{name}.cer");
+        atomic_write(&snapshot.join(&flat), &bundle.entries[&flat].bytes)
+            .map_err(|e| format!("write release snapshot {flat}: {e}"))?;
+    }
+    atomic_write(&arb_path, &signed_bytes)
         .map_err(|e| format!("cannot write {}: {e}", arb_path.display()))?;
-
-    // Persist monotonic counter & save source snapshot for next upgrade check.
     counter_store.advance_after_commit(counter)?;
-    if last_snapshot.exists() {
-        let _ = fs::remove_dir_all(&last_snapshot);
-    }
-    fs::create_dir_all(&last_snapshot)
-        .map_err(|e| format!("cannot create {}: {e}", last_snapshot.display()))?;
-    for (mod_name, path) in &discovered {
-        let _ = fs::copy(path, last_snapshot.join(format!("{mod_name}.cer")));
-    }
+    drop(release_lock);
 
     let release_id_hex: String = verified
         .release_id()
@@ -371,11 +404,7 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
 
     // 5. Optional batch push to running nodes via `ucell publish apply`.
     if let Some(batch_conf) = &opts.batch {
-        let batch_args = vec!["apply".to_owned(), batch_conf.display().to_string()];
-        let code = super::publish::run(&batch_args);
-        if code != 0 {
-            return Err(format!("publish apply failed with exit code {code}"));
-        }
+        super::publish::apply_upgrade(batch_conf, arb_path, verified.release_id())?;
     }
     Ok(())
 }

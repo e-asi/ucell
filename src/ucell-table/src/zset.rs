@@ -59,7 +59,6 @@ struct TreapNode {
     right: Option<Box<TreapNode>>,
 }
 
-
 impl Drop for TreapNode {
     fn drop(&mut self) {
         let mut stack = Vec::new();
@@ -104,7 +103,9 @@ impl TreapNode {
 
     #[inline]
     fn cmp_key(&self, score: OrderedScore, member: &[u8]) -> Ordering {
-        self.score.cmp(&score).then_with(|| self.member.as_ref().cmp(member))
+        self.score
+            .cmp(&score)
+            .then_with(|| self.member.as_ref().cmp(member))
     }
 
     fn split(
@@ -147,28 +148,43 @@ impl TreapNode {
     }
 
     fn insert(root: Option<Box<Self>>, new_node: Box<Self>) -> Option<Box<Self>> {
-        let (left, right) = Self::split(root, new_node.score, &new_node.member);
-        Self::merge(Self::merge(left, Some(new_node)), right)
-    }
-
-    fn remove(root: Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<Box<Self>> {
-        let mut node = root?;
-        match node.cmp_key(score, member) {
-            Ordering::Equal => Self::merge(node.left.take(), node.right.take()),
-            Ordering::Greater => {
-                node.left = Self::remove(node.left.take(), score, member);
-                node.update();
-                Some(node)
-            }
-            Ordering::Less => {
-                node.right = Self::remove(node.right.take(), score, member);
-                node.update();
-                Some(node)
-            }
+        let Some(mut node) = root else {
+            return Some(new_node);
+        };
+        if new_node.priority >= node.priority {
+            let mut new_node = new_node;
+            (new_node.left, new_node.right) =
+                Self::split(Some(node), new_node.score, &new_node.member);
+            new_node.update();
+            return Some(new_node);
         }
+        if node.cmp_key(new_node.score, &new_node.member) == Ordering::Less {
+            node.right = Self::insert(node.right.take(), new_node);
+        } else {
+            node.left = Self::insert(node.left.take(), new_node);
+        }
+        node.update();
+        Some(node)
     }
 
-    /// Strict O(log N) ascending 0-based rank.
+    // Keep the allocation and the random priority when changing a member's score.
+    fn take(root: &mut Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<Box<Self>> {
+        let node = root.as_mut()?;
+        let taken = match node.cmp_key(score, member) {
+            Ordering::Equal => {
+                let mut found = root.take().unwrap();
+                *root = Self::merge(found.left.take(), found.right.take());
+                found.size = 1;
+                return Some(found);
+            }
+            Ordering::Greater => Self::take(&mut node.left, score, member),
+            Ordering::Less => Self::take(&mut node.right, score, member),
+        };
+        node.update();
+        taken
+    }
+
+    /// Expected O(log N) ascending 0-based rank.
     fn rank(root: &Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<usize> {
         let mut cur = root.as_ref();
         let mut acc = 0usize;
@@ -185,7 +201,7 @@ impl TreapNode {
         None
     }
 
-    /// Strict O(log N + K) iterative ascending range `[start, stop]` (inclusive, 0-based).
+    /// Expected O(log N + K) iterative ascending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_asc(
         node: &Option<Box<Self>>,
         base_rank: usize,
@@ -234,7 +250,7 @@ impl TreapNode {
         }
     }
 
-    /// Strict O(log N + K) iterative descending range `[start, stop]` (inclusive, 0-based).
+    /// Expected O(log N + K) iterative descending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_desc(
         node: &Option<Box<Self>>,
         base_rank: usize,
@@ -281,7 +297,7 @@ impl TreapNode {
         }
     }
 
-    /// Strict O(log N + K) score-bounded ascending range `[min_ord, max_ord]`.
+    /// Expected O(log N + K) score-bounded ascending range `[min_ord, max_ord]`.
     fn collect_by_score(
         node: &Option<Box<Self>>,
         min_ord: OrderedScore,
@@ -314,6 +330,16 @@ struct ZSetInner {
 }
 
 impl ZSetInner {
+    fn move_score(&mut self, member: &[u8], old: OrderedScore, new: OrderedScore) {
+        if old == new {
+            return;
+        }
+        let mut node =
+            TreapNode::take(&mut self.root, old, member).expect("member has ranking node");
+        node.score = new;
+        self.root = TreapNode::insert(self.root.take(), node);
+    }
+
     #[inline]
     fn next_priority(&mut self) -> u64 {
         let mut x = self.rng_state;
@@ -363,7 +389,14 @@ impl ZSetTable {
     }
 
     pub fn reclamation_size(&mut self) -> (usize, usize) {
-        (self.len(), self.used_bytes())
+        (
+            self.inner
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .scores
+                .capacity(),
+            self.used_bytes(),
+        )
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -373,21 +406,10 @@ impl ZSetTable {
     pub fn zadd(&self, member: &[u8], score: f64) -> Result<bool, String> {
         let ord = OrderedScore::new(score)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(&old_score) = guard.scores.get(member) {
-            let old_ord = OrderedScore::new(old_score)?;
-            if old_ord != ord {
-                if let Some((key_arc, _)) = guard.scores.get_key_value(member) {
-                    let key_arc = Arc::clone(key_arc);
-                    let root = guard.root.take();
-                    let removed = TreapNode::remove(root, old_ord, &key_arc);
-                    let prio = guard.next_priority();
-                    guard.root = TreapNode::insert(
-                        removed,
-                        TreapNode::new(ord, Arc::clone(&key_arc), prio),
-                    );
-                    guard.scores.insert(key_arc, ord.0);
-                }
-            }
+        if let Some(score) = guard.scores.get_mut(member) {
+            let old = OrderedScore(*score);
+            *score = ord.0;
+            guard.move_score(member, old, ord);
             return Ok(false);
         }
 
@@ -414,24 +436,12 @@ impl ZSetTable {
             return Err("zset delta cannot be NaN".into());
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(&old_score) = guard.scores.get(member) {
-            let new_score = old_score + delta;
-            let new_ord = OrderedScore::new(new_score)?;
-            let old_ord = OrderedScore::new(old_score)?;
-            if old_ord != new_ord {
-                if let Some((key_arc, _)) = guard.scores.get_key_value(member) {
-                    let key_arc = Arc::clone(key_arc);
-                    let root = guard.root.take();
-                    let removed = TreapNode::remove(root, old_ord, &key_arc);
-                    let prio = guard.next_priority();
-                    guard.root = TreapNode::insert(
-                        removed,
-                        TreapNode::new(new_ord, Arc::clone(&key_arc), prio),
-                    );
-                    guard.scores.insert(key_arc, new_ord.0);
-                }
-            }
-            return Ok(new_ord.0);
+        if let Some(score) = guard.scores.get_mut(member) {
+            let old = OrderedScore(*score);
+            let updated = OrderedScore::new(*score + delta)?;
+            *score = updated.0;
+            guard.move_score(member, old, updated);
+            return Ok(updated.0);
         }
 
         let new_ord = OrderedScore::new(delta)?;
@@ -448,7 +458,9 @@ impl ZSetTable {
         let root = guard.root.take();
         guard.root = TreapNode::insert(root, TreapNode::new(new_ord, Arc::clone(&key_arc), prio));
         guard.scores.insert(key_arc, new_ord.0);
-        self.used_bytes.0.fetch_add(bytes_delta, AtomicOrdering::Release);
+        self.used_bytes
+            .0
+            .fetch_add(bytes_delta, AtomicOrdering::Release);
         self.entry_count.0.fetch_add(1, AtomicOrdering::Release);
         Ok(new_ord.0)
     }
@@ -463,17 +475,19 @@ impl ZSetTable {
         let Some((key_arc, old_score)) = guard.scores.remove_entry(member) else {
             return false;
         };
-        if let Ok(old_ord) = OrderedScore::new(old_score) {
-            let root = guard.root.take();
-            guard.root = TreapNode::remove(root, old_ord, &key_arc);
+        TreapNode::take(&mut guard.root, OrderedScore(old_score), &key_arc);
+        if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
+            guard.scores.shrink_to_fit();
         }
         let bytes_delta = key_arc.len().saturating_add(8);
-        self.used_bytes.0.fetch_sub(bytes_delta, AtomicOrdering::Release);
+        self.used_bytes
+            .0
+            .fetch_sub(bytes_delta, AtomicOrdering::Release);
         self.entry_count.0.fetch_sub(1, AtomicOrdering::Release);
         true
     }
 
-    /// Strict O(log N) 0-based ascending rank.
+    /// Expected O(log N) 0-based ascending rank.
     pub fn zrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let &score = guard.scores.get(member)?;
@@ -481,7 +495,7 @@ impl ZSetTable {
         TreapNode::rank(&guard.root, ord, member)
     }
 
-    /// Strict O(log N) 0-based descending rank.
+    /// Expected O(log N) 0-based descending rank.
     pub fn zrevrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let &score = guard.scores.get(member)?;
@@ -491,7 +505,17 @@ impl ZSetTable {
         total.checked_sub(1)?.checked_sub(asc)
     }
 
-    /// Strict O(log N + K) inclusive 0-based ascending range `[start, stop]`.
+    /// Page by rank without copying complete member binaries or waiting for a writer.
+    pub fn preview(&self,cursor:u64,limit:usize)->Option<(Option<u64>,Vec<crate::snapshots::RowPreview>)>{
+        let start=usize::try_from(cursor).ok()?;let limit=limit.clamp(1,64);
+        let guard=self.inner.try_read().ok()?;let mut members=Vec::with_capacity(limit);
+        TreapNode::collect_range_asc(&guard.root,0,start,start.saturating_add(limit-1),limit,&mut members);
+        let end=start.saturating_add(members.len());let next=(end<guard.scores.len()).then_some(end as u64);
+        drop(guard);
+        let rows=members.into_iter().map(|(member,score)|crate::snapshots::RowPreview::from_slices(&member,score.to_string().as_bytes())).collect();
+        Some((next,rows))
+    }
+    /// Expected O(log N + K) inclusive 0-based ascending range `[start, stop]`.
     pub fn zrange(&self, start: usize, stop: usize, max_items: usize) -> Vec<ZSetEntry> {
         if start > stop || max_items == 0 {
             return Vec::new();
@@ -503,7 +527,7 @@ impl ZSetTable {
         out
     }
 
-    /// Strict O(log N + K) inclusive 0-based descending range `[start, stop]`.
+    /// Expected O(log N + K) inclusive 0-based descending range `[start, stop]`.
     pub fn zrevrange(&self, start: usize, stop: usize, max_items: usize) -> Vec<ZSetEntry> {
         if start > stop || max_items == 0 {
             return Vec::new();
@@ -515,7 +539,7 @@ impl ZSetTable {
         out
     }
 
-    /// Strict O(log N + K) score-bounded ascending scan `[min_score, max_score]`.
+    /// Expected O(log N + K) score-bounded ascending scan `[min_score, max_score]`.
     pub fn zrange_by_score(
         &self,
         min_score: f64,
@@ -534,6 +558,10 @@ impl ZSetTable {
     }
 
     pub fn clear(&self) -> usize {
+        self.clear_detached().0
+    }
+
+    pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let (drained_scores, drained_root, removed) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let removed = guard.scores.len();
@@ -546,10 +574,10 @@ impl ZSetTable {
             self.entry_count.0.store(0, AtomicOrdering::Release);
             (scores, root, removed)
         };
-        // Drop off lock
-        drop(drained_root);
-        drop(drained_scores);
-        removed
+        if drained_scores.capacity() == 0 {
+            return (0, Vec::new());
+        }
+        (removed, vec![Box::new((drained_root, drained_scores))])
     }
 }
 
@@ -567,6 +595,19 @@ fn error_msg(e: Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_increment_preserves_both_score_indexes() {
+        let table = ZSetTable::new(2, 64);
+        table.zadd(b"a", f64::INFINITY).unwrap();
+        table.zadd(b"b", -0.0).unwrap();
+        assert!(table.zincrby(b"a", f64::NEG_INFINITY).is_err());
+        assert_eq!(table.zscore(b"a"), Some(f64::INFINITY));
+        assert_eq!(table.zrank(b"a"), Some(1));
+        assert_eq!(table.zscore(b"b").unwrap().to_bits(), 0);
+        assert_eq!(table.zincrby(b"b", 2.0).unwrap(), 2.0);
+        assert_eq!(table.zrank(b"b"), Some(0));
+    }
 
     #[test]
     fn zset_leaderboard_ops_and_quotas() {
@@ -690,7 +731,10 @@ mod tests {
                     .into_iter()
                     .map(|(m, s)| (m.to_vec(), s))
                     .collect();
-                assert_eq!(actual_desc, expected_desc, "zrevrange mismatch at step {step}");
+                assert_eq!(
+                    actual_desc, expected_desc,
+                    "zrevrange mismatch at step {step}"
+                );
 
                 for (rank, (m, _)) in expected_asc.iter().enumerate() {
                     assert_eq!(z.zrank(m), Some(rank), "zrank mismatch at step {step}");

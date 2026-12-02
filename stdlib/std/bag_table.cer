@@ -4,6 +4,10 @@
 module std_bag_table.
 export_all.
 
+/// 创建按需增长的表，容量由可用内存决定。
+new(): Result<u64, String> ->
+    std::bag_table::new_unbounded().
+
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
     std::bag_table::new(max_entries, max_bytes).
 

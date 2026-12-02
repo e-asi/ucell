@@ -53,6 +53,10 @@ fn descriptors(bytes:&[u8])->Result<Vec<Descriptor>,Vec<Diagnostic>>{
   if entries.len()>16{return Err(error("E_SPAWN_LIMIT","too many signed spawn entries"));}
  }if entries.is_empty(){return Err(error("E_SPAWN_DESCRIPTOR","empty spawn descriptor"));}Ok(entries)
 }
+pub(crate) fn deployment_sources(bytes: &[u8]) -> Result<Vec<String>, Vec<Diagnostic>> {
+    Ok(descriptors(bytes)?.into_iter().map(|entry| entry.source).collect())
+}
+
 #[derive(Clone)]
 pub struct Entry{pub key:String,pub release:[u8;32],pub key_id:String,pub counter:u64,pub limit:usize,pub handlers:BTreeSet<u32>,pub initializer:Option<u32>,pub(crate) source:String,pub(crate) source_file:String,pub(crate) io:bool,plan:resident::Plan}
 impl Entry{pub fn actor(&self)->&str{self.plan.actor_name()}pub fn contract(&self)->&ucellc_actor::nested_contract::ActorTypeContract{self.plan.contract()}}
@@ -109,11 +113,8 @@ impl Catalog{
     if descriptor.io&&entry_config.runtime.io.is_none(){return Err(error("E_SPAWN_IO","signed entry requests I/O but host did not authorize it"));}
     if !descriptor.io{entry_config.runtime.io=None;}
     let file=ucellc_parser::source_file_name(std::path::Path::new(&descriptor.source));
-    let plan=if let Some(previous)=previous{
-     resident::Plan::compile_verified_schema_aligned(source,file,&descriptor.actor,entry_config,verified.release_id(),verified.release_counter(),schema,Some(previous))?
-    }else{
-     resident::Plan::compile_verified_schema(source,file,&descriptor.actor,entry_config,verified.release_id(),verified.release_counter(),schema)?
-    };
+    let image=std::sync::Arc::new(ucell_code_lifetime::CodeImage::new(verified.release_counter(),verified.release_id(),schema,()));
+    let plan=resident::Plan::compile_image_aligned(source,file,&descriptor.actor,entry_config,image,previous)?;
     let contract=plan.contract();let mut handlers=BTreeSet::new();
     let resolve=|name:&str|contract.handlers.iter().find(|h|h.name==name||h.id.to_string()==name).map(|h|h.id).ok_or_else(||error("E_SPAWN_HANDLER","signed entry names an unknown Handler"));
     for name in descriptor.handlers{let id=resolve(&name)?;if !handlers.insert(id){return Err(error("E_SPAWN_HANDLER","duplicate signed Handler"));}

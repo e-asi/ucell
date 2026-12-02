@@ -73,15 +73,20 @@ pub fn max_codec_bytes()->Result<usize,String>{read(&CODEC_BYTES,"UCELL_MAX_CODE
 /// Eagerly validate all configured resource limits so invalid environment
 /// variables fail closed at startup rather than silently falling back.
 pub fn validate_all()->Result<(),String>{
- max_inline_bytes()?;
- max_native_stack_bytes()?;
- max_heap_bytes()?;
- max_container_items()?;
- max_type_depth()?;
- max_wire_bytes()?;
- max_wire_descriptor_bytes()?;
- max_wire_nodes()?;
- max_specializations()?;
- max_codec_bytes()?;
- Ok(())
+ // Each individual limit is initialized exactly once. A successful validation
+ // or its first error therefore remains valid for the rest of the process.
+ static CHECKED:OnceLock<Result<(),String>>=OnceLock::new();
+ CHECKED.get_or_init(||{
+  max_inline_bytes()?;
+  max_native_stack_bytes()?;
+  max_heap_bytes()?;
+  max_container_items()?;
+  max_type_depth()?;
+  max_wire_bytes()?;
+  max_wire_descriptor_bytes()?;
+  max_wire_nodes()?;
+  max_specializations()?;
+  max_codec_bytes()?;
+  Ok(())
+ }).clone()
 }

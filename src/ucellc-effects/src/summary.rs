@@ -78,6 +78,7 @@ impl Local{
             }
             Expr::Unary{operator,operand}=>{
                 match operator.as_str(){
+                    op if ucellc_parser::list_patterns::pack_word_endian(op).is_some()=>self.effects.add(Effects::ALLOCATE.union(Effects::MAY_FAIL)),
                     "await"=>self.effects.add(Effects::SUSPEND.union(Effects::MAY_FAIL)),
                     "try"|"-"=>self.effects.add(Effects::MAY_FAIL),
                     "!"|"bnot"|"&"=>{},
@@ -260,7 +261,7 @@ mod tests{
     use ucellc_parser::parse;
     #[test]
     fn graph_propagates_suspension_and_unknown_effects_through_recursion(){
-        let p=parse("async leaf(): i64 -> await remote(). a(flag: bool): i64 -> b(flag). b(flag: bool): i64 -> if flag -> leaf(); _ -> a(flag) end.").unwrap();
+        let p=parse("async leaf(): i64 -> await unresolved_call(). a(flag: bool): i64 -> b(flag). b(flag: bool): i64 -> if flag -> leaf(); _ -> a(flag) end.").unwrap();
         let e=summarize(&p).unwrap();
         assert!(e["a"].contains(Effects::SUSPEND));
         assert!(e["a"].contains(Effects::UNKNOWN));

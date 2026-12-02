@@ -39,9 +39,11 @@ cargo build --locked -p ucell -p ucell-noded
 .\target\debug\ucell.exe test tests/stdlib            # 并行运行 .cer 单元测试（支持 --filter / --allow-io / --json）
 .\target\debug\ucell.exe run-project examples/otp-demo main --json
 .\target\debug\ucell.exe run dist/my_app.ucp
-.\target\debug\ucell.exe upgrade my_app --signing-key <key.json> --target <node-url>
+.\target\debug\ucell.exe upgrade my_app --key <private-key-file> --batch <batch.conf>
 .\target\debug\ucell.exe doc stdlib/std --out docs/api
 ```
+
+Actor 工程热发布时，在工程根目录提供与节点一致的 [metadata/spawn-entries.txt](examples/signed-hot-update/package/metadata/spawn-entries.txt)，声明源码相对路径、导出 Handler、容量和 I/O 权限。纯源码便携包不携带平台 NIF 库，含 NIF 的项目通过 `run-project` 加载本机库。
 
 ### 交互式 Shell
 
@@ -74,3 +76,5 @@ Actor 调度使用可续跑的时间片；时间片用完后，就绪 Actor 排�
 | [scripts/](scripts/) | 发布打包工具 |
 
 继续阅读[语言参考](docs/language/语言参考.md)、[标准库 API 文档](docs/api/README.md)、[Shell 指南](docs/guide/Shell.md)、[测试入口](tests/README.md)或[Windows 候选包使用说明](docs/release/Windows候选包.md)。
+
+原生 Actor 单独编译新版本时，删除状态字段可以在原位置写一个 `reserved`，后续字段保持原有 ID。新字段追加到末尾。例如，`state { reserved, touched: bool = false, enabled: bool = false }` 保留第一个槽，两个现存字段的 ID 分别为 2 和 3。

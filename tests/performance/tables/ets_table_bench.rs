@@ -9,6 +9,7 @@ use std::time::Instant;
 use ucell_table::bag::BagTable;
 use ucell_table::ordered_set::OrderedSetTable;
 use ucell_table::snapshots::{Condition, SnapshotTable};
+mod ets_operations;
 
 fn report(name: &str, ops: usize, elapsed_ns: u128) {
     let ns_per_op = elapsed_ns as f64 / ops as f64;
@@ -187,6 +188,30 @@ fn bench_bags() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--paired-ops") {
+        let n = std::env::args().nth(2).expect("row count").parse().unwrap();
+        ets_operations::run(n);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--hot-bag") {
+        let n: usize = std::env::args().nth(2).map_or(20_000, |s| s.parse().unwrap());
+        let table = BagTable::new_bag(32, n, 8 * n + 3);
+        for i in 0..n {
+            assert!(table.insert(Box::from(&b"hot"[..]), Box::new((i as u64).to_be_bytes())).unwrap());
+        }
+        let start = Instant::now();
+        for i in 0..n {
+            assert_eq!(table.delete_object(b"hot", &(i as u64).to_be_bytes()), 1);
+        }
+        assert_eq!((table.len(), table.used_bytes()), (0, 0));
+        let elapsed = start.elapsed();
+        if std::env::args().any(|s| s == "--json") {
+            println!("{{\"phase\":\"Delete\",\"mops\":{:.6}}}", n as f64 / elapsed.as_secs_f64() / 1e6);
+        } else {
+            report("bag::delete_object (one shared key)", n, elapsed.as_nanos());
+        }
+        return;
+    }
     println!("=== UCell ETS Table Performance Benchmark ===");
     bench_set_single();
     bench_set_concurrent();

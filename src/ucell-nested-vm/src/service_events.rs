@@ -18,7 +18,7 @@ pub struct Batch{pub events:Vec<Event>,pub lost_logs:u64,pub lost_failures:u64}
 #[derive(Default)]
 struct State{queue:VecDeque<(Event,usize)>,bytes:usize,logs:usize,sequence:u64,lost_logs:u64,lost_failures:u64}
 #[derive(Default)]
-pub struct Journal{enabled:AtomicBool,state:Mutex<State>}
+pub struct Journal{pub(crate) trace:std::sync::Arc<crate::scheduled_actor::observer_trace::Trace>,enabled:AtomicBool,state:Mutex<State>}
 impl Journal{
  pub fn enable(&self){self.enabled.store(true,Ordering::Release);}
  pub fn disable(&self){self.enabled.store(false,Ordering::Release);let mut state=crate::lock(&self.state);state.queue.clear();state.bytes=0;state.logs=0;}

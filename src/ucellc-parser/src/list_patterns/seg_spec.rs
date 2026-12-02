@@ -288,9 +288,17 @@ impl Parser<'_> {
     /// Lower a segmented binary construction `<<seg1, seg2, ...>>` into a `wrap_expr_block`
     /// building a `Binary` with `binary_new`, `binary_push`, and `binary_extend`.
     pub(crate) fn lower_segmented_binary(&mut self, segments: Vec<(Expr, SegSpec, bool)>) -> Expr {
+        let mut segments = segments.into_iter();
+        if let [(_, spec, _)] = segments.as_slice() {
+            if spec.kind == SegKind::Integer && spec.fixed_bit_width() == Some(64) {
+                let operator = if spec.little { PACK_WORD_LE } else { PACK_WORD_BE };
+                let (word, _, _) = segments.next().expect("single integer segment");
+                return Expr::Unary { operator: operator.into(), operand: Box::new(word) };
+            }
+        }
         let id = self.binding_id();
         let acc = format!("__ucell_bin_build_{id}");
-        let mut iter = segments.into_iter().peekable();
+        let mut iter = segments.peekable();
         // Appendable Binary Optimization (matching Erlang BEAM):
         // When the first segment is an unsized `var/binary`, reuse `var` directly
         // as the accumulator so CowBinary appends in-place in amortized O(1).

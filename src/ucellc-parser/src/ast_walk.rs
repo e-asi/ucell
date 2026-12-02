@@ -3,7 +3,7 @@
 //! nested expressions in named calls, record defaults, or overload resolution.
 use super::{ComprehensionOutput, Expr, Qualifier, Statement};
 
-pub(super) fn block(stmts: &mut [Statement], visit: &mut impl FnMut(&mut Expr)) {
+pub fn block(stmts: &mut [Statement], visit: &mut impl FnMut(&mut Expr)) {
     for stmt in stmts {
         match stmt {
             Statement::Let { value, .. } | Statement::Expr(value)
@@ -31,7 +31,7 @@ pub(super) fn block(stmts: &mut [Statement], visit: &mut impl FnMut(&mut Expr)) 
     }
 }
 
-pub(super) fn children(expr: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
+pub fn children(expr: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
     match expr {
         Expr::Integer(_) | Expr::UnsignedInteger(_) | Expr::WideInteger(_)
         | Expr::Float(_) | Expr::Boolean(_) | Expr::String(_) | Expr::Atom(_)

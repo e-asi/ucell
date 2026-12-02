@@ -4,11 +4,13 @@ use std::io::{BufRead, IsTerminal};
 use crate::shell::{Config, Session};
 use ucell_distributed::{cookie::Cookie, rpc_node};
 use ucellc_lexer::{Kind, Token, tokenize};
-use ucellc_mir::value_wire::ListReader;
+use ucellc_mir::value_wire::{ListReader, ListTail};
 use ucellc_parser::list_patterns::LINKED_LIST;
 
 const HELP: &str = "help()., bindings()., definitions()., drop(\"name\")., reset()., quit().\n\
 load(\"app.math\"). checks and loads a module from --module-root (default: .).\n\
+A qualified module call searches -pa directories, the module root, -pz directories and UCELL_CODE_PATH.\n\
+observer:start(). opens the VM Observer on 127.0.0.1:8080. Use observer:start(Port). to select a port.\n\
 reload(). checks all loaded modules and their dependencies before replacing them together.\n\
 modules(). lists explicit imports and all loaded modules, including dependencies.\n\
 node(). displays the local name; nodes(). lists connected visible peers.\n\
@@ -108,7 +110,9 @@ fn needs_more_input(tokens: &[Token]) -> bool {
         tokens,
         [.., Token { kind: Kind::Symbol("."), .. }, Token { kind: Kind::Eof, .. }]
     );
-    !closers.is_empty() || !has_terminator
+    let const_terminated = matches!(tokens.first().map(|t| &t.kind), Some(Kind::Keyword("const")))
+        && matches!(tokens, [.., Token {kind: Kind::Symbol(";"), ..}, Token {kind: Kind::Eof, ..}]);
+    !closers.is_empty() || !(has_terminator || const_terminated)
 }
 fn write_line(text: &str) -> bool {
     let mut output = io::stdout().lock();
@@ -204,20 +208,13 @@ fn display_list(
     writer: &mut Json, head_shape: &ValueShape, raw_shape: &ValueShape, value: &Value,
 ) -> std::result::Result<(), ()> {
     writer.raw("[")?;
-    if matches!(value, Value::Variant { tag: 0, payload: None }) {
-        return writer.raw("]");
-    }
-    let Value::Variant { tag: 1, payload: Some(link) } = value else { return Err(()); };
-    let Value::Record(fields) = link.as_ref() else { return Err(()); };
-    let [head, Value::Record(carrier)] = fields.as_slice() else { return Err(()); };
-    let [Value::Bytes(tail)] = carrier.as_slice() else { return Err(()); };
+    let Some((head, mut tail)) = ListTail::first(value).map_err(|_| ())? else { return writer.raw("]"); };
     let reader = ListReader::new(raw_shape).map_err(|_| ())?;
     display_value(writer, head_shape, reader.head_shape, head)?;
-    let mut bytes = tail.as_slice();
-    while let Some((head, tail)) = reader.read(bytes).map_err(|_| ())? {
+    while let Some((head, next)) = tail.next(&reader).map_err(|_| ())? {
         writer.raw(", ")?;
         display_value(writer, head_shape, reader.head_shape, &head)?;
-        bytes = tail;
+        tail = next;
     }
     writer.raw("]")
 }
@@ -338,7 +335,7 @@ fn write_prompt(output: &mut impl Write, sequence: u64, name: Option<&str>, cont
 pub(super) fn run(parsed: Arguments) -> i32 {
     let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
         request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
-        module_root: parsed.module_root.unwrap_or_else(|| ".".into()) };
+        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()) };
     let mut session = match Session::new(config) { Ok(session) => session, Err(errors) => return render(Err(errors), parsed.json) };
     let node_config = parsed.runtime.node;
     let node_name = node_config.as_ref().map(|config| config.name.as_str());

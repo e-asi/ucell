@@ -30,7 +30,9 @@ pub fn inject(program:&Program)->Result<Program>{
   return Err(Error("compiler-owned async standard-library function cannot be redefined".into()));
  }
  let mut program=program.clone();
+ for &(name,parameters,result) in CODE_OPERATIONS{program.items.push(Item::Function(signature(name,parameters,Some(result))));}
  for function in [
+  signature(OBSERVER_LISTEN,&[("port","u64")],Some("String")),
   signature(SLEEP_MS,&[("milliseconds","u64")],None),
   signature(FS_APPEND,&[("path","String"),("bytes","Binary")],Some("u64")),
   signature(FS_APPEND_TEXT,&[("path","String"),("text","String")],Some("u64")),

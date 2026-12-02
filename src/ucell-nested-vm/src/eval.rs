@@ -485,7 +485,7 @@ impl Program{
 struct Metric{bytes:usize,work:u64}
 pub(super) fn binary_reader_width(op:ucellc_parser::value_builtins::ValueBuiltin)->Option<usize>{
  use ucellc_parser::value_builtins::ValueBuiltin::*;
- match op{BinaryReadI64|BinaryReadF64=>Some(8),BinaryReadUtf8Char=>Some(4),_=>None}
+ match op{BinaryUnpackU64|BinaryReadI64|BinaryReadF64=>Some(8),BinaryReadUtf8Char=>Some(4),_=>None}
 }
 // Bounds shared by interpreted value calls and the JIT codec helper.
 pub(super) fn value_call_budget(input_bytes:usize,input_work:u64)->Result<(u64,usize),Error>{

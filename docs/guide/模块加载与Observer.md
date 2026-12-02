@@ -1,0 +1,122 @@
+# 模块加载与 Web Observer
+
+## 模块从哪里加载
+
+`ucell run FILE.cer` 和 `ucell serve FILE.cer` 默认搜索入口文件的目录。`run-project` 使用项目根目录。`shell` 使用 `--module-root DIR`，默认为当前目录。模块名 `domain.math` 对应目录中的 `domain/math.cer`。
+
+```console
+ucell run main.cer -pa lib -pz vendor
+ucell run-project . main -pa lib
+ucell shell --module-root src -pz vendor
+```
+
+搜索顺序为最后一次指定的 `-pa` 优先，其后是入口目录，再按顺序搜索 `-pz` 和环境变量 `UCELL_CODE_PATH` 中的目录。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号。命中第一个文件后即校验其声明和依赖，错误会指出该文件。随包标准库使用保留名称。使用 `.ucp` 时，包内模块优先于外部目录。
+
+源码中的 `peer:calc(3)` 或 `domain::math::identity(8)` 会自动查找相应模块。程序启动时链接静态引用，Shell 在提交时解析首次引用。Shell 也支持 `load("peer").`、`reload().` 和 `modules().`。
+
+## 部署编译模块与查询编译信息
+
+`ucell compile` 默认把每个模块写入项目的 `ebin` 目录。部署时可以只复制依赖的 `.ucm` 文件。点分模块 `domain.math` 的产物是 `domain.math.ucm`。搜索每个目录时先查 `domain/math.cer`，再查 `domain.math.ucm`。目录之间仍遵循 `-pa` 和 `-pz` 的优先级。
+
+```console
+ucell compile . --out-dir ebin --debug-info --deterministic
+ucell shell -pa ebin
+```
+
+每个编译模块自动导出 `module_info/0` 和 `module_info/1`。它们返回 UCell 的 `Json`，可以直接交给 `std::json::get` 或 `std::json::stringify`。在 Shell 中可以逐项查询。
+
+```erlang
+domain::math::module_info().
+domain::math::module_info('exports').
+domain::math::module_info('compile').
+domain::math::module_info('debug_info').
+```
+
+| 键 | 内容 |
+| --- | --- |
+| `module` | 模块名 |
+| `exports` | 对外可调用的函数，以 `[名称, 参数个数]` 表示，包含编译器导出的两个查询函数以及可用的位置默认参数简写 |
+| `functions` | 编译时的函数签名，包含模块内私有函数 |
+| `actors` | 本模块声明的 Actor 类型名 |
+| `compile` | UCM 编译组件和版本、格式版本、源码 FNV-1a 校验值、调试和确定性设置；普通构建另含源码位置 |
+| `debug_info` | 开启 `--debug-info` 后，按 `名称/参数个数` 查询函数声明的行列 |
+
+查询不存在的键返回 JSON `null`。显式定义占用的 `module_info/0` 或 `module_info/1` 会收到编译错误。旧版 UCM 可以加载，其反射由当前链接器从模块内容生成。直接运行源码或源码包时，`compile.input` 为 `cer`。
+
+| 编译选项 | 行为 |
+| --- | --- |
+| `-o DIR`、`--out-dir DIR` | 指定产物目录，相对路径从项目根目录解析 |
+| `--debug-info` | 写入函数声明行列，供调试工具查询 |
+| `--deterministic` | 省略构建源码路径。相同源码和编译设置在不同项目根目录可生成字节相同的 UCM |
+| `--force` | 重编命中缓存的模块 |
+| `-v`、`--verbose` | 在标准错误中逐模块列出产物路径，可与 `--json` 同用 |
+
+`ucell compile --help` 可查看命令行用法。切换调试或确定性选项会使旧产物缓存失效。UCM 当前仍包含源码，便于 VM 重新链接；关闭调试信息仅省略行列索引。
+
+## 在运行中的 VM 加载模块
+
+`std::code` 的操作均返回 `Result<成功类型,String>`。可以直接调用，也可以导入 `std.code` 并使用 `std_code:ensure_loaded("peer")`。每个 VM 独立保存搜索路径和加载版本，首次运行代码管理操作时才启动工作线程。
+
+| 操作 | 行为 |
+| --- | --- |
+| `get_path()` | 返回有序的文件系统搜索目录 |
+| `add_patha(dir)`、`add_pathz(dir)`、`del_path(dir)` | 将目录移至最前、最后或从搜索序列移除。支持启动时配置的根目录及其子目录 |
+| `which(name)` | 返回当前找到的路径、`builtin:` 或 `package:` 来源 |
+| `is_loaded(name)`、`all_loaded()` | 查询入口已链接的模块以及动态加载的模块和依赖 |
+| `ensure_loaded(name)` | 已加载时直接返回，否则查找并校验模块 |
+| `load_file(name)` | 重新读取并校验完整依赖图。成功后发布新版本，失败后旧版本仍可调用 |
+| `apply(name, function, arguments)` | 首次调用时加载模块，调用同步模块中的公开、具体函数。参数为 UCell 常量文本，结果为 CLI 约定的 JSON 文本 |
+
+```rust
+async fn main()->Result<String,String>{
+    args:Vec<String>=vec_new();
+    vec_push(args,"3");
+    return await std::code::apply("peer","calc",args);
+}
+```
+
+`apply` 使用调用方的执行期限和预算，适用于无输出的同步计算。64 位整数按 CLI 约定编码为 JSON 字符串。新版本对后续动态调用生效，入口启动时已链接的调用继续使用其代码镜像。运行中 Actor 的代码和状态升级使用项目已有的发布/升级接口。
+
+## 启动浏览器监控
+
+运行中的 VM 可以随时开启监控。在 `ucell shell` 输入以下任一调用，末尾的句点提交命令。
+
+```erlang
+observer:start().
+observer:start(9090).
+observer:start(0).
+```
+
+无参数时监听 `127.0.0.1:8080`。传入端口号可以选择其他本机端口，`0` 由操作系统分配。调用返回 `Ok("http://127.0.0.1:端口/#凭据")`。同一 VM 再次请求当前端口或 `0` 会取得原链接。请求另一个端口、传入超范围的端口号或端口已被占用时返回 `Err`。首次绑定失败后可以在原 VM 换端口重试。应用源码和 Actor 处理函数中也可以直接调用 `observer:start(Port)`，包内网页沿用同一份资源模块。
+
+也可以在启动时指定监听地址。
+
+```console
+ucell serve service.cer --actor Counter --observer 127.0.0.1:0
+ucell pack . --out dist/app.ucp
+ucell run dist/app.ucp --observer 127.0.0.1:8080
+```
+
+打开 stderr 打印的完整链接。端口 `0` 会选择空闲端口。页面通过同一端口的 HTTP 加载并连接 WebSocket。访问凭据位于 URL 的 `#` 后，浏览器在建立连接后用它鉴权。进程退出时监控随之关闭。跨机器访问可使用受控网络，或通过支持 WebSocket 的 HTTPS 反向代理访问。
+
+构建 UCell 时，前端 HTML、CSS 和 JavaScript 被编入只导出 `page()` 的 `std.observer_assets` 模块。`pack` 和 `escriptize` 均把这份 `.cer` 源码写入 `.ucp`。服务启动时读取模块中的字符串常量并复用页面字节。源码运行以及旧包使用 VM 内置资源。发布只需分发 UCell 运行时和应用包。
+
+## 监控指标与分页
+
+| 页签 | 可以查看的信息 |
+| --- | --- |
+| System | VM 版本与编译目标、CPU 与调度线程、进程内存、运行时间、就绪队列、I/O、Actor、Atom、表及资源限额。 |
+| Load Charts | 进程 CPU、就绪队列、常驻内存、读写速率及等待项趋势，以及本页调度线程的 CPU、停放状态和本地队列。CPU 百分比从两次采样间的线程或进程 CPU 时间计算。 |
+| Memory Allocators | 分配器、常驻与峰值、原子名称和回复载荷、I/O 内存预留、各表行数和载荷字节。展开可查看当前构建的分配器报告。 |
+| Applications | 应用和版本、入口、静态链接和动态加载的模块、监督者与子 Actor、重启策略和累计重启、退出次数。 |
+| Processes | Actor 类型、状态、队列、调用燃料、调用内存峰值与代码版本。点“详情”看处理器、截止时间、调用栈、状态字段名和普通邮箱预览。 |
+| Ports | VM 的协议驱动句柄、所属 Actor、父句柄、I/O 驱动容量与请求统计，以及当前 Observer 连接。 |
+| Sockets | VM 的 TCP/TLS 监听与连接、系统描述符、地址族、本地和远端地址、等待读写、握手和缓冲区。 |
+| Table Viewer | 表类型、所有者、权限、条目、载荷字节与配置限额。点“查看行”打开该表的分页预览。 |
+| Trace Overview | 手动开始后可查看创建、投递、接收、调度、完成、失败及退出事件，可按 Actor ID 筛选。每台 VM 共用最近 512 个事件的环形缓冲区，显示覆盖及竞争丢弃数。退出追踪页会取消当前连接的订阅。 |
+
+浏览器通过同源 WebSocket 请求当前页，同时最多有一条在途查询。采样间隔可设为 1、3、5 或 10 秒，暂停后可以手动刷新；隐藏页面会断开采样连接。趋势图最多保留 90 个点。单个连接可连续取 4 页，此后持续请求每 250 毫秒放行一次。服务支持 16 个同时连接的客户端。
+
+每页最多显示 48 条。Actor 和表目录按 ID 定位下一页。Set 和 Cache 按分片位置翻页，OrderedSet 按分区，ZSet 按排名。Bag 和 DuplicateBag 输入十六进制键后可查看同键对象。私有表只显示元数据。每个键和值各显示前 32 字节及原始长度。Cache 预览跳过过期项，保留命中计数与淘汰顺序。
+
+分页读取实时数据。并发增删时，相邻页之间可能出现位置变化。扫描稀疏或过期分区时，即使本页为空也可能还有下一页。遇到竞争会提示稍后重试。表的载荷字节只计键值数据，进程总内存看常驻内存；平台或执行后端没有提供的计数显示为 `—`。

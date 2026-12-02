@@ -1386,7 +1386,8 @@ impl Plan {
                 }
                 if let (Op::Index { dest, .. }, Some(width)) = (op, record::width(f, op)) { row_widths[dest.0] = Some(width); }
                 if let Op::Call { name, .. } = op {
-                    if !leaves.contains_key(name) && !ucellc_mir::codecs::is_builtin(name)
+                    if ucellc_async_mir::owned::table_point_callee(name).is_none()
+                        && !leaves.contains_key(name) && !ucellc_mir::codecs::is_builtin(name)
                         && !crate::cranelift_jit::is_host_call(name) && crate::nif::parse_nif_callee(name).is_none()
                     {
                         if let Some(body) = helpers.and_then(|table| table.get(name)) {

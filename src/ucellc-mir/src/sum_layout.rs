@@ -36,80 +36,180 @@ pub enum ValueShape{
  Struct{name:String,fields:Vec<(String,ValueShape)>},
  Enum{name:String,variants:Vec<(String,Option<ValueShape>)>},
 }
-/// Copy-on-Write reference-counted byte buffer (Erlang Refc Binary semantics).
-/// Cloning across Actor boundaries, `std::table`, or VM frames is O(1) (`Arc::clone`).
-/// Mutating operations copy only when shared (`Arc::make_mut`).
-#[derive(Clone,Debug,Default,Eq)]
-pub struct SharedBytes(std::sync::Arc<Vec<u8>>);
-impl SharedBytes{
- #[inline] pub fn new()->Self{Self(std::sync::Arc::new(Vec::new()))}
- #[inline] pub fn with_capacity(cap:usize)->Self{Self(std::sync::Arc::new(Vec::with_capacity(cap)))}
- #[inline] pub fn from_vec(v:Vec<u8>)->Self{Self(std::sync::Arc::new(v))}
- #[inline] pub fn as_slice(&self)->&[u8]{&self.0}
- #[inline] pub fn len(&self)->usize{self.0.len()}
- #[inline] pub fn is_empty(&self)->bool{self.0.is_empty()}
- #[inline] pub fn capacity(&self)->usize{self.0.capacity()}
- #[inline] pub fn make_mut(&mut self)->&mut Vec<u8>{std::sync::Arc::make_mut(&mut self.0)}
- #[inline] pub fn push(&mut self,byte:u8){self.make_mut().push(byte);}
- #[inline] pub fn extend_from_slice(&mut self,slice:&[u8]){self.make_mut().extend_from_slice(slice);}
- #[inline] pub fn clear(&mut self){self.make_mut().clear();}
- #[inline] pub fn truncate(&mut self,len:usize){self.make_mut().truncate(len);}
- #[inline] pub fn reserve(&mut self,additional:usize){self.make_mut().reserve(additional);}
- #[inline] pub fn into_vec(self)->Vec<u8>{std::sync::Arc::try_unwrap(self.0).unwrap_or_else(|a|(*a).clone())}
- #[inline] pub fn to_vec(&self)->Vec<u8>{(*self.0).clone()}
- #[inline] pub fn as_arc(&self)->&std::sync::Arc<Vec<u8>>{&self.0}
- #[inline] pub fn from_arc(arc:std::sync::Arc<Vec<u8>>)->Self{Self(arc)}
+/// Copy-on-write byte storage shared by actor messages and VM frames.
+#[derive(Clone)]
+pub struct SharedBytes(ByteStorage);
+
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone)]
+enum ByteStorage {
+    Vector(Arc<Vec<u8>>),
+    Word(Arc<FrozenBytes<[u8; 8]>>),
+    Snapshot(Arc<FrozenBytes<Arc<[u8]>>>),
 }
-impl std::ops::Deref for SharedBytes{
- type Target=[u8];
- #[inline] fn deref(&self)->&[u8]{&self.0}
+
+// Existing users can retain an Arc<Vec<u8>>. Build that representation only
+// when asked, and share it between every clone of the same frozen payload.
+struct FrozenBytes<T> {
+    data: T,
+    vector: OnceLock<Arc<Vec<u8>>>,
 }
-impl AsRef<[u8]> for SharedBytes{
- #[inline] fn as_ref(&self)->&[u8]{&self.0}
+
+impl<T: AsRef<[u8]>> FrozenBytes<T> {
+    fn new(data: T) -> Arc<Self> {
+        Arc::new(Self { data, vector: OnceLock::new() })
+    }
+
+    fn as_arc(&self) -> &Arc<Vec<u8>> {
+        self.vector.get_or_init(|| Arc::new(self.data.as_ref().to_vec()))
+    }
+
+    fn writable_vector(&self) -> Arc<Vec<u8>> {
+        self.vector.get().cloned().unwrap_or_else(|| Arc::new(self.data.as_ref().to_vec()))
+    }
+
+    fn into_vec(self: Arc<Self>) -> Vec<u8> {
+        match Arc::try_unwrap(self) {
+            Ok(frozen) => match frozen.vector.into_inner() {
+                Some(vector) => Arc::unwrap_or_clone(vector),
+                None => frozen.data.as_ref().to_vec(),
+            },
+            Err(frozen) => frozen.data.as_ref().to_vec(),
+        }
+    }
 }
-impl PartialEq for SharedBytes{
- #[inline] fn eq(&self,other:&Self)->bool{std::sync::Arc::ptr_eq(&self.0,&other.0)||*self.0==*other.0}
+
+impl SharedBytes {
+    #[inline] pub fn new() -> Self { Self::from_vec(Vec::new()) }
+    #[inline] pub fn with_capacity(cap: usize) -> Self { Self::from_vec(Vec::with_capacity(cap)) }
+    #[inline] pub fn from_vec(v: Vec<u8>) -> Self { Self::from_arc(Arc::new(v)) }
+    #[inline] pub fn from_arc(v: Arc<Vec<u8>>) -> Self { Self(ByteStorage::Vector(v)) }
+
+    #[inline] pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            ByteStorage::Vector(v) => v.as_slice(),
+            ByteStorage::Word(v) => &v.data,
+            ByteStorage::Snapshot(v) => &v.data,
+        }
+    }
+
+    #[inline] pub fn len(&self) -> usize { self.as_slice().len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.as_slice().is_empty() }
+    #[inline] pub fn capacity(&self) -> usize {
+        match &self.0 {
+            ByteStorage::Vector(v) => v.capacity(),
+            ByteStorage::Word(_) => 8,
+            ByteStorage::Snapshot(v) => v.data.len(),
+        }
+    }
+
+    /// A consuming caller may move this allocation without copying its bytes.
+    #[inline] pub fn is_unique_vec(&self) -> bool {
+        matches!(&self.0, ByteStorage::Vector(v) if Arc::strong_count(v) == 1)
+    }
+
+    #[inline] pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        let vector = match &self.0 {
+            ByteStorage::Vector(_) => None,
+            ByteStorage::Word(v) => Some(v.writable_vector()),
+            ByteStorage::Snapshot(v) => Some(v.writable_vector()),
+        };
+        if let Some(vector) = vector { self.0 = ByteStorage::Vector(vector); }
+        let ByteStorage::Vector(vector) = &mut self.0 else { unreachable!() };
+        Arc::make_mut(vector)
+    }
+
+    #[inline] pub fn push(&mut self,byte:u8){self.make_mut().push(byte);}
+    #[inline] pub fn extend_from_slice(&mut self,slice:&[u8]){self.make_mut().extend_from_slice(slice);}
+    #[inline] pub fn clear(&mut self){self.make_mut().clear();}
+    #[inline] pub fn truncate(&mut self,len:usize){self.make_mut().truncate(len);}
+    #[inline] pub fn reserve(&mut self,additional:usize){self.make_mut().reserve(additional);}
+
+    #[inline] pub fn into_vec(self) -> Vec<u8> {
+        match self.0 {
+            ByteStorage::Vector(v) => Arc::unwrap_or_clone(v),
+            ByteStorage::Word(v) => v.into_vec(),
+            ByteStorage::Snapshot(v) => v.into_vec(),
+        }
+    }
+
+    #[inline] pub fn to_vec(&self) -> Vec<u8> { self.as_slice().to_vec() }
+    #[inline] pub fn as_arc(&self) -> &Arc<Vec<u8>> {
+        match &self.0 {
+            ByteStorage::Vector(v) => v,
+            ByteStorage::Word(v) => v.as_arc(),
+            ByteStorage::Snapshot(v) => v.as_arc(),
+        }
+    }
 }
-impl PartialEq<[u8]> for SharedBytes{
- #[inline] fn eq(&self,other:&[u8])->bool{self.0.as_slice()==other}
+
+impl Default for SharedBytes { fn default() -> Self { Self::new() } }
+impl std::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedBytes").field(&self.as_slice()).finish()
+    }
 }
-impl PartialEq<&[u8]> for SharedBytes{
- #[inline] fn eq(&self,other:&&[u8])->bool{self.0.as_slice()==*other}
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    #[inline] fn deref(&self) -> &[u8] { self.as_slice() }
 }
-impl PartialEq<Vec<u8>> for SharedBytes{
- #[inline] fn eq(&self,other:&Vec<u8>)->bool{self.0.as_slice()==other.as_slice()}
+impl AsRef<[u8]> for SharedBytes {
+    #[inline] fn as_ref(&self) -> &[u8] { self.as_slice() }
 }
-impl PartialEq<SharedBytes> for Vec<u8>{
- #[inline] fn eq(&self,other:&SharedBytes)->bool{self.as_slice()==other.0.as_slice()}
+impl Eq for SharedBytes {}
+impl PartialEq for SharedBytes {
+    #[inline] fn eq(&self, other: &Self) -> bool {
+        let (a,b) = (self.as_slice(),other.as_slice());
+        std::ptr::eq(a,b) || a == b
+    }
 }
-impl PartialOrd for SharedBytes{
- #[inline] fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}
+impl PartialEq<[u8]> for SharedBytes {
+    #[inline] fn eq(&self,other:&[u8])->bool{self.as_slice()==other}
 }
-impl Ord for SharedBytes{
- #[inline] fn cmp(&self,other:&Self)->std::cmp::Ordering{self.0.as_slice().cmp(other.0.as_slice())}
+impl PartialEq<&[u8]> for SharedBytes {
+    #[inline] fn eq(&self,other:&&[u8])->bool{self.as_slice()==*other}
 }
-impl std::hash::Hash for SharedBytes{
- #[inline] fn hash<H:std::hash::Hasher>(&self,state:&mut H){self.0.as_slice().hash(state);}
+impl PartialEq<Vec<u8>> for SharedBytes {
+    #[inline] fn eq(&self,other:&Vec<u8>)->bool{self.as_slice()==other.as_slice()}
 }
-impl From<Vec<u8>> for SharedBytes{
- #[inline] fn from(v:Vec<u8>)->Self{Self::from_vec(v)}
+impl PartialEq<SharedBytes> for Vec<u8> {
+    #[inline] fn eq(&self,other:&SharedBytes)->bool{self.as_slice()==other.as_slice()}
 }
-impl From<&[u8]> for SharedBytes{
- #[inline] fn from(s:&[u8])->Self{Self::from_vec(s.to_vec())}
+impl PartialOrd for SharedBytes {
+    #[inline] fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}
 }
-impl From<Box<[u8]>> for SharedBytes{
- #[inline] fn from(b:Box<[u8]>)->Self{Self::from_vec(b.into_vec())}
+impl Ord for SharedBytes {
+    #[inline] fn cmp(&self,other:&Self)->std::cmp::Ordering{self.as_slice().cmp(other.as_slice())}
 }
-impl From<std::sync::Arc<Vec<u8>>> for SharedBytes{
- #[inline] fn from(a:std::sync::Arc<Vec<u8>>)->Self{Self(a)}
+impl std::hash::Hash for SharedBytes {
+    #[inline] fn hash<H:std::hash::Hasher>(&self,state:&mut H){self.as_slice().hash(state);}
 }
-impl From<SharedBytes> for Vec<u8>{
- #[inline] fn from(b:SharedBytes)->Self{b.into_vec()}
+impl From<Vec<u8>> for SharedBytes {
+    #[inline] fn from(v:Vec<u8>)->Self{Self::from_vec(v)}
 }
-impl<'a> IntoIterator for &'a SharedBytes{
- type Item=&'a u8;
- type IntoIter=std::slice::Iter<'a,u8>;
- #[inline] fn into_iter(self)->Self::IntoIter{self.0.iter()}
+impl From<&[u8]> for SharedBytes {
+    #[inline] fn from(s:&[u8])->Self{Self::from_vec(s.to_vec())}
+}
+impl From<Box<[u8]>> for SharedBytes {
+    #[inline] fn from(b:Box<[u8]>)->Self{Self::from_vec(b.into_vec())}
+}
+impl From<Arc<Vec<u8>>> for SharedBytes {
+    #[inline] fn from(a:Arc<Vec<u8>>)->Self{Self::from_arc(a)}
+}
+impl From<[u8; 8]> for SharedBytes {
+    #[inline] fn from(word: [u8; 8]) -> Self { Self(ByteStorage::Word(FrozenBytes::new(word))) }
+}
+impl From<Arc<[u8]>> for SharedBytes {
+    #[inline] fn from(bytes: Arc<[u8]>) -> Self { Self(ByteStorage::Snapshot(FrozenBytes::new(bytes))) }
+}
+impl From<SharedBytes> for Vec<u8> {
+    #[inline] fn from(b:SharedBytes)->Self{b.into_vec()}
+}
+impl<'a> IntoIterator for &'a SharedBytes {
+    type Item=&'a u8;
+    type IntoIter=std::slice::Iter<'a,u8>;
+    #[inline] fn into_iter(self)->Self::IntoIter{self.as_slice().iter()}
 }
 /// Typed value tree for the bounded, compiler-owned inline layout.
 ///
@@ -209,9 +309,9 @@ pub(crate) fn map_key(value:&Value)->Result<MapKey<'_>>{
 }
 fn round_up(value:usize,align:usize)->Result<usize>{
  let extra=align.checked_sub(1)
-  .ok_or(LayoutError("invalid alignment".into()))?;
+  .ok_or_else(||LayoutError("invalid alignment".into()))?;
  value.checked_add(extra).map(|total|total&!extra)
-  .ok_or(LayoutError("layout size overflow".into()))
+  .ok_or_else(||LayoutError("layout size overflow".into()))
 }
 fn members<'a>(name:&str,names:impl Iterator<Item=&'a String>+Clone,count:usize)->Result<()>{
  if name.is_empty()||count==0{
@@ -344,7 +444,7 @@ impl ValueShape{
     ValueShape::Array(element,length)=>{
      let child=inner(element,depth+1)?;
      if !element.is_copy_value()||child.size==0{return bad("fixed Array elements require nonzero Copy values");}
-     let size=child.size.checked_mul(*length).ok_or(LayoutError("array layout overflow".into()))?;
+     let size=child.size.checked_mul(*length).ok_or_else(||LayoutError("array layout overflow".into()))?;
      check_inline_budget(size)?;
      Ok(Layout{size,align:child.align,tag_offset:None,payload_offset:None})
     },
@@ -368,7 +468,7 @@ impl ValueShape{
       let layout=inner(field,depth+1)?;
       align=align.max(layout.align);
       end=round_up(end,layout.align)?.checked_add(layout.size)
-       .ok_or(LayoutError("struct layout overflow".into()))?;
+       .ok_or_else(||LayoutError("struct layout overflow".into()))?;
       check_inline_budget(end)?;
      }
      let size=round_up(end,align)?;
@@ -393,7 +493,7 @@ impl ValueShape{
    for payload in payloads{let payload=payload?;align=align.max(payload.align);payload_size=payload_size.max(payload.size);}
    let payload_offset=round_up(tag_bytes,align)?;
    let end=payload_offset.checked_add(payload_size)
-    .ok_or(LayoutError("sum value layout overflow".into()))?;
+    .ok_or_else(||LayoutError("sum value layout overflow".into()))?;
    let size=round_up(end,align)?;
    check_inline_budget(size)?;
    Ok(Layout{
@@ -432,14 +532,32 @@ impl ValueShape{
   // Scalar layouts are intrinsically valid. Validate the logical tag directly
   // instead of allocating canonical bytes at every interpreter register write.
   if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))|(Self::Atom,Value::Atom(_))){return Ok(());}
-  self.layout()?;
+  if matches!(self,Self::Binary|Self::HeapText){
+   // These two handle layouts have no children or inline size checks.
+   value_limits::validate_all().map_err(LayoutError)?;
+  }else{
+   self.layout()?;
+  }
+  self.validate_laid_out_value(value)
+ }
+ // The enclosing layout checked every branch, including inactive payloads.
+ // Only walk the runtime value here. Every live container still checks its own quotas.
+ fn validate_laid_out_value(&self,value:&Value)->Result<()>{
+  match (self,value){
+   (Self::Option(_),Value::None)=>return Ok(()),
+   (Self::Option(child),Value::Some(value))|
+   (Self::Result(child,_),Value::Ok(value))|
+   (Self::Result(_,child),Value::Err(value))=>return child.validate_laid_out_value(value),
+   (Self::Binary,Value::Owned(_))|(Self::Atom,Value::Atom(_))=>return Ok(()),
+   (Self::Binary,Value::Bytes(bytes)) if bytes.len()<=max_heap_bytes()=>return Ok(()),
+   (Self::HeapText,Value::Text(text)) if text.len()<=max_heap_bytes()=>return Ok(()),
+   _=>{},
+  }
   if !self.contains_heap(){return self.validate_inline_value(value);}
   match (self,value){
-   (Self::HeapText,Value::Text(text)) if text.len()<=max_heap_bytes()=>Ok(()),
-   (Self::Atom,Value::Atom(name)) if name.len()<=MAX_ATOM_BYTES=>Ok(()),
    (Self::Slice(element),Value::Slice(values))=>{
     if values.len()>self.sequence_capacity()?{return bad("Slice exceeds its item or byte quota");}
-    for value in values{element.validate_value(value)?;}
+    for value in values{element.validate_laid_out_value(value)?;}
     Ok(())
    },
    (Self::Vector(element),Value::Vector{elements:values,capacity})=>{
@@ -453,7 +571,7 @@ impl ValueShape{
      Self::Bool=>values.iter().all(|v|matches!(v,Value::Bool(_))),
      _=>false,
     };
-    if !valid{for value in values{element.validate_value(value)?;}}
+    if !valid{for value in values{element.validate_laid_out_value(value)?;}}
     Ok(())
    },
    (Self::Map(entry),Value::Map(entries))=>{
@@ -462,25 +580,19 @@ impl ValueShape{
       .is_none_or(|bytes|bytes>max_heap_bytes()){return bad("Map exceeds its item or byte quota");}
     let mut seen=std::collections::HashSet::new();
     for (key,value) in entries{
-     key_shape.validate_value(key)?;value_shape.validate_value(value)?;
+     key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
      if !seen.insert(map_key(key)?){return bad("Map logical value contains duplicate keys");}
     }
     Ok(())
    },
-   (Self::Binary,Value::Bytes(bytes)) if bytes.len()<=max_heap_bytes()=>Ok(()),
-   (Self::Binary,Value::Owned(_))=>Ok(()),
-   (Self::Option(_),Value::None)=>Ok(()),
-   (Self::Option(child),Value::Some(value))=>child.validate_value(value),
-   (Self::Result(child,_),Value::Ok(value))|
-   (Self::Result(_,child),Value::Err(value))=>child.validate_value(value),
    (Self::Struct{fields,..},Value::Record(values)) if fields.len()==values.len()=>{
-    for ((_,shape),value) in fields.iter().zip(values){shape.validate_value(value)?;}
+    for ((_,shape),value) in fields.iter().zip(values){shape.validate_laid_out_value(value)?;}
     Ok(())
    },
    (Self::Enum{..},Value::Variant{tag,payload})=>{
     let slot=self.variant_slot(self.variant_for_tag(*tag)?)?;
     match (slot.payload,payload){
-     (None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_value(value),
+     (None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_laid_out_value(value),
      _=>bad("heap enum payload differs from active variant"),
     }
    },
@@ -1171,6 +1283,75 @@ mod tests{
   for shape in shapes{if shape.contains_heap(){continue;}for value in &values{
    assert_eq!(shape.validate_value(value).is_ok(),shape.encode(value).is_ok(),"{shape:?}, {value:?}");
   }}
+ }
+ #[test]
+ fn shared_binary_snapshots_pin_storage_and_detach_on_write(){
+  for size in [0,1,8,64,4096,512*1024]{
+   let source:Arc<[u8]>=vec![7;size].into();
+   let frozen=SharedBytes::from(Arc::clone(&source));
+   assert_eq!(frozen.as_slice().as_ptr(),source.as_ptr());
+   assert_eq!(frozen.capacity(),size);
+   let mut copy=frozen.clone();
+   assert!(matches!(&copy.0,ByteStorage::Snapshot(b) if b.vector.get().is_none()));
+   assert!(Arc::ptr_eq(frozen.as_arc(),copy.as_arc()));
+   copy.push(9);
+   assert_eq!(copy.len(),size+1);
+   assert_eq!(copy[size],9);
+   assert_eq!(frozen.as_slice(),source.as_ref());
+   assert_eq!(&**frozen.as_arc(),source.as_ref());
+  }
+ }
+
+ #[test]
+ fn packed_word_and_retained_vectors_keep_cow_and_capacity(){
+  let word=SharedBytes::from(*b"12345678");
+  let copy=word.clone();
+  assert_eq!(word.capacity(),8);
+  assert_eq!(copy.as_ptr(),word.as_ptr());
+  assert!(matches!(&word.0,ByteStorage::Word(b) if b.vector.get().is_none()));
+  assert!(!word.is_unique_vec());
+  let retained=Arc::clone(word.as_arc());
+  assert!(Arc::ptr_eq(copy.as_arc(),&retained));
+  let mut changed=copy;
+  changed.make_mut()[0]=9;
+  assert_eq!(retained[0],b'1');
+  assert_eq!(word.into_vec(),b"12345678");
+
+  let mut reserved=Vec::with_capacity(100);
+  reserved.extend_from_slice(b"hello");
+  let retained=Arc::new(reserved);
+  let mut binary=SharedBytes::from_arc(retained.clone());
+  assert_eq!(binary.capacity(),retained.capacity());
+  assert!(Arc::ptr_eq(binary.as_arc(),&retained));
+  assert!(!binary.is_unique_vec());
+  drop(retained);
+  assert!(binary.is_unique_vec());
+  let ptr=binary.as_ptr();
+  binary.make_mut()[0]=b'H';
+  let owned=binary.into_vec();
+  assert_eq!(owned.as_ptr(),ptr);
+  #[cfg(all(target_arch="x86_64",target_pointer_width="64"))]
+  {
+   assert_eq!(std::mem::size_of::<Value>(),48);
+   assert_eq!(std::mem::size_of::<Option<Value>>(),48);
+  }
+ }
+
+ #[test]
+ fn nested_heap_replies_check_active_values_and_inactive_shapes(){
+  use ValueShape as S;
+  let reply=S::Result(Box::new(S::Option(Box::new(S::Binary))),Box::new(S::HeapText));
+  let some=|v|Value::Ok(Box::new(Value::Some(Box::new(v))));
+  let packed=crate::heap_codec::owned_name(&S::U64,false).unwrap();
+  let Value::Ok(owned)=crate::heap_codec::execute(&packed,&[&Value::U64(3)]).unwrap() else {panic!("expected owned handle")};
+  for v in [some(Value::bytes(vec![1,2,3])),some(*owned),Value::Ok(Box::new(Value::None)),Value::Err(Box::new(Value::Text("failed".into())))]{
+   reply.validate_value(&v).unwrap();
+  }
+  for v in [some(Value::U64(3)),Value::None,Value::Ok(Box::new(Value::Bool(true))),Value::Err(Box::new(Value::bytes(vec![])))]{
+   assert!(reply.validate_value(&v).is_err());
+  }
+  let invalid=S::Result(Box::new(S::Binary),Box::new(S::Map(Box::new(S::Bool))));
+  assert!(invalid.validate_value(&Value::Ok(Box::new(Value::bytes(vec![])))).is_err());
  }
  #[test]
  fn logical_validation_still_checks_large_members_and_inactive_shapes(){

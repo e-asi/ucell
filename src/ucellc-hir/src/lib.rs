@@ -1017,6 +1017,12 @@ impl Context<'_>{
    }
    Expr::Group(inner)=>self.resolve_expected(inner,None),
    Expr::Unary{operator,operand}=>{
+    if ucellc_parser::list_patterns::pack_word_endian(operator).is_some(){
+     if !matches!(self.resolve(operand),Ty::I64|Ty::U64){
+      self.diagnostics.push(err("BinaryByteType","64-bit binary segments require i64 or u64"));
+     }
+     self.sequence_type(&Ty::Binary);self.reject_restricted_aggregate(&Ty::Binary);return Ty::Binary;
+    }
     if let Some(target)=ucellc_parser::narrow::checked_cast_target(operator){
      let value=self.resolve(operand);
      if !matches!(value,Ty::I64|Ty::U64|Ty::Narrow(_)|Ty::Wide(_)){
@@ -1682,6 +1688,7 @@ fn has_aggregate_expr(expr:&Expr,types:&AggregateTypes,
   Expr::Case{scrutinee,arms}=>has_aggregate_expr(scrutinee,types,functions)||
    arms.iter().any(|arm|has_aggregate_statements(&arm.body,types,functions)),
   Expr::Record{..}|Expr::Array(_)|Expr::Slice{..}|Expr::MapLiteral(_)|Expr::BinaryLiteral(_)|Expr::Comprehension{..}=>true,
+  Expr::Unary{operator,..} if ucellc_parser::list_patterns::pack_word_endian(operator).is_some()=>true,
   Expr::Index{base,index}=>has_aggregate_expr(base,types,functions)||has_aggregate_expr(index,types,functions),
   Expr::Variable(name)=>types.constructor(name).is_some(),
   Expr::Group(inner)|Expr::Field{base:inner,..}|Expr::Unary{operand:inner,..}=>

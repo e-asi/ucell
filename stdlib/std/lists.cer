@@ -212,10 +212,33 @@ unzip<A, B>(pairs: Vec<{A, B}>): {Vec<A>, Vec<B>} ->
     },
     {left, right}.
 
-/// 升序排序（稳定插入排序），对应 Erlang `lists:sort/1`。
+/// 升序排序（稳定排序），对应 Erlang `lists:sort/1`。
 sort<T>(xs: Vec<T>): Vec<T> ->
     out = clone(xs),
     n = len(out),
+    if n > 16 ->
+        width: u64 = 1,
+        while width < n {
+            merged: Vec<T> = vec:new();
+            lo: u64 = 0;
+            while lo < n {
+                mid = if width < n - lo -> lo + width; _ -> n end;
+                hi = if width < n - mid -> mid + width; _ -> n end;
+                left = lo;
+                right = mid;
+                while left < mid orelse right < hi {
+                    if right < hi andalso (left == mid orelse out[left] > out[right]) ->
+                        vec:push(merged, clone(out[right])), right += 1;
+                        _ -> vec:push(merged, clone(out[left])), left += 1
+                    end
+                }
+                lo = hi;
+            }
+            out = merged;
+            width = if width < n - width -> width + width; _ -> n end;
+        },
+        return out;
+    end,
     i: u64 = 1,
     while i < n {
         key = clone(out[i]);

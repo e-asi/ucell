@@ -207,6 +207,9 @@ impl Registry{
   for program in programs.into_iter().filter(|p|unique.insert(key(p))){
    let mut helpers=BTreeMap::<String,Function>::new();
    for(name,plan)in program.functions(){
+    if plan.helpers().iter().any(|helper|ucellc_async_mir::owned::table_point_callee(&helper.name).is_some()){
+     return negotiate(CompileError::Capability("native checkpoints require a canonical external-await table plan".into()),0,entries);
+    }
     for helper in plan.helpers(){if let Some(old)=helpers.insert(helper.name.clone(),helper.clone()){if old!=*helper{return Err("conflicting native helper definitions".into());}}}
     for(index,segment)in plan.segments().iter().enumerate(){
      definitions.push(Definition{program:key(&program),root:Some((name.clone(),index)),helper:String::new()});functions.push(segment.function.clone());entries+=1;
@@ -678,6 +681,17 @@ fn compile(ir:&str,entries:usize,config:&Config)->Result<Module,CompileError>{
  if !status.success(){return Err(CompileError::Capability(format!("native segment clang exited with {status}")));}
  let elapsed_ms=started.elapsed().as_secs_f64()*1000.0;
  load_module_from_dll(&output,serial,module_cfg,false,full_key,elapsed_ms)
+}
+#[cfg(all(test,any(windows,target_os="linux"),target_pointer_width="64"))]
+#[test]
+fn native_negotiation_keeps_managed_table_stubs_out_of_images(){
+ let source=ucellc_parser::parse("async fn entry(t:u64,k:Binary)->Result<Option<Binary>,String>{return await std::table::get(t,k);}").unwrap();
+ let plan=Arc::new(ucellc_async_mir::owned::lower_managed_program(&source,"entry").unwrap());
+ let config=Config::new(PathBuf::new());
+ assert!(matches!(Registry::prepare_negotiated(vec![Arc::clone(&plan)],&config,true),
+  Err(message) if message.contains("canonical external-await")));
+ assert!(matches!(Registry::prepare_negotiated(vec![plan],&config.with_mode(Mode::Preferred),true),
+  Ok(PrepareOutcome::Fallback{reason,..}) if reason.contains("canonical external-await")));
 }
 #[cfg(all(test,windows,target_pointer_width="64"))]
 #[path="native_resume_tests.rs"]mod resume_tests;

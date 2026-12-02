@@ -107,6 +107,9 @@ value_builtins! {
  BinaryReadF64 => "std::binary::read_f64",
  BinaryEncodeUtf8Char => "std::binary::encode_utf8_char",
  BinaryReadUtf8Char => "std::binary::read_utf8_char",
+ BinaryUnpackU64 => "std::binary::unpack_u64",
+ BinaryPackI64 => "std::binary::pack_i64",
+ BinaryPackU64 => "std::binary::pack_u64",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -226,6 +229,9 @@ impl ValueBuiltin{
    result(ty("Binary")),
   ),
   Self::BinaryCopy => (vec![ty("Binary"), ty("u64")], result(ty("Binary"))),
+  Self::BinaryPackI64 => (vec![ty("i64"), ty("bool")], ty("Binary")),
+  Self::BinaryPackU64 => (vec![ty("u64"), ty("bool")], ty("Binary")),
+  Self::BinaryUnpackU64 => (vec![ty("Binary"), ty("bool")], ty("u64")),
   Self::BinaryReadI64 => (vec![ty("Binary"), ty("u64"), ty("u64"), ty("bool")], ty("i64")),
   Self::BinaryEncodeFloat => (vec![ty("f64"), ty("u64"), ty("bool")], ty("Binary")),
   Self::BinaryReadF64 => (vec![ty("Binary"), ty("u64"), ty("u64"), ty("bool")], ty("f64")),

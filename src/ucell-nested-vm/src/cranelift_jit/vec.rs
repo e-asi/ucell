@@ -5,7 +5,6 @@
 //! automatically when `JitContext` drops, enforcing `sequence_capacity` and
 //! `max_memory_bytes`.
 
-use allocator_api2::SliceExt;
 use super::arena::{Arena, ArenaVec};
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 use std::ops::Range;
@@ -56,7 +55,8 @@ impl JitVec {
 /// Copy a range of flattened slots, detaching each owned element from the source.
 fn copy_elements(ctx: &mut JitContext, src: usize, range: Range<usize>, shape_id: u32) -> Option<ArenaVec<u64>> {
     let elem_slots = ctx.vecs[src].elem_slots;
-    let mut data = SliceExt::to_vec_in(&ctx.vecs[src].data[range], Arena);
+    let mut data = try_alloc_words(ctx, range.len())?;
+    data.extend_from_slice(&ctx.vecs[src].data[range]);
     clone_children(ctx, &mut data, elem_slots, shape_id)?;
     Some(data)
 }
@@ -89,11 +89,10 @@ fn grown_capacity(capacity: usize, needed: usize, max_len: usize) -> Option<usiz
 }
 
 fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
-    let next = ctx.heap_bytes.saturating_add(extra_bytes);
-    if next > ctx.max_memory_bytes {
+    let Some(next) = ctx.heap_bytes.checked_add(extra_bytes).filter(|&n| n <= ctx.max_memory_bytes) else {
         ctx.fault = FAULT_MEMORY;
         return false;
-    }
+    };
     ctx.heap_bytes = next;
     true
 }
@@ -114,7 +113,7 @@ fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
     }
 }
 
-fn try_alloc_words(ctx: &mut JitContext, words: usize) -> Option<ArenaVec<u64>> {
+pub(super) fn try_alloc_words(ctx: &mut JitContext, words: usize) -> Option<ArenaVec<u64>> {
     let Some(bytes) = words.checked_mul(8) else {
         ctx.fault = FAULT_MEMORY;
         return None;
@@ -141,26 +140,19 @@ fn try_reserve_extra(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bo
     if target_len <= old_cap {
         return true;
     }
-    let delta_words = target_len - old_cap;
-    let Some(min_bytes) = delta_words.checked_mul(8) else {
-        ctx.fault = FAULT_MEMORY;
-        return false;
-    };
-    if ctx.heap_bytes.checked_add(min_bytes).is_none_or(|n| n > ctx.max_memory_bytes) {
+    let available = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) / 8;
+    if target_len - old_cap > available {
         ctx.fault = FAULT_MEMORY;
         return false;
     }
-    if ctx.vecs[idx].data.try_reserve(extra_words).is_err() {
+    let preferred = old_cap.saturating_mul(2).max(4).max(target_len);
+    let capacity = if preferred - old_cap <= available { preferred } else { target_len };
+    if ctx.vecs[idx].data.try_reserve_exact(capacity - cur_len).is_err() {
         ctx.fault = FAULT_MEMORY;
         return false;
     }
-    let new_cap = ctx.vecs[idx].data.capacity();
-    if new_cap > old_cap {
-        let actual = (new_cap - old_cap).saturating_mul(8);
-        if !check_mem(ctx, actual) {
-            return false;
-        }
-    }
+    ctx.heap_bytes += (capacity - old_cap) * 8;
+    sync_vec_header(ctx, idx);
     true
 }
 
@@ -306,20 +298,15 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
     let len = ctx.vec_headers[idx].len as usize;
     let slots = vector.elem_slots;
     let next_len = len + 1;
-    if len >= vector.capacity {
-        let Some(new_logical_cap) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        };
-        vector.capacity = new_logical_cap;
-    }
-    let old_cap = vector.data.capacity();
-    append_slots(&mut vector.data, &ctx.vec_tmp, slots);
-    let new_cap = vector.data.capacity();
-    ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: next_len as u64 };
-    if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
+    let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
         return 0;
-    }
+    };
+    if !try_reserve_extra(ctx, idx, slots) { return 0; }
+    let vector = &mut ctx.vecs[idx];
+    append_slots(&mut vector.data, &ctx.vec_tmp, slots);
+    vector.capacity = capacity;
+    sync_vec_header(ctx, idx);
     next_len as u64
 }
 
@@ -379,11 +366,9 @@ pub(super) extern "C" fn jit_vec_set1(
         ctx.vecs[idx].data[pos] = val;
         handle
     } else {
-        let mut data = ctx.vecs[idx].data.clone();
+        let words = ctx.vecs[idx].data.len();
+        let Some(mut data) = copy_elements(ctx, idx, 0..words, u32::MAX) else { return 0; };
         data[pos] = val;
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: 1, max_len, capacity: cap, data })
     }
 }
@@ -417,11 +402,9 @@ pub(super) extern "C" fn jit_vec_set_tmp(
         ctx.vecs[idx].data[start..start + slots].copy_from_slice(&tmp[..slots]);
         handle
     } else {
-        let mut data = ctx.vecs[idx].data.clone();
+        let words = ctx.vecs[idx].data.len();
+        let Some(mut data) = copy_elements(ctx, idx, 0..words, u32::MAX) else { return 0; };
         data[start..start + slots].copy_from_slice(&ctx.vec_tmp[..slots]);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }
@@ -453,23 +436,16 @@ pub(super) extern "C" fn jit_vec_insert1(
         return 0;
     };
     if moved != 0 {
-        let old_cap = ctx.vecs[idx].data.capacity();
+        if !try_reserve_extra(ctx, idx, 1) { return 0; }
         ctx.vecs[idx].data.insert(pos, val);
         ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
-        if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
-            return 0;
-        }
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in(len + 1, Arena);
+        let Some(mut data) = try_alloc_words(ctx, len + 1) else { return 0; };
         data.extend_from_slice(&ctx.vecs[idx].data[..pos]);
         data.push(val);
         data.extend_from_slice(&ctx.vecs[idx].data[pos..]);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: 1, max_len, capacity: new_logical_cap, data })
     }
 }
@@ -503,24 +479,18 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
     };
     let byte_pos = pos * slots;
     if moved != 0 {
-        let old_cap = ctx.vecs[idx].data.capacity();
+        if !try_reserve_extra(ctx, idx, slots) { return 0; }
         let tmp = &ctx.vec_tmp;
         ctx.vecs[idx].data.splice(byte_pos..byte_pos, tmp[..slots].iter().copied());
         ctx.vecs[idx].capacity = new_logical_cap;
-        let new_cap = ctx.vecs[idx].data.capacity();
-        if new_cap > old_cap && !check_mem(ctx, (new_cap - old_cap).saturating_mul(8)) {
-            return 0;
-        }
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in((len + 1) * slots, Arena);
+        let Some(words) = (len + 1).checked_mul(slots) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut data) = try_alloc_words(ctx, words) else { return 0; };
         data.extend_from_slice(&ctx.vecs[idx].data[..byte_pos]);
         data.extend_from_slice(&ctx.vec_tmp[..slots]);
         data.extend_from_slice(&ctx.vecs[idx].data[byte_pos..]);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: new_logical_cap, data })
     }
 }
@@ -562,9 +532,6 @@ pub(super) extern "C" fn jit_vec_slice(
     let Some(data) = copy_elements(ctx, handle as usize, start * elem_slots..end * elem_slots, shape_id) else {
         return 0;
     };
-    if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-        return 0;
-    }
     push_vec(ctx, JitVec { elem_slots, max_len, capacity: end - start, data })
 }
 
@@ -588,9 +555,6 @@ pub(super) extern "C" fn jit_vec_from(
     let Some(data) = copy_elements(ctx, handle as usize, 0..count * elem_slots, shape_id) else {
         return 0;
     };
-    if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-        return 0;
-    }
     push_vec(ctx, JitVec { elem_slots, max_len: max_len as usize, capacity: count, data })
 }
 
@@ -695,10 +659,20 @@ pub(super) extern "C" fn jit_vec_extend(
         if !try_reserve_extra(ctx, idx, extra_words) {
             return 0;
         }
-        let Some(extra) = copy_elements(ctx, oidx, 0..extra_words, shape_id) else {
-            return 0;
-        };
-        ctx.vecs[idx].data.extend_from_slice(&extra);
+        if shape_id == u32::MAX {
+            if idx == oidx {
+                ctx.vecs[idx].data.extend_from_within(..extra_words);
+            } else {
+                let [dest, source] = ctx.vecs.get_disjoint_mut([idx, oidx]).expect("validated distinct handles");
+                dest.data.extend_from_slice(&source.data[..extra_words]);
+            }
+        } else {
+            let Some(extra) = copy_elements(ctx, oidx, 0..extra_words, shape_id) else {
+                return 0;
+            };
+            ctx.vecs[idx].data.extend_from_slice(&extra);
+            ctx.heap_bytes -= extra.capacity() * 8;
+        }
         ctx.vecs[idx].capacity = new_logical_cap;
         sync_vec_header(ctx, idx);
         handle
@@ -744,10 +718,7 @@ pub(super) extern "C" fn jit_vec_truncate(
         handle
     } else {
         let actual = keep.min(ctx.vecs[idx].data.len());
-        let data = SliceExt::to_vec_in(&ctx.vecs[idx].data[..actual], Arena);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
+        let Some(data) = copy_elements(ctx, idx, 0..actual, u32::MAX) else { return 0; };
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }
@@ -779,11 +750,9 @@ pub(super) extern "C" fn jit_vec_reverse(ctx: *mut JitContext, handle: u64, move
         rev(&mut ctx.vecs[idx].data);
         handle
     } else {
-        let mut data = ctx.vecs[idx].data.clone();
+        let words = ctx.vecs[idx].data.len();
+        let Some(mut data) = copy_elements(ctx, idx, 0..words, u32::MAX) else { return 0; };
         rev(&mut data);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }
@@ -823,11 +792,9 @@ pub(super) extern "C" fn jit_vec_swap(
         do_swap(&mut ctx.vecs[idx].data);
         handle
     } else {
-        let mut data = ctx.vecs[idx].data.clone();
+        let words = ctx.vecs[idx].data.len();
+        let Some(mut data) = copy_elements(ctx, idx, 0..words, u32::MAX) else { return 0; };
         do_swap(&mut data);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }
@@ -858,10 +825,7 @@ pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let data = SliceExt::to_vec_in(&ctx.vecs[idx].data[..keep], Arena);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
+        let Some(data) = copy_elements(ctx, idx, 0..keep, u32::MAX) else { return 0; };
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }
@@ -896,12 +860,9 @@ pub(super) extern "C" fn jit_vec_remove(
         sync_vec_header(ctx, idx);
         handle
     } else {
-        let mut data = ArenaVec::with_capacity_in((len - 1) * slots, Arena);
+        let Some(mut data) = try_alloc_words(ctx, (len - 1) * slots) else { return 0; };
         data.extend_from_slice(&ctx.vecs[idx].data[..start]);
         data.extend_from_slice(&ctx.vecs[idx].data[start + slots..]);
-        if !check_mem(ctx, data.capacity().saturating_mul(8)) {
-            return 0;
-        }
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
 }

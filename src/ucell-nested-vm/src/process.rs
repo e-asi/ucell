@@ -19,6 +19,7 @@ pub struct Context(Arc<Inner>);
 impl fmt::Debug for Context{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct("ProcessContext").field("argument_count",&self.0.arguments.len()).field("shutdown",&self.requested()).finish()}}
 impl Default for Context{fn default()->Self{Self::new(Vec::new(),Arc::new(AtomicBool::new(false))).unwrap()}}
 impl Context{
+ pub(crate) fn uptime(&self)->std::time::Duration{self.0.start.elapsed()}
  /// Create a context using a host shutdown flag. Accepts up to 128 arguments,
  /// each at most 4096 bytes and 64 KiB in total, with no NUL bytes.
  pub fn new(arguments:Vec<String>,shutdown:Arc<AtomicBool>)->Result<Self,String>{
@@ -37,7 +38,7 @@ impl Context{
  /// Set the shutdown flag. Returns true if the context was still running
  /// and this call was the first to set the host flag.
  pub fn request_shutdown(&self)->bool{let requested=self.requested();let previous=self.0.shutdown.swap(true,Ordering::AcqRel);!requested&&!previous}
- pub(crate) fn submit(&self,mut effect:Effect)->Result<(),Fault>{
+ pub(crate) fn submit(&self,mut effect:Effect)->Result<bool,Fault>{
   let request=effect.request();
   let output=match request.callee.as_str(){
    builtins::MONOTONIC_MS|builtins::MONOTONIC_US=>Some(ValueShape::U64),
@@ -62,7 +63,7 @@ impl Context{
    }
    builtins::MONOTONIC_US=>Some(Value::U64(self.0.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)),
    builtins::MONOTONIC_MS=>Some(Value::U64(self.0.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)),
-   builtins::WAIT_SHUTDOWN if !self.requested()=>{pending.push_back(Pending::Wait(effect));return Ok(());},
+   builtins::WAIT_SHUTDOWN if !self.requested()=>{pending.push_back(Pending::Wait(effect));return Ok(true);},
    builtins::WAIT_SHUTDOWN=>None,
    builtins::REQUEST_SHUTDOWN=>Some(Value::Bool(self.request_shutdown())),
    builtins::SHUTDOWN_REQUESTED=>Some(Value::Bool(self.requested())),
@@ -75,9 +76,9 @@ impl Context{
    Ok(reply)=>pending.push_back(Pending::Ready(reply)),
    Err((fault,effect,_))=>{effect.fail(fault.clone());return Err(fault);},
   }
-  Ok(())
+  Ok(!pending.is_empty())
  }
- pub(crate) fn poll(&self){
+ pub(crate) fn poll(&self)->bool{
   let mut pending=crate::lock(&self.0.pending);
   for _ in 0..pending.len(){
    let entry=pending.pop_front().unwrap();
@@ -91,5 +92,6 @@ impl Context{
    };
    publish(&mut pending,reply);
   }
+  !pending.is_empty()
  }
 }

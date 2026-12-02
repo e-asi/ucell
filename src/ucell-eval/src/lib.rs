@@ -9,6 +9,8 @@ mod node_status;
 #[cfg(test)]
 #[path="deployment_tests.rs"] mod deployment_tests;
 pub mod resident;
+mod observer;
+mod code_server;
 pub mod release_agent;
 pub mod release_journal;
 #[cfg(test)]
@@ -72,7 +74,7 @@ pub use ucell_nested_vm::eval::{Options,Outcome};
 pub const MAX_SOURCE_BYTES:usize=64*1024;
 const MAX_SOURCE_TOKENS:usize=4096;
 const MAX_SOURCE_NESTING:usize=64;
-const SNIPPET_ENTRY:&str="__ucell_eval_entry";
+const SNIPPET_ENTRY:&str=ucellc_project::EVAL_SNIPPET_ENTRY;
 const SNIPPET_PREFIX:&str="fn __ucell_eval_entry(){\n";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -104,6 +106,12 @@ pub struct Execution{pub outcome:Outcome,pub result_type:Option<ValueShape>,pub 
 pub struct ActorEntry{pub actor:String,pub handler:String,pub arguments:Vec<String>}
 #[derive(Clone,Debug)]
 pub struct Runtime{
+ pub code_modules:std::sync::Arc<[String]>,
+ pub application:Option<(String,String)>,
+ pub package_modules:Option<std::sync::Arc<std::collections::BTreeMap<String,String>>>,
+ pub code_path:ucellc_project::code_path::CodePath,
+ pub code_root:Option<std::path::PathBuf>,
+ pub observer:Option<std::net::SocketAddr>,
  /// Optional live JSON diagnostics on stderr for an explicit service entry.
  pub service_status_interval:Option<std::time::Duration>,
  /// Contract schema used by program entries importing remote Actors.
@@ -120,7 +128,7 @@ pub struct Runtime{
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
  pub native:Option<ucell_nested_vm::native_segments::Config>,
 }
-impl Default for Runtime{fn default()->Self{Self{service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:64,mailbox_capacity:64,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:64,mailbox_capacity:64,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}
@@ -220,7 +228,7 @@ pub fn evaluate(source:&str,mode:Mode,options:Options)->Result<Execution>{
 pub fn evaluate_with_runtime(source:&str,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
  evaluate_source(source,"<source>",mode,options,runtime)
 }
-fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
+fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:Runtime)->Result<Execution>{
  if mode==Mode::Program&&runtime.async_snippet{return Err(vec![Diagnostic::new("arguments","E_ARGUMENTS","async snippet mode requires a snippet")]);}
  check_source(source)?;
  let prefix=if runtime.async_snippet{"async fn __ucell_eval_entry(){\n"}else{SNIPPET_PREFIX};
@@ -232,10 +240,10 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,runtime:Runti
   Diagnostic::source("parse","E_PARSE",error.message,source,
    error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
  }).collect::<Vec<_>>())?;
- let ast=if mode==Mode::Program{
-  ucellc_project::link_standard_imports(ast).map_err(|error|vec![
-   Diagnostic::new("link","E_LINK",error.0)])?
- }else{ast};
+ let (ast,names)=if mode==Mode::Program{
+  runtime.code_path.directories(runtime.code_root.as_deref()).and_then(|paths|ucellc_project::link_code_image(ast,paths))
+ }else{ucellc_project::link_standard_snippet(ast)}.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.code_modules=names.into();
  dispatch(ast,mode,options,runtime)
 }
 /// Evaluate a bounded, linked synchronous or async-main project. Its loader
@@ -243,23 +251,28 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,runtime:Runti
 pub fn evaluate_project(root:&std::path::Path,entry_module:&str,options:Options)->Result<Execution>{
  evaluate_project_with_runtime(root,entry_module,options,Runtime::default())
 }
-pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,options:Options,runtime:Runtime)->Result<Execution>{
+pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","run-project accepts a parameterless main; start linked Actors from main")]);}
  if let Ok(cfg)=ucellc_project::config::ProjectConfig::load(root){
+  runtime.application=Some((cfg.app.clone(),cfg.vsn.clone()));
   if !cfg.nifs.is_empty(){
    ucell_nested_vm::nif::build_and_load_nifs(&cfg.root,&cfg.nifs,true)
     .map_err(|e|vec![Diagnostic::new("nif","E_NIF",e)])?;
   }
  }
- let ast=ucellc_project::load_dynamic(root,entry_module).map_err(|error|vec![
+ runtime.code_root=Some(root.to_owned());
+ let (ast,names)=ucellc_project::load_path_image(root,entry_module,false,&runtime.code_path).map_err(|error|vec![
   Diagnostic::new("link","E_LINK",error.0)])?;
- dispatch(ast,Mode::Program,options,runtime)
+ runtime.code_modules=names.into();dispatch(ast,Mode::Program,options,runtime)
 }
 pub fn evaluate_in_memory_project_with_runtime(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,options:Options,runtime:Runtime)->Result<Execution>{
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
- let ast=ucellc_project::load_in_memory_dynamic(modules,entry_module).map_err(|error|vec![
+ eval_package_modules(std::sync::Arc::new(modules.clone()),entry_module,options,runtime)
+}
+fn eval_package_modules(modules:std::sync::Arc<std::collections::BTreeMap<String,String>>,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
+ let (ast,names)=ucellc_project::load_memory_image(&modules,entry_module,false).map_err(|error|vec![
   Diagnostic::new("link","E_LINK",error.0)])?;
- dispatch(ast,Mode::Program,options,runtime)
+ runtime.package_modules=Some(modules);runtime.code_modules=names.into();dispatch(ast,Mode::Program,options,runtime)
 }
 /// Pre-compiled synchronous program that can invoke multiple 0-arity entry
 /// functions (such as `test_*`) without re-parsing, re-linking, or re-lowering.
@@ -304,9 +317,9 @@ impl PreparedSyncProgram{
 /// Evaluate a self-contained single-file `.ucp` package (Ways 3 & 4) directly in the VM.
 pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","package execution accepts a parameterless main")]);}
- let (ast,_meta)=ucellc_project::bundle::link_package(path,None).map_err(|error|vec![
-  Diagnostic::new("package","E_PACKAGE",error)])?;
- dispatch(ast,Mode::Program,options,runtime)
+ let pkg=ucellc_project::bundle::load_package(path).map_err(|error|vec![Diagnostic::new("package","E_PACKAGE",error)])?;
+ let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
+ eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
 }
 pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
  let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main" && f.is_async))
@@ -323,7 +336,7 @@ fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execu
  let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
  let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
  let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
- if is_async||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||ucellc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
+ if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||ucellc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
  if runtime.io.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","standard I/O requires async main, an async snippet or an Actor entry")]);}
  if runtime.node.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","node effects require a managed main or Actor entry")]);}
  let check_only=runtime.check_only;

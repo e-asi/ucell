@@ -239,6 +239,7 @@ impl Scanner{
    )).unwrap_or(Kind::Map(Box::new(Kind::Owned),Box::new(Kind::Owned))),
    Expr::Comprehension{output,qualifiers}=>self.comprehension_kind(output,qualifiers,locals),
    Expr::Unary{operator,operand}=>match operator.as_str(){
+    op if ucellc_parser::list_patterns::pack_word_endian(op).is_some()=>Kind::Bytes,
     "await"=>self.inferred_kind(operand,locals),
     "&"=>Kind::Borrow,
     "try"=>match self.inferred_kind(operand,locals){
@@ -563,6 +564,7 @@ impl Scanner{
    Expr::Group(inner)=>self.expr(inner,consume),
    Expr::Unary{operator,operand}=>{
     match operator.as_str(){
+     op if ucellc_parser::list_patterns::pack_word_endian(op).is_some()=>{self.expr(operand,false);Kind::Bytes}
      "&"=>{
       match Self::borrowed_root(operand){
        None=>self.diagnose("BorrowTemporary",

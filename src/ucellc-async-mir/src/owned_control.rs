@@ -3,8 +3,8 @@ use super::*;
 use crate::control;
 
 pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueShape>,result:Option<ValueShape>,
- helpers:&[ast::Function],helper_mir:Vec<Function>)->Result<OwnedPlan>{
- let graph=control::lower(program,&source.name,&[])?;
+ helpers:&[ast::Function],helper_mir:Vec<Function>,keep_sync_tails:bool)->Result<OwnedPlan>{
+ let graph=control::lower(program,&source.name,&[],keep_sync_tails)?;
  let source_spans=program.spans.get(&source.name).cloned();
  let mut await_calls:HashMap<String,VecDeque<nested::SourceLoc>>=HashMap::new();
  if let Some(s)=&source_spans{for (callee,loc) in &s.calls{await_calls.entry(callee.clone()).or_default().push_back(*loc);}}

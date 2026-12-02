@@ -19,8 +19,9 @@ fn connect(batch:&config::Batch,selected:Option<&NodeName>)->Result<(NodeManager
  }
  let endpoint=rpc::Endpoint::start(manager.identity().clone(),leases).map_err(|error|error.to_string())?;Ok((manager,endpoint))
 }
-pub(super) fn apply(batch:config::Batch,check:bool)->Result<()>{
+pub(super) fn apply(batch:config::Batch,check:bool,expected:Option<[u8;32]>)->Result<()>{
  let release=verified(&batch.common)?;
+ if expected.is_some_and(|id|id!=release){return Err("signed batch artifact changed before publication".into());}
  if check{return emit("checked",&[("mode","publish-apply".into()),("participants",batch.participants.len().to_string()),("release",crate::spawn::release_hex(&release))]);}
  let(mut manager,mut endpoint)=connect(&batch,None)?;let node=endpoint.handle();
  for participant in &batch.participants{let identity=node.peer_info(&participant.node).ok_or("missing participant")?.peer;

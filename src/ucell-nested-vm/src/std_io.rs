@@ -6,7 +6,7 @@
 //! or fenced out; registry backpressure never re-executes an operation.
 mod active;
 mod protocols;
-use std::collections::{HashMap,VecDeque};
+use std::collections::{BTreeMap,HashMap,VecDeque};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
@@ -67,8 +67,14 @@ pub struct Stats{
  /// Number of persistent resources in the latest reactor snapshot.
  pub sockets:usize,
 }
+pub enum ObserverResource {
+ Socket{ id:u64, owner:u64, socket:sockets::SocketInfo },
+ Port{ id:u64, owner:Option<u64>, protocol:&'static str, parent:Option<u64> },
+}
+struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
 struct Shared{
+ observer:SyncSender<ObserverQuery>,
  sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,budget:Mutex<Budget>,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  abandoned:Mutex<Vec<u64>>,retiring:Mutex<Vec<(u64,Arc<AtomicBool>)>>,sockets:AtomicUsize,
@@ -94,8 +100,14 @@ impl Handle{
  pub(crate) fn retire_actor(&self,id:u64)->Arc<AtomicBool>{
   let done=Arc::new(AtomicBool::new(false));lock(&self.shared.retiring).push((id,Arc::clone(&done)));let _=self.shared.waker.wake();done
  }
- pub(crate) fn stats(&self)->Stats{
-  let budget=lock(&self.shared.budget);
+ pub(crate) fn stats(&self)->Stats{self.read_stats(&lock(&self.shared.budget))}
+ pub(crate) fn observer_stats(&self)->Option<(Stats,&Config)>{Some((self.read_stats(&*self.shared.budget.try_lock().ok()?),&self.shared.config))}
+ pub(crate) async fn observer_page(&self,ports:bool,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
+  let (reply,rx)=tokio::sync::oneshot::channel();
+  self.shared.observer.try_send(ObserverQuery{ports,after,limit:limit.min(65),reply}).ok()?;
+  self.shared.waker.wake().ok()?; tokio::time::timeout(Duration::from_millis(250),rx).await.ok()?.ok()?
+ }
+ fn read_stats(&self,budget:&Budget)->Stats{
   Stats{inflight:budget.inflight,business_inflight:budget.business,request_bytes:budget.bytes,submitted:self.shared.submitted.load(Ordering::Relaxed),
    delivered:self.shared.delivered.load(Ordering::Relaxed),discarded:self.shared.discarded.load(Ordering::Relaxed),
    closed:self.shared.closed.load(Ordering::Acquire),sockets:self.shared.sockets.load(Ordering::Acquire)}
@@ -156,10 +168,11 @@ impl Driver{
   let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?;
   let pool=EffectExecutor::new(config.file_workers,config.max_inflight).map_err(input)?;
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
-  let shared=Arc::new(Shared{sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),
+  let (observer,queries)=mpsc::sync_channel(4);
+  let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),
    budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
-  let thread=thread::Builder::new().name("ucell-standard-io".into()).spawn(move||run(shared,receiver,reactor,sockets,pool))?;
+  let thread=thread::Builder::new().name("ucell-standard-io".into()).spawn(move||run(shared,receiver,reactor,sockets,pool,queries))?;
   Ok(Self{handle,thread:Some(thread)})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
@@ -293,7 +306,7 @@ impl SocketOwner{
   self.actor.upgrade().is_none_or(|actor|actor.is_closed())||self.scope.as_ref().is_some_and(|(budget,deadline)|budget.upgrade().is_none_or(|budget|budget.failure().is_some())||deadline.is_some_and(|at|Instant::now()>=at))
  }
 }
-fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut HashMap<u64,SocketOwner>){
+fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut BTreeMap<u64,SocketOwner>){
  let owner=SocketOwner::for_effect(&job.effect,job.effect.socket_owner());
  let mut created=None;let result=result.map(|value|match value{
   sockets::Value::Handle(handle)=>{created=Some(handle);Value::U64(handle)},sockets::Value::Count(count)=>Value::U64(count),
@@ -311,17 +324,31 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
-fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets:sockets::Reactor,pool:EffectExecutor){
+fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets:sockets::Reactor,pool:EffectExecutor,queries:Receiver<ObserverQuery>){
  let dns=match EffectExecutor::new(2,shared.config.max_inflight){Ok(pool)=>pool,Err(_)=>{Handle{shared:Arc::clone(&shared)}.close();return;}};
  let (sender,completed)=mpsc::sync_channel::<BlockingDone>(shared.config.max_inflight);
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
  let mut active=active::Subscriptions::default();
  let mut protocols=protocols::Driver::new(sockets.slots());
- let mut owners=HashMap::<u64,SocketOwner>::new();
+ let mut owners=BTreeMap::<u64,SocketOwner>::new();
  let mut blocking=HashMap::<u64,Blocking>::new();
  while !shared.closed.load(Ordering::Acquire){
+  if let Ok(q)=queries.try_recv(){
+   if !q.reply.is_closed(){
+    use std::ops::Bound::{Excluded,Unbounded};
+    let page=if q.ports{protocols.observer_page(q.after,q.limit)}else{
+     Some(owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit).filter_map(|(&id,o)|Some(ObserverResource::Socket{id,owner:o.actor_id,socket:sockets.observer_socket(id)?})).collect())
+    };
+    let _=q.reply.send(page);
+   }
+  }
   for handle in std::mem::take(&mut *lock(&shared.abandoned)){sockets.close(handle);}
-  let retired=owners.iter().filter(|(handle,owner)|!sockets.contains(**handle)||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
+  let now = Instant::now();
+  let retired = owners.iter().filter_map(|(&handle, owner)| {
+   let retire = !sockets.contains(handle) || owner.expired();
+   active.check_scope(handle, now, retire);
+   retire.then_some(handle)
+  }).collect::<Vec<_>>();
   for handle in retired{sockets.close(handle);owners.remove(&handle);}
   for _ in 0..64{
    let Ok(mut job)=receiver.try_recv() else{break;};
@@ -448,7 +475,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
   for(id,done)in retirements{
    protocols.retire(id);
    let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
-   for handle in handles{sockets.close(handle);owners.remove(&handle);}
+   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);}
    // Detached filesystem work keeps its reservation until the physical
    // worker/receipt releases it. It cannot be mistaken for retired work.
    if lock(&shared.budget).actors.contains_key(&id){lock(&shared.retiring).push((id,done));}else{done.store(true,Ordering::Release);}

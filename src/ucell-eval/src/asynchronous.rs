@@ -28,6 +28,9 @@ pub(super) fn check_linked_project(ast:Program)->Result<()>{
  let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,()));
  prepare_image_inner(ast,Mode::Program,"main",&runtime,image,true).map(|_|())
 }
+pub(crate) fn check_library(ast:Program,entry:&str,runtime:&Runtime)->Result<()>{
+ prepare_image_inner(ast,Mode::Program,entry,runtime,Arc::new(CodeImage::new(1,[0;32],1,())),true).map(|_|())
+}
 fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>,build:bool)->Result<Prepared>{
  if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
  if runtime.actor.is_some()&&mode==Mode::Snippet{return Err(error("entry","E_ENTRY","Actor selection requires a complete program"));}
@@ -58,7 +61,10 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
   ast.items.push(entry_actor(ENTRY_ACTOR,function));
   (ENTRY_ACTOR.into(),"Execute".into())
  };
- let plan=Arc::new(Plan::compile(&ast,&actor_name,image.state_schema).map_err(|fault|error("lower","E_ASYNC_MIR",ucellc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
+ // Native images and builds use the externally resumable segment layout.
+ let managed=!build&&runtime.native.is_none()&&runtime.service_update.is_none();
+ let compile_plan=if managed{Plan::compile_managed}else{Plan::compile};
+ let plan=Arc::new(compile_plan(&ast,&actor_name,image.state_schema).map_err(|fault|error("lower","E_ASYNC_MIR",ucellc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
  let signature=plan.contract().handlers.iter().find(|handler|handler.name==handler_name)
   .or_else(||handler_name.parse::<u32>().ok().and_then(|id|plan.contract().handlers.iter().find(|handler|handler.id==id)))
   .ok_or_else(||error("entry","E_HANDLER",format!("unknown Handler {actor_name}.{handler_name}")))?;
@@ -71,7 +77,9 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
  let handler=signature.id;let result=signature.output.clone();
  let needs_local=plan.handler_program(handler).unwrap().functions().values().flat_map(|function|function.segments()).any(|segment|
   matches!(&segment.exit,SegmentExit::Await{callee,..} if builtins::is_local_actor(callee)));
- let catalog=if needs_local||runtime.node.is_some()||runtime.service.is_some()||build{Some(Arc::new(ucell_nested_vm::local_actor::Catalog::compile(&local,Arc::clone(&image))
+ use ucell_nested_vm::local_actor::Catalog;
+ let compile_catalog=if managed{Catalog::compile_managed}else{Catalog::compile};
+ let catalog=if needs_local||runtime.node.is_some()||runtime.service.is_some()||build{Some(Arc::new(compile_catalog(&local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",ucellc_actor::local_actor::display_error(&format!("{fault:?}"))))?))}else{None};
  let catalog=if runtime.service.is_some(){Some(Arc::new(catalog.ok_or_else(||error("profile","E_SERVICE_CONFIG","service mode needs a local Actor catalog"))?.with_entry(actor_name.clone(),Arc::clone(&plan))))}else{catalog};
  // A service may select its local/remote backend from configuration. This
@@ -208,6 +216,8 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  let service=if let Some(catalog)=&prepared.catalog{Service::attach_local_with_node(&vm,config,Arc::clone(catalog),runtime.mailbox_capacity,runtime.io,node)}else{match runtime.io{
   Some(io)=>Service::attach_with_io(&vm,config,io),None=>Service::attach(&vm,config),
  }}.map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
+ let observer=crate::code_server::attach(&service,&runtime.code_path,runtime.code_root.clone(),runtime.code_modules.clone(),runtime.package_modules.clone(),runtime.application.clone());
+ observer.start_configured(runtime.observer)?;
  if runtime.service_status_interval.is_some(){service.enable_events();}
  let actor=service.spawn(Arc::clone(&prepared.plan),Arc::clone(&prepared.image),1)
   .map_err(|e|error("runtime","E_ACTOR",format!("{e:?}")))?;

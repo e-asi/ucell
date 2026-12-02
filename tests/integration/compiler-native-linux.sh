@@ -72,13 +72,17 @@ python3 - << 'PY' > "$CASES_TSV"
 import json
 with open("examples/native-checks/cases.json") as f:
     for item in json.load(f):
-        print(f"{item['source']}\t{item['exit']}")
+        print(f"{item['source']}\t{item['exit']}\t{item.get('maxHeapBytes', '')}")
 PY
 
-while IFS=$'\t' read -r src expected; do
+while IFS=$'\t' read -r src expected quota; do
   name="native-checks-$(basename "$src" .cer)"
   ll="$OUT_DIR/${name}.ll"
-  "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
+  if [ -n "$quota" ]; then
+    UCELL_MAX_HEAP_BYTES="$quota" "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
+  else
+    "$COMPILER" emit-llvm "examples/native-checks/${src}" "$ll"
+  fi
   if [ "$expected" = "-1073741795" ]; then
     expected=132
   fi

@@ -150,8 +150,8 @@ fn defer_early_return(flag: bool) -> i64 {
 test_lc07_optional_chain_and_checked_cast(): bool ->
     p1: Option<Profile> = Some(Profile { addr: Addr { zip: 90210 } }),
     p2: Option<Profile> = None,
-    z1 = p1?.addr?.zip ?? -1,
-    z2 = p2?.addr?.zip ?? -1,
+    z1 = p1?.addr.zip ?? -1,
+    z2 = p2?.addr.zip ?? -1,
     b_ok: Option<u8> = 200 as? u8,
     b_bad: Option<u8> = 300 as? u8,
     u16_neg: Option<u16> = -5 as? u16,

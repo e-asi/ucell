@@ -62,9 +62,10 @@ fn reject(mut incoming:Incoming,reason:&str){
 pub(super) fn run(config:config::Node,check:bool)->Result<()>{
  let mut counter_store=std::env::var_os("UCELL_PUBLISH_STATE_DIR").map(|d|crate::release_journal::CounterStore::load_or_init(Path::new(&d),config.common.minimum)).transpose()?;
  let effective_minimum=counter_store.as_ref().map_or(config.common.minimum,|s|s.floor());
+ let installed_minimum=config.common.minimum.max(effective_minimum.saturating_sub(1));
  let mut config=config;
  config.common.minimum=effective_minimum;
- let options=crate::spawn::Options{bundles:vec![config.common.bundle.clone()],trusted:config.common.trusted.clone(),allow:config.entries.iter().map(|entry|entry.key.clone()).collect(),minimum_counter:effective_minimum,capacity:64};
+ let options=crate::spawn::Options{bundles:vec![config.common.bundle.clone()],trusted:config.common.trusted.clone(),allow:config.entries.iter().map(|entry|entry.key.clone()).collect(),minimum_counter:installed_minimum,capacity:64};
  let runtime=resident::Config{attached_node:true,..Default::default()};
  let mut catalog=crate::spawn::Catalog::load(&options,runtime).map_err(diagnostics)?;
  let mut policies=BTreeMap::new();let mut plans=vec![];
@@ -98,7 +99,19 @@ pub(super) fn run(config:config::Node,check:bool)->Result<()>{
   if let Some(agent)=&mut installed.agent{agent.poll();}
   if let Some(incoming)=endpoint.receive_timeout(Duration::from_millis(2)).map_err(|error|error.to_string())?{
    match incoming.operation{
-    IncomingKind::Release{..}=>{match installed.control(&config,&node,&incoming){Ok(reply)=>{if let Err(error)=send_release(incoming,reply){emit("control_reply_failed",&[("message",error)])?;}},Err(error)=>reject(incoming,&error)}},
+    IncomingKind::Release{..}=>{match installed.control(&config,&node,&incoming){Ok(reply)=>{
+      // COMMIT still holds the admission fence. Make its verified counter durable
+      // before acknowledging it, so RELEASE cannot expose an unrecorded revision.
+      if reply.phase == Phase::Committed {
+       if let Some(store) = &mut counter_store {
+        let counter = installed.pending_policy.as_ref().and_then(|p| p.values().next())
+         .ok_or("committed transaction missing verified policy")?.counter;
+        if counter >= store.floor() {
+         config.common.minimum = store.advance_after_commit(counter)?;
+        }
+       }
+      }
+      if let Err(error)=send_release(incoming,reply){emit("control_reply_failed",&[("message",error)])?;}},Err(error)=>reject(incoming,&error)}},
     IncomingKind::Call=>{if calls.len()>=64{reject(incoming,"business inflight capacity reached");}else{match installed.admit(&node,&incoming){Ok(call)=>calls.push((incoming,call,None)),Err(error)=>reject(incoming,&error)}}},
     _=>reject(incoming,"this service exports fixed entry instances only"),
    }
@@ -118,9 +131,6 @@ pub(super) fn run(config:config::Node,check:bool)->Result<()>{
    emit("publication",&[("transaction",format!("{:?}",reply.transaction.parts())),("phase",format!("{:?}",reply.phase)),("release",crate::spawn::release_hex(&reply.release)),("actors",reply.actors.to_string())])?;
    if reply.phase==Phase::Released{
     releases+=1;
-    if let Some(store)=&mut counter_store{
-     if let Ok(next)=store.advance_after_commit(config.common.minimum){config.common.minimum=next;}
-    }
    }
   }
   if config.exit_after.is_some_and(|limit|releases>=limit)&&calls.is_empty()&&node.peer_info(&config.coordinator).is_some_and(|info|!info.connected){break;}

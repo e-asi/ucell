@@ -123,7 +123,10 @@ impl Expansion<'_>{
     let body=materialize(selected,vec![Statement::Expr(Expr::Binary{operator:"=".into(),left:Box::new(result.clone()),right:Box::new(right)})]);
     actions.push(Action::Statement(Statement::If{condition:if operator=="&&"{result.clone()}else{Expr::Unary{operator:"!".into(),operand:Box::new(result.clone())}},then_body:body,else_body:vec![]}));Ok((actions,result))
    },
-   Expr::Unary{operator,operand}=>{let(actions,operand)=self.expression(operand,expected)?;Ok((actions,Expr::Unary{operator:operator.clone(),operand:Box::new(operand)}))},
+   Expr::Unary{operator,operand}=>{
+    let hint=if ast::list_patterns::pack_word_endian(operator).is_some(){None}else{expected};
+    let(actions,operand)=self.expression(operand,hint)?;Ok((actions,Expr::Unary{operator:operator.clone(),operand:Box::new(operand)}))
+   },
    Expr::Binary{operator,left,right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
      places::validate(left,std::slice::from_ref(right.as_ref()))?;let(mut actions,left)=self.place(left)?;let hint=self.hints.ty(&left,None);

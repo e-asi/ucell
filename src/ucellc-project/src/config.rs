@@ -98,53 +98,35 @@ impl ProjectConfig {
         self.root.join("_build").join("deps")
     }
 
-    /// Discover all `.cer` modules across `src_dirs`, local `deps`, and fetched `_build/deps/*`,
-    /// enforcing project-wide flat module name uniqueness.
+    /// Follow the declared dependency graph. All Git checkouts belong to the root project.
     pub fn discover_modules(&self) -> Result<BTreeMap<String, PathBuf>, String> {
-        let mut modules: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut roots: Vec<PathBuf> = self
-            .src_dirs
-            .iter()
-            .map(|d| self.root.join(d))
-            .collect();
-        for (name, dep_spec) in &self.deps {
-            let resolved = match dep_spec {
-                DepSpec::Path(p) => self.root.join(p),
-                DepSpec::Git { .. } => self.deps_dir().join(name),
-            };
-            if resolved.join("src").is_dir() {
-                roots.push(resolved.join("src"));
-            } else if resolved.is_dir() {
-                roots.push(resolved);
+        self.collect_modules(false)
+    }
+
+    pub(crate) fn collect_modules(&self, portable: bool) -> Result<BTreeMap<String, PathBuf>, String> {
+        let mut modules = BTreeMap::new();
+        let mut pending = vec![self.clone()];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(project) = pending.pop() {
+            if !visited.insert(project.root.clone()) { continue; }
+            if portable && !project.nifs.is_empty() {
+                return Err(format!("portable packages cannot load NIF libraries from {}; use run-project with the native libraries installed", project.root.display()));
             }
-        }
-        // Also pick up transitive dependencies fetched into `_build/deps/*`.
-        let fetched_root = self.deps_dir();
-        if fetched_root.is_dir() {
-            if let Ok(entries) = fs::read_dir(&fetched_root) {
-                for entry in entries.flatten() {
-                    let dep_dir = entry.path();
-                    if dep_dir.is_dir() {
-                        let candidate = if dep_dir.join("src").is_dir() {
-                            dep_dir.join("src")
-                        } else {
-                            dep_dir
-                        };
-                        if !roots.contains(&candidate) {
-                            roots.push(candidate);
-                        }
-                    }
-                }
+            for source in &project.src_dirs {
+                let dir = project.root.join(source);
+                if dir.is_dir() { scan_cer_files(&dir, &mut modules)?; }
             }
-        }
-        for dir in roots {
-            if !dir.exists() {
-                continue;
+            for (name, spec) in &project.deps {
+                let dir = match spec {
+                    DepSpec::Path(path) => project.root.join(path),
+                    DepSpec::Git { .. } => self.deps_dir().join(name),
+                };
+                pending.push(Self::load(&dir)?);
             }
-            scan_cer_files(&dir, &mut modules)?;
         }
         Ok(modules)
     }
+
 }
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -183,6 +165,16 @@ fn scan_cer_files(root: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| format!("invalid module filename: {}", path.display()))?
                     .to_owned();
+                let stem = if dir != root {
+                    let source = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                    let declared = ucellc_parser::declared_module(&source)
+                        .map_err(|errors| format!("{}: {}", path.display(), errors[0].message))?;
+                    match declared {
+                        Some(name) if name.contains('.') && super::valid_module(&name)
+                            && (name == stem || path.ends_with(super::filename(Path::new(""), &name).map_err(|e| e.0)?)) => name,
+                        _ => stem,
+                    }
+                } else { stem };
                 if let Some(existing) = out.get(&stem) {
                     if existing != &path {
                         return Err(format!(

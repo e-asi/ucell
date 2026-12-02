@@ -7,9 +7,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use ucellc_project::bundle::{compile_project_checked, pack_project_checked};
+use ucellc_project::bundle::{compile_with_options, pack_project_checked, CompileOptions};
 use ucellc_project::config::ProjectConfig;
-use ucellc_project::deps::{ensure_deps, fetch_deps};
+use ucellc_project::deps::fetch_deps;
 
 pub fn recognizes(command: &str) -> bool {
     matches!(command, "new" | "get-deps" | "compile" | "pack" | "escriptize" | "build")
@@ -166,7 +166,35 @@ fn run_get_deps(args: &[String], json: bool) -> i32 {
 }
 
 fn run_compile(args: &[String], json: bool) -> i32 {
-    let (dir, _) = match parse_dir_and_out(args) {
+    if args.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help")) {
+        println!("ucell compile [DIR] [-o|--out-dir DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]\n\
+            --debug-info       Store function declaration line and column in the module\n\
+            --deterministic    Omit build source paths for reproducible artifacts\n\
+            --force            Rebuild even if the artifact matches\n\
+            --verbose          List each module and its artifact path on stderr\n\
+            --out-dir DIR      Write UCM files here (relative to project root or absolute)");
+        return 0;
+    }
+    let mut options = CompileOptions::default();
+    let mut verbose = false;
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--force" => options.force = true,
+            "--debug-info" => options.debug_info = true,
+            "--deterministic" => options.deterministic = true,
+            "-v" | "--verbose" => verbose = true,
+            "--out-dir" | "--out" | "-o" => {
+                let Some(dir) = iter.next().filter(|v| !v.is_empty() && !v.starts_with('-')) else {
+                    return fail("output directory option requires a directory", json);
+                };
+                paths.extend(["--out".to_owned(), dir.clone()]);
+            }
+            _ => paths.push(arg.clone()),
+        }
+    }
+    let (dir, out) = match parse_dir_and_out(&paths) {
         Ok(v) => v,
         Err(e) => return fail(&e, json),
     };
@@ -174,13 +202,20 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
-    let report = match compile_project_checked(&cfg, crate::check_linked_jit) {
+    let mut cfg = cfg;
+    if let Some(out) = out { cfg.out_dir = out; }
+    let report = match compile_with_options(&cfg, &options, crate::check_linked_jit) {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
     if !cfg.nifs.is_empty() {
         if let Err(e) = ucell_nested_vm::nif::build_and_load_nifs(&cfg.root, &cfg.nifs, true) {
             return fail(&e, json);
+        }
+    }
+    if verbose {
+        for module in &report.modules {
+            eprintln!("{module} -> {}", report.out_dir.join(format!("{module}.ucm")).display());
         }
     }
     if json {
@@ -260,9 +295,6 @@ fn run_build(args: &[String], json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
-    if let Err(e) = ensure_deps(&cfg) {
-        return fail(&e, json);
-    }
     let dist_dir = cfg.root.join(&cfg.dist_dir);
     if let Err(e) = fs::create_dir_all(&dist_dir) {
         return fail(&format!("cannot create dist_dir: {e}"), json);
@@ -271,13 +303,10 @@ fn run_build(args: &[String], json: bool) -> i32 {
         let ext = if cfg!(windows) { ".exe" } else { "" };
         dist_dir.join(format!("{}{ext}", cfg.app))
     });
-    let project_root = if cfg.deps.is_empty() {
-        cfg.src_dirs
-            .first()
-            .map(|d| cfg.root.join(d))
-            .unwrap_or_else(|| cfg.root.clone())
-    } else {
+    let project_root = if cfg.config_source.is_some() {
         cfg.root.clone()
+    } else {
+        cfg.root.join(&cfg.src_dirs[0])
     };
     // Invoke `ucell build-project` on our own executable so a single `ucell`
     // binary handles all 4 compilation modes without needing a separate `ucellc`.
@@ -286,7 +315,7 @@ fn run_build(args: &[String], json: bool) -> i32 {
 
     let status = Command::new(&self_exe)
         .arg("build-project")
-        .arg(&project_root)
+        .arg(project_root)
         .arg(&cfg.entry)
         .arg(&output)
         .output();

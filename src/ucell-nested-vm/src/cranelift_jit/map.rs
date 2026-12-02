@@ -10,11 +10,11 @@ use std::hash::Hash;
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
-#[derive(Clone)]
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize>,
     ordinal_cursor: (usize, usize),
+    reserved: usize,
 }
 
 impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
@@ -23,31 +23,35 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
             entries: Vec::new(),
             index: HashMap::new(),
             ordinal_cursor: (0, 0),
+            reserved: 0,
         }
     }
 
-    pub(super) fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(cap),
-            index: HashMap::with_capacity(cap),
-            ordinal_cursor: (0, 0),
+    // Charge both containers and the maximum owned key/value storage before growth.
+    // A hash index may round up its bucket count or keep an empty control group.
+    fn slot_bytes(owned_words: usize) -> Option<usize> {
+        let fixed = size_of::<Option<(K, V)>>() + 2 * (size_of::<(K, usize)>() + 1);
+        owned_words.checked_mul(size_of::<u64>())?.checked_add(fixed)
+    }
+
+    pub(super) fn reserve_slots(&mut self, needed: usize, owned_words: usize, heap_bytes: &mut usize, limit: usize) -> bool {
+        if needed <= self.reserved { return true; }
+        let Some(stride) = Self::slot_bytes(owned_words) else { return false; };
+        let available = limit.saturating_sub(*heap_bytes) / stride;
+        if needed - self.reserved > available { return false; }
+        let preferred = self.reserved.saturating_mul(2).max(4).max(needed);
+        let target = if preferred - self.reserved <= available { preferred } else { needed };
+        if self.entries.try_reserve_exact(target - self.entries.len()).is_err()
+            || self.index.try_reserve(target - self.index.len()).is_err() {
+            return false;
         }
+        *heap_bytes += (target - self.reserved) * stride;
+        self.reserved = target;
+        true
     }
 
     pub(super) fn len(&self) -> usize {
         self.index.len()
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.entries.capacity().max(self.index.capacity())
-    }
-
-    pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.index.contains_key(key)
     }
 
     pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
@@ -90,21 +94,17 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         let pos = self.index.remove(key)?;
         self.ordinal_cursor = (0, 0);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
-        if self.entries.len() > 64 && self.index.len() * 2 < self.entries.len() {
+        if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
             self.compact();
         }
         Some(val)
     }
 
     fn compact(&mut self) {
-        let mut compacted = Vec::with_capacity(self.index.len());
-        self.index.clear();
-        for entry in self.entries.drain(..).flatten() {
-            let pos = compacted.len();
-            self.index.insert(entry.0.clone(), pos);
-            compacted.push(Some(entry));
+        self.entries.retain(Option::is_some);
+        for (pos, (key, _)) in self.entries.iter().flatten().enumerate() {
+            *self.index.get_mut(key).expect("live map index") = pos;
         }
-        self.entries = compacted;
         self.ordinal_cursor = (0, 0);
     }
 
@@ -123,6 +123,14 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
         self.entries.iter().flatten()
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::with_capacity(self.reserved);
+        entries.extend(self.entries.iter().cloned());
+        Self { entries, index: self.index.clone(), ordinal_cursor: self.ordinal_cursor, reserved: self.reserved }
     }
 }
 
@@ -169,9 +177,11 @@ impl JitMap {
     }
     pub(super) fn estimated_bytes(&self) -> usize {
         match self {
-            Self::Scalar { entries, .. } => entries.capacity().saturating_mul(32),
+            Self::Scalar { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
             Self::Multi { key_slots, val_slots, entries, .. } => {
-                entries.capacity().saturating_mul((key_slots + val_slots + 4) * 8)
+                let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
+                let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
+                entries.reserved.saturating_mul(stride)
             }
         }
     }
@@ -215,11 +225,10 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
 }
 
 pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
-    let next = ctx.heap_bytes.saturating_add(extra_bytes);
-    if next > ctx.max_memory_bytes {
+    let Some(next) = ctx.heap_bytes.checked_add(extra_bytes).filter(|&n| n <= ctx.max_memory_bytes) else {
         ctx.fault = FAULT_MEMORY;
         return false;
-    }
+    };
     ctx.heap_bytes = next;
     true
 }
@@ -299,15 +308,16 @@ pub(super) extern "C" fn jit_map_new(
     id
 }
 
+pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
+    let Some(map) = ctx.maps.get(idx) else { ctx.fault = FAULT_INVALID_VALUE; return None; };
+    let bytes = map.estimated_bytes();
+    if !check_mem(ctx, bytes) { return None; }
+    Some(ctx.maps[idx].clone_map())
+}
+
 pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cloned) = ctx.maps.get(handle as usize).map(JitMap::clone_map) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    if !check_mem(ctx, cloned.estimated_bytes()) {
-        return 0;
-    }
+    let Some(cloned) = budgeted_clone(ctx, handle as usize) else { return 0; };
     let id = ctx.maps.len() as u64;
     ctx.maps.push(cloned);
     id
@@ -334,23 +344,26 @@ pub(super) extern "C" fn jit_map_put1(
         }
         idx
     } else {
-        let Some(cloned) = ctx.maps.get(idx).map(JitMap::clone_map) else {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        };
-        if !check_mem(ctx, cloned.estimated_bytes()) {
-            return 0;
-        }
+        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
         let new_id = ctx.maps.len();
         ctx.maps.push(cloned);
         new_id
     };
-    let old_bytes = ctx.maps[target_idx].estimated_bytes();
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries } => {
-            if entries.len() >= *max_len && !entries.contains_key(&key) {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return 0;
+            if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
+                if let Some(existing) = entries.get_mut(&key) {
+                    *existing = val;
+                    return target_idx as u64;
+                }
+                if entries.len() >= *max_len {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                }
+                if !entries.reserve_slots(entries.entries.len() + 1, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return 0;
+                }
             }
             entries.insert(key, val);
         }
@@ -358,10 +371,6 @@ pub(super) extern "C" fn jit_map_put1(
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
-    }
-    let new_bytes = ctx.maps[target_idx].estimated_bytes();
-    if new_bytes > old_bytes && !check_mem(ctx, new_bytes - old_bytes) {
-        return 0;
     }
     target_idx as u64
 }
@@ -401,13 +410,7 @@ pub(super) extern "C" fn jit_map_remove1(
         }
         idx
     } else {
-        let Some(cloned) = ctx.maps.get(idx).map(JitMap::clone_map) else {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        };
-        if !check_mem(ctx, cloned.estimated_bytes()) {
-            return 0;
-        }
+        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
         let new_id = ctx.maps.len();
         ctx.maps.push(cloned);
         new_id
@@ -443,18 +446,11 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
         }
         idx
     } else {
-        let Some(cloned) = ctx.maps.get(idx).map(JitMap::clone_map) else {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        };
-        if !check_mem(ctx, cloned.estimated_bytes()) {
-            return 0;
-        }
+        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
         let new_id = ctx.maps.len();
         ctx.maps.push(cloned);
         new_id
     };
-    let old_bytes = ctx.maps[target_idx].estimated_bytes();
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries } => {
             let key = &ctx.map_key_tmp[..*key_slots];
@@ -467,16 +463,17 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             }
+            let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
+            if !entries.reserve_slots(entries.entries.len() + 1, words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                ctx.fault = FAULT_MEMORY;
+                return 0;
+            }
             entries.insert(key.to_vec(), value.to_vec());
         }
         JitMap::Scalar { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
-    }
-    let new_bytes = ctx.maps[target_idx].estimated_bytes();
-    if new_bytes > old_bytes && !check_mem(ctx, new_bytes - old_bytes) {
-        return 0;
     }
     target_idx as u64
 }
@@ -513,13 +510,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
         }
         idx
     } else {
-        let Some(cloned) = ctx.maps.get(idx).map(JitMap::clone_map) else {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        };
-        if !check_mem(ctx, cloned.estimated_bytes()) {
-            return 0;
-        }
+        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
         let new_id = ctx.maps.len();
         ctx.maps.push(cloned);
         new_id
@@ -555,5 +546,29 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
             Some(JitMap::Multi { key_slots: bk, val_slots: bv, entries: b, .. }),
         ) => u8::from(ak == bk && av == bv && a == b),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::OrderedTable;
+
+    #[test]
+    fn tight_reservations_and_compaction_keep_storage_and_order() {
+        let mut table = OrderedTable::<u64, u64>::new();
+        let stride = OrderedTable::<u64, u64>::slot_bytes(0).unwrap();
+        let limit = 70 * stride;
+        let mut used = 0;
+        assert!(!table.reserve_slots(70, 0, &mut used, limit - 1));
+        assert_eq!((used, table.entries.capacity(), table.index.capacity()), (0, 0, 0));
+        assert!(table.reserve_slots(70, 0, &mut used, limit));
+        for key in 0..70 { table.insert(key, key); }
+        let capacity = table.entries.capacity();
+        for key in 0..36 { assert_eq!(table.remove(&key), Some(key)); }
+        assert_eq!(table.entries.capacity(), capacity);
+        for i in 0..34 { assert_eq!(table.at(i).unwrap().0.0, i as u64 + 36); }
+        assert!(table.reserve_slots(70, 0, &mut used, limit));
+        assert!(!table.reserve_slots(71, 0, &mut used, limit));
+        assert_eq!(used, limit);
     }
 }

@@ -1,6 +1,8 @@
 //! Cooperative Cranelift code. Native basic blocks implement the guest CFG and
 //! resume dispatch. Runtime primitives operate on the frame's owned values.
 mod scalar;
+mod budget;
+pub(crate) use budget::PlannedBudget;
 pub(crate) use scalar::{FrameMachine,ViewCache};
 #[cfg(test)]
 pub(crate) use scalar::{explain_scalar_skip, test_counters as scalar_test_counters};
@@ -16,6 +18,9 @@ pub(crate) trait Host {
     }
     /// Returns the slice work units consumed by this operation.
     fn before(&mut self, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<u32, Fault>;
+    fn before_planned(&mut self, _plan: &PlannedBudget, op: Option<&Op>, reduction: Option<crate::jit_fuel::Reduction>) -> Result<u32, Fault> {
+        self.before(op, reduction)
+    }
     fn after(&mut self) -> Result<(), Fault>;
     fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
         self.machine().begin_call(name, args, dest)
@@ -28,6 +33,10 @@ pub(crate) trait Host {
     /// `(block, next_op)` for async host/Driver handling.
     fn direct_request(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
         Err(Fault::InvalidValue("local Actor driver is not attached".into()))
+    }
+    /// A managed table point operation returns completion and consumed slice credit.
+    fn table_point(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<(bool, u32), Fault> {
+        Err(Fault::InvalidValue("table Actor driver is not attached".into()))
     }
     /// Inline local `receive`: returns `Ok(true)` if reply already arrived
     /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
@@ -100,6 +109,7 @@ enum SiteAction {
     Direct(Box<DirectCall>),
 }
 struct Site {
+    budget: Option<PlannedBudget>,
     reduction: Option<crate::jit_fuel::Reduction>,
     operation: Option<Op>,
     action: SiteAction,
@@ -112,7 +122,11 @@ extern "C" fn invoke(exec: &mut Execution<'_>, site: &Site) -> u32 {
         let SiteAction::General(action) = &site.action else {
             return Err(Fault::InvalidPlan("direct Actor site used generic entry".into()));
         };
-        let spent = exec.host.before(site.operation.as_ref(), site.reduction)?;
+        let spent = if let Some(plan) = &site.budget {
+            exec.host.before_planned(plan, site.operation.as_ref(), site.reduction)?
+        } else {
+            exec.host.before(site.operation.as_ref(), site.reduction)?
+        };
         exec.budget = exec.budget.saturating_sub(spent);
         action(exec)
     })
@@ -129,6 +143,13 @@ extern "C" fn invoke_request(exec: &mut Execution<'_>, call: &DirectCall) -> u32
     boundary(exec, |exec| {
         exec.budget = exec.budget.saturating_sub(1);
         Ok(if exec.host.direct_request(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_table_point(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        let (done, spent) = exec.host.table_point(&call.name, &call.args, call.dest)?;
+        exec.budget = exec.budget.saturating_sub(spent);
+        Ok(if done { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
@@ -164,6 +185,7 @@ fn entry_site(
     use ucellc_mir::vector_liveness::{Phi, PhiEdge, Transfer};
     let Some(Op::Phi { sources, .. }) = block.operations.first() else {
         return Ok(Site {
+            budget: None,
             reduction: None,
             operation: None,
             action: SiteAction::General(Box::new(|exec| {
@@ -209,6 +231,7 @@ fn entry_site(
         edges.push((pred.0, edge));
     }
     Ok(Site {
+        budget: None,
         reduction: None,
         operation: None,
         action: SiteAction::General(Box::new(move |exec| {
@@ -225,6 +248,7 @@ fn entry_site(
 }
 fn runtime_op(op: &Op, primitive: Primitive) -> Site {
     Site {
+        budget: None,
         reduction: None,
         operation: Some(op.clone()),
         action: SiteAction::General(Box::new(move |exec| {
@@ -236,16 +260,36 @@ fn runtime_op(op: &Op, primitive: Primitive) -> Site {
         })),
     }
 }
+/// Fixed-width codecs cannot switch frames. Prepare their register operands and
+/// builtin ID once, retaining the ordinary site's fuel and memory checks.
+fn binary_word_site(op: &Op) -> Option<Site> {
+    use ucellc_parser::value_builtins::ValueBuiltin;
+    let Op::Call { name, args, dest } = op else { return None };
+    let builtin = ValueBuiltin::from_name(name)?;
+    if !matches!(builtin, ValueBuiltin::BinaryPackI64 | ValueBuiltin::BinaryPackU64 | ValueBuiltin::BinaryUnpackU64) {
+        return None;
+    }
+    let &[source, order] = args.as_slice() else { return None };
+    let dest = *dest;
+    Some(runtime_op(op, Box::new(move |m| {
+        let value = ucellc_mir::codecs::execute_builtin(builtin, &[m.read_ref(source)?, m.read_ref(order)?])
+            .map_err(Fault::InvalidValue)?;
+        m.write(dest, value)
+    })))
+}
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let direct: Option<(DirectEntry, Reg)> = if dest.is_none() && ucellc_async_mir::owned::is_direct_send(name) {
         Some((invoke_send, Reg(0)))
     } else if let Some(dest) = dest {
         if ucellc_async_mir::owned::is_direct_request(name) { Some((invoke_request, dest)) }
         else if ucellc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
+        else if ucellc_async_mir::owned::table_point_callee(name).is_some() { Some((invoke_table_point, dest)) }
         else { None }
     } else { None };
     if let Some((entry, dest)) = direct {
+        let name = ucellc_async_mir::owned::table_point_callee(name).unwrap_or(name);
         return Site {
+            budget: None,
             reduction: None,
             operation: None,
             action: SiteAction::Direct(Box::new(DirectCall {
@@ -256,6 +300,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let name_owned = name.to_owned();
     let args_owned = args.to_owned();
     Site {
+        budget: None,
         reduction: None,
         operation: Some(op.clone()),
         action: SiteAction::General(Box::new(move |exec| {
@@ -266,6 +311,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
 }
 fn return_site(reply: Option<Reg>, captures: Option<Vec<Reg>>) -> Site {
     Site {
+        budget: None,
         reduction: None,
         operation: None,
         action: SiteAction::General(Box::new(move |exec| {
@@ -344,6 +390,7 @@ fn scalar_site(op: &Op, function: &Function) -> Option<(Site, Flow)> {
     });
     Some((
         Site {
+            budget: None,
             reduction: None,
             operation: Some(op.clone()),
             action: SiteAction::General(action),
@@ -393,6 +440,7 @@ fn exit_site(exit: &Exit, starts: &[(usize, usize)]) -> (Site, Flow) {
     };
     (
         Site {
+            budget: None,
             reduction: None,
             operation: None,
             action: SiteAction::General(action),
@@ -479,12 +527,19 @@ impl Body {
                     flows.push(flow);
                     continue;
                 }
+                if let Some(site) = binary_word_site(op) {
+                    flows.push(Flow::Next(sites.len() + 1));
+                    sites.push(site);
+                    continue;
+                }
                 let (site, flow) = match op {
                     Op::Call { dest, name, args } => {
                         let flow = if ucellc_async_mir::owned::is_direct_request(name)
                             || ucellc_async_mir::owned::is_direct_receive(name)
                         {
                             has_direct_send = true;
+                            Flow::Next(sites.len() + 1)
+                        } else if ucellc_async_mir::owned::table_point_callee(name).is_some() {
                             Flow::Next(sites.len() + 1)
                         } else {
                             Flow::Stop
@@ -555,6 +610,13 @@ impl Body {
                     });
                 }
                 sites.last_mut().unwrap().reduction = Some(Reduction { base: 0, extra: ExtraCost::None });
+            }
+        }
+        if actor {
+            for site in &mut sites {
+                if !site.direct() {
+                    site.budget = site.reduction.and_then(|r| PlannedBudget::prepare(function, site.operation.as_ref(), r));
+                }
             }
         }
         let sites = sites.into_boxed_slice();

@@ -339,6 +339,12 @@ fn binary_copy(subject: &[u8], count: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Encode the raw bits of a signed or unsigned 64-bit segment.
+pub fn pack_word(word: u64, little: bool) -> Result<[u8; 8]> {
+ if crate::sum_layout::max_heap_bytes() < 8 { return Err("64-bit segment exceeds binary byte quota".into()); }
+ Ok(if little { word.to_le_bytes() } else { word.to_be_bytes() })
+}
+
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
   (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::bytes))),
@@ -376,6 +382,14 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
       Ok(success(binary_replace(bytes(subject)?, bytes(pattern)?, bytes(replacement)?, *global).map(Value::bytes))),
   (ValueBuiltin::BinaryCopy,[subject,Value::U64(count)]) =>
       Ok(success(binary_copy(bytes(subject)?, *count).map(Value::bytes))),
+  (ValueBuiltin::BinaryPackI64,[Value::I64(word),Value::Bool(little)]) =>
+   Ok(Value::bytes(pack_word(*word as u64,*little)?)),
+  (ValueBuiltin::BinaryPackU64,[Value::U64(word),Value::Bool(little)]) =>
+   Ok(Value::bytes(pack_word(*word,*little)?)),
+  (ValueBuiltin::BinaryUnpackU64,[Value::Bytes(data),Value::Bool(little)]) => {
+   let word: [u8;8]=data.as_slice().try_into().map_err(|_|"unpack_u64 requires exactly eight bytes")?;
+   Ok(Value::U64(if *little {u64::from_le_bytes(word)} else {u64::from_be_bytes(word)}))
+  }
   (ValueBuiltin::BinaryReadI64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
    let b=bytes(data)?;
    let rest=usize::try_from(*offset).ok().and_then(|off| b.get(off..));

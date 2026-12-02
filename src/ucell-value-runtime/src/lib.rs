@@ -361,6 +361,37 @@ mod tests {
   native::release(&ValueShape::Binary,address);
  }}
  #[test]
+ fn native_pack_preserves_signed_bits_and_byte_order(){unsafe{
+  for (name,word,little,expected) in [
+   ("std::binary::pack_i64",(-2_i64) as u64,0_u8,[255,255,255,255,255,255,255,254]),
+   ("std::binary::pack_u64",0xffeeddccbbaa9988,1,[136,153,170,187,204,221,238,255]),
+  ]{
+   let inputs=[(&word as *const u64).cast::<u8>(),&little];
+   let mut handle=0u64;
+   assert_eq!(ucell_value_codec_v1(operation(name),2,inputs.as_ptr(),(&mut handle as *mut u64).cast()),0);
+   let pointer=(&handle as *const u64).cast();
+   let value=decode(&ValueShape::Binary,pointer,&mut Budget{bytes:max_work(),nodes:max_nodes()}).unwrap();
+   assert_eq!(value,Value::bytes(expected.to_vec()));
+   native::release(&ValueShape::Binary,pointer);
+  }
+ }}
+ #[test]
+ fn native_unpack_u64_preserves_endianness_and_rejects_wrong_lengths(){unsafe{
+  let bytes=[0xff,0xee,0xdd,0xcc,0xbb,0xaa,0x99,0x88];
+  let op=operation("std::binary::unpack_u64");
+  let decode=|length:u64,little:u8|{
+   let storage=[1u64,length,8,u64::from_ne_bytes(bytes)];
+   let address=storage.as_ptr();
+   let inputs=[(&address as *const *const u64).cast(),&little];
+   let mut output=0u64;
+   let status=ucell_value_codec_v1(op,2,inputs.as_ptr(),(&mut output as *mut u64).cast());
+   (status,output)
+  };
+  assert_eq!(decode(8,0),(0,u64::from_be_bytes(bytes)));
+  assert_eq!(decode(8,1),(0,u64::from_le_bytes(bytes)));
+  assert_eq!(decode(7,0).0,1);
+ }}
+ #[test]
  fn native_codec_abi_rejects_invalid_envelopes_before_reading_arguments(){unsafe{
   let mut output=0u64;
   assert_eq!(ucell_value_codec_v1(u32::MAX,0,ptr::null(),ptr::null_mut()),1);

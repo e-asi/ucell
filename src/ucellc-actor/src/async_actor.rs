@@ -55,9 +55,15 @@ pub fn lower(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeCon
  Ok((contract,plans))
 }
 pub fn lower_programs(program:&Program,actor_name:&str,version:u32,external:&[&str])->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
+ lower_with(program,actor_name,version,|source,name|owned::lower_program_external(source,name,external))
+}
+pub fn lower_managed_programs(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
+ lower_with(program,actor_name,version,owned::lower_managed_program)
+}
+fn lower_with(program:&Program,actor_name:&str,version:u32,lower:impl Fn(&Program,&str)->std::result::Result<OwnedProgram,ucellc_async_mir::Error>)->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
  let (contract,sources)=lower_sources(program,actor_name,version)?;
  let plans=sources.into_iter().map(|(id,(source,name))|
-  owned::lower_program_external(&source,&name,external).map(|plan|(id,plan)).map_err(|error|CodegenError(error.0))).collect::<Result<_>>()?;
+  lower(&source,&name).map(|plan|(id,plan)).map_err(|error|CodegenError(error.0))).collect::<Result<_>>()?;
  Ok((contract,plans))
 }
 type HandlerSources=BTreeMap<u32,(Program,String)>;

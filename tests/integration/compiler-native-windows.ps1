@@ -45,8 +45,12 @@ namespace UcellNativeGate {
     }
     foreach ($case in (Get-Content examples/native-checks/cases.json -Raw | ConvertFrom-Json)) {
         $name = 'native-checks-' + [IO.Path]::GetFileNameWithoutExtension($case.source)
-        & $compiler emit-llvm (Join-Path examples/native-checks $case.source) (Join-Path $output "$name.ll")
-        if ($LASTEXITCODE -ne 0) { throw "Native fixture emission failed: $name" }
+        $priorQuota = $env:UCELL_MAX_HEAP_BYTES
+        try {
+            if ($case.maxHeapBytes) { $env:UCELL_MAX_HEAP_BYTES = [string]$case.maxHeapBytes }
+            & $compiler emit-llvm (Join-Path examples/native-checks $case.source) (Join-Path $output "$name.ll")
+            if ($LASTEXITCODE -ne 0) { throw "Native fixture emission failed: $name" }
+        } finally { $env:UCELL_MAX_HEAP_BYTES = $priorQuota }
         $cases += @{ Name = $name; Exit = [int]$case.exit }
     }
     & $compiler emit-llvm examples/collections/extended-types.cer (Join-Path $output 'extended-types.ll')
