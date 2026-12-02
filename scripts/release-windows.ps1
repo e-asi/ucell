@@ -49,7 +49,7 @@ if ($LASTEXITCODE -eq 0 -and $installedTargets -notcontains $TargetTriple) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$packages = @('ucell', 'ucell-noded', 'ucell-value-runtime')
+$packages = @('cel', 'cel-noded', 'ucell-value-runtime')
 $packageArgs = @($packages | ForEach-Object { '-p'; $_ })
 
 $workspaceManifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
@@ -58,7 +58,7 @@ if ($workspaceManifest -notmatch '(?m)^version = "(?<version>\d+\.\d+\.\d+(?:-[0
 }
 $version = $Matches.version
 $archLabel = if ($TargetTriple -like 'aarch64-*') { 'arm64' } else { 'x64' }
-$packageName = "ucell-$version-windows-$archLabel"
+$packageName = "cel-$version-windows-$archLabel"
 $staging = Join-Path $output $packageName
 $archive = Join-Path $output "$packageName.zip"
 $checksum = "$archive.sha256"
@@ -96,7 +96,7 @@ try {
     $stdlibDir = Join-Path $staging 'stdlib/std'
     New-Item -ItemType Directory -Path $serviceDir, $libDir, $stdlibDir -Force | Out-Null
 
-    foreach ($exe in @('ucell.exe', 'ucell-noded.exe')) {
+    foreach ($exe in @('cel.exe', 'cel-noded.exe')) {
         $binary = Join-Path $release $exe
         $reported = (& $binary --version).Trim()
         $expected = "$([IO.Path]::GetFileNameWithoutExtension($exe)) $version"
@@ -113,10 +113,10 @@ try {
     Copy-Item -LiteralPath 'docs/release/发布打包指南.md' -Destination (Join-Path $staging 'README.md')
 
     if (-not $SkipTests) {
-        Write-Host "==> Running stdlib smoke tests with packaged ucell.exe..."
-        & (Join-Path $staging 'ucell.exe') test tests/stdlib
+        Write-Host "==> Running stdlib smoke tests with packaged cel.exe..."
+        & (Join-Path $staging 'cel.exe') test tests/stdlib
         if ($LASTEXITCODE -ne 0) {
-            throw "Packaged ucell.exe failed stdlib tests (exit code $LASTEXITCODE)"
+            throw "Packaged cel.exe failed stdlib tests (exit code $LASTEXITCODE)"
         }
     }
 

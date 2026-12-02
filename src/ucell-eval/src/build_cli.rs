@@ -71,7 +71,7 @@ fn fail(msg: &str, json: bool) -> i32 {
 fn run_new(args: &[String], json: bool) -> i32 {
     let name = match args.iter().find(|a| !a.starts_with('-')) {
         Some(n) => n.as_str(),
-        None => return fail("usage: ucell new <project_name>", json),
+        None => return fail("usage: cel new <project_name>", json),
     };
     let root = PathBuf::from(name);
     if root.exists() {
@@ -86,13 +86,13 @@ fn run_new(args: &[String], json: bool) -> i32 {
         .and_then(|n| n.to_str())
         .unwrap_or("app")
         .replace('-', "_");
-    let ucell_cfg = format!(
-        "%% ucell project configuration (ucell.config)\n\
+    let cel_cfg = format!(
+        "%% cel project configuration (cel.config)\n\
          {{app, {app_name}}}.\n\
          {{vsn, \"0.1.0\"}}.\n\
          {{entry, main}}.\n\
          {{src_dirs, [\"src\"]}}.\n\
-         {{out_dir, \"ebin\"}}.\n\
+         {{out_dir, \"cbin\"}}.\n\
          {{dist_dir, \"dist\"}}.\n\
          {{escript_name, \"{app_name}\"}}.\n\
          {{deps, []}}.\n"
@@ -109,7 +109,7 @@ module main.
 main(): i64 ->
     math:twice(21).
 ";
-    if let Err(e) = fs::write(root.join("ucell.config"), ucell_cfg)
+    if let Err(e) = fs::write(root.join("cel.config"), cel_cfg)
         .and_then(|_| fs::write(src_dir.join("math.cer"), math_cer))
         .and_then(|_| fs::write(src_dir.join("main.cer"), main_cer))
     {
@@ -118,8 +118,8 @@ main(): i64 ->
     if json {
         println!("{{\"ok\":true,\"command\":\"new\",\"app\":\"{app_name}\",\"root\":\"{}\"}}", root.display().to_string().replace('\\', "\\\\"));
     } else {
-        println!("created ucell project `{app_name}` at {}", root.display());
-        println!("  next: cd {} && ucell compile && ucell pack", root.display());
+        println!("created cel project `{app_name}` at {}", root.display());
+        println!("  next: cd {} && cel compile && cel pack", root.display());
     }
     0
 }
@@ -167,12 +167,12 @@ fn run_get_deps(args: &[String], json: bool) -> i32 {
 
 fn run_compile(args: &[String], json: bool) -> i32 {
     if args.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help")) {
-        println!("ucell compile [DIR] [-o|--out-dir DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]\n\
+        println!("cel compile [DIR] [-o|--out-dir DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]\n\
             --debug-info       Store function declaration line and column in the module\n\
             --deterministic    Omit build source paths for reproducible artifacts\n\
             --force            Rebuild even if the artifact matches\n\
             --verbose          List each module and its artifact path on stderr\n\
-            --out-dir DIR      Write UCM files here (relative to project root or absolute)");
+            --out-dir DIR      Write .ccm files here (relative to project root or absolute)");
         return 0;
     }
     let mut options = CompileOptions::default();
@@ -215,7 +215,7 @@ fn run_compile(args: &[String], json: bool) -> i32 {
     }
     if verbose {
         for module in &report.modules {
-            eprintln!("{module} -> {}", report.out_dir.join(format!("{module}.ucm")).display());
+            eprintln!("{module} -> {}", report.out_dir.join(format!("{module}.ccm")).display());
         }
     }
     if json {
@@ -308,10 +308,10 @@ fn run_build(args: &[String], json: bool) -> i32 {
     } else {
         cfg.root.join(&cfg.src_dirs[0])
     };
-    // Invoke `ucell build-project` on our own executable so a single `ucell`
-    // binary handles all 4 compilation modes without needing a separate `ucellc`.
+    // Invoke `cel build-project` on our own executable so a single `cel`
+    // binary handles all 4 compilation modes without needing a separate compiler CLI.
     let self_exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from(if cfg!(windows) { "ucell.exe" } else { "ucell" }));
+        .unwrap_or_else(|_| PathBuf::from(if cfg!(windows) { "cel.exe" } else { "cel" }));
 
     let status = Command::new(&self_exe)
         .arg("build-project")
@@ -346,10 +346,9 @@ fn run_build(args: &[String], json: bool) -> i32 {
     }
 }
 
-pub fn is_package_path(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()) == Some("ucp") {
-        return true;
-    }
-    let Ok(bytes) = fs::read(path) else { return false; };
-    ucellc_project::bundle::is_ucp_bytes(&bytes)
+pub(super) fn has_package_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("cpl" | "cps" | "ucp")
+    )
 }

@@ -13,19 +13,21 @@ use ucell_arb::{sign,verify,Bundle,Entry};
 
 fn usage()->String{
  "Usage:
-  ucell --version
-  ucell bundle sign DIR TARGET KEY_FILE KEY_ID COUNTER OUTPUT.arb
-  ucell bundle verify FILE.arb KEY_ID PUBLIC_KEY_FILE MIN_COUNTER
-  ucell node names DISCOVERY_IP:PORT [LIMIT]
-  ucell node lookup DISCOVERY_IP:PORT NAME@HOST
-  ucell run FILE.cer [--json]
-  ucell build FILE.cer [OUTPUT]
-  ucell build-project ROOT_DIR ENTRY_MODULE OUTPUT
-  ucell eval CODE [--json]
-  ucell eval --stdin [--program] [--json]
-  ucell run-project ROOT_DIR ENTRY_MODULE [--json]
-  ucell publish serve NODE.conf [--check]
-  ucell publish apply BATCH.conf [--check]
+  cel --version
+  cel bundle sign DIR TARGET KEY_FILE KEY_ID COUNTER OUTPUT.cpr
+  cel bundle verify FILE.cpr KEY_ID PUBLIC_KEY_FILE MIN_COUNTER
+  cel node names DISCOVERY_IP:PORT [LIMIT]
+  cel node lookup DISCOVERY_IP:PORT NAME@HOST
+  cel run FILE.cer|FILE.cpl|FILE.cps [--json]
+  cel build FILE.cer [OUTPUT]
+  cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
+  cel emit-mir FILE.cer
+  cel emit-llvm FILE.cer [OUTPUT.ll]
+  cel eval CODE [--json]
+  cel eval --stdin [--program] [--json]
+  cel run-project ROOT_DIR ENTRY_MODULE [--json]
+  cel publish serve NODE.conf [--check]
+  cel publish apply BATCH.conf [--check]
 
 Sign input directory must include ucell.toml. Executables are .so/.dll.
 Bundle/node commands do not execute package content. Source run/eval execute
@@ -138,6 +140,9 @@ fn go()->Result<(),String>{
  if args.first().is_some_and(|command|matches!(command.as_str(),"build"|"build-project")){
   return ucellc::build_cli(&args);
  }
+ if args.first().is_some_and(|command|matches!(command.as_str(),"emit-mir"|"emit-llvm")){
+  return ucellc::emit_cli(&args);
+ }
  if args.first().map(String::as_str)==Some("node"){return node_admin(&args);}
  if args.first().map(String::as_str)!=Some("bundle"){return Err(usage());}
  // Convert to a stable vector layout: args[1] is subcommand.
@@ -177,7 +182,7 @@ fn node_admin(args:&[String])->Result<(),String>{
 fn main(){
  let args:Vec<String>=env::args().skip(1).collect();
  if args == ["--version"] {
-     println!("ucell {}", env!("CARGO_PKG_VERSION"));
+     println!("cel {}", env!("CARGO_PKG_VERSION"));
      return;
  }
  if args.first().map(String::as_str)==Some("build")&&args.get(1).is_some_and(|p|p.ends_with(".cer")){

@@ -254,12 +254,11 @@ pub(super) extern "C" fn jit_vec_push1(
 }
 
 #[inline]
-fn append_slots(data: &mut ArenaVec<u64>, scratch: &[u64], slots: usize) {
+unsafe fn append_reserved_slots(data: &mut ArenaVec<u64>, scratch: &[u64], slots: usize) {
     let words = &scratch[..slots];
     let len = data.len();
-    data.reserve(slots);
-    // SAFETY: the separate ABI scratch contains 'slots' initialized words.
-    // reserve made room for all of them, and no reference into data is live.
+    debug_assert!(slots <= data.capacity() - len);
+    // The caller made room for all words and the ABI scratch is separate.
     // Fixed lengths let LLVM emit loads/stores for common record widths.
     unsafe {
         let dest = data.as_mut_ptr().add(len);
@@ -280,7 +279,8 @@ fn packed_appends_preserve_the_prefix_across_reallocation() {
     let mut expected = Vec::new();
     for width in [2, 3, 4, 7].into_iter().cycle().take(64) {
         let scratch = std::array::from_fn::<_, 8, _>(|i| (data.len() + i) as u64);
-        append_slots(&mut data, &scratch, width);
+        data.reserve(width);
+        unsafe { append_reserved_slots(&mut data, &scratch, width); }
         expected.extend_from_slice(&scratch[..width]);
         assert_eq!(data.as_slice(), expected);
     }
@@ -298,13 +298,19 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
     let len = ctx.vec_headers[idx].len as usize;
     let slots = vector.elem_slots;
     let next_len = len + 1;
+    if len < vector.capacity && slots <= vector.data.capacity() - vector.data.len() {
+        unsafe { append_reserved_slots(&mut vector.data, &ctx.vec_tmp, slots); }
+        ctx.vec_headers[idx].len = next_len as u64;
+        return next_len as u64;
+    }
     let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
     if !try_reserve_extra(ctx, idx, slots) { return 0; }
     let vector = &mut ctx.vecs[idx];
-    append_slots(&mut vector.data, &ctx.vec_tmp, slots);
+    // try_reserve_extra checked the quota and ensured physical space.
+    unsafe { append_reserved_slots(&mut vector.data, &ctx.vec_tmp, slots); }
     vector.capacity = capacity;
     sync_vec_header(ctx, idx);
     next_len as u64

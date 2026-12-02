@@ -515,6 +515,89 @@ fn inlined_record_branches_preserve_errors_depth_and_fuel() {
 }
 
 #[test]
+fn inlined_result_loop_admits_frames_only_when_called() {
+    let ast = ucellc_parser::parse(r#"
+        struct Row { value:u64, enabled:bool }
+        fn bump(x:u64)->u64 { return x+1; }
+        fn score(row:Row)->Result<u64,u64> {
+            if row.enabled -> begin return Ok(row.value*3+1); end end
+            return Err(row.value);
+        }
+        fn entry(n:u64, value:u64, enabled:bool)->u64 {
+            total=value;
+            i:u64=0;
+            while i<n {
+                if i<2 -> begin total=bump(total); end;
+                _ -> begin
+                    row=Row{value:total,enabled:enabled};
+                    total=case score(row) of Ok(v)->v; Err(v)->v+2 end;
+                end end
+                i+=1;
+            }
+            return total;
+        }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
+    let entry_bytes = bytes("entry");
+    let small_peak = entry_bytes + bytes("bump");
+    let large_peak = entry_bytes + bytes("score");
+    assert!(small_peak < large_peak);
+    let program = Program::new(functions).unwrap();
+    let run = |n, value, enabled, options| program.run_with_engine("entry",
+        &[Value::U64(n), Value::U64(value), Value::Bool(enabled)], options, Engine::CraneliftJit);
+
+    // Host arguments are also checked against the quota before the guest
+    // starts. This limit admits the arguments but not the smallest callee.
+    let zero = run(0, 4, true, Options { max_depth: 1, max_memory_bytes: small_peak - 1,
+        ..Options::default() });
+    assert_eq!(zero.reply, Some(Value::U64(4)), "{:?}", zero.error);
+    assert_eq!(zero.stats.max_depth, 1);
+    assert_eq!(zero.stats.peak_memory_bytes, entry_bytes);
+    let small = run(2, 4, true, Options { max_memory_bytes: small_peak, ..Options::default() });
+    assert_eq!(small.reply, Some(Value::U64(6)));
+    assert_eq!(small.stats.peak_memory_bytes, small_peak);
+    assert_eq!(run(1, 4, true, Options { max_depth: 1, ..Options::default() }).error,
+        Some(Error::DepthExceeded));
+    let too_small = run(3, 4, true, Options { max_memory_bytes: small_peak, ..Options::default() });
+    assert_eq!(too_small.error, Some(Error::MemoryExceeded));
+    assert_eq!(too_small.stats.peak_memory_bytes, small_peak);
+
+    for enabled in [true, false] {
+        let ok = run(5, 4, enabled, Options { max_memory_bytes: large_peak, ..Options::default() });
+        assert_eq!(ok.stats.backend, "cranelift-jit");
+        assert_eq!(ok.reply, Some(Value::U64(if enabled { 175 } else { 12 })));
+        assert_eq!(ok.stats.max_depth, 2);
+        assert_eq!(ok.stats.peak_memory_bytes, large_peak);
+        for fuel in 0..ok.stats.fuel_used {
+            let exhausted = run(5, 4, enabled, Options { fuel, ..Options::default() });
+            assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
+            assert_eq!(exhausted.stats.fuel_used, fuel);
+        }
+        assert_eq!(run(5, 4, enabled, Options { fuel: ok.stats.fuel_used, ..Options::default() }).reply,
+            ok.reply);
+    }
+
+    let long = run(32_768, 4, false, Options::default());
+    assert_eq!(long.reply, Some(Value::U64(65_538)));
+    let slice = super::FUEL_SLICE as u64;
+    for fuel in [slice - 1, slice, slice + 1, long.stats.fuel_used - 1] {
+        let exhausted = run(32_768, 4, false, Options { fuel, ..Options::default() });
+        assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
+        assert_eq!(exhausted.stats.fuel_used, fuel);
+    }
+    assert_eq!(run(32_768, 4, false, Options { fuel: long.stats.fuel_used,
+        ..Options::default() }).reply, long.reply);
+
+    let seed = u64::MAX / 3;
+    let arithmetic = run(3, seed, true, Options::default());
+    assert_eq!(arithmetic.error, Some(Error::Runtime(crate::Fault::Arithmetic)));
+    assert_eq!(run(3, seed, true, Options { fuel: arithmetic.stats.fuel_used - 1,
+        ..Options::default() }).error, Some(Error::FuelExceeded));
+    assert_matches_mir(&program, "entry", &[Value::U64(3), Value::U64(seed), Value::Bool(false)]);
+}
+
+#[test]
 fn conditional_increment_and_recursive_base_preserve_faults() {
     let p=build_program(r#"
         fn choose(x:u64,flag:bool)->u64 {
@@ -1271,6 +1354,56 @@ fn binary_operations_and_bitmix_match_mir() {
     assert!(matches!(oob.error, Some(Error::InvalidValue(_))));
     let bad = program.run_with_engine("bad_byte", &[], Options::default(), Engine::CraneliftJit);
     assert!(matches!(bad.error, Some(Error::InvalidValue(_))));
+}
+
+#[test]
+fn midpoint_arithmetic_requires_the_range_guard_and_keeps_index_faults() {
+    let ast = ucellc_parser::parse(r#"
+        fn search(n:u64, bound:u64, needle:u64)->u64 {
+            values:Vec<u64>=vec_new();
+            i:u64=0;
+            while i<n { vec_push(values,i*2); i+=1; }
+            rounds:u64=0;
+            result:u64=0;
+            while rounds<n {
+                lo:u64=0;
+                hi=bound;
+                while lo<hi {
+                    mid=lo+(hi-lo)/2;
+                    if values[mid]<needle -> begin lo=mid+1; end;
+                    _ -> begin hi=mid; end end
+                }
+                result+=lo;
+                rounds+=1;
+            }
+            return result;
+        }
+        fn unguarded(lo:u64,hi:u64)->u64 { return lo+(hi-lo)/2; }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let search = functions.iter().find(|f| f.name == "search").unwrap();
+    let mut predecessors = vec![0; search.blocks.len()];
+    for block in &search.blocks {
+        match block.exit {
+            Some(nested::Exit::Jump(target)) => predecessors[target.0] += 1,
+            Some(nested::Exit::Branch { yes, no, .. }) => {
+                predecessors[yes.0] += 1;
+                predecessors[no.0] += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(super::branches::checked_midpoint_ops(search, &predecessors).len(), 3);
+
+    let program = Program::new(functions).unwrap();
+    for (n, bound, needle) in [(0, 0, 0), (1, 1, 1), (8, 8, 7), (128, 99, 200)] {
+        let args = [Value::U64(n), Value::U64(bound), Value::U64(needle)];
+        assert_matches_mir(&program, "search", &args);
+    }
+    let args = [Value::U64(2), Value::U64(8), Value::U64(1)];
+    let invalid = program.run_with_engine("search", &args, Options::default(), Engine::CraneliftJit);
+    assert!(matches!(invalid.error, Some(Error::InvalidValue(_))));
+    assert_matches_mir(&program, "unguarded", &[Value::U64(1), Value::U64(0)]);
 }
 
 #[test]

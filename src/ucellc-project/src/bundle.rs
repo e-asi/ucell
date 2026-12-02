@@ -34,6 +34,7 @@ fn atomic_write_file(target: &Path, tag: &str, bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+const CCM_MAGIC: &[u8; 4] = b"CCM1";
 const UCM_MAGIC: &[u8; 4] = b"UCM1";
 const UCM_VERSION: u32 = 2;
 
@@ -47,7 +48,7 @@ pub struct CompileOptions {
 impl CompileOptions {
     fn metadata(&self, root: &Path, path: &Path, source: &str) -> serde_json::Value {
         let mut meta = serde_json::json!({"compiler":"ucellc-project", "version":env!("CARGO_PKG_VERSION"),
-            "format":"ucm", "format_version":UCM_VERSION, "deterministic":self.deterministic,
+            "format":"ccm", "format_version":UCM_VERSION, "deterministic":self.deterministic,
             "debug_info":self.debug_info, "source_fnv1a64":format!("{:016x}", fnv1a64(source.as_bytes()))});
         if !self.deterministic {
             let name = path.strip_prefix(root).unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()));
@@ -56,6 +57,8 @@ impl CompileOptions {
         meta
     }
 }
+const CPL_MAGIC: &[u8; 4] = b"CPL1";
+const CPS_MAGIC: &[u8; 4] = b"CPS1";
 const UCP_MAGIC: &[u8; 4] = b"UCP1";
 const FORMAT_VERSION: u32 = 1;
 const FLAG_EXECUTABLE: u8 = 1;
@@ -147,7 +150,7 @@ fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
 fn encode_ucm(module_name: &str, source: &str, info: &str) -> Vec<u8> {
     let src_hash = fnv1a64(source.as_bytes());
     let mut buf = Vec::with_capacity(64 + module_name.len() + source.len());
-    buf.extend_from_slice(UCM_MAGIC);
+    buf.extend_from_slice(CCM_MAGIC);
     write_u32(&mut buf, UCM_VERSION);
     write_u64(&mut buf, src_hash);
     write_str(&mut buf, module_name);
@@ -160,25 +163,25 @@ fn encode_ucm(module_name: &str, source: &str, info: &str) -> Vec<u8> {
 
 // All fields borrow the same checked buffer, including cache-hit comparisons.
 fn decode_ucm<'a>(raw: &'a [u8], module: &str) -> Result<(&'a str, Option<&'a str>), String> {
-    if raw.len() < 32 || !raw.starts_with(UCM_MAGIC) {
-        return Err("invalid .ucm header".into());
+    if raw.len() < 32 || (!raw.starts_with(CCM_MAGIC) && !raw.starts_with(UCM_MAGIC)) {
+        return Err("invalid .ccm header".into());
     }
     let (body, checksum) = raw.split_at(raw.len() - 8);
     if fnv1a64(body).to_le_bytes() != checksum {
-        return Err(".ucm checksum mismatch".into());
+        return Err(".ccm checksum mismatch".into());
     }
     let mut pos = 4;
     let version = read_u32(body, &mut pos)?;
     if version != 1 && version != UCM_VERSION {
-        return Err(format!("unsupported .ucm version {version}"));
+        return Err(format!("unsupported .ccm version {version}"));
     }
     let source_hash = &body[pos..pos+8];
     pos += 8;
-    if read_field(body, &mut pos)? != module { return Err(".ucm module name mismatch".into()); }
+    if read_field(body, &mut pos)? != module { return Err(".ccm module name mismatch".into()); }
     let source = read_field(body, &mut pos)?;
     let info = if version == UCM_VERSION { Some(read_field(body, &mut pos)?) } else { None };
     if pos != body.len() || fnv1a64(source.as_bytes()).to_le_bytes() != source_hash {
-        return Err("invalid .ucm source or trailing data".into());
+        return Err("invalid .ccm source or trailing data".into());
     }
     Ok((source, info))
 }
@@ -225,7 +228,7 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
     for (name, path) in &discovered {
         let source = fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let ucm_path = out_dir.join(format!("{name}.ucm"));
+        let ucm_path = out_dir.join(format!("{name}.ccm"));
         let compile = options.metadata(&cfg.root, path, &source);
         if !options.force && read_bounded_file(&ucm_path, MAX_UCP_BYTES).ok().is_some_and(|raw| {
             let Ok((cached, Some(info))) = decode_ucm(&raw, name) else { return false };
@@ -268,7 +271,7 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
         ready.push((output, name, info.to_string()));
     }
     for (output, name, info) in ready {
-        atomic_write_file(&output, "ucm", &encode_ucm(name, &sources[name], &info))?;
+        atomic_write_file(&output, "ccm", &encode_ucm(name, &sources[name], &info))?;
     }
 
     Ok((CompileReport {
@@ -316,7 +319,8 @@ pub fn pack_project_checked(
             } else {
                 &cfg.app
             };
-            dist_dir.join(format!("{stem}.ucp"))
+            let ext = if executable { "cps" } else { "cpl" };
+            dist_dir.join(format!("{stem}.{ext}"))
         }
     };
     if let Some(parent) = output.parent() {
@@ -327,7 +331,7 @@ pub fn pack_project_checked(
     }
 
     let mut payload = Vec::new();
-    payload.extend_from_slice(UCP_MAGIC);
+    payload.extend_from_slice(if executable { CPS_MAGIC } else { CPL_MAGIC });
     write_u32(&mut payload, FORMAT_VERSION);
     payload.push(if executable { FLAG_EXECUTABLE } else { 0 });
     write_str(&mut payload, &cfg.app);
@@ -343,11 +347,11 @@ pub fn pack_project_checked(
 
     let mut final_bytes = Vec::with_capacity(payload.len() + 32);
     if executable {
-        final_bytes.extend_from_slice(b"#!/usr/bin/env ucell\n");
+        final_bytes.extend_from_slice(b"#!/usr/bin/env cel\n");
     }
     final_bytes.extend_from_slice(&payload);
 
-    atomic_write_file(&output, "ucp", &final_bytes)?;
+    atomic_write_file(&output, if executable { "cps" } else { "cpl" }, &final_bytes)?;
 
     #[cfg(unix)]
     if executable {
@@ -357,8 +361,8 @@ pub fn pack_project_checked(
 
     let launcher = if executable && cfg!(windows) {
         let cmd_path = output.with_extension("cmd");
-        let file_name = output.file_name().and_then(|n| n.to_str()).unwrap_or("app.ucp");
-        let script = format!("@echo off\r\nucell run \"%~dp0{file_name}\" %*\r\n");
+        let file_name = output.file_name().and_then(|n| n.to_str()).unwrap_or("app.cps");
+        let script = format!("@echo off\r\ncel run \"%~dp0{file_name}\" %*\r\n");
         fs::write(&cmd_path, script)
             .map_err(|e| format!("cannot write launcher {}: {e}", cmd_path.display()))?;
         Some(cmd_path)
@@ -378,10 +382,14 @@ pub fn pack_project_checked(
     })
 }
 
-/// Detect whether a file starts with a `.ucp` header (with or without `#!` shebang).
+fn is_package_magic(magic: &[u8]) -> bool {
+    magic == CPL_MAGIC || magic == CPS_MAGIC || magic == UCP_MAGIC
+}
+
+/// Detect whether a file starts with a `.cpl` / `.cps` / legacy `.ucp` header (with or without `#!` shebang).
 pub fn is_ucp_bytes(bytes: &[u8]) -> bool {
     let payload = strip_shebang(bytes);
-    payload.len() >= 4 && &payload[..4] == UCP_MAGIC
+    payload.len() >= 4 && is_package_magic(&payload[..4])
 }
 
 fn strip_shebang(bytes: &[u8]) -> &[u8] {
@@ -414,12 +422,12 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// Load and verify a `.ucp` single-file package from disk (no source files needed).
+/// Load and verify a `.cpl` / `.cps` (or legacy `.ucp`) single-file package from disk (no source files needed).
 pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
     let raw = read_bounded_file(path, MAX_UCP_BYTES)?;
     let payload = strip_shebang(&raw);
-    if payload.len() < 16 || &payload[..4] != UCP_MAGIC {
-        return Err(format!("invalid .ucp package header: {}", path.display()));
+    if payload.len() < 16 || !is_package_magic(&payload[..4]) {
+        return Err(format!("invalid cel package header: {}", path.display()));
     }
     let body = &payload[..payload.len() - 8];
     let stored_checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
@@ -607,5 +615,44 @@ mod ucp_security_tests {
         let p = write_raw_ucp("trailing", &body);
         assert!(load_package(&p).unwrap_err().contains("trailing bytes"));
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn compile_and_pack_emit_cbin_ccm_cpl_and_cps_artifacts() {
+        let dir = std::env::temp_dir().join(format!("cel-bundle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("cel.config"), "{app, sample}.\n{vsn, \"0.1.0\"}.\n{entry, main}.\n").unwrap();
+        fs::write(dir.join("src/main.cer"), "module main.\nmain(): i64 -> 42.\n").unwrap();
+
+        let cfg = ProjectConfig::load(&dir).unwrap();
+        assert_eq!(cfg.out_dir, PathBuf::from("cbin"));
+
+        let comp = compile_project(&cfg).unwrap();
+        assert!(dir.join("cbin/main.ccm").is_file());
+        assert_eq!(comp.compiled, 1);
+
+        let lib_pkg = pack_project(&cfg, false, None).unwrap();
+        assert_eq!(lib_pkg.output, dir.join("dist/sample.cpl"));
+        assert!(!lib_pkg.executable);
+        let loaded_lib = load_package(&lib_pkg.output).unwrap();
+        assert_eq!(loaded_lib.meta.app, "sample");
+        assert!(!loaded_lib.meta.executable);
+
+        let script_pkg = pack_project(&cfg, true, None).unwrap();
+        assert_eq!(script_pkg.output, dir.join("dist/sample.cps"));
+        assert!(script_pkg.executable);
+        let raw_cps = fs::read(&script_pkg.output).unwrap();
+        assert!(raw_cps.starts_with(b"#!/usr/bin/env cel\nCPS1"));
+        if cfg!(windows) {
+            let cmd = script_pkg.launcher.as_ref().expect("windows .cmd launcher");
+            let cmd_text = fs::read_to_string(cmd).unwrap();
+            assert!(cmd_text.contains("cel run"));
+            assert!(cmd_text.contains("sample.cps"));
+        }
+        let loaded_cps = load_package(&script_pkg.output).unwrap();
+        assert!(loaded_cps.meta.executable);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

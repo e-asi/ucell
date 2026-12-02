@@ -2235,7 +2235,21 @@ pub fn parse_source_with_parameters(
  source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
  entry:Option<(&str,Vec<Parameter>)>,
 )->Result<(Program,MacroDefinitions),Vec<Diagnostic>>{
- let (mut program,macros,_)=parse_shell_source(source,context,constants,macros,entry,&ReplySelectors::new(),&[])?;
+ let tokens=lex_source(source)?;
+ parse_source_tokens_with_parameters(source,context,constants,macros,entry,tokens)
+}
+/// Parse raw lexer tokens from this source when the caller has already
+/// tokenized it for input validation. The usual parser budgets still apply.
+pub fn parse_source_tokens(
+ source:&str,context:SourceContext<'_>,tokens:Vec<Token>,
+)->Result<(Program,MacroDefinitions),Vec<Diagnostic>>{
+ parse_source_tokens_with_parameters(source,context,&[],&MacroDefinitions::default(),None,tokens)
+}
+fn parse_source_tokens_with_parameters(
+ source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
+ entry:Option<(&str,Vec<Parameter>)>,tokens:Vec<Token>,
+)->Result<(Program,MacroDefinitions),Vec<Diagnostic>>{
+ let (mut program,macros,_)=parse_shell_tokens(source,context,constants,macros,entry,&ReplySelectors::new(),&[],tokens)?;
  if program.imports.is_empty(){
   call_lowering::finalize_calls_diagnostics(&mut program)?;
   type_aliases::expand_after_calls(&mut program,&mut ReplySelectors::new()).map_err(|message|vec![Diagnostic{span:0..0,message}])?;
@@ -2265,8 +2279,17 @@ pub fn parse_shell_source(
  source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
  entry:Option<(&str,Vec<Parameter>)>,selectors:&ReplySelectors,aliases:&[TypeAlias],
 )->Result<(Program,MacroDefinitions,ReplySelectors),Vec<Diagnostic>>{
- let tokens=tokenize(source).map_err(|errors|errors.into_iter()
-    .map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
+ let tokens=lex_source(source)?;
+ parse_shell_tokens(source,context,constants,macros,entry,selectors,aliases,tokens)
+}
+fn lex_source(source:&str)->Result<Vec<Token>,Vec<Diagnostic>>{
+ tokenize(source).map_err(|errors|errors.into_iter()
+    .map(|e|Diagnostic{span:e.span,message:e.message}).collect())
+}
+fn parse_shell_tokens(
+ source:&str,context:SourceContext<'_>,constants:&[Function],macros:&MacroDefinitions,
+ entry:Option<(&str,Vec<Parameter>)>,selectors:&ReplySelectors,aliases:&[TypeAlias],tokens:Vec<Token>,
+)->Result<(Program,MacroDefinitions,ReplySelectors),Vec<Diagnostic>>{
  if tokens.len()>ast_budget::MAX_SOURCE_TOKENS{return Err(vec![Diagnostic{span:0..source.len(),message:"source token budget exceeded".into()}]);}
  let tokens=match select_conditionals(&tokens,macros,context.synthetic_prefix_bytes)
     .map_err(|error|vec![error.diagnostic])?{

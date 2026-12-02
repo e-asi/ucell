@@ -349,9 +349,14 @@ thread_local! {
     static DRAINING: Cell<bool> = const { Cell::new(false) };
 }
 
+#[inline]
+unsafe fn enqueue_snapshot(head: &Cell<*mut u8>, node: *mut u8) {
+    node.cast::<*mut u8>().write(head.replace(node));
+}
+
 pub(super) unsafe extern "C" fn destroy(blob: *mut u8) {
     PENDING.with(|head| {
-        blob.cast::<*mut u8>().write(head.replace(blob));
+        enqueue_snapshot(head, blob);
         DRAINING.with(|draining| {
             if draining.replace(true) {
                 return;
@@ -363,8 +368,19 @@ pub(super) unsafe extern "C" fn destroy(blob: *mut u8) {
                 let data = node.add(HEADER);
                 for child in &plan.children {
                     if child.active(data) {
-                        let shape = child.container.as_deref().unwrap_or(&ValueShape::Binary);
-                        native::release(shape, data.add(child.offset));
+                        let source = data.add(child.offset);
+                        if let Some(shape) = child.container.as_deref() {
+                            native::release(shape, source);
+                        } else {
+                            // We already own the worklist. A direct child
+                            // needs neither another TLS lookup nor re-entry.
+                            let pointer = source.cast::<*mut u8>().read_unaligned();
+                            match native::release_heap_ref(pointer) {
+                                Some(native::LastHeapOwner::Snapshot) => enqueue_snapshot(head, pointer),
+                                Some(native::LastHeapOwner::Plain) => super::free(pointer.cast()),
+                                None => {}
+                            }
+                        }
                     }
                 }
                 plan.allocation.put(node.cast::<Prefix>().sub(1).cast());

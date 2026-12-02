@@ -43,7 +43,11 @@ pub fn which(directories: &[PathBuf], module: &str) -> Result<Option<PathBuf>> {
         return Err(Error("invalid module name".into()));
     }
     for dir in directories {
-        for target in [filename(dir, module)?, dir.join(format!("{module}.ucm"))] {
+        for target in [
+            filename(dir, module)?,
+            dir.join(format!("{module}.ccm")),
+            dir.join(format!("{module}.ucm")),
+        ] {
             match fs::symlink_metadata(&target) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(Error(format!("{}: {e}", target.display()))),
@@ -69,7 +73,7 @@ pub(super) fn read_module(path: &Path, module: &str, limit: u64, directories: &[
     if !meta.is_file() || meta.file_type().is_symlink() || !directories.iter().any(|dir| actual.starts_with(dir)) {
         return Err(Error(format!("invalid file or module attempts to escape code path: {module}")));
     }
-    if actual.extension().is_some_and(|ext| ext == "ucm") {
+    if actual.extension().is_some_and(|ext| ext == "ccm" || ext == "ucm") {
         return super::bundle::read_ucm(&actual, module, limit).map_err(Error);
     }
     if meta.len() > limit { return Err(Error(format!("module {module} exceeds {} KiB source size limit", limit / 1024))); }

@@ -179,8 +179,8 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
     assert_eq!(compile_with_options(&cfg, &options, |_| Ok(())).unwrap().compiled, 1);
     options.force = false;
     assert_eq!(compile_with_options(&cfg, &options, |_| Ok(())).unwrap().cached, 1);
-    let artifact = root.join("ebin/domain.math.ucm");
-    std::fs::copy(&artifact, deploy.join("domain.math.ucm")).unwrap();
+    let artifact = root.join("cbin/domain.math.ccm");
+    std::fs::copy(&artifact, deploy.join("domain.math.ccm")).unwrap();
     options.debug_info = false;
     assert_eq!(compile_with_options(&cfg, &options, |_| Ok(())).unwrap().compiled, 1);
     std::fs::remove_file(&file).unwrap();
@@ -189,7 +189,7 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
     let Some(Value::Text(result)) = run.outcome.reply else { panic!("{:?}", run.outcome.error); };
     let info: serde_json::Value = serde_json::from_str(&result).unwrap();
     assert_eq!(info["module"], "domain.math");
-    assert_eq!(info["compile"]["format"], "ucm");
+    assert_eq!(info["compile"]["format"], "ccm");
     assert_eq!(info["compile"]["deterministic"], true);
     assert!(info["compile"].get("source").is_none());
     assert_eq!(info["debug_info"]["twice/1"]["line"], 3);

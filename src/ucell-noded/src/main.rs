@@ -6,7 +6,7 @@ use ucell_distributed::discovery::{DiscoveryConfig, DiscoveryServer, DEFAULT_DIS
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => { eprintln!("ucell-noded: {error}"); ExitCode::FAILURE }
+        Err(error) => { eprintln!("cel-noded: {error}"); ExitCode::FAILURE }
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,13 +18,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--version" if !seen_listen && !remote_queries && !check_only && arguments.len() == 0 => {
-                println!("ucell-noded {}", env!("CARGO_PKG_VERSION"));
+                println!("cel-noded {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--help" | "-h" => {
-                println!("ucell-noded [--listen <IP:PORT>] [--allow-remote-queries] [--check]\n\
-                    ucell-noded --version\n\
-                    Per-host ucell node-port discovery (not Erlang EPMD).\n\
+                println!("cel-noded [--listen <IP:PORT>] [--allow-remote-queries] [--check]\n\
+                    cel-noded --version\n\
+                    Per-host cel node-port discovery (not Erlang EPMD).\n\
                     Default: 127.0.0.1:{DEFAULT_DISCOVERY_PORT}; loopback only.\n\
                     --allow-remote-queries enables trusted-network LOOKUP/LIST; REGISTER stays loopback.\n\
                     --check validates configuration without binding a socket.\n\
@@ -51,7 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let server = DiscoveryServer::bind(config)?;
-    println!("ucell node-port discovery listening on {} (Ctrl-C to stop)", server.local_addr()?);
+    println!("cel node-port discovery listening on {} (Ctrl-C to stop)", server.local_addr()?);
     server.run()?;
     Ok(())
 }

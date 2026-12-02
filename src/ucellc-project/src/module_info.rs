@@ -144,26 +144,26 @@ pub(super) fn attach(module: &str, program: &mut Program, stored: Option<&str>) 
     let mut info = describe(module, program)?;
     if let Some(stored) = stored {
         let mut saved: Value = serde_json::from_str(stored)
-            .map_err(|e| Error(format!("{module}: invalid .ucm reflection: {e}")))?;
+            .map_err(|e| Error(format!("{module}: invalid .ccm reflection: {e}")))?;
         if ["module", "exports", "functions", "actors"]
             .iter()
             .any(|key| info[key] != saved[key])
         {
             return Err(Error(format!(
-                "{module}: .ucm reflection does not match its declarations"
+                "{module}: .ccm reflection does not match its declarations"
             )));
         }
         info["compile"] = saved
             .get_mut("compile")
             .filter(|v| v.is_object())
-            .ok_or_else(|| Error(format!("{module}: missing .ucm compiler information")))?
+            .ok_or_else(|| Error(format!("{module}: missing .ccm compiler information")))?
             .take();
         if let Some(debug) = saved
             .as_object_mut()
             .and_then(|obj| obj.remove("debug_info"))
         {
             if debug != debug_info(program) {
-                return Err(Error(format!("{module}: invalid .ucm debug information")));
+                return Err(Error(format!("{module}: invalid .ccm debug information")));
             }
             info["debug_info"] = debug;
         }

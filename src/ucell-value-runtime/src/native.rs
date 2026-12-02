@@ -37,32 +37,33 @@ impl Buffer{
  /// allocation ledger; these original input blocks have no escaping aliases.
  pub unsafe fn discard_failed(&mut self){self.owned=false;for p in self.original.drain(..){super::free(p);}}
 }
+pub(super) enum LastHeapOwner { Plain, Snapshot }
+
+#[inline]
+pub(super) unsafe fn release_heap_ref(pointer: *mut u8) -> Option<LastHeapOwner> {
+ const LAST_SNAPSHOT: u64 = heap_fast::SNAPSHOT | 1;
+ if pointer.is_null() || super::is_vm_cell_handle_ptr(pointer) { return None; }
+ debug_assert_eq!((pointer as usize) % std::mem::align_of::<u64>(), 0);
+ let refs = std::sync::atomic::AtomicU64::from_ptr(pointer.cast::<u64>());
+ match refs.try_update(
+  std::sync::atomic::Ordering::AcqRel,
+  std::sync::atomic::Ordering::Acquire,
+  |n| (n != 0 && n != 1 && n != LAST_SNAPSHOT).then(|| n - 1),
+ ) {
+  Err(1) => Some(LastHeapOwner::Plain),
+  Err(LAST_SNAPSHOT) => Some(LastHeapOwner::Snapshot),
+  _ => None,
+ }
+}
+
 pub(super) unsafe fn release(shape:&ValueShape,source:*const u8){
  match shape{
   ValueShape::HeapText|ValueShape::Atom|ValueShape::Binary|ValueShape::Vector(_)|ValueShape::Slice(_)|ValueShape::Map(_)=>{
-   let pointer=ptr::read_unaligned(source.cast::<*mut u8>());if pointer.is_null()||super::is_vm_cell_handle_ptr(pointer){return;}
-   debug_assert_eq!((pointer as usize) % std::mem::align_of::<u64>(), 0);
-   let atomic_refs = std::sync::atomic::AtomicU64::from_ptr(pointer.cast::<u64>());
-   let prev = match atomic_refs.try_update(
-    std::sync::atomic::Ordering::AcqRel,
-    std::sync::atomic::Ordering::Acquire,
-    |refs| {
-     if refs == 0 || refs == (heap_fast::SNAPSHOT | 1) || refs == 1 {
-      None
-     } else {
-      Some(refs - 1)
-     }
-    },
-   ) {
-    Ok(_) => return,
-    Err(refs) => refs,
-   };
-   if prev == (heap_fast::SNAPSHOT | 1) {
-    heap_fast::destroy(pointer);
-    return;
-   }
-   if prev == 0 {
-    return;
+   let pointer=ptr::read_unaligned(source.cast::<*mut u8>());
+   match release_heap_ref(pointer) {
+    Some(LastHeapOwner::Plain) => {}
+    Some(LastHeapOwner::Snapshot) => { heap_fast::destroy(pointer); return; }
+    None => return,
    }
    if let ValueShape::Map(child)=shape{
     let stride=child.layout().unwrap().size;

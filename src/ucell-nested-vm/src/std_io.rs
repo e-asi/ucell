@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
 use ucell_effects_executor::EffectExecutor;
-use ucell_net::exchange::{Reactor,WakeHandle};
+use ucell_net::exchange::WakeHandle;
 use ucell_net::sockets;
 use ucellc_async_mir::builtins;
 use ucellc_mir::sum_layout::{Value,ValueShape};
@@ -164,7 +164,6 @@ impl Driver{
   }
   config.root=config.root.canonicalize()?;
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
-  let reactor=Reactor::new(config.max_inflight)?;
   let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?;
   let pool=EffectExecutor::new(config.file_workers,config.max_inflight).map_err(input)?;
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
@@ -172,7 +171,7 @@ impl Driver{
   let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),
    budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
-  let thread=thread::Builder::new().name("ucell-standard-io".into()).spawn(move||run(shared,receiver,reactor,sockets,pool,queries))?;
+  let thread=thread::Builder::new().name("ucell-standard-io".into()).spawn(move||run(shared,receiver,sockets,pool,queries))?;
   Ok(Self{handle,thread:Some(thread)})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
@@ -324,7 +323,7 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
-fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets:sockets::Reactor,pool:EffectExecutor,queries:Receiver<ObserverQuery>){
+fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,pool:EffectExecutor,queries:Receiver<ObserverQuery>){
  let dns=match EffectExecutor::new(2,shared.config.max_inflight){Ok(pool)=>pool,Err(_)=>{Handle{shared:Arc::clone(&shared)}.close();return;}};
  let (sender,completed)=mpsc::sync_channel::<BlockingDone>(shared.config.max_inflight);
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
@@ -408,7 +407,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
     };
     let id=next;let Some(after)=next.checked_add(1) else{job.effect.cancel_wait();continue;};next=after;
     let result=address.parse::<SocketAddr>().map_err(|_|input("tcp_exchange needs a numeric IP:port address"))
-     .and_then(|address|reactor.submit(id,address,bytes.into_vec(),limit as usize,job.deadline));
+     .and_then(|address|sockets.submit_exchange(id,address,bytes.into_vec(),limit as usize,job.deadline));
     match result{Ok(())=>{network.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
    }else{
     if !job.effect.begin_submission(){continue;}
@@ -436,7 +435,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
   let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
   for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
   let expired=network.iter().filter(|(_,job)|Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in expired{reactor.cancel(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+  for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
   let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
   for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
   protocols.poll(&mut replies);
@@ -448,6 +447,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
     Err((_,_))=>{shared.discarded.fetch_add(1,Ordering::Relaxed);},
    }
   }
+  let deferred_replies=replies.len();
   if shared.process.requested(){
    let stopping=persistent.iter().filter(|(_,job)|builtins::observes_shutdown(&job.effect.request().callee)).map(|(id,_)|*id).collect::<Vec<_>>();
    for id in stopping{if sockets.interrupt_for_shutdown(id){if let Some(job)=persistent.remove(&id){
@@ -456,20 +456,20 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut reactor:Reactor,mut sockets
    }}}
   }
   let cancelled=network.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in cancelled{reactor.cancel(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
+  for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
   let cancelled=persistent.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
   for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){job.effect.cancel_wait();}}
-  match reactor.poll(Duration::ZERO){
-   Ok(results)=>for result in results{
-    if let Some(job)=network.remove(&result.id){
-     if let Some(reply)=complete(job,result.result.map(Value::bytes).map_err(|error|error.to_string())){replies.push_back(reply);}
-    }
-   },
-   Err(_)=>break,
-  }
   active.poll(&mut sockets,&mut next,&shared.process,shared.config.max_inflight);
-  match sockets.poll(Duration::from_millis(10)){
+  // Publish new replies on the next turn. When only backpressured replies
+  // remain, keep the bounded wait instead of spinning on the full mailbox.
+  let timeout=if replies.len()>deferred_replies{Duration::ZERO}else{Duration::from_millis(10)};
+  match sockets.poll(timeout){
    Ok(results)=>for result in results{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners);}},Err(_)=>break,
+  }
+  for result in sockets.take_exchange_completions(){
+   if let Some(job)=network.remove(&result.id){
+    if let Some(reply)=complete(job,result.result.map(Value::bytes).map_err(|error|error.to_string())){replies.push_back(reply);}
+   }
   }
   let retirements=std::mem::take(&mut *lock(&shared.retiring));
   for(id,done)in retirements{

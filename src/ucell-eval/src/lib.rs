@@ -230,21 +230,33 @@ pub fn evaluate_with_runtime(source:&str,mode:Mode,options:Options,runtime:Runti
 }
 fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:Runtime)->Result<Execution>{
  if mode==Mode::Program&&runtime.async_snippet{return Err(vec![Diagnostic::new("arguments","E_ARGUMENTS","async snippet mode requires a snippet")]);}
- check_source(source)?;
- let prefix=if runtime.async_snippet{"async fn __ucell_eval_entry(){\n"}else{SNIPPET_PREFIX};
- let wrapped=if mode==Mode::Snippet{format!("{prefix}{source}\n}}")}else{source.to_owned()};
- let offset=if mode==Mode::Snippet{prefix.len()}else{0};
- let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:offset,snippet:mode==Mode::Snippet};
- let (ast,_)=ucellc_parser::parse_source(&wrapped,context,&[],&Default::default())
- .map_err(|errors|errors.into_iter().map(|error|{
-  Diagnostic::source("parse","E_PARSE",error.message,source,
-   error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
- }).collect::<Vec<_>>())?;
+ let ast=if mode==Mode::Program{
+  parse_checked_program(source,file)?
+ }else{
+  check_source(source)?;
+  let prefix=if runtime.async_snippet{"async fn __ucell_eval_entry(){\n"}else{SNIPPET_PREFIX};
+  let wrapped=format!("{prefix}{source}\n}}");
+  let offset=prefix.len();
+  let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:offset,snippet:true};
+  let (ast,_)=ucellc_parser::parse_source(&wrapped,context,&[],&Default::default())
+   .map_err(|errors|errors.into_iter().map(|error|{
+    Diagnostic::source("parse","E_PARSE",error.message,source,
+     error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
+   }).collect::<Vec<_>>())?;
+  ast
+ };
  let (ast,names)=if mode==Mode::Program{
   runtime.code_path.directories(runtime.code_root.as_deref()).and_then(|paths|ucellc_project::link_code_image(ast,paths))
  }else{ucellc_project::link_standard_snippet(ast)}.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
  runtime.code_modules=names.into();
  dispatch(ast,mode,options,runtime)
+}
+fn parse_checked_program(source:&str,file:&str)->Result<Program>{
+ let tokens=source_tokens(source)?;
+ checked_conditionals(source,&tokens,&Default::default())?;
+ let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
+ ucellc_parser::parse_source_tokens(source,context,tokens).map(|(ast,_)|ast)
+  .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect())
 }
 /// Evaluate a bounded, linked synchronous or async-main project. Its loader
 /// retains its own module/path limits; diagnostics without spans stay unlocated.
@@ -282,10 +294,7 @@ pub struct PreparedSyncProgram{
 }
 impl PreparedSyncProgram{
  pub fn compile_standalone(source:&str,file:&str)->Result<Option<Self>>{
-  check_source(source)?;
-  let context=ucellc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
-  let (ast,_)=ucellc_parser::parse_source(source,context,&[],&Default::default())
-   .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
+   let ast=parse_checked_program(source,file)?;
   let ast=ucellc_project::link_standard_imports(ast).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
   Self::from_linked(ast)
  }

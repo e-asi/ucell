@@ -76,7 +76,77 @@ pub fn project_program(root: &Path, entry: &str) -> Result<Program, String> {
 }
 
 pub const BUILD_USAGE: &str =
-    "  ucell build FILE.cer [OUTPUT]\n  ucell build-project ROOT_DIR ENTRY_MODULE OUTPUT";
+    "  cel build FILE.cer [OUTPUT]\n  cel build-project ROOT_DIR ENTRY_MODULE OUTPUT\n  cel emit-mir FILE.cer\n  cel emit-llvm FILE.cer [OUTPUT.ll]";
+
+pub fn synchronous_mir(ast: &Program) -> Result<String, String> {
+    let scalar = Program {
+        aliases: Vec::new(),
+        traits: Vec::new(),
+        impls: Vec::new(),
+        types: ast.types.clone(),
+        module: ast.module.clone(),
+        imports: ast.imports.clone(),
+        items: ast
+            .items
+            .iter()
+            .filter(|item| matches!(item, ucellc_parser::Item::Function(f) if !f.is_async))
+            .cloned()
+            .collect(),
+        spans: ast.spans.clone(),
+    };
+    if scalar.items.is_empty() {
+        return Err("no synchronous functions".into());
+    }
+    if ucellc_mir::needs_recursive_values(&scalar) {
+        return ucellc_mir::nested::lower(&scalar)
+            .map_err(|e| e.0)
+            .map(|functions| functions.iter().map(|f| format!("{f:#?}\n")).collect());
+    }
+    let tagged = scalar.items.iter().any(|item| {
+        matches!(
+            item,
+            ucellc_parser::Item::Function(f)
+                if f.output
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.name.as_str(), "Option" | "Result"))
+                    || f.params
+                        .iter()
+                        .any(|p| matches!(p.ty.name.as_str(), "Option" | "Result"))
+        )
+    });
+    if tagged {
+        ucellc_mir::tagged::lower(&scalar)
+            .map_err(|e| e.0)
+            .map(|functions| functions.iter().map(|f| format!("{f:#?}\n")).collect())
+    } else {
+        ucellc_mir::lower_functions(&scalar)
+            .map_err(|e| e.message)
+            .map(|functions| functions.iter().map(|f| format!("{f:#?}\n")).collect())
+    }
+}
+
+pub fn emit_cli(args: &[String]) -> Result<(), String> {
+    match args {
+        [command, input] if command == "emit-mir" => {
+            let ast = program(Path::new(input))?;
+            print!("{}", synchronous_mir(&ast)?);
+            Ok(())
+        }
+        [command, input, rest @ ..] if command == "emit-llvm" && rest.len() <= 1 => {
+            let input = Path::new(input);
+            let ast = program(input)?;
+            let ir = ucellc_llvm::emit_ir(&ast).map_err(|e| e.0)?;
+            if let Some(output) = rest.first() {
+                fs::write(output, ir).map_err(|e| format!("{output}: {e}"))?;
+                println!("emitted {output}");
+            } else {
+                print!("{ir}");
+            }
+            Ok(())
+        }
+        _ => Err(format!("Usage:\n{BUILD_USAGE}")),
+    }
+}
 
 pub fn build_file(input: &Path, output: &Path) -> Result<(), String> {
     native_link::build_program(&program(input)?, output)

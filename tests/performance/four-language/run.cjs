@@ -79,15 +79,15 @@ function valueRuntimeLibrary() {
 }
 
 function build(output, needsMicro, withNative) {
-    console.log('Building Rust, Erlang, ucell and C++ workers');
-    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'ucell', '--message-format=json']);
+    console.log('Building Rust, Erlang, cel and C++ workers');
+    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'cel', '--message-format=json']);
     const messages = cargo.stdout.split(/\r?\n/).filter(Boolean).map(JSON.parse);
     const artifacts = messages.filter(x => x.reason === 'compiler-artifact');
     const nativeLinkPaths = [...new Set(
         messages.filter(x => x.reason === 'build-script-executed').flatMap(x => x.linked_paths || [])
     )];
-    const cli = artifacts.find(x => x.target.name === 'ucell' && x.executable)?.executable;
-    if (!cli) throw new Error('Cargo did not report the ucell executable');
+    const cli = artifacts.find(x => x.target.name === 'cel' && x.executable)?.executable;
+    if (!cli) throw new Error('Cargo did not report the cel executable');
     const rust = path.join(output, ex('rust-worker'));
     const ucell = path.join(output, ex('ucell-vm-worker'));
     const native = path.join(output, ex('cpp-worker'));

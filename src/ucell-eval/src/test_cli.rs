@@ -137,7 +137,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
 }
 
 fn has_project_config(dir: &Path) -> bool {
-    ["ucell.config", "rebar.config", "uMakefile", "Emakefile"]
+    ["cel.config", "ucell.config", "rebar.config", "uMakefile", "Emakefile"]
         .iter()
         .any(|name| dir.join(name).is_file())
 }
@@ -237,7 +237,7 @@ fn collect_cer_files(dir: &Path, require_suffix: bool, out: &mut Vec<PathBuf>) -
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() {
-            if matches!(name, "target" | ".git" | "vendor" | "node_modules" | "ebin") {
+            if matches!(name, "target" | ".git" | "vendor" | "node_modules" | "cbin" | "ebin") {
                 continue;
             }
             collect_cer_files(&path, require_suffix, out)?;

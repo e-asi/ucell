@@ -232,10 +232,10 @@ impl<'a> Loader<'a>{
     if let Some(found) = discovery::find_flat_module_file(root, module).map_err(Error)? {
      target = found;
     }
-   } else {return fail(format!("module {module} is not in the bundled standard library or code path; use ucell run-project for project imports"));}
+    } else {return fail(format!("module {module} is not in the bundled standard library or code path; use cel run-project for project imports"));}
    let (source,info)=code_path::read_module(&target,module,MAX_MODULE_BYTES,&self.directories)?;
    artifact_info=info;
-   if target.extension().is_some_and(|ext|ext=="ucm"){target.set_extension("cer");}
+   if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
    Cow::Owned(source)
   };
   if source.len() as u64>MAX_MODULE_BYTES{

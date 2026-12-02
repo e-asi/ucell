@@ -284,7 +284,8 @@ fn render_module_md(mod_name: &str, program: &Program, comments: &ExtractedComme
 }
 
 fn collect_cer_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-    if root.join("ucell.config").is_file()
+    if root.join("cel.config").is_file()
+        || root.join("ucell.config").is_file()
         || root.join("rebar.config").is_file()
         || root.join("uMakefile").is_file()
         || root.join("Emakefile").is_file()
@@ -305,7 +306,7 @@ fn collect_cer_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
             }
             if meta.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !matches!(name, "target" | "ebin" | "dist" | "_build" | ".git") {
+                if !matches!(name, "target" | "cbin" | "ebin" | "dist" | "_build" | ".git") {
                     stack.push(path);
                 }
             } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cer") {

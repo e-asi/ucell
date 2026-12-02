@@ -4,7 +4,7 @@
 use std::{collections::{HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use mio::{Poll,Events,Interest,Token,Waker,net::{TcpListener,TcpStream}};
 use ucell_tls::{ServerConfig,TlsStream};
-use crate::exchange::WakeHandle;
+use crate::exchange::{self,Exchanges,WakeHandle};
 const WAKE:Token=Token(0);
 const TURN_BYTES:usize=64*1024;
 const TURN_CALLS:usize=32;
@@ -121,14 +121,16 @@ impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter(
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,completed:Vec<Completion>}
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,completed:Vec<Completion>,
+ exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
  /// Create a reactor. The socket capacity is 1–4096. The capacity for pending
  /// and unpublished completed operations is 1–128.
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||capacity>4096||inflight==0||inflight>128{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,handshake:HANDSHAKE_TIMEOUT,next:1,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),completed:vec![]})
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),completed:vec![],
+   exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Shortens the handshake window; used by tests that must not wait ten seconds.
  #[cfg(test)]
@@ -137,6 +139,27 @@ impl Reactor{
  pub fn slots(&self)->SocketSlots{self.slots.clone()}
  /// Return a handle that can wake a blocked poll from another thread.
  pub fn waker(&self)->WakeHandle{WakeHandle(Arc::clone(&self.waker))}
+ /// Admit a one-shot TCP exchange on the same poll as the persistent sockets.
+ /// Its ID is scoped to exchanges, and its socket is closed at completion.
+ pub fn submit_exchange(&mut self,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{
+  if self.exchanges.active_count()+self.exchange_completions.len()>=self.inflight{
+   return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));
+  }
+  if self.exchange_completions.iter().any(|completion|completion.id==id){return Err(invalid("duplicate TCP exchange ID"));}
+  self.exchanges.submit(self.poll.registry(),id,address,request,limit,deadline)
+ }
+ /// Cancel an exchange before its result is taken, discarding any completion.
+ pub fn cancel_exchange(&mut self,id:u64)->bool{
+  if let Some(index)=self.exchange_completions.iter().position(|completion|completion.id==id){
+   self.exchange_completions.remove(index);
+   return true;
+  }
+  self.exchanges.cancel(self.poll.registry(),id)
+ }
+ /// Take the exchange completions produced by prior calls to [Self::poll].
+ pub fn take_exchange_completions(&mut self)->Vec<exchange::Completion>{
+  std::mem::take(&mut self.exchange_completions)
+ }
  /// Count currently retained listener and connection resources.
  pub fn resources(&self)->usize{self.resources.len()}
  /// Check whether a handle still refers to a resource in this reactor.
@@ -153,7 +176,7 @@ impl Reactor{
  fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
   let slot=self.slots.acquire()?;
   let handle=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
-  let token=Token(self.next);self.next=self.next.checked_add(1).ok_or_else(||io::Error::other("socket token exhausted"))?;
+  let token=Token(self.next);self.next=self.next.checked_add(2).ok_or_else(||io::Error::other("socket token exhausted"))?;
   match &mut socket{
    Socket::Listener(socket)=>self.poll.registry().register(socket,token,Interest::READABLE)?,
    Socket::Stream(socket)=>{let _=socket.set_nodelay(true);self.poll.registry().register(socket,token,Interest::READABLE.add(Interest::WRITABLE))?;},
@@ -348,8 +371,9 @@ impl Reactor{
    .chain(self.resources.values().filter_map(|resource|resource.handshake))
    .map(|at|at.saturating_duration_since(now)).min().unwrap_or(timeout);
   let until=if connecting{until.min(CONNECT_RETRY)}else{until};
-  let timeout=if self.completed.is_empty()&&self.dirty.is_empty(){timeout.min(until)}else{Duration::ZERO};
-  match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},Err(error)=>return Err(error)}
+  let timeout=if self.completed.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
+  match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>self.events.clear(),Err(error)=>return Err(error)}
+  self.exchanges.drive(self.poll.registry(),&self.events,&mut self.exchange_completions);
   let ready=self.events.iter().filter_map(|event|self.tokens.get(&event.token()).copied()).collect::<Vec<_>>();for handle in ready{self.queue(handle);}
   // A connect that has not reported yet is retried on the next turn; blocking
   // on an edge that may never arrive would strand the caller.

@@ -27,26 +27,27 @@ mod test_cli;
 mod fmt_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
-  ucell new NAME
-  ucell get-deps [DIR] [--update] [--json]   fetch Git/path deps & write ucell.lock
-  ucell compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
-  ucell pack [DIR] [--out FILE.ucp] [--json] Way 3: single-file VM package
-  ucell escriptize [DIR] [--out FILE.ucp] [--json] Way 4: executable .ucp
-  ucell build [DIR] [--out FILE] [--json]    Way 1: native AOT executable
-  ucell upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
-  ucell doc [DIR] [--out OUT_DIR] [--json]   generate Markdown API docs from //! & /// comments
-  ucell fmt FILE.cer|- [--check]           lossless whitespace formatting
-  ucell test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
-  ucell run FILE.cer|FILE.ucp [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
-  ucell run - [--json]
-  ucell eval CODE [--json] [--fuel N] [--timeout-ms N]
-  ucell eval --stdin [--program] [--json]
-  ucell run-project ROOT_DIR ENTRY_MODULE [--json] [--grace-ms N] [-- APP_ARGS...]
-  ucell serve FILE.cer --actor NAME [--check] [--request 'Handler(constants)']
-  ucell serve-node FILE.cer --actor NAME --export NAME --export-handler HANDLER ...
-  ucell publish --help      multi-entry services and coordinated node batches
-  ucell shell [--module-root DIR] [--json] [--check] [--timeout-ms N]
-              [--node NAME [--connect PEER | --accept PEER]]
+  cel new NAME
+  cel get-deps [DIR] [--update] [--json]     fetch Git/path deps & write cel.lock
+  cel compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
+  cel pack [DIR] [--out FILE.cpl] [--json]   single-file VM library package (.cpl)
+  cel escriptize [DIR] [--out FILE.cps] [--json] executable script package (.cps)
+  cel build [DIR] [--out FILE] [--json]      native AOT executable
+  cel release [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
+  cel upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
+  cel doc [DIR] [--out OUT_DIR] [--json]     generate Markdown API docs from //! & /// comments
+  cel fmt FILE.cer|- [--check]               lossless whitespace formatting
+  cel test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
+  cel run FILE.cer|FILE.cpl|FILE.cps [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
+  cel run - [--json]
+  cel eval CODE [--json] [--fuel N] [--timeout-ms N]
+  cel eval --stdin [--program] [--json]
+  cel run-project ROOT_DIR ENTRY_MODULE [--json] [--grace-ms N] [-- APP_ARGS...]
+  cel serve FILE.cer --actor NAME [--check] [--request 'Handler(constants)']
+  cel serve-node FILE.cer --actor NAME --export NAME --export-handler HANDLER ...
+  cel publish --help        multi-entry services and coordinated node batches
+  cel shell [--module-root DIR] [--json] [--check] [--timeout-ms N]
+            [--node NAME [--connect PEER | --accept PEER]]
 Options: --memory-bytes N --output-bytes N --max-depth N
   --max-atoms N              process-wide Atom name limit (default 1048576)
   --max-actors N --mailbox-capacity N   local Actor group limits (64/64)
@@ -84,12 +85,12 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --node-batch-messages N  gather-write bound, 1..32 (default 8)
   --node-batch-bytes N     gather-write bound, 1..8 MiB (default 1 MiB)
   --max-requests N          serve-node exits after N remote requests
-  --spawn-bundle FILE.arb   preinstalled signed source package (repeatable)
+  --spawn-bundle FILE.cpr   preinstalled signed release package (repeatable; .arb compatible)
   --spawn-trust ID=PUBFILE  trusted Ed25519 public key (repeatable)
   --spawn-allow ENTRY       explicitly permitted signed entry (repeatable)
   --spawn-min-counter N     signed release counter floor (default 1)
   --spawn-capacity N        total live spawned roots, 1..64 (default 32)
-  --upgrade-bundle FILE.arb signed replacement; serve :upgrade, serve-node/run --service watch
+  --upgrade-bundle FILE.cpr signed replacement (.arb compatible); serve :upgrade, serve-node/run --service watch
   --upgrade-trust ID=PUBFILE trusted publisher Ed25519 key (repeatable)
   --upgrade-entry ENTRY     selected signed source entry
   --upgrade-min-counter N   publisher counter floor (default 1)
@@ -105,7 +106,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"upgrade"|"doc"|"test"|"fmt")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
@@ -299,7 +300,9 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  };
  if !valid{return Err(USAGE.into());}
  if result.runtime.observer.is_some()&&!matches!(result.command.as_str(),"run"|"run-project"|"serve"|"serve-node"){return Err("--observer requires run, run-project, serve or serve-node".into());}
- if let Some(paths)=std::env::var_os("UCELL_CODE_PATH"){result.runtime.code_path.append.extend(std::env::split_paths(&paths).filter(|p|!p.as_os_str().is_empty()));}
+ for var in ["CEL_CODE_PATH","UCELL_CODE_PATH"]{
+  if let Some(paths)=std::env::var_os(var){result.runtime.code_path.append.extend(std::env::split_paths(&paths).filter(|p|!p.as_os_str().is_empty()));}
+ }
  if matches!(result.command.as_str(),"run"|"serve"|"serve-node")&&result.input.first().is_some_and(|f|f!="-"){
   result.runtime.code_root=result.input.first().and_then(|f|Path::new(f).parent()).map(|p|if p.as_os_str().is_empty(){Path::new(".")}else{p}.to_path_buf());
  }
@@ -372,18 +375,40 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
  Ok(result)
 }
-fn read_source(mut input:impl Read)->std::result::Result<String,String>{
+fn read_source_bytes(input:impl Read)->std::result::Result<Vec<u8>,String>{
  let mut bytes=Vec::new();
- input.by_ref().take((MAX_SOURCE_BYTES+1) as u64).read_to_end(&mut bytes).map_err(|error|error.to_string())?;
+ input.take((MAX_SOURCE_BYTES+1) as u64).read_to_end(&mut bytes).map_err(|error|error.to_string())?;
+ Ok(bytes)
+}
+fn source_text(bytes:Vec<u8>)->std::result::Result<String,String>{
  if bytes.len()>MAX_SOURCE_BYTES{return Err("dynamic source exceeds 64 KiB".into());}
  String::from_utf8(bytes).map_err(|_|"source must be UTF-8".into())
+}
+fn read_source(input:impl Read)->std::result::Result<String,String>{
+ source_text(read_source_bytes(input)?)
+}
+// None denotes a package. Read ordinary source once and reuse the bytes
+// probed for package magic, including for files with uncommon extensions.
+fn read_program_file(path:&Path)->std::result::Result<Option<String>,String>{
+ if build_cli::has_package_extension(path){return Ok(None);}
+ let file=std::fs::File::open(path).map_err(|error|error.to_string())?;
+ let bytes=read_source_bytes(file)?;
+ let is_package=ucellc_project::bundle::is_ucp_bytes;
+ if is_package(&bytes){return Ok(None);}
+ // A long shebang can put the magic outside the source-sized prefix.
+ if bytes.len()>MAX_SOURCE_BYTES && bytes.starts_with(b"#!")
+  && bytes.iter().position(|&byte|byte==b'\n').is_none_or(|newline|newline+5>bytes.len())
+  && std::fs::read(path).is_ok_and(|bytes|is_package(&bytes)){
+  return Ok(None);
+ }
+ source_text(bytes).map(Some)
 }
 /// Dispatch a recognized direct-execution command and return its process
 /// status. All diagnostics, including invalid options, use JSON when asked.
 pub fn run(args:&[String])->i32{
  if let Some(cmd)=args.first(){
   if cmd=="publish"{return publish::run(&args[1..]);}
-  if cmd=="upgrade"{return upgrade_cli::run(&args[1..]);}
+  if cmd=="release"||cmd=="upgrade"{return upgrade_cli::run(&args[1..]);}
   if cmd=="doc"{return doc_cli::run(&args[1..]);}
   if cmd=="test"{return test_cli::run(&args[1..]);}
   if cmd=="fmt"{return fmt_cli::run(&args[1..]);}
@@ -406,19 +431,22 @@ pub fn run(args:&[String])->i32{
  if parsed.command=="shell"{return shell::run(parsed);}
  let evaluation=if parsed.command=="run-project"{
   crate::evaluate_project_with_runtime(Path::new(&parsed.input[0]),&parsed.input[1],parsed.options,parsed.runtime)
- }else if parsed.command=="run"&&parsed.input[0]!="-"&&build_cli::is_package_path(Path::new(&parsed.input[0])){
-  crate::evaluate_package_with_runtime(Path::new(&parsed.input[0]),parsed.options,parsed.runtime)
+ }else if parsed.command=="run"&&parsed.input[0]!="-"{
+  let path=Path::new(&parsed.input[0]);
+  match read_program_file(path){
+   Ok(None)=>crate::evaluate_package_with_runtime(path,parsed.options,parsed.runtime),
+   Ok(Some(source))=>crate::evaluate_source(&source,ucellc_parser::source_file_name(path),
+    Mode::Program,parsed.options,parsed.runtime),
+   Err(error)=>Err(vec![Diagnostic::new("input","E_INPUT",error)]),
+  }
  }else{
-  let source=if parsed.stdin||parsed.command=="run"&&parsed.input[0]=="-"{
+  let from_stdin=parsed.stdin||parsed.command=="run";
+  let source=if from_stdin{
    read_source(io::stdin().lock())
-  }else if parsed.command=="run"{
-   std::fs::File::open(&parsed.input[0]).map_err(|error|error.to_string()).and_then(read_source)
   }else{Ok(parsed.input[0].clone())};
   source.map_err(|error|vec![Diagnostic::new("input","E_INPUT",error)]).and_then(|source|{
    let mode=if parsed.command=="run"||parsed.program{Mode::Program}else{Mode::Snippet};
-   let file=if parsed.stdin||parsed.command=="run"&&parsed.input[0]=="-"{ "<stdin>" }
-    else if parsed.command=="run"{ucellc_parser::source_file_name(Path::new(&parsed.input[0]))}
-    else{"<eval>"};
+   let file=if from_stdin{"<stdin>"}else{"<eval>"};
    crate::evaluate_source(&source,file,mode,parsed.options,parsed.runtime)
   })
  };

@@ -1,20 +1,22 @@
-//! Managed `Binary` (`CowBinary`: `Arc<Vec<u8>>` + `(start, end)` sub-binary view)
+//! Managed `Binary` (`CowBinary`: `Rc<Vec<u8>>` + `(start, end)` sub-binary view)
 //! runtime helpers for Tier 1 Cranelift JIT.
 //!
 //! - `binary:slice` and `rest/binary` pattern matching are O(1) zero-copy sub-binary views.
-//! - `clone(bin)` is an O(1) `Arc::clone` with zero byte copy.
+//! - `clone(bin)` is an O(1) `Rc::clone` with zero byte copy.
 //! - `binary:push` / `binary:push_pair` append in-place in amortized O(1) when exclusively owned
-//!   (`Arc::strong_count == 1 && end == data.len()`), and fall back to Copy-On-Write otherwise.
+//!   (`Rc::strong_count == 1 && end == data.len()`), and fall back to Copy-On-Write otherwise.
 
 use std::ops::Deref;
-use std::sync::Arc;
+use std::rc::Rc;
 use ucellc_mir::sum_layout::max_heap_bytes;
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 #[derive(Clone, Debug)]
 pub struct CowBinary {
-    pub(super) data: Arc<Vec<u8>>,
+    // Only the active JIT invocation holds these views. Values crossing its
+    // boundary are materialized separately by the argument and result codecs.
+    pub(super) data: Rc<Vec<u8>>,
     pub(super) start: usize,
     pub(super) end: usize,
 }
@@ -23,7 +25,7 @@ impl CowBinary {
     #[inline]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         let end = bytes.len();
-        Self { data: Arc::new(bytes), start: 0, end }
+        Self { data: Rc::new(bytes), start: 0, end }
     }
 
     #[inline]
@@ -48,7 +50,7 @@ impl CowBinary {
             return None;
         }
         Some(Self {
-            data: Arc::clone(&self.data),
+            data: Rc::clone(&self.data),
             start: self.start + start,
             end: self.start + end,
         })
@@ -149,7 +151,7 @@ pub(super) extern "C" fn jit_binary_push(
         let slot = &mut ctx.binaries[idx];
         let at_tail = slot.end == slot.data.len();
         if at_tail {
-            if let Some(vec) = Arc::get_mut(&mut slot.data) {
+            if let Some(vec) = Rc::get_mut(&mut slot.data) {
                 let old_cap = vec.capacity();
                 vec.push(byte);
                 slot.end += 1;
@@ -224,7 +226,7 @@ pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64,
     };
     let len = slot.len();
     if (a | b) <= 255 && len <= max_heap_bytes().saturating_sub(2) && slot.end == slot.data.len() {
-        if let Some(bytes) = Arc::get_mut(&mut slot.data) {
+        if let Some(bytes) = Rc::get_mut(&mut slot.data) {
             if bytes.capacity() - bytes.len() >= 2 {
                 bytes.extend_from_slice(&[a as u8, b as u8]);
                 slot.end += 2;
@@ -267,7 +269,7 @@ pub(super) extern "C" fn jit_binary_concat(
     if moved != 0 && l_idx != r_idx {
         let slot = &mut ctx.binaries[l_idx];
         if slot.end == slot.data.len() {
-            if let Some(vec) = Arc::get_mut(&mut slot.data) {
+            if let Some(vec) = Rc::get_mut(&mut slot.data) {
                 let old_cap = vec.capacity();
                 vec.extend_from_slice(r_view.as_slice());
                 slot.end = vec.len();
@@ -329,6 +331,6 @@ pub(super) extern "C" fn jit_binary_slice(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    // O(1) zero-copy sub-binary view sharing the underlying Arc<Vec<u8>>.
+    // O(1) zero-copy sub-binary view sharing the underlying Rc<Vec<u8>>.
     push_view(ctx, view).unwrap_or(0)
 }

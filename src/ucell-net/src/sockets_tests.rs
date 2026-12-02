@@ -4,6 +4,63 @@ fn wait(reactor:&mut Reactor,id:u64)->io::Result<Value>{let until=Instant::now()
 fn request(reactor:&mut Reactor,id:u64,request:Request)->io::Result<Value>{reactor.submit(id,request,Instant::now()+Duration::from_secs(2)).unwrap();wait(reactor,id)}
 fn handle(value:Value)->u64{let Value::Handle(value)=value else{panic!("handle expected")};value}
 fn listen(reactor:&mut Reactor)->(u64,SocketAddr){let listener=handle(request(reactor,1,Request::Listen("127.0.0.1:0".parse().unwrap())).unwrap());(listener,reactor.address(listener,false).unwrap())}
+
+#[test]
+fn one_poll_drives_persistent_sockets_and_exchange_through_multiple_turns() {
+    let mut reactor = Reactor::new(2, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let payload = vec![b'x'; 70_000];
+
+    reactor.submit(2, Request::Accept(listener), deadline).unwrap();
+    reactor.submit_exchange(2, address, payload.clone(), payload.len(), deadline).unwrap();
+    let socket = handle(wait(&mut reactor, 2).unwrap());
+    reactor.submit(3, Request::ReadExact(socket, payload.len()), deadline).unwrap();
+    assert!(matches!(wait(&mut reactor, 3).unwrap(), Value::Bytes(bytes) if bytes == payload));
+    reactor.submit(4, Request::Write(socket, payload.clone()), deadline).unwrap();
+    assert!(matches!(wait(&mut reactor, 4).unwrap(), Value::Count(70_000)));
+    assert!(reactor.close(socket));
+
+    loop {
+        assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty());
+        let mut completed = reactor.take_exchange_completions();
+        if let Some(exchange) = completed.pop() {
+            assert_eq!(exchange.id, 2);
+            assert_eq!(exchange.result.unwrap(), payload);
+            assert!(completed.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "exchange completion was lost");
+    }
+    assert_eq!(reactor.resources(), 1);
+}
+
+#[test]
+fn shared_exchange_poll_respects_deadline_and_cancellation() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut reactor = Reactor::new(1, 1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    reactor.submit_exchange(1, address, vec![], 1, deadline).unwrap();
+    assert!(reactor.cancel_exchange(1));
+    assert!(!reactor.cancel_exchange(1));
+
+    reactor.submit_exchange(2, address, vec![], 1, Instant::now() + Duration::from_millis(50)).unwrap();
+    loop {
+        assert!(reactor.poll(Duration::from_millis(100)).unwrap().is_empty());
+        if !reactor.exchange_completions.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "exchange timeout was lost");
+    }
+    assert_eq!(reactor.submit_exchange(3, address, vec![], 1, deadline).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let completed = reactor.take_exchange_completions();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].id, 2);
+    assert_eq!(completed[0].result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(reactor.take_exchange_completions().is_empty());
+}
+
 #[test]
 fn frozen_service_unbounded_accept_preserves_listener_deadline_cancellation_and_shutdown(){
  let mut reactor=Reactor::new(8,8).unwrap();let(listener,address)=listen(&mut reactor);

@@ -8,7 +8,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use ucellc_mir::nested::{Block as MirBlock, Exit, Function, Op, Reg};
@@ -865,6 +865,84 @@ pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
         && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
 }
 
+const INLINE_BUDGET: usize = 128;
+
+fn inline_leaf_cost(leaf: &Function) -> Option<usize> {
+    (inline_scalar_leaf(leaf) || ucellc_mir::nested::small_aggregate_leaf(leaf))
+        .then(|| leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum())
+}
+
+// A successful inline admission remains valid while the caller's live bytes
+// and depth are fixed. Only carry that information around a loop when every
+// call must inline and every other operation is allocation-free.
+fn can_cache_inline_frames(
+    func: &Function,
+    schedule: &crate::jit_fuel::Schedule,
+    functions: &HashMap<&str, &Function>,
+    callees: &HashMap<String, FuncRef>,
+) -> bool {
+    if callees.is_empty()
+        || !crate::jit_fuel::ordinary(func)
+        || !schedule.headers.iter().skip(1).any(|&is_loop| is_loop)
+        || !func.kinds.iter().all(ValueShape::is_copy_value)
+    {
+        return false;
+    }
+    let mut budget = INLINE_BUDGET;
+    for op in func.blocks.iter().flat_map(|block| &block.operations) {
+        match op {
+            Op::Call { name, .. } if callees.contains_key(name) => {
+                let Some(cost) = functions.get(name.as_str()).and_then(|leaf| inline_leaf_cost(leaf)) else {
+                    return false;
+                };
+                let Some(left) = budget.checked_sub(cost) else { return false; };
+                budget = left;
+            }
+            Op::Const { .. } | Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
+            | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. } | Op::Make { .. }
+            | Op::Test { .. } | Op::Extract { .. } => {}
+            _ => return false,
+        }
+    }
+    budget < INLINE_BUDGET
+}
+
+fn admit_inline_frame(
+    builder: &mut FunctionBuilder,
+    ctx: ClifVal,
+    depth: ClifVal,
+    fault: Block,
+    leaf: &Function,
+    previous: Option<usize>,
+    cached: Option<Variable>,
+) {
+    let bytes = super::logical_frame_bytes(leaf);
+    if previous.is_some_and(|admitted| bytes <= admitted) {
+        return;
+    }
+    let ready = cached.map(|cached| {
+        // Zero means no call has yet reported its depth or memory peak.
+        let credit = builder.use_var(cached);
+        let enough = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, credit, bytes.max(1) as i64);
+        let check = builder.create_block();
+        let ready = builder.create_block();
+        builder.set_cold_block(check);
+        builder.ins().brif(enough, ready, &[], check, &[]);
+        builder.switch_to_block(check);
+        (cached, ready)
+    });
+    if previous.is_none() {
+        enter_frame(builder, ctx, depth, fault, false);
+    }
+    reserve_frame(builder, ctx, fault, leaf, false);
+    if let Some((cached, ready)) = ready {
+        let credit = builder.ins().iconst(types::I64, bytes.max(1) as i64);
+        builder.def_var(cached, credit);
+        builder.ins().jump(ready, &[]);
+        builder.switch_to_block(ready);
+    }
+}
+
 fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg],
     caller_regs: &[Vec<ClifVal>], caller_constants: &[Option<u64>], ctx: ClifVal, fault: Block,
     helpers: &RuntimeHelperRefs, texts: &mut Vec<String>, shapes: &mut Vec<ValueShape>,
@@ -1042,6 +1120,13 @@ pub(super) fn compile_function(
         reserve_frame(&mut builder, ctx_ptr, fault_block, func, keep_frame_live);
         next
     };
+    let cached_inline_frame = can_cache_inline_frames(func, &schedule, functions, &callee_refs).then(|| {
+        let frame = Variable::from_u32(1);
+        builder.declare_var(frame, types::I64);
+        let empty = builder.ins().iconst(types::I64, 0);
+        builder.def_var(frame, empty);
+        frame
+    });
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -1067,7 +1152,7 @@ pub(super) fn compile_function(
     // Track known 64-bit integer constants for fast division/remainder/shift lowering.
     let mut const_ints: Vec<Option<u64>> = vec![None; func.kinds.len()];
 
-    let mut inline_budget = 128usize;
+    let mut inline_budget = INLINE_BUDGET;
     let recursive_base = ucellc_mir::nested::unsigned_identity_base(func)
         .and_then(|(arm, limit)| (!needs_safepoint[arm.0]).then_some(limit));
     let mut predecessors = vec![0; func.blocks.len()];
@@ -1078,6 +1163,7 @@ pub(super) fn compile_function(
             _ => {}
         }
     }
+    let safe_midpoint_ops = super::branches::checked_midpoint_ops(func, &predecessors);
     let copies = vector_plan.as_ref().map(|plan| super::phi::copy_edges(func, plan, &resets)).unwrap_or_default();
 
     let mut selected = vec![false; func.blocks.len()];
@@ -1125,6 +1211,16 @@ pub(super) fn compile_function(
             }
             match op {
                 Op::Phi { .. } => {}
+                Op::Binary { dest, op, left, right } if safe_midpoint_ops.contains(dest) => {
+                    let a = regs[left.0][0];
+                    let b = regs[right.0][0];
+                    let value = match op {
+                        ucellc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
+                        ucellc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
+                        _ => unreachable!("midpoint proof only admits addition and subtraction"),
+                    };
+                    regs[dest.0] = vec![value];
+                }
                 Op::VecPush { dest, source, value } if regs[value.0].len() > 1 &&
                     vector_plan.as_ref().is_some_and(|plan| plan.moves_update_source(b_idx, op_idx)) => {
                     let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
@@ -1208,18 +1304,12 @@ pub(super) fn compile_function(
                         regs[dest.0] = vec![builder.block_params(done)[0]];
                         continue;
                     }
-                    if let Some(leaf) = functions.get(name.as_str()).filter(|leaf|
-                        inline_scalar_leaf(leaf) || ucellc_mir::nested::small_aggregate_leaf(leaf)) {
-                        let cost = leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum::<usize>();
-                        if cost <= inline_budget {
+                    if let Some(leaf) = functions.get(name.as_str()) {
+                        if let Some(cost) = inline_leaf_cost(leaf).filter(|&cost| cost <= inline_budget) {
                             inline_budget -= cost;
-                            if previous_leaf.is_none() {
-                                enter_frame(&mut builder, ctx_ptr, next_rem, fault_block, false);
-                            }
+                            admit_inline_frame(&mut builder, ctx_ptr, next_rem, fault_block, leaf,
+                                previous_leaf, cached_inline_frame);
                             let bytes = super::logical_frame_bytes(leaf);
-                            if previous_leaf.is_none_or(|admitted| bytes > admitted) {
-                                reserve_frame(&mut builder, ctx_ptr, fault_block, leaf, false);
-                            }
                             admitted_leaf_bytes = Some(bytes.max(previous_leaf.unwrap_or(0)));
                             regs[dest.0] = emit_inline_leaf(&mut builder, leaf, args, &regs, &const_ints,
                                 ctx_ptr, fault_block, &helpers, const_texts, clone_shapes)?;
@@ -1500,7 +1590,7 @@ pub(super) fn compile_function(
                 };
                 if !join_needs_copy {
                     if let Some((join, args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
-                        &needs_safepoint, &mut builder, cond, &mut regs, fault_block) {
+                        &needs_safepoint, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
                         selected[yes.0] = true;
                         selected[no.0] = true;
                         builder.ins().jump(mir_blocks[join.0], &args);

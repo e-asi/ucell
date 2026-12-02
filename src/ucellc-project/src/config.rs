@@ -52,7 +52,7 @@ impl ProjectConfig {
             vsn: "0.1.0".into(),
             entry: "main".into(),
             src_dirs: vec![src_dir],
-            out_dir: PathBuf::from("ebin"),
+            out_dir: PathBuf::from("cbin"),
             dist_dir: PathBuf::from("dist"),
             deps: Vec::new(),
             escript_name: None,
@@ -61,15 +61,23 @@ impl ProjectConfig {
         }
     }
 
-    /// Load `ucell.config` or `uMakefile` from `root`
-    /// (also accepts `rebar.config` / `Emakefile` as compatibility aliases).
+    /// Load `cel.config` or `uMakefile` from `root`
+    /// (also accepts `ucell.config` / `rebar.config` / `Emakefile` as compatibility aliases).
     pub fn load(root: &Path) -> Result<Self, String> {
         let raw_root = root
             .canonicalize()
             .map_err(|e| format!("cannot resolve project root {}: {e}", root.display()))?;
         let root = strip_verbatim_prefix(&raw_root);
+        let cel_cfg = root.join("cel.config");
+        let legacy_cfg = root.join("ucell.config");
+        if cel_cfg.is_file() && legacy_cfg.is_file() {
+            return Err(format!(
+                "conflicting project configuration in {}: both cel.config and ucell.config exist; keep only cel.config",
+                root.display()
+            ));
+        }
         let mut cfg = Self::default_for(&root);
-        for candidate in ["ucell.config", "rebar.config"] {
+        for candidate in ["cel.config", "ucell.config", "rebar.config"] {
             let path = root.join(candidate);
             if path.is_file() {
                 let text = fs::read_to_string(&path)
@@ -155,7 +163,7 @@ fn scan_cer_files(root: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<()
             }
             if meta.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if matches!(name, "target" | "ebin" | "dist" | "_build" | ".git" | "node_modules") {
+                if matches!(name, "target" | "cbin" | "ebin" | "dist" | "_build" | ".git" | "node_modules") {
                     continue;
                 }
                 stack.push(path);
@@ -535,5 +543,34 @@ mod tests {
         assert_eq!(emake_cfg.src_dirs, vec![PathBuf::from("src"), PathBuf::from("extra")]);
         assert_eq!(emake_cfg.out_dir, PathBuf::from("build/ebin"));
         assert_eq!(emake_cfg.entry, "app_main");
+    }
+
+    #[test]
+    fn loads_cel_config_defaults_to_cbin_and_diagnoses_legacy_conflict() {
+        let base = std::env::temp_dir().join(format!("cel-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Default out_dir is cbin
+        let default_cfg = ProjectConfig::default_for(&base);
+        assert_eq!(default_cfg.out_dir, PathBuf::from("cbin"));
+
+        // 2. cel.config loads cleanly with cbin default
+        fs::write(base.join("cel.config"), "{app, demo_cel}.\n{vsn, \"0.2.0\"}.\n").unwrap();
+        let loaded = ProjectConfig::load(&base).unwrap();
+        assert_eq!(loaded.app, "demo_cel");
+        assert_eq!(loaded.out_dir, PathBuf::from("cbin"));
+
+        // 3. Conflict when both cel.config and ucell.config exist
+        fs::write(base.join("ucell.config"), "{app, legacy}.\n").unwrap();
+        let err = ProjectConfig::load(&base).unwrap_err();
+        assert!(err.contains("conflicting project configuration"), "unexpected error: {err}");
+
+        // 4. Fallback to ucell.config when cel.config is absent
+        fs::remove_file(base.join("cel.config")).unwrap();
+        let fallback = ProjectConfig::load(&base).unwrap();
+        assert_eq!(fallback.app, "legacy");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

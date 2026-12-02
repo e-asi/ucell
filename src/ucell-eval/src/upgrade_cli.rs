@@ -86,7 +86,7 @@ fn parse_args(args: &[String]) -> Result<UpgradeArgs, String> {
             }
             "--out" | "-o" => {
                 i += 1;
-                out.output = Some(PathBuf::from(args.get(i).ok_or("--out requires an output .arb path")?));
+                out.output = Some(PathBuf::from(args.get(i).ok_or("--out requires an output .cpr path")?));
                 i += 1;
             }
             "--batch" => {
@@ -352,7 +352,7 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     fs::create_dir_all(&dist_dir)
         .map_err(|e| format!("cannot create {}: {e}", dist_dir.display()))?;
     let arb_path = opts.output.unwrap_or_else(|| {
-        dist_dir.join(format!("{}-v{}-r{}.arb", cfg.app, cfg.vsn, counter))
+        dist_dir.join(format!("{}-v{}-r{}.cpr", cfg.app, cfg.vsn, counter))
     });
     // Publish the source snapshot before advancing the counter. A failed attempt
     // can retry this same revision; only the persisted floor selects a snapshot.
