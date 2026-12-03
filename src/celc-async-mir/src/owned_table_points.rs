@@ -5,15 +5,25 @@ use celc_parser::{self as ast, Expr, Function, Item, Program, Statement};
 pub struct TablePoint {
     name: &'static str,
     stub: &'static str,
+    pub module: &'static str,
     pub operation: &'static str,
     pub arguments: usize,
     pub output: &'static str,
 }
 
-const POINTS: [TablePoint; 3] = [
-    TablePoint { name: "std::table::get", stub: "__cel_owned_async_table_get", operation: "get", arguments: 2, output: "Option<Binary>" },
-    TablePoint { name: "std::table::put", stub: "__cel_owned_async_table_put", operation: "put", arguments: 3, output: "bool" },
-    TablePoint { name: "std::table::remove", stub: "__cel_owned_async_table_remove", operation: "remove", arguments: 2, output: "bool" },
+const POINTS: [TablePoint; 12] = [
+    TablePoint { name: "std::table::get", stub: "__cel_owned_async_table_get", module: "table", operation: "get", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::table::put", stub: "__cel_owned_async_table_put", module: "table", operation: "put", arguments: 3, output: "bool" },
+    TablePoint { name: "std::table::remove", stub: "__cel_owned_async_table_remove", module: "table", operation: "remove", arguments: 2, output: "bool" },
+    TablePoint { name: "std::process_dict::get", stub: "__cel_owned_async_process_dict_get", module: "process_dict", operation: "get", arguments: 1, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::put", stub: "__cel_owned_async_process_dict_put", module: "process_dict", operation: "put", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::erase", stub: "__cel_owned_async_process_dict_erase", module: "process_dict", operation: "erase", arguments: 1, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::entries", stub: "__cel_owned_async_process_dict_entries", module: "process_dict", operation: "entries", arguments: 0, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::process_dict::erase_all", stub: "__cel_owned_async_process_dict_erase_all", module: "process_dict", operation: "erase_all", arguments: 0, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::process_dict::size", stub: "__cel_owned_async_process_dict_size", module: "process_dict", operation: "size", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_ns", stub: "__cel_owned_async_monotonic_ns", module: "process_clock", operation: "monotonic_ns", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_us", stub: "__cel_owned_async_monotonic_us", module: "process_clock", operation: "monotonic_us", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_ms", stub: "__cel_owned_async_monotonic_ms", module: "process_clock", operation: "monotonic_ms", arguments: 0, output: "u64" },
 ];
 
 const PACKET4_POINTS: [(&str, &str); 2] = [
@@ -41,7 +51,11 @@ fn packet4_index(name: &str) -> Option<usize> {
     PACKET4_POINTS.iter().position(|(callee, _)| *callee == name)
 }
 
-fn packet4_forwarder_index(function: &Function) -> Option<usize> {
+fn table_point_index(name: &str) -> Option<usize> {
+    POINTS.iter().position(|point| point.name == name)
+}
+
+fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> Option<usize> {
     if !function.is_async || !function.type_params.is_empty() || function.body.len() != 1 {
         return None;
     }
@@ -57,7 +71,7 @@ fn packet4_forwarder_index(function: &Function) -> Option<usize> {
         }
     }
     let Expr::Call { callee, arguments } = expr else { return None };
-    let index = ast::runtime_primitives::direct_callee(callee).and_then(packet4_index)?;
+    let index = ast::runtime_primitives::direct_callee(callee).and_then(matcher)?;
     if arguments.len() != function.params.len() { return None; }
     for (arg, param) in arguments.iter().zip(&function.params) {
         let mut a = arg;
@@ -73,17 +87,23 @@ pub(super) fn is_inline_point(program: &Program, name: &str) -> bool {
         return true;
     }
     program.items.iter().any(|item| match item {
-        Item::Function(f) if f.name == name => packet4_forwarder_index(f).is_some(),
+        Item::Function(f) if f.name == name => {
+            forwarder_index(f, table_point_index).is_some()
+                || forwarder_index(f, packet4_index).is_some()
+        }
         _ => false,
     })
 }
 
 pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
-    let mut forwarders = HashMap::<String, usize>::new();
+    let mut table_forwarders = HashMap::<String, usize>::new();
+    let mut p4_forwarders = HashMap::<String, usize>::new();
     for item in &program.items {
         if let Item::Function(f) = item {
-            if let Some(idx) = packet4_forwarder_index(f) {
-                forwarders.insert(f.name.clone(), idx);
+            if let Some(idx) = forwarder_index(f, table_point_index) {
+                table_forwarders.insert(f.name.clone(), idx);
+            } else if let Some(idx) = forwarder_index(f, packet4_index) {
+                p4_forwarders.insert(f.name.clone(), idx);
             }
         }
     }
@@ -91,7 +111,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
     let mut used_p4 = [false; PACKET4_POINTS.len()];
     let mut source = source.clone();
     ast::ast_walk::block(&mut source.body, &mut |expr| {
-        expression(expr, &mut used_table, &mut used_p4, &forwarders)
+        expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders)
     });
     if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) { return None; }
 
@@ -113,7 +133,9 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         signature.is_async = false;
         if let Some(spans) = program.spans.get_mut(&source_name) {
             for (name, _) in &mut spans.calls {
-                if name == callee { *name = stub.into(); }
+                if name == callee || table_forwarders.get(name.as_str()).is_some_and(|&i| POINTS[i].name == callee) {
+                    *name = stub.into();
+                }
             }
         }
         program.items.push(Item::Function(signature));
@@ -128,7 +150,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         signature.is_async = false;
         if let Some(spans) = program.spans.get_mut(&source_name) {
             for (name, _) in &mut spans.calls {
-                if name == callee || forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
+                if name == callee || p4_forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
                     *name = stub.into();
                 }
             }
@@ -142,22 +164,23 @@ fn expression(
     value: &mut Expr,
     used_table: &mut [bool; POINTS.len()],
     used_p4: &mut [bool; PACKET4_POINTS.len()],
-    forwarders: &HashMap<String, usize>,
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
 ) {
-    ast::ast_walk::children(value, &mut |child| expression(child, used_table, used_p4, forwarders));
+    ast::ast_walk::children(value, &mut |child| expression(child, used_table, used_p4, table_forwarders, p4_forwarders));
     let Expr::Unary { operator, operand } = value else { return };
     if operator != "await" { return; }
     let mut call = operand.as_mut();
     while let Expr::Group(inner) = call { call = inner; }
     let Expr::Call { callee, arguments } = call else { return };
     let Some(name) = ast::runtime_primitives::direct_callee(callee) else { return };
-    if let Some(index) = POINTS.iter().position(|point| name == point.name) {
+    if let Some(index) = table_point_index(name).or_else(|| table_forwarders.get(name).copied()) {
         used_table[index] = true;
         *value = Expr::Call {
             callee: Box::new(Expr::Variable(POINTS[index].stub.into())),
             arguments: std::mem::take(arguments),
         };
-    } else if let Some(index) = packet4_index(name).or_else(|| forwarders.get(name).copied()) {
+    } else if let Some(index) = packet4_index(name).or_else(|| p4_forwarders.get(name).copied()) {
         used_p4[index] = true;
         *value = Expr::Call {
             callee: Box::new(Expr::Variable(PACKET4_POINTS[index].1.into())),

@@ -7,11 +7,14 @@ pub(super) fn word_result(shape: &ValueShape) -> bool {
 }
 
 pub(super) fn word_option(shape: &ValueShape) -> bool {
-    matches!(shape, ValueShape::Option(inner) if **inner == ValueShape::U64)
+    matches!(shape, ValueShape::Option(inner) if matches!(**inner, ValueShape::U64 | ValueShape::Bool))
+}
+pub(super) fn option_is_bool(shape: &ValueShape) -> bool {
+    matches!(shape, ValueShape::Option(inner) if **inner == ValueShape::Bool)
 }
 pub(super) fn sum_view(shape: &ValueShape) -> Option<ViewKind> {
     if word_option(shape) {
-        Some(ViewKind::WordOption)
+        Some(ViewKind::WordOption(option_is_bool(shape)))
     } else if word_result(shape) {
         Some(ViewKind::WordResult)
     } else {
@@ -129,7 +132,7 @@ pub(super) fn emit(
         .unwrap_or(input_bytes);
     let schedule = crate::jit_fuel::Schedule::new(f, true);
     let input_size = if word_option(input) {
-        let i = view(ctx, arg, ViewKind::WordOption);
+        let i = view(ctx, arg, ViewKind::WordOption(option_is_bool(input)));
         let some = at(
             b,
             ctx.views,

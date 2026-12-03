@@ -24,7 +24,11 @@ impl Write {
         };
         let Some(Value::U64(key)) = regs[key_reg.0] else { return u64::MAX };
         let new_value = match value_reg {
-            Some(r) => match regs[r.0] { Some(Value::U64(v)) => Some(v), _ => return u64::MAX },
+            Some(r) => match regs[r.0] {
+                Some(Value::U64(v)) => Some(Value::U64(v)),
+                Some(Value::Bool(v)) => Some(Value::Bool(v)),
+                _ => return u64::MAX,
+            },
             None => None,
         };
         let bytes = costs[source.0] + costs[key_reg.0] + value_reg.map_or(0, |r| costs[r.0]);
@@ -40,7 +44,7 @@ impl Write {
         match *self {
             Self::Put { limit, .. } if position.is_none() && map.len() >= limit => return u64::MAX,
             Self::Remove { result, .. } => {
-                if !matches!(work.value, None | Some(Value::U64(_))) { return u64::MAX; }
+                if !matches!(work.value, None | Some(Value::U64(_) | Value::Bool(_))) { return u64::MAX; }
                 result_bytes = (1 + usize::from(position.is_some())) * size_of::<Value>();
                 live = live - costs[result.0] + result_bytes;
             }
@@ -48,7 +52,7 @@ impl Write {
         }
         if !w.fits_live(live) || (w.bulk == 0 && leaf::commit_controlled(w, cost) == 0) { return u64::MAX; }
         if let Some(v) = new_value {
-            map.put_probed(key, Value::U64(v), position, slot);
+            map.put_probed(key, v, position, slot);
             #[cfg(test)]
             if position.is_some() { test_counters::MAP_OVERWRITES.set(test_counters::MAP_OVERWRITES.get()+1); }
             else { test_counters::MAP_INSERTS.set(test_counters::MAP_INSERTS.get()+1); }
@@ -57,6 +61,7 @@ impl Write {
             if let Some(view) = option_view.filter(|&i| w.views_present & (1 << i) != 0) {
                 let sum = match removed {
                     Some(Value::U64(bits)) => WordSum { tag: 1, bits },
+                    Some(Value::Bool(flag)) => WordSum { tag: 1, bits: u64::from(flag) },
                     None => WordSum { tag: 0, bits: 0 },
                     _ => unreachable!("validated removal"),
                 };
@@ -86,7 +91,7 @@ impl Write {
 
 pub(super) fn supported(f: &Function, op: &Op) -> bool {
     matches!(op, Op::MapGet { source, dest, key }
-        if matches!(f.kinds[source.0].map_parts(), Ok((ValueShape::U64, ValueShape::U64)))
+        if matches!(f.kinds[source.0].map_parts(), Ok((ValueShape::U64, ValueShape::U64 | ValueShape::Bool)))
         && f.kinds[key.0] == ValueShape::U64 && aggregate::word_option(&f.kinds[dest.0]))
 }
 
@@ -97,12 +102,13 @@ pub(super) fn emit(
     source: Reg,
     key: V,
     dest: Reg,
+    is_bool: bool,
     pc: usize,
 ) {
     let i = ctx
         .specs
         .iter()
-        .position(|s| s.reg == dest && s.kind == ViewKind::WordOption)
+        .position(|s| s.reg == dest && s.kind == ViewKind::WordOption(is_bool))
         .unwrap();
     let src = b.ins().iconst(types::I32, source.0 as i64);
     let dst = b.ins().iconst(types::I32, dest.0 as i64);
@@ -111,7 +117,9 @@ pub(super) fn emit(
     let remaining = b.use_var(met.fuel);
     let touched = b.use_var(met.touched);
     set(b, met.state, touched, std::mem::offset_of!(Window, touched));
-    let callback = b.ins().iconst(ctx.ptr, lookup as *const () as usize as i64);
+    let helper: extern "C" fn(&mut Window, u32, u64, u32, u32, u32, u64) -> u64 =
+        if is_bool { lookup::<true> } else { lookup::<false> };
+    let callback = b.ins().iconst(ctx.ptr, helper as *const () as usize as i64);
     let call = b.ins().call_indirect(
         ctx.lookup_sig,
         callback,
@@ -128,7 +136,7 @@ pub(super) fn emit(
     b.def_var(met.touched, touched);
 }
 
-extern "C" fn lookup(
+extern "C" fn lookup<const IS_BOOL: bool>(
     w: &mut Window,
     source: u32,
     key: u64,
@@ -157,7 +165,8 @@ extern "C" fn lookup(
         return u64::MAX;
     }
     let (tag, bits) = match map.get(&Value::U64(key)) {
-        Some(Value::U64(bits)) => (1, *bits),
+        Some(Value::U64(bits)) if !IS_BOOL => (1, *bits),
+        Some(Value::Bool(flag)) if IS_BOOL => (1, u64::from(*flag)),
         None => (0, 0),
         _ => return u64::MAX,
     };

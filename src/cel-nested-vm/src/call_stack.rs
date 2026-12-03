@@ -317,16 +317,29 @@ impl Machine{
   let caller=calls.current;
   let mut bytes=calls.bytes.checked_add(self.memory.as_ref().map_or(0,|memory|memory.live))
    .ok_or_else(||invalid("call stack memory overflow"))?;
+  let move_mask=self.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(self.cursor.block,self.cursor.next_op));
   // Check the complete child copy before cloning any argument.
-  for reg in args{
-   bytes=bytes.checked_add(self.register_bytes(*reg)?)
-    .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
+  for (i,reg) in args.iter().enumerate(){
+   if i>=64||(move_mask&(1u64<<i))==0{
+    bytes=bytes.checked_add(self.register_bytes(*reg)?)
+     .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
+   }else{
+    let _=self.register_bytes(*reg)?;
+   }
   }
   if args.len()!=function.parameters.len(){return Err(invalid("helper parameter count mismatch"));}
-  // The closed call graph verifies argument types at admission. Copy into the
-  // final slots directly and account for the actual capacity of each snapshot.
+  // The closed call graph verifies argument types at admission. Move dead
+  // arguments directly instead of cloning, and copy live ones into the child.
   let buffers=self.calls.as_mut().unwrap().take_buffers(function.kinds.len());
-  let (registers,memory)=Self::argument_registers(&function,args.iter().map(|reg|self.read(*reg)),true,buffers)?;
+  let (registers,memory)=Self::argument_registers(
+   &function,
+   args.iter().enumerate().map(|(i,reg)|{
+    if i<64&&(move_mask&(1u64<<i))!=0{self.take_return(*reg)}else{self.read(*reg)}
+   }),
+   true,
+   buffers,
+  )?;
   self.cursor.next_op+=1;
   let parent=Parent{
    target:caller,

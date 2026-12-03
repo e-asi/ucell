@@ -17,6 +17,10 @@ enum Action {
     },
     Push(Reg),
     PushRecord(Reg, usize),
+    Pop {
+        result: Reg,
+        option_view: Option<u8>,
+    },
     Map(lookup::Write),
     Byte(Reg),
     Insert {
@@ -106,6 +110,7 @@ impl Transfer {
             Op::VecPush { value, .. } => {
                 record::flat_width(&f.kinds[value.0]).map_or(Action::Push(value), |n| Action::PushRecord(value, n))
             }
+            Op::VecPop { dest: result, .. } => Action::Pop { result, option_view: None },
             Op::MapPut { key, value, .. } => Action::Map(lookup::Write::Put { key, value, limit: f.kinds[source.0].sequence_capacity().expect("verified map shape") }),
             Op::MapRemove { key, dest, .. } => Action::Map(lookup::Write::Remove { key, result: dest, option_view: None }),
             Op::VecInsert { index, value, .. } => Action::Insert { index, value },
@@ -134,20 +139,24 @@ impl Transfer {
     pub(super) fn inserts(&self) -> bool {
         matches!(self.action, Action::Insert { .. })
     }
+    pub(super) fn pops(&self) -> bool {
+        matches!(self.action, Action::Pop { .. })
+    }
     fn writes_vector(&self) -> bool {
-        self.pushes_record().is_some() || self.inserts()
+        self.pushes_record().is_some() || self.inserts() || self.pops()
     }
     pub(super) fn writes_map(&self) -> bool { matches!(self.action, Action::Map(_)) }
     pub(super) fn plan_views(&mut self, views: &[ViewSpec]) {
         let removed = match &mut self.action {
-            Action::Map(lookup::Write::Remove { result, option_view, .. }) => {
-                *option_view = views.iter().position(|v| v.reg == *result && v.kind == ViewKind::WordOption)
+            Action::Map(lookup::Write::Remove { result, option_view, .. })
+            | Action::Pop { result, option_view } => {
+                *option_view = views.iter().position(|v| v.reg == *result && matches!(v.kind, ViewKind::WordOption(_)))
                     .map(|i| u8::try_from(i).expect("at most 64 window views"));
                 Some(*result)
             }
             _ => None,
         };
-        self.view_mask = views.iter().enumerate().filter(|(_, v)| v.reg == self.source || v.reg == self.dest || (Some(v.reg) == removed && v.kind != ViewKind::WordOption))
+        self.view_mask = views.iter().enumerate().filter(|(_, v)| v.reg == self.source || v.reg == self.dest || (Some(v.reg) == removed && !matches!(v.kind, ViewKind::WordOption(_))))
             .fold(0, |mask, (i, _)| mask | (1u64 << i));
     }
     pub(super) fn allowed(&self, views: &[ViewSpec]) -> bool {
@@ -169,7 +178,7 @@ impl Transfer {
             .iconst(ctx.ptr, transfer as *const () as usize as i64);
         let q = b.use_var(met.quantum);
         let fuel = b.use_var(met.fuel);
-        let changes_live = self.pushes_record().is_some() || self.writes_map();
+        let changes_live = self.pushes_record().is_some() || self.writes_map() || self.pops();
         if changes_live {
             let touched = b.use_var(met.touched);
             set(b, met.state, touched, std::mem::offset_of!(Window, touched));
@@ -294,8 +303,66 @@ extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining:
         if cost != u64::MAX { w.invalidated_views |= site.view_mask; }
         return cost;
     }
+    if let Action::Pop { result, option_view } = site.action {
+        let bytes = costs[site.source.0];
+        let cost = 1 + bytes as u64 / 64;
+        if cost > remaining || bytes > w.live_bytes { return u64::MAX; }
+        let Some(Value::Vector { elements, .. }) = &mut regs[site.source.0] else { return u64::MAX };
+        let non_empty = !elements.is_empty();
+        if let Some(last) = elements.last() {
+            if !crate::is_scalar_value(last) { return u64::MAX; }
+        }
+        let result_bytes = (1 + usize::from(non_empty)) * size_of::<Value>();
+        let live = w.live_bytes - costs[result.0] + result_bytes;
+        if !w.fits_live(live) || (w.bulk == 0 && leaf::commit_controlled(w, cost) == 0) { return u64::MAX; }
+        let popped = elements.pop();
+        if let Some(view) = option_view.filter(|&i| w.views_present & (1 << i) != 0) {
+            let sum = match popped {
+                Some(Value::U64(bits)) => WordSum { tag: 1, bits },
+                Some(Value::Bool(flag)) => WordSum { tag: 1, bits: u64::from(flag) },
+                None => WordSum { tag: 0, bits: 0 },
+                _ => {
+                    if let Some(v) = popped { elements.push(v); }
+                    return u64::MAX;
+                }
+            };
+            unsafe { (*w.views.add(usize::from(view))).sum = sum };
+            w.dirty_sums |= 1 << view;
+        } else {
+            if let Some(view) = option_view { w.invalidated_views |= 1 << view; }
+            match (popped, &mut regs[result.0]) {
+                (Some(value), Some(Value::Some(previous))) => **previous = value,
+                (Some(value), out) => *out = Some(Value::Some(Box::new(value))),
+                (None, out) => *out = Some(Value::None),
+            }
+        }
+        costs[result.0] = result_bytes;
+        regs[site.dest.0] = regs[site.source.0].take();
+        costs[site.dest.0] = std::mem::take(&mut costs[site.source.0]);
+        if !w.sequence_proofs.is_empty() {
+            w.sequence_proofs[site.source.0] = None;
+            w.sequence_proofs[site.dest.0] = None;
+        }
+        w.update_live(live, bytes);
+        w.invalidated_views |= site.view_mask;
+        #[cfg(test)]
+        test_counters::UPDATES.set(test_counters::UPDATES.get() + 1);
+        return cost;
+    }
+    if let Action::Phi { base, dynamic: false, .. } = site.action {
+        if base > remaining { return u64::MAX; }
+        if w.bulk == 0 && leaf::commit_controlled(w, base) == 0 { return u64::MAX; }
+        regs[site.dest.0] = regs[site.source.0].take();
+        if !w.sequence_proofs.is_empty() {
+            w.sequence_proofs[site.dest.0] = w.sequence_proofs[site.source.0].take();
+        }
+        costs[site.dest.0] = std::mem::take(&mut costs[site.source.0]);
+        w.input_peak = w.input_peak.max(w.live_bytes);
+        w.invalidated_views |= site.view_mask;
+        return base;
+    }
     let bytes = match site.action {
-        Action::Map(_) => unreachable!(),
+        Action::Map(_) | Action::Pop { .. } => unreachable!(),
         Action::Phi { .. } => w.live_bytes,
         Action::Push(r) | Action::PushRecord(r, _) | Action::Byte(r) => {
             costs[site.source.0] + costs[r.0]

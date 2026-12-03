@@ -69,7 +69,7 @@ impl ReadView {
 enum ViewKind {
     LenOnly,
     WordResult,
-    WordOption,
+    WordOption(bool),
     Binary,
     ScalarSeq(Payload),
     RecordSeq,
@@ -500,8 +500,9 @@ fn validate_views_mask(cache: &mut ViewCache, fields: &[Box<[(usize, Payload)]>]
                 layout_ok && fields[i].iter().all(|&(index, kind)| vals.get(index).and_then(|v| kind.matches_value(v)).is_some())
             }
             (ViewKind::RecordSeq, Value::Vector { .. }) => true,
-            (ViewKind::WordOption, Value::None) => true,
-            (ViewKind::WordOption, Value::Some(inner)) => matches!(**inner, Value::U64(_)),
+            (ViewKind::WordOption(_), Value::None) => true,
+            (ViewKind::WordOption(false), Value::Some(inner)) => matches!(**inner, Value::U64(_)),
+            (ViewKind::WordOption(true), Value::Some(inner)) => matches!(**inner, Value::Bool(_)),
             (ViewKind::WordResult, Value::Ok(v) | Value::Err(v)) => matches!(**v, Value::U64(_)),
             (ViewKind::Capacity, Value::Vector { .. }) => true,
             (ViewKind::Test(_), v) => Machine::sum_parts(v).is_some(),
@@ -521,10 +522,14 @@ fn read_view(spec: &ViewSpec, values: &mut [Option<Value>]) -> ReadView {
     let Some(value) = values.get(spec.reg.0).and_then(Option::as_ref) else {
         return ReadView::EMPTY;
     };
-    if spec.kind == ViewKind::WordOption {
+    if let ViewKind::WordOption(is_bool) = spec.kind {
         let (tag, bits) = match value {
             Value::None => (0, 0),
-            Value::Some(inner) => { let Value::U64(bits) = **inner else { unreachable!() }; (1, bits) }
+            Value::Some(inner) => match (is_bool, &**inner) {
+                (false, Value::U64(bits)) => (1, *bits),
+                (true, Value::Bool(flag)) => (1, u64::from(*flag)),
+                _ => unreachable!(),
+            },
             _ => unreachable!(),
         };
         return ReadView { sum: WordSum { tag, bits } };
@@ -1612,7 +1617,7 @@ impl Plan {
                     };
                     let target = row.and_then(|reg| Some(ViewSpec { reg, kind: ViewKind::RecordTarget(row_widths[reg.0]?) }));
                     let extra_views = match op {
-                        Op::MapGet { dest, .. } => vec![ViewSpec { reg: *dest, kind: ViewKind::WordOption }],
+                        Op::MapGet { dest, .. } => vec![ViewSpec { reg: *dest, kind: ViewKind::WordOption(aggregate::option_is_bool(&f.kinds[dest.0])) }],
                         Op::Record { dest, .. } if !managed(op) => vec![record::view(&f.kinds[dest.0], *dest, false, built_capacities[dest.0])],
                         Op::VecPush { value, .. } if record::flat_width(&f.kinds[value.0]).is_some() =>
                             vec![record::view(&f.kinds[value.0], *value, row_widths[value.0].is_some(), built_capacities[value.0])],
@@ -2114,7 +2119,8 @@ impl Plan {
                 }
                 if let Op::MapGet { source, key, dest } = op {
                     let key = word(&mut b, words, slot(*key));
-                    lookup::emit(&mut b, &met, &emit_ctx, *source, key, *dest, n);
+                    let is_bool = aggregate::option_is_bool(&f.kinds[dest.0]);
+                    lookup::emit(&mut b, &met, &emit_ctx, *source, key, *dest, is_bool, n);
                     continue;
                 }
                 if let Op::Record { dest, fields } = op {
@@ -2450,13 +2456,14 @@ impl Kernel {
                 dirty &= dirty - 1;
                 let result = unsafe { (*views_ptr.add(i)).sum };
                 let slot = &mut m.registers[self.views[i].reg.0];
-                if self.views[i].kind == ViewKind::WordOption {
+                if let ViewKind::WordOption(is_bool) = self.views[i].kind {
                     #[cfg(test)]
                     test_counters::OPTION_WRITES.set(test_counters::OPTION_WRITES.get()+1);
+                    let val = if is_bool { Value::Bool(result.bits != 0) } else { Value::U64(result.bits) };
                     match (result.tag, slot.as_mut()) {
                         (0, _) => *slot = Some(Value::None),
-                        (_, Some(Value::Some(inner))) => **inner = Value::U64(result.bits),
-                        _ => *slot = Some(Value::Some(Box::new(Value::U64(result.bits)))),
+                        (_, Some(Value::Some(inner))) => **inner = val,
+                        _ => *slot = Some(Value::Some(Box::new(val))),
                     }
                     continue;
                 }

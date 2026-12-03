@@ -19,7 +19,7 @@ impl Update {
                 .iter()
                 .any(|v| v.reg == item && matches!(v.kind, ViewKind::RecordTarget(_)))
         } else {
-            self.fixed && (self.transfer.writes_map() || self.transfer.inserts() || self.transfer.allowed(views))
+            self.fixed && (self.transfer.writes_map() || self.transfer.inserts() || self.transfer.pops() || self.transfer.allowed(views))
         }
     }
 
@@ -31,15 +31,26 @@ impl Update {
         op: &Op,
     ) -> Option<Self> {
         let plan = vectors?;
-        let (source, dest, value) = match *op {
+        let (source, dest, fixed) = match *op {
             Op::MapPut { source, dest, key, .. } | Op::MapRemove { source, updated: dest, key, .. }
-                if plan.moves_update_source(block, pc) && matches!(f.kinds[source.0].map_parts(), Ok((ValueShape::U64, ValueShape::U64))) => (source, dest, key),
+                if plan.moves_update_source(block, pc) && matches!(f.kinds[source.0].map_parts(), Ok((ValueShape::U64, ValueShape::U64 | ValueShape::Bool))) => {
+                (source, dest, crate::eval::fixed_scalar(&f.kinds[key.0]))
+            }
             Op::VecPush {
                 source,
                 dest,
                 value,
             } if plan.moves_push_source(block, pc) || plan.moves_update_source(block, pc) => {
-                (source, dest, value)
+                (source, dest, crate::eval::fixed_scalar(&f.kinds[value.0]))
+            }
+            Op::VecPop {
+                source,
+                updated: dest,
+                ..
+            } if plan.moves_update_source(block, pc)
+                && matches!(&f.kinds[source.0], ValueShape::Vector(elem) if crate::eval::fixed_scalar(elem)) =>
+            {
+                (source, dest, true)
             }
             Op::VecInsert {
                 source,
@@ -49,7 +60,7 @@ impl Update {
             } if plan.moves_update_source(block, pc)
                 && Payload::from_shape(&f.kinds[value.0]).is_some() =>
             {
-                (source, dest, value)
+                (source, dest, crate::eval::fixed_scalar(&f.kinds[value.0]))
             }
             Op::WithIndex {
                 source,
@@ -61,12 +72,14 @@ impl Update {
                 source,
                 dest,
                 value,
-            } if plan.moves_update_source(block, pc) => (source, dest, value),
+            } if plan.moves_update_source(block, pc) => {
+                (source, dest, crate::eval::fixed_scalar(&f.kinds[value.0]))
+            }
             _ => return None,
         };
         let reduction = Reduction::owned_update(f, op);
         Some(Self {
-            fixed: crate::eval::fixed_scalar(&f.kinds[value.0]),
+            fixed,
             transfer: super::transfer::Transfer::update(
                 source,
                 dest,

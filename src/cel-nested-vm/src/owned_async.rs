@@ -1090,9 +1090,13 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   for &reg in args{bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Fault::MemoryExceeded)?;}
   let checked=self.frame.charge_table_bytes(bytes,false);
   let input=self.budget(checked)?;
-  let machine=self.frame.machine.as_ref().unwrap();
+  let machine=self.frame.machine.as_mut().unwrap();
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
   let mut values=[Value::None,Value::None,Value::None];
-  for (slot,&reg) in values.iter_mut().zip(args){*slot=machine.read(reg)?;}
+  for (i,(slot,&reg)) in values.iter_mut().zip(args).enumerate(){
+   *slot=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+  }
   if let Some(host)=self.send_host{
    let result=host.table_point(name,&mut values[..args.len()],Some(machine.kind(dest)?))?;
    if let Some(reply)=result{

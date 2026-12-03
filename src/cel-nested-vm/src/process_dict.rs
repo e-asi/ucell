@@ -49,7 +49,11 @@ impl Dictionary {
             unreachable!("dictionary value was validated");
         };
         // Do not pin a large vector capacity or a shared batch through a small slice.
-        let bytes = SharedBytes::from(value.into_vec().into_boxed_slice().into_vec());
+        let mut vec = value.into_vec();
+        if vec.capacity() != vec.len() {
+            vec.shrink_to_fit();
+        }
+        let bytes = SharedBytes::from(vec);
         let old = match existing {
             Some(old) => Some(std::mem::replace(old, bytes)),
             None => self.entries.insert(key.into(), bytes),

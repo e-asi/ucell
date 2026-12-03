@@ -149,7 +149,7 @@ impl Builder<'_> {
                 return Ok(entry);
             }
             match statement {
-                Statement::If { condition, then_body, else_body } => {
+                Statement::If { condition, then_body, else_body } if statement_await(statement) || escapes(statement, 0) => {
                     if has_await(condition) { return fail("await in a condition is not supported"); }
                     let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
                     let yes = self.sequence(then_body, env.clone(), Some(join), loop_)?;
@@ -158,7 +158,7 @@ impl Builder<'_> {
                     self.nodes[entry].end = End::Branch { condition: condition.clone(), yes, no };
                     return Ok(entry);
                 }
-                Statement::While { condition, body } => {
+                Statement::While { condition, body } if statement_await(statement) || escapes(statement, 0) => {
                     if has_await(condition) { return fail("await in a loop condition is not supported"); }
                     let exit = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
                     let header = self.node(env.clone())?;
@@ -168,7 +168,7 @@ impl Builder<'_> {
                     self.nodes[entry].end = End::Jump(header);
                     return Ok(entry);
                 }
-                Statement::Block(body) => {
+                Statement::Block(body) if statement_await(statement) || escapes(statement, 0) => {
                     let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
                     let target = self.sequence(body, env.clone(), Some(join), loop_)?;
                     self.nodes[entry].available = env; self.nodes[entry].end = End::Jump(target);

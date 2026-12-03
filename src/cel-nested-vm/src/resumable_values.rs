@@ -318,19 +318,42 @@ primitives!(machine,moved;
     machine.write(*dest,result)
    },
  Record{dest,fields} => {
-    let values=record_fields(fields,|r|machine.read(r))?;
+    let mask=machine.vectors.as_ref()
+     .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+    let mut i=0usize;
+    let values=record_fields(fields,|r|{
+     let idx=i; i+=1;
+     if idx<64&&(mask&(1u64<<idx))!=0{machine.take_return(r)}else{machine.read(r)}
+    })?;
     machine.write_built(*dest,Value::Record(values))
    },
  Field{dest,source,index} => {
-    let Value::Record(values)=machine.read_ref(*source)? else{
-     return Err(Fault::InvalidPlan("field read requires a struct".into()));
+    let move_src=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    let stolen=if move_src{
+     let Value::Record(mut values)=machine.take_return(*source)? else{
+      return Err(Fault::InvalidPlan("field read requires a struct".into()));
+     };
+     if *index>=values.len(){
+      return Err(Fault::InvalidPlan("struct field index out of bounds".into()));
+     }
+     values.swap_remove(*index)
+    }else if machine.vectors.as_ref().is_some_and(|v|v.steals_field(machine.cursor.block,machine.cursor.next_op)){
+     machine.steal_field(*source,*index)?
+    }else{
+     let Value::Record(values)=machine.read_ref(*source)? else{
+      return Err(Fault::InvalidPlan("field read requires a struct".into()));
+     };
+     values.get(*index).cloned().ok_or_else(||
+      Fault::InvalidPlan("struct field index out of bounds".into())
+     )?
     };
-    machine.write_built(*dest,values.get(*index).cloned().ok_or_else(||
-     Fault::InvalidPlan("struct field index out of bounds".into())
-    )?)
+    machine.write_built(*dest,stolen)
    },
  WithField{dest,source,index,value} => {
-    let field=machine.read(*value)?;
+    let move_val=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    let field=if move_val{machine.take_return(*value)?}else{machine.read(*value)?};
     let Value::Record(mut values)=machine.operand(*source,moved)? else{
      return Err(Fault::InvalidPlan("field update requires a struct".into()));
     };
@@ -341,7 +364,12 @@ primitives!(machine,moved;
     machine.write_built(*dest,Value::Record(values))
    },
  Make{dest,variant,payload} => {
-    let inner=match payload{Some(r)=>Some(Box::new(machine.read(*r)?)),None=>None};
+    let move_payload=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    let inner=match payload{
+     Some(r)=>Some(Box::new(if move_payload{machine.take_return(*r)?}else{machine.read(*r)?})),
+     None=>None,
+    };
     let value=match (variant,inner){
      (SumVariant::None,None)=>Value::None,
      (SumVariant::Some,Some(v))=>Value::Some(v),

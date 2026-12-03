@@ -380,6 +380,36 @@ impl Machine{
   }
   Ok(value)
  }
+ /// Move one field out of a struct register when a subsequent `WithField` in
+ /// the same block overwrites the same field index with no intervening reads.
+ pub(crate) fn steal_field(&mut self,source:Reg,index:usize)->Result<Value,Fault>{
+  let slot=self.registers.get_mut(source.0).and_then(Option::as_mut)
+   .ok_or_else(||unavailable_register(source))?;
+  let Value::Record(values)=slot else{
+   return Err(Fault::InvalidPlan("field read requires a struct".into()));
+  };
+  let field=values.get_mut(index)
+   .ok_or_else(||Fault::InvalidPlan("struct field index out of bounds".into()))?;
+  let stolen=std::mem::replace(field,Value::None);
+  if !is_scalar_value(&stolen){
+   if let Some(cache)=self.memory.as_mut().and_then(|m|m.views.as_mut()){cache.invalidate(source);}
+   if let Some(memory)=&mut self.memory{
+    let stolen_bytes=match self.function.kinds.get(source.0){
+     Some(ValueShape::Struct{fields,..})=>fields.get(index)
+      .and_then(|(_,shape)|eval::typed_logical_bytes(&stolen,shape).ok())
+      .unwrap_or_else(||eval::logical_value_bytes(&stolen).unwrap_or(0)),
+     _=>eval::logical_value_bytes(&stolen).unwrap_or(0),
+    };
+    let delta=stolen_bytes.saturating_sub(std::mem::size_of::<Value>());
+    if let Some(cost)=memory.costs.get_mut(source.0){
+     let sub=delta.min(*cost);
+     *cost-=sub;
+     memory.live=memory.live.saturating_sub(sub);
+    }
+   }
+  }
+  Ok(stolen)
+ }
  /// Copy an operand, or transfer it when the ownership plan proved this is
  /// its last use. A transferred register is unavailable afterwards.
  fn operand(&mut self,r:Reg,moved:bool)->Result<Value,Fault>{

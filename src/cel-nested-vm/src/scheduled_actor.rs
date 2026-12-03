@@ -1531,13 +1531,14 @@ struct InlineSendCtx<'a>{
  // Slice-local reply is consumed without a heap allocation. Persist only
  // an unconsumed reply at a suspension/slice boundary in the cold Actor state.
  last_direct_ref:std::cell::RefCell<Option<CompletedDirectRef>>,
+ process_dict:std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>,
  cache:std::cell::RefCell<InlineSendCache>,
  req_cache:std::cell::RefCell<InlineSendCache>,
  recv_cache:std::cell::RefCell<InlineRecvCache>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
 }
 impl<'a> InlineSendCtx<'a>{
- fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>)->Self{
+ fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>)->Self{
   Self{
    actor,
    owner:actor.owner.upgrade(),
@@ -1545,6 +1546,7 @@ impl<'a> InlineSendCtx<'a>{
    io:actor.env.io.as_ref(),
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
+   process_dict:std::cell::RefCell::new(process_dict),
    cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    req_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
@@ -1561,14 +1563,32 @@ impl<'a> InlineSendCtx<'a>{
  }
  fn take_last_ref(&self)->Option<Box<CompletedDirectRef>>{self.last_direct_ref.borrow_mut().take().map(Box::new)}
  fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val.map(|value| *value);}
+ fn take_process_dict(&self)->Option<Box<crate::process_dict::Dictionary>>{self.process_dict.borrow_mut().take()}
+ fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn table_point(&self,name:&str,args:&mut [Value],result:Option<&celc_mir::sum_layout::ValueShape>)->Result<Option<Value>,Fault>{
   let Some(point)=celc_async_mir::owned::table_point(name) else{return Ok(None)};
+  if point.module=="process_clock"{
+   if result!=Some(&celc_mir::sum_layout::ValueShape::U64){return Err(invalid("process clock reply signature mismatch"));}
+   let elapsed=self.actor.env.process.uptime();
+   let value=match point.operation{
+    "monotonic_ns"=>elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+    "monotonic_us"=>elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+    "monotonic_ms"=>elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+    _=>return Ok(None),
+   };
+   return Ok(Some(Value::U64(value)));
+  }
   if !crate::concurrent::accepts(point.output,result){return Err(invalid("shared resource effect reply signature mismatch"));}
   // Point operations cannot create resources or register a mutex waiter. Registry
   // lookup, ownership/access checks and quota enforcement are shared with register().
-  let result=match self.actor.env.concurrent.table_point(self.actor.id,point,args){
+  let outcome=if point.module=="process_dict"{
+   crate::process_dict::execute(&mut self.process_dict.borrow_mut(),point.operation,args)
+  }else{
+   self.actor.env.concurrent.table_point(self.actor.id,point,args)
+  };
+  let result=match outcome{
    Ok(v)=>Value::Ok(Box::new(v)),
    Err(e)=>Value::Err(Box::new(Value::Text(e))),
   };
@@ -1903,7 +1923,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true);}
   let slice=crate::slice_budget(budget) as u32;
-  let send_ctx=(self.env.local.get().is_some()||self.env.io.is_some()).then(||InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take()));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=None;
   let mut notify_local=false;
@@ -1919,7 +1939,10 @@ impl ScheduledActor{
    let at_boundary=state.core.at_handler_boundary();
    if !state.stopping&&at_boundary&&
     (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
-    if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
+    if let Some(ctx)=&send_ctx{
+     if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+     state.process_dict=ctx.take_process_dict();
+    }
     drop(burst);state.core.flush_hot_state();
     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
@@ -1953,12 +1976,18 @@ impl ScheduledActor{
     burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
    }
    if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
-   if self.close_failed_turn(state){return (false,true);}
+   if self.close_failed_turn(state){
+    if let Some(ctx)=&send_ctx{let _=ctx.take_process_dict();}
+    return (false,true);
+   }
    state.core.apply_pending_upgrade();
    match polled{
     Poll::Awaiting(_)=>{
      if let Some(request)=state.core.take_request(){
-      if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
+      if let Some(ctx)=&send_ctx{
+       if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+       state.process_dict=ctx.take_process_dict();
+      }
       let registration=self.register(state,request);
       // An immediate reply can also charge for loading its continuation.
       burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
@@ -1968,17 +1997,26 @@ impl ScheduledActor{
       }else if state.wait.is_none()&&state.direct_receive.is_none(){
        // Synchronous fast-path effect (std_table / std_atomic / direct send / direct request)
        // resumed immediately without parking — continue executing in this slice!
-       if let Some(ctx)=&send_ctx{ctx.put_last_ref(state.last_direct_ref.take());}
+       if let Some(ctx)=&send_ctx{
+        ctx.put_last_ref(state.last_direct_ref.take());
+        ctx.put_process_dict(state.process_dict.take());
+       }
        continue;
       }
      }else{
-      if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
+      if let Some(ctx)=&send_ctx{
+       if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+       state.process_dict=ctx.take_process_dict();
+      }
       drop(burst);state.core.flush_hot_state();
       return (true,notify_local);
      }
      break;
     }
-    Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
+    Poll::Idle|Poll::Finished{..} if state.stopping=>{
+     if let Some(ctx)=&send_ctx{let _=ctx.take_process_dict();}
+     self.close_locked(state);return (false,true);
+    },
     Poll::Finished{..}=>{
      if state.wait.is_some()||state.direct_receive.is_some(){break;}
      // The next poll already attempts to take an inbox message. Only the
@@ -1987,7 +2025,10 @@ impl ScheduledActor{
     Poll::Idle|Poll::Yielded=>break,
    }
   }
-  if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
+  if let Some(ctx)=&send_ctx{
+   if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+   if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
+  }
   drop(burst);
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
   state.core.finish_hot_state(again);

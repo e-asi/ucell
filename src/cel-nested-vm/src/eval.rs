@@ -576,9 +576,34 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
  match (shape,value){
   // A struct whose fields are all fixed scalars owns exactly one slot per
   // field, so its cost is a constant instead of a walk over the fields.
+  // For structs with container fields (e.g. Queue, Set), recurse via
+  // typed_metric so Vec/Map of fixed scalars stay O(1).
   (ValueShape::Struct{fields,..},Value::Record(values))
-   if fields.len()==values.len()&&fields.iter().all(|(_,field)|fixed_scalar(field))=>
-   sequence(values.len(),values.capacity()),
+   if fields.len()==values.len()=>{
+    if fields.iter().all(|(_,field)|fixed_scalar(field)){
+     return sequence(values.len(),values.capacity());
+    }
+    let mut result=Metric{bytes:add(slot,mul(values.capacity(),slot)?)?,work:1};
+    for (val,(_,field_shape)) in values.iter().zip(fields){
+     let child=typed_metric(val,field_shape)?;
+     result.bytes=add(result.bytes,child.bytes-slot)?;
+     result.work=work_add(result.work,child.work)?;
+    }
+    Ok(result)
+  }
+  (ValueShape::Option(inner),Value::Some(child))=>{
+   let m=typed_metric(child,inner)?;
+   Ok(Metric{bytes:add(slot,m.bytes)?,work:work_add(1,m.work)?})
+  }
+  (ValueShape::Option(_),Value::None)=>Ok(Metric{bytes:slot,work:1}),
+  (ValueShape::Result(ok,_),Value::Ok(child))=>{
+   let m=typed_metric(child,ok)?;
+   Ok(Metric{bytes:add(slot,m.bytes)?,work:work_add(1,m.work)?})
+  }
+  (ValueShape::Result(_,err),Value::Err(child))=>{
+   let m=typed_metric(child,err)?;
+   Ok(Metric{bytes:add(slot,m.bytes)?,work:work_add(1,m.work)?})
+  }
   (ValueShape::Vector(element),Value::Vector{elements,capacity}) if fixed_scalar(element)=>
    sequence(elements.len(),(*capacity).max(elements.capacity())),
   (ValueShape::Array(element,_)|ValueShape::Slice(element),Value::Array(values)|Value::Slice(values))

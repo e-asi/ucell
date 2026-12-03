@@ -74,6 +74,27 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     guards
 }
 
+/// True for values that own a dynamic heap container (Vec, Map, Binary, String,
+/// Heap, or an aggregate containing one). Flat scalar structs are excluded so
+/// the resumable scalar JIT can keep reusing their pre-allocated Record slots.
+fn owns_heap_container(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Vector(_)
+        | ValueShape::Map(_)
+        | ValueShape::Binary
+        | ValueShape::HeapText
+        | ValueShape::Array(_, _)
+        | ValueShape::Slice(_) => true,
+        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, s)| owns_heap_container(s)),
+        ValueShape::Option(inner) => owns_heap_container(inner),
+        ValueShape::Result(ok, err) => owns_heap_container(ok) || owns_heap_container(err),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, payload)| payload.as_ref().is_some_and(owns_heap_container)),
+        _ => false,
+    }
+}
+
 /// The owned operand an update or copy consumes to build its result.
 pub fn updated_source(op: &Op) -> Option<Reg> {
     match op {
@@ -143,6 +164,8 @@ pub struct VectorPlan {
     phis: HashMap<(usize, usize), PhiEdge>,
     pushes: HashSet<(usize, usize)>,
     updates: HashSet<(usize, usize)>,
+    call_moves: HashMap<(usize, usize), u64>,
+    field_steals: HashSet<(usize, usize)>,
     retire: HashMap<(usize, usize), Vec<Reg>>,
 }
 
@@ -159,6 +182,17 @@ impl VectorPlan {
     /// another operand of the same operation, so it may be taken instead of copied.
     pub fn moves_update_source(&self, block: usize, operation: usize) -> bool {
         self.updates.contains(&(block, operation))
+    }
+
+    /// Bitmask of dead non-duplicated operands for `Call`/`CallUnit`/`Record`/`WithField`/`Make`.
+    pub fn call_move_mask(&self, block: usize, operation: usize) -> u64 {
+        self.call_moves.get(&(block, operation)).copied().unwrap_or(0)
+    }
+
+    /// The `Field` operation may steal its field in-place because a subsequent
+    /// `WithField` in the same block overwrites that field with no intervening reads.
+    pub fn steals_field(&self, block: usize, operation: usize) -> bool {
+        self.field_steals.contains(&(block, operation))
     }
 
     pub fn build(function: &Function, retained: Option<&HashMap<usize, Vec<Reg>>>) -> Option<Self> {
@@ -303,12 +337,14 @@ impl VectorPlan {
         for (index, block) in function.blocks.iter().enumerate() {
             let live = &mut live_out[index];
             live.extend(&blocks[index].exit);
+            let mut pending_with_field: HashMap<Reg, usize> = HashMap::new();
             for (operation, op) in block.operations.iter().enumerate().rev() {
                 if matches!(op, Op::Phi { .. }) {
                     break;
                 }
                 for reg in nested::defined_register_iter(op) {
                     live.remove(&reg);
+                    pending_with_field.remove(&reg);
                 }
                 if native {
                     if let Some(source) = native_update_source(function, op, reuse_heap_updates) {
@@ -347,6 +383,59 @@ impl VectorPlan {
                             && operand_iter(op).filter(|reg| *reg == source).count() == 1
                         {
                             plan.updates.insert((index, operation));
+                        }
+                    }
+                    match op {
+                        Op::Call { args, .. } | Op::CallUnit { args, .. } | Op::Record { fields: args, .. } => {
+                            let mut mask = 0u64;
+                            for (arg_idx, &arg) in args.iter().enumerate() {
+                                if arg_idx < 64
+                                    && is_tracked(arg)
+                                    && owns_heap_container(&function.kinds[arg.0])
+                                    && !live.contains(&arg)
+                                    && args.iter().filter(|r| **r == arg).count() == 1
+                                {
+                                    mask |= 1u64 << arg_idx;
+                                }
+                            }
+                            if mask != 0 {
+                                plan.call_moves.insert((index, operation), mask);
+                            }
+                        }
+                        Op::WithField { source, value, .. } => {
+                            if is_tracked(*value)
+                                && owns_heap_container(&function.kinds[value.0])
+                                && !live.contains(value)
+                                && value != source
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
+                        Op::Make { payload: Some(r), .. } => {
+                            if is_tracked(*r)
+                                && owns_heap_container(&function.kinds[r.0])
+                                && !live.contains(r)
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
+                        Op::Field { source, index: field_idx, .. } => {
+                            if is_tracked(*source) && owns_heap_container(&function.kinds[source.0]) {
+                                if !live.contains(source) {
+                                    plan.call_moves.insert((index, operation), 1);
+                                } else if pending_with_field.get(source) == Some(field_idx) {
+                                    plan.field_steals.insert((index, operation));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    for reg in operand_iter(op) {
+                        pending_with_field.remove(&reg);
+                    }
+                    if let Op::WithField { source, index: field_idx, value, .. } = op {
+                        if is_tracked(*source) && value != source && plan.updates.contains(&(index, operation)) {
+                            pending_with_field.insert(*source, *field_idx);
                         }
                     }
                 }
