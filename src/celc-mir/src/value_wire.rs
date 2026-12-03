@@ -133,7 +133,34 @@ fn key(value:&Value)->Result<Key>{
   _=>fail("portable Map has an invalid key"),
  }
 }
-fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget,depth:usize)->Result<()>{
+trait ValueOutput{
+ fn put(&mut self,bytes:&[u8])->Result<()>;
+ fn number(&mut self,value:usize)->Result<()>{
+  self.put(&u32::try_from(value).map_err(|_|Error("portable length overflow".into()))?.to_le_bytes())
+ }
+ fn deferred(&self)->bool{false}
+}
+impl ValueOutput for Output{
+ fn put(&mut self,bytes:&[u8])->Result<()>{Output::put(self,bytes)}
+}
+struct EncodedSize{remaining:usize}
+impl ValueOutput for EncodedSize{
+ fn put(&mut self,bytes:&[u8])->Result<()>{
+  self.remaining=self.remaining.checked_sub(bytes.len()).ok_or_else(||Error("portable encoded byte limit exceeded".into()))?;
+  Ok(())
+ }
+ fn deferred(&self)->bool{true}
+}
+/// Check the bytes, nodes and tags of an already validated, carrier-free
+/// descriptor without copying its payload. Values whose storage changes at a
+/// portable boundary still take the eager path to preserve resource accounting.
+pub fn validate_deferred_value(shape:&ValueShape,value:&Value)->Result<()>{
+ let mut out=EncodedSize{remaining:max_wire_bytes()};
+ out.put(&[0;28])?;
+ write_value(shape,value,&mut out,&mut Budget::new(max_wire_nodes()),0)
+}
+
+fn write_value(shape:&ValueShape,value:&Value,out:&mut impl ValueOutput,budget:&mut Budget,depth:usize)->Result<()>{
  budget.visit(depth)?;
  match (shape,value){
   (ValueShape::I64,Value::I64(value))=>out.put(&value.to_le_bytes()),
@@ -149,10 +176,11 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    out.number(value.len())?;out.put(value.as_bytes())
   }
   (ValueShape::Binary,Value::Bytes(value))=>{
+   if out.deferred()&&(!value.is_unique_vec()||value.capacity()!=value.len()){return fail("portable Binary requires eager normalization");}
    if value.len()>max_heap_bytes(){return fail("portable Binary exceeds its quota");}
    out.number(value.len())?;out.put(value)
   }
-  (ValueShape::Binary,Value::Owned(handle))=>{
+  (ValueShape::Binary,Value::Owned(handle)) if !out.deferred()=>{
    let bytes=crate::heap_codec::materialize_heap_bytes(handle.raw()).map_err(Error)?;
    if bytes.len()>max_heap_bytes(){return fail("portable Binary exceeds its quota");}
    out.number(bytes.len())?;out.put(&bytes)
@@ -166,6 +194,7 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    write_sequence(child,values,out,budget,depth)
   }
   (ValueShape::Vector(child),Value::Vector{elements,capacity})=>{
+   if out.deferred()&&(*capacity!=elements.len()||elements.capacity()!=elements.len()){return fail("portable Vec requires eager normalization");}
    let stride=child.layout().map_err(|error|Error(error.0))?.size;
    if elements.len()>*capacity||*capacity>max_container_items()||capacity.checked_mul(stride).is_none_or(|bytes|bytes>max_heap_bytes()){
     return fail("portable Vec violates its length/capacity quota");
@@ -173,6 +202,7 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
    write_sequence(child,elements,out,budget,depth)
   }
   (ValueShape::Map(_),Value::Map(entries))=>{
+   if out.deferred(){return fail("portable Map requires eager normalization");}
    let (key_shape,value_shape)=shape.map_parts().map_err(|error|Error(error.0))?;
    if entries.len()>shape.sequence_capacity().map_err(|error|Error(error.0))?{return fail("portable Map exceeds capacity");}
    budget.count(entries.len().checked_mul(2).ok_or_else(||Error("portable Map length overflow".into()))?)?;
@@ -204,7 +234,7 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut Output,budget:&mut Budget
   _=>fail("value does not match its portable shape"),
  }
 }
-fn write_sequence(child:&ValueShape,values:&[Value],out:&mut Output,budget:&mut Budget,depth:usize)->Result<()>{
+fn write_sequence(child:&ValueShape,values:&[Value],out:&mut impl ValueOutput,budget:&mut Budget,depth:usize)->Result<()>{
  budget.count(values.len())?;out.number(values.len())?;
  for value in values{write_value(child,value,out,budget,depth+1)?;}Ok(())
 }
@@ -868,6 +898,17 @@ mod list_reader_tests {
         let wrong = encode(&ValueShape::I64, &Value::I64(42)).unwrap();
         assert!(reader.read(&wrong).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_vector_requires_canonical_publication() {
+    let shape = ValueShape::Vector(Box::new(ValueShape::U64));
+    let reserved = Value::Vector { elements: vec![Value::U64(1)], capacity: 8 };
+    assert!(validate_deferred_value(&shape, &reserved).is_err());
+    let canonical = decode(&shape, &encode(&shape, &reserved).unwrap()).unwrap();
+    assert!(matches!(&canonical, Value::Vector { capacity: 1, .. }));
+    assert!(validate_deferred_value(&shape, &canonical).is_ok());
 }
 
 #[cfg(test)]

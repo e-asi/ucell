@@ -2,10 +2,10 @@
 //! request gets a fresh budget inherited by its descendant Actor messages.
 //! Only a quiescent group advances to the next request; failed requests cancel
 //! their own frames while retaining previously committed Actor state.
-use std::sync::{Arc,atomic::Ordering,mpsc::{RecvTimeoutError,TryRecvError}};
+use std::sync::{Arc,atomic::Ordering,mpsc::{Receiver,RecvTimeoutError,TryRecvError}};
 use std::time::{Duration,Instant};
 use cel_code_lifetime::CodeImage;
-use cel_nested_vm::{async_actor::Plan as ActorPlan,local_actor::Catalog,scheduled_actor::{Service,Config as ServiceConfig,ScheduledActor},owned_async};
+use cel_nested_vm::{async_actor::{CallReport,Plan as ActorPlan},local_actor::Catalog,scheduled_actor::{Call,LocalCall,Service,Config as ServiceConfig,ScheduledActor},owned_async};
 use cel_runtime::Vm;
 use celc_mir::sum_layout::{Value,ValueShape};
 use celc_parser::{Item,Statement,Expr};
@@ -22,6 +22,31 @@ impl Default for Config{fn default()->Self{Self{options:Options::default(),runti
 #[derive(Clone)]
 pub struct Plan{name:String,display_name:String,root:Arc<ActorPlan>,catalog:Arc<Catalog>,image:Arc<CodeImage>,config:Config,native:Option<Arc<cel_nested_vm::native_segments::Registry>>}
 struct Request{handler:u32,arguments:Vec<Value>,result:Option<ValueShape>}
+enum RequestCall{Scalar(LocalCall),Portable(Call)}
+impl RequestCall{
+ fn cancel(&self){
+  match self{Self::Scalar(call)=>call.cancel(),Self::Portable(call)=>call.cancel()}
+ }
+ fn report(&self)->CallReport{
+  match self{Self::Scalar(call)=>call.report(),Self::Portable(call)=>call.report()}
+ }
+ fn receive(&self,shape:Option<&ValueShape>,deadline:Instant)
+  ->std::result::Result<std::result::Result<Option<Value>,cel_nested_vm::eval::Error>,RecvTimeoutError>{
+  fn receive<T>(receiver:&Receiver<T>,deadline:Instant)->std::result::Result<T,RecvTimeoutError>{
+   match receiver.try_recv(){
+    Ok(reply)=>Ok(reply),
+    Err(TryRecvError::Empty)=>receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))),
+    Err(TryRecvError::Disconnected)=>Err(RecvTimeoutError::Disconnected),
+   }
+  }
+  match self{
+   Self::Scalar(call)=>Ok(receive(call.receiver(),deadline)?.map_err(Into::into)),
+   Self::Portable(call)=>Ok(receive(call.receiver(),deadline)?.map_err(Into::into).and_then(|wire|{
+    shape.map(|shape|celc_actor::nested_contract::decode_typed(shape,&wire).map_err(|error|fault(error.0))).transpose()
+   })),
+  }
+ }
+}
 impl Plan{
  pub fn compile(source:&str,actor:&str,config:Config)->Result<Self>{
   Self::compile_schema(source,actor,config,1)
@@ -175,7 +200,7 @@ impl Session{
   }
   let now=Instant::now();let local_deadline=now+self.plan.config.request_timeout;
   let deadline=remote_deadline.map_or(local_deadline,|at|at.min(local_deadline));
-  if deadline<=Instant::now(){return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
+  if deadline<=now{return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
   // Only the verified leaf may bypass the request ledger: it cannot
   // print, await, or create descendants. Busy/observable paths stay queued.
   if self.status.is_none()&&self.plan.native.is_none()&&!self.pool_mode
@@ -193,10 +218,17 @@ impl Session{
    }
   }
   let shared=Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes));
-  let call=self.root.try_call_inline_with_options(request.handler,request.arguments,owned_async::Options{
+  let call_options=owned_async::Options{
    fuel:options.fuel,deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,
    max_output_bytes:options.max_output_bytes,shared:Some(Arc::clone(&shared)),..Default::default()
-  }).map_err(|e|error("admission","E_ADMISSION",format!("{:?}",e.fault)))?;
+  };
+  // These scalar reply shapes have an identity round trip through the wire
+  // representation. Other replies retain the portable boundary checks.
+  let call=if matches!(request.result,None|Some(ValueShape::I64|ValueShape::U64|ValueShape::Bool)){
+   self.root.try_call_local_inline_with_options(request.handler,request.arguments,call_options).map(RequestCall::Scalar)
+  }else{
+   self.root.try_call_inline_with_options(request.handler,request.arguments,call_options).map(RequestCall::Portable)
+  }.map_err(|e|error("admission","E_ADMISSION",format!("{:?}",e.fault)))?;
   let mut outcome=crate::asynchronous::empty_outcome();
   let process=self.plan.config.runtime.process.clone();let grace=self.plan.config.runtime.shutdown_grace;let mut shutdown_at=None;
   let mut control=||{
@@ -207,19 +239,9 @@ impl Session{
   loop{
    self.poll_diagnostics();
    if let Some(error)=control(){call.cancel();outcome.error=Some(error);break;}
-   let receiver=call.receiver();
-   let reply=match receiver.try_recv(){
-    Ok(reply)=>Ok(reply),
-    Err(TryRecvError::Empty)=>receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))),
-    Err(TryRecvError::Disconnected)=>Err(RecvTimeoutError::Disconnected),
-   };
-   match reply{
-    Ok(Ok(wire))=>{
-     if let Some(shape)=&request.result{match celc_actor::nested_contract::decode_typed(shape,&wire){
-      Ok(value)=>outcome.reply=Some(value),Err(e)=>outcome.error=Some(fault(e.0)),
-     }}break;
-    },
-    Ok(Err(error))=>{outcome.error=Some(error.into());break;},Err(RecvTimeoutError::Timeout)=>{},
+   match call.receive(request.result.as_ref(),deadline){
+    Ok(Ok(reply))=>{outcome.reply=reply;break;},
+    Ok(Err(error))=>{outcome.error=Some(error);break;},Err(RecvTimeoutError::Timeout)=>{},
     Err(RecvTimeoutError::Disconnected)=>{outcome.error=Some(cel_nested_vm::eval::Error::Cancelled);break;},
    }
   }
@@ -379,6 +401,53 @@ mod pure_scalar_tests{
   let a=fast.request_values(1,vec![Value::U64(u64::MAX)],until).unwrap();
   let b=slow.request_values(1,vec![Value::U64(u64::MAX)],until).unwrap();
   assert!(a.outcome.error.is_some()&&b.outcome.error.is_some());
+  assert_eq!(fast.root.snapshot(),slow.root.snapshot());
+ }
+ #[test]
+ fn scalar_reply_supports_signed_bits_branching_and_wider_state(){
+  let source=r#"actor Flags {
+   state { total:i64=0, active:bool=false, a:u64=1, b:u64=2, c:u64=3 }
+   on Change(delta:i64, flag:bool)->bool {
+    if flag -> begin state.total += delta; state.active = (state.total band 1) != 0; return state.active; end end
+    state.active = false; return state.total < 0;
+   }
+  }"#;
+  let plan=Plan::compile(source,"Flags",Config::default()).unwrap();
+  let mut fast=plan.clone().start().unwrap();
+  let mut slow=plan.start().unwrap();
+  let _root=slow.scheduled_root();
+  for (delta,flag,result) in [(-3,true,true),(0,false,true),(3,true,false),(0,false,false)]{
+   let until=Instant::now()+Duration::from_secs(5);
+   let args=vec![Value::I64(delta),Value::Bool(flag)];
+   let a=fast.request_values(1,args.clone(),until).unwrap().outcome;
+   let b=slow.request_values(1,args,until).unwrap().outcome;
+   assert_eq!(a.error,None);
+   assert_eq!(b.error,None);
+   assert_eq!(a.reply,Some(Value::Bool(result)));
+   assert_eq!(a.reply,b.reply);
+   assert_eq!(a.stats.backend,"actor-scalar-leaf");
+   assert_eq!(a.stats.fuel_used,b.stats.fuel_used);
+   assert_eq!(fast.root.snapshot(),slow.root.snapshot());
+  }
+ }
+ #[test]
+ fn stateless_signed_scalar_reply_preserves_arithmetic_faults(){
+  let source="actor Math { on Negate(value:i64)->i64 { return -value; } }";
+  let plan=Plan::compile(source,"Math",Config::default()).unwrap();
+  let mut fast=plan.clone().start().unwrap();
+  let mut slow=plan.start().unwrap();
+  let _root=slow.scheduled_root();
+  let until=Instant::now()+Duration::from_secs(5);
+  let a=fast.request_values(1,vec![Value::I64(-3)],until).unwrap().outcome;
+  let b=slow.request_values(1,vec![Value::I64(-3)],until).unwrap().outcome;
+  assert_eq!(a.error,None);
+  assert_eq!(a.reply,Some(Value::I64(3)));
+  assert_eq!(a.reply,b.reply);
+  assert_eq!(a.stats.backend,"actor-scalar-leaf");
+  assert_eq!(a.stats.fuel_used,b.stats.fuel_used);
+  let fault=fast.request_values(1,vec![Value::I64(i64::MIN)],until).unwrap().outcome.error;
+  assert!(fault.is_some());
+  assert_eq!(fault,slow.request_values(1,vec![Value::I64(i64::MIN)],until).unwrap().outcome.error);
   assert_eq!(fast.root.snapshot(),slow.root.snapshot());
  }
  #[test]

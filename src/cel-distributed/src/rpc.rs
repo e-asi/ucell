@@ -88,7 +88,7 @@ impl Observer{
   let handle=Handle{shared,wake:None};DiagnosticSnapshot{local:self.local.clone(),closed:handle.is_closed(),peers:handle.peer_states(),exports:handle.exported_bindings(),reactor:Some(handle.reactor_stats()),incoming_slots:handle.incoming_slots()}
  }
 }
-pub struct Pending{shared:Arc<Shared>,reference:Reference,receiver:completion::Receiver<Completion>,at:Instant,alive:Arc<completion::Cell<Completion>>}
+pub struct Pending{shared:Arc<Shared>,reference:Reference,receiver:completion::Receiver<Completion>,at:Instant,alive:Arc<completion::Cell<Completion>>,reactor:usize}
 impl Pending{
  fn remove(&self){let mut waiting=lock(&self.shared.waiting);if waiting.get(&self.reference).is_some_and(|entry|Arc::ptr_eq(&entry.alive,&self.alive)){waiting.remove(&self.reference);}}
  pub fn poll(&mut self)->Result<Option<Completion>,Error>{match self.receiver.try_recv(){
@@ -96,28 +96,34 @@ impl Pending{
    if Instant::now()>=self.at{self.remove();self.alive.store(false,Ordering::Release);Err(Error::Timeout)}else{Ok(None)}
   }
  }}
- /// Consume one pending call with a bounded blocking wait. Serial single-peer
- /// hosts drive protocol I/O here; async schedulers should continue using poll.
+ /// Consume one pending call with a bounded blocking wait. Blocking callers
+ /// can drive their own reactor shard; async schedulers should use poll.
  /// A wait timeout drops/cancels this local pending operation, without replay.
  pub fn wait(mut self,timeout:Duration)->Result<Completion,Error>{
   if timeout>Duration::from_secs(60){return Err(Error::Limit);}
   let deadline=self.at.min(Instant::now()+timeout);self.alive.begin_blocking();
   loop {
    if let Some(value)=self.poll()?{return Ok(value);}
-   if self.shared.closed.load(Ordering::Acquire){return Err(Error::DeliveryUnknown);}
+   let shared = &self.shared;
+   let driver = &shared.drivers[self.reactor];
+   if shared.closed.load(Ordering::Acquire){return Err(Error::DeliveryUnknown);}
    let remaining=deadline.saturating_duration_since(Instant::now());if remaining.is_zero(){return Err(Error::Timeout);}
-   let shared=&self.shared;
-   if shared.drivers[0].eligible&&shared.peers.values().next().is_some_and(|peer|peer.active.load(Ordering::Acquire)==1)&&shared.drivers[0].serial(shared)
-    && shared.drivers[0].try_poll_until(shared,remaining,||self.receiver.published()||shared.closed.load(Ordering::Acquire))?{continue;}
-   {
-    if shared.drivers[0].eligible{shared.drivers[0].yield_background();}
-    let remaining=deadline.saturating_duration_since(Instant::now());
-    match self.receiver.recv_timeout(remaining){
-     Ok(value)=>{value.ready_at.record(crate::perf::Stage::CallerWake);return Ok(value)},
-     Err(mpsc::RecvTimeoutError::Timeout)=>return Err(Error::Timeout),
-     Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(Error::DeliveryUnknown),
-    }
-   }
+   let ready = || self.receiver.published() || shared.closed.load(Ordering::Acquire);
+   let serial = driver.eligible
+    && shared.peers.values().next().is_some_and(|peer| peer.active.load(Ordering::Acquire) == 1)
+    && driver.serial(shared);
+   let drove = if serial {
+    driver.try_poll_until(shared, remaining, ready)?
+   } else {
+    driver.try_poll_ready(shared, ready)?
+   };
+   if drove { continue; }
+   driver.yield_idle_background();
+   return match self.receiver.recv_deadline(deadline){
+    Ok(value)=>{value.ready_at.record(crate::perf::Stage::CallerWake);Ok(value)},
+    Err(mpsc::RecvTimeoutError::Timeout)=>Err(Error::Timeout),
+    Err(mpsc::RecvTimeoutError::Disconnected)=>Err(Error::DeliveryUnknown),
+   };
   }
  }
 }
@@ -399,24 +405,34 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
  fn submit(&self,peer:&NodeName,session:u64,packet:Packet,timeout:Duration)->Result<Pending,Error>{
   self.submit_with_reply_limit(peer,session,packet,timeout,MAX_BODY)
  }
- fn submit_with_reply_limit(&self,peer:&NodeName,session:u64,packet:Packet,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
+ fn submit_with_reply_limit(&self,peer:&NodeName,session:u64,mut packet:Packet,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
   let began=crate::perf::Marker::new();
   if self.is_closed(){return Err(Error::Closed);}wire::valid(&packet)?;
   if reply_limit>MAX_BODY{return Err(Error::Limit);}
   let reserved=if matches!(packet.kind,Kind::Call|Kind::CallContinuation){reply_limit.max(wire::MAX_REJECTION)}else if packet.kind==Kind::GroupQuery{64*1024}else{512};
   let bytes=Bytes::reserve(&self.shared.request_bytes,reserved)?;
   let reference=packet.reference;let at=Instant::now()+timeout;let(sender,receiver)=completion::channel();let alive=receiver.cell();let wake=self.callback();
-  let active=Arc::clone(&self.shared.peers.get(peer).ok_or(if matches!(packet.kind,Kind::Call|Kind::CallContinuation|Kind::Stop){Error::StaleBinding}else{Error::PeerMissing})?.active);
+  let missing_peer = if matches!(packet.kind, Kind::Call | Kind::CallContinuation | Kind::Stop) {
+   Error::StaleBinding
+  } else {
+   Error::PeerMissing
+  };
+  let target = self.shared.peers.get(peer).ok_or(missing_peer)?;
+  let active = Arc::clone(&target.active);
   let mut metadata=packet.header();if packet.kind==Kind::Release{metadata.body=packet.body.clone();}
     {let mut waiting=lock(&self.shared.waiting);if waiting.len()>=CAPACITY{return Err(Error::Full);}
      let std::collections::hash_map::Entry::Vacant(entry)=waiting.entry(reference) else{return Err(Error::Full);};
    active.fetch_add(1,Ordering::AcqRel);
      entry.insert(Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}});}
-  if let Err(error)=enqueue(&self.shared,peer,session,&packet,Some(Arc::clone(&alive)),None){
+  let measured = crate::perf::Marker::new();
+  let mut payload = wire::encode_reusing_validated(&mut packet);
+  measured.record(crate::perf::Stage::RequestEncode);
+  let context = WriteContext { alive: Some(Arc::clone(&alive)), ack: None, credit: None };
+  if let Err(error) = enqueue_payload(&self.shared, peer, session, &packet, &mut payload, context) {
    let mut waiting=lock(&self.shared.waiting);if waiting.get(&reference).is_some_and(|entry|Arc::ptr_eq(&entry.alive,&alive)){waiting.remove(&reference);}return Err(error);
   }
   began.record(crate::perf::Stage::RequestSubmit);
-  Ok(Pending{shared:Arc::clone(&self.shared),reference,receiver,at,alive})
+  Ok(Pending{shared:Arc::clone(&self.shared),reference,receiver,at,alive,reactor:target.reactor})
  }
  pub fn close(&self){
   if self.shared.closed.swap(true,Ordering::AcqRel){return;}lock(&self.shared.exports).clear();
@@ -431,9 +447,6 @@ fn validate_lease(local:&NodeIdentity,liveness:&LivenessConfig,lease:&PeerLease)
 fn up_event(lease:&PeerLease)->NodeEvent{NodeEvent::NodeUp{peer:lease.info().peer.clone(),visibility:lease.info().visibility,connection_id:lease.connection_id()}}
 fn milliseconds(timeout:Duration)->Result<u32,Error>{let n=timeout.as_millis();if n==0||n>60_000{Err(Error::Limit)}else{Ok(n as u32)}}
 fn control(identity:&NodeIdentity)->RemoteActor{RemoteActor{slot:0,generation:1,owner:identity.id,owner_epoch:identity.incarnation}}
-fn enqueue(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:&Packet,alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>)->Result<(),Error>{
- enqueue_credited(shared,name,session,packet,alive,ack,None)
-}
 fn enqueue_credited(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:&Packet,alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>,credit:Option<ReceiveCredit>)->Result<(),Error>{
  let measured=crate::perf::Marker::new();let mut payload=wire::encode(packet)?;measured.record(crate::perf::Stage::RequestEncode);
  enqueue_payload(shared,name,session,packet,&mut payload,WriteContext{alive,ack,credit})

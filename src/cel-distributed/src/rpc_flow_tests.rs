@@ -191,12 +191,50 @@ fn blocking_wait_drives_serial_reply_without_the_async_callback(){
  assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
 }
 #[test]
-fn blocking_wait_falls_back_with_multiple_pending_operations(){
+fn concurrent_blocking_waits_match_out_of_order_replies(){
  let(a,b)=endpoints(2);let(ah,bh)=(a.handle(),b.handle());let target=binding(&ah,&bh.local().name);
  let first=request(&ah,&target,Reference::fresh().unwrap());let second=request(&ah,&target,Reference::fresh().unwrap());
- let cell=Arc::clone(&first.alive);let worker=thread::spawn(move||first.wait(Duration::from_secs(2)).unwrap().into_result().unwrap());
- until(||cell.blocking());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();assert!(matches!(worker.join().unwrap(),Answer::Reply(_)));
- reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();assert!(matches!(second.wait(Duration::from_secs(2)).unwrap().into_result(),Ok(Answer::Reply(_))));
+ let first_cell=Arc::clone(&first.alive);let second_cell=Arc::clone(&second.alive);
+ let first_waiter=thread::spawn(move||first.wait(Duration::from_secs(2)).unwrap().into_result().unwrap());
+ let second_waiter=thread::spawn(move||second.wait(Duration::from_secs(2)).unwrap().into_result().unwrap());
+ until(||first_cell.blocking()&&second_cell.blocking());
+ let first_incoming=receive(&b);let second_incoming=receive(&b);
+ second_incoming.reply(vec![2]).map_err(|(error,_,_)|error).unwrap().wait(Duration::from_secs(1)).unwrap();
+ first_incoming.reply(vec![1]).map_err(|(error,_,_)|error).unwrap().wait(Duration::from_secs(1)).unwrap();
+ assert!(matches!(first_waiter.join().unwrap(),Answer::Reply(bytes) if bytes==[1]));
+ assert!(matches!(second_waiter.join().unwrap(),Answer::Reply(bytes) if bytes==[2]));
+ assert!(lock(&ah.shared.waiting).is_empty());
+}
+
+#[test]
+fn blocking_wait_uses_the_requests_shard_with_multiple_peers(){
+ let(a,_)=identities();let mut local_leases=Vec::new();let mut remote_endpoints=Vec::new();
+ for index in 0..3{
+  let peer=NodeIdentity::new(NodeName::parse(&format!("target{index}@localhost")).unwrap(),NodeId([index+2;16]),u64::from(index)+30).unwrap();
+  let(local,remote)=leases(&a,&peer,u64::from(index)*2+1);
+  local_leases.push(local);
+  let exports=vec![ExportSpec{name:"counter".into(),actor_type:42,version:1,directory:[7;32],handlers:BTreeSet::from([1])}];
+  remote_endpoints.push(Endpoint::start_exported(peer,vec![remote],exports).unwrap());
+ }
+ let local=Endpoint::start(a,local_leases).unwrap();let handle=local.handle();
+ let mut waiters=Vec::new();let mut cells=Vec::new();
+ for(index,remote)in remote_endpoints.iter().enumerate(){
+  let target=binding(&handle,&remote.handle().local().name);
+  let mut request_body=Vec::with_capacity(256);
+  request_body.push(index as u8);
+  let pending=handle.request(&target,Reference::fresh().unwrap(),1,request_body,Duration::from_secs(3)).unwrap();
+  assert_eq!(pending.reactor,index%handle.reactor_count());
+  cells.push(Arc::clone(&pending.alive));
+  waiters.push(thread::spawn(move||pending.wait(Duration::from_secs(2)).unwrap().into_result().unwrap()));
+ }
+ until(||cells.iter().all(|cell|cell.blocking()));
+ for(index,remote)in remote_endpoints.iter().enumerate().rev(){
+  let incoming=receive(remote);assert_eq!(incoming.payload,[index as u8]);
+  incoming.reply(vec![index as u8+1]).map_err(|(error,_,_)|error).unwrap().wait(Duration::from_secs(1)).unwrap();
+ }
+ for(index,waiter)in waiters.into_iter().enumerate(){
+  assert!(matches!(waiter.join().unwrap(),Answer::Reply(bytes) if bytes==[index as u8+1]));
+ }
 }
 #[test]
 fn blocking_timeout_cancels_local_pending_and_late_reply_releases_credit(){

@@ -4,6 +4,7 @@ const MAGIC:&[u8;8]=b"CELACT06";
 pub(super) const CONTROL_TYPE:u128=u128::MAX;
 pub(super) const MAX_BODY:usize=512*1024;
 pub(super) const MAX_REJECTION:usize=256;
+const HEADER:usize=139;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Kind{Lookup=1,Found=2,Call=3,Reply=4,Error=5,Ping=6,Pong=7,Credit=8,Watch=9,Watched=10,Unwatch=11,Down=12,Link=13,Linked=14,Unlink=15,LinkExit=16,Spawn=17,Spawned=18,Stop=19,Stopped=20,GroupJoin=21,GroupLeave=22,GroupQuery=23,GroupChanged=24,GroupMembers=25,Release=26,Released=27,CallContinuation=28}
 impl Kind{pub fn monitor(self)->bool{matches!(self,Self::Watch|Self::Watched|Self::Unwatch|Self::Down|Self::Link|Self::Linked|Self::Unlink|Self::LinkExit)}}
@@ -53,8 +54,11 @@ pub(super) fn valid(packet:&Packet)->Result<(),Error>{
  }Ok(())
 }
 pub(super) fn encode(packet:&Packet)->Result<Vec<u8>,Error>{
- valid(packet)?;let mut out=Vec::with_capacity(144+packet.name.len()+packet.body.len());
- header(packet,|part|out.extend_from_slice(part));out.extend_from_slice(&packet.body);Ok(out)
+ valid(packet)?;Ok(encode_validated(packet))
+}
+fn encode_validated(packet:&Packet)->Vec<u8>{
+ let mut out=Vec::with_capacity(HEADER+packet.name.len()+packet.body.len());
+ header(packet,|part|out.extend_from_slice(part));out.extend_from_slice(&packet.body);out
 }
 fn header(packet:&Packet,mut write:impl FnMut(&[u8])){
  write(MAGIC);write(&[packet.kind as u8]);
@@ -68,14 +72,17 @@ fn header(packet:&Packet,mut write:impl FnMut(&[u8])){
 /// capacity for its header. Reuse that allocation; a failed admission restores
 /// the exact body before returning it for retry.
 pub(super) fn encode_reusing(packet:&mut Packet)->Result<Vec<u8>,Error>{
+ valid(packet)?;Ok(encode_reusing_validated(packet))
+}
+/// Encode a packet already checked by `valid` before staging its admission.
+pub(super) fn encode_reusing_validated(packet:&mut Packet)->Vec<u8>{
  // Small newly encoded replies have no header headroom. Keep the ordinary
  // single output allocation instead of reallocating their body only to move it.
- if packet.body.capacity()<139+packet.name.len()+packet.body.len(){return encode(packet);}
- valid(packet)?;
- let mut bytes=[0u8;139+128];let mut len=0;
+ if packet.body.capacity()<HEADER+packet.name.len()+packet.body.len(){return encode_validated(packet);}
+ let mut bytes=[0u8;HEADER+128];let mut len=0;
  header(packet,|part|{bytes[len..len+part.len()].copy_from_slice(part);len+=part.len();});
  let mut out=std::mem::take(&mut packet.body);let body=out.len();
- out.reserve(len);out.resize(body+len,0);out.copy_within(0..body,len);out[..len].copy_from_slice(&bytes[..len]);Ok(out)
+ out.resize(body+len,0);out.copy_within(0..body,len);out[..len].copy_from_slice(&bytes[..len]);out
 }
 pub(super) fn decode_owned(mut frame:Vec<u8>,offset:usize)->Result<Packet,Error>{
  let data=frame.get(offset..).ok_or(Error::Protocol)?;

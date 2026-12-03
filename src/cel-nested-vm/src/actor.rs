@@ -17,6 +17,7 @@ use crate::{Completed,Fault,Poll,Task};
 use crate::native::{NativeFrame,NativeTask,NativeEntrypoint};
 
 fn invalid(text:impl Into<String>)->Fault{Fault::InvalidValue(text.into())}
+pub(crate) const MAX_INLINE_SCALAR_FIELDS:usize=16;
 /// Signed-release metadata EXPECTED by the compiler for exactly one
 /// stackless native Handler. This record is not a signature or
 /// authorization by itself: the caller must authenticate its provenance.
@@ -244,17 +245,17 @@ impl ActorStore{
   Ok(Self{state:Mutex::new(StoredActor{type_id:contract.actor_type_id,schema_version:contract.version,
    directory_hash:contract.directory_hash,revision:0,state:initial,active_image:Some(image)})})
  }
- /// Commit batched hot scalar state back to `ActorStore` once at slice end.
+ /// Publish batched hot state and advance the logical revision by each completed batch.
  pub(crate) fn commit_async_state_only(
   &self,contract:&ActorTypeContract,image:&CodeImage,
-  revision:u64,original:Arc<WireValue>,state_values:&[Value],
+  revision:u64,revisions:u64,original:Arc<WireValue>,state_values:&[Value],
  )->Result<(),Fault>{
   let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
   Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
   if guard.revision!=revision||(!Arc::ptr_eq(&guard.state,&original)&&guard.state.as_ref()!=original.as_ref()){
    return Err(invalid("async Actor state/revision changed while waiting"));
   }
-  let next_revision=revision.checked_add(1).ok_or_else(||invalid("async Actor revision exhausted"))?;
+  let next_revision=revision.checked_add(revisions).ok_or_else(||invalid("async Actor revision exhausted"))?;
   let count=state_values.len();
   if count!=contract.state.len(){return Err(invalid("Actor state field count mismatch"));}
   if count<=4&&contract.state.iter().all(|f|matches!(
@@ -281,27 +282,51 @@ impl ActorStore{
   drop(guard);drop(old);
   Ok(())
  }
- /// Execute a verified U64-only state transition without a Frame or wire reply.
- pub(crate) fn try_inline_u64<R>(
+ /// Commit a verified scalar state transition and return the typed reply.
+ pub(crate) fn try_inline_scalar<R>(
   &self,contract:&ActorTypeContract,image:&CodeImage,
-  evaluate:impl FnOnce(&[Value])->Option<([u64;4],R)>,
+  evaluate:impl FnOnce(&mut [Value])->Option<R>,
  )->Option<R>{
   let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
   Self::check_guard(&guard,contract).ok()?;
   Self::check_image(&guard,image).ok()?;
   let revision=guard.revision.checked_add(1)?;
-  let WireValue::Record(fields)=guard.state.as_ref() else{return None;};
-  let n=contract.state.len();
-  if !(1..=4).contains(&n){return None;}
-  let mut values=[const{Value::U64(0)};4];
-  for (slot,field) in values.iter_mut().zip(&contract.state){
-   let WireValue::U64(value)=fields.get(&field.id)? else{return None;};
-   *slot=Value::U64(*value);
-  }
-  let (result,reply)=evaluate(&values[..n])?;
-  let WireValue::Record(fields)=Arc::make_mut(&mut guard.state) else{return None;};
-  for (field,value) in contract.state.iter().zip(result){fields.insert(field.id,WireValue::U64(value));}
+  let reply=match contract.state.len(){
+   0=>evaluate(&mut []),
+   1=>Self::inline_scalar_fields::<1,_>(&mut guard.state,contract,evaluate),
+   2..=4=>Self::inline_scalar_fields::<4,_>(&mut guard.state,contract,evaluate),
+   5..=MAX_INLINE_SCALAR_FIELDS=>Self::inline_scalar_fields::<MAX_INLINE_SCALAR_FIELDS,_>(&mut guard.state,contract,evaluate),
+   _=>None,
+  }?;
   guard.revision=revision;
+  Some(reply)
+ }
+ fn inline_scalar_fields<const N:usize,R>(
+  state:&mut Arc<WireValue>,contract:&ActorTypeContract,evaluate:impl FnOnce(&mut [Value])->Option<R>,
+ )->Option<R>{
+  use celc_mir::sum_layout::ValueShape;
+  let WireValue::Record(fields)=state.as_ref() else{return None;};
+  let mut values=[const{Value::Bool(false)};N];
+  for (slot,field) in values.iter_mut().zip(&contract.state){
+   *slot=match fields.get(&field.id)?{
+    WireValue::U64(value)=>Value::U64(*value),
+    WireValue::I64(value)=>Value::I64(*value),
+    WireValue::Bool(value)=>Value::Bool(*value),
+    _=>return None,
+   };
+  }
+  let reply=evaluate(&mut values[..contract.state.len()])?;
+  let mut encoded=[const{WireValue::Null};N];
+  for ((slot,value),field) in encoded.iter_mut().zip(values).zip(&contract.state){
+   *slot=match (&field.shape,value){
+    (ValueShape::U64,Value::U64(n))=>WireValue::U64(n),
+    (ValueShape::I64,Value::I64(n))=>WireValue::I64(n),
+    (ValueShape::Bool,Value::Bool(flag))=>WireValue::Bool(flag),
+    _=>return None,
+   };
+  }
+  let WireValue::Record(fields)=Arc::make_mut(state) else{return None;};
+  for (field,value) in contract.state.iter().zip(encoded){fields.insert(field.id,value);}
   Some(reply)
  }
  pub(crate) fn commit_async(

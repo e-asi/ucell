@@ -1,20 +1,22 @@
-//! A blocking single-peer receiver can drive protocol I/O itself. Background
-//! ownership resumes after a short idle grace; guest code never owns the lock.
+//! Each reactor shard has one I/O owner at a time. Serial single-peer callers
+//! can retain idle ownership briefly and concurrent callers can assist ready I/O.
 use super::*;
 const GRACE:Duration=Duration::from_millis(1);
 pub(super) struct Driver {
  reactor:Mutex<Option<crate::transport::reactor::Reactor>>,
  wake:crate::transport::reactor::Handle,
  origin:Instant,until:AtomicU64,driving:AtomicUsize,polling:AtomicBool,failed:AtomicBool,
- idle:Mutex<()>,changed:Condvar,pub eligible:bool,
+ idle:Mutex<()>,changed:Condvar,cooperative:bool,pub eligible:bool,
 }
 impl Driver {
  pub fn new(reactor:crate::transport::reactor::Reactor,eligible:bool)->Self{
   // Instrumented anatomy comparison only. Ordinary builds always use the
   // automatic policy and never read this diagnostic environment variable.
   #[cfg(feature="handoff-profile")]
-  let eligible=eligible&&std::env::var_os("CEL_PROFILE_BACKGROUND_RECEIVE").is_none();
-  let wake=reactor.handle();Self{reactor:Mutex::new(Some(reactor)),wake,origin:Instant::now(),until:AtomicU64::new(0),driving:AtomicUsize::new(0),polling:AtomicBool::new(false),failed:AtomicBool::new(false),idle:Mutex::new(()),changed:Condvar::new(),eligible}
+  let cooperative=std::env::var_os("CEL_PROFILE_BACKGROUND_RECEIVE").is_none();
+  #[cfg(not(feature="handoff-profile"))]
+  let cooperative=true;
+  let wake=reactor.handle();Self{reactor:Mutex::new(Some(reactor)),wake,origin:Instant::now(),until:AtomicU64::new(0),driving:AtomicUsize::new(0),polling:AtomicBool::new(false),failed:AtomicBool::new(false),idle:Mutex::new(()),changed:Condvar::new(),cooperative,eligible:eligible&&cooperative}
  }
  fn now(&self)->u64{self.origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64}
  fn claim(&self){self.until.store(self.now().saturating_add(GRACE.as_micros() as u64),Ordering::SeqCst);}
@@ -27,6 +29,11 @@ impl Driver {
  pub fn yield_background(&self){
   if self.until.swap(0,Ordering::SeqCst)!=0{let _idle=lock(&self.idle);self.changed.notify_one();}
  }
+ pub fn yield_idle_background(&self){
+  if self.eligible && self.until.load(Ordering::Relaxed) != 0 && !self.active(){
+   self.yield_background();
+  }
+ }
  pub fn receive(&self,shared:&Arc<Shared>,timeout:Duration)->Result<(),Error>{
   self.poll_until(shared,timeout,||shared.incoming[0].pending())
  }
@@ -35,6 +42,25 @@ impl Driver {
  }
  pub fn try_poll_until(&self,shared:&Arc<Shared>,timeout:Duration,ready:impl Fn()->bool)->Result<bool,Error>{
   self.drive(shared,timeout,ready,true)
+ }
+ /// Under concurrency, opportunistically drain ready I/O on this shard.
+ /// A competing caller leaves the current driver in charge and waits only
+ /// for its own completion. A successful assist never takes the idle grace.
+ pub fn try_poll_ready(&self,shared:&Arc<Shared>,ready:impl Fn()->bool)->Result<bool,Error>{
+  if !self.cooperative || self.active() || self.polling.load(Ordering::Acquire) {
+   return Ok(false);
+  }
+  let mut owned=match self.reactor.try_lock(){
+   Ok(owned) => owned,
+   Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+   Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+  };
+  if ready(){
+   return Ok(true);
+  }
+  let reactor=owned.as_mut().ok_or(Error::Closed)?;
+  self.poll_owned(shared,reactor,Duration::ZERO,&ready)?;
+  Ok(ready())
  }
  fn drive(&self,shared:&Arc<Shared>,timeout:Duration,ready:impl Fn()->bool,try_only:bool)->Result<bool,Error>{
   if self.failed.load(Ordering::Acquire){return Err(Error::Closed);}
@@ -52,9 +78,13 @@ impl Driver {
   // lock. With exclusive I/O ownership, recheck before entering a long poll.
   if ready(){self.claim();return Ok(true);}
   let remaining=deadline.saturating_duration_since(Instant::now());if remaining.is_zero(){return Ok(true);}
-  let began=crate::perf::Marker::new();let ok=io::poll_until(shared,reactor,remaining,ready);began.record(crate::perf::Stage::ConsumerPoll);
-  if !ok{self.failed.store(true,Ordering::Release);return Err(Error::Closed);}
+  self.poll_owned(shared,reactor,remaining,ready)?;
   self.claim();Ok(true)
+ }
+ fn poll_owned(&self,shared:&Arc<Shared>,reactor:&mut crate::transport::reactor::Reactor,timeout:Duration,ready:impl Fn()->bool)->Result<(),Error>{
+  let began=crate::perf::Marker::new();let ok=io::poll_until(shared,reactor,timeout,ready);began.record(crate::perf::Stage::ConsumerPoll);
+  if !ok{self.failed.store(true,Ordering::Release);return Err(Error::Closed);}
+  Ok(())
  }
  pub fn run(&self,shared:Arc<Shared>){
   while !shared.closed.load(Ordering::Acquire)&&!self.failed.load(Ordering::Acquire){

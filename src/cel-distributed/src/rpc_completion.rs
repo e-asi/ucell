@@ -61,8 +61,14 @@ impl<T> Receiver<T> {
         self.1= !matches!(result,Err(TryRecvError::Empty));result
     }
     pub fn recv_timeout(&mut self,timeout:Duration) -> Result<T,RecvTimeoutError> {
-        if self.1 { return Err(RecvTimeoutError::Disconnected); }
         let deadline=Instant::now().checked_add(timeout);
+        self.recv_with_remaining(||deadline.map_or(timeout,|at|at.saturating_duration_since(Instant::now())))
+    }
+    pub fn recv_deadline(&mut self,deadline:Instant) -> Result<T,RecvTimeoutError> {
+        self.recv_with_remaining(||deadline.saturating_duration_since(Instant::now()))
+    }
+    fn recv_with_remaining(&mut self,remaining:impl Fn()->Duration) -> Result<T,RecvTimeoutError> {
+        if self.1 { return Err(RecvTimeoutError::Disconnected); }
         let mut state=lock(&self.0.state);
         loop {
             match take(&mut state) {
@@ -70,7 +76,7 @@ impl<T> Receiver<T> {
                 Err(TryRecvError::Disconnected)=>{state.waiting=false;self.1=true;return Err(RecvTimeoutError::Disconnected)},
                 Err(TryRecvError::Empty)=>{}
             }
-            let remaining=deadline.map_or(timeout,|at|at.saturating_duration_since(Instant::now()));
+            let remaining=remaining();
             if remaining.is_zero(){state.waiting=false;return Err(RecvTimeoutError::Timeout);}
             state.waiting=true;
             state=self.0.ready.wait_timeout(state,remaining).unwrap_or_else(|e|e.into_inner()).0;

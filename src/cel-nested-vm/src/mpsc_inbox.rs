@@ -4,11 +4,12 @@
 //! The scheduler's consumer never spins on an incomplete producer publication.
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const NODE_POOL_CAP: usize = 64;
+const RETURN_BATCH: usize = 16;
 const MAX_CACHED_NODE_BYTES: usize = 4096;
 
 // Retired storage has no live T. There is exactly one owner of each
@@ -43,13 +44,13 @@ thread_local! {
 }
 
 #[inline]
-fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
+fn alloc_data_node<T>(value: T, recycle: &Recycle) -> *mut DataNode<T> {
     let layout = Layout::new::<DataNode<T>>();
     let raw = if layout.size() <= MAX_CACHED_NODE_BYTES {
         NODE_POOL.try_with(|pool| {
             // Only this worker's cache is touched on the mailbox hot path.
             pool.borrow_mut().take(layout)
-        }).ok().flatten()
+        }).ok().flatten().or_else(|| recycle.take(layout))
     } else { None };
     let ptr = match raw {
         Some(p) => p as *mut DataNode<T>,
@@ -70,18 +71,20 @@ fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
 
 #[inline]
 unsafe fn free_data_node<T>(ptr: *mut DataNode<T>) {
-    // Guest destructors never run while a pool lock is held.
     unsafe { ptr::drop_in_place(&mut (*ptr).value) };
-    let layout = Layout::new::<DataNode<T>>();
+    cache_raw_node(ptr.cast(), Layout::new::<DataNode<T>>());
+}
+
+fn cache_raw_node(ptr: *mut u8, layout: Layout) {
     let recycled = layout.size() <= MAX_CACHED_NODE_BYTES &&
         NODE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.entries.len() < NODE_POOL_CAP {
-                pool.entries.push(CachedNode { ptr: ptr as *mut u8, layout });
+                pool.entries.push(CachedNode { ptr, layout });
                 true
             } else { false }
         }).unwrap_or(false);
-    if !recycled { unsafe { dealloc(ptr as *mut u8, layout) }; }
+    if !recycled { unsafe { dealloc(ptr, layout) }; }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,13 +104,89 @@ pub(crate) struct DrainBoundary(u64);
 #[repr(C)]
 struct DataNode<T> { header: NodeHeader, value: Option<T> }
 
+/// Transfer a bounded chain of retired allocations from the exclusive
+/// consumer to one producer. Each exchange takes the entire chain. There is
+/// no compare-and-exchange on a node pointer that can be recycled (ABA).
+struct Recycle {
+    stub: NodeHeader,
+    returned: AtomicPtr<NodeHeader>,
+    pending: Cell<*mut NodeHeader>,
+    pending_count: Cell<usize>,
+}
+
+impl Recycle {
+    fn new() -> Self {
+        Self {
+            stub: NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) },
+            returned: AtomicPtr::new(ptr::null_mut()),
+            pending: Cell::new(ptr::null_mut()),
+            pending_count: Cell::new(0),
+        }
+    }
+
+    #[cold]
+    fn take(&self, layout: Layout) -> Option<*mut u8> {
+        if self.returned.load(Ordering::Relaxed).is_null() { return None; }
+        let first = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
+        if first.is_null() { return None; }
+        let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
+        while !node.is_null() {
+            let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+            cache_raw_node(node.cast(), layout);
+            node = next;
+        }
+        Some(first.cast())
+    }
+
+    /// The caller exclusively owns the consumer and the detached node.
+    #[inline]
+    unsafe fn retire<T>(&self, node: *mut NodeHeader) {
+        let layout = Layout::new::<DataNode<T>>();
+        unsafe { ptr::drop_in_place(&mut (*node.cast::<DataNode<T>>()).value) };
+        if layout.size() <= MAX_CACHED_NODE_BYTES {
+            if self.pending_count.get() == RETURN_BATCH { self.publish(); }
+            if self.pending_count.get() < RETURN_BATCH {
+                unsafe { (*node).next.store(self.pending.replace(node), Ordering::Relaxed) };
+                let count = self.pending_count.get() + 1;
+                self.pending_count.set(count);
+                if count == RETURN_BATCH { self.publish(); }
+                return;
+            }
+        }
+        cache_raw_node(node.cast(), layout);
+    }
+
+    #[inline]
+    fn publish(&self) {
+        // Only the consumer stores a non-null pointer, and producers only
+        // clear it, so a null observation is sufficient to publish here.
+        if self.returned.load(Ordering::Relaxed).is_null() {
+            self.pending_count.set(0);
+            self.returned.store(self.pending.replace(ptr::null_mut()), Ordering::Release);
+        }
+    }
+
+    fn drain(&self, layout: Layout) {
+        let returned = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
+        let pending = self.pending.replace(ptr::null_mut());
+        self.pending_count.set(0);
+        for mut node in [returned, pending] {
+            while !node.is_null() {
+                let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+                unsafe { dealloc(node.cast(), layout) };
+                node = next;
+            }
+        }
+    }
+}
+
 pub(crate) struct MpscInbox<T> {
     head: CachePadded<AtomicPtr<NodeHeader>>,
     tail: UnsafeCell<*mut NodeHeader>,
     tail_is_stub: UnsafeCell<bool>,
     issued_boundary: Cell<u64>,
     consumed_boundary: Cell<u64>,
-    initialized: OnceLock<()>,
+    initialized: OnceLock<NonNull<Recycle>>,
     len: AtomicUsize,
     capacity: usize,
     closed: AtomicBool,
@@ -134,26 +213,30 @@ impl<T> MpscInbox<T> {
     }
 
     #[inline]
-    fn ensure_initialized(&self) {
-        self.initialized.get_or_init(|| {
-            let stub = Box::into_raw(Box::new(NodeHeader {
-                next: AtomicPtr::new(ptr::null_mut()),
-                boundary: Cell::new(0),
-            }));
+    fn ensure_initialized(&self) -> &Recycle {
+        let recycle = self.initialized.get_or_init(|| {
+            let recycle = NonNull::from(Box::leak(Box::new(Recycle::new())));
+            let stub = unsafe { &raw mut (*recycle.as_ptr()).stub };
             // No consumer reads tail before observing the once-cell fence.
             // No producer exchanges head until initialization completes.
             unsafe { *self.tail.get() = stub; }
             self.head.0.store(stub, Ordering::Release);
+            recycle
         });
+        // The inbox owns this allocation until its last owner drops it.
+        unsafe { recycle.as_ref() }
     }
 
     /// Caller must hold exclusive consumer access.
     #[inline]
     pub(crate) unsafe fn is_empty_consumer(&self) -> bool {
-        if self.initialized.get().is_none() { return true; }
+        // This head read pairs with the producer's ordered publication and
+        // the scheduler's token clear, even if the producer has not linked yet.
+        let head = self.head.0.load(Ordering::SeqCst);
+        if head.is_null() { return true; }
+        // Initialization writes tail before publishing a non-null head.
         let tail = unsafe { *self.tail.get() };
-        let next_null = unsafe { (*tail).next.load(Ordering::Acquire).is_null() };
-        next_null && tail == self.head.0.load(Ordering::Acquire)
+        head == tail && unsafe { (*tail).next.load(Ordering::Acquire).is_null() }
     }
 
     #[inline]
@@ -164,6 +247,13 @@ impl<T> MpscInbox<T> {
 
     pub(crate) fn close(&self) { self.closed.store(true, Ordering::Release); }
 
+    /// Caller has exclusive consumer access and has stopped new admissions.
+    pub(crate) unsafe fn release_retired_consumer(&self) {
+        if let Some(recycle) = self.initialized.get() {
+            unsafe { recycle.as_ref() }.drain(Layout::new::<DataNode<T>>());
+        }
+    }
+
     /// Never acquires the Actor execution lock.
     #[inline]
     pub(crate) fn push(&self, value: T) -> Result<(), (PushError, T)> {
@@ -172,9 +262,9 @@ impl<T> MpscInbox<T> {
             Ordering::AcqRel, Ordering::Acquire,
             |n| (n < self.capacity).then_some(n + 1)
         ).is_err() { return Err((PushError::Full, value)); }
-        self.ensure_initialized();
-        let node = alloc_data_node(value) as *mut NodeHeader;
-        let prev = self.head.0.swap(node, Ordering::AcqRel);
+        let recycle = self.ensure_initialized();
+        let node = alloc_data_node(value, recycle) as *mut NodeHeader;
+        let prev = self.head.0.swap(node, Ordering::SeqCst);
         // The consumer cannot retire prev until this link is published.
         unsafe { (*prev).next.store(node, Ordering::Release); }
         Ok(())
@@ -197,7 +287,7 @@ impl<T> MpscInbox<T> {
         debug_assert_eq!(self.capacity, 0);
         debug_assert!((1..=8).contains(&values.len()));
         if self.closed.load(Ordering::Acquire) { return Err(PushError::Closed); }
-        self.ensure_initialized();
+        let recycle = self.ensure_initialized();
 
         struct PrivateChain<T> { first:*mut NodeHeader, last:*mut NodeHeader, marker:std::marker::PhantomData<T> }
         impl<T> Drop for PrivateChain<T> {
@@ -214,7 +304,7 @@ impl<T> MpscInbox<T> {
         }
         let mut chain = PrivateChain::<T>{first:ptr::null_mut(),last:ptr::null_mut(),marker:std::marker::PhantomData};
         for value in values {
-            let node = alloc_data_node(value) as *mut NodeHeader;
+            let node = alloc_data_node(value, recycle) as *mut NodeHeader;
             if chain.last.is_null() { chain.first = node; }
             else { unsafe { (*chain.last).next.store(node,Ordering::Relaxed); } }
             chain.last = node;
@@ -223,7 +313,7 @@ impl<T> MpscInbox<T> {
         let first = chain.first;
         let last = chain.last;
         chain.first = ptr::null_mut();
-        let prev = self.head.0.swap(last, Ordering::AcqRel);
+        let prev = self.head.0.swap(last, Ordering::SeqCst);
         // RAII link keeps the publication valid even if a test hook unwinds.
         struct Link { prev: *mut NodeHeader, first: *mut NodeHeader }
         impl Drop for Link {
@@ -240,7 +330,7 @@ impl<T> MpscInbox<T> {
     /// Caller must hold exclusive consumer access.
     #[inline]
     pub(crate) unsafe fn pop_ready(&self) -> Option<T> {
-        self.initialized.get()?;
+        let recycle = unsafe { self.initialized.get()?.as_ref() };
         let tail = unsafe { *self.tail.get() };
         let next = unsafe { (*tail).next.load(Ordering::Acquire) };
         if next.is_null() { return None; }
@@ -251,8 +341,7 @@ impl<T> MpscInbox<T> {
             *self.tail.get() = next;
             *self.tail_is_stub.get() = false;
             let value = (*(next as *mut DataNode<T>)).value.take();
-            if was_stub { drop(Box::from_raw(tail)); }
-            else { free_data_node(tail as *mut DataNode<T>); }
+            if !was_stub { recycle.retire::<T>(tail); }
             if self.capacity > 0 { self.len.fetch_sub(1, Ordering::AcqRel); }
             value
         }
@@ -324,11 +413,12 @@ impl<T> Drop for MpscInbox<T> {
     fn drop(&mut self) {
         while unsafe { self.pop() }.is_some() {}
         let tail = *self.tail.get_mut();
-        if !tail.is_null() {
-            unsafe {
-                if *self.tail_is_stub.get_mut() { drop(Box::from_raw(tail)); }
-                else { free_data_node(tail as *mut DataNode<T>); }
-            }
+        if !*self.tail_is_stub.get_mut() {
+            unsafe { free_data_node(tail as *mut DataNode<T>); }
+        }
+        if let Some(recycle) = self.initialized.take() {
+            let recycle = unsafe { Box::from_raw(recycle.as_ptr()) };
+            recycle.drain(Layout::new::<DataNode<T>>());
         }
     }
 }
@@ -366,13 +456,40 @@ mod tests {
     }
 
     #[test]
+    fn retired_nodes_are_reused_by_a_send_only_thread() {
+        let inbox = &MpscInbox::new(0);
+        let (sent, received) = std::sync::mpsc::channel();
+        let (drained, ready) = std::sync::mpsc::channel();
+        let recycled = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for value in 0..=RETURN_BATCH { inbox.push(value).unwrap(); }
+                sent.send(()).unwrap();
+                ready.recv().unwrap();
+                inbox.push(RETURN_BATCH + 1).unwrap();
+            });
+            received.recv().unwrap();
+            for value in 0..=RETURN_BATCH {
+                assert_eq!(unsafe { inbox.pop_ready() }, Some(value));
+            }
+            let recycled = inbox.initialized.get().map(|recycle| unsafe { recycle.as_ref() })
+                .unwrap().returned.load(Ordering::Acquire);
+            assert!(!recycled.is_null());
+            drained.send(()).unwrap();
+            recycled
+        });
+        assert_eq!(inbox.head.0.load(Ordering::Acquire), recycled);
+        assert_eq!(unsafe { inbox.pop_ready() }, Some(RETURN_BATCH + 1));
+        assert!(unsafe { inbox.is_empty_consumer() });
+    }
+
+    #[test]
     fn vyukov_mpsc_lazy_first_use_and_preempted_publisher_are_safe() {
         let inbox = MpscInbox::<u64>::new(0);
         assert!(inbox.initialized.get().is_none());
         assert!(unsafe { inbox.is_empty_consumer() });
         assert_eq!(unsafe { inbox.pop_ready() }, None);
-        inbox.ensure_initialized();
-        let node = alloc_data_node(7u64) as *mut NodeHeader;
+        let recycle = inbox.ensure_initialized();
+        let node = alloc_data_node(7u64, recycle) as *mut NodeHeader;
         let previous = inbox.head.0.swap(node, Ordering::AcqRel);
         assert_eq!(unsafe { inbox.pop_ready() }, None);
         assert!(!unsafe { inbox.is_empty_consumer() });
@@ -415,7 +532,7 @@ mod tests {
     fn vyukov_mpsc_nonblocking_snapshot_retries_unlinked_publication() {
         let inbox = MpscInbox::<u64>::new(0);
         inbox.push(1).unwrap();
-        let node = alloc_data_node(2u64) as *mut NodeHeader;
+        let node = alloc_data_node(2u64, inbox.ensure_initialized()) as *mut NodeHeader;
         let previous = inbox.head.0.swap(node, Ordering::AcqRel);
         inbox.push(3).unwrap();
         let mut values = Vec::new();

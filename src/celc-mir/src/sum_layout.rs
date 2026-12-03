@@ -617,7 +617,7 @@ impl ValueShape{
    (Self::HeapText,Value::Text(text)) if text.len()<=max_heap_bytes()=>return Ok(()),
    _=>{},
   }
-  if !self.contains_heap(){return self.validate_inline_value(value);}
+   if !self.contains_heap(){return self.validate_inline_value(value,true);}
   match (self,value){
    (Self::Slice(element),Value::Slice(values))=>{
     if values.len()>self.sequence_capacity()?{return bad("Slice exceeds its item or byte quota");}
@@ -698,9 +698,14 @@ impl ValueShape{
  /// Logical inline values have no padding or inactive storage to validate.
  /// layout() above checks the complete public shape, including inactive arms;
  /// walk tags and lengths without constructing canonical byte buffers.
- fn validate_inline_value(&self,value:&Value)->Result<()>{
+  /// Validate bytes for a pre-checked inline layout without encoding them.
+  pub fn validate_inline_wire_value(&self,value:&Value)->Result<()>{
+   self.validate_inline_value(value,false)
+  }
+  fn validate_inline_value(&self,value:&Value,allow_handle:bool)->Result<()>{
   match(self,value){
-   (Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))=>Ok(()),
+    (Self::I64,Value::I64(_))|(Self::U64,Value::U64(_))|(Self::Bool,Value::Bool(_))=>Ok(()),
+    (Self::U64,Value::Owned(_)) if allow_handle=>Ok(()),
    (Self::Narrow(kind),value) if narrow_value(*kind,value)=>Ok(()),
    (Self::Float(kind),Value::Float(value)) if *kind==value.kind()=>Ok(()),
    (Self::Wide(kind),Value::Wide(value)) if *kind==value.kind()=>Ok(()),
@@ -708,21 +713,21 @@ impl ValueShape{
    (Self::Text,Value::Text(text))=>if text.len()<=MAX_TEXT_BYTES{Ok(())}else{bad("String exceeds 240 UTF-8 bytes")},
    (Self::Array(child,length),Value::Array(values))=>{
     if *length!=values.len(){return bad("array value length mismatch");}
-    for value in values{child.validate_inline_value(value)?;}Ok(())
+     for value in values{child.validate_inline_value(value,allow_handle)?;}Ok(())
    },
    (Self::Slice(child),Value::Slice(values))=>{
     if values.len()>self.sequence_capacity()?{return bad("slice value exceeds capacity");}
-    for value in values{child.validate_inline_value(value)?;}Ok(())
+     for value in values{child.validate_inline_value(value,allow_handle)?;}Ok(())
    },
    (Self::Option(_),Value::None)=>Ok(()),
-   (Self::Option(child),Value::Some(value))|(Self::Result(child,_),Value::Ok(value))|(Self::Result(_,child),Value::Err(value))=>child.validate_inline_value(value),
+    (Self::Option(child),Value::Some(value))|(Self::Result(child,_),Value::Ok(value))|(Self::Result(_,child),Value::Err(value))=>child.validate_inline_value(value,allow_handle),
    (Self::Struct{fields,..},Value::Record(values))=>{
     if fields.len()!=values.len(){return bad("struct value field count mismatch");}
-    for((_,shape),value)in fields.iter().zip(values){shape.validate_inline_value(value)?;}Ok(())
+     for((_,shape),value)in fields.iter().zip(values){shape.validate_inline_value(value,allow_handle)?;}Ok(())
    },
    (Self::Enum{variants,..},Value::Variant{tag,payload})=>{
     let(_,shape)=variants.get(*tag as usize).ok_or(LayoutError("invalid sum discriminator".into()))?;
-    match(shape,payload){(None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_inline_value(value),_=>bad("enum value payload does not match variant")}
+     match(shape,payload){(None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_inline_value(value,allow_handle),_=>bad("enum value payload does not match variant")}
    },
    _=>bad("value does not match the declared sum shape"),
   }
@@ -1492,7 +1497,7 @@ mod tests{
   let value=Value::Text("你好\0cel".into());
   let mut bytes=shape.encode(&value).unwrap();
   assert_eq!(shape.decode(&bytes).unwrap(),value);
-  assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()),12);
+   assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()),10);
   bytes[8]=0xff;
   assert!(shape.decode(&bytes).is_err());
   assert!(shape.encode(&Value::Text("x".repeat(241))).is_err());

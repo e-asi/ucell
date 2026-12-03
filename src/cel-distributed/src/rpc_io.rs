@@ -211,10 +211,10 @@ fn dispatch(shared:&Arc<Shared>,event:crate::transport::reactor::Event){
  use crate::transport::reactor::Event;
   match event{
    Event::Actor{peer:name,id,frame,offset,..}=>{
-    if !shared.peers.contains_key(&name){return;}
+     let Some(peer)=shared.peers.get(&name)else{return};
     let bytes=frame.len()-offset;
     let measured=crate::perf::Marker::new();let packet=wire::decode_owned(frame,offset);measured.record(crate::perf::Stage::PacketDecode);
-    let measured=crate::perf::Marker::new();let result=packet.and_then(|packet|receive_packet(shared,&name,id,packet,bytes));measured.record(crate::perf::Stage::ReceivePacket);
+     let measured=crate::perf::Marker::new();let result=packet.and_then(|packet|receive_packet(shared,&name,peer,id,packet,bytes));measured.record(crate::perf::Stage::ReceivePacket);
     if let Err(error)=result{
      health::close_peer(shared,&name,id,if error==Error::Protocol{DownReason::ProtocolError}else{DownReason::TransportLost});
     }
@@ -226,9 +226,8 @@ fn dispatch(shared:&Arc<Shared>,event:crate::transport::reactor::Event){
 fn poll_result(shared:&Arc<Shared>,result:std::io::Result<()>)->bool{
   if result.is_err(){for(name,peer)in &shared.peers{let id=lock(&peer.state).lease.connection_id();health::close_peer(shared,name,id,DownReason::TransportLost);}return false;}true
 }
-fn receive_packet(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:Packet,bytes:usize)->Result<(),Error>{
+fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,packet:Packet,bytes:usize)->Result<(),Error>{
  if matches!(packet.kind,Kind::Ping|Kind::Pong|Kind::Credit)&&packet.route!=control(&shared.local){return Err(Error::Protocol);}
- let peer=&shared.peers[name];
  let (lease,credit)={
   let measured=crate::perf::Marker::new();let mut state=lock(&peer.state);measured.record(crate::perf::Stage::PeerLock);
   if state.lease.connection_id()!=session||state.health.down.is_some(){return Err(Error::StaleBinding);}

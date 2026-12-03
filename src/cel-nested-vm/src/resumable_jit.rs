@@ -483,7 +483,7 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
 }
 pub(crate) struct Body {
     pub(crate) ordinary: bool,
-    pub(crate) has_direct_send: bool,
+    pub(crate) has_inline_wait: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
@@ -530,7 +530,7 @@ impl Body {
             .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
-        let mut has_direct_send = false;
+        let mut has_inline_wait = false;
         for (block_id, block) in function.blocks.iter().enumerate() {
             flows.push(Flow::Next(sites.len() + 1));
             sites.push(entry_site(block_id, block, plan)?);
@@ -550,7 +550,7 @@ impl Body {
                         let flow = if celc_async_mir::owned::is_direct_request(name)
                             || celc_async_mir::owned::is_direct_receive(name)
                         {
-                            has_direct_send = true;
+                            has_inline_wait = true;
                             Flow::Next(sites.len() + 1)
                         } else if celc_async_mir::owned::table_point_callee(name).is_some()
                             || celc_async_mir::owned::inline_packet4_callee(name).is_some()
@@ -563,7 +563,6 @@ impl Body {
                     }
                     Op::CallUnit { name, args } => {
                         let flow = if celc_async_mir::owned::is_direct_send(name) {
-                            has_direct_send = true;
                             Flow::Next(sites.len() + 1)
                         } else {
                             Flow::Stop
@@ -690,7 +689,7 @@ impl Body {
         // Emit checkpoints only for functions with a Scalar plan. Generic
         // execution keeps the original uninterrupted path when not requested.
         let mut handoff_sites = vec![false; count];
-        if !has_direct_send {
+        if !has_inline_wait {
             if let Some(plan) = &scalar_plan {
                 for (block_id, block) in function.blocks.iter().enumerate() {
                     let (start, phis) = starts[block_id];
@@ -844,7 +843,7 @@ impl Body {
         };
         Ok(Self {
             ordinary: reductions.is_some(),
-            has_direct_send,
+            has_inline_wait,
             scalar,
             _code: code,
             _sites: sites,

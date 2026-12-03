@@ -132,6 +132,8 @@ struct Window<'a> {
     views: *mut ReadView,
     views_present: u64,
     cancel: *const bool,
+    shared_fuel: *const u64,
+    shared_failed: *const bool,
     remaining: u64,
     quantum: u32,
     block: u32,
@@ -192,6 +194,7 @@ impl Window<'_> {
     }
 }
 extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) -> u32 {
+    #[cfg(test)] test_counters::POLICY_CALLS.set(test_counters::POLICY_CALLS.get() + 1);
     let result = (|| {
         crate::owned_async::control(state.options)?;
         if work > remaining {
@@ -238,6 +241,8 @@ pub(crate) mod test_counters {
         pub(crate) static RESULT_PRODUCERS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static RESULT_CONSUMERS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static LEAVES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static POLICY_CALLS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static SEND_BLOCKS: Cell<u64> = const { Cell::new(0) };
         pub(super) static SEQ_ELEM_CHECKS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static SEQ_SCANS: Cell<u64> = const { Cell::new(0) };
         pub(super) static INDEX_EXECUTIONS: Cell<u64> = const { Cell::new(0) };
@@ -262,6 +267,8 @@ pub(crate) mod test_counters {
         MANAGED_UPDATES.set(0);
         UPDATES.set(0);
         LEAVES.set(0);
+        POLICY_CALLS.set(0);
+        SEND_BLOCKS.set(0);
         RESULT_PRODUCERS.set(0);
         RESULT_WRITEBACKS.set(0);
         RESULT_CONSUMERS.set(0);
@@ -649,6 +656,10 @@ fn scalar_regs_of<'a>(f: &'a Function, op: &'a Op) -> impl Iterator<Item = Reg> 
         .filter(move |&r| !skip_all && view_source != Some(r) && (!aggregate || Payload::from_shape(&f.kinds[r.0]).is_some()))
 }
 
+fn direct_send(op: &Op) -> bool {
+    matches!(op, Op::CallUnit { name, .. } if celc_async_mir::owned::is_direct_send(name))
+}
+
 /// Cold compile-time diagnostic helper: explains why `scalar::Plan::prepare`
 /// skipped a function or individual blocks.
 #[cfg(test)]
@@ -854,6 +865,9 @@ struct Meter {
     state: V,
     policy: V,
     sig: cranelift_codegen::ir::SigRef,
+    cancel: V,
+    shared_fuel: V,
+    shared_failed: V,
     fuel: Variable,
     quantum: Variable,
     touched: Variable,
@@ -876,6 +890,52 @@ impl Meter {
             std::mem::offset_of!(Window, next_op),
         );
     }
+    fn check_policy(&self, b: &mut FunctionBuilder, check: V, op: Option<usize>, work: u64) {
+        let external = b.create_block();
+        let allowed = b.create_block();
+        let host = b.create_block();
+        let denied = b.create_block();
+        b.ins().brif(check, external, &[], allowed, &[]);
+        b.switch_to_block(external);
+        let fuel = b.use_var(self.fuel);
+        let has_ledger = b.ins().icmp_imm(IntCC::NotEqual, self.shared_fuel, 0);
+        let local_credit = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, fuel, work as i64);
+        let native = b.ins().band(has_ledger, local_credit);
+        let test_flags = b.create_block();
+        b.ins().brif(native, test_flags, &[], host, &[]);
+        b.switch_to_block(test_flags);
+        let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), self.cancel);
+        let failed = b.ins().atomic_load(types::I8, MemFlags::trusted(), self.shared_failed);
+        let interrupted = b.ins().bor(cancelled, failed);
+        if work == 0 {
+            b.ins().brif(interrupted, host, &[], allowed, &[]);
+        } else {
+            let load = b.create_block();
+            let debit = b.create_block();
+            b.ins().brif(interrupted, host, &[], load, &[]);
+            b.switch_to_block(load);
+            let available = b.ins().atomic_load(types::I64, MemFlags::trusted(), self.shared_fuel);
+            let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, available, work as i64);
+            b.ins().brif(enough, debit, &[], host, &[]);
+            b.switch_to_block(debit);
+            let remaining = b.ins().iadd_imm(available, -(work as i64));
+            // Debit only work reached at this policy check. Contention or
+            // insufficient credit uses the ordinary host retry and fault path.
+            let previous = b.ins().atomic_cas(MemFlags::trusted(), self.shared_fuel, available, remaining);
+            let success = b.ins().icmp(IntCC::Equal, previous, available);
+            b.ins().brif(success, allowed, &[], host, &[]);
+        }
+        b.switch_to_block(host);
+        let work = b.ins().iconst(types::I64, work as i64);
+        let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work]);
+        let failed = b.inst_results(call)[0];
+        b.ins().brif(failed, denied, &[], allowed, &[]);
+        b.switch_to_block(denied);
+        self.position(b, op);
+        let code = b.ins().iconst(types::I32, i64::from(CONTROL));
+        b.ins().jump(self.done, &[code]);
+        b.switch_to_block(allowed);
+    }
     fn charge(&self, b: &mut FunctionBuilder, op: Option<usize>, work: u64, inputs: i64, check: Option<V>) {
         // 1/2 denote fixed scalar inputs. A block entry or terminator (3)
         // accounts for the entire live set, which bounds all scalar inputs.
@@ -889,21 +949,7 @@ impl Meter {
         b.def_var(self.touched, peak);
         if work == 0 {
             if let Some(check) = check {
-                let external = b.create_block();
-                let allowed = b.create_block();
-                let denied = b.create_block();
-                b.ins().brif(check, external, &[], allowed, &[]);
-                b.switch_to_block(external);
-                let fuel = b.use_var(self.fuel);
-                let zero = b.ins().iconst(types::I64, 0);
-                let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, zero]);
-                let failed = b.inst_results(call)[0];
-                b.ins().brif(failed, denied, &[], allowed, &[]);
-                b.switch_to_block(denied);
-                self.position(b, op);
-                let code = b.ins().iconst(types::I32, i64::from(CONTROL));
-                b.ins().jump(self.done, &[code]);
-                b.switch_to_block(allowed);
+                self.check_policy(b, check, op, 0);
             }
             return;
         }
@@ -919,19 +965,7 @@ impl Meter {
         b.switch_to_block(take);
         let work_val = b.ins().iconst(types::I64, work as i64);
         if let Some(check) = check {
-            let external = b.create_block();
-            let allowed = b.create_block();
-            let denied = b.create_block();
-            b.ins().brif(check, external, &[], allowed, &[]);
-            b.switch_to_block(external);
-            let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work_val]);
-            let failed = b.inst_results(call)[0];
-            b.ins().brif(failed, denied, &[], allowed, &[]);
-            b.switch_to_block(denied);
-            self.position(b, op);
-            let code = b.ins().iconst(types::I32, i64::from(CONTROL));
-            b.ins().jump(self.done, &[code]);
-            b.switch_to_block(allowed);
+            self.check_policy(b, check, op, work);
         }
         let fuel = b.ins().isub(fuel, work_val);
         let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, quantum, work as i64);
@@ -1439,12 +1473,14 @@ impl Plan {
             Op::Index { dest, .. } => row_widths[dest.0].is_some(),
             _ => updates.contains_key(&(i,n)),
         };
-        // Construction of nested aggregates and calls to non-inline helpers
-        // leave the window at the original instruction.
+        let has_send = f.blocks.iter().flat_map(|block| &block.operations).any(direct_send);
+        // Materialize non-scalar send arguments and perform the mailbox effect
+        // at their original sites, with the ordinary host's budgets and faults.
         let managed = |op: &Op| match op {
-            Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_none() && crate::jit_fuel::fixed_instruction(f, op),
+            Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_none() && (has_send || crate::jit_fuel::fixed_instruction(f, op)),
+            Op::Const { .. } | Op::Clone { .. } | Op::WithField { .. } => has_send && !supported_op(f, op),
             Op::Call { name, .. } => helpers.is_some_and(|table| table.contains_key(name)) && !leaves.contains_key(name),
-            _ => false,
+            _ => direct_send(op),
         };
         let admitted = |i,n,op: &Op| managed(op) || special(i,n,op) || supported_op(f,op) || matches!(op, Op::Phi { dest, .. } if vectors.is_some() && is_view_container(&f.kinds[dest.0]));
         let mut back = false;
@@ -1472,6 +1508,7 @@ impl Plan {
                     block
                         .operations
                         .iter()
+                        .filter(|op| !has_send || !managed(op))
                         .flat_map(|op| scalar_regs_of(f, op))
                         .chain(condition)
                 };
@@ -1553,7 +1590,7 @@ impl Plan {
                         defined_register_iter(op)
                             .filter(|r| Payload::from_shape(&f.kinds[r.0]).is_some())
                     })
-                        .chain(block.operations[phis..].iter().flat_map(|op| scalar_regs_of(f, op)))
+                        .chain(block.operations[phis..].iter().filter(|op| !has_send || !managed(op)).flat_map(|op| scalar_regs_of(f, op)))
                         .chain(condition),
                     &indices,
                 );
@@ -1819,6 +1856,9 @@ impl Plan {
             state,
             policy,
             sig,
+            cancel,
+            shared_fuel: at(&mut b, state, ptr, std::mem::offset_of!(Window, shared_fuel)),
+            shared_failed: at(&mut b, state, ptr, std::mem::offset_of!(Window, shared_failed)),
             fuel,
             quantum,
             touched,
@@ -1919,22 +1959,26 @@ impl Plan {
             let ops = &block.operations[plan.phis..];
             let branch = b.create_block();
             let mut arithmetic_faults = Vec::new();
-            // A fully funded, uninterrupted block can debit its reduction together.
-            // Partial slices, deadlines, shared fuel and low fuel enter the exact
-            // instruction labels below. Faults debit only the executed prefix.
+            // A fully funded block can keep its scalar temporaries in registers.
+            // Shared fuel and deadlines still use the original entry policy and
+            // a failed charge cannot enter the batch or change local credit.
             if !plan.precise && ops.len() <= 32 {
                 let q = b.use_var(quantum);
                 let q64 = b.ins().uextend(types::I64, q);
                 let rem = b.use_var(fuel);
                 let avail = b.ins().umin(rem, q64);
                 let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, avail, entry_work as i64);
-                let fast = b.ins().band(enough, bulk);
+                let enough = if block.operations.len() <= 32 { enough } else { b.ins().band(enough, bulk) };
                 let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), cancel);
-                let fast = b.ins().band_not(fast, cancelled);
+                let fast = b.ins().band_not(enough, cancelled);
                 let batch = b.create_block();
                 let slow = b.create_block();
                 b.ins().brif(fast, batch, &[], slow, &[]);
                 b.switch_to_block(batch);
+                let external = b.ins().icmp_imm(IntCC::Equal, bulk, 0);
+                let peak = b.ins().iconst(types::I32, 3);
+                b.def_var(touched, peak);
+                met.check_policy(&mut b, external, None, entry_work);
                 emit_phis(&mut b, f, &block.operations[..plan.phis], predecessor, words, &slot)?;
                 let cache = Cache::Local(vec![None; slots.len()]);
                 batches.emit(&mut b, i, cache, Charge::default(), None)?.debit(&mut b, &met);
@@ -2194,6 +2238,12 @@ impl Kernel {
         let mut views_inline = [std::mem::MaybeUninit::<ReadView>::uninit(); 8];
         let mut views_heap = Vec::new();
         static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (shared_fuel, shared_failed) = options.shared.as_deref()
+            .filter(|_| options.deadline.is_none())
+            .and_then(crate::owned_async::SharedBudget::scalar_fuel)
+            .map_or((std::ptr::null(), std::ptr::null()), |(fuel, failed)| {
+                (fuel.as_ptr().cast_const(), failed.as_ptr().cast_const())
+            });
         loop {
             let start = m.cursor;
             let Some(plan) = &self.blocks[start.block] else {
@@ -2241,6 +2291,8 @@ impl Kernel {
                 (view_cache.views_present & plan.reachable_views) == plan.reachable_views;
             let mut window = Window {
                 cancel: options.cancel.as_deref().unwrap_or(&NEVER_CANCELLED).as_ptr(),
+                shared_fuel,
+                shared_failed,
                 registers: m.registers.as_mut_ptr(),
                 sequence_proofs: &mut view_cache.sequence_proofs,
                 present: present.as_ptr(),
@@ -2328,6 +2380,10 @@ impl Kernel {
                 entered: window.entered != 0,
                 predecessor: (window.prev != u32::MAX).then_some(window.prev as usize),
             };
+            #[cfg(test)]
+            if start != m.cursor && m.function.blocks[start.block].operations.iter().any(direct_send) {
+                test_counters::SEND_BLOCKS.set(test_counters::SEND_BLOCKS.get() + 1);
+            }
             match result {
                 READY => {
                     // If we paused solely because the next block needs a view

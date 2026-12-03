@@ -104,7 +104,7 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
    handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
   }))).map_err(|_|Fault::Cancelled)?;
   for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}
-  self.target.schedule_atomic();
+  self.target.schedule_inbox();
   Ok(())
  }
 }
@@ -218,7 +218,7 @@ impl Owner{
     options.shared=Some(budget);
    }
   }
-  let mut call=target.admit_local_unguarded(handler,arguments,&mut options).map_err(|r|r.fault)?;
+  let mut call=target.admit_local_unguarded(handler,arguments,&mut options,0).map_err(|r|r.fault)?;
   if let Some(budget)=scope{call.scope=Some((budget,self.this.clone()));}
   Ok(call)
  }
@@ -653,14 +653,15 @@ pub struct ScheduledActor{
  state:Mutex<State>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
-pub(crate) struct LocalCall{
+#[doc(hidden)]
+pub struct LocalCall{
  invocation:crate::async_actor::LocalInvocation,cancel:Arc<AtomicBool>,actor:Weak<ScheduledActor>,
  scope:Option<(Arc<crate::owned_async::SharedBudget>,Weak<Owner>)>,
  control:bool,
 }
 impl LocalCall{
- pub(crate) fn receiver(&self)->&mpsc::Receiver<Result<Option<Value>,Fault>>{&self.invocation.receiver}
- pub(crate) fn report(&self)->crate::async_actor::CallReport{self.invocation.report()}
+ pub fn receiver(&self)->&mpsc::Receiver<Result<Option<Value>,Fault>>{&self.invocation.receiver}
+ pub fn report(&self)->crate::async_actor::CallReport{self.invocation.report()}
  pub(crate) fn service_control(&self)->bool{self.control}
  pub(crate) fn finish_scope(&self){
   if let Some((budget,owner))=&self.scope{
@@ -668,7 +669,7 @@ impl LocalCall{
    if let Some(owner)=owner.upgrade(){Service{owner}.cancel_request(budget);}
   }
  }
- pub(crate) fn cancel(&self){
+ pub fn cancel(&self){
   self.finish_scope();
   self.cancel.store(true,Ordering::Release);
   if let Some(actor)=self.actor.upgrade(){actor.cancel(&self.cancel);}
@@ -813,6 +814,12 @@ impl ScheduledActor{
  pub fn try_call_inline_with_options(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
   self.admit_call(handler,arguments,&mut options,false,64)
  }
+ /// Typed in-process counterpart of the bounded host call.
+ #[doc(hidden)]
+ pub fn try_call_local_inline_with_options(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<LocalCall,Rejected>{
+  let _gate=match self.env.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
+  self.admit_local_unguarded(handler,arguments,&mut options,64)
+ }
  /// Synchronous host fast path for a bounded, pure scalar reply only.
  /// The caller must still isolate and collect its Service request report.
  #[doc(hidden)]
@@ -828,7 +835,7 @@ impl ScheduledActor{
   }
   // The empty check is the admission boundary. Later sends can set the
   // scheduler token, but cannot execute until this state guard is released.
-  let completed=state.core.try_inline_u64_reply(handler,arguments,options)?;
+  let completed=state.core.try_inline_scalar_reply(handler,arguments,options)?;
   self.env.trace.record(self.id,"admit",Some(handler));
   self.env.trace.record(self.id,"complete",Some(handler));
   Some(completed)
@@ -878,15 +885,17 @@ impl ScheduledActor{
   let _gate=match self.env.gate.admit(true){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
   self.admit_unguarded(handler,arguments,&mut options,false,0)
  }
- fn admit_local_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<LocalCall,Rejected>{
+ fn admit_local_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,inline:u32)->Result<LocalCall,Rejected>{
   let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||options.cancel.is_some(){
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
   }
   if !state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
+  let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=state.core.try_call_local(handler,arguments,options.clone())?;
-  if state.wait.is_none(){self.schedule(&mut state);}
+  if inline>0{self.env.trace.record(self.id,"admit",Some(handler));}
+  self.schedule_admitted(state,inline,run_inline,512);
   Ok(LocalCall{invocation,cancel,actor:self.this.clone(),scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
  fn admit_unguarded(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32)->Result<Call,Rejected>{
@@ -905,11 +914,15 @@ impl ScheduledActor{
   let invocation=state.core.try_call_reported(handler,arguments,options.clone())?;
   self.env.trace.record(self.id,"admit",Some(handler));
   admitted();
+  self.schedule_admitted(state,inline,run_inline,if leaf_only{1}else{512});
+  Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
+ }
+ fn schedule_admitted(&self,mut state:MutexGuard<'_,State>,inline:u32,run_inline:bool,turn_limit:usize){
   if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    // The atomic token also covers direct inbox producers which do not
    // take state. Reserving it prevents a competing scheduler execution.
    state.scheduled=true;
-   let(again,notify_local)=self.drive_with_turn_limit(&mut state,inline as usize,if leaf_only{1}else{512});
+   let(again,notify_local)=self.drive_with_turn_limit(&mut state,inline as usize,turn_limit);
    if again{
     // The inline caller owns the existing token; transfer it, rather
     // than trying to acquire the same token a second time.
@@ -920,7 +933,6 @@ impl ScheduledActor{
    drop(state);
    if notify_local{self.wake_local();}
   }else if state.wait.is_none(){self.schedule(&mut state);}
-  Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
  /// Local fire-and-forget send. Never acquires `self.state` execution lock.
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
@@ -930,7 +942,7 @@ impl ScheduledActor{
  }
  fn send_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   self.publish_admitted(handler,arguments,options)?;
-  self.schedule_atomic();
+  self.schedule_inbox();
   Ok(())
  }
  fn publish_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
@@ -960,11 +972,16 @@ impl ScheduledActor{
    state.scheduled=true;true
   }else{false}
  }
+ fn schedule_inbox(&self){
+  // Inbox publication exchanges its head before this load. If we observe
+  // the old true token, the consumer's subsequent ordered clear/recheck
+  // observes either that head or its successor, even before linking.
+  if !self.scheduled_atomic.load(Ordering::SeqCst){self.schedule_atomic();}
+ }
  fn schedule_atomic(&self){
   if self.closed_atomic.load(Ordering::Acquire){return;}
-  // Publish even when the token was already true. The consumer's
-  // AcqRel clear synchronizes with this RMW before checking its inbox.
-  // A load-only early return can lose a wake during the clear/check race.
+  // Replies and cancellation do not publish through the inbox head. Their
+  // release must synchronize with the clear even when the token was true.
   if !self.scheduled_atomic.swap(true,Ordering::AcqRel)
    && !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
@@ -1006,6 +1023,7 @@ impl ScheduledActor{
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
   while let Some(message)=unsafe{self.direct_inbox.pop_ready()}{drop(message);}
+  unsafe{self.direct_inbox.release_retired_consumer();}
   state.last_direct_ref=None;self.last_direct_ref_bytes.store(0,Ordering::Release);
   if let Some(refs)=self.direct_refs.get(){
    let drained=lock(refs).drain_all();
@@ -1885,9 +1903,9 @@ impl ScheduledActor{
   let mut notify_local=false;
   // Bound the aggregate work of a burst, not just each individual Handler.
   // A bulk primitive remains cooperative; this is not native preemption.
-  // Amortize dispatch when alone, but limit a burst when other jobs
-  // are waiting on this worker or the external injector.
-  let multiplier=if self.env.scheduler.has_ready_backlog(){1}else{4};
+  // Amortize short handlers even with other jobs ready. A handler that
+  // exhausts its individual slice still yields immediately below.
+  let multiplier=if self.env.scheduler.has_ready_backlog(){2}else{4};
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
@@ -1968,7 +1986,7 @@ impl ScheduledActor{
   if self.close_failed_turn(state){return (false,true);}
   if !again{
    state.scheduled=false;
-   self.scheduled_atomic.swap(false,Ordering::AcqRel);
+   self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // Double-check against a concurrent producer whose RMW published a
    // message or reply before the token was cleared.
    let direct_ready=state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
@@ -2122,6 +2140,34 @@ impl Reply{
 #[cfg(test)]
 mod direct_cancel_tests{
  use super::*;
+
+ #[test]
+ fn direct_sends_keep_waking_a_draining_actor(){
+  let source="actor Counter{state{total:u64=0;} on Add(n:u64){state.total+=n;}}";
+  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+  let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
+  let mut vm=Vm::new(3,16).unwrap();
+  let service=Service::attach_local(&vm,Config::default(),catalog.clone(),0,None).unwrap();
+  let plan=catalog.plans()["Counter"].clone();
+  let handler=plan.contract().handlers[0].id;
+  let field=plan.contract().state[0].id;
+  let actor=service.spawn(plan,catalog.image(),0).unwrap();
+  const PER_SENDER:u64=2_048;
+  std::thread::scope(|scope|for _ in 0..4{
+   scope.spawn(||for i in 0..PER_SENDER{
+    actor.try_send_direct(handler,crate::owned_async::DirectArgs::One(Value::U64(1)),None).unwrap();
+    if i%8==0{std::thread::yield_now();}
+   });
+  });
+  let deadline=Instant::now()+Duration::from_secs(3);
+  loop{
+   let (_,WireValue::Record(fields))=actor.snapshot() else{panic!("counter state is not a record");};
+   if fields.get(&field)==Some(&WireValue::U64(PER_SENDER*4)){break;}
+   assert!(Instant::now()<deadline,"last direct send did not wake its actor");
+   std::thread::yield_now();
+  }
+  service.shutdown();vm.shutdown();
+ }
 
  #[test]
  fn direct_cancel_retires_parked_turn_and_queued_call_without_target_lock(){

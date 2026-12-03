@@ -1146,6 +1146,105 @@ fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> 
 }
 
 #[test]
+fn scalar_shared_fuel_charges_exactly_at_native_block_entries() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+
+    let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i;i+=1;}return x;}";
+    let program = celc_async_mir::owned::lower_program(&celc_parser::parse(source).unwrap(), "entry").unwrap();
+    let executable = Executable::prepare(Arc::new(program)).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let new_frame = |fuel, deadline| Frame::with_executable(
+        image.clone(), executable.clone(), &[Value::U64(64)],
+        Options { shared: Some(Arc::new(SharedBudget::new(fuel, 0))), deadline, ..Options::default() },
+    ).unwrap();
+
+    hits::reset();
+    assert_eq!(compare_frames(new_frame(1000, None), new_frame(1000, None), 7),
+        Poll::Complete(Some(Value::U64(2019))));
+    assert_eq!(hits::POLICY_CALLS.get(), 0);
+
+    assert!(matches!(compare_frames(new_frame(31, None), new_frame(31, None), 7),
+        Poll::Failed(Error::FuelExceeded)));
+    assert!(hits::POLICY_CALLS.get() > 0);
+
+    hits::reset();
+    let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+    assert_eq!(compare_frames(new_frame(1000, deadline), new_frame(1000, deadline), 7),
+        Poll::Complete(Some(Value::U64(2019))));
+    assert!(hits::POLICY_CALLS.get() > 0);
+}
+
+#[test]
+fn scalar_send_loop_resumes_dynamic_payloads_and_preserves_the_effect_prefix() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Host {
+        messages: RefCell<Vec<Vec<Value>>>,
+        fail_at: Option<usize>,
+    }
+    impl DirectSendHost for Host {
+        fn send_inline(&self, _: &str, domain: u64, slot: u64, payload: DirectArgs, _: &Options) -> Result<(), Fault> {
+            assert_eq!((domain, slot), (9, 13));
+            let mut messages = self.messages.borrow_mut();
+            if Some(messages.len()) == self.fail_at {
+                return Err(Fault::InvalidValue("mailbox full".into()));
+            }
+            messages.push(payload.as_slice().to_vec());
+            Ok(())
+        }
+    }
+
+    let source = r#"actor Receiver { on Push(v:u64,label:String) {} }
+        actor Sender {
+          state { total:u64 = 0; }
+          on Blast(target:ActorRef<Receiver>,n:u64,label:String)->u64 {
+            i:u64=0;
+            while i<n {
+              if i%2==0 -> begin state.total+=i; end end
+              send(target,Receiver::Push(state.total,clone(label)));
+              i+=1;
+            }
+            return state.total;
+          }
+        }"#;
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+    let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+    let catalog = crate::local_actor::Catalog::compile(&ast, image.clone()).unwrap();
+    let executable = Executable::prepare(Arc::new(catalog.plans()["Sender"].handler_program(1).unwrap().clone())).unwrap();
+    assert!(executable.local_loop.is_none());
+    let label = Value::Text("hello".into());
+    let args = [Value::U64(10), Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::U64(6), label.clone()];
+    let new_frame = || Frame::with_executable(image.clone(), executable.clone(), &args,
+        Options { shared: Some(Arc::new(SharedBudget::new(1_000, 0))), ..Options::default() }).unwrap();
+
+    for (slice, fail_at) in [(1, None), (32, None), (32, Some(3))] {
+        let mut fast = new_frame();
+        let mut reference = new_frame();
+        reference.generic_jit_only = true;
+        let host = Host { fail_at, ..Host::default() };
+        let reference_host = Host { fail_at, ..Host::default() };
+        hits::reset();
+        loop {
+            let result = fast.poll_with_send(slice, Some(&host));
+            assert_eq!(result, reference.poll_with_send(slice, Some(&reference_host)));
+            assert_eq!(*host.messages.borrow(), *reference_host.messages.borrow());
+            let a = fast.statistics();
+            let b = reference.statistics();
+            assert_eq!((a.fuel_used, a.steps, a.peak_memory_bytes), (b.fuel_used, b.steps, b.peak_memory_bytes));
+            if result != Poll::Yielded { break; }
+        }
+        let expected: Vec<_> = [10, 10, 12, 12, 16, 16].into_iter().take(fail_at.unwrap_or(6))
+            .map(|n| vec![Value::U64(n), label.clone()]).collect();
+        assert_eq!(*host.messages.borrow(), expected);
+        if slice > 1 {
+            assert!(hits::SEND_BLOCKS.get() > 0, "slice {slice}");
+        }
+    }
+}
+
+#[test]
 fn scalar_leaf_slices_faults_and_frame_limits() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let source = "fn mix(x:u64,i:u64)->u64{return (x*33+i)%1000000007;}

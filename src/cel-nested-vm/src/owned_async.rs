@@ -67,6 +67,10 @@ impl SharedBudget{
  fn replenish_control(&self){if self.is_control(){self.fuel.store(self.initial,Ordering::Release);}}
  pub fn fuel_available(&self)->u64{self.fuel.load(Ordering::Acquire)}
  pub fn fuel_used(&self)->u64{if self.is_control(){self.used.load(Ordering::Acquire)}else{self.initial-self.fuel.load(Ordering::Acquire)}}
+ /// A finite ledger has no refill or separate rolling usage counter.
+ pub(crate) fn scalar_fuel(&self)->Option<(&AtomicU64,&AtomicBool)>{
+  (!self.is_control()).then_some((&self.fuel,&self.failed))
+ }
  pub fn failure(&self)->Option<Fault>{if self.failed.load(Ordering::Acquire){crate::lock(&self.failure).clone()}else{None}}
  pub(crate) fn fail(&self,fault:Fault){let mut failure=crate::lock(&self.failure);if failure.is_none(){*failure=Some(fault);self.failed.store(true,Ordering::Release);}}
  pub fn charge(&self,work:u64)->Result<(),Error>{
@@ -652,7 +656,7 @@ impl Frame{
    let mut host=FrameHost{frame:self,error:None,send_host};
    // Backend dispatch is not guest work. Pass the actual remaining slice
    // through both engines; a native handoff may return with credit left.
-   let result=if kernel.is_some()&&!body.has_direct_send{
+   let result=if kernel.is_some()&&!body.has_inline_wait{
     body.run_scalar_fallback(&mut host,&mut quantum)
    }else{body.run(&mut host,&mut quantum)};
    if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
