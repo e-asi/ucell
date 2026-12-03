@@ -156,9 +156,15 @@ struct Window<'a> {
     dirty_sums: u64,
     leaf_peak: u64,
     options: &'a Options,
+    send_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
+    local_shared_fuel: bool,
     error: Option<Error>,
 }
 impl Window<'_> {
+    fn shared_budget_for_charge(&self) -> Option<&crate::owned_async::SharedBudget> {
+        self.options.shared.as_deref().filter(|_| !self.local_shared_fuel)
+    }
+
     fn fits_live(&self, live: usize) -> bool {
         self.base_bytes - self.live_bytes + 5 * live <= self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
     }
@@ -193,6 +199,30 @@ impl Window<'_> {
         self.touched = 0;
     }
 }
+struct DirectSendSite {
+    name: Box<str>,
+    args: Box<[Reg]>,
+}
+
+extern "C" fn deliver_scalar_send(state: &mut Window<'_>, site: &DirectSendSite) -> u32 {
+    let result = super::catch_native_fault(|| {
+        // The window owns the register file until its native code returns.
+        // Scalar producers store each value before reaching this effect.
+        let registers = unsafe { std::slice::from_raw_parts(state.registers, state.slots) };
+        crate::owned_async::send_from_registers(state.send_host, &site.name, &site.args, state.options, |reg| {
+            registers.get(reg.0).and_then(Option::as_ref).ok_or_else(|| crate::unavailable_register(reg))
+        })
+    });
+    #[cfg(test)] test_counters::INLINE_SENDS.set(test_counters::INLINE_SENDS.get() + 1);
+    match result {
+        Ok(()) => 0,
+        Err(fault) => {
+            state.error = Some(Error::Machine(fault));
+            1
+        }
+    }
+}
+
 extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) -> u32 {
     #[cfg(test)] test_counters::POLICY_CALLS.set(test_counters::POLICY_CALLS.get() + 1);
     let result = (|| {
@@ -203,7 +233,7 @@ extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) ->
             }
             return Err(Error::FuelExceeded);
         }
-        if let Some(shared) = &state.options.shared {
+        if let Some(shared) = state.shared_budget_for_charge() {
             shared.charge(work)?;
         }
         Ok(())
@@ -243,6 +273,7 @@ pub(crate) mod test_counters {
         pub(crate) static LEAVES: Cell<u64> = const { Cell::new(0) };
         pub(crate) static POLICY_CALLS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static SEND_BLOCKS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static INLINE_SENDS: Cell<u64> = const { Cell::new(0) };
         pub(super) static SEQ_ELEM_CHECKS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static SEQ_SCANS: Cell<u64> = const { Cell::new(0) };
         pub(super) static INDEX_EXECUTIONS: Cell<u64> = const { Cell::new(0) };
@@ -269,6 +300,7 @@ pub(crate) mod test_counters {
         LEAVES.set(0);
         POLICY_CALLS.set(0);
         SEND_BLOCKS.set(0);
+        INLINE_SENDS.set(0);
         RESULT_PRODUCERS.set(0);
         RESULT_WRITEBACKS.set(0);
         RESULT_CONSUMERS.set(0);
@@ -306,6 +338,7 @@ impl LoopBlock {
 pub(crate) struct Kernel {
     field_checks: Vec<Box<[(usize, Payload)]>>,
     updates: HashMap<(usize, usize), Update>,
+    send_sites: HashMap<(usize, usize), Box<DirectSendSite>>,
     max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Arc<[Register]>,
@@ -323,6 +356,7 @@ pub(super) struct Plan {
     field_checks: Vec<Box<[(usize, Payload)]>>,
     updates: HashMap<(usize, usize), Update>,
     leaves: HashMap<String, InlineLeaf>,
+    send_sites: HashMap<(usize, usize), Box<DirectSendSite>>,
     max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Vec<Register>,
@@ -644,7 +678,7 @@ fn supported_op(f: &Function, op: &Op) -> bool {
 /// Scalar registers touched by a supported op (excluding read-only view sources
 /// and invariant self-referencing view Phis).
 fn scalar_regs_of<'a>(f: &'a Function, op: &'a Op) -> impl Iterator<Item = Reg> + 'a {
-    let skip_all = matches!(op, Op::Phi { dest, .. } if Payload::from_shape(&f.kinds[dest.0]).is_none());
+    let skip_all = direct_send(op) || matches!(op, Op::Phi { dest, .. } if Payload::from_shape(&f.kinds[dest.0]).is_none());
     let view_source = match op {
         Op::Test { source, .. } | Op::Extract { source, .. } | Op::Capacity { source, .. } |
         Op::Len { source, .. } | Op::Index { source, .. } | Op::Field { source, .. } => Some(*source),
@@ -658,6 +692,20 @@ fn scalar_regs_of<'a>(f: &'a Function, op: &'a Op) -> impl Iterator<Item = Reg> 
 
 fn direct_send(op: &Op) -> bool {
     matches!(op, Op::CallUnit { name, .. } if celc_async_mir::owned::is_direct_send(name))
+}
+
+fn scalar_send<'a>(f: &Function, op: &'a Op, row_widths: &[Option<usize>]) -> Option<(&'a str, &'a [Reg])> {
+    let Op::CallUnit { name, args } = op else { return None };
+    let (receiver, payload) = args.split_first()?;
+    // A projected record aliases its source until the window writes it back.
+    // Run its send at the managed checkpoint after that writeback.
+    if !direct_send(op) || row_widths[receiver.0].is_some()
+        || !matches!(f.kinds[receiver.0], ValueShape::Struct { .. })
+        || payload.len() > 1 || payload.first().is_some_and(|reg| Payload::from_shape(&f.kinds[reg.0]).is_none())
+    {
+        return None;
+    }
+    Some((name, args))
 }
 
 /// Cold compile-time diagnostic helper: explains why `scalar::Plan::prepare`
@@ -1466,8 +1514,17 @@ impl Plan {
             };
             full_records[reg.0] = Some(record::view(&f.kinds[reg.0], reg, row_widths[reg.0].is_some(), built_capacities[reg.0]).kind);
         }
+        let mut send_sites = HashMap::new();
+        for (block, body) in f.blocks.iter().enumerate() {
+            for (index, op) in body.operations.iter().enumerate() {
+                if let Some((name, args)) = scalar_send(f, op, &row_widths) {
+                    send_sites.insert((block, index), Box::new(DirectSendSite { name: name.into(), args: args.into() }));
+                }
+            }
+        }
         let special = |i, n, op: &Op| match op {
             Op::Call { name, .. } => leaves.contains_key(name),
+            Op::CallUnit { .. } => send_sites.contains_key(&(i, n)),
             Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_some(),
             Op::MapGet { .. } => lookup::supported(f, op),
             Op::Index { dest, .. } => row_widths[dest.0].is_some(),
@@ -1480,7 +1537,7 @@ impl Plan {
             Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_none() && (has_send || crate::jit_fuel::fixed_instruction(f, op)),
             Op::Const { .. } | Op::Clone { .. } | Op::WithField { .. } => has_send && !supported_op(f, op),
             Op::Call { name, .. } => helpers.is_some_and(|table| table.contains_key(name)) && !leaves.contains_key(name),
-            _ => direct_send(op),
+            _ => direct_send(op) && scalar_send(f, op, &row_widths).is_none(),
         };
         let admitted = |i,n,op: &Op| managed(op) || special(i,n,op) || supported_op(f,op) || matches!(op, Op::Phi { dest, .. } if vectors.is_some() && is_view_container(&f.kinds[dest.0]));
         let mut back = false;
@@ -1698,6 +1755,7 @@ impl Plan {
             live_reads,
             updates,
             leaves,
+            send_sites,
             max_reduction: reductions.iter().max().copied(),
             blocks,
             registers,
@@ -1759,11 +1817,15 @@ impl Plan {
         let mut transfer_signature = module.make_signature();
         transfer_signature.params.extend([ptr, ptr, types::I32, types::I64].map(AbiParam::new));
         transfer_signature.returns.push(AbiParam::new(types::I64));
+        let mut send_signature = module.make_signature();
+        send_signature.params.extend([ptr, ptr].map(AbiParam::new));
+        send_signature.returns.push(AbiParam::new(types::I32));
         let mut ctx = module.make_context();
         ctx.func.signature = entry_sig;
         let mut bc = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut bc);
         let sig = b.import_signature(policy_sig);
+        let send_sig = b.import_signature(send_signature);
         let frem_f32_sig = b.import_signature(frem_f32_sig_def);
         let frem_f64_sig = b.import_signature(frem_f64_sig_def);
         #[cfg(test)]
@@ -2021,6 +2083,22 @@ impl Plan {
                     b.switch_to_block(next);
                     continue;
                 }
+                if let Some(site) = self.send_sites.get(&(i, n)) {
+                    met.charge(&mut b, Some(n), 1, 0, Some(checked));
+                    let data = b.ins().iconst(ptr, site.as_ref() as *const DirectSendSite as usize as i64);
+                    let callback = b.ins().iconst(ptr, deliver_scalar_send as *const () as usize as i64);
+                    let call = b.ins().call_indirect(send_sig, callback, &[state, data]);
+                    let failed = b.inst_results(call)[0];
+                    let error = b.create_block();
+                    let next = b.create_block();
+                    b.ins().brif(failed, error, &[], next, &[]);
+                    b.switch_to_block(error);
+                    met.position(&mut b, Some(n));
+                    let control = b.ins().iconst(types::I32, i64::from(CONTROL));
+                    b.ins().jump(done, &[control]);
+                    b.switch_to_block(next);
+                    continue;
+                }
                 if let Op::Call { dest, name, args } = op {
                     let extra = crate::jit_fuel::ExtraCost::for_operation(f, op, true);
                     let bits = match &self.leaves[name] {
@@ -2152,6 +2230,7 @@ impl Plan {
             field_checks: self.field_checks,
             row_targets,
             updates: self.updates,
+            send_sites: self.send_sites,
             masks: masks.into(),
             max_reduction: self.max_reduction,
             blocks: self.blocks,
@@ -2165,21 +2244,42 @@ impl Kernel {
     pub(crate) fn run(
         &self,
         frame: &mut FrameMachine,
-        options: &Options,
+        options: &mut Options,
+        send_host: Option<&dyn crate::owned_async::DirectSendHost>,
         ancestor: usize,
         parent_depth: usize,
         q: &mut u32,
         remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<(), Error> {
-        while self.run_window(frame, options, ancestor, parent_depth, q, remaining, stats)? {}
-        Ok(())
+        // Only an exclusive finite ledger can lend a native window its fuel
+        // without hiding credit or progress from another Actor. The frame's
+        // own remaining fuel bounds the loan, including a final oversized op.
+        // A send may pass on a clone of that ledger, so meter such kernels
+        // at their ordinary charge sites.
+        let local_shared_fuel = self.send_sites.is_empty() && options.shared.as_mut()
+            .filter(|budget| Arc::strong_count(budget) == 1)
+            .and_then(Arc::get_mut)
+            .is_some_and(|budget| !budget.is_control() && budget.failure().is_none() && budget.fuel_available() >= *remaining);
+        let before = *remaining;
+        let result = loop {
+            match self.run_window(frame, options, send_host, local_shared_fuel, ancestor, parent_depth, q, remaining, stats) {
+                Ok(true) => continue,
+                result => break result.map(|_| ()),
+            }
+        };
+        if local_shared_fuel {
+            options.shared.as_ref().expect("exclusive scalar budget").charge(before - *remaining)?;
+        }
+        result
     }
 
     fn run_window(
         &self,
         frame: &mut FrameMachine,
         options: &Options,
+        send_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        local_shared_fuel: bool,
         ancestor: usize,
         parent_depth: usize,
         q: &mut u32,
@@ -2204,7 +2304,7 @@ impl Kernel {
             return Ok(false);
         }
         let external =
-            options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
+            options.cancel.is_some() || options.deadline.is_some() || (options.shared.is_some() && !local_shared_fuel);
         let max_cost = self.max_reduction.unwrap_or(1);
         let low_fuel = *remaining < u64::from(*q).saturating_add(max_cost);
         if frame.validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
@@ -2239,7 +2339,7 @@ impl Kernel {
         let mut views_heap = Vec::new();
         static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (shared_fuel, shared_failed) = options.shared.as_deref()
-            .filter(|_| options.deadline.is_none())
+            .filter(|_| options.deadline.is_none() && !local_shared_fuel)
             .and_then(crate::owned_async::SharedBudget::scalar_fuel)
             .map_or((std::ptr::null(), std::ptr::null()), |(fuel, failed)| {
                 (fuel.as_ptr().cast_const(), failed.as_ptr().cast_const())
@@ -2306,7 +2406,8 @@ impl Kernel {
                 entered: 0,
                 touched: 0,
                 checked: u32::from(external || low_fuel),
-                bulk: u8::from(options.shared.is_none() && options.deadline.is_none()),
+                bulk: u8::from(options.deadline.is_none() && (options.shared.is_none()
+                    || (local_shared_fuel && options.cancel.is_none()))),
                 stable: u8::from(checked.literals_match && all_reachable_views),
                 base_bytes: base,
                 past_peak: 0,
@@ -2320,6 +2421,8 @@ impl Kernel {
                 dirty_sums: 0,
                 leaf_peak: 0,
                 options,
+                send_host,
+                local_shared_fuel,
                 error: None,
             };
             let label = if start.entered {

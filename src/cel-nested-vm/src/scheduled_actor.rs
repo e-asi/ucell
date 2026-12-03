@@ -1905,12 +1905,13 @@ impl ScheduledActor{
   // A bulk primitive remains cooperative; this is not native preemption.
   // Amortize short handlers even with other jobs ready. A handler that
   // exhausts its individual slice still yields immediately below.
-  let multiplier=if self.env.scheduler.has_ready_backlog(){2}else{4};
+  let multiplier=if self.env.scheduler.has_ready_backlog(){4}else{8};
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
-   if !state.stopping&&state.core.at_handler_boundary()&&
+   let at_boundary=state.core.at_handler_boundary();
+   if !state.stopping&&at_boundary&&
     (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
     if let Some(ctx)=&send_ctx{if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}}
     drop(burst);state.core.flush_hot_state();
@@ -1918,7 +1919,7 @@ impl ScheduledActor{
    }
    // A synchronous effect can return after only a few reductions. Charge this
    // poll's actual work, including size-dependent fuel, against the shared burst.
-   let fuel_before=if state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
+   let fuel_before=if at_boundary{0}else{state.core.statistics().fuel_used};
    let polled=if state.core.can_fast_direct(){
     match unsafe{self.direct_inbox.pop_ready()}{
      Some(Ingress::Send(msg))=>match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
@@ -1974,7 +1975,8 @@ impl ScheduledActor{
     Poll::Idle|Poll::Finished{..} if state.stopping=>{self.close_locked(state);return (false,true);},
     Poll::Finished{..}=>{
      if state.wait.is_some()||state.direct_receive.is_some(){break;}
-     if state.core.pending()==0&&unsafe{self.direct_inbox.is_empty_consumer()}{break;}
+     // The next poll already attempts to take an inbox message. Only the
+     // end-of-burst recheck needs to observe the producer's head.
     },
     Poll::Idle|Poll::Yielded=>break,
    }

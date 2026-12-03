@@ -267,7 +267,9 @@ impl ActorStore{
    }
    drop(original);
    if let WireValue::Record(fields)=Arc::make_mut(&mut guard.state){
-    for (id,wire) in encoded.into_iter().take(count){fields.insert(id,wire);}
+    for (id,wire) in encoded.into_iter().take(count){
+     if let Some(slot)=fields.get_mut(&id){*slot=wire;}else{fields.insert(id,wire);}
+    }
     guard.revision=next_revision;
     return Ok(());
    }
@@ -326,7 +328,9 @@ impl ActorStore{
    };
   }
   let WireValue::Record(fields)=Arc::make_mut(state) else{return None;};
-  for (field,value) in contract.state.iter().zip(encoded){fields.insert(field.id,value);}
+  for (field,value) in contract.state.iter().zip(encoded){
+   if let Some(slot)=fields.get_mut(&field.id){*slot=value;}else{fields.insert(field.id,value);}
+  }
   Some(reply)
  }
  pub(crate) fn commit_async(

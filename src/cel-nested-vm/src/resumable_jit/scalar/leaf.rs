@@ -4,9 +4,8 @@ pub(super) extern "C" fn commit_controlled(window: &Window<'_>, cost: u64) -> u3
     let options = window.options;
     u32::from(
         crate::owned_async::control(options).is_ok()
-            && options
-                .shared
-                .as_ref()
+            && window
+                .shared_budget_for_charge()
                 .is_none_or(|ledger| ledger.try_charge(cost)),
     )
 }

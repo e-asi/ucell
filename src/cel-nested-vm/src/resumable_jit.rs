@@ -172,20 +172,19 @@ fn boundary(
     exec: &mut Execution<'_>,
     action: impl FnOnce(&mut Execution<'_>) -> Result<u32, Fault>,
 ) -> u32 {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(exec)));
-    match result {
-        Ok(Ok(code)) => code,
-        Ok(Err(error)) => {
+    match catch_native_fault(|| action(exec)) {
+        Ok(code) => code,
+        Err(error) => {
             exec.error = Some(error);
             FAILED
         }
-        Err(_) => {
-            exec.error = Some(Fault::InvalidPlan(
-                "panic in resumable native primitive".into(),
-            ));
-            FAILED
-        }
     }
+}
+
+fn catch_native_fault<T>(action: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_or_else(|_| {
+        Err(Fault::InvalidPlan("panic in resumable native primitive".into()))
+    })
 }
 fn entry_site(
     block_id: usize,
@@ -483,7 +482,6 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
 }
 pub(crate) struct Body {
     pub(crate) ordinary: bool,
-    pub(crate) has_inline_wait: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
@@ -530,7 +528,6 @@ impl Body {
             .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
-        let mut has_inline_wait = false;
         for (block_id, block) in function.blocks.iter().enumerate() {
             flows.push(Flow::Next(sites.len() + 1));
             sites.push(entry_site(block_id, block, plan)?);
@@ -549,10 +546,7 @@ impl Body {
                     Op::Call { dest, name, args } => {
                         let flow = if celc_async_mir::owned::is_direct_request(name)
                             || celc_async_mir::owned::is_direct_receive(name)
-                        {
-                            has_inline_wait = true;
-                            Flow::Next(sites.len() + 1)
-                        } else if celc_async_mir::owned::table_point_callee(name).is_some()
+                            || celc_async_mir::owned::table_point_callee(name).is_some()
                             || celc_async_mir::owned::inline_packet4_callee(name).is_some()
                         {
                             Flow::Next(sites.len() + 1)
@@ -686,17 +680,15 @@ impl Body {
             exec,
             std::mem::offset_of!(Execution<'_>, scalar_handoff) as i32,
         );
-        // Emit checkpoints only for functions with a Scalar plan. Generic
-        // execution keeps the original uninterrupted path when not requested.
+        // Only an eligible cursor can hand off. Pending request and receive
+        // callbacks return AWAIT to `done` before reaching the next label.
         let mut handoff_sites = vec![false; count];
-        if !has_inline_wait {
-            if let Some(plan) = &scalar_plan {
-                for (block_id, block) in function.blocks.iter().enumerate() {
-                    let (start, phis) = starts[block_id];
-                    handoff_sites[start] = plan.can_resume(block_id, None);
-                    for op in phis..=block.operations.len() {
-                        handoff_sites[start + 1 + op - phis] = plan.can_resume(block_id, Some(op));
-                    }
+        if let Some(plan) = &scalar_plan {
+            for (block_id, block) in function.blocks.iter().enumerate() {
+                let (start, phis) = starts[block_id];
+                handoff_sites[start] = plan.can_resume(block_id, None);
+                for op in phis..=block.operations.len() {
+                    handoff_sites[start + 1 + op - phis] = plan.can_resume(block_id, Some(op));
                 }
             }
         }
@@ -843,7 +835,6 @@ impl Body {
         };
         Ok(Self {
             ordinary: reductions.is_some(),
-            has_inline_wait,
             scalar,
             _code: code,
             _sites: sites,

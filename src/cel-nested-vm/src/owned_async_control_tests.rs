@@ -490,13 +490,13 @@ fn scalar_resume_revalidates_the_file_after_mutable_access() {
     let body = machine.take_jit_body().unwrap().1;
     let kernel = body.scalar.as_ref().unwrap();
     let mut quantum = 256;
-    kernel.run(machine, &frame.options, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
     assert_eq!(quantum, 0);
     let n = machine.function.parameters[0];
     machine.registers[n.0] = Some(Value::I64(-1));
     let before = (machine.cursor, frame.remaining, frame.stats.steps);
     quantum = 256;
-    kernel.run(machine, &frame.options, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
     assert_eq!(quantum, 256);
     assert_eq!((machine.cursor, frame.remaining, frame.stats.steps), before);
 }
@@ -563,7 +563,7 @@ fn funded_scalar_block_observes_cancellation_before_charging_entry() {
     let mut quantum = 256;
     // Enter the compiled kernel directly so the outer poll's precheck
     // cannot mask a missing cancellation check in the funded block.
-    let result = kernel.run(machine, &frame.options, 0, 0, &mut quantum,
+    let result = kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum,
                             &mut frame.remaining, &mut frame.stats);
     assert_eq!(result, Err(Error::Cancelled));
     assert_eq!(quantum, 256);
@@ -1146,6 +1146,52 @@ fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> 
 }
 
 #[test]
+fn scalar_send_keeps_unused_credit_visible_to_other_work() {
+    struct Sibling;
+    impl DirectSendHost for Sibling {
+        fn send_inline(&self, _: &str, _: u64, _: u64, payload: DirectArgs, options: &Options) -> Result<(), Fault> {
+            assert_eq!(payload.as_slice(), &[Value::U64(9)]);
+            options.shared.as_ref().unwrap().charge(150).map_err(|_| Fault::FuelExceeded)
+        }
+    }
+    let source = r#"actor Receiver { on Push(value:u64) {} }
+        actor Sender { on Blast(target:ActorRef<Receiver>,n:u64,value:u64)->u64 {
+            i:u64=0;
+            while i<n { send(target,Receiver::Push(value+i)); i+=1; }
+            return i;
+        } }"#;
+    let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+    let catalog = crate::local_actor::Catalog::compile(&ast, image.clone()).unwrap();
+    let program = catalog.plans()["Sender"].handler_program(1).unwrap().clone();
+    let executable = Executable::prepare(Arc::new(program)).unwrap();
+    let args = [Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::U64(1), Value::U64(9)];
+    let budget = Arc::new(SharedBudget::new(200, 0));
+    let mut frame = Frame::with_executable(image, executable, &args, Options {
+        shared: Some(budget.clone()), ..Options::default()
+    }).unwrap();
+    assert!(matches!(frame.poll_with_send(40, Some(&Sibling)), Poll::Complete(_)));
+    assert_eq!(budget.failure(), None);
+    assert_eq!(budget.fuel_used(), 150 + frame.statistics().fuel_used);
+}
+
+#[test]
+fn scalar_exclusive_fuel_matches_the_published_ledger_on_exit_and_failure() {
+    let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i;i+=1;}return x;}";
+    let program = celc_async_mir::owned::lower_program(&celc_parser::parse(source).unwrap(), "entry").unwrap();
+    let executable = Executable::prepare(Arc::new(program)).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let frame = |fuel| Frame::with_executable(
+        image.clone(), executable.clone(), &[Value::U64(64)],
+        Options { fuel, shared: Some(Arc::new(SharedBudget::new(fuel, 0))), ..Options::default() },
+    ).unwrap();
+    for slice in [1, 7, 256] {
+        assert_eq!(compare_frames(frame(1000), frame(1000), slice), Poll::Complete(Some(Value::U64(2019))));
+        assert_eq!(compare_frames(frame(31), frame(31), slice), Poll::Failed(Error::FuelExceeded));
+    }
+}
+
+#[test]
 fn scalar_shared_fuel_charges_exactly_at_native_block_entries() {
     use crate::resumable_jit::scalar_test_counters as hits;
 
@@ -1240,6 +1286,231 @@ fn scalar_send_loop_resumes_dynamic_payloads_and_preserves_the_effect_prefix() {
         assert_eq!(*host.messages.borrow(), expected);
         if slice > 1 {
             assert!(hits::SEND_BLOCKS.get() > 0, "slice {slice}");
+        }
+    }
+}
+
+#[test]
+fn scalar_inline_sends_preserve_metering_payload_order_and_fault_cursor() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    use std::cell::RefCell;
+
+    struct Host {
+        messages: RefCell<Vec<Vec<Value>>>,
+        panic_at: Option<usize>,
+        shared: Arc<SharedBudget>,
+    }
+    impl DirectSendHost for Host {
+        fn send_inline(&self, _: &str, domain: u64, slot: u64, payload: DirectArgs, options: &Options) -> Result<(), Fault> {
+            assert_eq!((domain, slot), (9, 13));
+            assert!(Arc::ptr_eq(options.shared.as_ref().unwrap(), &self.shared));
+            let mut messages = self.messages.borrow_mut();
+            assert_ne!(Some(messages.len()), self.panic_at, "injected host panic");
+            messages.push(payload.into_vec());
+            Ok(())
+        }
+    }
+
+    let source = r#"actor Receiver { on Push(v:i64) {} on Marker() {} }
+        actor Sender {
+          on Blast(target:ActorRef<Receiver>,n:i64)->i64 {
+            i:i64=0;
+            while i<n {
+              send(target,Receiver::Push(i-7));
+              send(target,Receiver::Marker());
+              i+=1;
+            }
+            return i;
+          }
+        }"#;
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+    let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+    let catalog = crate::local_actor::Catalog::compile(&ast, image.clone()).unwrap();
+    let executable = Executable::prepare(Arc::new(catalog.plans()["Sender"].handler_program(1).unwrap().clone())).unwrap();
+    assert!(executable.local_loop.is_none());
+    let args = [Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::I64(6)];
+    let make = |fuel, panic_at| {
+        let shared = Arc::new(SharedBudget::new(fuel, 0));
+        let mut frame = Frame::with_executable(image.clone(), executable.clone(), &args,
+            Options { shared: Some(shared.clone()), ..Options::default() }).unwrap();
+        frame.trace_terminal = true;
+        (frame, Host { messages: RefCell::default(), panic_at, shared })
+    };
+
+    for (slice, fuel, panic_at) in [(1, 1000, None), (32, 1000, None), (32, 1000, Some(5)), (32, 9, None)] {
+        let (mut fast, host) = make(fuel, panic_at);
+        let (mut reference, reference_host) = make(fuel, panic_at);
+        reference.generic_jit_only = true;
+        hits::reset();
+        let terminal = loop {
+            let result = fast.poll_with_send(slice, Some(&host));
+            assert_eq!(result, reference.poll_with_send(slice, Some(&reference_host)));
+            assert_eq!(*host.messages.borrow(), *reference_host.messages.borrow());
+            assert_eq!(host.shared.fuel_used(), reference_host.shared.fuel_used());
+            let a = fast.statistics();
+            let b = reference.statistics();
+            assert_eq!((a.fuel_used, a.steps, a.peak_memory_bytes), (b.fuel_used, b.steps, b.peak_memory_bytes));
+            let stack = |f: &Frame| f.diagnostic_stack().into_iter().map(|l| (l.function, l.block, l.operation)).collect::<Vec<_>>();
+            assert_eq!(stack(&fast), stack(&reference));
+            if result != Poll::Yielded { break result; }
+        };
+        if let Some(sent) = panic_at {
+            assert_eq!(host.messages.borrow().len(), sent);
+            assert_eq!(terminal, Poll::Failed(Error::Machine(Fault::InvalidPlan("panic in resumable native primitive".into()))));
+        } else if fuel == 1000 {
+            assert!(matches!(terminal, Poll::Complete(_)));
+            let expected: Vec<_> = (0..6).flat_map(|i| [vec![Value::I64(i - 7)], Vec::new()]).collect();
+            assert_eq!(*host.messages.borrow(), expected);
+        } else {
+            assert_eq!(terminal, Poll::Failed(Error::FuelExceeded));
+        }
+        if fuel == 1000 {
+            assert!(hits::INLINE_SENDS.get() > 0, "slice {slice}");
+        }
+    }
+}
+
+#[test]
+fn scalar_handoff_after_local_waits_preserves_tickets_and_effect_order() {
+    use crate::resumable_jit::scalar_test_counters as hits;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Effect { Request(u64), Receive(u64) }
+    enum Pending { Resume, Cancel, Expire }
+
+    fn reference(i: u64) -> Value {
+        Value::Record(vec![Value::U64(1), Value::U64(2), Value::U64(i + 1)])
+    }
+    fn reply(i: u64) -> Value {
+        Value::Ok(Box::new(Value::Some(Box::new(Value::U64(10 + i)))))
+    }
+    struct Host {
+        effects: RefCell<Vec<Effect>>,
+        suspend: Option<Effect>,
+    }
+    impl Host {
+        fn finish(&self, effect: Effect, value: Value) -> InlineOpOutcome {
+            self.effects.borrow_mut().push(effect);
+            if Some(effect) == self.suspend { InlineOpOutcome::Suspend }
+            else { InlineOpOutcome::Done(Some(value)) }
+        }
+    }
+    impl DirectSendHost for Host {
+        fn send_inline(&self, _: &str, _: u64, _: u64, _: DirectArgs, _: &Options) -> Result<(), Fault> {
+            unreachable!()
+        }
+        fn request_inline(&self, _: &str, address: &Value, args: &mut DirectArgs, _: &Options) -> Result<InlineOpOutcome, Fault> {
+            assert_eq!(address, &Value::Record(vec![Value::U64(9), Value::U64(13)]));
+            let [Value::U64(i)] = args.as_slice() else { panic!("invalid request payload") };
+            Ok(self.finish(Effect::Request(*i), reference(*i)))
+        }
+        fn receive_inline(&self, _: &str, key: &Value, timeout: &Value, _: &Options) -> Result<InlineOpOutcome, Fault> {
+            assert_eq!(timeout, &Value::U64(5000));
+            let Value::Record(fields) = key else { panic!("invalid receive reference") };
+            let [Value::U64(1), Value::U64(2), Value::U64(serial)] = fields.as_slice() else { panic!("invalid receive reference fields") };
+            let i = serial - 1;
+            Ok(self.finish(Effect::Receive(i), reply(i)))
+        }
+    }
+
+    let source = r#"actor Receiver { on Read(v:u64)->u64 { return v; } }
+        actor Relay {
+          on Forward(target:ActorRef<Receiver>, bytes:Binary, count:u64)->Result<u64,String> {
+            i:u64=0;
+            total:u64=0;
+            while i<count {
+              pending=request(target,Receiver::Read(i));
+              case receive(pending,Receiver::Read,5000)? of
+                Some(value) -> begin total+=value+bytes[i]; end;
+                None -> begin return Err("timeout"); end
+              end
+              i+=1;
+            }
+            return Ok(total);
+          }
+        }"#;
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+    let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+    let catalog = crate::local_actor::Catalog::compile(&ast, image.clone()).unwrap();
+    let plan = catalog.plans()["Relay"].handler_program(1).unwrap().clone();
+    let executable = Executable::prepare(Arc::new(plan)).unwrap();
+    let args = [Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::bytes(vec![2; 6]), Value::U64(6)];
+    let make = |suspend| {
+        let options = Options { cancel: Some(Arc::new(AtomicBool::new(false))), ..Options::default() };
+        let frame = Frame::with_executable(image.clone(), executable.clone(), &args, options).unwrap();
+        (frame, Host { effects: RefCell::default(), suspend })
+    };
+
+    for (slice, suspend, pending) in [
+        (128, None, Pending::Resume),
+        (128, Some(Effect::Request(2)), Pending::Resume),
+        (1, Some(Effect::Receive(2)), Pending::Resume),
+        (128, Some(Effect::Receive(2)), Pending::Cancel),
+        (128, Some(Effect::Receive(2)), Pending::Expire),
+    ] {
+        let (mut fast, host) = make(suspend);
+        let (mut baseline, baseline_host) = make(suspend);
+        baseline.generic_jit_only = true;
+        hits::reset();
+        let mut suspended = 0;
+        let terminal = loop {
+            let actual = fast.poll_with_send(slice, Some(&host));
+            let expected = baseline.poll_with_send(slice, Some(&baseline_host));
+            assert_eq!(*host.effects.borrow(), *baseline_host.effects.borrow());
+            let cursor = |frame: &Frame| frame.machine.as_ref().map(|machine| machine.cursor);
+            assert_eq!(cursor(&fast), cursor(&baseline));
+            let stats = |frame: &Frame| {
+                let s = frame.statistics();
+                (s.fuel_used, s.steps, s.peak_memory_bytes, s.max_depth)
+            };
+            assert_eq!(stats(&fast), stats(&baseline));
+            match (actual, expected) {
+                (Poll::Yielded, Poll::Yielded) => {}
+                (Poll::Awaiting(ticket), Poll::Awaiting(baseline_ticket)) => {
+                    suspended += 1;
+                    let request = fast.take_request().unwrap();
+                    let baseline_request = baseline.take_request().unwrap();
+                    assert_eq!(request.ticket, ticket);
+                    assert_eq!(baseline_request.ticket, baseline_ticket);
+                    assert_eq!(request.callee, baseline_request.callee);
+                    assert_eq!(request.arguments, baseline_request.arguments);
+                    assert_eq!(request.result_shape, baseline_request.result_shape);
+                    assert_eq!(fast.poll_with_send(slice, Some(&host)), Poll::Awaiting(ticket));
+                    assert!(fast.take_request().is_none());
+                    match pending {
+                        Pending::Resume => {
+                            let response = match suspend.unwrap() {
+                                Effect::Request(i) => reference(i),
+                                Effect::Receive(i) => reply(i),
+                            };
+                            assert_eq!(fast.resume(baseline_ticket, Some(response.clone())), Err(Error::StaleTicket));
+                            fast.resume(ticket, Some(response.clone())).unwrap();
+                            baseline.resume(baseline_ticket, Some(response)).unwrap();
+                        }
+                        Pending::Cancel => for frame in [&mut fast, &mut baseline] {
+                            frame.options.cancel.as_ref().unwrap().store(true, Ordering::Release);
+                        },
+                        Pending::Expire => for frame in [&mut fast, &mut baseline] {
+                            frame.options.deadline = Some(Instant::now());
+                        },
+                    }
+                }
+                (actual, expected) => { assert_eq!(actual, expected); break actual; }
+            }
+        };
+        assert_eq!(suspended, usize::from(suspend.is_some()));
+        let expected = match pending {
+            Pending::Resume => Poll::Complete(Some(Value::Record(vec![Value::Ok(Box::new(Value::U64(87)))]))),
+            Pending::Cancel => Poll::Failed(Error::Cancelled),
+            Pending::Expire => Poll::Failed(Error::DeadlineExceeded),
+        };
+        assert_eq!(terminal, expected);
+        let effect_count = if matches!(pending, Pending::Resume) { 12 } else { 6 };
+        let expected: Vec<_> = (0..6).flat_map(|i| [Effect::Request(i), Effect::Receive(i)]).take(effect_count).collect();
+        assert_eq!(*host.effects.borrow(), expected);
+        if suspend.is_none() {
+            assert!(hits::index_executions() > 0, "synchronous receive never handed back to scalar");
         }
     }
 }

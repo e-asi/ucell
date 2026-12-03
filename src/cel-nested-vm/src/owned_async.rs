@@ -147,12 +147,15 @@ impl DirectArgs{
   match values.len(){0=>Self::Empty,1=>Self::One(values.pop().unwrap()),_=>Self::Many(values)}
  }
  fn read_from(machine:&Machine,regs:&[nested::Reg])->Result<Self,Fault>{
+  Self::read_with(regs,|reg|machine.read(reg))
+ }
+ fn read_with(regs:&[nested::Reg],read:impl Fn(nested::Reg)->Result<Value,Fault>)->Result<Self,Fault>{
   Ok(match regs{
    []=>Self::Empty,
-   [reg]=>Self::One(machine.read(*reg)?),
+   [reg]=>Self::One(read(*reg)?),
    many=>{
     let mut values=Vec::with_capacity(many.len());
-    for &reg in many{values.push(machine.read(reg)?);}
+    for &reg in many{values.push(read(reg)?);}
     Self::Many(values)
    }
   })
@@ -187,6 +190,14 @@ pub(crate) trait DirectSendHost{
  }
  fn packet4_read_inline(&self,_handle:u64,_limit:usize,_max_frames:usize)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{None}
  fn packet4_write_inline(&self,_handle:u64,_frames:&[Value])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
+}
+pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str,args:&[nested::Reg],options:&Options,read:impl Fn(nested::Reg)->Result<&'a Value,Fault>)->Result<(),Fault>{
+ let host=host.ok_or_else(||Fault::InvalidValue("local Actor driver is not attached".into()))?;
+ let Some((&receiver,payload))=args.split_first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+ let Value::Record(receiver)=read(receiver)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+ let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
+ let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
+ host.send_inline(name,*domain,*slot,payload,options)
 }
 struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,table_point:bool}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
@@ -642,7 +653,7 @@ impl Frame{
    if let Some(kernel)=kernel{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
-    if let Err(error)=kernel.run(machine,&self.options,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
+    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
     if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
      let mut host=FrameHost{frame:self,error:None,send_host};
@@ -656,7 +667,7 @@ impl Frame{
    let mut host=FrameHost{frame:self,error:None,send_host};
    // Backend dispatch is not guest work. Pass the actual remaining slice
    // through both engines; a native handoff may return with credit left.
-   let result=if kernel.is_some()&&!body.has_inline_wait{
+   let result=if kernel.is_some(){
     body.run_scalar_fallback(&mut host,&mut quantum)
    }else{body.run(&mut host,&mut quantum)};
    if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
@@ -1051,18 +1062,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let result=self.frame.charge(1);
   self.budget(result)?;
   self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
-  let Some(host)=self.send_host else{
-   return Err(Fault::InvalidValue("local Actor driver is not attached".into()));
-  };
-  let (domain,slot,payload)={
-   let machine=self.frame.machine.as_ref().expect("active async segment");
-   let Some(&receiver_reg)=args.first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
-   let Value::Record(receiver)=machine.read_ref(receiver_reg)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
-   let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
-   let payload=DirectArgs::read_from(machine,&args[1..])?;
-   (*domain,*slot,payload)
-  };
-  host.send_inline(name,domain,slot,payload,&self.frame.options)?;
+  let machine=self.frame.machine.as_ref().expect("active async segment");
+  send_from_registers(self.send_host,name,args,&self.frame.options,|reg|machine.read_ref(reg))?;
   self.machine().cursor.next_op+=1;
   Ok(())
  }

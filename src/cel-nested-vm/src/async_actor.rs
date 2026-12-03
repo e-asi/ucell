@@ -645,18 +645,12 @@ impl Actor{
   if options.and_then(|opts|opts.shared.as_ref()).is_some_and(|budget|budget.is_scoped_work()){
    return Err(args);
   }
-  let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
-  let (arguments,has_output)=if reuse_hit{
-   let b=burst.as_ref().unwrap();
-   (b.arguments,b.has_output)
-  }else{
-   let Some(signature)=self.plan.signature(handler_id) else{return Err(args);};
-   (signature.arguments.len(),signature.output.is_some())
-  };
-  if arguments!=args.len(){return Err(args);}
   let state_len=self.plan.contract.state.len();
   // Ensure `hot_state` is loaded once per burst.
   if self.hot_state.is_none(){
+   if !self.plan.signature(handler_id).is_some_and(|signature|signature.arguments.len()==args.len()){
+    return Err(args);
+   }
    let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(args);};
    let WireValue::Record(fields)=original.as_ref() else{return Err(args);};
    let mut values=Vec::with_capacity(state_len);
@@ -667,8 +661,8 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
-  // Also covers a direct message that host admission folded into the FIFO.
-  // Run only after the head turn has been selected and the reservation started.
+  // Leaves validate their inputs without needing the reusable frame's signature.
+  // This also covers the head of the FIFO after host admission folds direct mail.
   if let Some(leaf)=self.plan.leaves.get(&handler_id){
    let effective=options.unwrap_or(self.options.as_ref());
    if let Some(stats)=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,effective){
@@ -680,6 +674,15 @@ impl Actor{
     return Ok(Poll::Finished{handler_id,committed:true,has_waiter:false});
    }
   }
+  let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
+  let (arguments,has_output)=if reuse_hit{
+   let b=burst.as_ref().unwrap();
+   (b.arguments,b.has_output)
+  }else{
+   let Some(signature)=self.plan.signature(handler_id) else{return Err(args);};
+   (signature.arguments.len(),signature.output.is_some())
+  };
+  if arguments!=args.len(){return Err(args);}
   if reuse_hit{
    let hot=self.hot_state.as_ref().unwrap();
    let b=burst.as_mut().unwrap();

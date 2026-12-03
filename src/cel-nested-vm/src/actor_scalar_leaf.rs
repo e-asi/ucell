@@ -100,9 +100,127 @@ struct StraightLine {
     stats: crate::eval::Stats,
 }
 
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+/// A single checked update whose other state fields keep their input values.
+struct UnsignedUpdate {
+    field: usize,
+    state_len: usize,
+    arithmetic: Arithmetic,
+    argument_first: bool,
+}
+
+impl UnsignedUpdate {
+    fn prepare(code: &StraightLine, state_len: usize) -> Option<Self> {
+        #[derive(Clone, Copy)]
+        enum Source {
+            Input(usize),
+            Updated,
+        }
+
+        if code.args.len() != state_len + 1
+            || code.out.len() != state_len
+            || code
+                .args
+                .iter()
+                .chain(&code.out)
+                .any(|reg| reg.kind != Kind::Unsigned)
+        {
+            return None;
+        }
+        let mut sources = [None; MAX_REGISTERS];
+        for (index, register) in code.args.iter().enumerate() {
+            sources[register.index] = Some(Source::Input(index));
+        }
+        let mut operation = None;
+        for step in &code.steps {
+            let (dest, left, right, arithmetic) = match *step {
+                Step::Add(dest, left, right) => (dest, left, right, Arithmetic::Add),
+                Step::Sub(dest, left, right) => (dest, left, right, Arithmetic::Subtract),
+                Step::Mul(dest, left, right) => (dest, left, right, Arithmetic::Multiply),
+                Step::Copy(dest, source) => {
+                    sources[dest] = sources[source];
+                    continue;
+                }
+                _ => return None,
+            };
+            let (Source::Input(left), Source::Input(right)) = (sources[left]?, sources[right]?)
+            else {
+                return None;
+            };
+            if operation.replace((left, right, arithmetic)).is_some() {
+                return None;
+            }
+            sources[dest] = Some(Source::Updated);
+        }
+
+        let (left, right, arithmetic) = operation?;
+        let mut field = None;
+        for (index, register) in code.out.iter().enumerate() {
+            match sources[register.index]? {
+                Source::Input(input) if input == index => {}
+                Source::Updated if field.is_none() => field = Some(index),
+                _ => return None,
+            }
+        }
+        let field = field?;
+        let argument_first = if left == field && right == state_len {
+            false
+        } else if left == state_len && right == field {
+            true
+        } else {
+            return None;
+        };
+        Some(Self {
+            field,
+            state_len,
+            arithmetic,
+            argument_first,
+        })
+    }
+
+    #[inline]
+    fn apply(&self, state: &mut [Value], args: &[Value]) -> Option<()> {
+        let [Value::U64(input)] = args else {
+            return None;
+        };
+        if state.len() != self.state_len || state.iter().any(|slot| !matches!(slot, Value::U64(_)))
+        {
+            return None;
+        }
+        let Value::U64(current) = state.get_mut(self.field)? else {
+            return None;
+        };
+        let (left, right) = if self.argument_first {
+            (*input, *current)
+        } else {
+            (*current, *input)
+        };
+        *current = match self.arithmetic {
+            Arithmetic::Add => left.checked_add(right),
+            Arithmetic::Subtract => left.checked_sub(right),
+            Arithmetic::Multiply => left.checked_mul(right),
+        }?;
+        Some(())
+    }
+}
+
 enum Code {
     StraightLine(StraightLine),
+    UnsignedUpdate(UnsignedUpdate, crate::eval::Stats),
     ControlFlow(Arc<owned_async::Executable>),
+}
+
+fn fits_limits(stats: &crate::eval::Stats, budget: u32, options: &owned_async::Options) -> bool {
+    options.max_depth >= stats.max_depth
+        && options.max_memory_bytes >= stats.peak_memory_bytes
+        && options.fuel >= stats.fuel_used
+        && u64::from(budget) >= stats.fuel_used
 }
 
 pub(super) struct Leaf {
@@ -141,6 +259,14 @@ impl Leaf {
                     contract.state.len(),
                     has_reply,
                 ) {
+                    if !has_reply {
+                        if let Some(update) = UnsignedUpdate::prepare(&code, contract.state.len()) {
+                            return Some(Self {
+                                code: Code::UnsignedUpdate(update, code.stats),
+                                has_reply,
+                            });
+                        }
+                    }
                     return Some(Self {
                         code: Code::StraightLine(code),
                         has_reply,
@@ -233,12 +359,15 @@ impl Leaf {
         }
 
         match &self.code {
+            Code::UnsignedUpdate(update, stats) => {
+                if !fits_limits(stats, budget, options) {
+                    return None;
+                }
+                update.apply(state, args)?;
+                Some((None, *stats))
+            }
             Code::StraightLine(code) => {
-                if options.max_depth < code.stats.max_depth
-                    || options.max_memory_bytes < code.stats.peak_memory_bytes
-                    || options.fuel < code.stats.fuel_used
-                    || u64::from(budget) < code.stats.fuel_used
-                {
+                if !fits_limits(&code.stats, budget, options) {
                     return None;
                 }
                 let regs = code.eval(state.iter().chain(args))?;
@@ -496,5 +625,78 @@ impl StraightLine {
             }
         }
         Some(registers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_update_preserves_other_fields_and_rolls_back_arithmetic_fault() {
+        let source = celc_parser::parse(
+            "actor Room { state { total:u64=0, done:u64=0 } \
+             on Push(v:u64) { state.total += v; } \
+             on Reverse(v:u64) { state.total = v - state.total; } }",
+        )
+        .unwrap();
+        let plan = Plan::compile(&source, "Room", 1).unwrap();
+        let field = plan
+            .contract
+            .state
+            .iter()
+            .position(|field| field.name == "total")
+            .unwrap();
+        let image = Arc::new(CodeImage::new(0, [0; 32], 1, ()));
+        let mut initial = vec![Value::U64(87); 2];
+        initial[field] = Value::U64(41);
+
+        for (name, argument, result, faulting_argument) in
+            [("Push", 1, 42, u64::MAX), ("Reverse", 45, 4, 40)]
+        {
+            let handler = plan
+                .contract
+                .handlers
+                .iter()
+                .find(|h| h.name == name)
+                .unwrap();
+            let leaf = &plan.leaves[&handler.id];
+            let Code::UnsignedUpdate(_, stats) = &leaf.code else {
+                panic!("{name} should use the in-place update");
+            };
+            let mut hot = HotState::new(0, Arc::clone(&plan.initial_state), initial.clone(), false);
+            let options = owned_async::Options::default();
+            let fuel = u32::try_from(stats.fuel_used).unwrap();
+
+            assert!(leaf
+                .run(
+                    &image,
+                    &mut hot,
+                    &[Value::U64(argument)],
+                    fuel - 1,
+                    &options
+                )
+                .is_none());
+            assert!(leaf
+                .run(
+                    &image,
+                    &mut hot,
+                    &[Value::U64(faulting_argument)],
+                    fuel,
+                    &options
+                )
+                .is_none());
+            assert_eq!(hot.values, initial);
+            assert!(!hot.dirty);
+
+            assert_eq!(
+                leaf.run(&image, &mut hot, &[Value::U64(argument)], fuel, &options),
+                Some(*stats)
+            );
+            let mut expected = initial.clone();
+            expected[field] = Value::U64(result);
+            assert_eq!(hot.values, expected);
+            assert!(hot.dirty);
+        }
     }
 }

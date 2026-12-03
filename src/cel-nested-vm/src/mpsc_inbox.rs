@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-const NODE_POOL_CAP: usize = 64;
+const NODE_POOL_CAP: usize = 512;
 const RETURN_BATCH: usize = 16;
 const MAX_CACHED_NODE_BYTES: usize = 4096;
 
@@ -230,13 +230,15 @@ impl<T> MpscInbox<T> {
     /// Caller must hold exclusive consumer access.
     #[inline]
     pub(crate) unsafe fn is_empty_consumer(&self) -> bool {
-        // This head read pairs with the producer's ordered publication and
-        // the scheduler's token clear, even if the producer has not linked yet.
-        let head = self.head.0.load(Ordering::SeqCst);
-        if head.is_null() { return true; }
-        // Initialization writes tail before publishing a non-null head.
-        let tail = unsafe { *self.tail.get() };
-        head == tail && unsafe { (*tail).next.load(Ordering::Acquire).is_null() }
+        if self.initialized.get().is_some() {
+            let tail = unsafe { *self.tail.get() };
+            // Ready work does not need to touch the producer-owned cache line.
+            let next_null = unsafe { (*tail).next.load(Ordering::Acquire).is_null() };
+            return next_null && tail == self.head.0.load(Ordering::SeqCst);
+        }
+        // Even if the once-cell read missed initialization, observe the head
+        // after the ordered token clear. A published head may still be linking.
+        self.head.0.load(Ordering::SeqCst).is_null()
     }
 
     #[inline]
