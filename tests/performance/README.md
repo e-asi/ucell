@@ -2,6 +2,25 @@
 
 这些 PowerShell 脚本从仓库根目录执行。Rust 侧测量程序由 Cargo 构建为 Release。部分对照需要 Erlang 的 `erl` 和 `erlc`。
 
+## 单节点 Actor：多发送者打同一个邮箱
+
+在 Linux 从仓库根目录运行，需要 Python 3、Cargo 和 Erlang/OTP 29。默认取 9 轮正式结果的中位数，可用 `--otp-bin` 指定 OTP 29 的 `bin` 目录。先编译 Cel Release 和 Erlang fixture，再按轮换顺序逐个进程运行；第 0 轮是预检，不计入汇总。
+
+```bash
+# 8→1，80 万条本地标量 send；分别对照 BEAM on_heap / off_heap
+python3 tests/performance/actor-hot-room.py --queue both --output target/room-bulk.jsonl
+
+# 同一场景加一个轻量请求，单独测饱和时的 Ping 延迟
+python3 tests/performance/actor-hot-room.py --ping --output target/room-ping.jsonl
+
+# 每个发送者每 5 ms 发 1,250 条，8 个发送者的计划速率是 200 万条/秒
+python3 tests/performance/actor-hot-room.py --pace-chunk 1250 --output target/room-paced.jsonl
+```
+
+[Cel fixture](../../src/cel-eval/examples/actor_hot_room.rs) 和 [Erlang fixture](erlang/actor_hot_room.erl) 在发送完毕与房间收齐两个时点分别计时。每个发送者最后发自己的结束标记；只有房间收齐标记、且累计值等于总消息数才算完成。吞吐用收齐耗时计算。Cel 宿主观察者读取独立计数，不向被测邮箱插入查询；完成观测不等于 Actor 内的精确处理时间。
+
+JSONL 保存工具链、提交、逐轮吞吐、发送/收齐耗时和探针原始数据。饱和 Ping 是每次等回复再发下一次，探针样本少时不要用 P99 推断生产表现。固定速率 Ping 从计划时间计起，另记发送迟到；若两边迟到差异明显，就不是实际到达速率完全一致的对照。这里只测单节点本地标量单向发送，不代表跨节点 RPC；本地单次标量 RPC 另用 `actor_bench --local-only 1`，与 `compare_erlang:local/0`、`compare_gen_server:local/0` 对照。
+
 ## Web Observer
 
 从仓库根目录运行。参数依次为真实 Actor 数和 Set 行数。程序分别报告 Actor 翻页和并发覆盖写入期间的 Set 翻页 P50、P99，以及遇锁次数。
