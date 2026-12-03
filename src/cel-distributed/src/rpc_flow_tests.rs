@@ -221,7 +221,7 @@ fn endpoint_close_releases_a_blocking_waiter(){
 fn queued_publication_before_acquiring_the_driver_never_enters_a_long_poll(){
  let(a,b)=endpoints(4);let(ah,bh)=(a.handle(),b.handle());let target=binding(&ah,&bh.local().name);
  let mut pending=request(&ah,&target,Reference::fresh().unwrap());
- until(||bh.shared.incoming.pending());
+ until(||bh.shared.incoming[0].pending());
  // Simulate publication after the consumer's first empty check but before
  // it obtains the reactor lock. The queued item must prevent a blocking poll.
  let began=Instant::now();bh.shared.drivers[0].receive(&bh.shared,Duration::from_secs(1)).unwrap();
@@ -346,10 +346,38 @@ fn late_ingress_publication_after_replacement_is_discarded_on_dequeue(){
  until(||bh.peer_info(&ah.local().name).unwrap().receive_inflight_frames==0);
  // Recreate the validation/publication race deterministically: the item was
  // admitted by the old lease but reaches the mailbox after its replacement.
- assert!(bh.shared.incoming.try_send(held).is_ok());
+ assert!(bh.shared.incoming[0].try_send(held).is_ok());
  assert!(b.try_receive().unwrap().is_none());
  assert_eq!(bh.peer_info(&ah.local().name).unwrap().receive_inflight_frames,0);
  let mut live=request(&ah,&fresh,Reference::fresh().unwrap());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();assert_reply(&mut live);
+}
+#[test]
+fn multi_peer_batch_preserves_fifo_and_holds_credit_until_reply(){
+ let(a,b)=identities();let c=NodeIdentity::new(NodeName::parse("c@localhost").unwrap(),NodeId([3;16]),33).unwrap();
+ let(la,lb)=leases(&a,&b,1);let(lc,lb2)=leases(&c,&b,3);
+ let credit=CreditConfig{frames:4,bytes:1024*1024};
+ let exports=vec![ExportSpec{name:"counter".into(),actor_type:42,version:1,directory:[7;32],handlers:BTreeSet::from([1])}];
+ let a=Endpoint::start_flow(a,vec![la],vec![],LivenessConfig::default(),credit.clone(),BatchConfig::default()).unwrap();
+ let _c=Endpoint::start(c,vec![lc]).unwrap();
+ let b=Endpoint::start_flow(b,vec![lb,lb2],exports,LivenessConfig::default(),credit,BatchConfig::default()).unwrap();
+ let(ah,bh)=(a.handle(),b.handle());let binding=binding(&ah,&bh.local().name);
+ let refs=std::array::from_fn::<_,3,_>(|_|Reference::fresh().unwrap());
+ let mut pending=refs.map(|reference|request(&ah,&binding,reference));
+ let inflight=||bh.peer_info(&ah.local().name).unwrap().receive_inflight_frames;
+ // A single connection publishes in FIFO order. Charging the third frame
+ // proves that the first two have been published even if the third is not yet ready.
+ until(||inflight()==3);
+ let mut batch=Vec::new();
+ assert_eq!(b.receive_batch_timeout(Duration::from_secs(1),&mut batch,2).unwrap(),2);
+ assert!(batch.iter().map(|value|value.reference).eq(refs[..2].iter().copied()));
+ assert_eq!(inflight(),3);
+ for incoming in batch.drain(..){reply(incoming).wait(Duration::from_secs(1)).unwrap();}
+ assert_eq!(b.receive_batch_timeout(Duration::from_secs(1),&mut batch,2).unwrap(),1);
+ assert_eq!(batch[0].reference,refs[2]);
+ assert_eq!(inflight(),1);
+ reply(batch.pop().unwrap()).wait(Duration::from_secs(1)).unwrap();
+ for call in &mut pending{assert_reply(call);}
+ assert_eq!(inflight(),0);
 }
 #[test]
 fn cancelled_and_unclaimed_completions_release_budgets_and_credit(){
@@ -557,4 +585,59 @@ fn multi_peer_shards_accept_the_advertised_burst_before_consumption(){
  let mut receipts=vec![];for _ in 0..128{receipts.push(reply(receive(&server)));}
  for receipt in receipts{receipt.wait(Duration::from_secs(2)).unwrap();}
  for request in &mut pending{assert_reply(request);}
+}
+#[test]
+fn bounded_replies_allow_more_pending_calls_and_reject_oversized_payloads(){
+ let(a,b)=endpoints(64);let(ah,bh)=(a.handle(),b.handle());
+ let target=binding(&ah,&bh.local().name);
+ let timeout=Duration::from_secs(3);
+ assert!(matches!(ah.request_with_reply_limit(&target,Reference::fresh().unwrap(),1,vec![],timeout,MAX_BODY+1),Err(Error::Limit)));
+ let mut pending=(0..24).map(|sequence|ah.request_with_reply_limit(&target,Reference::fresh().unwrap(),1,vec![sequence],timeout,16).unwrap()).collect::<Vec<_>>();
+ assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),24*wire::MAX_REJECTION);
+ for sequence in 0..24{
+  let incoming=receive(&b);assert_eq!(incoming.payload,[sequence]);
+  assert!(incoming.reply(vec![sequence;if sequence==0{17}else{16}]).is_ok());
+ }
+ assert!(matches!(completion(&mut pending[0]).into_result(),Err(Error::Limit)));
+ for(sequence,pending)in pending.iter_mut().enumerate().skip(1){
+  assert!(matches!(completion(pending).into_result(),Ok(Answer::Reply(data)) if data==vec![sequence as u8;16]));
+ }
+ assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
+ assert_eq!(ah.peer_info(&bh.local().name).unwrap().reply_inflight_frames,0);
+ assert!(ah.binding_live(&target));
+}
+#[test]
+fn sharded_receivers_keep_each_peer_order_and_share_endpoint_shutdown(){
+ let(_,server_id)=identities();let mut leases_for_server=vec![];let mut clients=vec![];
+ for index in 0..5{
+  let client_id=NodeIdentity::new(NodeName::parse(&format!("shard{index}@localhost")).unwrap(),NodeId([index+3;16]),u64::from(index)+30).unwrap();
+  let(client,server)=leases(&client_id,&server_id,u64::from(index)*2+1);
+  leases_for_server.push(server);clients.push(Endpoint::start(client_id,vec![client]).unwrap());
+ }
+ let exports=vec![ExportSpec{name:"counter".into(),actor_type:42,version:1,directory:[7;32],handlers:BTreeSet::from([1])}];
+ let(mut server,shards)=Endpoint::start_flow_sharded(server_id,leases_for_server,exports,LivenessConfig::default(),CreditConfig::default(),BatchConfig::default()).unwrap();
+ let owner=server.handle();
+ assert_eq!(shards.len(),owner.reactor_count());
+ assert_eq!(owner.incoming_slots(),5*64);
+ let mut calls=vec![];
+ for client in &clients{
+  let handle=client.handle();let target=binding(&handle,&owner.local().name);
+  for serial in 0..3{
+   calls.push(handle.request(&target,Reference::fresh().unwrap(),1,vec![serial],Duration::from_secs(3)).unwrap());
+  }
+ }
+ for(index,shard)in shards.iter().enumerate(){
+  let mut next=owner.shared.peers.iter().filter(|(_,peer)|peer.ingress==index).map(|(name,_)|(name.clone(),0u8)).collect::<BTreeMap<_,_>>();
+  for _ in 0..next.len()*3{
+   let incoming=shard.receive_timeout(Duration::from_secs(2)).unwrap().unwrap();
+   let serial=next.get_mut(&incoming.peer).expect("request stays on its peer's shard");
+   assert_eq!(incoming.payload,[*serial]);*serial+=1;
+   reply(incoming).wait(Duration::from_secs(2)).unwrap();
+  }
+  assert!(next.values().all(|serial|*serial==3));
+ }
+ for call in &mut calls{assert_reply(call);}
+ assert!(owner.peer_states().iter().all(|peer|peer.receive_inflight_frames==0));
+ server.shutdown();
+ for shard in &shards{assert!(matches!(shard.try_receive(),Err(Error::Closed)));}
 }

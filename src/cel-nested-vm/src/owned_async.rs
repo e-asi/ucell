@@ -31,6 +31,19 @@ pub struct Options{
  pub max_depth:usize,pub max_memory_bytes:usize,
  pub max_output_bytes:usize,
  pub shared:Option<Arc<SharedBudget>>,
+ /// Optional invocation-wide output limit for independently fueled Actors.
+ pub shared_output:Option<Arc<OutputBudget>>,
+}
+#[derive(Debug)]
+pub struct OutputBudget{remaining:AtomicUsize,exceeded:AtomicBool}
+impl OutputBudget{
+ pub fn new(bytes:usize)->Self{Self{remaining:AtomicUsize::new(bytes),exceeded:AtomicBool::new(false)}}
+ pub fn exceeded(&self)->bool{self.exceeded.load(Ordering::Acquire)}
+ fn charge(&self,bytes:usize)->Result<(),Error>{
+  if bytes==0{return Ok(());}
+  self.remaining.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
+   .map(|_|()).map_err(|_|{self.exceeded.store(true,Ordering::Release);Error::OutputExceeded})
+ }
 }
 /// Finite request quotas do not restart on child messages or suspension.
 /// Only explicitly trusted service control uses rolling external-effect fuel.
@@ -79,11 +92,18 @@ impl Options{
   self.max_output_bytes==defaults.max_output_bytes&&
   match (&self.shared,&defaults.shared){
    (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false,
+  }&&match (&self.shared_output,&defaults.shared_output){
+   (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false,
   }
+ }
+ pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
+  if let Some(shared)=&self.shared{shared.charge_output(bytes)?;}
+  if let Some(shared)=&self.shared_output{shared.charge(bytes)?;}
+  Ok(())
  }
 }
 impl Default for Options{
- fn default()->Self{Self{fuel:10_000_000,deadline:None,cancel:None,max_depth:128,max_memory_bytes:64*1024*1024,max_output_bytes:1024*1024,shared:None}}
+ fn default()->Self{Self{fuel:10_000_000,deadline:None,cancel:None,max_depth:128,max_memory_bytes:64*1024*1024,max_output_bytes:1024*1024,shared:None,shared_output:None}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
@@ -153,6 +173,8 @@ pub(crate) trait DirectSendHost{
  fn receive_inline(&self,_callee:&str,_reference:&Value,_timeout:&Value,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
+ fn packet4_read_inline(&self,_handle:u64,_limit:usize,_max_frames:usize)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{None}
+ fn packet4_write_inline(&self,_handle:u64,_frames:&[Value])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
 }
 struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,table_point:bool}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
@@ -199,6 +221,7 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  prepared_segments:Option<Arc<[crate::call_stack::Prepared]>>,
  spare_buffers:Option<crate::RegisterBuffers>,
  reusable:bool,
+ pending_partial_write:Option<cel_net::sockets::PartialWrite>,
 }
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
@@ -360,7 +383,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -398,6 +421,7 @@ impl Frame{
   Ok(())
  }
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
+  control(options)?;
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
   let live=machine.for_jit().reset_single_segment(state,args)?;
   let loading=1+(live as u64)/64;
@@ -408,7 +432,7 @@ impl Frame{
   if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
   self.charge_shared(loading)?;
   self.segment=0;self.remaining=remaining;self.finished=false;self.terminal_error=None;
-  self.waiting=None;self.request=None;self.output.clear();self.output_used=0;
+  self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
  }
@@ -444,11 +468,14 @@ impl Frame{
   if let Err(error)=self.check_control(){self.clear();self.finished=true;self.terminal_error=Some(error);return None;}
   self.request.take()
  }
+ pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{
+  self.pending_partial_write.take()
+ }
  fn clear(&mut self){
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
   
   self.recycle_machine();
-  self.waiting=None;self.request=None;self.parents.clear();self.parent_bytes=0;
+  self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
  }
  pub fn cancel(&mut self){
   if !self.finished{self.finished=true;self.clear();self.terminal_error=Some(Error::Cancelled);}
@@ -816,7 +843,7 @@ impl Frame{
    let _waiting=self.waiting.take().unwrap();
    let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
    if let Some(val)=reply{
-    machine.write(dest,val).map_err(Error::from)?;
+    machine.store(dest,val).map_err(Error::from)?;
    }
    machine.cursor.next_op+=1;
    return Ok(());
@@ -1037,6 +1064,59 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   }
   self.suspend_inline(name,values.into_iter().take(args.len()).collect(),dest)?;
   Ok((false,input.min(u64::from(u32::MAX)) as u32))
+ }
+ fn packet4_io(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  if let Some(host)=self.send_host{
+   if name==celc_async_mir::builtins::TCP_READ_FRAMES{
+    if let &[h,l,m]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::U64(limit)),Ok(Value::U64(max_frames)))=(machine.read_ref(h),machine.read_ref(l),machine.read_ref(m)){
+      if let Some(frames)=host.packet4_read_inline(*handle,*limit as usize,*max_frames as usize){
+       let payload=match frames{
+        None=>Value::None,
+        Some((backing,ranges))=>{
+         let capacity=ranges.len();
+         let elements=celc_mir::sum_layout::SharedBytes::from_batch_arc(backing,&ranges)
+          .into_iter().map(Value::Bytes).collect();
+         Value::Some(Box::new(Value::Vector{elements,capacity}))
+        }
+       };
+       let machine=self.machine();
+       machine.store(dest,Value::Ok(Box::new(payload)))?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::TCP_WRITE_FRAMES{
+    if let &[h,v]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::Vector{elements,..}))=(machine.read_ref(h),machine.read_ref(v)){
+      match host.packet4_write_inline(*handle,elements){
+       cel_net::sockets::DirectWrite::Complete(written)=>{
+        let machine=self.machine();
+        machine.store(dest,Value::Ok(Box::new(Value::U64(written))))?;
+        machine.cursor.next_op+=1;
+        return Ok(true);
+       }
+       cel_net::sockets::DirectWrite::Partial(partial)=>{
+        self.frame.pending_partial_write=Some(partial);
+       }
+       cel_net::sockets::DirectWrite::Retry=>{}
+      }
+     }
+    }
+   }
+  }
+  let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(name,values,dest)?;
+  Ok(false)
  }
  fn direct_request(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
   let result=self.frame.charge(1);

@@ -15,13 +15,16 @@ fn main()->u64{
  stop(worker,Work);return i;
 }"#;
 #[test]
-fn frozen_service_sequential_requests_outlive_total_fuel_but_plain_run_stays_bounded(){
+fn frozen_service_and_ordinary_runs_keep_their_explicit_fuel_policies(){
  let service=evaluate_with_runtime(REPEATED,Mode::Program,options(),runtime()).unwrap();
  assert_eq!(service.outcome.error,None,"{:?}",service.outcome);
  assert_eq!(service.outcome.reply,Some(Value::U64(40)));
  assert!(service.outcome.stats.fuel_used>4000);
  let plain=evaluate(REPEATED,Mode::Program,options()).unwrap();
- assert!(plain.outcome.error.is_some(),"plain run must keep its total execution quota");
+ assert_eq!(plain.outcome.error,None);
+ assert_eq!(plain.outcome.reply,Some(Value::U64(40)));
+ let shared=evaluate_with_runtime(REPEATED,Mode::Program,options(),Runtime{shared_actor_budget:true,..Default::default()}).unwrap();
+ assert!(shared.outcome.error.is_some(),"explicit shared fuel must still bound the group");
 }
 #[test]
 fn frozen_service_shared_last_use_survives_request_reply_handoff(){

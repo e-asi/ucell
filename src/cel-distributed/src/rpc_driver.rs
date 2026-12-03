@@ -28,7 +28,7 @@ impl Driver {
   if self.until.swap(0,Ordering::SeqCst)!=0{let _idle=lock(&self.idle);self.changed.notify_one();}
  }
  pub fn receive(&self,shared:&Arc<Shared>,timeout:Duration)->Result<(),Error>{
-  self.poll_until(shared,timeout,||shared.incoming.pending())
+  self.poll_until(shared,timeout,||shared.incoming[0].pending())
  }
  pub fn poll_until(&self,shared:&Arc<Shared>,timeout:Duration,ready:impl Fn()->bool)->Result<(),Error>{
   self.drive(shared,timeout,ready,false).map(|_|())

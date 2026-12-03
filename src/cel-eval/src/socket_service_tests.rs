@@ -3,6 +3,71 @@ use std::{io::{Read,Write},net::TcpListener,time::{Duration,Instant}};
 fn config()->resident::Config{let mut config=resident::Config::default();config.runtime.io=Some(cel_nested_vm::std_io::Config::default());config}
 fn value(session:&mut resident::Session,source:&str)->celc_mir::sum_layout::Value{let result=session.request(source).unwrap();assert_eq!(result.outcome.error,None);result.outcome.reply.unwrap()}
 #[test]
+fn packet4_permission_is_checked_after_inline_lowering(){
+ for callee in ["std::net::tcp_read_frames","std_node_message:recv_batch"]{
+  let source=format!(r#"import std.node_message;
+  actor Reader{{Run(socket:u64)->Result<Option<Vec<Binary>>,String>{{return {callee}(socket,1024,8);}}}}"#);
+  let runtime=Runtime{actor:Some(ActorEntry{actor:"Reader".into(),handler:"Run".into(),arguments:vec!["1".into()]}),check_only:true,..Default::default()};
+  let Err(errors)=evaluate_with_runtime(&source,Mode::Program,Options::default(),runtime.clone())else{panic!("{callee} must require I/O permission")};
+  assert_eq!(errors[0].code,"E_IO_DISABLED");
+  let allowed=evaluate_with_runtime(&source,Mode::Program,Options::default(),Runtime{io:Some(Default::default()),..runtime}).unwrap();
+  assert!(allowed.checked_only);
+ }
+}
+#[test]
+fn ordinary_actor_output_limit_rejects_print_before_the_next_effect(){
+ let root=std::env::temp_dir().join(format!("cel-actor-output-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+ std::fs::create_dir(&root).unwrap();
+ let file=root.join("side-effect.txt");
+ std::fs::write(&file,"").unwrap();
+ let source=r#"actor Worker{on Log()->Result<u64,String>{print("123456");return std::fs::append_text("side-effect.txt","x");}}
+ fn main()->Result<u64,String>{worker=spawn(Worker);a=call(worker,Worker::Log())?;b=call(worker,Worker::Log())?;return Ok(a+b);}"#;
+ let io=cel_nested_vm::std_io::Config{root:root.clone(),..Default::default()};
+ let result=evaluate_with_runtime(source,Mode::Program,Options{max_output_bytes:8,..Default::default()},Runtime{io:Some(io),..Default::default()}).unwrap();
+ let effects=std::fs::read(&file).unwrap();
+ std::fs::remove_file(file).unwrap();
+ std::fs::remove_dir(root).unwrap();
+ assert_eq!(result.outcome.error,Some(cel_nested_vm::eval::Error::OutputExceeded));
+ assert_eq!(result.outcome.output,b"123456");
+ assert_eq!(effects,b"x");
+}
+#[test]
+fn direct_message_batches_run_through_the_cer_socket_driver(){
+ use celc_mir::sum_layout::Value;
+ let source=r#"import std.node_message;
+ actor Node {
+  Run(address:String)->Result<u64,String>{
+   socket=std::net::tcp_connect(address)?;
+   frames:Vec<Binary>=vec_new();
+   vec_push(frames,<<1,2,3>>);
+   vec_push(frames,<<>>);
+   written=std_node_message:send_batch_timeout(socket,frames,1000)?;
+   received:u64=0;
+   while true {
+    case std_node_message:recv_batch_timeout(socket,128,8,1000)? of
+     Some(batch) -> begin received+=len(batch); end;
+     None -> begin break; end
+    end
+   }
+   std::net::tcp_close(socket)?;
+   return Ok(written+received);
+  }
+ }"#;
+ let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+ let address=listener.local_addr().unwrap();
+ let peer=std::thread::spawn(move||{
+  let(mut socket,_)=listener.accept().unwrap();
+  socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let mut wire=[0;11];socket.read_exact(&mut wire).unwrap();
+  assert_eq!(&wire,b"\0\0\0\x03\x01\x02\x03\0\0\0\0");
+  socket.write_all(&wire).unwrap();
+  socket.shutdown(std::net::Shutdown::Write).unwrap();
+ });
+ let mut session=resident::Plan::compile(source,"Node",config()).unwrap().start().unwrap();
+ assert_eq!(value(&mut session,&format!("Run(\"{address}\")")),Value::Ok(Box::new(Value::U64(5))));
+ peer.join().unwrap();
+}
+#[test]
 fn cer_service_socket_handles_are_vm_scoped_and_actor_stop_closes_owned_listener(){
  use celc_mir::sum_layout::Value;
  let source=r#"actor SocketOwner{async on Open()->u64{case await std::net::tcp_listen("127.0.0.1:0") of Ok(socket) -> begin return socket; end; Err(error) -> begin return 0; end end}}

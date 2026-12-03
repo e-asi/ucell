@@ -13,7 +13,8 @@ pub(super) fn poll(work:&mut Work,remote:Option<&rpc::Handle>,reference:Referenc
  if pending.is_none(){
   let handle=match remote{Some(handle)=>handle,None=>return Some(Err(invalid("remote node is disabled")))};
   let duration=match timeout(options){Ok(value)=>value,Err(fault)=>return Some(Err(fault))};
-  match handle.request_continuation(binding,reference,handler,payload.take().unwrap(),duration){Ok(value)=>*pending=Some(value),Err(error)=>return Some(Err(invalid(error.to_string())))}
+  let limit=plan.contract().fixed_reply_limit(handler).unwrap_or(rpc::MAX_BODY);
+  match handle.request_continuation_with_reply_limit(binding,reference,handler,payload.take().unwrap(),duration,limit){Ok(value)=>*pending=Some(value),Err(error)=>return Some(Err(invalid(error.to_string())))}
  }
  let reply=match pending.as_mut().unwrap().poll(){
   Ok(None)=>return None,Ok(Some(completion))=>completion.into_result(),Err(error)=>Err(error),

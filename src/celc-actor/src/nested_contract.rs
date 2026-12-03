@@ -555,6 +555,17 @@ impl ActorTypeContract{
   }
   Ok((envelope.handler_id,envelope.request_id,args))
  }
+ /// Exact upper bound for successful fixed-width replies and status errors.
+ pub fn fixed_reply_limit(&self,handler_id:u32)->Option<usize>{
+  let value=match &self.handler(handler_id).ok()?.output{
+   None=>WireValue::Null,
+   Some(ValueShape::Bool)=>WireValue::Bool(false),
+   Some(ValueShape::I64)=>WireValue::I64(0),
+   Some(ValueShape::U64)=>WireValue::U64(0),
+   _=>return None,
+  };
+  cel_wire::response::fixed_reply_size(&value)
+ }
  /// Serialize a response using the SAME recursive type contract as
  /// the request, preserving the 128-bit correlation ID. Non-success
  /// frames carry no payload; the wire response codec enforces this.

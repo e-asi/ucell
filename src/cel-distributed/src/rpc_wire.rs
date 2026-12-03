@@ -3,6 +3,7 @@ use super::*;
 const MAGIC:&[u8;8]=b"CELACT06";
 pub(super) const CONTROL_TYPE:u128=u128::MAX;
 pub(super) const MAX_BODY:usize=512*1024;
+pub(super) const MAX_REJECTION:usize=256;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Kind{Lookup=1,Found=2,Call=3,Reply=4,Error=5,Ping=6,Pong=7,Credit=8,Watch=9,Watched=10,Unwatch=11,Down=12,Link=13,Linked=14,Unlink=15,LinkExit=16,Spawn=17,Spawned=18,Stop=19,Stopped=20,GroupJoin=21,GroupLeave=22,GroupQuery=23,GroupChanged=24,GroupMembers=25,Release=26,Released=27,CallContinuation=28}
 impl Kind{pub fn monitor(self)->bool{matches!(self,Self::Watch|Self::Watched|Self::Unwatch|Self::Down|Self::Link|Self::Linked|Self::Unlink|Self::LinkExit)}}
@@ -22,7 +23,7 @@ pub(super) fn valid(packet:&Packet)->Result<(),Error>{
   let valid=match packet.kind{
    Kind::Release=>valid_name(&packet.name)&&packet.ttl>0&&packet.ttl<=60_000&&crate::release::Command::decode(&packet.body).is_ok(),
    Kind::Released=>packet.name.is_empty()&&packet.ttl==0&&crate::release::Reply::decode(&packet.body).is_ok(),
-   Kind::Error=>packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=256&&std::str::from_utf8(&packet.body).is_ok(),_=>false,
+   Kind::Error=>packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=MAX_REJECTION&&std::str::from_utf8(&packet.body).is_ok(),_=>false,
   };return if common&&valid{Ok(())}else{Err(Error::Protocol)};
  }
  if packet.kind.monitor(){
@@ -47,7 +48,7 @@ pub(super) fn valid(packet:&Packet)->Result<(),Error>{
   Kind::GroupJoin|Kind::GroupLeave if packet.handler==0&&packet.route.slot>0&&valid_name(&packet.name)&&packet.body.is_empty()&&packet.ttl>0&&packet.ttl<=60_000=>{},
   Kind::GroupQuery if packet.handler==0&&packet.route.slot==0&&valid_name(&packet.name)&&packet.body.is_empty()&&packet.ttl>0&&packet.ttl<=60_000=>{},
   Kind::GroupMembers if packet.handler==0&&packet.route.slot==0&&packet.name.is_empty()&&packet.body.len()<=2050&&packet.ttl==0=>{},
-  Kind::Error if packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=256&&std::str::from_utf8(&packet.body).is_ok()=>{},
+  Kind::Error if packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=MAX_REJECTION&&std::str::from_utf8(&packet.body).is_ok()=>{},
   _=>return Err(Error::Protocol),
  }Ok(())
 }

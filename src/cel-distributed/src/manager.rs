@@ -216,6 +216,7 @@ impl PeerLease{
  pub(crate) fn send_batch_reusing(&self,messages:Vec<Message>,receipt:&mut crate::transport::receipt::Receipt)->std::result::Result<Vec<SendReceipt>,crate::transport::BatchFailure>{self.connection.send_batch_reusing(messages,receipt)}
  pub fn send_batch(&self,messages:&[&Message])->std::result::Result<Vec<SendReceipt>,crate::transport::BatchFailure>{self.connection.send_batch(messages)}
  pub fn is_open(&self)->bool{self.connection.is_open()}
+ pub(crate) fn open_flag(&self)->Arc<std::sync::atomic::AtomicBool>{self.connection.open_flag()}
  pub fn send(&self,message:&Message)->Result<SendReceipt,TransportError>{self.connection.send(message)}
  pub fn receive(&self)->Result<Message,TransportError>{self.connection.receive()}
  pub fn close(&self)->Result<bool,TransportError>{self.connection.close()}

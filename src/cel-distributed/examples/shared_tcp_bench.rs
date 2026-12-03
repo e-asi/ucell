@@ -390,13 +390,21 @@ fn main() {
     let warmup = Duration::from_millis(support::option("--warmup-ms", 300));
     let language = argument("--language", "rust");
     let selected_peers = support::option("--peers", 0) as usize;
+    let selected_window = support::option("--window", 0) as usize;
+    let mac_modes: &[bool] = match argument("--hmac", "both").as_str() {
+        "both" => &[false, true],
+        "0" => &[false],
+        "1" => &[true],
+        _ => panic!("--hmac must be 0, 1, or both"),
+    };
     for trial in 1..=support::option("--trials", 3) {
         let trial = trial + support::option("--trial-base", 0);
-        for mac in [false, true] {
-            for (peers, window) in [(1, 16), (4, 8), (16, 8)] {
+        for &mac in mac_modes {
+            for (peers, default_window) in [(1, 16), (4, 8), (16, 8)] {
                 if selected_peers > 0 && peers != selected_peers {
                     continue;
                 }
+                let window = if selected_window == 0 { default_window } else { selected_window };
                 run(&language, peers, window, mac, trial, duration, warmup);
             }
         }

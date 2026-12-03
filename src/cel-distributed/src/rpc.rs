@@ -55,12 +55,12 @@ pub enum Answer{Found(Binding),Reply(Vec<u8>),Stopped(bool),GroupChanged(bool),M
 pub struct Completion{result:Result<Answer,Error>,_bytes:Bytes,_credit:Option<CreditCustody>,ready_at:crate::perf::Marker}
 impl Completion{pub fn into_result(self)->Result<Answer,Error>{self.result}}
 pub type CompletionWaker=Arc<dyn Fn()+Send+Sync>;
-struct Waiting{peer:NodeName,session:u64,packet:Packet,at:Instant,alive:Arc<completion::Cell<Completion>>,sender:completion::Sender<Completion>,bytes:Bytes,wake:Option<CompletionWaker>,active:QueueSlot}
+struct Waiting{peer:NodeName,session:u64,packet:Packet,at:Instant,alive:Arc<completion::Cell<Completion>>,sender:completion::Sender<Completion>,bytes:Bytes,reply_limit:usize,wake:Option<CompletionWaker>,active:QueueSlot}
 struct QueueSlot{used:Arc<AtomicUsize>}
 impl Drop for QueueSlot{fn drop(&mut self){self.used.fetch_sub(1,Ordering::AcqRel);}}
 struct Write{session:u64,reference:Option<Reference>,message:Message,alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>,_bytes:Bytes,_slot:Option<QueueSlot>,_order:QueueSlot,_credit:Option<ReceiveCredit>,queued_at:crate::perf::Marker}
-struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>}
-struct Peer{state:Mutex<PeerState>,changed:Condvar,sender:SyncSender<Write>,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize}
+struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>,writer_parked:bool}
+struct Peer{state:Mutex<PeerState>,changed:Condvar,sender:SyncSender<Write>,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize,ingress:usize}
 struct Export{binding:Binding,handlers:BTreeSet<u32>,owner:Option<u64>,wake:Option<CompletionWaker>}
 pub struct ExportSpec{pub name:String,pub actor_type:u128,pub version:u32,pub directory:[u8;32],pub handlers:BTreeSet<u32>}
 struct EventLog{queue:VecDeque<NodeEvent>,dropped:u64}
@@ -70,7 +70,7 @@ impl EventLog{
 /// Diagnostic journal; overflow is explicit. Correctness uses fenced state,
 /// not this bounded journal, and Actor monitor delivery is a separate API.
 pub struct EventBatch{pub events:Vec<NodeEvent>,pub dropped:u64}
-struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:Mutex<HashMap<Reference,Waiting>>,exports:Mutex<BTreeMap<String,Export>>,incoming:inbox::Sender<Incoming>,closed:AtomicBool,
+struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:Mutex<HashMap<Reference,Waiting>>,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
  request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
@@ -136,14 +136,18 @@ if failed{health::close_peer(&shared,&self.peer,self.session,DownReason::Protoco
 #[derive(Clone,Debug)]
 pub enum IncomingKind{Call,Spawn{entry:String,release:[u8;32],initializer:Option<u32>},Stop,Release{scope:String,command:crate::release::Command}}
 pub struct SpawnCall{pub entry:String,pub release:[u8;32],pub actor:u128,pub version:u32,pub directory:[u8;32],pub initializer:Option<(u32,Vec<u8>)>}
-pub struct Incoming{pub operation:IncomingKind,pub peer:NodeName,pub connection_id:u64,pub reference:Reference,pub binding:Binding,pub handler:u32,pub payload:Vec<u8>,pub deadline:Instant,shared:Arc<Shared>,packet:Packet,_bytes:Bytes,_credit:ReceiveCredit,queued_at:crate::perf::Marker}
+pub struct Incoming{pub operation:IncomingKind,pub peer:NodeName,pub connection_id:u64,pub reference:Reference,pub binding:Binding,pub handler:u32,pub payload:Vec<u8>,pub deadline:Instant,shared:Arc<Shared>,session_live:Arc<AtomicBool>,packet:Packet,_bytes:Bytes,_credit:ReceiveCredit,queued_at:crate::perf::Marker}
 impl Incoming{
  /// Recheck after business-queue handoff; an export may have changed schema
  /// since this packet was admitted by the receive thread.
  pub fn export_current(&self)->bool{
   lock(&self.shared.exports).values().any(|export|export.binding==self.binding)
  }
- pub fn session_open(&self)->bool{Handle{shared:Arc::clone(&self.shared),wake:None}.binding_session_open(&self.peer,self.connection_id)}
+ /// A replacement can only be installed after this exact lease has closed.
+ pub fn session_open(&self)->bool{
+  !self.shared.closed.load(Ordering::Acquire)&&self.session_live.load(Ordering::Acquire)
+   &&self.connection_id==self._credit._custody.session&&self.peer==self._credit._custody.peer
+ }
  #[expect(clippy::result_large_err)] // Return incoming custody on rejection without boxing the retry path.
  pub fn spawned(self,address:RemoteActor)->Result<WriteReceipt,(Error,Self)>{
   if !matches!(self.operation,IncomingKind::Spawn{..})||address.owner!=self.shared.local.id||address.owner_epoch!=self.shared.local.incarnation||address.slot==0{return Err((Error::Protocol,self));}
@@ -153,7 +157,7 @@ impl Incoming{
  pub fn stopped(self,stopped:bool)->Result<WriteReceipt,(Error,Self)>{if !matches!(self.operation,IncomingKind::Stop){return Err((Error::Protocol,self));}let route=self.packet.route;self.control_reply(Kind::Stopped,route,vec![u8::from(stopped)])}
  #[expect(clippy::result_large_err)] // Return incoming custody on queue pressure for retry.
  pub fn reject(self,reason:&str)->Result<WriteReceipt,(Error,Self)>{
-  if reason.len()>256{return Err((Error::Limit,self));}let route=self.packet.route;self.control_reply(Kind::Error,route,reason.as_bytes().to_vec())
+  if reason.len()>wire::MAX_REJECTION{return Err((Error::Limit,self));}let route=self.packet.route;self.control_reply(Kind::Error,route,reason.as_bytes().to_vec())
  }
  #[expect(clippy::result_large_err)] // Return incoming custody on queue pressure for retry.
  fn control_reply(self,kind:Kind,route:RemoteActor,body:Vec<u8>)->Result<WriteReceipt,(Error,Self)>{
@@ -173,7 +177,21 @@ impl Incoming{
 }
 pub struct WriteReceipt{receiver:completion::Receiver<Result<(),Error>>}
 impl WriteReceipt{pub fn wait(mut self,timeout:Duration)->Result<(),Error>{self.receiver.recv_timeout(timeout).map_err(|_|Error::DeliveryUnknown)?}}
-pub struct Endpoint{handle:Handle,incoming:inbox::Receiver<Incoming>,threads:Vec<JoinHandle<()>>}
+struct EndpointCore{handle:Handle,threads:Vec<JoinHandle<()>>}
+impl EndpointCore{
+ fn shutdown(&mut self){self.handle.close();for thread in self.threads.drain(..){if thread.thread().id()!=thread::current().id(){let _=thread.join();}}}
+}
+impl Drop for EndpointCore{fn drop(&mut self){self.shutdown();}}
+pub struct Endpoint{core:EndpointCore,incoming:ReceiveShard}
+/// Single consumer for a stable subset of peers. Connections retain their
+/// shard across reconnect; independent shards can be served concurrently.
+pub struct ReceiveShard{handle:Handle,incoming:inbox::Receiver<Incoming>}
+/// Lifetime owner for an endpoint with independently driven receivers.
+pub struct ShardedEndpoint(EndpointCore);
+impl ShardedEndpoint{
+ pub fn handle(&self)->Handle{self.0.handle.clone()}
+ pub fn shutdown(&mut self){self.0.shutdown();}
+}
 impl Endpoint{
  pub fn start(local:NodeIdentity,leases:Vec<PeerLease>)->Result<Self,Error>{Self::start_exported(local,leases,vec![])}
  pub fn start_exported(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>)->Result<Self,Error>{Self::start_configured(local,leases,exports,LivenessConfig::default())}
@@ -182,12 +200,23 @@ impl Endpoint{
  }
  pub fn start_flow(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig)->Result<Self,Error>{
   if leases.is_empty(){return Err(Error::Limit);}
-  Self::start_endpoint(local,leases,exports,liveness,credit,batch)
+  Self::start_single_inbox(local,leases,exports,liveness,credit,batch)
+ }
+ /// Split ingress along the existing reactor assignments. Each shard
+ /// preserves FIFO per peer, with the original endpoint-wide byte budget.
+ pub fn start_flow_sharded(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig)->Result<(ShardedEndpoint,Vec<ReceiveShard>),Error>{
+  if leases.is_empty(){return Err(Error::Limit);}
+  let (core,receivers)=Self::start_endpoint(local,leases,exports,liveness,credit,batch,true)?;
+  Ok((ShardedEndpoint(core),receivers))
  }
  pub(crate) fn start_idle(local:NodeIdentity,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig)->Result<Self,Error>{
-  Self::start_endpoint(local,Vec::new(),Vec::new(),liveness,credit,batch)
+  Self::start_single_inbox(local,Vec::new(),Vec::new(),liveness,credit,batch)
  }
- fn start_endpoint(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig)->Result<Self,Error>{
+ fn start_single_inbox(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig)->Result<Self,Error>{
+  let (core,mut receivers)=Self::start_endpoint(local,leases,exports,liveness,credit,batch,false)?;
+  Ok(Self{core,incoming:receivers.pop().expect("single inbox")})
+ }
+ fn start_endpoint(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,sharded:bool)->Result<(EndpointCore,Vec<ReceiveShard>),Error>{
   liveness.validate().and_then(|_|credit.validate()).and_then(|_|batch.validate()).map_err(|_|Error::Limit)?;
   local.validate().map_err(|_|Error::Protocol)?;if leases.len()>16{return Err(Error::Limit);}
   // Stable peer shards preserve per-connection order; share the original
@@ -197,20 +226,26 @@ impl Endpoint{
   let first_handle=first.handle();let mut reactors=vec![first];
   for _ in 1..owners{reactors.push(crate::transport::reactor::Reactor::new_shared(&first_handle).map_err(|_|Error::Thread)?);}
   let reactor_handles=reactors.iter().map(|reactor|reactor.handle()).collect::<Vec<_>>();
-  let (incoming,receiver)=inbox::channel(incoming_capacity(&credit,leases.len()));let mut peers=BTreeMap::new();let mut workers=vec![];let mut journal=EventLog{queue:VecDeque::new(),dropped:0};
+  let shard_count=if sharded{owners}else{1};
+  let (incoming,receivers):(Vec<_>,Vec<_>)=(0..shard_count).map(|index|{
+   let peers=leases.len()/shard_count+usize::from(index<leases.len()%shard_count);
+   inbox::channel(incoming_capacity(&credit,peers))
+  }).unzip();
+  let mut peers=BTreeMap::new();let mut workers=vec![];let mut journal=EventLog{queue:VecDeque::new(),dropped:0};
   for (index,lease) in leases.into_iter().enumerate(){
    validate_lease(&local,&liveness,&lease)?;let name=lease.info().peer.name.clone();if peers.contains_key(&name){return Err(Error::Protocol);}
    lease.enable_actor_stream().map_err(|_|Error::Protocol)?;
    let reactor=index%owners;lease.adopt_reactor(&reactor_handles[reactor]).map_err(|_|Error::Protocol)?;
    journal.push(up_event(&lease));let (sender,writer)=mpsc::sync_channel(CAPACITY+64);let (controls,control_reader)=mpsc::sync_channel(8);
-   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None}),changed:Condvar::new(),sender,controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor});
+   let ingress=if sharded{reactor}else{0};
+   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None,writer_parked:false}),changed:Condvar::new(),sender,controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor,ingress});
    workers.push((name,writer,control_reader));
   }
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
   let shared=Arc::new(Shared{local,peers,waiting:Mutex::new(HashMap::new()),exports:Mutex::new(BTreeMap::new()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
    request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
-  let mut endpoint=Self{handle:Handle{shared:Arc::clone(&shared),wake:None},incoming:receiver,threads:vec![]};
+  let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
   for (index,driver) in shared.drivers.iter().enumerate(){
    let state=Arc::clone(&shared);let driver=Arc::clone(driver);
@@ -219,10 +254,25 @@ impl Endpoint{
   for(name,writer,controls) in workers{
    let state=Arc::clone(&shared);let peer=name.clone();
    endpoint.threads.push(thread::Builder::new().name("cel-rpc-write".into()).spawn(move||io::writer_loop(state,peer,writer,controls)).map_err(|_|Error::Thread)?);
-  }Ok(endpoint)
+  }
+  let receivers=receivers.into_iter().map(|incoming|ReceiveShard{handle:endpoint.handle.clone(),incoming}).collect();
+  Ok((endpoint,receivers))
  }
- pub fn handle(&self)->Handle{self.handle.clone()}
- pub fn try_receive(&self)->Result<Option<Incoming>,Error>{loop{match self.incoming.try_recv(){Ok(value) if self.handle.binding_session_open(&value.peer,value.connection_id)=>{value.queued_at.record(crate::perf::Stage::BusinessQueue);return Ok(Some(value));},Ok(_)=>continue,Err(TryRecvError::Empty)=>return Ok(None),Err(_)=>return Err(Error::Closed)}}}
+ pub fn handle(&self)->Handle{self.core.handle.clone()}
+ pub fn try_receive(&self)->Result<Option<Incoming>,Error>{self.incoming.try_receive()}
+ pub fn receive_timeout(&self,timeout:Duration)->Result<Option<Incoming>,Error>{self.incoming.receive_timeout(timeout)}
+ /// Replace the buffer with up to `limit` ready requests, waiting for the first only.
+ pub fn receive_batch_timeout(&self,timeout:Duration,output:&mut Vec<Incoming>,limit:usize)->Result<usize,Error>{
+  self.incoming.receive_batch_timeout(timeout,output,limit)
+ }
+ pub fn shutdown(&mut self){self.core.shutdown();}
+}
+impl ReceiveShard{
+ fn accept_incoming(&self,value:&Incoming)->bool{
+  if !value.session_open(){return false;}
+  value.queued_at.record(crate::perf::Stage::BusinessQueue);true
+ }
+ pub fn try_receive(&self)->Result<Option<Incoming>,Error>{loop{match self.incoming.try_recv(){Ok(value) if self.accept_incoming(&value)=>return Ok(Some(value)),Ok(_)=>continue,Err(TryRecvError::Empty)=>return Ok(None),Err(_)=>return Err(Error::Closed)}}}
  pub fn receive_timeout(&self,timeout:Duration)->Result<Option<Incoming>,Error>{
   if timeout>Duration::from_secs(60){return Err(Error::Limit);}let deadline=Instant::now()+timeout;
   let shared=&self.handle.shared;
@@ -235,11 +285,35 @@ impl Endpoint{
     shared.drivers[0].receive(shared,remaining)?;
    }
   }
-  loop{match self.incoming.recv_timeout(deadline.saturating_duration_since(Instant::now())){Ok(value) if self.handle.binding_session_open(&value.peer,value.connection_id)=>{value.queued_at.record(crate::perf::Stage::BusinessQueue);return Ok(Some(value));},Ok(_)=>continue,Err(mpsc::RecvTimeoutError::Timeout)=>return Ok(None),Err(_)=>return Err(Error::Closed)}}
+  loop{match self.incoming.recv_deadline(deadline){Ok(value) if self.accept_incoming(&value)=>return Ok(Some(value)),Ok(_)=>continue,Err(mpsc::RecvTimeoutError::Timeout)=>return Ok(None),Err(_)=>return Err(Error::Closed)}}
  }
- pub fn shutdown(&mut self){self.handle.close();for thread in self.threads.drain(..){if thread.thread().id()!=thread::current().id(){let _=thread.join();}}}
+ /// Replace the buffer with up to `limit` ready requests in FIFO order.
+ /// Waits for the first request only. Each returned request still owns its
+ /// receive credit until it is replied to or dropped.
+ /// Cooperative single-peer endpoints return one request at a time.
+ pub fn receive_batch_timeout(&self,timeout:Duration,output:&mut Vec<Incoming>,limit:usize)->Result<usize,Error>{
+  if timeout>Duration::from_secs(60)||!(1..=64).contains(&limit){return Err(Error::Limit);}
+  output.clear();
+  // Keep cooperative socket polling on the single-peer path.
+  if limit==1||self.handle.shared.drivers[0].eligible{
+   if let Some(value)=self.receive_timeout(timeout)?{output.push(value);}
+   return Ok(output.len());
+  }
+  let deadline=Instant::now()+timeout;
+  output.reserve(limit);
+  loop{
+   match self.incoming.recv_batch_deadline(deadline,output,limit){
+    Ok(())=>{
+     // Stale entries release credit here, outside the inbox lock.
+     output.retain(|value|self.accept_incoming(value));
+     if !output.is_empty(){return Ok(output.len());}
+    },
+    Err(mpsc::RecvTimeoutError::Timeout)=>return Ok(0),
+    Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(Error::Closed),
+   }
+  }
+ }
 }
-impl Drop for Endpoint{fn drop(&mut self){self.shutdown();}}
 impl Handle{
  pub fn observer(&self)->Observer{Observer{shared:Arc::downgrade(&self.shared),local:self.shared.local.clone()}}
  pub fn local(&self)->&NodeIdentity{&self.shared.local}
@@ -285,7 +359,6 @@ impl Handle{
  pub fn note_retry(&self,name:&NodeName,at:Option<Instant>,error:Option<&'static str>,attempted:bool){
   if let Some(peer)=self.shared.peers.get(name){let mut state=lock(&peer.state);state.retry_at=at;state.retry_error=error;if attempted{state.attempts=state.attempts.saturating_add(1);}}
  }
- fn binding_session_open(&self,name:&NodeName,id:u64)->bool{!self.is_closed()&&self.shared.peers.get(name).is_some_and(|peer|{let state=lock(&peer.state);state.health.down.is_none()&&state.lease.is_open()&&state.lease.connection_id()==id})}
  pub fn nodes(&self)->Vec<NodeName>{self.shared.peers.iter().filter_map(|(name,peer)|{let state=lock(&peer.state);(state.health.down.is_none()&&state.lease.is_open()).then(||name.clone())}).collect()}
  pub fn visible_nodes(&self)->Vec<NodeName>{self.shared.peers.iter().filter_map(|(name,peer)|{
   let state=lock(&peer.state);
@@ -308,7 +381,12 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
   self.submit(peer,lease.connection_id(),Packet{kind:Kind::Lookup,reference,actor,version,directory,handler:0,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:name.into(),body:vec![]},timeout)
  }
  pub fn request(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration)->Result<Pending,Error>{
-  self.submit(&binding.peer,binding.connection_id,Packet{kind:Kind::Call,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload},timeout)
+  self.request_with_reply_limit(binding,reference,handler,payload,timeout,MAX_BODY)
+ }
+ /// Reserve space for a bounded reply. An oversized reply fails this request
+ /// with `Error::Limit` before it can enter the completion buffer.
+ pub fn request_with_reply_limit(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
+  self.submit_with_reply_limit(&binding.peer,binding.connection_id,Packet{kind:Kind::Call,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload},timeout,reply_limit)
  }
  pub fn spawn_remote(&self,peer:&NodeName,call:SpawnCall,timeout:Duration)->Result<Pending,Error>{
   let target=self.shared.peers.get(peer).ok_or(Error::PeerMissing)?;let lease=Arc::clone(&lock(&target.state).lease);
@@ -319,16 +397,21 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
   self.submit(&binding.peer,binding.connection_id,Packet{kind:Kind::Stop,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:vec![]},timeout)
  }
  fn submit(&self,peer:&NodeName,session:u64,packet:Packet,timeout:Duration)->Result<Pending,Error>{
+  self.submit_with_reply_limit(peer,session,packet,timeout,MAX_BODY)
+ }
+ fn submit_with_reply_limit(&self,peer:&NodeName,session:u64,packet:Packet,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
   let began=crate::perf::Marker::new();
   if self.is_closed(){return Err(Error::Closed);}wire::valid(&packet)?;
-  let bytes=Bytes::reserve(&self.shared.request_bytes,if matches!(packet.kind,Kind::Call|Kind::CallContinuation){MAX_BODY}else if packet.kind==Kind::GroupQuery{64*1024}else{512})?;
+  if reply_limit>MAX_BODY{return Err(Error::Limit);}
+  let reserved=if matches!(packet.kind,Kind::Call|Kind::CallContinuation){reply_limit.max(wire::MAX_REJECTION)}else if packet.kind==Kind::GroupQuery{64*1024}else{512};
+  let bytes=Bytes::reserve(&self.shared.request_bytes,reserved)?;
   let reference=packet.reference;let at=Instant::now()+timeout;let(sender,receiver)=completion::channel();let alive=receiver.cell();let wake=self.callback();
   let active=Arc::clone(&self.shared.peers.get(peer).ok_or(if matches!(packet.kind,Kind::Call|Kind::CallContinuation|Kind::Stop){Error::StaleBinding}else{Error::PeerMissing})?.active);
   let mut metadata=packet.header();if packet.kind==Kind::Release{metadata.body=packet.body.clone();}
     {let mut waiting=lock(&self.shared.waiting);if waiting.len()>=CAPACITY{return Err(Error::Full);}
      let std::collections::hash_map::Entry::Vacant(entry)=waiting.entry(reference) else{return Err(Error::Full);};
    active.fetch_add(1,Ordering::AcqRel);
-     entry.insert(Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,wake,active:QueueSlot{used:active}});}
+     entry.insert(Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}});}
   if let Err(error)=enqueue(&self.shared,peer,session,&packet,Some(Arc::clone(&alive)),None){
    let mut waiting=lock(&self.shared.waiting);if waiting.get(&reference).is_some_and(|entry|Arc::ptr_eq(&entry.alive,&alive)){waiting.remove(&reference);}return Err(error);
   }
@@ -337,7 +420,7 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
  }
  pub fn close(&self){
   if self.shared.closed.swap(true,Ordering::AcqRel){return;}lock(&self.shared.exports).clear();
-  self.shared.incoming.close();
+  for inbox in &self.shared.incoming{inbox.close();}
   for reactor in &self.shared.reactors{reactor.wake();}
   for(name,peer) in &self.shared.peers{let id=lock(&peer.state).lease.connection_id();health::close_peer(&self.shared,name,id,DownReason::Shutdown);peer.changed.notify_all();}
  }
@@ -389,8 +472,13 @@ if state.lease.connection_id()!=session{return Err(Error::StaleBinding);}
  let batch_mode=state.batch_until.is_some_and(|until|Instant::now()<until);
  let job=if peer.writes.load(Ordering::Acquire)==1&&!batch_mode{match io::try_direct(shared,name,&mut state,job){Ok(done)=>{shared.direct.fetch_add(1,Ordering::Relaxed);drop(state);if let Some(done)=done{done.complete();}return Ok(());},Err(job)=>job}}else{job};
  let result=peer.sender.try_send(job);
- if result.is_ok(){shared.queued.fetch_add(1,Ordering::Relaxed);}
- peer.changed.notify_all();drop(state);
+ if result.is_ok(){
+  shared.queued.fetch_add(1,Ordering::Relaxed);
+  // The producer checks this same queue under the peer lock before
+  // parking. One notification covers all submissions before it wakes.
+  if state.writer_parked{state.writer_parked=false;peer.changed.notify_one();}
+ }
+ drop(state);
  // Dropping a rejected reply releases custody and may lock peer.state.
  result.map_err(|error|{let(error,mut job)=match error{TrySendError::Full(job)=>(Error::Full,job),TrySendError::Disconnected(job)=>(Error::Closed,job)};*payload=std::mem::take(&mut job.message.payload);error})
 }
@@ -410,6 +498,6 @@ fn fail_peer(shared:&Shared,name:&NodeName,session:u64,error:Error){
  for waiting in pending{finish(waiting,Err(error),None);}
 }
 fn expire(shared:&Shared,name:&NodeName){
- let expired={let mut waiting=lock(&shared.waiting);let ids=waiting.iter().filter(|(_,v)|&v.peer==name&&Instant::now()>=v.at).map(|(id,_)|*id).collect::<Vec<_>>();ids.into_iter().filter_map(|id|waiting.remove(&id)).collect::<Vec<_>>()};
+ let expired={let mut waiting=lock(&shared.waiting);let now=Instant::now();let ids=waiting.iter().filter(|(_,v)|&v.peer==name&&now>=v.at).map(|(id,_)|*id).collect::<Vec<_>>();ids.into_iter().filter_map(|id|waiting.remove(&id)).collect::<Vec<_>>()};
  for waiting in expired{finish(waiting,Err(Error::Timeout),None);}
 }

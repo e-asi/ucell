@@ -19,7 +19,7 @@ use std::fmt;
 use std::io;
 use std::net::{Shutdown,TcpStream};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-use std::sync::{Mutex,TryLockError};
+use std::sync::{Arc,Mutex,TryLockError};
 use std::time::{Duration,Instant};
 use crate::cookie::Cookie;
 use crate::node::{NodeIdentity,NodeVisibility};
@@ -211,7 +211,7 @@ struct Counters{
 pub struct PeerConnection{
  info:SessionInfo,options:PeerOptions,send_limits:TransportLimits,
  control:TcpStream,send:Mutex<Channel>,receive:Mutex<Channel>,
- open:AtomicBool,counters:Counters,
+ open:Arc<AtomicBool>,counters:Counters,
  credit_stream:AtomicBool,
  actor_stream:AtomicBool,
  reactor:Mutex<Option<reactor::Relay>>,
@@ -278,7 +278,7 @@ impl PeerConnection{
   Ok(Self{
    send_limits:options.limits.intersect(info.peer_limits),info,options,control:stream,authenticated,
    send:Mutex::new(Channel{stream:send,frames:0,bytes:0}),
-   receive:Mutex::new(Channel{stream:receive,frames:0,bytes:0}),open:AtomicBool::new(true),credit_stream:AtomicBool::new(false),actor_stream:AtomicBool::new(false),reactor:Mutex::new(None),
+   receive:Mutex::new(Channel{stream:receive,frames:0,bytes:0}),open:Arc::new(AtomicBool::new(true)),credit_stream:AtomicBool::new(false),actor_stream:AtomicBool::new(false),reactor:Mutex::new(None),
    counters:Counters{sent_frames:AtomicU64::new(0),sent_bytes:AtomicU64::new(0),
     received_frames:AtomicU64::new(0),received_bytes:AtomicU64::new(0)},
   })
@@ -305,6 +305,7 @@ impl PeerConnection{
  /// True when this session proved a shared cookie. Never implies encryption.
  pub fn is_authenticated(&self)->bool{self.authenticated}
  pub fn is_open(&self)->bool{self.open.load(Ordering::Acquire)}
+ pub(crate) fn open_flag(&self)->Arc<AtomicBool>{Arc::clone(&self.open)}
  pub fn stats(&self)->TransportStats{TransportStats{
   sent_frames:self.counters.sent_frames.load(Ordering::Acquire),
   sent_bytes:self.counters.sent_bytes.load(Ordering::Acquire),

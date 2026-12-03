@@ -60,11 +60,11 @@ cel run examples/local-actors/io.cer --allow-io --check --json
 
 默认最多 64 个实例（包含入口 Actor），可设置为 1–128；默认每个源 spawn 实例 mailbox 为 64，可设置 1–4096。旧每个邮箱的 8 MiB 排队参数限制继续生效。Actor 引用全部离开作用域不会自动销毁实例，组 owner 负责其生命周期；重复 spawn 到达上限会给出错误。
 
-同组全部消息共享累计 fuel 与输出字节额度，发消息、创建新帧不重置配额；默认执行 deadline 30 秒也传给子消息。--max-depth 仍约束单个 Actor 的 async/helper 调用栈，Actor 间等待链由组容量和环检测约束。--memory-bytes 仍是各帧的逻辑内存额度，统计中的 peak 为各帧 peak 的最大值，尚不是整个组的同时占用总量，更不是 RSS 限制。
+普通本地 Actor 的每个 Handler 独立扣减默认 fuel，同一次调用中的 async/helper 继续累计使用该额度。默认执行 deadline 30 秒也传给子消息，宿主收集的输出仍受 --output-bytes 限制。CLI 显式传入 --fuel 时沿用组内共享预算。Rust 宿主也可通过 `Runtime::shared_actor_budget` 选择有限执行的共享预算，常驻宿主按请求或服务策略累计扣减。--max-depth 约束单个 Actor 的 async/helper 调用栈，Actor 间等待链由组容量和环检测约束。--memory-bytes 是各帧的逻辑内存额度，统计中的 peak 为各帧 peak 的最大值。
 
-根完成后，CLI 会继续处理已接受的消息和待交回复，直到组静止、失败或达到总预算，再关闭 Actor、等待、控制线程与 I/O。子 Actor 的运行时 Fault 会使本次命令失败，业务 Result::Err 仍是普通返回值。I/O 授权沿可达消息处理器和 async 调用图检查，不能把文件操作藏进子 Actor 绕过 --allow-io。
+根完成后，CLI 会继续处理已接受的消息和待交回复，直到组静止、失败或达到执行截止时间，再关闭 Actor、等待、控制线程与 I/O。子 Actor 的运行时 Fault 会使本次命令失败，业务 Result::Err 仍是普通返回值。I/O 授权沿可达消息处理器和 async 调用图检查。
 
-组内每次调用仍有自己的 CallReport；CLI 在回合完成/取消时收集报告，输出按报告收集顺序拼接，保持 Actor 内的打印顺序，不承诺不同 Actor 之间的全局打印时间顺序。执行统计汇总完成报告，fuel 使用组内实际累计量；跨 Actor 调用并不会把它们当作同一个函数栈。
+CLI 在有回复的回合完成或取消时收集报告，直投回合的统计先在 Actor 内累计，再在读取报告或关闭时归并。输出按收集顺序拼接，保持 Actor 内的打印顺序。普通本地运行只在实际输出时扣减组内输出额度，超限的 Handler 会在该次输出处停止。显式共享预算的宿主也可读取燃料账本的累计用量。
 
 ## 嵌入与生命周期
 

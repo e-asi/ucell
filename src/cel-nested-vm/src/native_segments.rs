@@ -67,7 +67,7 @@ unsafe extern "C" fn emit(context:*mut c_void,data:*const u8,length:u64)->u32{
   crate::owned_async::control(context.options)?;
   let length=usize::try_from(length).map_err(|_|Error::OutputExceeded)?;
   let used=context.output_used.checked_add(length).filter(|used|*used<=context.options.max_output_bytes).ok_or_else(||{if let Some(shared)=&context.options.shared{shared.fail(crate::Fault::OutputExceeded);}Error::OutputExceeded})?;
-  if let Some(shared)=&context.options.shared{shared.charge_output(length)?;}
+  context.options.charge_output(length)?;
   context.output.try_reserve_exact(length).map_err(|_|Error::MemoryExceeded)?;
   if length>0{context.output.extend_from_slice(std::slice::from_raw_parts(data,length));}
   *context.output_used=used;Ok(())
@@ -207,7 +207,7 @@ impl Registry{
   for program in programs.into_iter().filter(|p|unique.insert(key(p))){
    let mut helpers=BTreeMap::<String,Function>::new();
    for(name,plan)in program.functions(){
-    if plan.helpers().iter().any(|helper|celc_async_mir::owned::table_point_callee(&helper.name).is_some()){
+    if plan.helpers().iter().any(|helper|celc_async_mir::owned::table_point_callee(&helper.name).is_some()||celc_async_mir::owned::inline_packet4_callee(&helper.name).is_some()){
      return negotiate(CompileError::Capability("native checkpoints require a canonical external-await table plan".into()),0,entries);
     }
     for helper in plan.helpers(){if let Some(old)=helpers.insert(helper.name.clone(),helper.clone()){if old!=*helper{return Err("conflicting native helper definitions".into());}}}

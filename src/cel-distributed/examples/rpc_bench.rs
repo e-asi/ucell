@@ -73,6 +73,7 @@ fn phase(
     size: usize,
     window: usize,
     duration: Duration,
+    reply_limit: usize,
 ) -> Sample {
     let until = Instant::now() + duration;
     let mut pending = Vec::<(Instant, u64, Pending)>::new();
@@ -86,7 +87,7 @@ fn phase(
             let mut payload = vec![0x5a; size];
             payload[..8].copy_from_slice(&serial.to_le_bytes());
             let began = Instant::now();
-            match handle.request(binding, reference, 1, payload, DEADLINE) {
+            match handle.request_with_reply_limit(binding, reference, 1, payload, DEADLINE, reply_limit) {
                 Ok(request) => {
                     pending.push((began, serial, request));
                     progress = true;
@@ -142,7 +143,36 @@ struct Case {
     batch: usize,
     peers: usize,
 }
-fn run(case: Case, trial: u64, duration: Duration, warmup: Duration) {
+#[derive(Clone, Copy)]
+struct ServerOptions {
+    receive_batch: usize,
+    sharded: bool,
+    bounded_reply: bool,
+}
+fn echo(stop: &AtomicBool, receive_batch: usize, mut receive: impl FnMut(&mut Vec<rpc::Incoming>)) {
+    let mut incoming_batch = Vec::with_capacity(receive_batch);
+    while !stop.load(Ordering::Acquire) {
+        receive(&mut incoming_batch);
+        for mut incoming in incoming_batch.drain(..) {
+            let mut payload = std::mem::take(&mut incoming.payload);
+            loop {
+                match incoming.reply(payload) {
+                    Ok(receipt) => {
+                        drop(receipt);
+                        break;
+                    }
+                    Err((rpc::Error::Full, retained, bytes)) => {
+                        incoming = retained;
+                        payload = bytes;
+                        thread::yield_now();
+                    }
+                    Err((error, _, _)) => panic!("echo reply: {error}"),
+                }
+            }
+        }
+    }
+}
+fn run(case: Case, trial: u64, duration: Duration, warmup: Duration, mode: ServerOptions) {
     let b = identity("server@localhost", 250);
     let mut clients = vec![];
     let mut accepted = vec![];
@@ -166,48 +196,42 @@ fn run(case: Case, trial: u64, duration: Duration, warmup: Duration) {
             .unwrap(),
         );
     }
-    let server = Endpoint::start_flow(
-        b.clone(),
-        accepted,
-        vec![rpc::ExportSpec {
+    let exports = vec![rpc::ExportSpec {
             name: "echo".into(),
             actor_type: 42,
             version: 1,
             directory: [7; 32],
             handlers: BTreeSet::from([1]),
-        }],
-        LivenessConfig::default(),
-        CreditConfig::default(),
-        config,
-    )
-    .unwrap();
-    let server_handle = server.handle();
+    }];
     let done = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&done);
-    let server_thread = thread::spawn(move || {
-        while !stop.load(Ordering::Acquire) {
-            let Some(mut incoming) = server.receive_timeout(Duration::from_millis(10)).unwrap()
-            else {
-                continue;
-            };
-            let mut payload = std::mem::take(&mut incoming.payload);
-            loop {
-                match incoming.reply(payload) {
-                    Ok(receipt) => {
-                        drop(receipt);
-                        break;
-                    }
-                    Err((rpc::Error::Full, retained, bytes)) => {
-                        incoming = retained;
-                        payload = bytes;
-                        thread::yield_now();
-                    }
-                    Err((error, _, _)) => panic!("echo reply: {error}"),
+    let receive_batch = mode.receive_batch;
+    let receive_timeout = Duration::from_millis(10);
+    let (server_handle, receive_shards, server_thread) = if mode.sharded {
+        let (server, shards) = Endpoint::start_flow_sharded(
+            b.clone(), accepted, exports, LivenessConfig::default(), CreditConfig::default(), config,
+        ).unwrap();
+        let shard_count = shards.len();
+        (server.handle(), shard_count, thread::spawn(move || {
+            thread::scope(|scope| {
+                for shard in shards {
+                    let stop = &stop;
+                    scope.spawn(move || echo(stop, receive_batch, |output| {
+                        shard.receive_batch_timeout(receive_timeout, output, receive_batch).unwrap();
+                    }));
                 }
-            }
-        }
-        server
-    });
+            });
+            drop(server);
+        }))
+    } else {
+        let server = Endpoint::start_flow(
+            b.clone(), accepted, exports, LivenessConfig::default(), CreditConfig::default(), config,
+        ).unwrap();
+        (server.handle(), 1, thread::spawn(move || echo(&stop, receive_batch, |output| {
+            server.receive_batch_timeout(receive_timeout, output, receive_batch).unwrap();
+        })))
+    };
+    let reply_limit = if mode.bounded_reply { case.size } else { rpc::MAX_BODY };
     let barrier = Arc::new(Barrier::new(case.peers + 1));
     let finish = Arc::new(Barrier::new(case.peers + 1));
     let workers = clients
@@ -228,10 +252,10 @@ fn run(case: Case, trial: u64, duration: Duration, warmup: Duration) {
                     Answer::Found(binding) => binding,
                     other => panic!("lookup: {other:?}"),
                 };
-                phase(&handle, &binding, case.size, case.window, warmup);
+                phase(&handle, &binding, case.size, case.window, warmup, reply_limit);
                 ready.wait();
                 let before = handle.reactor_stats();
-                let measured = phase(&handle, &binding, case.size, case.window, duration);
+                let measured = phase(&handle, &binding, case.size, case.window, duration, reply_limit);
                 let after = handle.reactor_stats();
                 finished.wait();
                 (
@@ -265,11 +289,11 @@ fn run(case: Case, trial: u64, duration: Duration, warmup: Duration) {
         reads += read;
     }
     done.store(true, Ordering::Release);
-    drop(server_thread.join().unwrap());
+    server_thread.join().unwrap();
     latency.sort_unstable();
     let rate = count as f64 / wall.as_secs_f64();
     let mib = rate * case.size as f64 * 2.0 / (1024.0 * 1024.0);
-    println!("{{\"kind\":\"rpc_echo\",\"case\":\"{}\",\"trial\":{},\"auth\":\"cookie-handshake-only\",\"payload_bytes\":{},\"window_per_peer\":{},\"batch\":{},\"peers\":{},\"server_reactors\":{},\"incoming_slots\":{},\"completed\":{},\"wall_seconds\":{:.6},\"rpc_per_second\":{:.3},\"payload_mib_per_second\":{:.3},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"latency_samples\":{},\"admission_full\":{},\"write_calls_per_rpc\":{:.6},\"read_calls_per_rpc\":{:.6},\"cpu_seconds\":{},\"cpu_cores\":{},\"cpu_cycles_per_rpc\":{},\"rss_bytes\":{}}}",
+    println!("{{\"kind\":\"rpc_echo\",\"case\":\"{}\",\"trial\":{},\"auth\":\"cookie-handshake-only\",\"payload_bytes\":{},\"window_per_peer\":{},\"batch\":{},\"receive_batch\":{receive_batch},\"receive_shards\":{receive_shards},\"reply_limit\":{reply_limit},\"peers\":{},\"server_reactors\":{},\"incoming_slots\":{},\"completed\":{},\"wall_seconds\":{:.6},\"rpc_per_second\":{:.3},\"payload_mib_per_second\":{:.3},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"latency_samples\":{},\"admission_full\":{},\"write_calls_per_rpc\":{:.6},\"read_calls_per_rpc\":{:.6},\"cpu_seconds\":{},\"cpu_cores\":{},\"cpu_cycles_per_rpc\":{},\"rss_bytes\":{}}}",
   case.label,trial,case.size,case.window,case.batch,case.peers,server_handle.reactor_count(),server_handle.incoming_slots(),count,wall.as_secs_f64(),rate,mib,
   support::percentile(&latency,50),support::percentile(&latency,95),support::percentile(&latency,99),latency.len(),full,writes as f64/count as f64,reads as f64/count as f64,
   support::number(cpu),support::number(cpu.map(|cpu|cpu/wall.as_secs_f64())),support::number(cycles.map(|v|v as f64/count as f64)),support::memory(rss));
@@ -356,6 +380,12 @@ fn main() {
     // --case is one-based; --window overrides only that selected workload.
     let selected = support::option("--case", 0) as usize;
     let window = support::option("--window", 0) as usize;
+    let mode = ServerOptions {
+        receive_batch: support::option("--receive-batch", 1) as usize,
+        sharded: support::option("--sharded", 0) != 0,
+        bounded_reply: support::option("--bounded-reply", 0) != 0,
+    };
+    assert!((1..=64).contains(&mode.receive_batch), "--receive-batch must be 1..=64");
     if selected > 0 {
         assert!(selected <= cases.len(), "case must be 1..=10");
         let mut case = cases[selected - 1];
@@ -363,7 +393,7 @@ fn main() {
             case.window = window;
         }
         for trial in 0..trials {
-            run(case, trial + 1, duration, warmup);
+            run(case, trial + 1, duration, warmup, mode);
         }
         return;
     }
@@ -376,6 +406,7 @@ fn main() {
                 trial + 1,
                 duration,
                 warmup,
+                mode,
             );
         }
     }

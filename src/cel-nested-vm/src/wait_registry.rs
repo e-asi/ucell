@@ -28,7 +28,35 @@ pub struct WaitTicket(pub u64);
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub enum WaitSource{Io(OpToken),Rpc(u128),Timer(u64)}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),Timer,Deadline,Cancelled,Failed(crate::Fault)}
+pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),LocalReply(LocalReply),Packet4(Packet4Reply),Timer,Deadline,Cancelled,Failed(crate::Fault)}
+/// Fixed-width replies produced by a local Actor in this VM.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LocalReply{Unit,I64(i64),U64(u64),Bool(bool)}
+/// Local socket completions keep the allocations filled by the reactor.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Packet4Reply{Frames(Option<Vec<Vec<u8>>>),Written(u64)}
+impl Packet4Reply{
+ fn retained_bytes(&self)->usize{
+  match self{
+   Self::Frames(Some(frames))=>frames.iter().fold(
+    std::mem::size_of::<Self>()+frames.capacity()*std::mem::size_of::<Vec<u8>>(),
+    |bytes,frame|bytes.saturating_add(frame.capacity()),
+   ),
+   _=>std::mem::size_of::<Self>(),
+  }
+ }
+}
+impl WaitEvent{
+ fn reply_bytes(&self)->usize{
+  match self{
+   Self::Rpc(bytes)=>bytes.len(),
+   Self::LocalReply(LocalReply::I64(_)|LocalReply::U64(_))=>8,
+   Self::LocalReply(LocalReply::Bool(_))=>1,
+   Self::Packet4(reply)=>reply.retained_bytes(),
+   _=>0,
+  }
+ }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum WaitError{
  InvalidCapacity,Full,Closed,DuplicateSource,UnknownSource,
@@ -89,6 +117,7 @@ struct State{
  sources:Sources,
  ready:usize,
  wheel:TimingWheel<NonZeroU64>,
+ clock_armed_until:Option<Instant>,
  reply_bytes:usize,
  closed:bool,
 }
@@ -109,7 +138,7 @@ impl State{
   self.sources.remove(&entry.source);
   if let Phase::Ready{event,..}=&entry.phase {
    self.ready-=1;
-   if let WaitEvent::Rpc(bytes)=event { self.reply_bytes-=bytes.len(); }
+   self.reply_bytes-=event.reply_bytes();
   }
   self.compact_timers();
   Some(entry)
@@ -154,7 +183,7 @@ impl WaitRegistry{
   }
   Ok(Self{scheduler,capacity,reply_budget,clock:Arc::default(),state:Mutex::new(State{
    next:1,entries:Registrations::default(),sources:Sources::default(),ready:0,
-   wheel:TimingWheel::new(),reply_bytes:0,closed:false,
+   wheel:TimingWheel::new(),clock_armed_until:None,reply_bytes:0,closed:false,
   })})
  }
  /// Schedule the initial slice using the SAME scheduler as subsequent
@@ -188,16 +217,19 @@ impl WaitRegistry{
    (None,Some(t))=>Some((t,false)),
    (None,None)=>None,
   };
+  let mut wake_clock=false;
   let wheel_handle=effective.map(|(at,_)|{
-   let earlier = s.wheel.next_due().is_none_or(|old| at < old);
+   let earlier = s.clock_armed_until.is_none_or(|armed| at < armed);
    let handle = s.wheel.insert(at,NonZeroU64::new(ticket.0).expect("nonzero wait ticket"));
-   if earlier { self.clock.notify(false); }
+   if earlier { s.clock_armed_until = Some(at); wake_clock = true; }
    handle
   });
   s.entries.insert(ticket,Registration{
    source,code,runnable,deadline,wheel_handle,deadline_wins:effective.is_some_and(|(_,is_deadline)|is_deadline),
    phase:Phase::Pending,rpc_effect:RpcEffectPhase::Unclaimed,
   });
+  drop(s);
+  if wake_clock { self.clock.notify(false); }
   Ok(ticket)
  }
  /// Register a clock-driven timer. A deadline at the same instant wins.
@@ -247,9 +279,7 @@ impl WaitRegistry{
    if !matches!(&existing.phase,Phase::Pending){
     return Err(WaitError::AlreadySignalled);
    }
-   let incoming=match &event{
-    WaitEvent::Rpc(data)=>data.len(),_=>0,
-   };
+   let incoming=event.reply_bytes();
    let updated=s.reply_bytes.checked_add(incoming)
     .ok_or(WaitError::BufferFull)?;
    if updated>self.reply_budget{return Err(WaitError::BufferFull);}
@@ -330,58 +360,62 @@ impl WaitRegistry{
  fn complete_rpc_checked(
   &self,expected_ticket:Option<WaitTicket>,id:u128,data:Vec<u8>
  )->Result<Wake,(WaitError,Vec<u8>)>{
-  if data.len()>MAX_RPC_BYTES{
-   return Err((WaitError::PayloadTooLarge,data));
+  self.complete_rpc_event(expected_ticket,id,WaitEvent::Rpc(data)).map_err(|(error,event)|{
+   let WaitEvent::Rpc(data)=event else{unreachable!("RPC completion returned a different event");};
+   (error,data)
+  })
+ }
+ pub(crate) fn complete_rpc_event(
+  &self,expected_ticket:Option<WaitTicket>,id:u128,event:WaitEvent
+ )->Result<Wake,(WaitError,WaitEvent)>{
+  debug_assert!(matches!(event,WaitEvent::Rpc(_)|WaitEvent::LocalReply(_)|WaitEvent::Packet4(_)));
+  let bytes=event.reply_bytes();
+  if bytes>MAX_RPC_BYTES{
+   return Err((WaitError::PayloadTooLarge,event));
   }
   // Resolve the correlation and commit the reply under the SAME lock.
   // Resolving a ticket under a separate lock can race with removal and
   // re-registration of the same source, even when the old ticket was valid.
-  let mut payload=Some(data);
-  let (ticket,expired)={
+  let ticket={
    let mut state=lock(&self.state);
    let Some(&ticket)=state.sources.get(&WaitSource::Rpc(id)) else{
-    return Err((WaitError::UnknownSource,payload.take().unwrap()));
+    return Err((WaitError::UnknownSource,event));
    };
    if expected_ticket.is_some_and(|expected|expected!=ticket){
-    return Err((WaitError::UnknownTicket,payload.take().unwrap()));
+    return Err((WaitError::UnknownTicket,event));
    }
    let Some(existing)=state.entries.get(&ticket) else{
-    return Err((WaitError::UnknownTicket,payload.take().unwrap()));
+    return Err((WaitError::UnknownTicket,event));
    };
    if !matches!(&existing.phase,Phase::Pending){
-    return Err((WaitError::AlreadySignalled,payload.take().unwrap()));
+    return Err((WaitError::AlreadySignalled,event));
    }
-   let expired=if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
+   if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
     state.mark_ready(ticket,WaitEvent::Deadline);
-    true
-   }else{
-    let Some(updated)=state.reply_bytes.checked_add(payload.as_ref().unwrap().len()) else{
-     return Err((WaitError::BufferFull,payload.take().unwrap()));
-    };
-    if updated>self.reply_budget{
-     return Err((WaitError::BufferFull,payload.take().unwrap()));
-    }
-    state.mark_ready(ticket,WaitEvent::Rpc(payload.take().unwrap()));
-    state.reply_bytes=updated;
-    false
+    drop(state);
+    let _=self.schedule(ticket);
+    return Err((WaitError::AlreadySignalled,event));
+   }
+   let Some(updated)=state.reply_bytes.checked_add(bytes) else{
+    return Err((WaitError::BufferFull,event));
    };
-   (ticket,expired)
+   if updated>self.reply_budget{return Err((WaitError::BufferFull,event));}
+   state.mark_ready(ticket,event);
+   state.reply_bytes=updated;
+   let task=if let Some(entry)=state.entries.get_mut(&ticket){
+    if let Phase::Ready{notified,..}=&mut entry.phase{*notified=true;}
+    Some(Arc::clone(&entry.runnable))
+   }else{None};
+   (ticket,task)
   };
-  if expired{
-   // Keep the rejected payload owned by the caller. The wake event
-   // remains in Ready even if the scheduler is closed (retry_wake).
-   let _=self.schedule(ticket);
-   return Err((WaitError::AlreadySignalled,payload.take().unwrap()));
+  let (ticket,task)=ticket;
+  let Some(task)=task else{return Ok(Wake::Scheduled);};
+  if self.scheduler.enqueue(task){return Ok(Wake::Scheduled);}
+  let mut s=lock(&self.state);
+  if let Some(e)=s.entries.get_mut(&ticket){
+   if let Phase::Ready{notified,..}=&mut e.phase{*notified=false;}
   }
-  // The reply is committed to the registry: its bytes are now owned
-  // by the ready event, even if another consumer has taken it before
-  // schedule() observes the same ticket. Never return it for replay.
-  match self.schedule(ticket){
-   Ok(wake)=>Ok(wake),
-   Err(WaitError::AlreadySignalled|WaitError::UnknownTicket)=>
-    Ok(Wake::Scheduled),
-   Err(_)=>Ok(Wake::Deferred),
-  }
+  Ok(Wake::Deferred)
  }
  /// Compatibility API; callers requiring lossless backpressure should
  /// use try_complete_rpc_owned instead so they retain rejected bytes.
@@ -493,8 +527,15 @@ impl WaitRegistry{
     if deadline.is_none_or(|at| Instant::now()<at))
  }
  pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.state).entries.get(&ticket).and_then(|entry|entry.deadline)}
+ #[allow(dead_code)]
  pub(crate) fn next_due(&self)->Option<Instant>{
   lock(&self.state).wheel.next_due()
+ }
+ pub(crate) fn next_due_and_arm(&self,next_poll:Option<Instant>)->Option<Instant>{
+  let mut state=lock(&self.state);
+  let due=state.wheel.next_due();
+  state.clock_armed_until=due.into_iter().chain(next_poll).min();
+  due
  }
  /// Expire at most `limit` due timing-wheel entries in one bounded sweep;
  /// return the number of waits transitioned.
@@ -875,6 +916,48 @@ mod tests{
    WaitEvent::Rpc(vec![2;300]));
   assert_eq!(registry.stats().reply_bytes,0);
   assert_eq!(registry.stats().registered,0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn scalar_reply_shares_wire_budget_and_checks_the_ticket(){
+  let mut scheduler=Scheduler::new(1,4);
+  let registry=WaitRegistry::with_reply_budget(scheduler.handle(),4,8).unwrap();
+  let job=CountJob::new();
+  let first=registry.register(WaitSource::Rpc(1),image(),job.clone(),None).unwrap();
+  let second=registry.register(WaitSource::Rpc(2),image(),job.clone(),None).unwrap();
+  let event=WaitEvent::LocalReply(LocalReply::U64(u64::MAX));
+  assert_eq!(registry.complete_rpc_event(Some(first),2,event.clone()),Err((WaitError::UnknownTicket,event.clone())));
+  assert_eq!(registry.complete_rpc(1,vec![0]),Ok(Wake::Scheduled));
+  assert_eq!(registry.complete_rpc_event(Some(second),2,event.clone()),Err((WaitError::BufferFull,event.clone())));
+  assert_eq!(registry.take_ready(first).unwrap().event,WaitEvent::Rpc(vec![0]));
+  assert_eq!(registry.complete_rpc_event(Some(second),2,event.clone()),Ok(Wake::Scheduled));
+  assert_eq!(registry.stats().reply_bytes,8);
+  assert_eq!(registry.take_ready(second).unwrap().event,event);
+  assert_eq!(registry.stats().reply_bytes,0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn packet4_reply_retains_owned_buffers_across_backpressure() {
+  let mut scheduler=Scheduler::new(1,4);
+  let frames=vec![vec![5;1024],Vec::new(),vec![7;512]];
+  let first_buffer=frames[0].as_ptr();
+  let packet=Packet4Reply::Frames(Some(frames));
+  let bytes=packet.retained_bytes();
+  let registry=WaitRegistry::with_reply_budget(scheduler.handle(),4,bytes).unwrap();
+  let job=CountJob::new();
+  let wire=registry.register(WaitSource::Rpc(1),image(),job.clone(),None).unwrap();
+  let socket=registry.register(WaitSource::Rpc(2),image(),job.clone(),None).unwrap();
+  assert_eq!(registry.complete_rpc(1,vec![0]),Ok(Wake::Scheduled));
+  let Err((WaitError::BufferFull,event))=registry.complete_rpc_event(Some(socket),2,WaitEvent::Packet4(packet))
+  else{panic!("the existing reply must take its share of the budget")};
+  registry.take_ready(wire).unwrap();
+  assert_eq!(registry.complete_rpc_event(Some(socket),2,event),Ok(Wake::Scheduled));
+  assert_eq!(registry.stats().reply_bytes,bytes);
+  let WaitEvent::Packet4(Packet4Reply::Frames(Some(frames)))=registry.take_ready(socket).unwrap().event
+  else{panic!("expected binary batch")};
+  assert_eq!(frames[0].as_ptr(),first_buffer);
+  assert_eq!(frames,[vec![5;1024],vec![],vec![7;512]]);
+  assert_eq!(registry.stats().reply_bytes,0);
   scheduler.shutdown();
  }
  #[test]

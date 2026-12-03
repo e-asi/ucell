@@ -30,6 +30,8 @@ pub const TCP_LOCAL_ADDR:&str="std::net::tcp_local_addr";
 pub const TCP_PEER_ADDR:&str="std::net::tcp_peer_addr";
 pub const TCP_READ_FRAME:&str="std::net::tcp_read_frame";
 pub const TCP_WRITE_FRAME:&str="std::net::tcp_write_frame";
+pub const TCP_READ_FRAMES:&str="std::net::tcp_read_frames";
+pub const TCP_WRITE_FRAMES:&str="std::net::tcp_write_frames";
 pub const TCP_READ_FRAME2:&str="std::net::tcp_read_frame2";
 pub const TCP_WRITE_FRAME2:&str="std::net::tcp_write_frame2";
 pub const TCP_READ_LINE:&str="std::net::tcp_read_line";
@@ -87,7 +89,7 @@ pub const WS_OPS:&[ProtocolOp]=&[
  ("close",&[("handle","u64")],"bool"),
 ];
 pub fn plain_io(name:&str)->bool{protocol_signature(name).is_some()||is_socket_base(name)||matches!(name,FS_READ|FS_READ_TEXT|FS_WRITE|FS_WRITE_TEXT|FS_APPEND|FS_APPEND_TEXT|FS_SIZE|FS_READ_RANGE|TCP_EXCHANGE|DNS_RESOLVE)}
-fn is_socket_base(name:&str)->bool{matches!(name,TCP_ACTIVE|TCP_NODELAY|TCP_SET_NODELAY|TCP_RAW_SHUTDOWN|TCP_ACCEPT_SHUTDOWN|TCP_FRAME_SHUTDOWN|TCP_FRAME2_SHUTDOWN|TCP_LINE_SHUTDOWN|TCP_UNTIL_SHUTDOWN|TCP_LISTEN|TLS_LISTEN|TLS_CONNECT|TLS_CONNECT_CA|TCP_CONNECT|TCP_ACCEPT|TCP_READ|TCP_READ_EXACT|TCP_EXACT_SHUTDOWN|TCP_WRITE|TCP_WRITE_VECTORED|TCP_CLOSE|TCP_LOCAL_ADDR|TCP_PEER_ADDR|TCP_READ_FRAME|TCP_WRITE_FRAME|TCP_READ_FRAME2|TCP_WRITE_FRAME2|TCP_READ_LINE|TCP_WRITE_LINE|TCP_READ_UNTIL)}
+fn is_socket_base(name:&str)->bool{matches!(name,TCP_ACTIVE|TCP_NODELAY|TCP_SET_NODELAY|TCP_RAW_SHUTDOWN|TCP_ACCEPT_SHUTDOWN|TCP_FRAME_SHUTDOWN|TCP_FRAME2_SHUTDOWN|TCP_LINE_SHUTDOWN|TCP_UNTIL_SHUTDOWN|TCP_LISTEN|TLS_LISTEN|TLS_CONNECT|TLS_CONNECT_CA|TCP_CONNECT|TCP_ACCEPT|TCP_READ|TCP_READ_EXACT|TCP_EXACT_SHUTDOWN|TCP_WRITE|TCP_WRITE_VECTORED|TCP_CLOSE|TCP_LOCAL_ADDR|TCP_PEER_ADDR|TCP_READ_FRAME|TCP_WRITE_FRAME|TCP_READ_FRAMES|TCP_WRITE_FRAMES|TCP_READ_FRAME2|TCP_WRITE_FRAME2|TCP_READ_LINE|TCP_WRITE_LINE|TCP_READ_UNTIL)}
 pub fn is_socket(name:&str)->bool{is_socket_base(timeout_base(name).unwrap_or(name))}
 pub fn is_io(name:&str)->bool{plain_io(name)||timeout_base(name).is_some()}
 mod atomic;

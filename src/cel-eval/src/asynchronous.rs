@@ -137,6 +137,10 @@ pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_acto
  let program=current.handler_program(handler).unwrap();
  for function in program.functions().values(){
  for segment in function.segments(){
+  if !allow_io&&segment.function.blocks.iter().flat_map(|block|&block.operations).any(|op|
+   matches!(op,celc_mir::nested::Op::Call{name,..} if celc_async_mir::owned::inline_packet4_callee(name).is_some())){
+   return Err(error("profile","E_IO_DISABLED","standard I/O requires --allow-io"));
+  }
   if let SegmentExit::Await{callee,..}=&segment.exit{
    if builtins::is_local_actor(callee){
     let operation=local.operations().get(callee).ok_or_else(||error("actor","E_ACTOR_OPERATION","unknown generated Actor operation"))?;
@@ -162,11 +166,14 @@ pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_acto
  Ok(())
 }
 pub(crate) fn validate_remote_handler(contract:&celc_actor::nested_contract::ActorTypeContract,handler:u32)->Result<()>{
+ remote_handler_signature(contract,handler).map(|_|())
+}
+pub(crate) fn remote_handler_signature(contract:&celc_actor::nested_contract::ActorTypeContract,handler:u32)->Result<&celc_actor::nested_contract::HandlerContract>{
  let signature=contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||error("profile","E_REMOTE_SCHEMA","unknown remote Handler"))?;
  if signature.arguments.len()>64{return Err(error("profile","E_REMOTE_SCHEMA","remote Handler supports at most 64 arguments"));}
  if signature.arguments.iter().any(|field|celc_actor::local_actor::is_reference(&field.shape))||signature.output.as_ref().is_some_and(celc_actor::local_actor::is_reference){
   return Err(error("profile","E_REMOTE_CAPABILITY","remote Handler arguments/results cannot contain runtime capabilities"));
- }Ok(())
+ }Ok(signature)
 }
 pub(crate) fn constant(source:&str,shape:&ValueShape)->Result<Value>{
  if celc_actor::local_actor::is_reference(shape){return Err(error("arguments","E_ARGUMENT_TYPE","Actor capabilities must originate inside the current runtime"));}
@@ -210,9 +217,16 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  let node=runtime.node.as_ref().map(|config|config.start().map_err(|e|error("node","E_NODE_START",format!("node {} -> {} via discovery {}: {e}",config.name,config.peer,config.discovery)))).transpose()?;
  let node_diagnostics=runtime.service_status_interval.and_then(|_|node.as_ref().zip(runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
  let mut vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
- let shared=(prepared.catalog.is_some()||prepared.service.is_some()).then(||Arc::new(if prepared.service.is_some(){owned_async::SharedBudget::service_control(options.fuel,options.max_output_bytes)}else{owned_async::SharedBudget::new(options.fuel,options.max_output_bytes)}));
+ let shared=if prepared.service.is_some(){
+  Some(Arc::new(owned_async::SharedBudget::service_control(options.fuel,options.max_output_bytes)))
+ }else{
+  (prepared.catalog.is_some()&&(runtime.shared_actor_budget||runtime.node.is_some()))
+   .then(||Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes)))
+ };
+ let shared_output=(shared.is_none()&&prepared.catalog.is_some())
+  .then(||Arc::new(owned_async::OutputBudget::new(options.max_output_bytes)));
  let config=Config{service:prepared.service.clone(),process:runtime.process.clone(),max_actors:if prepared.catalog.is_some(){runtime.max_actors}else{1},frame:owned_async::Options{fuel:options.fuel,deadline:options.deadline,cancel:None,
-  max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:shared.clone()},..Default::default()};
+  max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:shared.clone(),shared_output:shared_output.clone()},..Default::default()};
  let service=if let Some(catalog)=&prepared.catalog{Service::attach_local_with_node(&vm,config,Arc::clone(catalog),runtime.mailbox_capacity,runtime.io,node)}else{match runtime.io{
   Some(io)=>Service::attach_with_io(&vm,config,io),None=>Service::attach(&vm,config),
  }}.map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
@@ -253,6 +267,9 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
    if let Some(error)=control(){outcome.error=Some(error);break;}
    if let Some(fault)=service.local_stats().and_then(|stats|stats.first_failure){outcome.error=Some(fault.into());break;}
    if let Some(fault)=shared.as_ref().and_then(|shared|shared.failure()){outcome.error=Some(fault.into());break;}
+   if shared_output.as_ref().is_some_and(|budget|budget.exceeded()){
+    outcome.error=Some(cel_nested_vm::eval::Error::OutputExceeded);break;
+   }
    std::thread::sleep(Duration::from_millis(5));
   }
   if let Some((report,stats))=service.shutdown_local_report(report){
@@ -261,6 +278,9 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
   }
   if let Some(shared)=shared{if prepared.service.is_none(){outcome.stats.fuel_used=shared.fuel_used();}
 if outcome.error.is_none(){outcome.error=shared.failure().map(Into::into);}}
+  if outcome.error.is_none()&&shared_output.as_ref().is_some_and(|budget|budget.exceeded()){
+   outcome.error=Some(cel_nested_vm::eval::Error::OutputExceeded);
+  }
  }else{outcome.stats=report.stats;outcome.output=report.output;service.shutdown();}
  vm.shutdown();
  if let Some(status)=&mut status{status.events(&service,(&prepared).into());}

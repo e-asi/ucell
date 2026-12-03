@@ -56,7 +56,7 @@ impl TimerDriver {
                     if next_poll.is_some_and(|at| at <= now) {
                         next_poll = poll().then(|| Instant::now() + tick);
                     }
-                    let due = waits.next_due();
+                    let due = waits.next_due_and_arm(next_poll);
                     if due.is_some_and(|at| at <= now) {
                         // Return to the outer loop between bounded batches so stop
                         // and maintenance remain responsive during an expiry storm.

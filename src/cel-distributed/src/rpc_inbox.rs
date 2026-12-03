@@ -1,6 +1,6 @@
 //! Bounded multiple-producer, single-consumer handoff. The waiter belongs to
 //! this inbox, so blocking receives do not register a general channel select.
-use super::{lock, Arc, Mutex, Duration, Instant, VecDeque};
+use super::{lock, Arc, Mutex, Instant, VecDeque};
 use std::thread::{self,Thread};
 use std::sync::mpsc::{TrySendError, TryRecvError, RecvTimeoutError};
 use std::marker::PhantomData;
@@ -38,13 +38,24 @@ impl<T> Receiver<T> {
         let mut state=lock(&self.0.state);
         state.queue.pop_front().ok_or(if state.closed { TryRecvError::Disconnected } else { TryRecvError::Empty })
     }
-    pub fn recv_timeout(&self,timeout:Duration)->Result<T,RecvTimeoutError> {
-        let deadline=Instant::now().checked_add(timeout);
+    pub fn recv_deadline(&self,deadline:Instant)->Result<T,RecvTimeoutError> {
+        self.recv_with(deadline, |queue| queue.pop_front())
+    }
+    pub fn recv_batch_deadline(&self,deadline:Instant,output:&mut Vec<T>,limit:usize)->Result<(),RecvTimeoutError> {
+        debug_assert!(output.capacity()-output.len()>=limit);
+        self.recv_with(deadline, |queue| {
+            let count=queue.len().min(limit);
+            if count==0{return None;}
+            output.extend(queue.drain(..count));
+            Some(())
+        })
+    }
+    fn recv_with<R>(&self,deadline:Instant,mut receive:impl FnMut(&mut VecDeque<T>)->Option<R>)->Result<R,RecvTimeoutError> {
         loop {
             let mut state=lock(&self.0.state);state.waiter=None;
-            if let Some(value)=state.queue.pop_front(){return Ok(value);}
+            if let Some(value)=receive(&mut state.queue){return Ok(value);}
             if state.closed {return Err(RecvTimeoutError::Disconnected);}
-            let remaining=deadline.map_or(timeout,|at|at.saturating_duration_since(Instant::now()));
+            let remaining=deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero(){return Err(RecvTimeoutError::Timeout);}
             // Register under the same lock as publication. unpark's retained
             // token covers a send racing with the subsequent park; spurious
@@ -66,6 +77,24 @@ impl<T> Drop for Receiver<T> {
 mod tests {
     use super::*;
     use std::thread;
+    use std::time::Duration;
+    fn recv_timeout<T>(rx:&Receiver<T>,timeout:Duration)->Result<T,RecvTimeoutError>{
+        rx.recv_deadline(Instant::now()+timeout)
+    }
+    #[test]
+    fn batch_reads_ready_prefix_and_drains_after_close() {
+        let (tx,rx)=channel(4);
+        for value in 0..4 { tx.try_send(value).unwrap(); }
+        tx.close();
+        let mut output=Vec::with_capacity(3);
+        rx.recv_batch_deadline(Instant::now(),&mut output,3).unwrap();
+        assert_eq!(output,[0,1,2]);
+        output.clear();
+        rx.recv_batch_deadline(Instant::now(),&mut output,3).unwrap();
+        assert_eq!(output,[3]);
+        output.clear();
+        assert_eq!(rx.recv_batch_deadline(Instant::now(),&mut output,3),Err(RecvTimeoutError::Disconnected));
+    }
     #[test]
     fn full_queue_returns_ownership_and_preserves_fifo() {
         let (tx,rx)=channel(2);
@@ -83,8 +112,8 @@ mod tests {
             for _ in 0..32 {
                 let (tx,rx)=channel::<u32>(1);
                 let state=Arc::clone(&tx.0);
-                assert!(matches!(rx.recv_timeout(Duration::ZERO),Err(RecvTimeoutError::Timeout)));
-                let worker=thread::spawn(move||rx.recv_timeout(Duration::from_secs(2)));
+                assert!(matches!(recv_timeout(&rx,Duration::ZERO),Err(RecvTimeoutError::Timeout)));
+                let worker=thread::spawn(move||recv_timeout(&rx,Duration::from_secs(2)));
                 let deadline=Instant::now()+Duration::from_secs(1);
                 while lock(&state.state).waiter.is_none() {assert!(Instant::now()<deadline);thread::yield_now();}
                 if close {tx.close();}else{tx.try_send(17).unwrap();}
@@ -96,7 +125,7 @@ mod tests {
     #[test]
     fn unrelated_wakes_keep_the_original_deadline() {
         let(_tx,rx)=channel::<u32>(1);
-        let worker=thread::spawn(move||rx.recv_timeout(Duration::from_millis(20)));
+        let worker=thread::spawn(move||recv_timeout(&rx,Duration::from_millis(20)));
         let deadline=Instant::now()+Duration::from_secs(2);
         while !worker.is_finished(){assert!(Instant::now()<deadline);worker.thread().unpark();thread::yield_now();}
         assert!(matches!(worker.join().unwrap(),Err(RecvTimeoutError::Timeout)));
@@ -113,7 +142,7 @@ mod tests {
             })
         }).collect::<Vec<_>>();
         let mut expected=[0;4];
-        for _ in 0..800 {let(p,s)=rx.recv_timeout(Duration::from_secs(3)).unwrap();assert_eq!(s,expected[p]);expected[p]+=1;}
+        for _ in 0..800 {let(p,s)=recv_timeout(&rx,Duration::from_secs(3)).unwrap();assert_eq!(s,expected[p]);expected[p]+=1;}
         for worker in workers {worker.join().unwrap();}
         assert_eq!(expected,[200;4]);
     }

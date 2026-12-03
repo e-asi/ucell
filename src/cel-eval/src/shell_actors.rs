@@ -22,7 +22,7 @@ fn frame_options(options: &Options, deadline: Option<Instant>) -> owned_async::O
     owned_async::Options {
         fuel: options.fuel, deadline, cancel: None, max_depth: options.max_depth,
         max_memory_bytes: options.max_memory_bytes, max_output_bytes: options.max_output_bytes,
-        shared: None,
+        ..Default::default()
     }
 }
 

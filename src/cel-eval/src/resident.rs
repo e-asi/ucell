@@ -2,7 +2,7 @@
 //! request gets a fresh budget inherited by its descendant Actor messages.
 //! Only a quiescent group advances to the next request; failed requests cancel
 //! their own frames while retaining previously committed Actor state.
-use std::sync::{Arc,atomic::Ordering,mpsc::RecvTimeoutError};
+use std::sync::{Arc,atomic::Ordering,mpsc::{RecvTimeoutError,TryRecvError}};
 use std::time::{Duration,Instant};
 use cel_code_lifetime::CodeImage;
 use cel_nested_vm::{async_actor::Plan as ActorPlan,local_actor::Catalog,scheduled_actor::{Service,Config as ServiceConfig,ScheduledActor},owned_async};
@@ -146,7 +146,7 @@ impl Session{
  pub fn closed_reason(&self)->Option<&'static str>{self.closed_reason}
  pub fn lifecycle_stats(&self)->cel_nested_vm::scheduled_actor::LifecycleStats{self.service.maintain();self.service.lifecycle_stats()}
  pub fn exit_reason(&self)->Option<cel_nested_vm::scheduled_actor::ExitReason>{self.root.exit_reason()}
- fn idle(&self)->bool{self.service.pending()==0&&self.service.local_stats().is_none_or(|stats|stats.inflight==0)}
+ fn idle(&self)->bool{self.service.is_idle()}
  /// Calls are deliberately serialized through &mut self. No request may
  /// reset a report or budget while older logical work is still in flight.
  pub fn request(&mut self,source:&str)->Result<Execution>{
@@ -156,8 +156,7 @@ impl Session{
  /// Trusted typed admission after wire decoding, without evaluating source.
  /// Each call still receives a fresh budget and drains all descendant work.
  pub fn request_values(&mut self,handler:u32,arguments:Vec<Value>,deadline:Instant)->Result<Execution>{
-  crate::asynchronous::validate_remote_handler(self.contract(),handler)?;
-  let signature=self.contract().handlers.iter().find(|candidate|candidate.id==handler).unwrap();
+  let signature=crate::asynchronous::remote_handler_signature(self.contract(),handler)?;
   if arguments.len()!=signature.arguments.len(){return Err(error("request","E_REMOTE_SCHEMA","argument count mismatch"));}
   for (field,value) in signature.arguments.iter().zip(&arguments){field.shape.validate_value(value).map_err(|_|error("request","E_REMOTE_SCHEMA","argument type mismatch"))?;}
   self.execute(Request{handler,arguments,result:signature.output.clone()},Some(deadline))
@@ -175,11 +174,12 @@ impl Session{
    return Ok(Execution{outcome,result_type:request.result,checked_only:false});
   }
   let shared=Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes));
-  let deadline=remote_deadline.map_or(Instant::now()+self.plan.config.request_timeout,|at|at.min(Instant::now()+self.plan.config.request_timeout));
+  let now=Instant::now();let local_deadline=now+self.plan.config.request_timeout;
+  let deadline=remote_deadline.map_or(local_deadline,|at|at.min(local_deadline));
   if deadline<=Instant::now(){return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
   let call=self.root.try_call_inline_with_options(request.handler,request.arguments,owned_async::Options{
    fuel:options.fuel,deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,
-   max_output_bytes:options.max_output_bytes,shared:Some(Arc::clone(&shared)),
+   max_output_bytes:options.max_output_bytes,shared:Some(Arc::clone(&shared)),..Default::default()
   }).map_err(|e|error("admission","E_ADMISSION",format!("{:?}",e.fault)))?;
   let mut outcome=crate::asynchronous::empty_outcome();
   let process=self.plan.config.runtime.process.clone();let grace=self.plan.config.runtime.shutdown_grace;let mut shutdown_at=None;
@@ -191,7 +191,13 @@ impl Session{
   loop{
    self.poll_diagnostics();
    if let Some(error)=control(){call.cancel();outcome.error=Some(error);break;}
-   match call.receiver().recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))){
+   let receiver=call.receiver();
+   let reply=match receiver.try_recv(){
+    Ok(reply)=>Ok(reply),
+    Err(TryRecvError::Empty)=>receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))),
+    Err(TryRecvError::Disconnected)=>Err(RecvTimeoutError::Disconnected),
+   };
+   match reply{
     Ok(Ok(wire))=>{
      if let Some(shape)=&request.result{match celc_actor::nested_contract::decode_typed(shape,&wire){
       Ok(value)=>outcome.reply=Some(value),Err(e)=>outcome.error=Some(fault(e.0)),
@@ -291,6 +297,36 @@ impl Pool{
 #[cfg(test)]
 mod inline_tests{
  use super::*;
+ #[test]
+ fn local_call_preserves_queued_order_and_long_or_awaiting_child_turns(){
+  let source=r#"
+actor Counter {
+ state { total:u64=0 }
+ on Bump() { state.total+=5; }
+ on Add() -> u64 { state.total+=1; return state.total; }
+ on Work(count:u64) -> u64 {
+  i:u64=0;
+  while i<count { state.total+=1; i+=1; }
+  return state.total;
+ }
+ on Later() -> u64 { std::time::sleep_ms(1); state.total+=1; return state.total; }
+}
+actor Caller {
+ on Run() -> u64 {
+  c:ActorRef<Counter>=spawn(Counter);
+  send c.Bump();
+  a:u64=call c.Add();
+  b:u64=call c.Work(1000);
+  d:u64=call c.Later();
+  if a!=6 orelse b!=1006 -> return 0; end
+  return d;
+ }
+}"#;
+  let mut session=Plan::compile(source,"Caller",Config::default()).unwrap().start().unwrap();
+  let result=session.request_values(1,vec![],Instant::now()+Duration::from_secs(5)).unwrap();
+  assert_eq!(result.outcome.error,None);
+  assert_eq!(result.outcome.reply,Some(Value::U64(1007)));
+ }
  #[test]
  fn first_slice_commits_once_and_long_or_waiting_turns_resume_normally(){
   let source="actor Counter { state { total:u64=0 } on Add(value:u64)->u64 { state.total+=value;return state.total; } on Work(value:u64)->u64 { i:u64=0;while i<value { state.total+=1;i+=1; } return state.total; } on Later()->u64 { await std::time::sleep_ms(1);state.total+=1;return state.total; } }";

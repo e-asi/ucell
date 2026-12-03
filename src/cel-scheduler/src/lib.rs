@@ -260,6 +260,7 @@ fn worker_loop(
 ){
  let mut local_slices=0usize;
  let mut balance_slices=0usize;
+ let mut ran_last=false;
  let mut peer=index;
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
@@ -272,6 +273,17 @@ fn worker_loop(
    Some(peer)
   }else{None};
   let task=try_steal(index,&local,&peers,&shared,poll_external,donor).or_else(||{
+   if ran_last{
+    let until=std::time::Instant::now()+Duration::from_micros(150);
+    let mut spins=0u32;
+    while !shared.is_stopped(){
+     if let Some(t)=try_steal(index,&local,&peers,&shared,true,None){return Some(t);}
+     std::hint::spin_loop();
+     spins=spins.wrapping_add(1);
+     if spins&31==0&&std::time::Instant::now()>=until{break;}
+    }
+    ran_last=false;
+   }
    idle.fetch_or(bit,Ordering::SeqCst);
    // A producer may have published work before it saw our idle bit.
    // Recheck after registering. An unpark during this check leaves a token.
@@ -281,6 +293,7 @@ fn worker_loop(
    next
   });
   if let Some(task)=task{
+   ran_last=true;
    // A batch steal can expose work just before this worker enters a long
    // handler. Let an idle peer claim that backlog while we are running.
    if peers.len()>1&&!local.is_empty(){shared.wake_idle();}

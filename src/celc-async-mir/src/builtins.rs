@@ -67,6 +67,8 @@ pub fn inject(program:&Program)->Result<Program>{
   signature(TCP_PEER_ADDR,&[("socket","u64")],Some("String")),
   signature(TCP_READ_FRAME,&[("socket","u64"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(TCP_WRITE_FRAME,&[("socket","u64"),("bytes","Binary")],Some("u64")),
+  signature(TCP_READ_FRAMES,&[("socket","u64"),("max_bytes","u64"),("max_messages","u64")],Some("Option<Vec<Binary>>")),
+  signature(TCP_WRITE_FRAMES,&[("socket","u64"),("messages","Vec<Binary>")],Some("u64")),
   signature(TCP_READ_FRAME2,&[("socket","u64"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(TCP_WRITE_FRAME2,&[("socket","u64"),("bytes","Binary")],Some("u64")),
   signature(TCP_READ_LINE,&[("socket","u64"),("max_bytes","u64")],Some("Option<Binary>")),

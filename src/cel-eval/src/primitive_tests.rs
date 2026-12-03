@@ -995,6 +995,45 @@ fn actor_messages_keep_narrow_integer_and_tuple_shapes() {
 }
 
 #[test]
+fn ordinary_actor_run_bounds_captured_output() {
+    let source = r#"
+        actor Worker { on Log() -> u64 { print("123456"); return 1; } }
+        fn main() -> u64 {
+            worker=spawn(Worker);
+            a=call(worker, Worker::Log());
+            b=call(worker, Worker::Log());
+            return a+b;
+        }
+    "#;
+    let max_output_bytes = 8;
+    let result = evaluate(source, Mode::Program, Options { max_output_bytes, ..Default::default() }).unwrap();
+    assert_eq!(result.outcome.error, Some(cel_nested_vm::eval::Error::OutputExceeded));
+    assert!(result.outcome.output.len() <= max_output_bytes);
+}
+
+#[test]
+fn ordinary_actor_reports_include_direct_handler_fuel_and_steps() {
+    let source = |count| format!(r#"
+        actor Worker {{
+            state {{ total:u64=0; }}
+            on Work(n:u64) {{ i:u64=0; while i<n {{ state.total+=1; i+=1; }} }}
+            on Total()->u64 {{ return state.total; }}
+        }}
+        fn main()->u64 {{
+            worker=spawn(Worker);
+            send(worker,Worker::Work({count}));
+            return call(worker,Worker::Total());
+        }}
+    "#);
+    let low = run(&source(0)).outcome;
+    let high = run(&source(10_000)).outcome;
+    assert_eq!(low.reply, Some(Value::U64(0)));
+    assert_eq!(high.reply, Some(Value::U64(10_000)));
+    assert!(high.stats.fuel_used >= low.stats.fuel_used + 10_000);
+    assert!(high.stats.steps > low.stats.steps);
+}
+
+#[test]
 fn atoms_keep_their_type_in_constants_tuples_and_case() {
     let execution = run(r#"
         const READY: atom = 'ready';

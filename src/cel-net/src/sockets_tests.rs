@@ -6,6 +6,96 @@ fn handle(value:Value)->u64{let Value::Handle(value)=value else{panic!("handle e
 fn listen(reactor:&mut Reactor)->(u64,SocketAddr){let listener=handle(request(reactor,1,Request::Listen("127.0.0.1:0".parse().unwrap())).unwrap());(listener,reactor.address(listener,false).unwrap())}
 
 #[test]
+fn packet4_batch_write_interoperates_with_single_frame_reads() {
+    let mut reactor = Reactor::new(4, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let messages = vec![Arc::new(b"one".to_vec()), Arc::new(vec![]), Arc::new(b"two".to_vec())];
+    assert!(matches!(
+        request(&mut reactor, 3, Request::WriteFrames(socket, messages)).unwrap(),
+        Value::Count(6)
+    ));
+    let mut wire = [0; 18];
+    peer.read_exact(&mut wire).unwrap();
+    assert_eq!(&wire, b"\0\0\0\x03one\0\0\0\0\0\0\0\x03two");
+}
+
+#[test]
+fn dropping_the_reactor_closes_retained_direct_tcp_handles() {
+    let mut reactor = Reactor::new(2, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let direct = reactor.direct_tcp(socket).unwrap();
+    direct.set_owner(7);
+
+    drop(reactor);
+
+    assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    assert!(matches!(direct.try_write_frames_partial(7, &[b"late"], 16), DirectWrite::Retry));
+}
+
+#[test]
+fn direct_tcp_respects_controller_ownership_and_roundtrips_packet4_slab() {
+    let mut reactor = Reactor::new(4, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let direct = reactor.direct_tcp(socket).expect("plain TCP stream exposes DirectTcp");
+    direct.set_owner(42);
+    // Non-controller is rejected and must fall back to Reactor.
+    assert!(direct.try_write_frames(99, &[b"nope"]).is_none());
+    // Controller writes directly without Reactor poll.
+    assert_eq!(direct.try_write_frames(42, &[b"abc", b"", b"xy"]), Some(5));
+    let mut wire = [0u8; 17];
+    peer.read_exact(&mut wire).unwrap();
+    assert_eq!(&wire, b"\0\0\0\x03abc\0\0\0\0\0\0\0\x02xy");
+    // Peer sends two Packet4 frames back; controller reads via single-slab fast path.
+    peer.write_all(b"\0\0\0\x04ping\0\0\0\x04pong").unwrap();
+    let Some(Some((backing, ranges))) = direct.try_read_frames_slab(42, 1024, 8, 50_000) else {
+        panic!("expected direct slab read");
+    };
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(&backing[ranges[0].0 as usize..(ranges[0].0 + ranges[0].1) as usize], b"ping");
+    assert_eq!(&backing[ranges[1].0 as usize..(ranges[1].0 + ranges[1].1) as usize], b"pong");
+    // Ownership transfer revokes old controller immediately.
+    direct.set_owner(77);
+    direct.fence();
+    assert!(direct.try_write_frames(42, &[b"old"]).is_none());
+    assert_eq!(direct.try_write_frames(77, &[b"new"]), Some(3));
+}
+
+#[test]
+fn packet4_batch_retains_partial_tail_and_limits_complete_frames() {
+    let mut buffer = StreamBuf{data: Arc::new(b"\0\0\0\x03one\0\0\0\x02tw\0\0\0\x03".to_vec()), pos: 0, end: 17};
+    let mut input = io::Cursor::new(b"end");
+    assert!(matches!(read_frames(&mut input, &mut buffer, 3, 8).unwrap(),
+        Progress::Complete(Value::Frames(Some(frames))) if frames == [b"one".to_vec()]));
+    assert!(matches!(read_frames(&mut input, &mut buffer, 10, 1).unwrap(),
+        Progress::Complete(Value::Frames(Some(frames))) if frames == [b"tw".to_vec()]));
+    assert!(matches!(read_frames(&mut input, &mut buffer, 10, 8).unwrap(),
+        Progress::Complete(Value::Frames(Some(frames))) if frames == [b"end".to_vec()]));
+    assert!(matches!(read_frames(&mut input, &mut buffer, 10, 8).unwrap(),
+        Progress::Complete(Value::Frames(None))));
+}
+
+#[test]
+fn packet4_batch_rejects_oversized_length_and_truncated_eof() {
+    for (data, error) in [
+        (&b"\0\0\0\x05"[..], io::ErrorKind::InvalidData),
+        (&b"\0\0\0\x04a"[..], io::ErrorKind::UnexpectedEof),
+    ] {
+        let Err(actual) = read_frames(&mut io::Cursor::new(data), &mut StreamBuf::default(), 4, 8)
+        else { panic!("malformed Packet4 input was accepted") };
+        assert_eq!(actual.kind(), error);
+    }
+}
+
+#[test]
 fn one_poll_drives_persistent_sockets_and_exchange_through_multiple_turns() {
     let mut reactor = Reactor::new(2, 4).unwrap();
     let (listener, address) = listen(&mut reactor);
@@ -449,4 +539,86 @@ fn flush_interrupted_returns_more_for_requeue(){
  let mut co = 0usize;
  assert!(matches!(write_vectored(&mut w2, &chunks, &mut ci, &mut co, 3).unwrap(), Progress::More));
  assert!(matches!(write_vectored(&mut w2, &chunks, &mut ci, &mut co, 3).unwrap(), Progress::Complete(Value::Count(3))));
+}
+
+#[test]
+fn direct_tcp_and_reactor_share_busy_state_and_close_immediately(){
+ let mut reactor=Reactor::new(4,8).unwrap();
+ let deadline=||Instant::now()+Duration::from_secs(5);
+ let (listener,address)=listen(&mut reactor);
+ let mut peer=Peer::connect(address).unwrap();
+ peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+ let sock=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());
+ let direct=reactor.direct_tcp(sock).unwrap();
+ direct.set_owner(7);
+
+ // 1. Direct write must not interleave with an in-flight Reactor write.
+ let frame_bytes=256*1024;
+ reactor.submit(3,Request::WriteFrames(sock,vec![Arc::new(vec![b'A';frame_bytes])]),deadline()).unwrap();
+ assert!(reactor.poll(Duration::ZERO).unwrap().is_empty());
+ assert!(!reactor.is_idle(sock));
+ let mut prefix=[0_u8;8];
+ peer.read_exact(&mut prefix).unwrap();
+ assert_eq!(u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize,frame_bytes);
+ assert_eq!(&prefix[4..],b"AAAA");
+ assert!(direct.try_write_frames(7,&[b"marker"]).is_none());
+ let total=4+frame_bytes;
+ let reader=std::thread::spawn(move||{
+  let mut wire=vec![0_u8;total];
+  wire[..prefix.len()].copy_from_slice(&prefix);
+  peer.read_exact(&mut wire[prefix.len()..]).unwrap();
+  (peer,wire)
+ });
+ assert!(matches!(wait(&mut reactor,3).unwrap(),Value::Count(count) if count==frame_bytes as u64));
+ let (mut peer,wire)=reader.join().unwrap();
+ assert!(wire[4..4+frame_bytes].iter().all(|&b|b==b'A'),"in-flight Reactor frame was corrupted");
+
+ // 2. Direct read must not steal remaining bytes from an in-flight Reactor read.
+ reactor.submit(4,Request::ReadFrame(sock,64),deadline()).unwrap();
+ peer.write_all(b"\0\0\0\x08A").unwrap();
+ for _ in 0..5{assert!(reactor.poll(Duration::from_millis(5)).unwrap().is_empty());}
+ peer.write_all(b"\0\0\0\x03XYZ").unwrap();
+ assert!(direct.try_read_frames_slab(7,64,8,1000).is_none());
+ assert!(matches!(wait(&mut reactor,4).unwrap(),Value::Frame(Some(bytes)) if bytes==b"A\0\0\0\x03XYZ"));
+
+ // 3. Closing in Reactor must close the OS socket immediately even while Arc<DirectTcp> is held.
+ assert!(reactor.close(sock));
+ peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+ let mut byte=[0u8;1];
+ let while_held=peer.read(&mut byte);
+ assert!(matches!(while_held,Ok(0)),"peer should see immediate EOF while Arc<DirectTcp> is held, got {while_held:?}");
+ drop(direct);
+}
+
+#[test]
+fn direct_tcp_partial_write_respects_max_bytes_and_poisons_on_drop(){
+ let mut reactor=Reactor::new(4,8).unwrap();
+ let deadline=||Instant::now()+Duration::from_secs(5);
+ let (listener,address)=listen(&mut reactor);
+ let mut peer=Peer::connect(address).unwrap();
+ peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+ let sock=handle(request(&mut reactor,2,Request::Accept(listener)).unwrap());
+ let direct=reactor.direct_tcp(sock).unwrap();
+ direct.set_owner(9);
+
+ // Respects configured max_bytes lower than MAX_BYTES.
+ assert!(matches!(direct.try_write_frames_partial(9,&[b"12345"],4),DirectWrite::Retry));
+ assert!(matches!(direct.try_write_frames_partial(9,&[b"1234"],4),DirectWrite::Complete(4)));
+ let mut got=[0u8;8];
+ peer.read_exact(&mut got).unwrap();
+ assert_eq!(&got,b"\0\0\0\x041234");
+
+ // Dropping an unhanded PartialWrite immediately poisons and closes the socket.
+ {
+  let mut state=lock_direct(&direct.inner);
+  state.partial_write_pending=true;
+ }
+ let abandoned=PartialWrite{direct:Arc::clone(&direct),bytes:b"rest".to_vec(),offset:0,reported:10,handed_off:false};
+ // While partial_write_pending is active, another WriteFrames is rejected.
+ assert!(reactor.submit(3,Request::WriteFrames(sock,vec![Arc::new(b"new".to_vec())]),deadline()).is_err());
+ drop(abandoned);
+ // After dropping the abandoned PartialWrite, the socket is closed and poisoned.
+ assert!(reactor.submit(4,Request::WriteFrames(sock,vec![Arc::new(b"new".to_vec())]),deadline()).is_err());
+ let mut byte=[0u8;1];
+ assert!(matches!(peer.read(&mut byte),Ok(0)),"peer should see EOF after abandoned PartialWrite drops");
 }

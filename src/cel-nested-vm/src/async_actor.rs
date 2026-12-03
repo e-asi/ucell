@@ -172,6 +172,9 @@ pub(crate) struct FastBurst{
  handler_id:u32,
  frame:owned_async::Frame,
  custom_options:bool,
+ arguments:usize,
+ has_output:bool,
+ reported_backend:bool,
 }
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SyncLocalOutcome{
@@ -195,8 +198,9 @@ impl HotState{
 }
 pub struct Actor{
  events:Option<(u64,Arc<crate::service_events::Journal>)>,
- // Direct turns bypass reply channels, not the existing group output report.
+ // Direct turns record statistics locally until the host reads the report.
  output_report:Option<crate::local_actor::Handle>,
+ unreported_stats:Option<crate::eval::Stats>,
  plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
  queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
  options:Arc<owned_async::Options>,
@@ -237,7 +241,7 @@ impl Actor{
  }
  pub(crate) fn new_shared(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:Arc<owned_async::Options>)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
-  Ok(Self{events:None,output_report:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
+  Ok(Self{events:None,output_report:None,unreported_stats:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
  /// Any Actor state without `Owned<T>` boundary carriers can stay in native
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
@@ -299,6 +303,25 @@ impl Actor{
  fn collect_unreported_output(&self,frame:&owned_async::Frame){
   // The frame already charged output quotas; empty turns need no report lock.
   if !frame.output().is_empty(){if let Some(report)=&self.output_report{report.collect_output(frame.output());}}
+ }
+ #[inline]
+ fn record_unreported_stats(&mut self){
+  if self.output_report.is_some(){self.unreported_stats.get_or_insert_default().merge(&self.last_stats);}
+ }
+ #[inline]
+ fn record_fast_stats(&mut self,burst:&mut FastBurst){
+  // A completed reusable frame keeps the same backend for the whole burst.
+  // Account the labels once, and the actual resource usage on every turn.
+  if burst.reported_backend{
+   if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);return;}
+  }
+  self.record_unreported_stats();
+  burst.reported_backend=true;
+ }
+ pub(crate) fn flush_unreported_stats(&mut self){
+  if let (Some(report),Some(stats))=(&self.output_report,self.unreported_stats.take()){
+   report.collect_stats(stats);
+  }
  }
  fn event_turn(&self,frame:&owned_async::Frame,handler:u32)->Option<crate::service_events::Turn>{
   let(id,journal)=self.events.as_ref()?;if !journal.enabled(){return None;}
@@ -471,6 +494,7 @@ impl Actor{
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
  /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
  pub(crate) fn plan_uses_wait_any(&self)->bool{self.plan.uses_wait_any}
+ pub(crate) fn is_sync_leaf(&self,handler:u32)->bool{self.plan.sync_local_handlers.contains(&handler)}
  pub(crate) fn try_call_callback(
   &mut self,
   handler:u32,
@@ -520,51 +544,57 @@ impl Actor{
   Ok(())
  }
  pub(crate) fn can_fast_direct(&self)->bool{
-  !self.closed&&!self.admission_closed&&self.current.is_none()&&self.queue.is_empty()
+  self.queue.is_empty()&&self.can_reuse_direct_frame()
+ }
+ fn can_reuse_direct_frame(&self)->bool{
+  !self.closed&&!self.admission_closed&&self.current.is_none()
    &&self.queued_upgrade.is_none()&&self.hot_state_eligible()
-   &&self.options.deadline.is_none()&&self.options.cancel.is_none()
-   // Every actor attached through `Service::attach_local` carries the service
-   // frame budget, so requiring `shared == None` disabled the reusable
-   // fast-direct frame for all production actors. A service (Finite/Control)
-   // budget keeps identical accounting: the frame charges it per operation.
-   // Scoped request/startup quotas stay on the general path.
+   &&self.options.cancel.is_none()
    &&self.options.shared.as_ref().is_none_or(|budget|!budget.is_scoped_work())
    &&self.events.as_ref().is_none_or(|(_,journal)|!journal.enabled())
  }
  /// Execute one direct fire-and-forget message inline using a stack-lived
- /// reusable `FastBurst` frame. Returns `Err((args, options))` to fall back
+ /// reusable `FastBurst` frame. Returns the arguments to fall back
  /// to the general queued path when the handler is multi-segment or custom.
+ /// The caller checks `can_reuse_direct_frame` while it owns the Actor.
  pub(crate) fn run_direct_fast(
   &mut self,
   handler_id:u32,
   args:owned_async::DirectArgs,
-  options:Option<owned_async::Options>,
+  options:Option<&owned_async::Options>,
   budget:u32,
   send_host:Option<&dyn owned_async::DirectSendHost>,
   burst:&mut Option<FastBurst>,
- )->Result<Poll,(owned_async::DirectArgs,Option<owned_async::Options>)>{
-  if !self.can_fast_direct(){return Err((args,options));}
-  let Some(signature)=self.plan.signature(handler_id) else{return Err((args,options));};
-  if signature.arguments.len()!=args.len(){return Err((args,options));}
-  let has_output=signature.output.is_some();
+ )->Result<Poll,owned_async::DirectArgs>{
+  if options.and_then(|opts|opts.shared.as_ref()).is_some_and(|budget|budget.is_scoped_work()){
+   return Err(args);
+  }
+  let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
+  let (arguments,has_output)=if reuse_hit{
+   let b=burst.as_ref().unwrap();
+   (b.arguments,b.has_output)
+  }else{
+   let Some(signature)=self.plan.signature(handler_id) else{return Err(args);};
+   (signature.arguments.len(),signature.output.is_some())
+  };
+  if arguments!=args.len(){return Err(args);}
   let state_len=self.plan.contract.state.len();
   // Ensure `hot_state` is loaded once per burst.
   if self.hot_state.is_none(){
-   let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err((args,options));};
-   let WireValue::Record(fields)=original.as_ref() else{return Err((args,options));};
+   let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(args);};
+   let WireValue::Record(fields)=original.as_ref() else{return Err(args);};
    let mut values=Vec::with_capacity(state_len);
    for field in &self.plan.contract.state{
-    let Some(raw)=fields.get(&field.id) else{return Err((args,options));};
-    let Ok(val)=decode_typed(&field.shape,raw) else{return Err((args,options));};
+    let Some(raw)=fields.get(&field.id) else{return Err(args);};
+    let Ok(val)=decode_typed(&field.shape,raw) else{return Err(args);};
     values.push(val);
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
-  let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
   if reuse_hit{
    let hot=self.hot_state.as_ref().unwrap();
    let b=burst.as_mut().unwrap();
-   let effective=match &options{
+   let effective=match options{
     Some(custom)=>{b.frame.adopt_options(custom);b.custom_options=true;custom},
     None=>{
      if b.custom_options{b.frame.adopt_options(self.options.as_ref());b.custom_options=false;}
@@ -573,30 +603,30 @@ impl Actor{
    };
    if b.frame.reset_reusable(&hot.values,args.as_slice(),effective).is_err(){
     *burst=None;
-    return Err((args,options));
+    return Err(args);
    }
   }else{
-   let Some(plan)=self.plan.handlers.get(&handler_id) else{return Err((args,options));};
-   if !owned_async::Frame::is_single_segment_complete(plan){return Err((args,options));}
+   let Some(plan)=self.plan.handlers.get(&handler_id) else{return Err(args);};
+   if !owned_async::Frame::is_single_segment_complete(plan){return Err(args);}
    let hot=self.hot_state.as_ref().unwrap();
    let mut params=Vec::with_capacity(hot.values.len()+args.len());
    params.extend(hot.values.iter().cloned());
    params.extend(args.as_slice().iter().cloned());
    let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
    let custom_options=options.is_some();
-   let frame_opts=match options.clone(){Some(custom)=>custom,None=>self.options.as_ref().clone()};
+   let frame_opts=options.unwrap_or(self.options.as_ref()).clone();
    let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
     Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
-   ) else{return Err((args,options));};
+   ) else{return Err(args);};
    frame.set_reusable(true);
-   *burst=Some(FastBurst{handler_id,frame,custom_options});
+   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false});
   }
   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(handler_id));}
   let step=burst.as_mut().unwrap().frame.poll_with_send(budget,send_host);
   match step{
    owned_async::Poll::Complete(reply)=>{
-    let frame=&burst.as_ref().unwrap().frame;
-    self.last_stats=frame.statistics();self.collect_unreported_output(frame);
+    let b=burst.as_mut().unwrap();
+    self.last_stats=b.frame.statistics();self.collect_unreported_output(&b.frame);self.record_fast_stats(b);
     let committed=match reply{
      Some(Value::Record(mut values))=>{
       if has_output&&!values.is_empty(){values.remove(0);}
@@ -638,7 +668,8 @@ impl Actor{
     Ok(Poll::Awaiting(ticket))
    }
    owned_async::Poll::Failed(error)=>{
-    self.collect_unreported_output(&burst.as_ref().unwrap().frame);
+    let frame=&burst.as_ref().unwrap().frame;
+    self.last_stats=frame.statistics();self.collect_unreported_output(frame);self.record_unreported_stats();
     *burst=None;
     self.last_failure=Some(Box::new(fault(&error)));
     if let Some((id,j))=&self.events{j.trace.record(*id,"failure",Some(handler_id));}
@@ -691,7 +722,7 @@ impl Actor{
   self.flush_logs(&mut active);let execution_failed=result.is_err();
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
-  else{self.collect_unreported_output(&active.frame);}
+  else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   let handler=active.call.handler_id;
   if active.call.reply.is_discard()&&self.hot_state_eligible(){
    let result=result.and_then(|reply|{
@@ -752,16 +783,34 @@ impl Actor{
   self.poll_with_send(budget,None)
  }
  pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn owned_async::DirectSendHost>)->Poll{
+  self.poll_with_send_burst(budget,send_host,&mut None)
+ }
+ pub(crate) fn poll_with_send_burst(&mut self,budget:u32,send_host:Option<&dyn owned_async::DirectSendHost>,burst:&mut Option<FastBurst>)->Poll{
   if self.closed{return Poll::Idle;}
   self.apply_pending_upgrade();
   if self.current.is_none(){
-   let Some(queued)=self.queue.pop_front() else{return Poll::Idle;};
+   let Some(mut queued)=self.queue.pop_front() else{return Poll::Idle;};
    self.queued_bytes-=queued.bytes;
-   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(queued.call.handler_id));}
    self.last_stats=Default::default();
    self.remember_options(&queued.options);
    let mut reservation=queued.reservation;
    if let Some(slot)=reservation.as_mut(){slot.start();}
+   // Host admission can merge older direct messages into this FIFO. Run
+   // the head with the same reusable frame while the tail stays in order.
+   if queued.call.reply.is_discard()&&queued.report.is_none()&&self.can_reuse_direct_frame(){
+    let options=if queued.options.cancel.is_none()&&queued.options.same_detached_limits(self.options.as_ref()){
+     None
+    }else{Some(&queued.options)};
+    let args=owned_async::DirectArgs::from_vec(std::mem::take(&mut queued.call.arguments));
+    match self.run_direct_fast(queued.call.handler_id,args,options,budget,send_host,burst){
+     Ok(polled)=>{
+      if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){self.attach_active_mailbox(reservation);}
+      return polled;
+     }
+     Err(args)=>queued.call.arguments=args.into_vec(),
+    }
+   }
+   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(queued.call.handler_id));}
    match self.start(queued.call,queued.options,queued.report){
     Ok(mut active)=>{active._reservation=reservation;self.current=Some(Box::new(active));},
     Err((call,fault))=>{
@@ -790,6 +839,7 @@ impl Actor{
   }
  }
  pub fn take_request(&mut self)->Option<AwaitRequest>{self.current.as_mut()?.frame.take_request()}
+ pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{self.current.as_mut()?.frame.take_partial_write()}
  pub fn resume(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),owned_async::Error>{
   let active=self.current.as_mut().ok_or(owned_async::Error::NotWaiting)?;
   let result=active.frame.resume(ticket,reply);
@@ -805,7 +855,7 @@ impl Actor{
   self.flush_logs(&mut active);self.publish_failure(&active,&fault,"retire");
   self.last_stats=active.frame.statistics();
   if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
-  else{self.collect_unreported_output(&active.frame);}
+  else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   self.last_failure=Some(Box::new(fault.clone()));active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }
   /// Eagerly execute one local `request` inline inside the caller's worker
@@ -884,7 +934,7 @@ impl Actor{
      return Ok(SyncLocalOutcome::Fallback);
     };
     frame.set_reusable(true);
-    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false}));
+    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false}));
    }
    if let Some(slot)=reservation.as_mut(){slot.start();}
    self.remember_options(options);
@@ -892,7 +942,7 @@ impl Actor{
    match step{
     owned_async::Poll::Complete(reply)=>{
      let frame=&self.cached_burst.as_ref().unwrap().frame;
-     self.last_stats=frame.statistics();self.collect_unreported_output(frame);
+     self.last_stats=frame.statistics();self.collect_unreported_output(frame);self.record_unreported_stats();
      match reply{
       Some(Value::Record(mut values))=>{
        let ret=if has_output{
@@ -927,7 +977,8 @@ impl Actor{
      Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev,reservation})
     }
     owned_async::Poll::Failed(error)=>{
-     self.collect_unreported_output(&self.cached_burst.as_ref().unwrap().frame);
+     let frame=&self.cached_burst.as_ref().unwrap().frame;
+     self.last_stats=frame.statistics();self.collect_unreported_output(frame);self.record_unreported_stats();
      self.cached_burst=None;
      let f=fault(&error);
      self.last_failure=Some(Box::new(f.clone()));
@@ -955,7 +1006,7 @@ impl Actor{
   self.cached_burst=None;
   self.hot_state=None;
   self.last_options=None;
-  self.discard_pending_upgrade();self.cancel_current();self.queue.clear();self.queued_bytes=0;
+  self.discard_pending_upgrade();self.cancel_current();self.flush_unreported_stats();self.queue.clear();self.queued_bytes=0;
  }
 }
 impl Drop for Actor{fn drop(&mut self){self.shutdown();}}
@@ -971,6 +1022,38 @@ mod prepared_tests{
   let reply=actor.try_call(1,vec![Value::U64(1)]).unwrap();
   for _ in 0..100{if matches!(actor.poll(32),Poll::Finished{committed:true,..}){return reply.recv().unwrap().unwrap();}}
   panic!("Actor did not finish")
+ }
+ #[test]
+ fn folded_direct_messages_reuse_frames_ahead_of_a_query(){
+  let source="actor Counter { state { total:u64=0 } on Push(v:u64) { state.total=state.total*10+v; } on Total()->u64 { return state.total; } }";
+  let program=celc_parser::parse(source).unwrap();
+  let plan=Arc::new(Plan::compile(&program,"Counter",1).unwrap());
+  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+  let prepared=celc_actor::local_actor::prepare(&program).unwrap();
+  let catalog=Arc::new(crate::local_actor::Catalog::compile(&prepared,Arc::clone(&image)).unwrap());
+  let driver=crate::local_actor::Driver::start(std::sync::Weak::new(),catalog,8,None).unwrap();
+  let report=driver.handle();
+  let options=owned_async::Options{deadline:Some(Instant::now()+std::time::Duration::from_secs(5)),..Default::default()};
+  let mut actor=Actor::new(plan,image,8,options).unwrap();
+  actor.track_output(Some(report.clone()));
+  for value in [2,4]{actor.admit_direct_send(1,owned_async::DirectArgs::One(Value::U64(value)),None,None).unwrap();}
+  let reply=actor.try_call(2,vec![]).unwrap();
+  actor.admit_direct_send(1,owned_async::DirectArgs::One(Value::U64(8)),None,None).unwrap();
+  let mut burst=None;
+  let mut expected=crate::eval::Stats::default();
+  for _ in 0..2{
+   assert!(matches!(actor.poll_with_send_burst(256,None,&mut burst),Poll::Finished{handler_id:1,committed:true,..}));
+   assert_eq!(burst.as_ref().map(|burst|burst.handler_id),Some(1));
+   expected.merge(&actor.statistics());
+  }
+  actor.flush_unreported_stats();
+  assert_eq!(report.report().stats,expected);
+  assert!(matches!(actor.poll_with_send_burst(256,None,&mut burst),Poll::Finished{handler_id:2,committed:true,..}));
+  assert_eq!(reply.try_recv().unwrap().unwrap(),WireValue::U64(24));
+  assert!(matches!(actor.poll_with_send_burst(256,None,&mut burst),Poll::Finished{handler_id:1,committed:true,..}));
+  expected.merge(&actor.statistics());
+  actor.flush_unreported_stats();
+  assert_eq!(report.report().stats,expected);
  }
  #[test]
  fn handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids(){

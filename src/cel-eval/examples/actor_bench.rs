@@ -26,6 +26,35 @@ const SOURCE: &str = r#"actor Counter {
  state { total:u64=0 }
  on Add(value:u64)->u64 { state.total+=value;return state.total; }
 }"#;
+const LOCAL_CALL_SOURCE: &str = r#"
+actor Counter {
+    state { total:u64=0 }
+    on Add(value:u64)->u64 { state.total+=value; return state.total; }
+}
+fn relay(target:ActorRef<Counter>,count:u64)->u64 {
+    remaining:u64=count;
+    last:u64=0;
+    while remaining>0 {
+        last=call(target,Counter::Add(1));
+        remaining-=1;
+    }
+    return last;
+}
+actor Caller {
+    state { target:Option<ActorRef<Counter>>=None }
+    on Initialize() {
+        counter:ActorRef<Counter>=spawn(Counter);
+        state.target=Some(counter);
+    }
+    on Run(count:u64)->u64 {
+        case clone(state.target) of
+            Some(target) -> return relay(target,count);
+            None -> return 0;
+        end
+    }
+}
+"#;
+const LOCAL_CALL_BATCH: u64 = 64;
 const TIME: Duration = Duration::from_secs(10);
 fn identity(name: &str, id: u8) -> NodeIdentity {
     NodeIdentity::new(
@@ -92,9 +121,32 @@ fn report(case: &str, trial: u64, count: u64, mut latency: Vec<u64>, metrics: su
     let (wall, cpu, rss, cycles) = metrics.finish();
     latency.sort_unstable();
     let handoff=format!("{},\"actor_profile\":{},\"handoff_profile\":{}",handoff.map(|stats|format!(",\"direct_submissions\":{},\"queued_submissions\":{},\"idle_socket_completions\":{},\"handoff_scope\":\"endpoint-including-warmup\"",stats.direct_submissions,stats.queued_submissions,stats.idle_socket_completions)).unwrap_or_default(),cfg!(feature="actor-profile"),cfg!(feature="handoff-profile"));
-    println!("{{\"kind\":\"cer_actor\",\"case\":\"{case}\",\"trial\":{trial},\"window\":1,\"completed\":{count},\"wall_seconds\":{:.6},\"rpc_per_second\":{:.3},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"cpu_seconds\":{},\"cpu_cycles_per_rpc\":{},\"rss_bytes\":{}{handoff}}}",
+    let calls_per_sample=if case=="local-actor-call"{LOCAL_CALL_BATCH}else{1};
+    println!("{{\"kind\":\"cer_actor\",\"case\":\"{case}\",\"trial\":{trial},\"window\":1,\"calls_per_sample\":{calls_per_sample},\"completed\":{count},\"wall_seconds\":{:.6},\"rpc_per_second\":{:.3},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"cpu_seconds\":{},\"cpu_cycles_per_rpc\":{},\"rss_bytes\":{}{handoff}}}",
   wall.as_secs_f64(),count as f64/wall.as_secs_f64(),support::percentile(&latency,50),support::percentile(&latency,95),support::percentile(&latency,99),
   support::number(cpu),support::number(cycles.map(|v|v as f64/count as f64)),support::memory(rss));
+}
+fn local_actor_call(trial: u64, duration: Duration, warmup: Duration) {
+    let mut session = Plan::compile(LOCAL_CALL_SOURCE, "Caller", Config::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let initialized = session.request_values(1, vec![], Instant::now() + TIME).unwrap();
+    assert!(initialized.outcome.error.is_none(), "{:?}", initialized.outcome.error);
+    let mut expected = 0;
+    let mut request = || {
+        expected += LOCAL_CALL_BATCH;
+        let execution = session
+            .request_values(2, vec![Value::U64(LOCAL_CALL_BATCH)], Instant::now() + TIME)
+            .unwrap();
+        assert!(execution.outcome.error.is_none(), "{:?}", execution.outcome.error);
+        assert_eq!(execution.outcome.reply, Some(Value::U64(expected)));
+    };
+    phase(warmup, &mut request);
+    let metrics = support::Metrics::start();
+    let (count, latency) = phase(duration, &mut request);
+    report("local-actor-call", trial, count * LOCAL_CALL_BATCH, latency, metrics, None);
+    session.shutdown();
 }
 fn local(trial: u64, duration: Duration, warmup: Duration) {
     let mut session = Plan::compile(SOURCE, "Counter", Config::default())
@@ -233,6 +285,14 @@ fn main() {
     let duration = Duration::from_millis(support::option("--duration-ms", 2000));
     let warmup = Duration::from_millis(support::option("--warmup-ms", 300));
     for trial in 1..=support::option("--trials", 3) {
+        if support::option("--local-actor-only", 0) != 0 {
+            local_actor_call(trial, duration, warmup);
+            continue;
+        }
+        if support::option("--local-only", 0) != 0 {
+            local(trial, duration, warmup);
+            continue;
+        }
         if support::option("--blocking-only", 0) != 0 {
             remote(trial,duration,warmup,false,true);
             continue;

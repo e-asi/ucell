@@ -64,6 +64,13 @@ fn valid(response:&WireResponse)->Result<(),ResponseError>{
  }
  Ok(())
 }
+/// Largest frame for a fixed-width response value, including error statuses.
+pub fn fixed_reply_size(value:&Value)->Option<usize>{
+ match value{
+  Value::Null|Value::Bool(_)|Value::I64(_)|Value::U64(_)=>cel_schema::encoded_size(value).ok().map(|size|HEADER+size),
+  _=>None,
+ }
+}
 pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
  valid(response)?;
  let size=cel_schema::encoded_size(&response.value)?;

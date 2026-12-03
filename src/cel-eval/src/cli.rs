@@ -259,7 +259,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       .parse::<u64>().map_err(|_|format!("{value} requires a positive integer"))?;
      if number==0{return Err(format!("{value} requires a positive integer"));}
      match value.as_str(){
-      "--fuel"=>result.options.fuel=number,
+      "--fuel"=>{result.options.fuel=number;result.runtime.shared_actor_budget=true;},
       "--timeout-ms"=>{
        result.timeout_ms=Some(number);
        if !matches!(result.command.as_str(),"serve"|"serve-node"|"shell"){result.options.deadline=Some(Instant::now().checked_add(Duration::from_millis(number)).ok_or("timeout is too large")?);}

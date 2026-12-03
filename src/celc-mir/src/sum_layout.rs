@@ -47,6 +47,12 @@ enum ByteStorage {
     Vector(Arc<Vec<u8>>),
     Word(Arc<FrozenBytes<[u8; 8]>>),
     Snapshot(Arc<FrozenBytes<Arc<[u8]>>>),
+    BatchSlice { batch: Arc<SharedBatch>, index: u32 },
+}
+
+struct SharedBatch {
+    backing: Arc<Vec<u8>>,
+    slices: Vec<(u32, u32, OnceLock<Arc<Vec<u8>>>)>,
 }
 
 // Existing users can retain an Arc<Vec<u8>>. Build that representation only
@@ -85,12 +91,50 @@ impl SharedBytes {
     #[inline] pub fn with_capacity(cap: usize) -> Self { Self::from_vec(Vec::with_capacity(cap)) }
     #[inline] pub fn from_vec(v: Vec<u8>) -> Self { Self::from_arc(Arc::new(v)) }
     #[inline] pub fn from_arc(v: Arc<Vec<u8>>) -> Self { Self(ByteStorage::Vector(v)) }
+    /// Create a batch of copy-on-write sub-slices sharing one backing allocation.
+    pub fn from_batch(backing: Vec<u8>, ranges: &[(u32, u32)]) -> Vec<Self> {
+        Self::from_batch_arc(Arc::new(backing), ranges)
+    }
+    /// Share dense batches. Compact small or sparse payloads so retaining
+    /// one tiny value cannot pin an otherwise unused socket slab.
+    pub fn from_batch_arc(backing: Arc<Vec<u8>>, ranges: &[(u32, u32)]) -> Vec<Self> {
+        let capacity = backing.capacity();
+        let min_shared_slice = capacity.div_ceil(64);
+        let shared_bytes = ranges.iter().map(|&(_, len)| len as usize)
+            .filter(|&len| len >= min_shared_slice).sum::<usize>();
+        let copy = |start: u32, len: u32| {
+            let start = start as usize;
+            Self::from_vec(backing[start..start + len as usize].to_vec())
+        };
+        if shared_bytes < capacity.div_ceil(8) {
+            return ranges.iter().map(|&(start, len)| copy(start, len)).collect();
+        }
+        let mut slices = Vec::with_capacity(ranges.len());
+        for &(start, len) in ranges {
+            slices.push((start, len, OnceLock::new()));
+        }
+        let batch = Arc::new(SharedBatch { backing, slices });
+        ranges.iter().enumerate().map(|(index, &(start, len))| {
+            if (len as usize) < min_shared_slice {
+                let start = start as usize;
+                Self::from_vec(batch.backing[start..start + len as usize].to_vec())
+            } else {
+                Self(ByteStorage::BatchSlice { batch: Arc::clone(&batch), index: index as u32 })
+            }
+        })
+            .collect()
+    }
 
     #[inline] pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             ByteStorage::Vector(v) => v.as_slice(),
             ByteStorage::Word(v) => &v.data,
             ByteStorage::Snapshot(v) => &v.data,
+            ByteStorage::BatchSlice { batch, index } => {
+                let (start, len, _) = &batch.slices[*index as usize];
+                let s = *start as usize;
+                &batch.backing[s..s + *len as usize]
+            }
         }
     }
 
@@ -101,6 +145,7 @@ impl SharedBytes {
             ByteStorage::Vector(v) => v.capacity(),
             ByteStorage::Word(_) => 8,
             ByteStorage::Snapshot(v) => v.data.len(),
+            ByteStorage::BatchSlice { batch, index } => batch.slices[*index as usize].1 as usize,
         }
     }
 
@@ -114,6 +159,13 @@ impl SharedBytes {
             ByteStorage::Vector(_) => None,
             ByteStorage::Word(v) => Some(v.writable_vector()),
             ByteStorage::Snapshot(v) => Some(v.writable_vector()),
+            ByteStorage::BatchSlice { batch, index } => {
+                let (start, len, cell) = &batch.slices[*index as usize];
+                Some(cell.get().cloned().unwrap_or_else(|| {
+                    let s = *start as usize;
+                    Arc::new(batch.backing[s..s + *len as usize].to_vec())
+                }))
+            }
         };
         if let Some(vector) = vector { self.0 = ByteStorage::Vector(vector); }
         let ByteStorage::Vector(vector) = &mut self.0 else { unreachable!() };
@@ -131,6 +183,11 @@ impl SharedBytes {
             ByteStorage::Vector(v) => Arc::unwrap_or_clone(v),
             ByteStorage::Word(v) => v.into_vec(),
             ByteStorage::Snapshot(v) => v.into_vec(),
+            ByteStorage::BatchSlice { batch, index } => {
+                let (start, len, _) = &batch.slices[index as usize];
+                let s = *start as usize;
+                batch.backing[s..s + *len as usize].to_vec()
+            }
         }
     }
 
@@ -140,6 +197,13 @@ impl SharedBytes {
             ByteStorage::Vector(v) => v,
             ByteStorage::Word(v) => v.as_arc(),
             ByteStorage::Snapshot(v) => v.as_arc(),
+            ByteStorage::BatchSlice { batch, index } => {
+                let (start, len, cell) = &batch.slices[*index as usize];
+                cell.get_or_init(|| {
+                    let s = *start as usize;
+                    Arc::new(batch.backing[s..s + *len as usize].to_vec())
+                })
+            }
         }
     }
 }
@@ -1335,6 +1399,41 @@ mod tests{
    assert_eq!(std::mem::size_of::<Value>(),48);
    assert_eq!(std::mem::size_of::<Option<Value>>(),48);
   }
+ }
+
+ #[test]
+ fn batch_slices_share_backing_and_detach_independently_on_write(){
+  let backing=b"alpha-beta-gamma".to_vec();
+  let mut parts=SharedBytes::from_batch(backing,&[(0,5),(6,4),(11,5)]);
+  assert_eq!(parts[0].as_slice(),b"alpha");
+  assert_eq!(parts[1].as_slice(),b"beta");
+  assert_eq!(parts[2].as_slice(),b"gamma");
+  assert_eq!(parts[1].capacity(),4);
+  let arc1=Arc::clone(parts[1].as_arc());
+  assert_eq!(arc1.as_slice(),b"beta");
+  parts[1].push(b'!');
+  assert_eq!(parts[1].as_slice(),b"beta!");
+  assert_eq!(arc1.as_slice(),b"beta");
+  assert_eq!(parts[0].as_slice(),b"alpha");
+  assert_eq!(parts[2].clone().into_vec(),b"gamma");
+ }
+
+ #[test]
+ fn small_and_sparse_batch_slices_release_the_receive_slab(){
+  let slab=Arc::new(vec![42;64*1024]);
+  let retained=Arc::downgrade(&slab);
+  let tiny=SharedBytes::from_batch_arc(slab,&[(0,1)]);
+  assert!(retained.upgrade().is_none());
+  assert_eq!(tiny[0].as_slice(),[42]);
+
+  let slab=Arc::new(vec![7;64*1024]);
+  let retained=Arc::downgrade(&slab);
+  let mut batch=SharedBytes::from_batch_arc(slab,&[(0,8192),(8192,1)]);
+  assert!(retained.upgrade().is_some());
+  let tiny=batch.pop().unwrap();
+  drop(batch);
+  assert!(retained.upgrade().is_none());
+  assert_eq!(tiny.as_slice(),[7]);
  }
 
  #[test]

@@ -1,9 +1,12 @@
 //! Opt-in standard I/O driver for scheduled Owned async Actors. Files run on
 //! a bounded blocking pool; TCP exchanges and persistent sockets share one
 //! I/O owner thread with bounded Mio readiness turns.
-//! No filesystem calls, DNS resolution, socket I/O or sleeps run on an Actor
-//! worker. All completed replies retain their operation permit until admitted
-//! or fenced out; registry backpressure never re-executes an operation.
+//! No filesystem calls, DNS resolution, blocking socket I/O or sleeps run on
+//! an Actor worker; controller-owned passive plain TCP streams may take a
+//! non-blocking Packet4 fast path via `DirectTcp` and fall back to the Mio
+//! owner on `WouldBlock`, active mode, TLS, or ownership handoff. All
+//! completed replies retain their operation permit until admitted or fenced
+//! out; registry backpressure never re-executes an operation.
 mod active;
 mod protocols;
 use std::collections::{BTreeMap,HashMap,VecDeque};
@@ -20,7 +23,7 @@ use cel_net::exchange::WakeHandle;
 use cel_net::sockets;
 use celc_async_mir::builtins;
 use celc_mir::sum_layout::{Value,ValueShape};
-use crate::{Fault,scheduled_actor::{Effect,Reply,ScheduledActor},wait_registry::WaitError};
+use crate::{Fault,scheduled_actor::{Effect,Reply,ScheduledActor},wait_registry::{Packet4Reply,WaitError}};
 
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{mutex.lock().unwrap_or_else(|p|p.into_inner())}
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
@@ -75,7 +78,8 @@ struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::s
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
 struct Shared{
  observer:SyncSender<ObserverQuery>,
- sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,budget:Mutex<Budget>,
+ sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,io_sleeping:AtomicBool,budget:Mutex<Budget>,
+ direct_sockets:Mutex<HashMap<u64,Arc<sockets::DirectTcp>>>,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  abandoned:Mutex<Vec<u64>>,retiring:Mutex<Vec<(u64,Arc<AtomicBool>)>>,sockets:AtomicUsize,
 }
@@ -87,6 +91,19 @@ struct Job{effect:Effect,permit:Permit,socket_handle:Option<u64>,target:Option<W
 struct Blocking{job:Job,cancel:Arc<AtomicBool>}
 struct BlockingDone{id:u64,result:Result<Value,String>,_permit:Permit}
 struct Completed{protocol:Option<protocols::Context>,reply:Option<Reply>,_permit:Permit,socket:Option<u64>,resource:Option<u64>,adopted:Vec<u64>}
+impl Completed{
+ fn try_publish(mut self,shared:&Shared)->Option<Self>{
+  match self.reply.take().unwrap().try_deliver(){
+   Ok(_)=>{
+    if let Some(context)=&mut self.protocol{context.publish();}
+    self.socket=None;self.adopted.clear();shared.delivered.fetch_add(1,Ordering::Relaxed);
+    None
+   },
+   Err((WaitError::BufferFull,reply))=>{self.reply=Some(reply);Some(self)},
+   Err(_)=>{shared.discarded.fetch_add(1,Ordering::Relaxed);None},
+  }
+ }
+}
 impl Drop for Completed{
  fn drop(&mut self){if let Some(reply)=&self.reply{reply.cancel_wait();}
 if let Some(handle)=self.socket.take(){self.adopted.push(handle);}
@@ -99,6 +116,12 @@ impl Handle{
  /// on the I/O owner, not merely removal from the Actor registry.
  pub(crate) fn retire_actor(&self,id:u64)->Arc<AtomicBool>{
   let done=Arc::new(AtomicBool::new(false));lock(&self.shared.retiring).push((id,Arc::clone(&done)));let _=self.shared.waker.wake();done
+ }
+ pub(crate) fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
+  lock(&self.shared.direct_sockets).get(&handle).cloned()
+ }
+ pub(crate) fn max_bytes(&self)->usize{
+  self.shared.config.max_bytes
  }
  pub(crate) fn stats(&self)->Stats{self.read_stats(&lock(&self.shared.budget))}
  pub(crate) fn observer_stats(&self)->Option<(Stats,&Config)>{Some((self.read_stats(&*self.shared.budget.try_lock().ok()?),&self.shared.config))}
@@ -145,7 +168,11 @@ impl Handle{
    Some(sender)=>sender.try_send(job),None=>Err(TrySendError::Disconnected(job)),
   }};
   match result{
-   Ok(())=>{self.shared.submitted.fetch_add(1,Ordering::Relaxed);let _=self.shared.waker.wake();Ok(())},
+   Ok(())=>{
+    self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+    if self.shared.io_sleeping.load(Ordering::SeqCst){let _=self.shared.waker.wake();}
+    Ok(())
+   },
    Err(TrySendError::Full(job))|Err(TrySendError::Disconnected(job))=>{
     let Job{effect,permit,..}=job;drop(permit);Err((invalid("standard I/O admission closed or full"),effect))
    },
@@ -168,8 +195,8 @@ impl Driver{
   let pool=EffectExecutor::new(config.file_workers,config.max_inflight).map_err(input)?;
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);
-  let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),
-   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
+  let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
+   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:Mutex::new(HashMap::new()),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
   let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,pool,queries))?;
   Ok(Self{handle,thread:Some(thread)})
@@ -213,14 +240,22 @@ fn live(shared:&Shared,effect:&Effect)->bool{!shared.closed.load(Ordering::Acqui
 fn shutdown_socket_result(callee:&str)->Result<Value,String>{
  if matches!(callee,builtins::TCP_RAW_SHUTDOWN|builtins::TCP_ACCEPT_SHUTDOWN|builtins::TCP_EXACT_SHUTDOWN){Err("service is shutting down".into())}else{Ok(Value::None)}
 }
+fn matches_socket_result_shape(callee:&str,shape:Option<&ValueShape>)->bool{
+ let Some(ValueShape::Result(ok,err))=shape else{return false;};
+ if err.as_ref()!=&ValueShape::HeapText{return false;}
+ match callee{
+  builtins::TCP_READ_FRAMES=>matches!(ok.as_ref(),ValueShape::Option(inner) if matches!(inner.as_ref(),ValueShape::Vector(elem) if elem.as_ref()==&ValueShape::Binary)),
+  builtins::TCP_WRITE_FRAMES|builtins::TCP_WRITE|builtins::TCP_WRITE_VECTORED|builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_FRAME2|builtins::TCP_WRITE_LINE|builtins::TCP_LISTEN|builtins::TLS_LISTEN|builtins::TCP_CONNECT|builtins::TLS_CONNECT|builtins::TLS_CONNECT_CA|builtins::TCP_ACCEPT|builtins::TCP_ACCEPT_SHUTDOWN=>ok.as_ref()==&ValueShape::U64,
+  builtins::TCP_READ|builtins::TCP_RAW_SHUTDOWN|builtins::TCP_READ_EXACT|builtins::TCP_EXACT_SHUTDOWN=>ok.as_ref()==&ValueShape::Binary,
+  builtins::TCP_READ_FRAME|builtins::TCP_READ_FRAME2|builtins::TCP_READ_LINE|builtins::TCP_READ_UNTIL|builtins::TCP_FRAME_SHUTDOWN|builtins::TCP_FRAME2_SHUTDOWN|builtins::TCP_LINE_SHUTDOWN|builtins::TCP_UNTIL_SHUTDOWN=>matches!(ok.as_ref(),ValueShape::Option(inner) if inner.as_ref()==&ValueShape::Binary),
+  builtins::TCP_CLOSE|builtins::TCP_ACTIVE|builtins::TCP_NODELAY|builtins::TCP_SET_NODELAY|TRANSFER=>ok.as_ref()==&ValueShape::Bool,
+  builtins::TCP_LOCAL_ADDR|builtins::TCP_PEER_ADDR=>ok.as_ref()==&ValueShape::HeapText,
+  _=>ok.as_ref()==&ValueShape::U64,
+ }
+}
 fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
- let request=effect.request();let output=match request.callee.as_str(){
-  builtins::TCP_READ|builtins::TCP_RAW_SHUTDOWN|builtins::TCP_READ_EXACT|builtins::TCP_EXACT_SHUTDOWN=>ValueShape::Binary,
-  builtins::TCP_READ_FRAME|builtins::TCP_READ_FRAME2|builtins::TCP_READ_LINE|builtins::TCP_READ_UNTIL|builtins::TCP_FRAME_SHUTDOWN|builtins::TCP_FRAME2_SHUTDOWN|builtins::TCP_LINE_SHUTDOWN|builtins::TCP_UNTIL_SHUTDOWN=>ValueShape::Option(Box::new(ValueShape::Binary)),
-  builtins::TCP_CLOSE|builtins::TCP_ACTIVE|builtins::TCP_NODELAY|builtins::TCP_SET_NODELAY|TRANSFER=>ValueShape::Bool,builtins::TCP_LOCAL_ADDR|builtins::TCP_PEER_ADDR=>ValueShape::HeapText,
-  _=>ValueShape::U64,
- };
- if request.result_shape!=Some(ValueShape::Result(Box::new(output),Box::new(ValueShape::HeapText))){return Err(invalid("socket reply signature mismatch"));}
+ let request=effect.request();
+ if !matches_socket_result_shape(request.callee.as_str(),request.result_shape.as_ref()){return Err(invalid("socket reply signature mismatch"));}
  let bytes=match(request.callee.as_str(),request.arguments.as_slice()){
   (builtins::TCP_LISTEN|builtins::TCP_CONNECT,[Value::Text(address)])if address.len()<=128&&!address.contains('\0')=>address.len(),
   (builtins::TLS_LISTEN,[Value::Text(address),Value::Text(certificate),Value::Text(key)])if address.len()<=128&&!address.contains('\0')&&certificate.len()<=65536&&key.len()<=65536=>address.len()+certificate.len()+key.len(),
@@ -232,14 +267,18 @@ fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
   (builtins::TCP_ACTIVE,[Value::U64(_),Value::U64(_),Value::U64(_),Value::U64(packet),Value::U64(limit)]) if matches!(packet,0|1|2|4)&&*limit>0&&*limit<=config.max_bytes as u64=>0,
   (builtins::TCP_SET_NODELAY,[Value::U64(_),Value::Bool(_)])=>0,
   (builtins::TCP_WRITE|builtins::TCP_WRITE_FRAME|builtins::TCP_WRITE_LINE,[Value::U64(_),Value::Bytes(bytes)])if bytes.len()<=config.max_bytes=>bytes.len()+4,
-  (builtins::TCP_WRITE_VECTORED,[Value::U64(_),Value::Vector{elements,..}]) if elements.len()<=256=>{
+  (builtins::TCP_READ_FRAMES,[Value::U64(_),Value::U64(limit),Value::U64(count)])
+   if *limit>0&&*limit<=config.max_bytes as u64&&(1..=sockets::MAX_FRAMES as u64).contains(count)=>*limit as usize+*count as usize*4,
+  (name @ (builtins::TCP_WRITE_VECTORED|builtins::TCP_WRITE_FRAMES),[Value::U64(_),Value::Vector{elements,..}])=>{
+   let framed=name==builtins::TCP_WRITE_FRAMES;
+   if elements.len()>if framed{sockets::MAX_FRAMES}else{256}{return Err(invalid("too many socket write chunks"));}
    let mut total=0usize;
    for item in elements{
     let Value::Bytes(bytes)=item else{return Err(invalid("vectored write chunks must be Binary"))};
     total=total.saturating_add(bytes.len());
     if total>config.max_bytes{return Err(invalid("vectored write exceeds byte limit"));}
    }
-   total+4
+   total+if framed{elements.len()*4}else{4}
   },
   (builtins::TCP_WRITE_FRAME2,[Value::U64(_),Value::Bytes(bytes)])if bytes.len()<=config.max_bytes=>bytes.len()+2,
   _=>return Err(invalid("invalid socket arguments or byte limits")),
@@ -277,6 +316,22 @@ fn socket_request(effect:&mut Effect)->io::Result<sockets::Request>{
   },
   builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN=>{let Some(Value::Bytes(delimiter))=args.next()else{return Err(input("socket read delimiter missing"))};let Some(Value::U64(limit))=args.next()else{return Err(input("socket read limit missing"))};sockets::Request::ReadUntil(handle,limit as usize,delimiter.into_vec())},
   builtins::TCP_WRITE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};sockets::Request::Write(handle,bytes.into_vec())},
+  builtins::TCP_READ_FRAMES=>{
+   let (Some(Value::U64(limit)),Some(Value::U64(count)))=(args.next(),args.next())else{return Err(input("missing Packet4 batch read limits"));};
+   sockets::Request::ReadFrames(handle,limit as usize,count as usize)
+  },
+  builtins::TCP_WRITE_FRAMES=>{
+   if let Some(partial)=effect.take_partial_write(){
+    return Ok(sockets::Request::WritePartial(handle,partial));
+   }
+   let Some(Value::Vector{elements,..})=args.next()else{return Err(input("socket vectored write chunks missing"))};
+   let mut chunks=Vec::with_capacity(elements.len());
+   for item in elements{
+    let Value::Bytes(bytes)=item else{return Err(input("vectored write chunk must be Binary"))};
+    chunks.push(Arc::clone(bytes.as_arc()));
+   }
+   sockets::Request::WriteFrames(handle,chunks)
+  },
   builtins::TCP_WRITE_VECTORED=>{
    let Some(Value::Vector{elements,..})=args.next()else{return Err(input("socket vectored write chunks missing"))};
    let mut chunks=Vec::with_capacity(elements.len());
@@ -305,14 +360,49 @@ impl SocketOwner{
   self.actor.upgrade().is_none_or(|actor|actor.is_closed())||self.scope.as_ref().is_some_and(|(budget,deadline)|budget.upgrade().is_none_or(|budget|budget.failure().is_some())||deadline.is_some_and(|at|Instant::now()>=at))
  }
 }
-fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut BTreeMap<u64,SocketOwner>){
- let owner=SocketOwner::for_effect(&job.effect,job.effect.socket_owner());
+fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut BTreeMap<u64,SocketOwner>,shared:&Shared){
+ let result=match result{
+  Ok(sockets::Value::Frames(frames)) if job.effect.request().callee==builtins::TCP_READ_FRAMES=>{
+   packet4_completion(job,Packet4Reply::Frames(frames),replies);return;
+  },
+  Ok(sockets::Value::Count(count)) if job.effect.request().callee==builtins::TCP_WRITE_FRAMES=>{
+   packet4_completion(job,Packet4Reply::Written(count),replies);return;
+  },
+  result=>result,
+ };
  let mut created=None;let result=result.map(|value|match value{
-  sockets::Value::Handle(handle)=>{created=Some(handle);Value::U64(handle)},sockets::Value::Count(count)=>Value::U64(count),
+  sockets::Value::Handle(handle)=>{created=Some((handle,SocketOwner::for_effect(&job.effect,job.effect.socket_owner())));Value::U64(handle)},sockets::Value::Count(count)=>Value::U64(count),
   sockets::Value::Closed(flag)|sockets::Value::OptionValue(flag)=>Value::Bool(flag),sockets::Value::Address(address)=>Value::Text(address),sockets::Value::Bytes(bytes)=>Value::Bytes(bytes.into()),
   sockets::Value::Frame(bytes)=>bytes.map(|bytes|Value::Some(Box::new(Value::Bytes(bytes.into())))).unwrap_or(Value::None),
+  sockets::Value::Frames(frames)=>frames.map(|frames|{
+   let capacity=frames.len();let elements=frames.into_iter().map(|frame|Value::Bytes(frame.into())).collect();
+   Value::Some(Box::new(Value::Vector{capacity,elements}))
+  }).unwrap_or(Value::None),
  }).map_err(|error|error.to_string());
- if let Some(mut completed)=complete(job,result){if let Some(handle)=created{owners.insert(handle,owner);}completed.socket=created;replies.push_back(completed);}else if let Some(handle)=created{sockets.close(handle);}
+ if let Some(mut completed)=complete(job,result){
+  if let Some((handle,owner))=created{
+   if let Some(direct)=sockets.direct_tcp(handle){
+    direct.set_owner(owner.actor_id);
+    lock(&shared.direct_sockets).insert(handle,direct);
+   }
+   owners.insert(handle,owner);completed.socket=Some(handle);
+  }
+  replies.push_back(completed);
+ }else if let Some((handle,_))=created{sockets.close(handle);}
+}
+fn packet4_completion(job:Job,result:Packet4Reply,replies:&mut VecDeque<Completed>){
+ let Job{effect,permit,socket_handle,..}=job;
+ if permit.shared.closed.load(Ordering::Acquire){effect.cancel_wait();return;}
+ let reply=match effect.packet4_result(result){
+  Ok(reply)=>reply,
+  Err((fault,effect))=>{effect.fail(fault);return;},
+ };
+ let shared=Arc::clone(&permit.shared);
+ let completed=Completed{protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]};
+ // Established sockets need no publication of a new handle. Retire the
+ // effect on this poll turn when there are no older completion receipts.
+ if !replies.is_empty(){replies.push_back(completed);}
+ else if let Some(deferred)=completed.try_publish(&shared){replies.push_back(deferred);}
 }
 fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
  let Job{effect,permit,socket_handle,..}=job;
@@ -331,27 +421,37 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
  let mut protocols=protocols::Driver::new(sockets.slots());
  let mut owners=BTreeMap::<u64,SocketOwner>::new();
  let mut blocking=HashMap::<u64,Blocking>::new();
+ let mut prefetched:Option<Job>=None;
+ let mut did_socket_work=false;
+ let mut last_housekeeping=Instant::now();
  while !shared.closed.load(Ordering::Acquire){
-  if let Ok(q)=queries.try_recv(){
-   if !q.reply.is_closed(){
-    use std::ops::Bound::{Excluded,Unbounded};
-    let page=if q.ports{protocols.observer_page(q.after,q.limit)}else{
-     Some(owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit).filter_map(|(&id,o)|Some(ObserverResource::Socket{id,owner:o.actor_id,socket:sockets.observer_socket(id)?})).collect())
-    };
-    let _=q.reply.send(page);
+  let hot_turn=prefetched.is_some()&&blocking.is_empty()&&network.is_empty()&&replies.is_empty()&&last_housekeeping.elapsed()<Duration::from_micros(500);
+  if !hot_turn{
+   last_housekeeping=Instant::now();
+   if let Ok(q)=queries.try_recv(){
+    if !q.reply.is_closed(){
+     use std::ops::Bound::{Excluded,Unbounded};
+     let page=if q.ports{protocols.observer_page(q.after,q.limit)}else{
+      Some(owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit).filter_map(|(&id,o)|Some(ObserverResource::Socket{id,owner:o.actor_id,socket:sockets.observer_socket(id)?})).collect())
+     };
+     let _=q.reply.send(page);
+    }
    }
+   for handle in std::mem::take(&mut *lock(&shared.abandoned)){sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}
+   let now = Instant::now();
+   let retired = owners.iter().filter_map(|(&handle, owner)| {
+    let retire = !sockets.contains(handle) || owner.expired();
+    active.check_scope(handle, now, retire);
+    retire.then_some(handle)
+   }).collect::<Vec<_>>();
+   for handle in retired{sockets.close(handle);owners.remove(&handle);lock(&shared.direct_sockets).remove(&handle);}
   }
-  for handle in std::mem::take(&mut *lock(&shared.abandoned)){sockets.close(handle);}
-  let now = Instant::now();
-  let retired = owners.iter().filter_map(|(&handle, owner)| {
-   let retire = !sockets.contains(handle) || owner.expired();
-   active.check_scope(handle, now, retire);
-   retire.then_some(handle)
-  }).collect::<Vec<_>>();
-  for handle in retired{sockets.close(handle);owners.remove(&handle);}
   for _ in 0..64{
-   let Ok(mut job)=receiver.try_recv() else{break;};
-   if !live(&shared,&job.effect){job.effect.cancel_wait();continue;}
+   let Some(mut job)=prefetched.take().or_else(||receiver.try_recv().ok()) else{break;};
+   let is_p4=matches!(job.effect.request().callee.as_str(),builtins::TCP_READ_FRAMES|builtins::TCP_WRITE_FRAMES);
+   if is_p4{
+    if shared.closed.load(Ordering::Acquire){job.effect.cancel_wait();continue;}
+   }else if !live(&shared,&job.effect){job.effect.cancel_wait();continue;}
    if !job.unbounded_accept&&job.deadline<=Instant::now(){
     if job.effect.submission_started()||job.effect.begin_submission(){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}
     continue;
@@ -361,12 +461,19 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
    }else if job.effect.request().callee==ADOPT{
     let source=job.target.as_ref().and_then(Weak::upgrade);let target=job.effect.socket_owner();
     let handles=owners.iter().filter(|(_,owner)|source.as_ref().zip(owner.actor.upgrade().as_ref()).is_some_and(|(source,owner)|Arc::ptr_eq(source,owner))).map(|(handle,_)|*handle).collect::<Vec<_>>();
-    for handle in &handles{owners.insert(*handle,SocketOwner::for_effect(&job.effect,target.clone()));}
+    for handle in &handles{
+     let new_owner=SocketOwner::for_effect(&job.effect,target.clone());
+     if let Some(direct)=sockets.direct_tcp(*handle){direct.set_owner(new_owner.actor_id);direct.fence();}
+     owners.insert(*handle,new_owner);
+    }
     let protocol=source.as_ref().map(|actor|protocols.adopt(actor.id(),SocketOwner::for_effect(&job.effect,target)));
-    if let Some(mut reply)=complete(job,Ok(Value::Bool(true))){reply.adopted=handles;reply.protocol=protocol;replies.push_back(reply);}else{for handle in handles{sockets.close(handle);}}
+    if let Some(mut reply)=complete(job,Ok(Value::Bool(true))){reply.adopted=handles;reply.protocol=protocol;replies.push_back(reply);}else{for handle in handles{sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}}
    }else if job.effect.request().callee==builtins::TCP_ACTIVE{
     if !job.effect.begin_submission(){continue;}
     let result=active.configure(&job.effect,&owners,&mut sockets,&shared.config);
+    if let Some(handle)=job.socket_handle{
+     if let Some(direct)=sockets.direct_tcp(handle){direct.set_direct_enabled(!active.busy(handle));direct.fence();}
+    }
     if let Some(reply)=complete(job,result){replies.push_back(reply);}
    }else if job.effect.request().callee==TRANSFER{
     let handle=job.socket_handle.unwrap();
@@ -377,13 +484,18 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
      else if !controller.as_ref().zip(caller.as_ref()).is_some_and(|(owner,caller)|Arc::ptr_eq(owner,caller)){Err("only the current socket controller may transfer ownership".into())}
      else if target.as_ref().is_none_or(|target|target.is_closed()){Err("socket target Actor is closed".into())}
      else if active.busy(handle)||!sockets.is_idle(handle)||persistent.values().any(|job|job.socket_handle==Some(handle))||replies.iter().any(|reply|reply.resource==Some(handle)){Err("socket has pending operations or unpublished completions".into())}
-     else{owners.insert(handle,SocketOwner::for_effect(&job.effect,Arc::downgrade(target.as_ref().unwrap())));Ok(Value::Bool(true))};
+     else{
+      let new_owner=SocketOwner::for_effect(&job.effect,Arc::downgrade(target.as_ref().unwrap()));
+      if let Some(direct)=sockets.direct_tcp(handle){direct.set_owner(new_owner.actor_id);direct.fence();}
+      owners.insert(handle,new_owner);
+      Ok(Value::Bool(true))
+     };
     let transferred=result.is_ok();
     if let Some(mut reply)=complete(job,result){
      // Until acknowledgement publication, cancellation must not strand a
      // socket unknown to its new controller. Reuse creation's custody guard.
      if transferred{reply.socket=Some(handle);}replies.push_back(reply);
-    }else if transferred{sockets.close(handle);}
+    }else if transferred{sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}
    }else if builtins::is_socket(&job.effect.request().callee){
     if !job.effect.begin_submission(){continue;}
     if job.socket_handle.is_some_and(|h|active.busy(h))&&job.effect.request().callee.starts_with("std::net::tcp_read"){
@@ -426,45 +538,71 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
   }
-  for _ in 0..shared.config.max_inflight{match completed.try_recv(){
-   Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
-    let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
-    if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
-   },Err(_)=>break,
-  }}
-  let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
-  let expired=network.iter().filter(|(_,job)|Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
-  let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
-  protocols.poll(&mut replies);
-  for _ in 0..replies.len(){
-   let mut completed=replies.pop_front().unwrap();let reply=completed.reply.take().unwrap();
-   match reply.try_deliver(){
-    Ok(_)=>{if let Some(context)=&mut completed.protocol{context.publish();}completed.socket=None;completed.adopted.clear();shared.delivered.fetch_add(1,Ordering::Relaxed);},
-    Err((WaitError::BufferFull,reply))=>{completed.reply=Some(reply);replies.push_back(completed);continue;},
-    Err((_,_))=>{shared.discarded.fetch_add(1,Ordering::Relaxed);},
+  if !hot_turn{
+   for _ in 0..shared.config.max_inflight{match completed.try_recv(){
+    Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
+     let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
+     if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
+    },Err(_)=>break,
+   }}
+   let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+   for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   let expired=network.iter().filter(|(_,job)|Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+   for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+   for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   protocols.poll(&mut replies);
+   for _ in 0..replies.len(){
+    if let Some(deferred)=replies.pop_front().unwrap().try_publish(&shared){replies.push_back(deferred);}
    }
   }
   let deferred_replies=replies.len();
-  if shared.process.requested(){
-   let stopping=persistent.iter().filter(|(_,job)|builtins::observes_shutdown(&job.effect.request().callee)).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in stopping{if sockets.interrupt_for_shutdown(id){if let Some(job)=persistent.remove(&id){
-    let result=shutdown_socket_result(&job.effect.request().callee);
-    if let Some(reply)=complete(job,result){replies.push_back(reply);}
-   }}}
+  if !hot_turn{
+   if shared.process.requested(){
+    let stopping=persistent.iter().filter(|(_,job)|builtins::observes_shutdown(&job.effect.request().callee)).map(|(id,_)|*id).collect::<Vec<_>>();
+    for id in stopping{if sockets.interrupt_for_shutdown(id){if let Some(job)=persistent.remove(&id){
+     let result=shutdown_socket_result(&job.effect.request().callee);
+     if let Some(reply)=complete(job,result){replies.push_back(reply);}
+    }}}
+   }
+   let cancelled=network.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
+   for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
+   let cancelled=persistent.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
+   for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){job.effect.cancel_wait();}}
+   active.poll(&mut sockets,&mut next,&shared.process,shared.config.max_inflight);
   }
-  let cancelled=network.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
-  let cancelled=persistent.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){job.effect.cancel_wait();}}
-  active.poll(&mut sockets,&mut next,&shared.process,shared.config.max_inflight);
   // Publish new replies on the next turn. When only backpressured replies
   // remain, keep the bounded wait instead of spinning on the full mailbox.
   let timeout=if replies.len()>deferred_replies{Duration::ZERO}else{Duration::from_millis(10)};
-  match sockets.poll(timeout){
-   Ok(results)=>for result in results{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners);}},Err(_)=>break,
+  let idle_wait=timeout>Duration::ZERO&&persistent.is_empty()&&network.is_empty()&&blocking.is_empty()&&replies.is_empty();
+  if idle_wait&&did_socket_work{
+   let until=Instant::now()+Duration::from_micros(150);
+   let mut spins=0u32;
+   while !shared.closed.load(Ordering::Acquire){
+    if let Ok(job)=receiver.try_recv(){prefetched=Some(job);break;}
+    std::hint::spin_loop();
+    spins=spins.wrapping_add(1);
+    if spins&31==0&&Instant::now()>=until{break;}
+   }
+   if prefetched.is_some(){continue;}
+  }
+  did_socket_work=false;
+  let will_sleep=timeout>Duration::ZERO&&sockets.is_poll_blocking_hint();
+  if will_sleep||idle_wait{
+   shared.io_sleeping.store(true,Ordering::SeqCst);
+   if let Ok(job)=receiver.try_recv(){
+    shared.io_sleeping.store(false,Ordering::Release);
+    prefetched=Some(job);
+    continue;
+   }
+  }
+  let poll_result=sockets.poll(timeout);
+  if will_sleep||idle_wait{shared.io_sleeping.store(false,Ordering::Release);}
+  match poll_result{
+   Ok(results)=>{
+    if !results.is_empty(){did_socket_work=true;}
+    for result in results{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners,&shared);}}
+   },Err(_)=>break,
   }
   for result in sockets.take_exchange_completions(){
    if let Some(job)=network.remove(&result.id){
@@ -475,7 +613,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
   for(id,done)in retirements{
    protocols.retire(id);
    let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
-   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);}
+   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);lock(&shared.direct_sockets).remove(&handle);}
    // Detached filesystem work keeps its reservation until the physical
    // worker/receipt releases it. It cannot be mistaken for retired work.
    if lock(&shared.budget).actors.contains_key(&id){lock(&shared.retiring).push((id,done));}else{done.store(true,Ordering::Release);}
@@ -489,7 +627,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
  for job in receiver.try_iter(){job.effect.cancel_wait();}
  drop(replies);
  for reply in completed.try_iter(){drop(reply);}
- drop(sockets);shared.sockets.store(0,Ordering::Release);
+ drop(sockets);lock(&shared.direct_sockets).clear();shared.sockets.store(0,Ordering::Release);
  // A blocked filesystem syscall retains its closure/buffer on its worker;
  // it cannot delay VM shutdown or free data still used by that syscall.
  pool.shutdown_detached();

@@ -13,6 +13,7 @@ use celc_actor::select::is_shell_task;
 use celc_mir::sum_layout::{Value,ValueShape};
 use crate::{Fault,async_actor::{Plan,CallReport},scheduled_actor::{Owner,Call,LocalCall,Effect,Reply,RestartPolicy,RestartStrategy},wait_registry::WaitError};
 use crate::state_migration::Migration;
+use crate::wait_registry::LocalReply;
 #[path="ref_actor.rs"]
 mod references;
 const CAPACITY:usize=128;
@@ -405,7 +406,8 @@ impl Handle{
   let weak=Arc::downgrade(&self.shared);
   node.with_completion_waker(Arc::new(move||{if let Some(shared)=weak.upgrade(){Handle{shared}.wake();}}))
  }
- pub(crate) fn stats(&self)->Stats{Stats{inflight:self.shared.inflight.load(Ordering::Acquire),failures:self.shared.failures.load(Ordering::Acquire),first_failure:crate::lock(&self.shared.first_failure).clone()}}
+ pub(crate) fn inflight(&self)->usize{self.shared.inflight.load(Ordering::Acquire)}
+ pub(crate) fn stats(&self)->Stats{Stats{inflight:self.inflight(),failures:self.shared.failures.load(Ordering::Acquire),first_failure:crate::lock(&self.shared.first_failure).clone()}}
  fn append_output(&self,aggregate:&mut CallReport,output:&[u8]){
   let room=self.shared.report_limit.load(Ordering::Acquire).saturating_sub(aggregate.output.len());
   let end=if output.len()<=room{output.len()}else{
@@ -419,22 +421,17 @@ impl Handle{
  pub(crate) fn collect(&self,report:CallReport){
   let mut aggregate=crate::lock(&self.shared.report);
   self.append_output(&mut aggregate,&report.output);
-  let merge_label=|old:&'static str,new:&'static str|{
-   if new.is_empty()||old==new{old}else if old.is_empty(){new}else{"mixed"}
-  };
-  aggregate.stats.backend=merge_label(aggregate.stats.backend,report.stats.backend);
-  aggregate.stats.jit_frames=merge_label(aggregate.stats.jit_frames,report.stats.jit_frames);
-  aggregate.stats.jit_unaccounted|=report.stats.jit_unaccounted;
-  aggregate.stats.fuel_used=aggregate.stats.fuel_used.saturating_add(report.stats.fuel_used);
-  aggregate.stats.steps=aggregate.stats.steps.saturating_add(report.stats.steps);
-  aggregate.stats.max_depth=aggregate.stats.max_depth.max(report.stats.max_depth);
-  aggregate.stats.peak_memory_bytes=aggregate.stats.peak_memory_bytes.max(report.stats.peak_memory_bytes);
+  aggregate.stats.merge(&report.stats);
  }
+ pub(crate) fn collect_stats(&self,stats:crate::eval::Stats){crate::lock(&self.shared.report).stats.merge(&stats);}
  pub(crate) fn report(&self)->CallReport{crate::lock(&self.shared.report).clone()}
  pub(crate) fn take_report_when_idle(&self)->Result<(CallReport,Stats),Fault>{
-  if self.shared.inflight.load(Ordering::Acquire)!=0{return Err(invalid("local Actor driver still has pending work"));}
-  let stats=self.stats();let report=std::mem::take(&mut *crate::lock(&self.shared.report));
-  self.shared.failures.store(0,Ordering::Release);*crate::lock(&self.shared.first_failure)=None;Ok((report,stats))
+  if self.inflight()!=0{return Err(invalid("local Actor driver still has pending work"));}
+  let report=std::mem::take(&mut *crate::lock(&self.shared.report));
+  let mut first_failure=crate::lock(&self.shared.first_failure);
+  let failures=self.shared.failures.load(Ordering::Acquire);
+  self.shared.failures.store(0,Ordering::Release);
+  Ok((report,Stats{inflight:0,failures,first_failure:first_failure.take()}))
  }
  fn failure(&self,fault:Fault){
   self.shared.failures.fetch_add(1,Ordering::AcqRel);let mut first=crate::lock(&self.shared.first_failure);if first.is_none(){*first=Some(fault);}
@@ -488,7 +485,7 @@ impl ActorTimers{
   let Some(&(at,_))=self.entries.keys().next() else{return max_wait;};
   at.saturating_duration_since(Instant::now()).min(max_wait)
  }
- fn sweep(&mut self,owner:&Owner,pending:&mut Vec<Pending>,handle:&Handle){
+ fn sweep(&mut self,owner:&Owner,pending:&mut VecDeque<Pending>,handle:&Handle){
   let now=Instant::now();
   while let Some(&(at,id))=self.entries.keys().next(){
    if at>now{break;}
@@ -497,7 +494,7 @@ impl ActorTimers{
    if let Ok(call)=owner.admit(item.slot,item.actor_type,item.handler,item.arguments,item.options){
     handle.shared.inflight.fetch_add(1,Ordering::AcqRel);
     let permit=Permit{_lease:Arc::new(Lease{shared:Arc::clone(&handle.shared),business:AtomicBool::new(false)})};
-    pending.push(Pending{caller:item.caller,call,effect:None,shape:item.shape,permit});
+    pending.push_back(Pending{caller:item.caller,call,effect:None,shape:item.shape,permit});
    }
   }
  }
@@ -515,36 +512,67 @@ impl Drop for EventReceipt{fn drop(&mut self){if !self.committed{if let Some(own
 }}}}}
 struct Ready{reply:Option<Reply>,_permit:Permit,receipt:Option<EventReceipt>,reference:Option<cel_mailbox::ReceiveClaim<references::Message,cel_mailbox::Reference>>,start:Option<references::StartReceipt>,watch:Option<references::WatchReceipt>,link_exit:Option<references::LinkReceipt>}
 impl Drop for Ready{fn drop(&mut self){if let Some(reply)=&self.reply{reply.cancel_wait();}}}
+impl Ready{
+ fn deliver(mut self,handle:&Handle)->Option<Self>{
+  let reply=self.reply.take().unwrap();
+  match reply.try_deliver(){
+   Ok(_)=>{
+    if let Some(receipt)=self.receipt.take(){receipt.commit();}
+    if let Some(receipt)=self.reference.take(){drop(receipt.commit());}
+    if let Some(receipt)=self.start.take(){receipt.commit();handle.wake();}
+    if let Some(receipt)=self.watch.take(){receipt.commit();handle.wake();}
+    if let Some(receipt)=self.link_exit.take(){receipt.commit();}
+    None
+   },
+   Err((WaitError::BufferFull,reply))=>{self.reply=Some(reply);Some(self)},
+   Err(_)=>None,
+  }
+ }
+}
 fn result(effect:Effect,reply:Option<Value>,permit:Permit,ready:&mut VecDeque<Ready>){
- match effect.encode_result(reply){Ok(reply)=>ready.push_back(Ready{reply:Some(reply),_permit:permit,receipt:None,reference:None,start:None,watch:None,link_exit:None}),Err((fault,effect,_))=>effect.fail(fault)}
+ match effect.encode_result(reply){Ok(reply)=>queue_reply(reply,permit,ready),Err((fault,effect,_))=>effect.fail(fault)}
+}
+fn queue_reply(reply:Reply,permit:Permit,ready:&mut VecDeque<Ready>){
+ ready.push_back(Ready{reply:Some(reply),_permit:permit,receipt:None,reference:None,start:None,watch:None,link_exit:None});
 }
 fn cycle(edges:&HashMap<u64,u64>,caller:u64,target:u64)->bool{
  let mut cursor=target;
  for _ in 0..=CAPACITY{if cursor==caller{return true;}let Some(next)=edges.get(&cursor) else{return false;};cursor= *next;}
  true
 }
-fn sweep(pending:&mut Vec<Pending>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,handle:&Handle){
- let mut keep=Vec::new();
- for mut entry in pending.drain(..){
-  if entry.effect.as_ref().is_some_and(|effect|!effect.is_pending()){
-   entry.call.cancel();handle.collect(entry.call.report());edges.remove(&entry.caller);continue;
-  }
-  let received=match entry.call.receiver().try_recv(){Ok(reply)=>reply,Err(TryRecvError::Empty)=>{keep.push(entry);continue;},Err(TryRecvError::Disconnected)=>Err(Fault::Cancelled)};
-  handle.collect(entry.call.report());
-  entry.call.finish_scope();
-  if entry.effect.is_some(){edges.remove(&entry.caller);}
-  match received{
-   Ok(wire)=>if let Some(effect)=entry.effect.take(){
+fn sweep(pending:&mut VecDeque<Pending>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,handle:&Handle){
+ // Sweep the entries already present once and reuse the queue on wake.
+ for _ in 0..pending.len(){
+  let entry=pending.pop_front().unwrap();
+  if let Some(entry)=finish_pending(entry,edges,ready,handle){pending.push_back(entry);}
+ }
+}
+fn finish_pending(mut entry:Pending,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,handle:&Handle)->Option<Pending>{
+ if entry.effect.as_ref().is_some_and(|effect|!effect.is_pending()){
+  entry.call.cancel();handle.collect(entry.call.report());edges.remove(&entry.caller);return None;
+ }
+ let received=match entry.call.receiver().try_recv(){
+  Ok(reply)=>reply,Err(TryRecvError::Empty)=>return Some(entry),
+  Err(TryRecvError::Disconnected)=>Err(Fault::Cancelled),
+ };
+ handle.collect(entry.call.report());
+ entry.call.finish_scope();
+ if entry.effect.is_some(){edges.remove(&entry.caller);}
+ match received{
+  Ok(wire)=>if let Some(effect)=entry.effect.take(){
+   if let Some(reply)=LocalReply::from_wire(&wire,entry.shape.as_ref()){
+    match effect.scalar_result(reply){Ok(reply)=>queue_reply(reply,entry.permit,ready),Err((fault,effect))=>effect.fail(fault)}
+   }else{
     let reply=entry.shape.as_ref().map(|shape|decode_typed(shape,&wire).map_err(|e|invalid(e.0))).transpose();
     match reply{Ok(reply)=>result(effect,reply,entry.permit,ready),Err(fault)=>{handle.failure(fault.clone());effect.fail(fault);}}
-   },
-   Err(fault)=>{
-    if !entry.call.failure_isolated(){handle.failure(fault.clone());}
-    if let Some(effect)=entry.effect.take(){effect.fail(fault);}
-   },
+   }
+  },
+  Err(fault)=>{
+   if !entry.call.failure_isolated(){handle.failure(fault.clone());}
+   if let Some(effect)=entry.effect.take(){effect.fail(fault);}
   }
  }
- *pending=keep;
+ None
 }
 fn sweep_down(owner:&Owner,weak:&Weak<Owner>,waiting:&mut Vec<DownWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>){
  let mut keep=Vec::new();
@@ -591,7 +619,7 @@ fn sweep_children(owner:&Owner,waiting:&mut Vec<ChildWait>,ready:&mut VecDeque<R
  }*waiting=keep;
 }
 #[expect(clippy::result_large_err)] // Rejection returns the original one-shot effect to its owner.
-fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Vec<Pending>,waiting:&mut Vec<DownWait>,signals:&mut Vec<ExitWait>,children:&mut Vec<ChildWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,references:&mut references::State,timers:&mut ActorTimers)->Result<(),(Fault,Effect)>{
+fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut VecDeque<Pending>,waiting:&mut Vec<DownWait>,signals:&mut Vec<ExitWait>,children:&mut Vec<ChildWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,references:&mut references::State,timers:&mut ActorTimers)->Result<(),(Fault,Effect)>{
  let operation=match catalog.operations.get(&job.effect.request().callee){Some(operation)=>operation,None=>return Err((invalid("unknown local Actor operation"),job.effect))};
  if operation.result!=job.effect.request().result_shape||operation.arguments.len()!=job.effect.request().arguments.len(){return Err((invalid("local Actor operation signature mismatch"),job.effect));}
  for (shape,value) in operation.arguments.iter().zip(&job.effect.request().arguments){if let Err(error)=shape.validate_value(value){return Err((invalid(error.0),job.effect));}}
@@ -751,19 +779,31 @@ fn route(owner:&Owner,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut Ve
   result(job.effect,Some(Value::U64(timer_id)),job.permit,ready);
   return Ok(());
  }
- let call=match owner.admit(*slot,plan.contract().actor_type_id,handler,arguments.collect(),options){Ok(call)=>call,Err(fault)=>return Err((fault,job.effect))};
+ let arguments=arguments.collect();
+ let actor_type=plan.contract().actor_type_id;
+ let admitted=if operation.kind==Kind::Call{
+  owner.admit_sync_call(*slot,actor_type,handler,arguments,options)
+ }else{owner.admit(*slot,actor_type,handler,arguments,options)};
+ let call=match admitted{Ok(call)=>call,Err(fault)=>return Err((fault,job.effect))};
  if call.service_control(){job.permit.control();}
  if operation.kind==Kind::Send{
   result(job.effect,None,job.permit.clone(),ready);
-  pending.push(Pending{caller:job.caller,call,effect:None,shape,permit:job.permit});
+  pending.push_back(Pending{caller:job.caller,call,effect:None,shape,permit:job.permit});
  }else{
-  edges.insert(job.caller,*slot);pending.push(Pending{caller:job.caller,call,effect:Some(job.effect),shape,permit:job.permit});
+  edges.insert(job.caller,*slot);
+  let entry=Pending{caller:job.caller,call,effect:Some(job.effect),shape,permit:job.permit};
+  if pending.is_empty()&&ready.is_empty(){
+   // A short call may have completed inline. Reuse the ordinary retire
+   // and publication path without another driver wake/sweep.
+   if let Some(entry)=finish_pending(entry,edges,ready,handle){pending.push_back(entry);}
+   if let Some(entry)=ready.pop_front().and_then(|entry|entry.deliver(handle)){ready.push_back(entry);}
+  }else{pending.push_back(entry);}
  }
  Ok(())
 }
 fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Command>,node:Option<cel_distributed::rpc_node::Node>){
  let mut references=references::State::new(mailbox,node.as_ref().map(|node|handle.bind_node_handle(node.endpoint.handle())));
- let mut pending=Vec::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
+ let mut pending=VecDeque::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
  let mut timers=ActorTimers::new();
  let mut shell_update=None;
  while !handle.shared.closed.load(Ordering::Acquire){
@@ -796,24 +836,13 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
   ready.retain(|entry|entry.reference.is_none()&&entry.start.is_none()&&entry.watch.is_none()&&entry.link_exit.is_none()||entry.reply.as_ref().is_some_and(Reply::is_pending));
   if let Some(live)=owner.upgrade(){live.reap_scoped();live.reap_stopped();timers.sweep(&live,&mut pending,&handle);sweep_down(&live,&owner,&mut waiting,&mut edges,&mut ready);sweep_exit(&live,&owner,&mut signals,&mut ready);sweep_children(&live,&mut children,&mut ready);references.sweep(&live,&handle,&mut ready);}
   for _ in 0..ready.len(){
-   let mut entry=ready.pop_front().unwrap();let reply=entry.reply.take().unwrap();
-   match reply.try_deliver(){
-    Ok(_)=>{
-     if let Some(receipt)=entry.receipt.take(){receipt.commit();}
-     if let Some(receipt)=entry.reference.take(){drop(receipt.commit());}
-     if let Some(receipt)=entry.start.take(){receipt.commit();handle.wake();}
-     if let Some(receipt)=entry.watch.take(){receipt.commit();handle.wake();}
-     if let Some(receipt)=entry.link_exit.take(){receipt.commit();handle.wake();}
-    },
-    Err((WaitError::BufferFull,reply))=>{entry.reply=Some(reply);ready.push_back(entry);},
-    Err(_)=>{},
-   }
+   if let Some(entry)=ready.pop_front().unwrap().deliver(&handle){ready.push_back(entry);}
   }
   if let Some(job)=command{
    if job.effect.is_pending(){
     let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
     let Some(owner)=owner.upgrade() else{job.effect.cancel_wait();break;};
-    if let Err((fault,effect))=route(&owner,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references,&mut timers){handle.failure(fault.clone());effect.fail(fault);}
+    if let Err((fault,effect))=route(&owner,&handle,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references,&mut timers){handle.failure(fault.clone());effect.fail(fault);}
     // Replies produced by routing and newly registered waiters whose target
     // message or signal already arrived can be delivered on the next sweep.
     if !ready.is_empty()||references.has_waiters()||!waiting.is_empty()||!signals.is_empty()||!children.is_empty(){handle.wake();}

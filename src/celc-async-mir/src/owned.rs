@@ -23,7 +23,7 @@ use super::{Error,Result,fail};
 mod control_lower;
 #[path="owned_table_points.rs"]
 mod table_points;
-pub use table_points::{table_point, table_point_callee, TablePoint};
+pub use table_points::{inline_packet4_callee, table_point, table_point_callee, TablePoint};
 
 const PREFIX:&str="__cel_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
@@ -298,7 +298,7 @@ fn lower_function(program:&Program,function:&str,managed:bool)->Result<OwnedPlan
  // await budgets. A legal plan still runs if ordinary MIR cannot represent a region.
  let canonical=lower_validated(program,&inferred,&functions,false)?;
  if managed && canonical.segments.iter().any(|seg|matches!(&seg.exit,
-  SegmentExit::Await{callee,..} if table_points::is_table_point(callee))) {
+  SegmentExit::Await{callee,..} if table_points::is_inline_point(program,callee))) {
   if let Some(rewritten)=table_points::rewrite(program,&inferred) {
    if let Some(source)=rewritten.items.iter().find_map(|item|match item{
     Item::Function(f) if f.name==function=>Some(f),_=>None,

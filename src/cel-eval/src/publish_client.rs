@@ -82,7 +82,8 @@ pub(super) fn request(args:&[String])->Result<()>{
   }
  };
  // A business request is submitted once. Only read-only lookup may retry.
- let pending=node.request(&binding,reference,handler,payload,batch.request).map_err(|error|error.to_string())?;
+ let limit=contract.fixed_reply_limit(handler).unwrap_or(rpc::MAX_BODY);
+ let pending=node.request_with_reply_limit(&binding,reference,handler,payload,batch.request,limit).map_err(|error|error.to_string())?;
  let reply=match pending.wait(batch.request).map_err(|error|error.to_string())?.into_result().map_err(|error|error.to_string())?{Answer::Reply(bytes)=>bytes,other=>return Err(format!("request failed: {other:?}"))};
  let typed=contract.decode_reply(&reply,handler,serial).map_err(|error|error.0)?;
  let value=match typed{celc_actor::nested_contract::TypedReply::Success(value)=>value,other=>return Err(format!("remote execution failed: {other:?}"))};

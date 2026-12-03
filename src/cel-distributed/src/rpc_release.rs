@@ -11,7 +11,12 @@ impl Handle{
   self.submit(peer,lease.connection_id(),Packet{kind:Kind::Release,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:wire::CONTROL_TYPE,version:1,directory:[0;32],handler:0,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:scope.into(),body:command.encode()?},timeout)
  }
  /// Trusted causal admission for work descended from an accepted Actor call.
- pub fn request_continuation(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration)->Result<Pending,Error>{self.submit(&binding.peer,binding.connection_id,Packet{kind:Kind::CallContinuation,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload},timeout)}
+ pub fn request_continuation(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration)->Result<Pending,Error>{
+  self.request_continuation_with_reply_limit(binding,reference,handler,payload,timeout,MAX_BODY)
+ }
+ pub fn request_continuation_with_reply_limit(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
+  self.submit_with_reply_limit(&binding.peer,binding.connection_id,Packet{kind:Kind::CallContinuation,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload},timeout,reply_limit)
+ }
 }
 impl Incoming{
  pub fn release_authorized(&self)->bool{matches!(self.operation,IncomingKind::Release{..})&&lock(&self.shared.release_peers).contains(&self.peer)}

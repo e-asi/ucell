@@ -38,6 +38,10 @@ pub(crate) trait Host {
     fn table_point(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<(bool, u32), Fault> {
         Err(Fault::InvalidValue("table Actor driver is not attached".into()))
     }
+    /// Inline Packet4 batch read/write operation that suspends in-place without segment exit.
+    fn packet4_io(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("Packet4 I/O driver is not attached".into()))
+    }
     /// Inline local `receive`: returns `Ok(true)` if reply already arrived
     /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
     /// `(block, next_op)` waiting on the reply / timer.
@@ -150,6 +154,12 @@ extern "C" fn invoke_table_point(exec: &mut Execution<'_>, call: &DirectCall) ->
         let (done, spent) = exec.host.table_point(&call.name, &call.args, call.dest)?;
         exec.budget = exec.budget.saturating_sub(spent);
         Ok(if done { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_packet4_io(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.packet4_io(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
@@ -284,10 +294,13 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         if celc_async_mir::owned::is_direct_request(name) { Some((invoke_request, dest)) }
         else if celc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
         else if celc_async_mir::owned::table_point_callee(name).is_some() { Some((invoke_table_point, dest)) }
+        else if celc_async_mir::owned::inline_packet4_callee(name).is_some() { Some((invoke_packet4_io, dest)) }
         else { None }
     } else { None };
     if let Some((entry, dest)) = direct {
-        let name = celc_async_mir::owned::table_point_callee(name).unwrap_or(name);
+        let name = celc_async_mir::owned::table_point_callee(name)
+            .or_else(|| celc_async_mir::owned::inline_packet4_callee(name))
+            .unwrap_or(name);
         return Site {
             budget: None,
             reduction: None,
@@ -539,7 +552,9 @@ impl Body {
                         {
                             has_direct_send = true;
                             Flow::Next(sites.len() + 1)
-                        } else if celc_async_mir::owned::table_point_callee(name).is_some() {
+                        } else if celc_async_mir::owned::table_point_callee(name).is_some()
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
                             Flow::Next(sites.len() + 1)
                         } else {
                             Flow::Stop

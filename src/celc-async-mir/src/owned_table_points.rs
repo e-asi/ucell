@@ -1,5 +1,6 @@
-//! Private call targets used only by managed Actor table lowering.
-use celc_parser::{self as ast, Expr, Function, Item, Program};
+//! Private call targets used only by managed Actor table and Packet4 lowering.
+use std::collections::HashMap;
+use celc_parser::{self as ast, Expr, Function, Item, Program, Statement};
 
 pub struct TablePoint {
     name: &'static str,
@@ -15,6 +16,11 @@ const POINTS: [TablePoint; 3] = [
     TablePoint { name: "std::table::remove", stub: "__cel_owned_async_table_remove", operation: "remove", arguments: 2, output: "bool" },
 ];
 
+const PACKET4_POINTS: [(&str, &str); 2] = [
+    ("std::net::tcp_read_frames", "__cel_owned_async_tcp_read_frames"),
+    ("std::net::tcp_write_frames", "__cel_owned_async_tcp_write_frames"),
+];
+
 pub fn table_point(name: &str) -> Option<&'static TablePoint> {
     POINTS.iter().find(|point| point.name == name)
 }
@@ -27,11 +33,67 @@ pub fn table_point_callee(name: &str) -> Option<&'static str> {
     POINTS.iter().find(|point| point.stub == name).map(|point| point.name)
 }
 
+pub fn inline_packet4_callee(name: &str) -> Option<&'static str> {
+    PACKET4_POINTS.iter().find(|(_, stub)| *stub == name).map(|(callee, _)| *callee)
+}
+
+fn packet4_index(name: &str) -> Option<usize> {
+    PACKET4_POINTS.iter().position(|(callee, _)| *callee == name)
+}
+
+fn packet4_forwarder_index(function: &Function) -> Option<usize> {
+    if !function.is_async || !function.type_params.is_empty() || function.body.len() != 1 {
+        return None;
+    }
+    let mut expr = match &function.body[0] {
+        Statement::Return(Some(expr)) | Statement::Expr(expr) => expr,
+        _ => return None,
+    };
+    while let Expr::Group(inner) = expr { expr = inner; }
+    if let Expr::Unary { operator, operand } = expr {
+        if operator == "await" {
+            expr = operand;
+            while let Expr::Group(inner) = expr { expr = inner; }
+        }
+    }
+    let Expr::Call { callee, arguments } = expr else { return None };
+    let index = ast::runtime_primitives::direct_callee(callee).and_then(packet4_index)?;
+    if arguments.len() != function.params.len() { return None; }
+    for (arg, param) in arguments.iter().zip(&function.params) {
+        let mut a = arg;
+        while let Expr::Group(inner) = a { a = inner; }
+        let Expr::Variable(name) = a else { return None };
+        if name != &param.name { return None; }
+    }
+    Some(index)
+}
+
+pub(super) fn is_inline_point(program: &Program, name: &str) -> bool {
+    if is_table_point(name) || packet4_index(name).is_some() {
+        return true;
+    }
+    program.items.iter().any(|item| match item {
+        Item::Function(f) if f.name == name => packet4_forwarder_index(f).is_some(),
+        _ => false,
+    })
+}
+
 pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
-    let mut used = [false; POINTS.len()];
+    let mut forwarders = HashMap::<String, usize>::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if let Some(idx) = packet4_forwarder_index(f) {
+                forwarders.insert(f.name.clone(), idx);
+            }
+        }
+    }
+    let mut used_table = [false; POINTS.len()];
+    let mut used_p4 = [false; PACKET4_POINTS.len()];
     let mut source = source.clone();
-    ast::ast_walk::block(&mut source.body, &mut |expr| expression(expr, &mut used));
-    if !used.iter().any(|used| *used) { return None; }
+    ast::ast_walk::block(&mut source.body, &mut |expr| {
+        expression(expr, &mut used_table, &mut used_p4, &forwarders)
+    });
+    if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) { return None; }
 
     let mut program = program.clone();
     let dst = program.items.iter_mut().find_map(|item| match item {
@@ -40,7 +102,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
     })?;
     let source_name = source.name.clone();
     *dst = source;
-    for (point, used) in POINTS.iter().zip(used) {
+    for (point, used) in POINTS.iter().zip(used_table) {
         let (callee, stub) = (point.name, point.stub);
         if !used { continue; }
         let mut signature = program.items.iter().find_map(|item| match item {
@@ -56,23 +118,52 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         }
         program.items.push(Item::Function(signature));
     }
+    for (&(callee, stub), used) in PACKET4_POINTS.iter().zip(used_p4) {
+        if !used { continue; }
+        let mut signature = program.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == callee => Some(f.clone()),
+            _ => None,
+        })?;
+        signature.name = stub.into();
+        signature.is_async = false;
+        if let Some(spans) = program.spans.get_mut(&source_name) {
+            for (name, _) in &mut spans.calls {
+                if name == callee || forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
+                    *name = stub.into();
+                }
+            }
+        }
+        program.items.push(Item::Function(signature));
+    }
     Some(program)
 }
 
-fn expression(value: &mut Expr, used: &mut [bool; POINTS.len()]) {
-    ast::ast_walk::children(value, &mut |child| expression(child, used));
+fn expression(
+    value: &mut Expr,
+    used_table: &mut [bool; POINTS.len()],
+    used_p4: &mut [bool; PACKET4_POINTS.len()],
+    forwarders: &HashMap<String, usize>,
+) {
+    ast::ast_walk::children(value, &mut |child| expression(child, used_table, used_p4, forwarders));
     let Expr::Unary { operator, operand } = value else { return };
     if operator != "await" { return; }
     let mut call = operand.as_mut();
     while let Expr::Group(inner) = call { call = inner; }
     let Expr::Call { callee, arguments } = call else { return };
-    let Some(index) = ast::runtime_primitives::direct_callee(callee)
-        .and_then(|name| POINTS.iter().position(|point| name == point.name)) else { return };
-    used[index] = true;
-    *value = Expr::Call {
-        callee: Box::new(Expr::Variable(POINTS[index].stub.into())),
-        arguments: std::mem::take(arguments),
-    };
+    let Some(name) = ast::runtime_primitives::direct_callee(callee) else { return };
+    if let Some(index) = POINTS.iter().position(|point| name == point.name) {
+        used_table[index] = true;
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(POINTS[index].stub.into())),
+            arguments: std::mem::take(arguments),
+        };
+    } else if let Some(index) = packet4_index(name).or_else(|| forwarders.get(name).copied()) {
+        used_p4[index] = true;
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(PACKET4_POINTS[index].1.into())),
+            arguments: std::mem::take(arguments),
+        };
+    }
 }
 
 #[cfg(test)]

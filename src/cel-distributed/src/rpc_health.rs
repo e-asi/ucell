@@ -43,7 +43,8 @@ pub(super) fn close_peer(shared:&Shared,name:&NodeName,session:u64,reason:DownRe
  let peer=&shared.peers[name];
  {
   let mut state=lock(&peer.state);if state.lease.connection_id()!=session||state.health.down.is_some(){return;}
-  state.health.down=Some(reason);let _=state.lease.close();
+  // Queued requests observe the old lease's atomic close without this lock.
+  let _=state.lease.close();state.health.down=Some(reason);
  }
  fail_peer(shared,name,session,Error::DeliveryUnknown);
  monitor::peer_closed(shared,name,session,reason);

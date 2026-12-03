@@ -37,8 +37,18 @@ try {
  foreach($source in @('src/cel-distributed/src/rpc_wire.rs','src/cel-distributed/src/transport.rs','src/cel-distributed/src/transport_support.rs','src/cel-nested-vm/src/async_actor.rs','src/cel-nested-vm/src/owned_async.rs','src/cel-nested-vm/src/owned_async_calls.rs','src/cel-nested-vm/src/call_stack.rs','src/cel-nested-vm/src/eval.rs','src/cel-nested-vm/src/perf.rs','target/release/examples/actor_bench.exe','target/release/examples/rpc_bench.exe')){$hashes[$source]=(Get-FileHash -LiteralPath $source).Hash}
  @{protocol='cel-actor-tcp-v6';hello=3;authentication='cookie-handshake-only';encrypted=$false;frameAuthentication=$false;actorProfile=$false;note='Same workload and timing as earlier comparison; cel now sends native Actor TCP frames without per-message HMAC. Rust/Erlang plain and HMAC variants remain available.'} | ConvertTo-Json | Set-Content (Join-Path $out 'cel-transport.json') -Encoding utf8
  foreach($source in @('src/cel-distributed/examples/shared_tcp_bench.rs','src/cel-distributed/examples/rust_actor_bench.rs','src/cel-distributed/examples/rpc_bench.rs','src/cel-eval/examples/actor_bench.rs','tests/performance/erlang/compare_erlang.erl','tests/performance/erlang/compare_gen_server.erl','target/language-compare-beam/compare_erlang.beam','target/language-compare-beam/compare_gen_server.beam','src/cel-distributed/src/rpc.rs','src/cel-distributed/src/rpc_io.rs','src/cel-distributed/src/transport_reactor.rs','src/cel-eval/src/resident.rs')){$hashes[$source]=(Get-FileHash -LiteralPath $source).Hash}
- $otp=(& $erl -noshell -eval 'io:format("{\"otp\":\"~s\",\"erts\":\"~s\",\"emu\":\"~s\",\"schedulers\":~B}~n",[erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor),erlang:system_info(schedulers_online)]),halt().' | Out-String).Trim() | ConvertFrom-Json
- @{startedUtc=[DateTime]::UtcNow.ToString('o');profile='release';rustc=(& rustc --version | Out-String).Trim();erlang=$otp;durationMs=$DurationMs;warmupMs=$WarmupMs;trials=$Trials;cpu=(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors);os=(Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version);sourceSha256=$hashes;timing='Rust Instant; Erlang os:perf_counter(nanosecond). Native Erlang monotonic_time cached resolution was unsuitable for microsecond latencies.'} |
+ $otpInfo=@(& $erl -noshell -eval 'io:put_chars(lists:join(10,[erlang:system_info(otp_release),erlang:system_info(version),atom_to_list(erlang:system_info(emu_flavor)),integer_to_list(erlang:system_info(schedulers_online))])),halt().')
+ if($LASTEXITCODE -ne 0 -or $otpInfo.Count -ne 4){throw 'Could not read Erlang runtime version'}
+ $otp=@{otp=$otpInfo[0];erts=$otpInfo[1];emu=$otpInfo[2];schedulers=[int]$otpInfo[3]}
+ try {
+  $cpu=Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors
+  $os=Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version
+ } catch {
+  $processor=Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction SilentlyContinue
+  $cpu=@{Name=([string]$processor.ProcessorNameString).Trim();NumberOfCores=$null;NumberOfLogicalProcessors=[Environment]::ProcessorCount}
+  $os=@{Caption='Windows';Version=[Environment]::OSVersion.Version.ToString()}
+ }
+ @{startedUtc=[DateTime]::UtcNow.ToString('o');profile='release';rustc=(& rustc --version | Out-String).Trim();erlang=$otp;durationMs=$DurationMs;warmupMs=$WarmupMs;trials=$Trials;cpu=$cpu;os=$os;sourceSha256=$hashes;timing='Rust Instant; Erlang os:perf_counter(nanosecond). Native Erlang monotonic_time cached resolution was unsuitable for microsecond latencies.'} |
   ConvertTo-Json -Depth 10 | Set-Content (Join-Path $out 'environment.json') -Encoding utf8
  & .\target\release\examples\rust_actor_bench.exe --duration-ms $DurationMs --warmup-ms $WarmupMs --trials $Trials > (Join-Path $out 'rust-actor.jsonl')
  if($LASTEXITCODE -ne 0){throw 'Rust counter failed'}

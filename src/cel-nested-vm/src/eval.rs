@@ -132,6 +132,25 @@ pub struct Stats{
  /// Frame convention used by executing Cranelift code. Empty for other engines.
  pub jit_frames:&'static str,
 }
+impl Stats{
+ #[inline]
+ pub(crate) fn merge(&mut self,other:&Self){
+  fn label(old:&'static str,new:&'static str)->&'static str{
+   if std::ptr::eq(old,new)||new.is_empty()||old==new{old}else if old.is_empty(){new}else{"mixed"}
+  }
+  self.backend=label(self.backend,other.backend);
+  self.jit_frames=label(self.jit_frames,other.jit_frames);
+  self.merge_usage(other);
+ }
+ #[inline]
+ pub(crate) fn merge_usage(&mut self,other:&Self){
+  self.jit_unaccounted|=other.jit_unaccounted;
+  self.fuel_used=self.fuel_used.saturating_add(other.fuel_used);
+  self.steps=self.steps.saturating_add(other.steps);
+  self.max_depth=self.max_depth.max(other.max_depth);
+  self.peak_memory_bytes=self.peak_memory_bytes.max(other.peak_memory_bytes);
+ }
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Outcome{
  pub reply:Option<Value>,pub output:Vec<u8>,pub stats:Stats,pub error:Option<Error>,
