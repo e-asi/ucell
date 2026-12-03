@@ -41,14 +41,14 @@ impl Context{
  pub(crate) fn submit(&self,mut effect:Effect)->Result<bool,Fault>{
   let request=effect.request();
   let output=match request.callee.as_str(){
-   builtins::MONOTONIC_MS|builtins::MONOTONIC_US=>Some(ValueShape::U64),
+   builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::MONOTONIC_NS=>Some(ValueShape::U64),
    builtins::UNIX_MS=>Some(ValueShape::I64),
    builtins::PROCESS_ARGS=>Some(ValueShape::Vector(Box::new(ValueShape::HeapText))),
    builtins::SHUTDOWN_REQUESTED|builtins::REQUEST_SHUTDOWN=>Some(ValueShape::Bool),
    builtins::WAIT_SHUTDOWN=>None,_=>return Err(Fault::InvalidValue("unknown process operation".into())),
   };
   if !request.arguments.is_empty()||request.result_shape!=output{return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
-  let clock=matches!(request.callee.as_str(),builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::UNIX_MS);
+  let clock=matches!(request.callee.as_str(),builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::MONOTONIC_NS|builtins::UNIX_MS);
   let mut pending=crate::lock(&self.0.pending);
   if pending.len()>=4096{return Err(Fault::InvalidValue("process wait capacity reached".into()));}
   if !effect.begin_submission(){return Err(Fault::Cancelled);}
@@ -62,6 +62,7 @@ impl Context{
     Some(Value::I64(nanos.div_euclid(1_000_000).clamp(i64::MIN.into(),i64::MAX.into()) as i64))
    }
    builtins::MONOTONIC_US=>Some(Value::U64(self.0.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)),
+   builtins::MONOTONIC_NS=>Some(Value::U64(self.0.start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64)),
    builtins::MONOTONIC_MS=>Some(Value::U64(self.0.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)),
    builtins::WAIT_SHUTDOWN if !self.requested()=>{pending.push_back(Pending::Wait(effect));return Ok(true);},
    builtins::WAIT_SHUTDOWN=>None,

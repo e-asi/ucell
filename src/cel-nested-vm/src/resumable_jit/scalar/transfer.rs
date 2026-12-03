@@ -26,6 +26,7 @@ enum Action {
     Replace {
         index: Reg,
         value: Reg,
+        reduction: crate::jit_fuel::Reduction,
     },
 }
 
@@ -87,7 +88,7 @@ impl Transfer {
                 Some(Change::Byte(u8::try_from(number(*r)?).ok()?))
             }
             (
-                Action::Replace { index, value },
+                Action::Replace { index, value, .. },
                 Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements),
             ) => {
                 let i = number(*index)?;
@@ -100,7 +101,7 @@ impl Transfer {
         }
     }
 
-    pub(super) fn update(source: Reg, dest: Reg, op: &Op, f: &Function) -> Self {
+    pub(super) fn update(source: Reg, dest: Reg, op: &Op, f: &Function, reduction: crate::jit_fuel::Reduction) -> Self {
         let action = match *op {
             Op::VecPush { value, .. } => {
                 record::flat_width(&f.kinds[value.0]).map_or(Action::Push(value), |n| Action::PushRecord(value, n))
@@ -109,7 +110,11 @@ impl Transfer {
             Op::MapRemove { key, dest, .. } => Action::Map(lookup::Write::Remove { key, result: dest, option_view: None }),
             Op::VecInsert { index, value, .. } => Action::Insert { index, value },
             Op::BinaryPush { value, .. } => Action::Byte(value),
-            Op::WithIndex { index, value, .. } => Action::Replace { index, value },
+            Op::WithIndex { index, value, .. } => Action::Replace {
+                index,
+                value,
+                reduction,
+            },
             _ => unreachable!(),
         };
         Self {
@@ -250,7 +255,8 @@ pub(super) fn phi_moves(
                 view_mask: 0,
                 action: Action::Phi {
                     base: plan.entry_cost.base,
-                    dynamic: !crate::jit_fuel::fixed_instruction(f, op),
+                    dynamic: !crate::jit_fuel::fixed_instruction(f, op)
+                        && !crate::jit_fuel::scalar_sequence(&f.kinds[phi.dest.0]),
                     result: matches!(f.kinds[phi.dest.0], ValueShape::Result(..)),
                 },
             };
@@ -266,8 +272,10 @@ pub(super) fn phi_moves(
 }
 
 extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining: u64) -> u64 {
+    let fixed_move = matches!(site.action, Action::Phi { dynamic: false, .. }
+        | Action::Replace { reduction: crate::jit_fuel::Reduction { extra: crate::jit_fuel::ExtraCost::InPlaceIndex, .. }, .. });
     if quantum == 0
-        || (w.bulk == 0 && !site.writes_vector() && !site.writes_map())
+        || (w.bulk == 0 && !fixed_move && !site.writes_vector() && !site.writes_map())
         || w.options
             .cancel
             .as_ref()
@@ -292,7 +300,7 @@ extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining:
         Action::Push(r) | Action::PushRecord(r, _) | Action::Byte(r) => {
             costs[site.source.0] + costs[r.0]
         }
-        Action::Replace { index, value } | Action::Insert { index, value } => {
+        Action::Replace { index, value, .. } | Action::Insert { index, value } => {
             costs[site.source.0] + costs[index.0] + costs[value.0]
         }
     };
@@ -311,6 +319,7 @@ extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining:
                 work
             }
         }
+        Action::Replace { .. } if fixed_move => 1,
         _ => work,
     };
     if cost > remaining || bytes > w.live_bytes {

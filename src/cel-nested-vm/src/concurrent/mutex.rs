@@ -34,6 +34,7 @@ struct Completion {
 #[derive(Default)]
 struct State {
     holder: Scope,
+    holder_id: Option<u64>,
     closed: bool,
     queue: VecDeque<Waiter>,
     next_sweep: Option<Instant>,
@@ -73,6 +74,7 @@ impl State {
     }
 
     fn respond(&mut self, effect: Effect, result: Result<bool, String>) {
+        let owner_id = if result == Ok(true) { effect.actor_id() } else { None };
         let granted_to = if result == Ok(true) {
             Some(effect.task_scope())
         } else {
@@ -86,6 +88,7 @@ impl State {
             Ok(reply) => {
                 if let Some(owner) = &granted_to {
                     self.holder = owner.clone();
+                    self.holder_id = owner_id;
                 }
                 self.publish(Completion { reply, granted_to });
             }
@@ -151,13 +154,19 @@ impl State {
 pub(super) struct ActorMutex(Mutex<State>);
 
 impl ActorMutex {
-    pub(super) fn try_lock(&self, scope: &Scope) -> Result<bool, String> {
+    pub(super) fn try_lock(&self, scope: &Scope, owner: u64) -> Result<bool, String> {
         let mut state = lock(&self.0);
         let acquired = state.can_lock(scope)?;
         if acquired {
             state.holder = scope.clone();
+            state.holder_id = Some(owner);
         }
         Ok(acquired)
+    }
+
+    pub(super) fn holder(&self) -> Option<u64> {
+        let state = lock(&self.0);
+        if alive(&state.holder) { state.holder_id } else { None }
     }
 
     pub(super) fn unlock(&self, scope: &Scope) -> Result<bool, String> {
@@ -275,20 +284,23 @@ mod tests {
         let second = Arc::new(AtomicBool::new(true));
         let a = Arc::downgrade(&first);
         let b = Arc::downgrade(&second);
-        assert_eq!(mutex.try_lock(&a), Ok(true));
-        assert!(mutex.try_lock(&a).is_err());
+        assert_eq!(mutex.try_lock(&a, 1), Ok(true));
+        assert_eq!(mutex.holder(), Some(1));
+        assert!(mutex.try_lock(&a, 1).is_err());
         assert!(mutex.unlock(&b).is_err());
-        assert_eq!(mutex.try_lock(&b), Ok(false));
+        assert_eq!(mutex.try_lock(&b, 2), Ok(false));
         first.store(false, Ordering::Release);
-        assert_eq!(mutex.try_lock(&b), Ok(true));
+        assert_eq!(mutex.holder(), None);
+        assert_eq!(mutex.try_lock(&b, 2), Ok(true));
         assert!(mutex.unlock(&a).is_err());
         assert_eq!(mutex.unlock(&b), Ok(true));
         let transient = Arc::new(AtomicBool::new(true));
-        assert_eq!(mutex.try_lock(&Arc::downgrade(&transient)), Ok(true));
+        assert_eq!(mutex.try_lock(&Arc::downgrade(&transient), 3), Ok(true));
         drop(transient);
-        assert_eq!(mutex.try_lock(&b), Ok(true));
+        assert_eq!(mutex.try_lock(&b, 2), Ok(true));
         mutex.close();
-        assert!(mutex.try_lock(&b).is_err());
+        assert_eq!(mutex.holder(), None);
+        assert!(mutex.try_lock(&b, 2).is_err());
         assert!(mutex.unlock(&b).is_err());
     }
 
@@ -302,7 +314,7 @@ mod tests {
                     let turn = Arc::new(AtomicBool::new(true));
                     let scope = Arc::downgrade(&turn);
                     for _ in 0..512 {
-                        while !mutex.try_lock(&scope).unwrap() {
+                        while !mutex.try_lock(&scope, 1).unwrap() {
                             std::thread::yield_now();
                         }
                         let old = counter.load(Ordering::Relaxed);

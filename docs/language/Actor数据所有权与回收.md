@@ -74,6 +74,7 @@ Actor 内可以继续使用所有原有的普通数据类型。共享缓存、�
 | 用途 | 类型和操作 | 原子范围 | 回收和复制成本 |
 | --- | --- | --- | --- |
 | 一个 Actor 更新的状态、队列或索引 | 私有 `state`、`Vec`、`Map` 以及标准集合 | Handler 独占本 Actor 的回合，成功后提交候选状态 | 普通值随所有者释放。若含 `Shared<T>` 或 `Ref`，收集器会沿可能含句柄的路径查找根。消息和提交的成本见上表。 |
+| 一个 Actor 跨回合存储动态键值 | [进程字典 `std_process_dict`](../../stdlib/std/process_dict.cer) | `put`、`get`、`erase` 及整表快照在本 Actor 的执行锁内完成 | 每个 Actor 独立按需分配，退出时释放。字典属于运行时内存，已完成的操作立即生效。 |
 | 少量 Actor 要共享一个任意类型的值 | `Shared<T>` 的 `shared_get/set/swap`，整数还有 `shared_add` | 一个 cell 的一次操作。整数加法检查溢出，返回新值 | 纳入本域可达性 GC。复制句柄保留别名，读取普通载荷得到快照。 |
 | 高频共享计数器和开关 | `std_atomic` 支持 `bool`、`i64`、`u64` | 每次 load、store、exchange、CAS 和整数 fetch 操作具有顺序一致性。整数 fetch 返回旧值，溢出返回 Err | 数值保存在宿主原子量，Shared GC 不遍历。复制句柄不复制数值。 |
 | 多个 Actor 按键读写缓存、索引和路由 | `std_table`，字节快照或编码的 `std_term::Term` | 单键读、写、插入、版本比较更新、删除和计数。批量接口逐键生效 | 使用带读写锁的分片散列表。读出的记录是副本，表内纯数据不进入 Shared 根图。 |

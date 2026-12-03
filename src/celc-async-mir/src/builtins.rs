@@ -77,12 +77,12 @@ pub fn inject(program:&Program)->Result<Program>{
   signature(TCP_UNTIL_SHUTDOWN,&[("socket","u64"),("delimiter","Binary"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(DNS_RESOLVE,&[("host","String"),("port","u64")],Some("Vec<String>")),
  ]{program.items.push(Item::Function(function));}
- for (name,result) in [(UNIX_MS,Some(ty("i64"))),(MONOTONIC_US,Some(ty("u64"))),(MONOTONIC_MS,Some(ty("u64"))),(PROCESS_ARGS,Some(ty("Vec<String>"))),(WAIT_SHUTDOWN,None),
+ for (name,result) in [(UNIX_MS,Some(ty("i64"))),(MONOTONIC_NS,Some(ty("u64"))),(MONOTONIC_US,Some(ty("u64"))),(MONOTONIC_MS,Some(ty("u64"))),(PROCESS_ARGS,Some(ty("Vec<String>"))),(WAIT_SHUTDOWN,None),
   (SHUTDOWN_REQUESTED,Some(ty("bool"))),(REQUEST_SHUTDOWN,Some(ty("bool")))]{
   let mut function=signature(name,&[],None);function.output=result;
   function.body=match name{
    UNIX_MS=>vec![Statement::Return(Some(Expr::Integer(0)))],
-   MONOTONIC_MS|MONOTONIC_US=>vec![Statement::Return(Some(Expr::UnsignedInteger(0)))],
+   MONOTONIC_MS|MONOTONIC_US|MONOTONIC_NS=>vec![Statement::Return(Some(Expr::UnsignedInteger(0)))],
    PROCESS_ARGS=>vec![Statement::Return(Some(Expr::Call{callee:Box::new(Expr::Variable("vec_new".into())),arguments:Vec::new()}))],
    SHUTDOWN_REQUESTED|REQUEST_SHUTDOWN=>vec![Statement::Return(Some(Expr::Boolean(false)))],_=>Vec::new(),
   };

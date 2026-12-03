@@ -954,10 +954,12 @@ impl FrameHost<'_>{
 fn binary_reader_width(name:&str)->Option<usize>{
  celc_parser::value_builtins::ValueBuiltin::from_name(name).and_then(crate::eval::binary_reader_width)
 }
-/// Memory preflight still bounds the parallel copy group. A Result merge
-/// charges the selected inputs, independently of unrelated live registers.
+/// Memory preflight still bounds the parallel copy group. Moving a scalar
+/// sequence does not copy its allocation. Result merges use the selected inputs.
 fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
     let block = &machine.function.blocks[machine.cursor.block];
+    let edge = machine.cursor.predecessor.and_then(|from|
+        machine.vectors.as_ref()?.phi_edge(machine.cursor.block, from));
     let mut bytes = 0usize;
     let mut has_result = false;
     let mut has_copy = false;
@@ -968,6 +970,13 @@ fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
             return Ok(frame_work);
         };
         if source == dest { continue; }
+        if machine.registers[dest.0].is_none()
+            && crate::jit_fuel::scalar_sequence(&machine.function.kinds[dest.0])
+            && edge.is_some_and(|edge| edge.assignments.iter().any(|p|
+                p.dest == *dest && matches!(p.transfer, celc_mir::vector_liveness::Transfer::Move)))
+        {
+            continue;
+        }
         has_copy = true;
         has_result |= matches!(machine.function.kinds[dest.0], ValueShape::Result(..));
         bytes = bytes.checked_add(machine.register_bytes(*source)?).ok_or(Error::FuelExceeded)?;
@@ -994,6 +1003,11 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
      ExtraCost::None=>0,
      ExtraCost::Operands=>{
       if op.is_some(){work}else{phi_operand_cost(frame.machine.as_ref().expect("active segment"),work)?}
+     }
+     ExtraCost::InPlaceIndex=>{
+      let Some(nested::Op::WithIndex{source,dest,..})=op else{unreachable!("index update reduction requires its operation")};
+      let machine=frame.machine.as_ref().expect("active segment");
+      if machine.can_replace_scalar_index(*source,*dest){1}else{work}
      }
      ExtraCost::ValueCall=>{
       let Some(nested::Op::Call{name,args,..})=op else{unreachable!("value call cost requires a call site")};

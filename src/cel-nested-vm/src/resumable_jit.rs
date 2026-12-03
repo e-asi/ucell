@@ -611,10 +611,13 @@ impl Body {
                         ExtraCost::None
                     },
                 });
-                for (site, op) in sites[start + 1..].iter_mut().zip(&block.operations[phis..]) {
-                    site.reduction = Some(Reduction {
-                        base: 0,
-                        extra: ExtraCost::for_operation(function, op, actor),
+                for (offset, (site, op)) in sites[start + 1..].iter_mut().zip(&block.operations[phis..]).enumerate() {
+                    site.reduction = Some(if actor && matches!(op, Op::WithIndex { .. })
+                        && plan.is_some_and(|p| p.moves_update_source(block_id, phis + offset))
+                    {
+                        Reduction::owned_update(function, op)
+                    } else {
+                        Reduction { base: 0, extra: ExtraCost::for_operation(function, op, actor) }
                     });
                 }
                 sites.last_mut().unwrap().reduction = Some(Reduction { base: 0, extra: ExtraCost::None });

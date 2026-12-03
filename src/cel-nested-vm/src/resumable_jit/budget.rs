@@ -12,11 +12,16 @@ enum Inputs {
     Two(Reg, Reg),
     Live,
 }
+enum Fuel {
+    Fixed,
+    Operands,
+    InPlaceIndex { source: Reg, dest: Reg },
+}
 pub(crate) struct PlannedBudget {
     inputs: Inputs,
     fixed_bytes: usize,
     fixed_fuel: u64,
-    charge_operands: bool,
+    fuel: Fuel,
     scratch: usize,
 }
 impl PlannedBudget {
@@ -25,7 +30,12 @@ impl PlannedBudget {
             inputs: Inputs::Constant,
             fixed_bytes: 0,
             fixed_fuel: reduction.base,
-            charge_operands: reduction.extra == ExtraCost::Operands,
+            fuel: match (reduction.extra, op) {
+                (ExtraCost::Operands, _) => Fuel::Operands,
+                (ExtraCost::InPlaceIndex, Some(Op::WithIndex { source, dest, .. })) =>
+                    Fuel::InPlaceIndex { source: *source, dest: *dest },
+                _ => Fuel::Fixed,
+            },
             scratch: 0,
         };
         let Some(op) = op else {
@@ -77,9 +87,12 @@ impl PlannedBudget {
         };
         let bytes = self.fixed_bytes.checked_add(dynamic).ok_or(Error::FuelExceeded)?;
         let scratch = bytes.checked_mul(4).and_then(|bytes| bytes.checked_add(self.scratch)).ok_or(Error::MemoryExceeded)?;
-        let fuel = if self.charge_operands {
-            self.fixed_fuel.checked_add(1 + bytes as u64 / 64).ok_or(Error::FuelExceeded)?
-        } else { self.fixed_fuel };
+        let extra = match self.fuel {
+            Fuel::Fixed => 0,
+            Fuel::InPlaceIndex { source, dest } if m.can_replace_scalar_index(source, dest) => 1,
+            _ => 1 + bytes as u64 / 64,
+        };
+        let fuel = self.fixed_fuel.checked_add(extra).ok_or(Error::FuelExceeded)?;
         Ok((fuel, scratch))
     }
 }

@@ -9,8 +9,11 @@
 | 模块 | 类型 | 公共操作 |
 | --- | --- | --- |
 | `std_atomic` | 共享标量 | bool、i64、u64 的顺序一致读写、交换、比较交换及整数加减。[API](../docs/api/std_atomic.md) |
+| `std_glock` | 同域分槽键锁 | 单键和批量锁、持有者查询、自动释放回调及加锁读写共享表。[迁移与测试](../tests/performance/measure/README.md) |
+| `std_ut_tc`（`utTc`） | 性能测量 | 单次、重复和并发计时、百分位、吞吐量及自定义内存采样。[源码](std/utTc.cer) |
 | `std_table` | 分片共享表 | 单键快照、版本比较更新、计数器、批量读写及 Term 键和值。[API](../docs/api/std_table.md) |
 | `std_mutex` | 回合互斥 | 有时限等待、尝试获取、显式解锁和回合结束自动释放。[API](../docs/api/std_mutex.md) |
+| `std_process_dict` | Actor 私有进程字典 | 跨回合查询、写入、删除和枚举 Binary 键值，Actor 退出时释放。[源码](std/process_dict.cer) |
 | `std_math` | 数值工具 | `abs`、`abs_f32`、`abs_f64`、`min`、`max`、`clamp`、`sign`、`is_even`、`is_odd`、`pow`、`gcd`、`lcm` |
 | `std_string` | `String` 工具 | `length`、`is_empty`、`eq`、`concat`、`contains`、`starts_with`、`ends_with`、`find`、`slice`、`repeat`、`join`、`to_bytes`、`from_bytes` |
 | `std_option` | `Option<T>` | `is_some`、`is_none`、`unwrap_or`、`or_else` |

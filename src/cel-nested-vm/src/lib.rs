@@ -51,6 +51,7 @@ pub mod wait_timer;
 pub mod scheduled_actor;
 mod mpsc_inbox;
 mod concurrent;
+mod process_dict;
 pub mod service_events;
 pub mod std_io;
 pub mod process;
@@ -360,6 +361,11 @@ impl Machine{
   self.registers.get(r.0).and_then(|v|v.as_ref()).ok_or_else(||unavailable_register(r))
  }
  fn read(&self,r:Reg)->Result<Value,Fault>{self.read_ref(r).cloned()}
+ /// A moved scalar sequence needs no copy or retained-value drop when its
+ /// previous destination is empty.
+ fn can_replace_scalar_index(&self,source:Reg,dest:Reg)->bool{
+  source==dest||self.registers[dest.0].is_none()
+ }
  /// An ordinary return retires this register frame. Transfer its value rather
  /// than copying an aggregate that would immediately be dropped with it.
  fn take_return(&mut self,r:Reg)->Result<Value,Fault>{

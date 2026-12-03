@@ -1,0 +1,152 @@
+param(
+    [string]$Cel,
+    [switch]$PerOperation,
+    [string[]]$Cases,
+    [ValidateRange(1, 10000)][int]$Repetitions = 20,
+    [ValidateRange(1, 65536)][int]$Size = 32,
+    [ValidateRange(1, 100)][int]$Trials = 3,
+    [ValidateRange(1, 64)][int]$Schedulers = 2,
+    [long]$Fuel = 400000000,
+    [Int64]$CpuMask = 0,
+    [string]$Output,
+    [switch]$WithRust
+)
+$ErrorActionPreference = 'Stop'
+if ($Fuel -lt 1) { throw 'Fuel must be positive' }
+if ($WithRust -and -not $PerOperation) { throw '-WithRust requires -PerOperation' }
+$available = if ($PerOperation) {
+    @('vector', 'list', 'map', 'set', 'ordset', 'queue', 'stack', 'table', 'ordered_table', 'atomic', 'process_dict')
+} else {
+    @('vector', 'map', 'set', 'queue', 'table', 'atomic', 'glock', 'glock_batch')
+}
+if (-not $Cases) { $Cases = $available }
+foreach ($caseName in $Cases) {
+    if ($caseName -cnotin $available) { throw "Unknown case '$caseName' for this benchmark mode" }
+}
+$celEntry = if ($PerOperation) { 'crud' } else { 'bench' }
+$erlEntry = if ($PerOperation) { 'paired_crud' } else { 'paired_measure' }
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
+if (-not $Cel) {
+    $name = if ($IsWindows -or $env:OS -eq 'Windows_NT') { 'cel.exe' } else { 'cel' }
+    $Cel = Join-Path $root "target/release/$name"
+}
+$Cel = (Resolve-Path -LiteralPath $Cel).Path
+if ($Output) { $Output = [IO.Path]::GetFullPath($Output) }
+$erl = (Get-Command erl -ErrorAction Stop).Source
+$erlc = (Get-Command erlc -ErrorAction Stop).Source
+$work = Join-Path $root 'target/measure-paired'
+$beam = Join-Path $work 'beam'
+New-Item -ItemType Directory -Path $beam -Force | Out-Null
+$sources = @((Join-Path $PSScriptRoot 'erlang/utTc.erl'), (Join-Path $PSScriptRoot 'erlang/paired_measure.erl'))
+if ($PerOperation) { $sources += Join-Path $PSScriptRoot 'erlang/paired_crud.erl' }
+& $erlc -o $beam @sources
+if ($LASTEXITCODE -ne 0) { throw 'Erlang benchmark compilation failed' }
+
+if ($WithRust) {
+    $rustc = (Get-Command rustc -ErrorAction Stop).Source
+    $rustName = if ($IsWindows -or $env:OS -eq 'Windows_NT') { 'rust-crud.exe' } else { 'rust-crud' }
+    $rustCrud = Join-Path $work $rustName
+    & $rustc --edition=2021 -O -C target-cpu=native (Join-Path $PSScriptRoot 'rust/paired_crud.rs') -o $rustCrud
+    if ($LASTEXITCODE -ne 0) { throw 'Rust benchmark compilation failed' }
+}
+
+$codePaths = @('-pa', $beam)
+if ($Cases -contains 'glock' -or $Cases -contains 'glock_batch') {
+    $source = Join-Path $PSScriptRoot 'erlang/eglock'
+    $eglock = Join-Path $work 'eglock'
+    New-Item -ItemType Directory -Path $eglock -Force | Out-Null
+    foreach ($item in @('src', 'c_src', 'LICENSE', 'rebar.config')) {
+        Copy-Item -LiteralPath (Join-Path $source $item) -Destination $eglock -Recurse -Force
+    }
+    Push-Location $eglock
+    try {
+        $buildLog = & rebar3 compile 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($buildLog -join [Environment]::NewLine) }
+        $buildLog | Set-Content -LiteralPath (Join-Path $work 'eglock-build.log') -Encoding utf8
+    } finally { Pop-Location }
+    # On a fresh Windows build rebar3 may create its private directory before
+    # the compile hook produces the DLL. Use the app's actual sibling priv.
+    $appEbin = Join-Path $eglock 'ebin'
+    New-Item -ItemType Directory -Path $appEbin -Force | Out-Null
+    Copy-Item -Path (Join-Path $eglock '_build/default/lib/eGLock/ebin/*') -Destination $appEbin -Force
+    $codePaths += @('-pa', $appEbin)
+}
+
+function Format-Stats($stats, [string]$runtime, [string]$caseName, [int]$trial, [string]$operation, $execution) {
+    if ([long]$stats.count -ne $Repetitions) { throw "Unexpected sample count for $runtime $caseName" }
+    $rate = if ($runtime -ne 'cel') { $stats.ops_per_second }
+            elseif ($stats.ops_per_second.variant -eq 'Some') { [long]$stats.ops_per_second.value }
+            else { $null }
+    $row = [ordered]@{
+        runtime = $runtime; case = $caseName; trial = $trial; size = $Size; samples = $Repetitions
+        wall_ns = [long]$stats.wall_ns; min_ns = [long]$stats.min_ns; max_ns = [long]$stats.max_ns
+        avg_ns = [long]$stats.avg_ns; p50_ns = [long]$stats.p50_ns; p90_ns = [long]$stats.p90_ns
+        p95_ns = [long]$stats.p95_ns; p99_ns = [long]$stats.p99_ns; batches_per_second = $rate
+    }
+    if ($execution) {
+        $row.backend = $execution.backend
+        $row.jit_frames = $execution.jitFrames
+        $row.metered = $execution.metered
+    }
+    if ($operation) {
+        $row.operation = $operation
+        $items = [long]$Repetitions * $Size
+        $duration = [long]$stats.wall_ns
+        $row.ns_per_item = if ($duration -gt 0) { $duration / $items } else { $null }
+        $row.items_per_second = if ($duration -gt 0) { $items * 1e9 / $duration } else { $null }
+    }
+    $row | ConvertTo-Json -Compress
+}
+
+function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
+    if ($runtime -eq 'cel') {
+        $raw = & $Cel run-project $PSScriptRoot $celEntry --json --fuel $Fuel -- $caseName $Repetitions $Size
+        $status = $LASTEXITCODE
+        $packet = ($raw -join "`n") | ConvertFrom-Json
+        if ($status -ne 0 -or -not $packet.ok -or $packet.result.value.variant -ne 'Ok') {
+            throw "Cel $caseName failed: $raw"
+        }
+        if ($PerOperation) {
+            foreach ($phase in $packet.result.value.value) {
+                Format-Stats $phase.stats $runtime $caseName $trial $phase.operation $packet.stats
+            }
+        } else {
+            Format-Stats $packet.result.value.value $runtime $caseName $trial '' $packet.stats
+        }
+    } else {
+        if ($runtime -eq 'otp') {
+            $raw = & $erl +S "${Schedulers}:$Schedulers" -noshell @codePaths -s $erlEntry main -extra $caseName $Repetitions $Size
+        } else {
+            $raw = & $rustCrud $caseName $Repetitions $Size
+        }
+        if ($LASTEXITCODE -ne 0) { throw "$runtime $caseName failed: $raw" }
+        foreach ($line in $raw) {
+            $stats = $line | ConvertFrom-Json
+            Format-Stats $stats $runtime $caseName $trial $stats.operation
+        }
+    }
+}
+
+$process = [Diagnostics.Process]::GetCurrentProcess()
+$previousMask = if ($CpuMask -ne 0) { $process.ProcessorAffinity }
+$previousObservability = [Environment]::GetEnvironmentVariable('CEL_BACKEND_OBSERVABILITY')
+Push-Location $work
+try {
+    if ($CpuMask -ne 0) { $process.ProcessorAffinity = [IntPtr]$CpuMask }
+    [Environment]::SetEnvironmentVariable('CEL_BACKEND_OBSERVABILITY', '1')
+    $runtimes = if ($WithRust) { @('cel', 'otp', 'rust') } else { @('cel', 'otp') }
+    for ($trial = 1; $trial -le $Trials; $trial++) {
+        $order = for ($i = 0; $i -lt $runtimes.Count; $i++) { $runtimes[($trial + $i - 1) % $runtimes.Count] }
+        foreach ($caseName in $Cases) {
+            foreach ($runtime in $order) {
+                $line = Run-Case $runtime $caseName $trial
+                if ($Output) { Add-Content -LiteralPath $Output -Value $line -Encoding utf8 }
+                $line
+            }
+        }
+    }
+} finally {
+    [Environment]::SetEnvironmentVariable('CEL_BACKEND_OBSERVABILITY', $previousObservability)
+    if ($CpuMask -ne 0) { $process.ProcessorAffinity = $previousMask }
+    Pop-Location
+}

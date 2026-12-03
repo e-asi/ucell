@@ -1,11 +1,12 @@
 use super::*;
-use crate::jit_fuel::{ExtraCost, Reduction};
+use crate::jit_fuel::Reduction;
 use crate::resumable_jit::Host;
 use celc_mir::vector_liveness::VectorPlan;
 
 pub(super) struct Update {
     pub(super) transfer: super::transfer::Transfer,
     op: Op,
+    reduction: Reduction,
     fixed: bool,
 }
 
@@ -63,6 +64,7 @@ impl Update {
             } if plan.moves_update_source(block, pc) => (source, dest, value),
             _ => return None,
         };
+        let reduction = Reduction::owned_update(f, op);
         Some(Self {
             fixed: crate::eval::fixed_scalar(&f.kinds[value.0]),
             transfer: super::transfer::Transfer::update(
@@ -70,8 +72,10 @@ impl Update {
                 dest,
                 op,
                 f,
+                reduction,
             ),
             op: op.clone(),
+            reduction,
         })
     }
 }
@@ -117,13 +121,7 @@ impl Kernel {
         };
         // Updating a moved register can change both backing pointers and memory
         // accounting. All native view borrows end before this checkpoint.
-        let spent = host.before(
-            Some(&update.op),
-            Some(Reduction {
-                base: 0,
-                extra: ExtraCost::Operands,
-            }),
-        )?;
+        let spent = host.before(Some(&update.op), Some(update.reduction))?;
         *quantum = quantum.saturating_sub(spent);
         let m = host.machine();
         if let Op::VecPush {

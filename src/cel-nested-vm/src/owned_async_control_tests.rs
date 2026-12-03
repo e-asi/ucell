@@ -1670,7 +1670,7 @@ fn scalar_map_get_and_vec_insert_match_the_original_workloads() {
     let prefix = kernels.split_once("fn text_search").unwrap().0;
     for (name, expected, expected_fuel) in [
         ("map_updates", 80_861_937, 7_107_287),
-        ("insertion_sort", 921_767_548, 1_885_818),
+        ("insertion_sort", 921_767_548, 792_965),
     ] {
         let source =
             format!("{prefix} async fn entry(n:u64,seed:u64)->u64{{return {name}(n,seed);}}");
@@ -2218,6 +2218,37 @@ fn scalar_owned_collection_updates_and_capacity() {
 }
 
 #[test]
+fn owned_scalar_index_updates_charge_linear_work() {
+    let ast = celc_parser::parse(
+        "async fn entry(a:Vec<u64>)->u64{i:u64=0;size=len(a);while i<size{a[i]=i+2;i+=1;}return a[size-1];}",
+    ).unwrap();
+    let plan = celc_async_mir::owned::lower_managed_program(&ast, "entry").unwrap();
+    let executable = Executable::prepare(Arc::new(plan)).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let [small, large] = [256usize, 1024].map(|size| {
+        let args = [Value::Vector { elements: vec![Value::U64(0); size], capacity: size }];
+        let build = |options| Frame::with_executable(
+            image.clone(), executable.clone(), &args,
+            options,
+        ).unwrap();
+        let options = Options { fuel: 20 * size as u64, ..Options::default() };
+        let (outcome, fuel) = compare_frames_metered(build(options.clone()), build(options.clone()), 256);
+        assert_eq!(outcome, Poll::Complete(Some(Value::U64(size as u64 + 1))));
+        for (limit, expected) in [(fuel, outcome), (fuel - 1, Poll::Failed(Error::FuelExceeded))] {
+            let shared = || Arc::new(SharedBudget::new(limit, 0));
+            let (left, right) = (shared(), shared());
+            let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+            let controlled = |ledger: &Arc<SharedBudget>| build(Options {
+                deadline, shared: Some(ledger.clone()), ..options.clone()
+            });
+            assert_eq!(compare_frames(controlled(&left), controlled(&right), 256), expected);
+        }
+        fuel
+    });
+    assert!(large <= 4 * small, "{small} fuel for 256 updates, {large} for 1024");
+}
+
+#[test]
 fn sibling_helper_invocations_validate_their_own_parameters() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let source = "fn calc(a:Vec<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=a[0];i+=1;}return acc;}
@@ -2471,7 +2502,7 @@ fn phi_proofs_and_recycled_calls_on_original_workloads() {
     let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
     let prefix = kernels.split_once("struct Node").unwrap().0;
     for (name, result, expected_fuel) in [
-        ("binary_search", 792_582_709, 2_751_295),
+        ("binary_search", 792_582_709, 538_890),
         ("recursion", 166_908, 13_626),
     ] {
         let source = format!("{prefix} async fn entry(n:u64,seed:u64)->u64{{return {name}(n,seed);}}");

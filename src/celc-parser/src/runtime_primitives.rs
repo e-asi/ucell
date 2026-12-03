@@ -46,12 +46,13 @@ pub const TCP_LINE_SHUTDOWN:&str="std::net::tcp_read_line_or_shutdown";
 pub fn observes_shutdown(name:&str)->bool{matches!(timeout_base(name).unwrap_or(name),TCP_RAW_SHUTDOWN|TCP_ACCEPT_SHUTDOWN|TCP_EXACT_SHUTDOWN|TCP_FRAME_SHUTDOWN|TCP_FRAME2_SHUTDOWN|TCP_LINE_SHUTDOWN|TCP_UNTIL_SHUTDOWN)}
 pub const PROCESS_ARGS:&str="std::env::args";
 pub const MONOTONIC_US:&str="std::time::monotonic_us";
+pub const MONOTONIC_NS:&str="std::time::monotonic_ns";
 pub const UNIX_MS:&str="std::time::unix_ms";
 pub const MONOTONIC_MS:&str="std::time::monotonic_ms";
 pub const WAIT_SHUTDOWN:&str="std::process::wait_shutdown";
 pub const SHUTDOWN_REQUESTED:&str="std::process::shutdown_requested";
 pub const REQUEST_SHUTDOWN:&str="std::process::request_shutdown";
-pub fn is_process(name:&str)->bool{matches!(name,MONOTONIC_MS|MONOTONIC_US|UNIX_MS|PROCESS_ARGS|WAIT_SHUTDOWN|SHUTDOWN_REQUESTED|REQUEST_SHUTDOWN)}
+pub fn is_process(name:&str)->bool{matches!(name,MONOTONIC_MS|MONOTONIC_US|MONOTONIC_NS|UNIX_MS|PROCESS_ARGS|WAIT_SHUTDOWN|SHUTDOWN_REQUESTED|REQUEST_SHUTDOWN)}
 pub fn is_socket_control(name:&str)->bool{is_local_actor(name)&&name.ends_with("_controlling_process_0")}
 pub fn is_local_actor(name:&str)->bool{name.starts_with("__cel_local_op_")}
 pub fn timeout_base(name:&str)->Option<&str>{let base=name.strip_suffix("_timeout")?;if plain_io(base){Some(base)}else{None}}
@@ -97,10 +98,11 @@ mod mutex;
 mod bag_table;
 mod cache_table;
 mod ordered_set_table;
+mod process_dict;
 mod zset_table;
 mod table;
-pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS)];
-/// In-memory effects scoped to one scheduled Actor group.
+pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS)];
+/// In-memory effects scoped to a scheduled Actor or its group.
 pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (module,op)=name.strip_prefix("std::")?.split_once("::")?;
  let (_,ops)=CONCURRENT.iter().find(|(candidate,_)|*candidate==module)?;

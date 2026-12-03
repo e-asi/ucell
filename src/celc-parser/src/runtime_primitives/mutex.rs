@@ -7,5 +7,6 @@ pub(super) const OPS: &[super::ProtocolOp] = &[
         "bool",
     ),
     ("unlock", &[("handle", "u64")], "bool"),
+    ("holder", &[("handle", "u64")], "Option<u64>"),
     ("close", &[("handle", "u64")], "bool"),
 ];

@@ -272,7 +272,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,deferred_host:None,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
+   state:Mutex::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -640,7 +640,7 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
-struct State{core:Actor,deferred_host:Option<BTreeMap<u64,crate::async_actor::Queued>>,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<cel_net::sockets::PartialWrite>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<BTreeMap<u64,crate::async_actor::Queued>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<cel_net::sockets::PartialWrite>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
@@ -1019,6 +1019,7 @@ impl ScheduledActor{
   self.closed_atomic.store(true,Ordering::Release);
   self.direct_inbox.close();
   state.deferred_host=None;
+  state.process_dict=None;
   // Retire published messages immediately, including their reservations.
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
@@ -1141,7 +1142,12 @@ impl ScheduledActor{
   let mutex_wait=if let Some((module,op,output))=celc_async_mir::builtins::concurrent_operation(&request.callee){
    if !crate::concurrent::accepts(output,request.result_shape.as_ref()){return Err(invalid("shared resource effect reply signature mismatch"));}
    let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
-   let value=match self.env.concurrent.execute(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources){
+   let action=if module=="process_dict"{
+    crate::process_dict::execute(&mut state.process_dict,op,&mut request.arguments).map(crate::concurrent::Action::Reply)
+   }else{
+    self.env.concurrent.execute(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources)
+   };
+   let value=match action{
     Ok(crate::concurrent::Action::Reply(value))=>Some(Value::Ok(Box::new(value))),
     Err(error)=>Some(Value::Err(Box::new(Value::Text(error)))),
     Ok(crate::concurrent::Action::Wait)=>None,
@@ -2037,6 +2043,7 @@ impl LocalReply{
 impl Effect{
  pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{self.partial_write.take()}
  pub(crate) fn task_scope(&self)->Weak<AtomicBool>{self.scope.clone()}
+ pub(crate) fn actor_id(&self)->Option<u64>{self.owner.upgrade().map(|actor|actor.id())}
  pub(crate) fn io_deadline(&mut self)->Result<Instant,Fault>{
   if let Some(at)=self.operation_deadline{return Ok(at);}
   let Some(base)=celc_async_mir::builtins::timeout_base(&self.request.callee).map(str::to_owned)else{let at=self.deadline().unwrap_or(self.created);self.operation_deadline=Some(at);return Ok(at);};

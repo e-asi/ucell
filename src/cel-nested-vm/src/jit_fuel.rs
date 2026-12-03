@@ -32,6 +32,7 @@ pub(crate) struct Reduction {
 pub(crate) enum ExtraCost {
     None,
     Operands,
+    InPlaceIndex,
     ValueCall,
 }
 
@@ -39,6 +40,28 @@ impl Reduction {
     pub(crate) fn needs_budget(self) -> bool {
         self.base != 0 || self.extra != ExtraCost::None
     }
+
+    /// Only use this at sites that consume the source register.
+    pub(crate) fn owned_update(f: &Function, op: &Op) -> Self {
+        if in_place_scalar_index(f, op) {
+            Self { base: 0, extra: ExtraCost::InPlaceIndex }
+        } else {
+            Self { base: 0, extra: ExtraCost::Operands }
+        }
+    }
+}
+
+pub(crate) fn scalar_sequence(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Vector(element) | ValueShape::Array(element, _) | ValueShape::Slice(element) =>
+            crate::eval::fixed_scalar(element),
+        _ => false,
+    }
+}
+
+fn in_place_scalar_index(f: &Function, op: &Op) -> bool {
+    matches!(op, Op::WithIndex { source, value, .. }
+        if scalar_sequence(&f.kinds[source.0]) && crate::eval::fixed_scalar(&f.kinds[value.0]))
 }
 
 impl ExtraCost {
