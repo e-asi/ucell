@@ -60,17 +60,21 @@ impl Drop for GateTicket<'_>{
 }
 impl Gate{
  #[inline]
- pub(super) fn admit(&self,continuation:bool)->Result<GateTicket<'_>,Fault>{
+ pub(super) fn try_fast_ticket(&self)->Option<GateTicket<'_>>{
   let shard=gate_shard();
   // Full SeqCst Dekker pair with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
   // and `inflight.load(SeqCst)` in `prepare()` so no fast-path admission can slip past.
   self.inflight[shard].0.fetch_add(1,Ordering::SeqCst);
   if !self.active.load(Ordering::SeqCst){
-   return Ok(GateTicket{gate:self,shard:Some(shard),_guard:None});
+   return Some(GateTicket{gate:self,shard:Some(shard),_guard:None});
   }
   // Release fast-path inflight count before waiting on `self.state` so rejected
   // external traffic cannot starve `prepare()`'s `has_inflight()` drain check.
   self.inflight[shard].0.fetch_sub(1,Ordering::Release);
+  None
+ }
+ pub(super) fn admit(&self,continuation:bool)->Result<GateTicket<'_>,Fault>{
+  if let Some(ticket)=self.try_fast_ticket(){return Ok(ticket);}
   let guard=lock(&self.state);
   if guard.as_ref().is_some_and(|(_,phase)|!continuation||*phase!=ReleasePhase::Draining){
    drop(guard);

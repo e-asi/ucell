@@ -21,6 +21,8 @@ use celc_mir::sum_layout::{Value,ValueShape};
 use crate::{Fault,Machine};
 #[path="owned_async_calls.rs"]
 mod calls;
+#[path="actor_send_loop.rs"]
+mod local_send;
 #[cfg(test)]
 #[path="owned_async_control_tests.rs"]
 mod control_tests;
@@ -163,7 +165,13 @@ pub(crate) enum InlineOpOutcome{
  Done(Option<Value>),
  Suspend,
 }
+pub(crate) trait ScalarSendRoute {
+ fn send(&mut self, value:u64)->Result<(),Fault>;
+ fn finish(&mut self)->Result<(),Fault>;
+}
+pub(crate) type BoundScalarSend<'a>=Box<dyn ScalarSendRoute+'a>;
 pub(crate) trait DirectSendHost{
+ fn bind_scalar_send(&self,_callee:&str,_domain:u64,_slot:u64,_options:&Options)->Result<Option<BoundScalarSend<'_>>,Fault>{Ok(None)}
  /// Return None when this host leaves point operations to the external driver.
  fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
@@ -221,11 +229,13 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  prepared_segments:Option<Arc<[crate::call_stack::Prepared]>>,
  spare_buffers:Option<crate::RegisterBuffers>,
  reusable:bool,
+ local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
 }
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
  native:Option<Arc<crate::native_segments::Engine>>,
+ local_loop:Option<Arc<local_send::Plan>>,
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
@@ -301,11 +311,15 @@ impl Executable{
     let mut prepared=Machine::prepare_functions(function,Arc::new(table),true)?;
     prepared.compile_into(Arc::clone(&cache))?;segments.push(prepared);
    }machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
-  }Ok(Arc::new(Self{program,machines,native:None}))
+  }
+  let mut e=Arc::new(Self{program,machines,native:None,local_loop:None});
+  let fused=local_send::Plan::prepare(&e);
+  Arc::get_mut(&mut e).expect("unpublished executable").local_loop=fused;
+  Ok(e)
  }
  pub fn program(&self)->&OwnedProgram{&self.program}
  pub(crate) fn program_arc(&self)->Arc<OwnedProgram>{Arc::clone(&self.program)}
- pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),native:Some(native)})}
+ pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),native:Some(native),local_loop:None})}
 }
 fn fresh_invocation()->Result<u64,Error>{
  static NEXT:AtomicU64=AtomicU64::new(1);
@@ -383,7 +397,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -421,6 +435,7 @@ impl Frame{
   Ok(())
  }
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
+  self.local_loop=None;
   control(options)?;
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
   let live=machine.for_jit().reset_single_segment(state,args)?;
@@ -472,6 +487,7 @@ impl Frame{
   self.pending_partial_write.take()
  }
  fn clear(&mut self){
+  self.local_loop=None;
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
   
   self.recycle_machine();
@@ -549,6 +565,11 @@ impl Frame{
   if let Err(error)=self.check_control(){return self.fail(error);}
   if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
   if budget==0{return Poll::Yielded;}
+  #[cfg(test)] let fused_allowed=!self.generic_jit_only;
+  #[cfg(not(test))] let fused_allowed=true;
+  if fused_allowed&&(self.local_loop.is_some()||self.executable.as_ref().is_some_and(|e|e.local_loop.is_some())){
+   if let Some(p)=local_send::poll(self,budget,send_host){return p}
+  }
   if let Some(engine)=self.executable.as_ref().and_then(|exe|exe.native.clone()){
    self.stats.backend=crate::native_segments::ABI_VERSION;
    let result=(||{

@@ -67,7 +67,50 @@ pub use release::{CatalogUpdate,CatalogUpgrade,ReleasePhase};
 pub const SHELL_ENTRY_ACTOR:&str="__cel_shell_actor_entry";
 #[path="actor_directory.rs"] mod actor_directory;
 type ActorDirectory=actor_directory::Directory<ScheduledActor>;
-struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>}
+// Most direct sends inherit Actor defaults. Allocate an options record only
+// when the sender actually overrides those defaults.
+struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>,reservation:Option<MailboxReservation>}
+// The marker is a real node in the original FIFO. The reserved call
+// remains under the actor lock so cancellation can retire it immediately.
+enum Ingress{Send(DirectMessage),Host(u64)}
+
+// The first send still wakes immediately. Only the verified scalar loop,
+// on an unbounded target, can stage at most eight messages under its release
+// admission ticket. Each node is handled individually after publication.
+struct BoundSend<'a>{
+ target:Arc<ScheduledActor>,ticket:release::GateTicket<'a>,handler:u32,
+ pending:u8,value:u64,first:bool,chain:bool,
+}
+impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
+ fn send(&mut self,value:u64)->Result<(),Fault>{
+  if self.target.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  if !self.chain||self.first{
+   self.first=false;
+   return self.target.send_admitted(self.handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None);
+  }
+  if self.pending!=0&&self.value!=value{self.finish()?;}
+  self.value=value;
+  self.pending+=1;
+  if self.pending==8{self.finish()?;}
+  Ok(())
+ }
+ fn finish(&mut self)->Result<(),Fault>{
+  let pending=std::mem::take(&mut self.pending);
+  if pending==0{return Ok(());}
+  let _ticket=&self.ticket;
+  let value=self.value;
+  let handler=self.handler;
+  self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
+   handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
+  }))).map_err(|_|Fault::Cancelled)?;
+  for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}
+  self.target.schedule_atomic();
+  Ok(())
+ }
+}
+// An earlier successful prefix must publish even when a later fuel or
+// cancellation check returns early. The earlier error remains authoritative.
+impl Drop for BoundSend<'_>{fn drop(&mut self){let _=crate::owned_async::ScalarSendRoute::finish(self);}}
 
 #[path="scheduled_actor/observer_trace.rs"] pub(crate) mod observer_trace;
 struct ActorEnv{
@@ -229,7 +272,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
+   state:Mutex::new(State{core,deferred_host:None,owns_resources:false,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -597,11 +640,11 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
-struct State{core:Actor,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<cel_net::sockets::PartialWrite>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<BTreeMap<u64,crate::async_actor::Queued>>,owns_resources:bool,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<cel_net::sockets::PartialWrite>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
- direct_inbox:crate::mpsc_inbox::MpscInbox<DirectMessage>,
+ direct_inbox:crate::mpsc_inbox::MpscInbox<Ingress>,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
  last_direct_ref_bytes:AtomicUsize,
  cancel_pending:AtomicBool,
@@ -731,7 +774,8 @@ impl ScheduledActor{
  fn pending_locked(&self,state:&State)->usize{
   self.mailbox_quota.as_ref().map_or_else(||{
    // The state guard serializes the inbox consumer cursor with the worker.
-   state.core.pending()+unsafe{self.direct_inbox.pending_consumer()}
+   let deferred=state.deferred_host.as_ref().map_or(0,BTreeMap::len);
+   state.core.pending()+deferred.max(unsafe{self.direct_inbox.pending_consumer()})
   },|quota|quota.count())
  }
  /// Admission closes before teardown. A live query never waits for execution.
@@ -744,7 +788,7 @@ impl ScheduledActor{
  pub(crate) fn stop_with_reason(&self,reason:ExitReason){self.stop_with_context(reason,None);}
  pub(crate) fn stop_with_context(&self,reason:ExitReason,context:Option<Options>){let mut state=lock(&self.state);if !state.closed{state.exit=Some(Box::new(reason));state.exit_context=context.map(Box::new);self.close_locked(&mut state);}}
  fn stop_after_turn(&self){
-  let mut state=lock(&self.state);if state.closed{return;}state.stopping=true;state.exit=Some(Box::new(ExitReason::Normal));state.core.seal();
+  let mut state=lock(&self.state);if state.closed{return;}state.stopping=true;state.exit=Some(Box::new(ExitReason::Normal));state.core.seal();state.deferred_host=None;
   if state.core.pending()==0{self.close_locked(&mut state);}
  }
  fn cancel_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
@@ -769,13 +813,64 @@ impl ScheduledActor{
  pub fn try_call_inline_with_options(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
   self.admit_call(handler,arguments,&mut options,false,64)
  }
+ /// Synchronous host fast path for a bounded, pure scalar reply only.
+ /// The caller must still isolate and collect its Service request report.
+ #[doc(hidden)]
+ pub fn try_call_scalar_reply(&self,handler:u32,arguments:&[Value],options:&Options)
+  ->Option<(Value,crate::eval::Stats)>{
+  let _gate=self.env.gate.try_fast_ticket()?;
+  let mut state=self.state.try_lock().ok()?;
+  if state.closed||state.stopping||!state.ready||state.scheduled
+   ||self.env.process.requested()||state.wait.is_some()||state.direct_receive.is_some()
+   ||self.scheduled_atomic.load(Ordering::Acquire)
+   ||!unsafe{self.direct_inbox.is_empty_consumer()}{
+   return None;
+  }
+  // The empty check is the admission boundary. Later sends can set the
+  // scheduler token, but cannot execute until this state guard is released.
+  let completed=state.core.try_inline_u64_reply(handler,arguments,options)?;
+  self.env.trace.record(self.id,"admit",Some(handler));
+  self.env.trace.record(self.id,"complete",Some(handler));
+  Some(completed)
+ }
  pub(crate) fn try_startup(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
   self.admit_call(handler,arguments,&mut options,true,0)
  }
  fn admit_call(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32)->Result<Call,Rejected>{
   if startup{return self.admit_unguarded(handler,arguments,options,startup,inline);}
   let _gate=match self.env.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
+  if inline==0&&self.mailbox_quota.is_none()&&options.shared.is_none()&&options.deadline.is_none()
+   &&options.cancel.is_none(){
+   return self.admit_ordered_host(handler,arguments,options);
+  }
   self.admit_unguarded(handler,arguments,options,startup,inline)
+ }
+ // Ordinary unscoped host calls to unbounded mailboxes publish their
+ // position, not a copy of all older direct sends. All other admission
+ // modes keep the established (including finite reservation) path.
+ fn admit_ordered_host(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<Call,Rejected>{
+  let mut state=lock(&self.state);
+  if state.closed||state.stopping||!state.ready{
+   return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("Actor initialization has not completed")},arguments});
+  }
+  let pending=!unsafe{self.direct_inbox.is_empty_consumer()};
+  let key=if pending{match fresh(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
+  let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
+  let invocation=if let Some(key)=key{
+   let (invocation,queued)=state.core.prepare_reported(handler,arguments,options.clone())?;
+   // The actor owns its close serialization here and its ingress is
+   // unbounded, so push cannot fail while we own this live state guard.
+   if let Err((_,_))=self.direct_inbox.push(Ingress::Host(key)){
+    return Err(queued.reject(Fault::Cancelled));
+   }
+   state.deferred_host.get_or_insert_with(BTreeMap::new).insert(key,queued);
+   invocation
+  }else{
+   state.core.try_call_reported(handler,arguments,options.clone())?
+  };
+  self.env.trace.record(self.id,"admit",Some(handler));
+  if state.wait.is_none(){self.schedule(&mut state);}
+  Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false})
  }
  /// Trusted host admission for work descended from an already accepted call.
  /// This remains open while draining and closes at the prepared barrier.
@@ -831,13 +926,21 @@ impl ScheduledActor{
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   let _gate=self.env.gate.admit(true)?;
+  self.send_admitted(handler,arguments,options)
+ }
+ fn send_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
+  self.publish_admitted(handler,arguments,options)?;
+  self.schedule_atomic();
+  Ok(())
+ }
+ fn publish_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
-  self.direct_inbox.push(DirectMessage{handler,arguments,options,reservation}).map_err(|(err,_)|match err{
+  self.direct_inbox.push(Ingress::Send(DirectMessage{handler,arguments,options:options.map(Box::new),reservation})).map_err(|(err,_)|match err{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
   self.env.trace.record(self.id,"send",Some(handler));
-  self.schedule_atomic();
   Ok(())
  }
  // Coalesce cancellation notifications per target. The atomic flag on the
@@ -898,6 +1001,7 @@ impl ScheduledActor{
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
   self.closed_atomic.store(true,Ordering::Release);
   self.direct_inbox.close();
+  state.deferred_host=None;
   // Retire published messages immediately, including their reservations.
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
@@ -988,6 +1092,13 @@ impl ScheduledActor{
  }
  fn cancel(&self,flag:&Arc<AtomicBool>){
   let mut state=lock(&self.state);
+  if let Some(calls)=state.deferred_host.as_mut(){
+   // Dropping the prepared reply owner sends Cancelled now; the mailbox
+   // marker remains a harmless FIFO position until the receiver reaches it.
+   if let Some(key)=calls.iter().find_map(|(id,queued)|queued.has_cancel_flag(flag).then_some(*id)){
+    calls.remove(&key);
+   }
+  }
   if state.core.cancel_flag(flag){self.retire_wait(&mut state);}
   if state.stopping&&state.core.pending()==0{self.close_locked(&mut state);}
   else if state.wait.is_none()&&state.core.pending()>0{self.schedule(&mut state);}
@@ -1439,6 +1550,24 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   };
   Ok(Some(result))
  }
+ // Hold one resolved local route only for this bounded, nonblocking
+ // source slice. Every element still checks closure, quota and admission.
+ fn bind_scalar_send(&self,callee:&str,domain:u64,slot:u64,options:&Options)->Result<Option<crate::owned_async::BoundScalarSend<'_>>,Fault>{
+  let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
+  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){return Ok(None);}
+  let (actor_type,handler)=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
+  let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==actor_type) else{
+   return Err(invalid("stale ActorRef or Actor type mismatch"));
+  };
+  if !Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){return Ok(None);}
+  // Never keep a release ticket over a yield. An active upgrade uses the
+  // ordinary continuation admission path instead.
+  let Some(ticket)=self.actor.env.gate.try_fast_ticket() else{return Ok(None);};
+  let chain=target.mailbox_quota.is_none();
+  Ok(Some(Box::new(BoundSend{target,ticket,handler,pending:0,value:0,first:true,chain})))
+ }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
@@ -1686,7 +1815,7 @@ impl ScheduledActor{
   let mut spins=0u32;
   loop{
    if state.closed||state.stopping||unsafe{self.direct_inbox.try_drain_until(boundary,|msg|{
-    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
+    Self::enqueue_ingress(&mut state,msg);
    })}{
     return state;
    }
@@ -1697,14 +1826,26 @@ impl ScheduledActor{
  }
  fn fold_directs_if_ready(&self,state:&mut State)->bool{
   unsafe{self.direct_inbox.try_drain_snapshot(|msg|{
-   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
+   Self::enqueue_ingress(state,msg);
   })}
+ }
+ fn enqueue_ingress(state:&mut State,msg:Ingress){
+  match msg{
+   Ingress::Send(msg)=>{
+    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options.map(|options|*options),msg.reservation);
+   },
+   Ingress::Host(key)=>{
+    if let Some(queued)=state.deferred_host.as_mut().and_then(|calls|calls.remove(&key)){
+     if !queued.cancelled(){state.core.queue_reported(queued);}
+    }
+   }
+  }
  }
  fn drain_direct_inbox(&self,state:&mut State){
   // Never wait for a preempted publisher on the scheduler path.
   for _ in 0..512{
    let Some(msg)=(unsafe{self.direct_inbox.pop_ready()}) else{break;};
-   let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options,msg.reservation);
+   Self::enqueue_ingress(state,msg);
   }
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
@@ -1761,19 +1902,23 @@ impl ScheduledActor{
    // poll's actual work, including size-dependent fuel, against the shared burst.
    let fuel_before=if state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
    let polled=if state.core.can_fast_direct(){
-    if let Some(msg)=unsafe{self.direct_inbox.pop_ready()}{
-     match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_ref(),slice,send_host,&mut burst){
+    match unsafe{self.direct_inbox.pop_ready()}{
+     Some(Ingress::Send(msg))=>match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
       Ok(polled)=>{
        if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(msg.reservation);}
        polled
       }
       Err(arguments)=>{
-       let _=state.core.admit_direct_send(msg.handler,arguments,msg.options,msg.reservation);
+       let _=state.core.admit_direct_send(msg.handler,arguments,msg.options.map(|options|*options),msg.reservation);
        state.core.poll_with_send_burst(slice,send_host,&mut burst)
       }
-     }
-    }else{
-     Poll::Idle
+     },
+     Some(host@Ingress::Host(_))=>{
+      Self::enqueue_ingress(state,host);
+      if state.core.pending()==0{continue;}
+      state.core.poll_with_send_burst(slice,send_host,&mut burst)
+     },
+     None=>Poll::Idle,
     }
    }else{
     state.core.poll_with_send_burst(slice,send_host,&mut burst)

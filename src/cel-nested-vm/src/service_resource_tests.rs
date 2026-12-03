@@ -535,3 +535,81 @@ fn actor_exit_events_retire_once_and_preserve_live_directory_entries(){
  assert_eq!(service.lifecycle_stats().actors,32);
  service.shutdown();vm.shutdown();
 }
+
+#[test]
+fn fused_send_final_wake_drains_after_the_receiver_goes_idle() {
+ let source="actor Accum{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+ let mut vm=Vm::new(2,128).unwrap();
+ let service=Service::attach_local(&vm,Config::default(),Arc::clone(&catalog),0,None).unwrap();
+ let plan=catalog.plans()["Accum"].clone();
+ let target=service.spawn(plan.clone(),image,0).unwrap();
+ let mut route=BoundSend{target:Arc::clone(&target),ticket:target.env.gate.try_fast_ticket().unwrap(),handler:1,pending:0,value:0,first:true,chain:true};
+ use crate::owned_async::ScalarSendRoute;
+ let idle=||{
+  let until=Instant::now()+Duration::from_secs(5);
+  while target.pending()!=0||target.scheduled_atomic.load(Ordering::Acquire){
+   assert!(Instant::now()<until,"receiver did not become idle");
+   std::thread::yield_now();
+  }
+ };
+ route.send(7).unwrap();
+ idle();
+ route.send(9).unwrap();
+ assert_eq!(route.pending,1);
+ assert!(!target.scheduled_atomic.load(Ordering::Acquire));
+ drop(route);
+ // A query could wake a stranded mailbox, so prove it drains before querying.
+ idle();
+ let read=target.try_call(2,vec![]).unwrap();
+ assert_eq!(read.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(16));
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn ordered_host_markers_preserve_unlinked_prefix_multiple_cuts_and_cancel(){
+ let ast=celc_parser::parse("actor Room{state{n:u64=0;}on Block(){std::time::sleep_ms(60000);}on Add(v:u64){state.n+=v;}on Read()->u64{return state.n;}}").unwrap();
+ let prepared=celc_actor::local_actor::prepare(&ast).unwrap();
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());
+ let mut vm=Vm::new(2,32).unwrap();
+ let service=Service::attach_local(&vm,Config::default(),catalog.clone(),0,None).unwrap();
+ let room=service.spawn(catalog.plans()["Room"].clone(),image,0).unwrap();
+ let block=room.try_call(1,vec![]).unwrap();
+ wait(&service,||service.wait_stats().pending>0);
+ let (entered,seen)=mpsc::channel();
+ let (release,continue_link)=mpsc::channel();
+ let receiver=Arc::clone(&room);
+ let thread=std::thread::spawn(move||{
+  receiver.direct_inbox.push_paused_chain_for_test(std::iter::once(Ingress::Send(DirectMessage{
+   handler:2,arguments:crate::owned_async::DirectArgs::One(Value::U64(2)),options:None,reservation:None,
+  })),||{
+   entered.send(()).unwrap();continue_link.recv_timeout(Duration::from_secs(3)).unwrap();
+  }).unwrap();
+  receiver.schedule_atomic();
+ });
+ seen.recv_timeout(Duration::from_secs(2)).unwrap();
+ let (admitted,result)=mpsc::channel();
+ let caller=Arc::clone(&room);
+ let call_thread=std::thread::spawn(move||{
+  let call=caller.try_call(3,vec![]).unwrap();
+  admitted.send(call).unwrap();
+ });
+ // The call must return while the earlier producer is still paused after head exchange.
+ let first=result.recv_timeout(Duration::from_secs(1)).unwrap();
+ assert!(matches!(first.receiver().try_recv(),Err(mpsc::TryRecvError::Empty)));
+ room.try_send_direct(2,crate::owned_async::DirectArgs::One(Value::U64(4)),None).unwrap();
+ let cancelled=room.try_call(2,vec![Value::U64(999)]).unwrap();
+ room.try_send_direct(2,crate::owned_async::DirectArgs::One(Value::U64(8)),None).unwrap();
+ let second=room.try_call(3,vec![]).unwrap();
+ cancelled.cancel();
+ assert_eq!(cancelled.receiver().try_recv().unwrap(),Err(Fault::Cancelled));
+ release.send(()).unwrap();thread.join().unwrap();call_thread.join().unwrap();
+ block.cancel();
+ assert_eq!(first.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(2));
+ assert_eq!(second.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(14));
+ assert_eq!(room.try_call(3,vec![]).unwrap().receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(14));
+ service.shutdown();vm.shutdown();
+}

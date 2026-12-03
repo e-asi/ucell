@@ -5,12 +5,10 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const NODE_POOL_CAP: usize = 64;
-const SHARED_POOL_CAP: usize = 2048;
-const TRANSFER_BATCH: usize = 16;
 const MAX_CACHED_NODE_BYTES: usize = 4096;
 
 // Retired storage has no live T. There is exactly one owner of each
@@ -19,7 +17,6 @@ struct CachedNode {
     ptr: *mut u8,
     layout: Layout,
 }
-unsafe impl Send for CachedNode {}
 
 struct NodePool {
     entries: Vec<CachedNode>,
@@ -41,7 +38,6 @@ impl Drop for NodePool {
         }
     }
 }
-static SHARED_POOL: Mutex<NodePool> = Mutex::new(NodePool { entries: Vec::new() });
 thread_local! {
     static NODE_POOL: RefCell<NodePool> = const { RefCell::new(NodePool { entries: Vec::new() }) };
 }
@@ -51,18 +47,8 @@ fn alloc_data_node<T>(value: T) -> *mut DataNode<T> {
     let layout = Layout::new::<DataNode<T>>();
     let raw = if layout.size() <= MAX_CACHED_NODE_BYTES {
         NODE_POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if let Some(ptr) = pool.take(layout) { return Some(ptr); }
-            // Transfer retired nodes across worker threads in batches.
-            // A contended pool falls back to allocation, never blocks.
-            let mut shared = SHARED_POOL.try_lock().ok()?;
-            let ptr = shared.take(layout)?;
-            for _ in 1..TRANSFER_BATCH {
-                if pool.entries.len() >= NODE_POOL_CAP { break; }
-                let Some(ptr) = shared.take(layout) else { break; };
-                pool.entries.push(CachedNode { ptr, layout });
-            }
-            Some(ptr)
+            // Only this worker's cache is touched on the mailbox hot path.
+            pool.borrow_mut().take(layout)
         }).ok().flatten()
     } else { None };
     let ptr = match raw {
@@ -90,15 +76,6 @@ unsafe fn free_data_node<T>(ptr: *mut DataNode<T>) {
     let recycled = layout.size() <= MAX_CACHED_NODE_BYTES &&
         NODE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.entries.len() >= NODE_POOL_CAP {
-                if let Ok(mut shared) = SHARED_POOL.try_lock() {
-                    let n = TRANSFER_BATCH.min(SHARED_POOL_CAP.saturating_sub(shared.entries.len()));
-                    for _ in 0..n {
-                        let Some(node) = pool.entries.pop() else { break; };
-                        shared.entries.push(node);
-                    }
-                }
-            }
             if pool.entries.len() < NODE_POOL_CAP {
                 pool.entries.push(CachedNode { ptr: ptr as *mut u8, layout });
                 true
@@ -200,6 +177,61 @@ impl<T> MpscInbox<T> {
         let prev = self.head.0.swap(node, Ordering::AcqRel);
         // The consumer cannot retire prev until this link is published.
         unsafe { (*prev).next.store(node, Ordering::Release); }
+        Ok(())
+    }
+
+    /// Publish a private chain under the same head exchange as a single
+    /// direct message. The final node fences the whole chain for prefix reads.
+    /// Only the unbounded, pre-admitted scalar path can use this entry.
+    pub(crate) fn push_unbounded_chain(&self, values: impl ExactSizeIterator<Item=T>) -> Result<(), PushError> {
+        self.push_unbounded_chain_with(values, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_paused_chain_for_test(&self, values: impl ExactSizeIterator<Item=T>, hook:impl FnOnce()) -> Result<(), PushError> {
+        self.push_unbounded_chain_with(values,hook)
+    }
+
+    #[inline]
+    fn push_unbounded_chain_with(&self, values: impl ExactSizeIterator<Item=T>, after_exchange: impl FnOnce()) -> Result<(), PushError> {
+        debug_assert_eq!(self.capacity, 0);
+        debug_assert!((1..=8).contains(&values.len()));
+        if self.closed.load(Ordering::Acquire) { return Err(PushError::Closed); }
+        self.ensure_initialized();
+
+        struct PrivateChain<T> { first:*mut NodeHeader, last:*mut NodeHeader, marker:std::marker::PhantomData<T> }
+        impl<T> Drop for PrivateChain<T> {
+            fn drop(&mut self) {
+                let mut node = self.first;
+                while !node.is_null() {
+                    unsafe {
+                        let next = (*node).next.load(Ordering::Relaxed);
+                        free_data_node(node as *mut DataNode<T>);
+                        node = next;
+                    }
+                }
+            }
+        }
+        let mut chain = PrivateChain::<T>{first:ptr::null_mut(),last:ptr::null_mut(),marker:std::marker::PhantomData};
+        for value in values {
+            let node = alloc_data_node(value) as *mut NodeHeader;
+            if chain.last.is_null() { chain.first = node; }
+            else { unsafe { (*chain.last).next.store(node,Ordering::Relaxed); } }
+            chain.last = node;
+        }
+        if chain.first.is_null(){return Ok(());}
+        let first = chain.first;
+        let last = chain.last;
+        chain.first = ptr::null_mut();
+        let prev = self.head.0.swap(last, Ordering::AcqRel);
+        // RAII link keeps the publication valid even if a test hook unwinds.
+        struct Link { prev: *mut NodeHeader, first: *mut NodeHeader }
+        impl Drop for Link {
+            fn drop(&mut self) { unsafe { (*self.prev).next.store(self.first, Ordering::Release); } }
+        }
+        let link=Link{prev,first};
+        after_exchange();
+        drop(link);
         Ok(())
     }
 
@@ -437,5 +469,60 @@ mod tests {
         assert_eq!(unsafe { inbox.pop() }, Some(3));
         assert_eq!(unsafe { inbox.pop() }, None);
         assert!(unsafe { inbox.is_empty_consumer() });
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    #[test]
+    fn interrupted_chain_keeps_the_original_ordinary_admission_boundary() {
+        let q=Arc::new(MpscInbox::new(0));
+        q.push(0).unwrap();
+        let entered=Arc::new(Barrier::new(2));
+        let release=Arc::new(Barrier::new(2));
+        let prod=std::thread::spawn({
+            let q=q.clone(); let entered=entered.clone(); let release=release.clone();
+            move || q.push_unbounded_chain_with(1..5,|| {entered.wait(); release.wait();}).unwrap()
+        });
+        entered.wait();
+        let cut=unsafe{q.snapshot_boundary()};
+        q.push_unbounded_chain(9..11).unwrap();
+        let mut before=vec![];
+        assert!(!unsafe{q.try_drain_until(cut,|v|before.push(v))});
+        assert_eq!(before,[0]);
+        release.wait();
+        prod.join().unwrap();
+        assert!(unsafe{q.try_drain_until(cut,|v|before.push(v))});
+        assert_eq!(before,[0,1,2,3,4]);
+        assert_eq!(unsafe{q.pop_ready()},Some(9));
+        assert_eq!(unsafe{q.pop_ready()},Some(10));
+        assert!(unsafe{q.is_empty_consumer()});
+    }
+
+    #[test]
+    fn concurrent_chains_preserve_per_producer_fifo_and_individual_delivery() {
+        let q=Arc::new(MpscInbox::new(0));
+        let mut threads=vec![];
+        for id in 0..4 {
+            let q=Arc::clone(&q);
+            threads.push(std::thread::spawn(move || {
+                for base in (0..400).step_by(8) {
+                    q.push_unbounded_chain((base..base+8).map(|seq|(id,seq))).unwrap();
+                }
+            }));
+        }
+        let mut expected=[0;4];
+        while expected.iter().sum::<usize>()<1600 {
+            let (id,seq)=unsafe{q.pop()}.unwrap_or_else(||loop {
+                if let Some(pair)=unsafe{q.pop()}{break pair;}
+                std::thread::yield_now();
+            });
+            assert_eq!(expected[id],seq);
+            expected[id]+=1;
+        }
+        for t in threads {t.join().unwrap();}
+        assert!(unsafe{q.is_empty_consumer()});
     }
 }

@@ -13,6 +13,8 @@ use celc_mir::sum_layout::Value;
 use crate::{Completed,Fault,actor::ActorStore,owned_async};
 use crate::vm_actor_bridge::VmActorCall;
 pub use owned_async::{AwaitRequest,AwaitTicket};
+#[path="actor_scalar_leaf.rs"]
+mod local_leaf;
 #[path="async_actor_upgrade.rs"]
 mod upgrade;
 pub use upgrade::{Upgrade,UpgradeStatus};
@@ -40,12 +42,12 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,leaves:BTreeMap<u32,local_leaf::Leaf>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new()})
+  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),leaves:BTreeMap::new()})
  }
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -90,7 +92,8 @@ impl Plan{
   let retain_scalar_state=contract.state.len()<=4&&contract.state.iter().all(|f|matches!(
    f.shape,celc_mir::sum_layout::ValueShape::I64|celc_mir::sum_layout::ValueShape::U64|celc_mir::sum_layout::ValueShape::Bool
   ));
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers})
+  let leaves=contract.handlers.iter().filter_map(|h|Some((h.id,local_leaf::Leaf::prepare(handlers.get(&h.id)?,h,&contract)?))).collect();
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,leaves})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -164,7 +167,17 @@ impl MailboxReservation{
 impl Drop for MailboxReservation{
  fn drop(&mut self){self.quota.used.fetch_sub(MAILBOX_SLOT+self.bytes as u64,Ordering::AcqRel);}
 }
-struct Queued{call:VmActorCall,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>,reservation:Option<MailboxReservation>}
+pub(crate) struct Queued{call:VmActorCall,direct_args:Option<owned_async::DirectArgs>,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>,reservation:Option<MailboxReservation>}
+impl Queued {
+ pub(crate) fn reject(self,fault:Fault)->Rejected{Rejected{fault,arguments:self.call.arguments}}
+
+ pub(crate) fn has_cancel_flag(&self,flag:&Arc<AtomicBool>)->bool{
+  self.options.cancel.as_ref().is_some_and(|current|Arc::ptr_eq(current,flag))
+ }
+ pub(crate) fn cancelled(&self)->bool{
+  self.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))
+ }
+}
 struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Option<Arc<Mutex<CallReport>>>,turn:Option<crate::service_events::Turn>,log_offset:usize,_reservation:Option<MailboxReservation>}
 /// Stack-lived reusable single-segment Frame for draining fire-and-forget
 /// direct messages without per-message Frame/Machine/Active allocations.
@@ -433,6 +446,11 @@ impl Actor{
   self.try_call_reported(handler,arguments,options).map(|invocation|invocation.receiver)
  }
  pub fn try_call_reported(&mut self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<Invocation,Rejected>{
+  let (invocation,queued)=self.prepare_reported(handler,arguments,options)?;
+  self.queue_reported(queued);
+  Ok(invocation)
+ }
+ pub(crate) fn prepare_reported(&self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<(Invocation,Queued),Rejected>{
   let admitted=(||{
    if self.closed||self.admission_closed{return Err(Fault::Cancelled);}
    if self.capacity>0&&self.pending()>=self.capacity{return Err(invalid("async Actor mailbox is full"));}
@@ -458,8 +476,13 @@ impl Actor{
   };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.queue.push_back(Queued{call:VmActorCall::new(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report)),reservation});
-  self.queued_bytes+=bytes;Ok(Invocation{receiver,report})
+  Ok((Invocation{receiver,report:Arc::clone(&report)},Queued{
+   call:VmActorCall::new(handler,arguments,sender),direct_args:None,bytes,options,report:Some(report),reservation
+  }))
+ }
+ pub(crate) fn queue_reported(&mut self,queued:Queued){
+  self.queued_bytes+=queued.bytes;
+  self.queue.push_back(queued);
  }
  /// Zero-copy local Actor-to-Actor call: validates arguments without wire
  /// encoding and delivers `Option<Value>` directly on completion.
@@ -488,7 +511,7 @@ impl Actor{
   };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),bytes,options,report:Some(Arc::clone(&report)),reservation});
+  self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),direct_args:None,bytes,options,report:Some(Arc::clone(&report)),reservation});
   self.queued_bytes+=bytes;Ok(LocalInvocation{receiver,report})
  }
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
@@ -527,7 +550,7 @@ impl Actor{
   let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
    Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
   };
-  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),bytes,options,report:None,reservation});
+  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),direct_args:None,bytes,options,report:None,reservation});
   self.queued_bytes+=bytes;Ok(())
  }
  /// Enqueue a fire-and-forget direct local send without allocating a reply
@@ -539,9 +562,23 @@ impl Actor{
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
   let bytes=reservation.as_ref().map_or(0,|slot|slot.bytes);
-  self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,arguments.into_vec()),bytes,options,report:None,reservation});
+  self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,Vec::new()),direct_args:Some(arguments),bytes,options,report:None,reservation});
   self.queued_bytes+=bytes;
   Ok(())
+ }
+ pub(crate) fn try_inline_u64_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
+  ->Option<(Value,crate::eval::Stats)>{
+  if !self.can_fast_direct()||self.hot_state.is_some(){return None;}
+  let leaf=self.plan.leaves.get(&handler)?;
+  let _reservation=self.mailbox_quota.as_ref().map(|quota|quota.reserve_values(args)).transpose().ok()?;
+  let out=self.store.try_inline_u64(&self.plan.contract,&self.image,|state|{
+   let (next,reply,stats)=leaf.eval_reply(state,args,opts)?;
+   if opts.deadline.is_some_and(|at|std::time::Instant::now()>=at)
+    ||opts.cancel.as_ref().is_some_and(|cancel|cancel.load(Ordering::Acquire)){return None;}
+   Some((next,(reply,stats)))
+  })?;
+  self.last_stats=out.1;
+  Some(out)
  }
  pub(crate) fn can_fast_direct(&self)->bool{
   self.queue.is_empty()&&self.can_reuse_direct_frame()
@@ -590,6 +627,19 @@ impl Actor{
     values.push(val);
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+  }
+  // Also covers a direct message that host admission folded into the FIFO.
+  // Run only after the head turn has been selected and the reservation started.
+  if let Some(leaf)=self.plan.leaves.get(&handler_id){
+   let effective=options.unwrap_or(self.options.as_ref());
+   if let Some(stats)=leaf.run(self.hot_state.as_mut().unwrap(),args.as_slice(),budget,effective){
+    self.last_stats=stats;
+    self.record_unreported_stats();
+    if let Some((id,j))=&self.events{
+     j.trace.record(*id,"receive",Some(handler_id));j.trace.record(*id,"complete",Some(handler_id));
+    }
+    return Ok(Poll::Finished{handler_id,committed:true,has_waiter:false});
+   }
   }
   if reuse_hit{
    let hot=self.hot_state.as_ref().unwrap();
@@ -801,7 +851,7 @@ impl Actor{
     let options=if queued.options.cancel.is_none()&&queued.options.same_detached_limits(self.options.as_ref()){
      None
     }else{Some(&queued.options)};
-    let args=owned_async::DirectArgs::from_vec(std::mem::take(&mut queued.call.arguments));
+    let args=queued.direct_args.take().unwrap_or_else(||owned_async::DirectArgs::from_vec(std::mem::take(&mut queued.call.arguments)));
     match self.run_direct_fast(queued.call.handler_id,args,options,budget,send_host,burst){
      Ok(polled)=>{
       if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){self.attach_active_mailbox(reservation);}
@@ -811,6 +861,7 @@ impl Actor{
     }
    }
    if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(queued.call.handler_id));}
+   if let Some(args)=queued.direct_args.take(){queued.call.arguments=args.into_vec();}
    match self.start(queued.call,queued.options,queued.report){
     Ok(mut active)=>{active._reservation=reservation;self.current=Some(Box::new(active));},
     Err((call,fault))=>{
@@ -1154,4 +1205,25 @@ fn mailbox_quota_reserves_count_and_bytes_atomically(){
  drop(a);drop(b);
  assert_eq!(quota.count(),0);
  assert_eq!(quota.used.load(Ordering::Acquire),0);
+}
+
+#[cfg(test)]
+#[test]
+fn queued_leaf_keeps_later_send_behind_ordinary_request(){
+ let ast=celc_parser::parse("actor Sink{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Total()->u64{return state.total;}}").unwrap();
+ let plan=Arc::new(Plan::compile(&ast,"Sink",1).unwrap());
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let mut a=Actor::new(plan,image,0,Default::default()).unwrap();
+ let msg=|v|owned_async::DirectArgs::One(Value::U64(v));
+ a.admit_direct_send(1,msg(7),None,None).unwrap();
+ let received=a.try_call(2,vec![]).unwrap();
+ a.admit_direct_send(1,msg(9),None,None).unwrap();
+ assert!(matches!(a.poll(64),Poll::Finished{handler_id:1,committed:true,..}));
+ assert_eq!(a.last_stats.backend,"actor-u64-leaf");
+ assert!(matches!(a.poll(64),Poll::Finished{handler_id:2,committed:true,..}));
+ assert_eq!(received.try_recv().unwrap().unwrap(),WireValue::U64(7));
+ assert!(matches!(a.poll(64),Poll::Finished{handler_id:1,committed:true,..}));
+ let final_total=a.try_call(2,vec![]).unwrap();
+ assert!(matches!(a.poll(64),Poll::Finished{handler_id:2,committed:true,..}));
+ assert_eq!(final_total.try_recv().unwrap().unwrap(),WireValue::U64(16));
 }

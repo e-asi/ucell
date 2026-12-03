@@ -118,11 +118,11 @@ impl Plan{
   let mut status=self.config.runtime.service_status_interval.map(crate::service_status::Watch::new);
   if let Some(status)=&mut status{status.emit("service_started",&service,self.status_view(),None);}
   if let(Some(status),Some(node))=(&mut status,node_diagnostics){status.attach_node(node);}
-  Ok(Session{observer:Some(observer),plan:self,root,service,vm,stopped:false,closed_reason:None,node_attached,pool_mode:false,status})
+  Ok(Session{observer:Some(observer),plan:self,root,service,vm,stopped:false,closed_reason:None,node_attached,pool_mode:false,status,exposed_root:std::sync::atomic::AtomicBool::new(false)})
  }
  fn status_view(&self)->crate::service_status::View<'_>{crate::service_status::View{catalog:Some(&self.catalog),image:&self.image,native:self.native.is_some()}}
 }
-pub struct Session{observer:Option<crate::observer::Registration>,plan:Plan,root:Arc<ScheduledActor>,service:Service,vm:Vm,stopped:bool,closed_reason:Option<&'static str>,node_attached:bool,pool_mode:bool,status:Option<crate::service_status::Watch>}
+pub struct Session{observer:Option<crate::observer::Registration>,plan:Plan,root:Arc<ScheduledActor>,service:Service,vm:Vm,stopped:bool,closed_reason:Option<&'static str>,node_attached:bool,pool_mode:bool,status:Option<crate::service_status::Watch>,exposed_root:std::sync::atomic::AtomicBool}
 impl Session{
  pub(crate) fn attach_node_diagnostics(&mut self,source:crate::node_status::Source){if let Some(status)=&mut self.status{status.attach_node(source);}}
  pub(crate) fn report_node_diagnostics(&mut self){if let Some(status)=&mut self.status{status.emit_node();}}
@@ -131,7 +131,7 @@ impl Session{
  pub fn report_diagnostics(&mut self){if let Some(status)=&mut self.status{status.events(&self.service,self.plan.status_view());status.emit("service_status",&self.service,self.plan.status_view(),None);}}
  pub(crate) fn mark_shutdown_timeout(&mut self){self.closed_reason=Some("shutdown_timeout");}
  /// Typed scheduler handle for hosts driving concurrent requests/effects.
- pub fn scheduled_root(&self)->Arc<ScheduledActor>{Arc::clone(&self.root)}
+ pub fn scheduled_root(&self)->Arc<ScheduledActor>{self.exposed_root.store(true,Ordering::Relaxed);Arc::clone(&self.root)}
  pub fn actor_name(&self)->&str{self.plan.actor_name()}
  pub fn contract(&self)->&celc_actor::nested_contract::ActorTypeContract{self.plan.contract()}
  /// Attach the exact endpoint exported by the external service owner before
@@ -173,10 +173,26 @@ impl Session{
    let mut outcome=crate::asynchronous::empty_outcome();outcome.error=Some(cel_nested_vm::eval::Error::Cancelled);
    return Ok(Execution{outcome,result_type:request.result,checked_only:false});
   }
-  let shared=Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes));
   let now=Instant::now();let local_deadline=now+self.plan.config.request_timeout;
   let deadline=remote_deadline.map_or(local_deadline,|at|at.min(local_deadline));
   if deadline<=Instant::now(){return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
+  // Only the verified leaf may bypass the request ledger: it cannot
+  // print, await, or create descendants. Busy/observable paths stay queued.
+  if self.status.is_none()&&self.plan.native.is_none()&&!self.pool_mode
+   &&!self.plan.config.runtime.shared_actor_budget&&self.plan.config.runtime.service.is_none()
+   &&!self.exposed_root.load(Ordering::Relaxed)&&!self.plan.config.attached_node&&self.plan.config.runtime.node.is_none()
+   &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none(){
+   let leaf_options=owned_async::Options{
+    fuel:options.fuel,deadline:Some(deadline),cancel:options.cancel.clone(),max_depth:options.max_depth,
+    max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,..Default::default()
+   };
+   if let Some((reply,stats))=self.root.try_call_scalar_reply(request.handler,&request.arguments,&leaf_options){
+    let mut outcome=crate::asynchronous::empty_outcome();
+    outcome.reply=Some(reply);outcome.stats=stats;
+    return Ok(Execution{outcome,result_type:request.result,checked_only:false});
+   }
+  }
+  let shared=Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes));
   let call=self.root.try_call_inline_with_options(request.handler,request.arguments,owned_async::Options{
    fuel:options.fuel,deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,
    max_output_bytes:options.max_output_bytes,shared:Some(Arc::clone(&shared)),..Default::default()
@@ -336,5 +352,48 @@ actor Caller {
    assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::U64(expected)));
    if handler==2{assert!(result.outcome.stats.steps>64);}
   }
+ }
+}
+
+#[cfg(test)]
+mod pure_scalar_tests{
+ use super::*;
+ const SOURCE:&str="actor Counter{state{total:u64=0;}on Add(v:u64)->u64{state.total+=v;return state.total;}}";
+ #[test]
+ fn scalar_reply_matches_generic_result_fuel_and_overflow(){
+  let plan=Plan::compile(SOURCE,"Counter",Config::default()).unwrap();
+  let mut fast=plan.clone().start().unwrap();
+  let mut slow=plan.start().unwrap();
+  let _root=slow.scheduled_root();
+  for v in [9,13,0]{
+   let until=Instant::now()+Duration::from_secs(5);
+   let a=fast.request_values(1,vec![Value::U64(v)],until).unwrap().outcome;
+   let b=slow.request_values(1,vec![Value::U64(v)],until).unwrap().outcome;
+   assert!(a.error.is_none()&&b.error.is_none());
+   assert_eq!(a.reply,b.reply);
+   assert_eq!(a.stats.backend,"actor-u64-leaf");
+   assert_eq!(a.stats.fuel_used,b.stats.fuel_used);
+  }
+  assert_eq!(fast.root.snapshot(),slow.root.snapshot());
+  let until=Instant::now()+Duration::from_secs(5);
+  let a=fast.request_values(1,vec![Value::U64(u64::MAX)],until).unwrap();
+  let b=slow.request_values(1,vec![Value::U64(u64::MAX)],until).unwrap();
+  assert!(a.outcome.error.is_some()&&b.outcome.error.is_some());
+  assert_eq!(fast.root.snapshot(),slow.root.snapshot());
+ }
+ #[test]
+ fn scalar_reply_checks_deadline_and_cancel_without_mutation(){
+  let mut s=Plan::compile(SOURCE,"Counter",Config::default()).unwrap().start().unwrap();
+  assert!(s.request_values(1,vec![Value::U64(17)],Instant::now()).is_err());
+  assert_eq!(s.root.snapshot().0,0);
+  let flag=Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let mut config=Config::default();
+  config.options.cancel=Some(flag.clone());
+  let mut s=Plan::compile(SOURCE,"Counter",config).unwrap().start().unwrap();
+  let until=Instant::now()+Duration::from_secs(5);
+  assert!(s.request_values(1,vec![Value::U64(17)],until).unwrap().outcome.error.is_some());
+  assert_eq!(s.root.snapshot().0,0);
+  flag.store(false,Ordering::Release);
+  assert_eq!(s.request_values(1,vec![Value::U64(1)],until).unwrap().outcome.reply,Some(Value::U64(1)));
  }
 }

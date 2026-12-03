@@ -281,6 +281,29 @@ impl ActorStore{
   drop(guard);drop(old);
   Ok(())
  }
+ /// Execute a verified U64-only state transition without a Frame or wire reply.
+ pub(crate) fn try_inline_u64<R>(
+  &self,contract:&ActorTypeContract,image:&CodeImage,
+  evaluate:impl FnOnce(&[Value])->Option<([u64;4],R)>,
+ )->Option<R>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract).ok()?;
+  Self::check_image(&guard,image).ok()?;
+  let revision=guard.revision.checked_add(1)?;
+  let WireValue::Record(fields)=guard.state.as_ref() else{return None;};
+  let n=contract.state.len();
+  if !(1..=4).contains(&n){return None;}
+  let mut values=[const{Value::U64(0)};4];
+  for (slot,field) in values.iter_mut().zip(&contract.state){
+   let WireValue::U64(value)=fields.get(&field.id)? else{return None;};
+   *slot=Value::U64(*value);
+  }
+  let (result,reply)=evaluate(&values[..n])?;
+  let WireValue::Record(fields)=Arc::make_mut(&mut guard.state) else{return None;};
+  for (field,value) in contract.state.iter().zip(result){fields.insert(field.id,WireValue::U64(value));}
+  guard.revision=revision;
+  Some(reply)
+ }
  pub(crate) fn commit_async(
   &self,contract:&ActorTypeContract,image:&CodeImage,handler:u32,
   revision:u64,original:Arc<WireValue>,completed:Completed,
