@@ -176,6 +176,7 @@ impl FlatConstTable {
 
 enum Target {
     Nif { module: String, function: String },
+    TablePoint { callee: &'static str },
     Pattern(Arc<heap_codec::Prepared>),
     ConstTable(Arc<ConstTable>),
     FlatConstTable(Arc<FlatConstTable>),
@@ -192,6 +193,7 @@ pub(super) type Calls = Vec<Call>;
 
 pub(super) fn recognizes(name: &str) -> bool {
     crate::nif::parse_nif_callee(name).is_some()
+        || celc_async_mir::owned::table_point_callee(name).is_some()
         || celc_mir::const_table::is_const_table(name)
         || (heap_codec::is_builtin(name) && super::heap_cells::classify_heap_intrinsic(name).is_none())
 }
@@ -200,6 +202,8 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     args: &[Reg], dest: Option<Reg>) -> Result<u32, String> {
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
+    } else if let Some(callee) = celc_async_mir::owned::table_point_callee(name) {
+        Target::TablePoint { callee }
     } else if let Some(table) = function.const_table(name).cloned() {
         if let Some(flat) = table.jit_encoding(FlatConstTable::try_from) {
             Target::FlatConstTable(flat)
@@ -261,6 +265,42 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 _ => invalid,
             })?
         }
+        Target::TablePoint { callee } => {
+            let Some(host) = ctx.table_point_host else {
+                ctx.codec_error = Some(format!("table point host not attached for {callee}"));
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            let mut stack_args = [super::Value::None, super::Value::None, super::Value::None];
+            let argc = call.arguments.len();
+            let mut heap_args;
+            let args_slice: &mut [super::Value] = if argc <= 3 {
+                for (slot, (shape, range)) in stack_args[..argc].iter_mut().zip(&call.arguments) {
+                    let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                    *slot = value;
+                }
+                &mut stack_args[..argc]
+            } else {
+                heap_args = Vec::with_capacity(argc);
+                for (shape, range) in &call.arguments {
+                    let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                    heap_args.push(value);
+                }
+                &mut heap_args[..]
+            };
+            match host.table_point(callee, args_slice, call.result.as_ref()) {
+                Ok(Some(reply)) => Some(reply),
+                Ok(None) => {
+                    ctx.codec_error = Some(format!("table point {callee} deferred by host"));
+                    return Err(FAULT_HOST_CALL as u8);
+                }
+                Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                    ctx.codec_error = Some(message);
+                    return Err(FAULT_HOST_CALL as u8);
+                }
+                Err(_) => return Err(invalid),
+            }
+        }
         Target::ConstTable(table) => {
             let (shape, range) = call.arguments.first().ok_or(invalid)?;
             let word = *ctx.arg_slots.get(range.clone()).and_then(|s| s.first()).ok_or(invalid)?;
@@ -298,6 +338,9 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             let bytes = crate::eval::typed_logical_bytes(&value, shape).map_err(|_| FAULT_MEMORY as u8)?;
             if bytes > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) { return Err(FAULT_MEMORY as u8); }
             match value {
+                super::Value::U64(n) => { ctx.ret_slots[0] = n; }
+                super::Value::I64(n) => { ctx.ret_slots[0] = n as u64; }
+                super::Value::Bool(b) => { ctx.ret_slots[0] = u64::from(b); }
                 super::Value::Text(text) => {
                     if !super::map::check_mem(ctx,text.capacity()) {return Err(FAULT_MEMORY as u8);}
                     ctx.ret_slots[0]=ctx.texts.len() as u64;
@@ -318,8 +361,158 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         }
         _ => { ctx.codec_error = Some("host result does not match its declaration".into()); return Err(FAULT_HOST_CALL as u8); }
     }
-    let control = super::jit_safepoint(ctx);
-    if control == 0 { Ok(()) } else { Err(control) }
+    if ctx.slice_fuel <= 0 {
+        let control = super::jit_safepoint(ctx);
+        if control != 0 { return Err(control); }
+    }
+    Ok(())
+}
+
+#[inline]
+fn finish_result_u64(ctx: &mut JitContext, res: Result<u64, String>) -> u8 {
+    match res {
+        Ok(v) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+#[inline]
+fn finish_result_opt_binary(ctx: &mut JitContext, res: Result<Option<Vec<u8>>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(bytes)) => {
+            let cap = bytes.capacity();
+            if !super::map::check_mem(ctx, cap) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_buffer(ctx, bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = handle;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+#[inline]
+fn try_fast_table_point(ctx: &mut JitContext, callee: &str) -> Option<u8> {
+    let host = ctx.table_point_host?;
+    match callee {
+        "std::time::monotonic_ns" => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_ns")?;
+            ctx.slice_fuel -= 1;
+            return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+        }
+        "std::time::monotonic_us" => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_us")?;
+            ctx.slice_fuel -= 1;
+            return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+        }
+        "std::time::monotonic_ms" => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_ms")?;
+            ctx.slice_fuel -= 1;
+            return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+        }
+        "std::process_dict::get" => {
+            let key = ctx.binaries.get(ctx.arg_slots[0] as usize)?;
+            let res = host.pdict_get_raw(key)?;
+            return Some(finish_result_opt_binary(ctx, res));
+        }
+        "std::process_dict::put" => {
+            let key = ctx.binaries.get(ctx.arg_slots[0] as usize)?;
+            let val = ctx.binaries.get(ctx.arg_slots[1] as usize)?;
+            let res = host.pdict_put_raw(key, val)?;
+            return Some(finish_result_opt_binary(ctx, res));
+        }
+        "std::process_dict::erase" => {
+            let key = ctx.binaries.get(ctx.arg_slots[0] as usize)?;
+            let res = host.pdict_erase_raw(key)?;
+            return Some(finish_result_opt_binary(ctx, res));
+        }
+        "std::process_dict::size" => {
+            let res = host.pdict_size_raw()?;
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::table::get" | "std::ordered_set_table::get" => {
+            let ordered = callee.starts_with("std::ordered");
+            let id = ctx.arg_slots[0];
+            let key = ctx.binaries.get(ctx.arg_slots[1] as usize)?;
+            let res = host.table_get_raw(ordered, id, key)?;
+            return Some(finish_result_opt_binary(ctx, res));
+        }
+        "std::table::put"
+        | "std::table::put_if_absent"
+        | "std::ordered_set_table::put"
+        | "std::ordered_set_table::put_if_absent" => {
+            let ordered = callee.starts_with("std::ordered");
+            let if_absent = callee.ends_with("if_absent");
+            let id = ctx.arg_slots[0];
+            let key = ctx.binaries.get(ctx.arg_slots[1] as usize)?;
+            let val = ctx.binaries.get(ctx.arg_slots[2] as usize)?;
+            let res = host.table_put_raw(ordered, id, key, val, if_absent)?.map(u64::from);
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::table::remove" | "std::ordered_set_table::remove" => {
+            let ordered = callee.starts_with("std::ordered");
+            let id = ctx.arg_slots[0];
+            let key = ctx.binaries.get(ctx.arg_slots[1] as usize)?;
+            let res = host.table_remove_raw(ordered, id, key)?.map(u64::from);
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::table::len" | "std::ordered_set_table::len" => {
+            let ordered = callee.starts_with("std::ordered");
+            let id = ctx.arg_slots[0];
+            let res = host.table_len_raw(ordered, id)?;
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::atomic::load_u64" => {
+            let res = host.atomic_registry()?.atomic_u64(crate::concurrent::AtomicU64Op::Load, ctx.arg_slots[0], 0);
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::atomic::store_u64" => {
+            let res = host.atomic_registry()?.atomic_u64(crate::concurrent::AtomicU64Op::Store, ctx.arg_slots[0], ctx.arg_slots[1]);
+            return Some(finish_result_u64(ctx, res));
+        }
+        "std::atomic::fetch_add_u64" => {
+            let res = host.atomic_registry()?.atomic_u64(crate::concurrent::AtomicU64Op::FetchAdd, ctx.arg_slots[0], ctx.arg_slots[1]);
+            return Some(finish_result_u64(ctx, res));
+        }
+        _ => None,
+    }
 }
 
 pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
@@ -342,6 +535,11 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         };
         ctx.ret_slots[..flat.width].copy_from_slice(src);
         return 0;
+    }
+    if let Target::TablePoint { callee } = call.target {
+        if let Some(status) = try_fast_table_point(ctx, callee) {
+            return status;
+        }
     }
     execute(ctx, call).err().unwrap_or(0)
 }

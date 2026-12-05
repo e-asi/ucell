@@ -414,7 +414,7 @@ fn read_value_with(shape:&ValueShape,input:&mut Input<'_>,budget:&mut Budget,dep
    let count=input.number()?;
    if count>shape.sequence_capacity().map_err(|error|Error(error.0))?{return fail("portable collection exceeds capacity");}
    let elements=values(child,input,count,budget,depth,atoms)?;
-   if matches!(shape,ValueShape::Vector(_)){Value::Vector{elements,capacity:count}}else{Value::Slice(elements)}
+   if matches!(shape,ValueShape::Vector(_)){Value::Vector{elements:elements.into(),capacity:count}}else{Value::Slice(elements)}
   }
   ValueShape::Map(_)=>{
    let (key_shape,value_shape)=shape.map_parts().map_err(|error|Error(error.0))?;
@@ -684,9 +684,17 @@ fn equal(
                 }
             }
         }
+        (S::Vector(child), V::Vector { elements: left, .. }, V::Vector { elements: right, .. }) => {
+            if left == right { return Ok(true); }
+            if left.len() != right.len() { return Ok(false); }
+            for (left, right) in left.iter().zip(right.iter()) {
+                if !equal(child, left, right, lists, depth + 1, nodes)? { return Ok(false); }
+            }
+            return Ok(true);
+        }
         (S::Array(child, _) | S::Slice(child) | S::Vector(child),
-            V::Array(left) | V::Slice(left) | V::Vector { elements: left, .. },
-            V::Array(right) | V::Slice(right) | V::Vector { elements: right, .. }) => {
+            V::Array(left) | V::Slice(left),
+            V::Array(right) | V::Slice(right)) => {
             if left.len() != right.len() { return Ok(false); }
             for (left, right) in left.iter().zip(right) {
                 if !equal(child, left, right, lists, depth + 1, nodes)? { return Ok(false); }
@@ -826,15 +834,15 @@ fn constant(shape:&ValueShape,expr:&Expr,budget:&mut Budget,depth:usize)->Result
    Value::Variant{tag:tag as u32,payload}
   }
   (ValueShape::Vector(child),_)=>match call(expr){
-   Some(("vec_new",[]))=>Value::Vector{elements:Vec::new(),capacity:0},
-   Some(("vec_with_capacity",[capacity]))=>Value::Vector{elements:Vec::new(),capacity:unsigned(capacity,budget,depth+1)?},
+   Some(("vec_new",[]))=>Value::Vector{elements:Default::default(),capacity:0},
+   Some(("vec_with_capacity",[capacity]))=>Value::Vector{elements:Default::default(),capacity:unsigned(capacity,budget,depth+1)?},
    Some(("vec_from",[source]))=>{
     let mut source=source;let mut source_depth=depth+1;
     loop{budget.visit(source_depth)?;if let Expr::Group(inner)=source{source=inner;source_depth+=1;}else{break;}}
     let Expr::Array(values)=source else{return fail("constant vec_from requires a literal array");};
     validate_shape(&ValueShape::Array(child.clone(),values.len()))?;
     let elements=values.iter().map(|value|constant(child,value,budget,depth+1)).collect::<Result<Vec<_>>>()?;
-    Value::Vector{capacity:elements.len(),elements}
+    Value::Vector{capacity:elements.len(),elements:elements.into()}
    }
    _=>return fail("constant Vec requires vec_new/vec_with_capacity/vec_from literal"),
   }
@@ -904,7 +912,7 @@ mod list_reader_tests {
 #[test]
 fn reserved_vector_requires_canonical_publication() {
     let shape = ValueShape::Vector(Box::new(ValueShape::U64));
-    let reserved = Value::Vector { elements: vec![Value::U64(1)], capacity: 8 };
+    let reserved = Value::Vector { elements: vec![Value::U64(1)].into(), capacity: 8 };
     assert!(validate_deferred_value(&shape, &reserved).is_err());
     let canonical = decode(&shape, &encode(&shape, &reserved).unwrap()).unwrap();
     assert!(matches!(&canonical, Value::Vector { capacity: 1, .. }));

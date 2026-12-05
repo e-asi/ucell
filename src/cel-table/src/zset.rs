@@ -6,6 +6,7 @@
 //! pay zero extra metadata or indirection cost.
 
 use crate::fast_hash::FastBuildHasher;
+use crate::small_bytes::SmallBytes;
 use crate::snapshots::Error;
 use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
@@ -52,7 +53,7 @@ impl Ord for OrderedScore {
 /// rank queries (`zrank`/`zrevrank`) and rank-slice queries (`zrange`/`zrevrange`).
 struct TreapNode {
     score: OrderedScore,
-    member: Arc<[u8]>,
+    member: SmallBytes,
     priority: u64,
     size: usize,
     left: Option<Box<TreapNode>>,
@@ -80,7 +81,7 @@ impl Drop for TreapNode {
 }
 
 impl TreapNode {
-    fn new(score: OrderedScore, member: Arc<[u8]>, priority: u64) -> Box<Self> {
+    fn new(score: OrderedScore, member: SmallBytes, priority: u64) -> Box<Self> {
         Box::new(Self {
             score,
             member,
@@ -224,7 +225,7 @@ impl TreapNode {
                 break;
             }
             if emit_only {
-                out.push((Arc::clone(&n.member), n.score.0));
+                out.push((n.member.to_arc(), n.score.0));
                 continue;
             }
             let end_rank = base + n.size - 1;
@@ -272,7 +273,7 @@ impl TreapNode {
                 break;
             }
             if emit_only {
-                out.push((Arc::clone(&n.member), n.score.0));
+                out.push((n.member.to_arc(), n.score.0));
                 continue;
             }
             let end_rank = base + n.size - 1;
@@ -315,7 +316,7 @@ impl TreapNode {
             Self::collect_by_score(&n.left, min_ord, max_ord, limit, out);
         }
         if out.len() < limit && n.score >= min_ord && n.score <= max_ord {
-            out.push((Arc::clone(&n.member), n.score.0));
+            out.push((n.member.to_arc(), n.score.0));
         }
         if out.len() < limit && n.score <= max_ord {
             Self::collect_by_score(&n.right, min_ord, max_ord, limit, out);
@@ -324,8 +325,9 @@ impl TreapNode {
 }
 
 struct ZSetInner {
-    scores: HashMap<Arc<[u8]>, f64, FastBuildHasher>,
+    scores: HashMap<SmallBytes, f64, FastBuildHasher>,
     root: Option<Box<TreapNode>>,
+    payload_bytes: usize,
     rng_state: u64,
 }
 
@@ -367,6 +369,7 @@ impl ZSetTable {
             inner: RwLock::new(ZSetInner {
                 scores: HashMap::with_hasher(FastBuildHasher::new()),
                 root: None,
+                payload_bytes: 0,
                 rng_state: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64) | 1,
             }),
             max_entries: max_entries.max(1),
@@ -417,17 +420,18 @@ impl ZSetTable {
             return Err(error_msg(Error::Full));
         }
         let delta = member.len().saturating_add(8);
-        let cur_bytes = self.used_bytes.0.load(AtomicOrdering::Acquire);
-        if cur_bytes.saturating_add(delta) > self.max_bytes {
+        let new_bytes = guard.payload_bytes.saturating_add(delta);
+        if new_bytes > self.max_bytes {
             return Err(error_msg(Error::ByteLimit));
         }
-        let key_arc: Arc<[u8]> = Arc::from(member);
+        let key_small = SmallBytes::from_slice(member);
         let prio = guard.next_priority();
         let root = guard.root.take();
-        guard.root = TreapNode::insert(root, TreapNode::new(ord, Arc::clone(&key_arc), prio));
-        guard.scores.insert(key_arc, ord.0);
-        self.used_bytes.0.fetch_add(delta, AtomicOrdering::Release);
-        self.entry_count.0.fetch_add(1, AtomicOrdering::Release);
+        guard.root = TreapNode::insert(root, TreapNode::new(ord, key_small.clone(), prio));
+        guard.scores.insert(key_small, ord.0);
+        guard.payload_bytes = new_bytes;
+        self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
+        self.entry_count.0.store(guard.scores.len(), AtomicOrdering::Release);
         Ok(true)
     }
 
@@ -449,19 +453,18 @@ impl ZSetTable {
             return Err(error_msg(Error::Full));
         }
         let bytes_delta = member.len().saturating_add(8);
-        let cur_bytes = self.used_bytes.0.load(AtomicOrdering::Acquire);
-        if cur_bytes.saturating_add(bytes_delta) > self.max_bytes {
+        let new_bytes = guard.payload_bytes.saturating_add(bytes_delta);
+        if new_bytes > self.max_bytes {
             return Err(error_msg(Error::ByteLimit));
         }
-        let key_arc: Arc<[u8]> = Arc::from(member);
+        let key_small = SmallBytes::from_slice(member);
         let prio = guard.next_priority();
         let root = guard.root.take();
-        guard.root = TreapNode::insert(root, TreapNode::new(new_ord, Arc::clone(&key_arc), prio));
-        guard.scores.insert(key_arc, new_ord.0);
-        self.used_bytes
-            .0
-            .fetch_add(bytes_delta, AtomicOrdering::Release);
-        self.entry_count.0.fetch_add(1, AtomicOrdering::Release);
+        guard.root = TreapNode::insert(root, TreapNode::new(new_ord, key_small.clone(), prio));
+        guard.scores.insert(key_small, new_ord.0);
+        guard.payload_bytes = new_bytes;
+        self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
+        self.entry_count.0.store(guard.scores.len(), AtomicOrdering::Release);
         Ok(new_ord.0)
     }
 
@@ -472,18 +475,21 @@ impl ZSetTable {
 
     pub fn zrem(&self, member: &[u8]) -> bool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some((key_arc, old_score)) = guard.scores.remove_entry(member) else {
+        let Some((key_small, old_score)) = guard.scores.remove_entry(member) else {
             return false;
         };
-        TreapNode::take(&mut guard.root, OrderedScore(old_score), &key_arc);
+        TreapNode::take(&mut guard.root, OrderedScore(old_score), &key_small);
         if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
             guard.scores.shrink_to_fit();
         }
-        let bytes_delta = key_arc.len().saturating_add(8);
+        let bytes_delta = key_small.len().saturating_add(8);
+        guard.payload_bytes -= bytes_delta;
         self.used_bytes
             .0
-            .fetch_sub(bytes_delta, AtomicOrdering::Release);
-        self.entry_count.0.fetch_sub(1, AtomicOrdering::Release);
+            .store(guard.payload_bytes, AtomicOrdering::Release);
+        self.entry_count
+            .0
+            .store(guard.scores.len(), AtomicOrdering::Release);
         true
     }
 
@@ -570,6 +576,7 @@ impl ZSetTable {
                 HashMap::with_hasher(FastBuildHasher::new()),
             );
             let root = guard.root.take();
+            guard.payload_bytes = 0;
             self.used_bytes.0.store(0, AtomicOrdering::Release);
             self.entry_count.0.store(0, AtomicOrdering::Release);
             (scores, root, removed)

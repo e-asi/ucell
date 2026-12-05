@@ -1224,7 +1224,8 @@ impl<'a> Runner<'a>{
    return self.charge(work);
   }
   let len=match frame.machine.read_ref(source)?{
-   Value::Vector{elements,..}|Value::Array(elements)|Value::Slice(elements)=>elements.len(),
+   Value::Vector{elements,..}=>elements.len(),
+   Value::Array(elements)|Value::Slice(elements)=>elements.len(),
    Value::Bytes(bytes)=>bytes.len(),
    Value::Text(text)=>text.len(),
    _=>0,
@@ -1276,7 +1277,7 @@ impl<'a> Runner<'a>{
   let element=frame.read_value(value)?;
   let (Value::Vector{mut elements,..},_)=frame.take(source)? else{unreachable!("checked Vec")};
   if allocate{
-   elements.try_reserve_exact(physical-len).map_err(|_|Error::MemoryExceeded)?;
+   elements.make_mut().try_reserve_exact(physical-len).map_err(|_|Error::MemoryExceeded)?;
   }
   elements.push(element);
   let slots=mul(logical.max(elements.capacity()),size_of::<Value>())?;
@@ -1426,24 +1427,37 @@ impl<'a> Runner<'a>{
   let pos=frame.machine.sequence_index(index)?;
   let elem=frame.read_value(value)?;
   let new_elem_metric=metric(&elem)?;
-  let is_array=matches!(frame.prepared.function.kinds[source.0],ValueShape::Array(_,_));
   let (old_val,_)=frame.take(source)?;
-  let (mut values,capacity)=match old_val{
-   Value::Array(v)|Value::Slice(v)=>(v,None),
-   Value::Vector{elements,capacity}=>(elements,Some(capacity)),
-   _=>return Err(Error::InvalidPlan("index update requires an array or slice".into())),
-  };
-  let target=values.get_mut(pos)
-   .ok_or_else(||Error::InvalidValue("sequence index out of bounds".into()))?;
-  let old_elem=std::mem::replace(target,elem);
-  let old_elem_metric=metric(&old_elem)?;
   let slot_size=size_of::<Value>();
-  let new_bytes=add(held.bytes.saturating_sub(old_elem_metric.bytes-slot_size),new_elem_metric.bytes-slot_size)?;
-  let new_work=work_add(held.work.saturating_sub(old_elem_metric.work),new_elem_metric.work)?;
-  let updated=match capacity{
-   Some(capacity)=>Value::Vector{elements:values,capacity},
-   None if is_array=>Value::Array(values),
-   None=>Value::Slice(values),
+  let (updated,new_bytes,new_work)=match old_val{
+   Value::Array(mut values)=>{
+    let target=values.get_mut(pos)
+     .ok_or_else(||Error::InvalidValue("sequence index out of bounds".into()))?;
+    let old_elem=std::mem::replace(target,elem);
+    let old_elem_metric=metric(&old_elem)?;
+    let new_bytes=add(held.bytes.saturating_sub(old_elem_metric.bytes-slot_size),new_elem_metric.bytes-slot_size)?;
+    let new_work=work_add(held.work.saturating_sub(old_elem_metric.work),new_elem_metric.work)?;
+    (Value::Array(values),new_bytes,new_work)
+   }
+   Value::Slice(mut values)=>{
+    let target=values.get_mut(pos)
+     .ok_or_else(||Error::InvalidValue("sequence index out of bounds".into()))?;
+    let old_elem=std::mem::replace(target,elem);
+    let old_elem_metric=metric(&old_elem)?;
+    let new_bytes=add(held.bytes.saturating_sub(old_elem_metric.bytes-slot_size),new_elem_metric.bytes-slot_size)?;
+    let new_work=work_add(held.work.saturating_sub(old_elem_metric.work),new_elem_metric.work)?;
+    (Value::Slice(values),new_bytes,new_work)
+   }
+   Value::Vector{mut elements,capacity}=>{
+    let target=elements.get_mut(pos)
+     .ok_or_else(||Error::InvalidValue("sequence index out of bounds".into()))?;
+    let old_elem=std::mem::replace(target,elem);
+    let old_elem_metric=metric(&old_elem)?;
+    let new_bytes=add(held.bytes.saturating_sub(old_elem_metric.bytes-slot_size),new_elem_metric.bytes-slot_size)?;
+    let new_work=work_add(held.work.saturating_sub(old_elem_metric.work),new_elem_metric.work)?;
+    (Value::Vector{elements,capacity},new_bytes,new_work)
+   }
+   _=>return Err(Error::InvalidPlan("index update requires an array or slice".into())),
   };
   frame.put(dest,updated,Metric{bytes:new_bytes,work:new_work})?;
   frame.machine.cursor.next_op+=1;
@@ -1879,7 +1893,7 @@ mod vector_tests{
    }
   "#);
   let values=[sequence(32)];
-  let overflow=[Value::Vector{elements:vec![Value::U64(u64::MAX-1)],capacity:1}];
+  let overflow=[Value::Vector{elements:vec![Value::U64(u64::MAX-1)].into(),capacity:1}];
   let invalid_index=[sequence(1),Value::U64(2)];
   let success=mir(&program,"fold",&values,Options::default());
   assert_eq!(success.reply,Some(Value::U64(736)));
@@ -1962,8 +1976,8 @@ mod vector_tests{
    fn unsigned_sub(a: u64, b: u64) -> u64 { return a - b + 1; }
    fn signed_index(values: Vec<i64>, index: i64) -> i64 { return values[index] + 1; }
   "#);
-  let values=Value::Vector{elements:vec![Value::I64(4),Value::I64(-8)],capacity:2};
-  let flags=Value::Vector{elements:vec![Value::Bool(false),Value::Bool(true)],capacity:2};
+  let values=Value::Vector{elements:vec![Value::I64(4),Value::I64(-8)].into(),capacity:2};
+  let flags=Value::Vector{elements:vec![Value::Bool(false),Value::Bool(true)].into(),capacity:2};
   let cases=[
    ("mixed",vec![values.clone(),flags,Value::U64(1)]),
    ("signed_div",vec![Value::I64(i64::MIN),Value::I64(-1)]),
@@ -2263,7 +2277,7 @@ mod session_tests{
   let mut plan=plan("fn entry(items:Vec<u64>)->Vec<u64>{vec_push(items,42);items}",&[("items","Vec<u64>")]);
   plan.returns[0].values[0]=plan.functions[0].parameters[0];
   let program=SessionProgram::new(plan).unwrap();
-  let original=Value::Vector{elements:vec![Value::U64(1)],capacity:1};
+  let original=Value::Vector{elements:vec![Value::U64(1)].into(),capacity:1};
   let result=program.run(std::slice::from_ref(&original),Options::default());
   assert_eq!(result.outcome.error,None);
   assert_eq!(result.bindings,vec![original]);
@@ -2284,7 +2298,7 @@ mod session_tests{
     return len(xs);
    }
   "#,&[("xs","Vec<u64>"),("next","Vec<u64>")])).unwrap();
-  let xs=Value::Vector{elements:vec![Value::U64(9)],capacity:1};
+  let xs=Value::Vector{elements:vec![Value::U64(9)].into(),capacity:1};
   let parameters=[xs.clone(),Value::U64(3)];
   let result=program.run(&parameters,Options::default());
   assert_eq!(result.outcome.error,None);

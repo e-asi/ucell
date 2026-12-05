@@ -275,6 +275,309 @@ impl<'a> IntoIterator for &'a SharedBytes {
     type IntoIter=std::slice::Iter<'a,u8>;
     #[inline] fn into_iter(self)->Self::IntoIter{self.as_slice().iter()}
 }
+
+/// Copy-on-write element storage for `Value::Vector`.
+///
+/// Cloning is O(1) via `Arc::clone`; mutations mutate in place when
+/// `Arc::strong_count == 1` and clone-on-write when shared.
+#[derive(Clone)]
+pub struct SharedVec(Option<Arc<Vec<Value>>>);
+
+impl SharedVec {
+    #[inline]
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        if cap == 0 {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(Vec::with_capacity(cap))))
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<Value>) -> Self {
+        if v.is_empty() && v.capacity() == 0 {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(v)))
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Value] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| v.len())
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|v| v.is_empty())
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| v.capacity())
+    }
+
+    /// Returns `true` when this handle uniquely owns its backing buffer (or is empty).
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        self.0.as_ref().is_none_or(|v| Arc::strong_count(v) == 1)
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: Value) {
+        self.make_mut().push(value);
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<Value> {
+        if self.is_empty() {
+            return None;
+        }
+        self.make_mut().pop()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, index: usize, element: Value) {
+        self.make_mut().insert(index, element);
+    }
+
+    #[inline]
+    pub fn remove(&mut self, index: usize) -> Value {
+        self.make_mut().remove(index)
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len() {
+            self.make_mut().truncate(len);
+        }
+    }
+
+    #[inline]
+    pub fn reverse(&mut self) {
+        if self.len() > 1 {
+            self.make_mut().reverse();
+        }
+    }
+
+    #[inline]
+    pub fn swap(&mut self, a: usize, b: usize) {
+        if a != b {
+            self.make_mut().swap(a, b);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if !self.is_empty() {
+            self.make_mut().clear();
+        }
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.make_mut().reserve(additional);
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
+        if index >= self.len() {
+            return None;
+        }
+        self.make_mut().get_mut(index)
+    }
+
+    #[inline]
+    pub fn extend<I: IntoIterator<Item = Value>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter().peekable();
+        if iter.peek().is_some() {
+            self.make_mut().extend(iter);
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<Value> {
+        match self.0 {
+            Some(v) => Arc::unwrap_or_clone(v),
+            None => Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<Value> {
+        self.as_slice().to_vec()
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        if self.is_empty() {
+            [].iter_mut()
+        } else {
+            self.make_mut().iter_mut()
+        }
+    }
+}
+
+impl Default for SharedVec {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SharedVec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl std::ops::Deref for SharedVec {
+    type Target = [Value];
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[Value]> for SharedVec {
+    #[inline]
+    fn as_ref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl Eq for SharedVec {}
+
+impl PartialEq for SharedVec {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.as_slice() == other.as_slice(),
+        }
+    }
+}
+
+impl PartialEq<[Value]> for SharedVec {
+    #[inline]
+    fn eq(&self, other: &[Value]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[Value]> for SharedVec {
+    #[inline]
+    fn eq(&self, other: &&[Value]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[Value; N]> for SharedVec {
+    #[inline]
+    fn eq(&self, other: &[Value; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[Value; N]> for SharedVec {
+    #[inline]
+    fn eq(&self, other: &&[Value; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<Value>> for SharedVec {
+    #[inline]
+    fn eq(&self, other: &Vec<Value>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<SharedVec> for Vec<Value> {
+    #[inline]
+    fn eq(&self, other: &SharedVec) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<Value>> for SharedVec {
+    #[inline]
+    fn from(v: Vec<Value>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl From<SharedVec> for Vec<Value> {
+    #[inline]
+    fn from(v: SharedVec) -> Self {
+        v.into_vec()
+    }
+}
+
+impl std::iter::FromIterator<Value> for SharedVec {
+    fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedVec {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl IntoIterator for SharedVec {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SharedVec {
+    type Item = &'a mut Value;
+    type IntoIter = std::slice::IterMut<'a, Value>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl<I: std::slice::SliceIndex<[Value]>> std::ops::Index<I> for SharedVec {
+    type Output = I::Output;
+    #[inline]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
+impl<I: std::slice::SliceIndex<[Value]>> std::ops::IndexMut<I> for SharedVec {
+    #[inline]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.make_mut()[index]
+    }
+}
+
 /// Typed value tree for the bounded, compiler-owned inline layout.
 ///
 /// No native pointers, padding aliases or sentinel integers are used.
@@ -284,7 +587,7 @@ impl<'a> IntoIterator for &'a SharedBytes {
 pub enum Value{
  I64(i64),U64(u64),Owned(crate::heap_codec::OwnedHandle),Wide(WideValue),Float(FloatValue),Bool(bool),Char(char),
  Text(String),Atom(AtomId),Array(Vec<Value>),Slice(Vec<Value>),
- Vector{elements:Vec<Value>,capacity:usize},
+ Vector{elements:SharedVec,capacity:usize},
  Map(OrderedMap),Bytes(SharedBytes),
  None,Some(Box<Value>),Ok(Box<Value>),Err(Box<Value>),
  Record(Vec<Value>),
@@ -1960,11 +2263,33 @@ mod dynamic_element_layout_tests {
   let map=ValueShape::Map(Box::new(entry));
   assert_eq!(vector.sequence_element().unwrap().layout().unwrap().size,512);
   assert_eq!(map.sequence_element().unwrap().layout().unwrap().size,520);
-  for (shape,value) in [(vector,Value::Vector{elements:vec![item.clone()],capacity:1}),(map,Value::Map(vec![(Value::U64(1),item)].into()))]{
+  for (shape,value) in [(vector,Value::Vector{elements:vec![item.clone()].into(),capacity:1}),(map,Value::Map(vec![(Value::U64(1),item)].into()))]{
    shape.validate_value(&value).unwrap();
    let encoded=crate::value_wire::encode(&shape,&value).unwrap();
    assert_eq!(crate::value_wire::decode(&shape,&encoded).unwrap(),value);
   }
+ }
+ #[test]
+ fn shared_vec_cow_clone_is_isolated_and_reuses_unique_storage() {
+  let mut a = SharedVec::with_capacity(8);
+  assert!(a.is_unique());
+  a.push(Value::U64(1));
+  a.push(Value::U64(2));
+  let b = a.clone();
+  assert!(!a.is_unique());
+  assert!(!b.is_unique());
+  assert_eq!(a, b);
+  // Mutating `a` clones-on-write without affecting `b`.
+  a.push(Value::U64(3));
+  assert_eq!(a.len(), 3);
+  assert_eq!(b.len(), 2);
+  assert!(a.is_unique());
+  assert!(b.is_unique());
+  // Unique `b` reuses its buffer in place.
+  let cap_ptr = b.as_slice().as_ptr();
+  let mut b = b;
+  b.push(Value::U64(9));
+  assert_eq!(b.as_slice().as_ptr(), cap_ptr);
  }
  #[test]
  fn large_enum_and_unbounded_containers_cross_old_limits(){

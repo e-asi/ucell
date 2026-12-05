@@ -51,7 +51,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
             // reject it before unboxing children or collecting all Map keys.
             let invalid_child = Value::Record(vec![Value::Bytes(Vec::new().into())]);
             let too_many = Value::Vector {
-                elements: vec![invalid_child.clone(); 4096],
+                elements: vec![invalid_child.clone(); 4096].into(),
                 capacity: 4096,
             };
             let entries = (0..2048)
@@ -91,7 +91,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
             let mut args = vec![wire.clone()];
             if entry == DECODE_WITH_ATOMS {
                 args.push(Value::Vector {
-                    elements: vec![],
+                    elements: Default::default(),
                     capacity: 0,
                 });
             }

@@ -3,7 +3,7 @@
 use crate::sum_layout::{map_key, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const SMALL_MAP_LIMIT: usize = 8;
 const EMPTY: u32 = 0;
@@ -11,9 +11,14 @@ const DELETED: u32 = u32::MAX;
 type Entry = (Value, Value);
 
 #[derive(Clone, Default)]
-pub struct OrderedMap {
+struct OrderedMapInner {
     entries: Vec<Option<Entry>>,
     index: Option<Box<Index>>,
+}
+
+#[derive(Clone, Default)]
+pub struct OrderedMap {
+    inner: Option<Arc<OrderedMapInner>>,
 }
 
 #[derive(Clone)]
@@ -35,8 +40,34 @@ pub struct UpdateWork<'a> {
 }
 
 impl OrderedMap {
+    #[inline]
+    fn inner_ref(&self) -> Option<&OrderedMapInner> {
+        self.inner.as_deref()
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut OrderedMapInner {
+        let arc = self
+            .inner
+            .get_or_insert_with(|| Arc::new(OrderedMapInner::default()));
+        Arc::make_mut(arc)
+    }
+
+    /// True when this map is empty or uniquely owned (in-place mutation avoids CoW clone).
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(|arc| Arc::strong_count(arc) == 1)
+    }
+
     pub fn len(&self) -> usize {
-        self.index.as_ref().map_or(self.entries.len(), |index| index.len)
+        self.inner_ref().map_or(0, |inner| {
+            inner
+                .index
+                .as_ref()
+                .map_or(inner.entries.len(), |index| index.len)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -44,8 +75,11 @@ impl OrderedMap {
     }
 
     pub fn storage_bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<Option<Entry>>()
-            + self.index.as_ref().map_or(0, |index| {
+        let Some(inner) = self.inner_ref() else {
+            return 0;
+        };
+        inner.entries.capacity() * std::mem::size_of::<Option<Entry>>()
+            + inner.index.as_ref().map_or(0, |index| {
                 std::mem::size_of::<Index>()
                     + (index.slots.capacity() + index.order.capacity()) * std::mem::size_of::<u32>()
             })
@@ -56,45 +90,78 @@ impl OrderedMap {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        self.entries.iter_mut().filter_map(|entry| entry.as_mut().map(|(_, value)| value))
+        let slice = match self.inner.as_mut() {
+            Some(arc) => Arc::make_mut(arc).entries.as_mut_slice(),
+            None => &mut [],
+        };
+        slice
+            .iter_mut()
+            .filter_map(|entry| entry.as_mut().map(|(_, value)| value))
     }
 
     pub fn at(&self, ordinal: usize) -> Option<&Entry> {
+        let inner = self.inner_ref()?;
         if ordinal >= self.len() {
             return None;
         }
-        match &self.index {
-            Some(index) if index.len != self.entries.len() => {
-                self.entries[index.position(ordinal)].as_ref()
+        match &inner.index {
+            Some(index) if index.len != inner.entries.len() => {
+                inner.entries[index.position(ordinal)].as_ref()
             }
-            _ => self.entries[ordinal].as_ref(),
+            _ => inner.entries[ordinal].as_ref(),
         }
     }
 
     pub fn get(&self, key: &Value) -> Option<&Value> {
-        self.probe(key).0.map(|position| &self.entries[position].as_ref().unwrap().1)
+        let inner = self.inner_ref()?;
+        inner
+            .probe(key)
+            .0
+            .map(|position| &inner.entries[position].as_ref().unwrap().1)
     }
 
     /// Preflight cost for the actual lookup.
     pub fn lookup_work(&self, key: &Value) -> (Option<&Value>, usize) {
-        let (position, _, probes) = self.probe(key);
-        (position.map(|position| &self.entries[position].as_ref().unwrap().1), probes)
+        let Some(inner) = self.inner_ref() else {
+            return (None, 0);
+        };
+        let (position, _, probes) = inner.probe(key);
+        (
+            position.map(|position| &inner.entries[position].as_ref().unwrap().1),
+            probes,
+        )
     }
 
     pub fn update_work(&self, key: &Value, inserting: bool) -> UpdateWork<'_> {
-        let (position, slot, probes) = self.probe(key);
-        let rebuild = match (&self.index, inserting, position) {
-            (Some(index), true, None) => self.entries.len() * 2 >= index.slots.len(),
-            (None, true, None) => self.entries.len() == SMALL_MAP_LIMIT,
-            (Some(index), false, Some(_)) => (index.len - 1) * 2 <= self.entries.len(),
+        let Some(inner) = self.inner_ref() else {
+            return UpdateWork {
+                value: None,
+                position: None,
+                slot: 0,
+                probes: 0,
+                rebuild: false,
+                allocates: inserting,
+            };
+        };
+        let shared = !self.is_unique();
+        let (position, slot, probes) = inner.probe(key);
+        let rebuild = match (&inner.index, inserting, position) {
+            (Some(index), true, None) => inner.entries.len() * 2 >= index.slots.len(),
+            (None, true, None) => inner.entries.len() == SMALL_MAP_LIMIT,
+            (Some(index), false, Some(_)) => (index.len - 1) * 2 <= inner.entries.len(),
             _ => false,
         };
-        let allocates = (inserting && position.is_none()
-            && (self.entries.len() == self.entries.capacity()
-                || self.index.as_ref().is_some_and(|index| index.order.len() == index.order.capacity())))
+        let allocates = shared
+            || (inserting
+                && position.is_none()
+                && (inner.entries.len() == inner.entries.capacity()
+                    || inner
+                        .index
+                        .as_ref()
+                        .is_some_and(|index| index.order.len() == index.order.capacity())))
             || rebuild;
         UpdateWork {
-            value: position.map(|position| &self.entries[position].as_ref().unwrap().1),
+            value: position.map(|position| &inner.entries[position].as_ref().unwrap().1),
             position,
             slot,
             probes,
@@ -104,17 +171,44 @@ impl OrderedMap {
     }
 
     pub fn ordinal_work(&self) -> usize {
-        if self.len() == self.entries.len() { 1 } else { self.entries.len().ilog2() as usize + 1 }
+        let Some(inner) = self.inner_ref() else {
+            return 1;
+        };
+        if self.len() == inner.entries.len() {
+            1
+        } else {
+            inner.entries.len().ilog2() as usize + 1
+        }
     }
 
     pub fn put(&mut self, key: Value, value: Value) {
-        let (position, slot, _) = self.probe(&key);
-        self.put_probed(key, value, position, slot);
+        let inner = self.inner_mut();
+        let (position, slot, _) = inner.probe(&key);
+        inner.put_probed(key, value, position, slot);
     }
 
     /// Insert or overwrite using a `(position, slot)` previously returned by
     /// `update_work` on this unmodified map, avoiding a second hash probe.
-    pub fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, mut slot: usize) {
+    pub fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, slot: usize) {
+        self.inner_mut().put_probed(key, value, position, slot);
+    }
+
+    pub fn remove(&mut self, key: &Value) -> Option<Value> {
+        let (position, slot, _) = self.inner_ref()?.probe(key);
+        position?;
+        self.inner_mut().remove_probed(position, slot)
+    }
+
+    /// Remove using a `(position, slot)` previously returned by `update_work`
+    /// on this unmodified map, avoiding a second hash probe.
+    pub fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
+        position?;
+        self.inner_mut().remove_probed(position, slot)
+    }
+}
+
+impl OrderedMapInner {
+    fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, mut slot: usize) {
         if let Some(position) = position {
             self.entries[position].as_mut().unwrap().1 = value;
             return;
@@ -133,14 +227,7 @@ impl OrderedMap {
         }
     }
 
-    pub fn remove(&mut self, key: &Value) -> Option<Value> {
-        let (position, slot, _) = self.probe(key);
-        self.remove_probed(position, slot)
-    }
-
-    /// Remove using a `(position, slot)` previously returned by `update_work`
-    /// on this unmodified map, avoiding a second hash probe.
-    pub fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
+    fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
         let position = position?;
         let removed = if let Some(index) = &mut self.index {
             index.slots[slot] = DELETED;
@@ -149,7 +236,7 @@ impl OrderedMap {
         } else {
             self.entries.remove(position)
         };
-        if self.index.is_some() && self.len() * 2 <= self.entries.len() {
+        if self.index.is_some() && self.index.as_ref().unwrap().len * 2 <= self.entries.len() {
             self.rebuild();
         }
         removed.map(|(_, value)| value)
@@ -159,7 +246,11 @@ impl OrderedMap {
     /// and the number of slots visited.
     fn probe(&self, key: &Value) -> (Option<usize>, usize, usize) {
         let Some(index) = &self.index else {
-            let position = self.iter().position(|(candidate, _)| candidate == key);
+            let position = self
+                .entries
+                .iter()
+                .filter_map(Option::as_ref)
+                .position(|(candidate, _)| candidate == key);
             return (position, 0, position.map_or(self.entries.len(), |position| position + 1));
         };
         let mask = index.slots.len() - 1;
@@ -263,11 +354,25 @@ impl FromIterator<Entry> for OrderedMap {
     fn from_iter<T: IntoIterator<Item = Entry>>(entries: T) -> Self {
         // Decoders validate duplicates and types after constructing the
         // logical value. Keep malformed entries available for that check.
-        let mut value = Self { entries: entries.into_iter().map(Some).collect(), index: None };
-        if value.entries.len() > SMALL_MAP_LIMIT && value.iter().all(|(key, _)| map_key(key).is_ok()) {
-            value.rebuild();
+        let mut inner = OrderedMapInner {
+            entries: entries.into_iter().map(Some).collect(),
+            index: None,
+        };
+        if inner.entries.is_empty() {
+            return Self { inner: None };
         }
-        value
+        if inner.entries.len() > SMALL_MAP_LIMIT
+            && inner
+                .entries
+                .iter()
+                .filter_map(Option::as_ref)
+                .all(|(key, _)| map_key(key).is_ok())
+        {
+            inner.rebuild();
+        }
+        Self {
+            inner: Some(Arc::new(inner)),
+        }
     }
 }
 
@@ -279,7 +384,11 @@ impl From<Vec<Entry>> for OrderedMap {
 
 impl PartialEq for OrderedMap {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter())
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
+        }
     }
 }
 
@@ -299,7 +408,8 @@ impl<'a> IntoIterator for &'a OrderedMap {
     type IntoIter = MapIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().filter_map(Option::as_ref)
+        let slice = self.inner_ref().map_or(&[][..], |inner| inner.entries.as_slice());
+        slice.iter().filter_map(Option::as_ref)
     }
 }
 
@@ -352,11 +462,40 @@ mod tests {
         for key in (0..32).step_by(2) {
             map.remove(&Value::U64(key));
         }
-        let dense = OrderedMap { entries: map.iter().cloned().map(Some).collect(), index: None };
-        assert!(map.index.is_some());
+        let dense = OrderedMap {
+            inner: Some(Arc::new(OrderedMapInner {
+                entries: map.iter().cloned().map(Some).collect(),
+                index: None,
+            })),
+        };
+        assert!(map.inner_ref().unwrap().index.is_some());
         let logical = Value::Map(map);
         let encoded = value_wire::encode(&shape, &logical).unwrap();
         assert_eq!(encoded, value_wire::encode(&shape, &Value::Map(dense)).unwrap());
         assert_eq!(value_wire::decode(&shape, &encoded).unwrap(), logical);
+    }
+
+    #[test]
+    fn cow_clone_is_isolated_and_reuses_unique_storage() {
+        let mut map = OrderedMap::default();
+        assert!(map.is_unique());
+        for key in 0..32u64 {
+            map.put(Value::U64(key), Value::U64(key));
+        }
+        assert!(map.is_unique());
+        let ptr_before = Arc::as_ptr(map.inner.as_ref().unwrap());
+        map.put(Value::U64(0), Value::U64(999));
+        assert_eq!(Arc::as_ptr(map.inner.as_ref().unwrap()), ptr_before);
+
+        let snapshot = map.clone();
+        assert!(!map.is_unique());
+        assert!(!snapshot.is_unique());
+        assert!(Arc::ptr_eq(map.inner.as_ref().unwrap(), snapshot.inner.as_ref().unwrap()));
+
+        map.put(Value::U64(1), Value::U64(777));
+        assert!(map.is_unique());
+        assert!(snapshot.is_unique());
+        assert_eq!(map.get(&Value::U64(1)), Some(&Value::U64(777)));
+        assert_eq!(snapshot.get(&Value::U64(1)), Some(&Value::U64(1)));
     }
 }

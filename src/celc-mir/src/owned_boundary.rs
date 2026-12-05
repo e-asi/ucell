@@ -200,7 +200,7 @@ fn freeze_value(shape: &S, value: &V, depth: usize) -> Result<V, String> {
         (S::Vector(child), V::Vector { elements, capacity }) => {
             let mut out = Vec::with_capacity(elements.len());
             for item in elements { out.push(freeze_value(child, item, next)?); }
-            V::Vector { elements: out, capacity: *capacity }
+            V::Vector { elements: out.into(), capacity: *capacity }
         }
         (S::Map(_), V::Map(entries)) => {
             let (key_shape, value_shape) = shape.map_parts().map_err(|e| e.0)?;
@@ -256,7 +256,7 @@ fn thaw_value(shape: &S, value: &V, depth: usize) -> Result<V, String> {
         (S::Vector(child), V::Vector { elements, capacity }) => {
             let mut out = Vec::with_capacity(elements.len());
             for item in elements { out.push(thaw_value(child, item, next)?); }
-            V::Vector { elements: out, capacity: *capacity }
+            V::Vector { elements: out.into(), capacity: *capacity }
         }
         (S::Map(_), V::Map(entries)) => {
             let (key_shape, value_shape) = shape.map_parts().map_err(|e| e.0)?;

@@ -36,21 +36,31 @@ impl std::fmt::Debug for ReplyChannel{
 pub struct VmActorReply{
     sender:ReplyChannel,
     completed:std::cell::Cell<bool>,
+    #[cfg(windows)]
+    caller_cpu:Option<(u16,u8)>,
 }
 impl From<mpsc::Sender<Result<WireValue,Fault>>> for VmActorReply{
     fn from(sender:mpsc::Sender<Result<WireValue,Fault>>)->Self{
-        Self{sender:ReplyChannel::Wire(sender),completed:std::cell::Cell::new(false)}
+        Self{sender:ReplyChannel::Wire(sender),completed:std::cell::Cell::new(false),
+            #[cfg(windows)] caller_cpu:None}
     }
 }
 impl VmActorReply{
     pub(crate) fn discard()->Self{
-        Self{sender:ReplyChannel::Discard,completed:std::cell::Cell::new(true)}
+        Self{sender:ReplyChannel::Discard,completed:std::cell::Cell::new(true),
+            #[cfg(windows)] caller_cpu:None}
     }
     pub(crate) fn local(sender:mpsc::Sender<Result<Option<Value>,Fault>>)->Self{
-        Self{sender:ReplyChannel::Local(sender),completed:std::cell::Cell::new(false)}
+        Self{sender:ReplyChannel::Local(sender),completed:std::cell::Cell::new(false),
+            #[cfg(windows)] caller_cpu:None}
     }
     pub(crate) fn callback(f:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static)->Self{
-        Self{sender:ReplyChannel::Callback(std::cell::Cell::new(Some(Box::new(f)))),completed:std::cell::Cell::new(false)}
+        Self{sender:ReplyChannel::Callback(std::cell::Cell::new(Some(Box::new(f)))),completed:std::cell::Cell::new(false),
+            #[cfg(windows)] caller_cpu:None}
+    }
+    #[cfg(windows)]
+    pub(crate) fn note_caller_cpu(&mut self) {
+        self.caller_cpu=Some(cel_scheduler::current_cpu());
     }
     pub(crate) fn is_local(&self)->bool{
         matches!(self.sender,ReplyChannel::Local(_)|ReplyChannel::Callback(_))
@@ -84,7 +94,14 @@ impl VmActorReply{
             return Err(mpsc::SendError(value));
         }
         match &self.sender{
-            ReplyChannel::Wire(sender)=>sender.send(value),
+            ReplyChannel::Wire(sender)=>{
+                #[cfg(windows)]
+                let same_cpu=self.caller_cpu.is_some_and(|cpu|cpu==cel_scheduler::current_cpu());
+                let sent=sender.send(value);
+                #[cfg(windows)]
+                if same_cpu&&sent.is_ok(){cel_scheduler::host_reply_sent_on_caller_cpu();}
+                sent
+            },
             ReplyChannel::Local(sender)=>{
                 if let Err(fault)=value{let _=sender.send(Err(fault));}
                 Ok(())

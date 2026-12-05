@@ -13,6 +13,28 @@ thread_local! {
  // Points to the active worker's local FIFO deque while executing a task on
  // that worker thread: `(Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)`.
  static ACTIVE_WORKER: Cell<Option<(usize, *const Worker<Job>)>> = const { Cell::new(None) };
+ #[cfg(windows)]
+ static HOST_REPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Windows processor group and index at the point of sampling.
+#[cfg(windows)]
+pub fn current_cpu() -> (u16,u8) {
+ #[repr(C)]
+ struct ProcessorNumber{group:u16,number:u8,reserved:u8}
+ #[link(name="kernel32")]
+ unsafe extern "system"{fn GetCurrentProcessorNumberEx(number:*mut ProcessorNumber);}
+ let mut number=ProcessorNumber{group:0,number:0,reserved:0};
+ unsafe{GetCurrentProcessorNumberEx(&mut number);}
+ (number.group,number.number)
+}
+
+/// Shorten idle polling after waking a host caller on this worker's CPU.
+#[cfg(windows)]
+pub fn host_reply_sent_on_caller_cpu() {
+ if ACTIVE_WORKER.try_with(|worker|worker.get().is_some()).unwrap_or(false) {
+  let _=HOST_REPLY.try_with(|reply|reply.set(true));
+ }
 }
 mod observer_clock;
 struct WorkerGuard;
@@ -261,6 +283,8 @@ fn worker_loop(
  let mut local_slices=0usize;
  let mut balance_slices=0usize;
  let mut ran_last=false;
+ #[cfg(windows)]
+ let mut replied_to_host=false;
  let mut peer=index;
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
@@ -274,7 +298,13 @@ fn worker_loop(
   }else{None};
   let task=try_steal(index,&local,&peers,&shared,poll_external,donor).or_else(||{
    if ran_last{
-    let until=std::time::Instant::now()+Duration::from_micros(150);
+    // A woken host caller on the same CPU cannot run concurrently with
+    // this spin. Keep a short window for work arriving from peers.
+    #[cfg(windows)]
+    let spin_us=if std::mem::take(&mut replied_to_host){8}else{150};
+    #[cfg(not(windows))]
+    let spin_us=150;
+    let until=std::time::Instant::now()+Duration::from_micros(spin_us);
     let mut spins=0u32;
     while !shared.is_stopped(){
      if let Some(t)=try_steal(index,&local,&peers,&shared,true,None){return Some(t);}
@@ -305,6 +335,8 @@ fn worker_loop(
    let _guard=WorkerGuard;
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
    drop(_guard);
+   #[cfg(windows)]
+   {replied_to_host=HOST_REPLY.with(|reply|reply.replace(false));}
    match outcome{
     Ok(true) if !shared.is_stopped()=>{
      local.push(task);

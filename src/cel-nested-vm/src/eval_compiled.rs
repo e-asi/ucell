@@ -290,12 +290,13 @@ impl Host for CompiledHost<'_, '_> {
     fn after(&mut self) -> Result<(), Fault> {
         self.after_step().map_err(as_fault)
     }
-    fn call(&mut self, _name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
+    fn call(&mut self, _name: &str, args: &[Reg], dest: Option<Reg>, _budget: u32) -> Result<Option<u32>, Fault> {
         let frame = self.runner.frames.last().unwrap();
         let cursor = frame.machine.cursor;
         let target =
             frame.prepared.calls[cursor.block][cursor.next_op].expect("verified call target");
-        self.runner.call(target, args, dest).map_err(as_fault)
+        self.runner.call(target, args, dest).map_err(as_fault)?;
+        Ok(None)
     }
     fn returning(
         &mut self,
@@ -443,8 +444,8 @@ mod tests {
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for n in [0, 257] {
             for (name, arg) in [("hex", Value::Bytes(vec![3; n].into())), ("size", Value::Bytes(vec![3; n].into())),
-                ("echo", Value::Vector{elements:vec![Value::U64(2);n],capacity:n}),
-                ("pass", Value::Vector{elements:vec![Value::U64(2);n],capacity:n})] {
+                ("echo", Value::Vector{elements:vec![Value::U64(2);n].into(),capacity:n}),
+                ("pass", Value::Vector{elements:vec![Value::U64(2);n].into(),capacity:n})] {
                 let args = [arg];
                 let native = program.run(name, &args, Options::default());
                 assert_eq!(native.error,None,"{name}");

@@ -4,7 +4,8 @@ use cel_table::cache::CacheTable;
 use cel_table::zset::ZSetTable;
 use cel_table::ordered_set::OrderedSetTable;
 use cel_table::snapshots::{Condition, Error, Row, SnapshotTable};
-use celc_mir::sum_layout::{FloatValue, Value};
+use cel_table::SmallBytes;
+use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
 
 const MAX_KEY: usize = 4096;
 const MAX_PAYLOAD: usize = 512 * 1024;
@@ -91,14 +92,7 @@ fn set_key(v: &mut Value) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     Ok(std::borrow::Cow::Borrowed(bytes(v, MAX_KEY)?))
 }
 
-fn take_bytes(v: &mut Value) -> Box<[u8]> {
-    let Value::Bytes(b) = std::mem::replace(v, Value::None) else {
-        unreachable!("validated binary");
-    };
-    b.into_vec().into_boxed_slice()
-}
-
-fn message(e: Error) -> String {
+pub(super) fn message(e: Error) -> String {
     match e {
         Error::Full => "table entry limit reached",
         Error::ByteLimit => "table byte limit reached",
@@ -109,9 +103,19 @@ fn message(e: Error) -> String {
     .into()
 }
 
+fn shared_bytes(bytes: &SmallBytes) -> SharedBytes {
+    if let Some(arc) = bytes.as_heap_arc() {
+        SharedBytes::from(std::sync::Arc::clone(arc))
+    } else if let Ok(word) = <[u8; 8]>::try_from(bytes.as_slice()) {
+        SharedBytes::from(word)
+    } else {
+        SharedBytes::from(bytes.as_slice())
+    }
+}
+
 fn snapshot(row: Option<Row>, versioned: bool) -> Value {
     row.map_or(Value::None, |r| {
-        let value = Value::Bytes(r.bytes.into());
+        let value = Value::Bytes(shared_bytes(&r.bytes));
         Value::Some(Box::new(if versioned {
             Value::Record(vec![Value::U64(r.version), value])
         } else {
@@ -124,7 +128,7 @@ fn pair_option(entry: Option<(Box<[u8]>, Row)>) -> Value {
     entry.map_or(Value::None, |(k, r)| {
         Value::Some(Box::new(Value::Record(vec![
             Value::Bytes(k.into_vec().into()),
-            Value::Bytes(r.bytes.into()),
+            Value::Bytes(shared_bytes(&r.bytes)),
         ])))
     })
 }
@@ -135,13 +139,13 @@ fn pair_vec(entries: Vec<(Box<[u8]>, Row)>) -> Value {
         .map(|(k, r)| {
             Value::Record(vec![
                 Value::Bytes(k.into_vec().into()),
-                Value::Bytes(r.bytes.into()),
+                Value::Bytes(shared_bytes(&r.bytes)),
             ])
         })
         .collect();
     Value::Vector {
         capacity: elements.len(),
-        elements,
+        elements: elements.into(),
     }
 }
 
@@ -233,7 +237,7 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
         ("get_many", [Vector { elements: keys, .. }]) if keys.len() <= MAX_BATCH => {
             let mut remaining = MAX_PAYLOAD;
             let mut elements = Vec::with_capacity(keys.len());
-            for key in keys {
+            for key in keys.iter() {
                 let row = table.get(bytes(key, MAX_KEY)?);
                 remaining = remaining
                     .checked_sub(row.as_ref().map_or(0, |r| r.bytes.len()))
@@ -242,7 +246,7 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
             }
             Vector {
                 capacity: elements.len(),
-                elements,
+                elements: elements.into(),
             }
         }
         (
@@ -285,29 +289,21 @@ fn execute_ordered_set(
             snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
         }
         ("put" | "put_if_absent", [key, value]) => {
-            bytes(key, MAX_KEY)?;
-            bytes(value, MAX_PAYLOAD)?;
+            let key = set_key(key)?;
+            let value = bytes(value, MAX_PAYLOAD)?;
             let condition = if op == "put" {
                 Condition::Any
             } else {
                 Condition::Absent
             };
-            Bool(
-                table
-                    .put(take_bytes(key), take_bytes(value), condition)
-                    .map_err(message)?,
-            )
+            Bool(table.put_bytes(key, value, condition).map_err(message)?)
         }
         ("compare_exchange", [key, U64(version), value]) => {
-            bytes(key, MAX_KEY)?;
-            bytes(value, MAX_PAYLOAD)?;
+            let key = set_key(key)?;
+            let value = bytes(value, MAX_PAYLOAD)?;
             Bool(
                 table
-                    .put(
-                        take_bytes(key),
-                        take_bytes(value),
-                        Condition::Version(*version),
-                    )
+                    .put_bytes(key, value, Condition::Version(*version))
                     .map_err(message)?,
             )
         }
@@ -316,14 +312,10 @@ fn execute_ordered_set(
             Bool(table.remove(bytes(key, MAX_KEY)?, Some(*version)))
         }
         ("init_counter", [key, I64(initial)]) => {
-            bytes(key, MAX_KEY)?;
+            let key = set_key(key)?;
             Bool(
                 table
-                    .put(
-                        take_bytes(key),
-                        Box::new(initial.to_be_bytes()),
-                        Condition::Absent,
-                    )
+                    .put_bytes(key, &initial.to_be_bytes(), Condition::Absent)
                     .map_err(message)?,
             )
         }
@@ -373,13 +365,9 @@ fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, 
         ("used_bytes", []) => U64(table.used_bytes() as u64),
         ("clear", []) => U64(table.clear() as u64),
         ("insert", [key, value]) => {
-            bytes(key, MAX_KEY)?;
-            bytes(value, MAX_PAYLOAD)?;
-            Bool(
-                table
-                    .insert(take_bytes(key), take_bytes(value))
-                    .map_err(message)?,
-            )
+            let k = set_key(key)?;
+            let v = bytes(value, MAX_PAYLOAD)?;
+            Bool(table.insert_bytes(k, v).map_err(message)?)
         }
         ("lookup", [key]) => {
             let values = table
@@ -391,7 +379,7 @@ fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, 
                 .collect();
             Vector {
                 capacity: elements.len(),
-                elements,
+                elements: elements.into(),
             }
         }
         ("contains", [key, value]) => Bool(table.contains(
@@ -420,7 +408,7 @@ fn zset_pair_vec(entries: Vec<(std::sync::Arc<[u8]>, f64)>) -> Value {
         .collect();
     Value::Vector {
         capacity: elements.len(),
-        elements,
+        elements: elements.into(),
     }
 }
 

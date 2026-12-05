@@ -387,7 +387,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
                 .collect::<Vec<_>>();
             Ok(Value::Vector {
                 capacity: elements.len(),
-                elements,
+                elements: elements.into(),
             })
         }
         ("recv", [Value::U64(id)]) => {
@@ -398,7 +398,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
                         cx.close(*id)?;
                     }
                     Ok(Value::Vector {
-                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())],
+                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())].into(),
                         capacity: 2,
                     })
                 }

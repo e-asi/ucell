@@ -125,6 +125,17 @@ pub const OBSERVER_LISTEN:&str="std::observer::listen";
 pub fn uses_host_driver(name:&str)->bool{name==OBSERVER_LISTEN||is_code(name)}
 pub fn is_builtin(name:&str)->bool{uses_host_driver(name)||name==SLEEP_MS||is_io(name)||is_process(name)||concurrent_operation(name).is_some()}
 
+/// Returns true for runtime primitives that never suspend the calling Actor.
+pub fn is_non_blocking_primitive(name:&str)->bool{
+ if matches!(name,MONOTONIC_MS|MONOTONIC_US|MONOTONIC_NS|UNIX_MS|SHUTDOWN_REQUESTED|REQUEST_SHUTDOWN|PROCESS_ARGS){
+  return true;
+ }
+ if let Some((module,op,_))=concurrent_operation(name){
+  return !(module=="mutex"&&matches!(op,"lock"|"lock_timeout"));
+ }
+ matches!(actor_operation(name),Some(ActorOperation::Send|ActorOperation::MakeRef|ActorOperation::RefEqual|ActorOperation::SelfRef|ActorOperation::Whereis))
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ActorOperation{NodeInfo,NodeName,Nodes,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,SendAfter,CancelTimer,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,Child,ChildStatus,ChildInfo,ChildReady,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}
 pub fn actor_operation(name:&str)->Option<ActorOperation>{Some(match name{

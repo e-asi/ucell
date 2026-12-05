@@ -8,6 +8,24 @@ pub(super) enum Atomic {
     Unsigned(AtomicU64),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AtomicU64Op {
+    Load,
+    Store,
+    FetchAdd,
+}
+
+impl AtomicU64Op {
+    pub(crate) fn from_callee(callee: &str) -> Option<Self> {
+        match callee {
+            "std::atomic::load_u64" => Some(Self::Load),
+            "std::atomic::store_u64" => Some(Self::Store),
+            "std::atomic::fetch_add_u64" => Some(Self::FetchAdd),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn create(op: &str, args: &[Value]) -> Result<Atomic, String> {
     match (op, args) {
         ("new_bool", [Value::Bool(initial)]) => Ok(Atomic::Bool(AtomicBool::new(*initial))),
@@ -18,12 +36,28 @@ pub(super) fn create(op: &str, args: &[Value]) -> Result<Atomic, String> {
 }
 
 impl Atomic {
+    #[inline]
+    pub(super) fn execute_u64(&self, op: AtomicU64Op, arg: u64) -> Result<u64, String> {
+        let Self::Unsigned(cell) = self else {
+            return Err("atomic operation does not match the cell type or arguments".into());
+        };
+        match op {
+            AtomicU64Op::Load => Ok(cell.load(SeqCst)),
+            AtomicU64Op::Store => {
+                cell.store(arg, SeqCst);
+                Ok(1)
+            }
+            AtomicU64Op::FetchAdd => cell.try_update(SeqCst, SeqCst, |n| n.checked_add(arg))
+                .map_err(|_| "atomic u64 addition overflow".into()),
+        }
+    }
+
     pub(super) fn execute(&self, op: &str, args: &[Value]) -> Result<Value, String> {
         use Value::{Bool, I64, U64};
         Ok(match (self, op, args) {
             (Self::Bool(cell), "load_bool", []) => Bool(cell.load(SeqCst)),
             (Self::Signed(cell), "load_i64", []) => I64(cell.load(SeqCst)),
-            (Self::Unsigned(cell), "load_u64", []) => U64(cell.load(SeqCst)),
+            (Self::Unsigned(_), "load_u64", []) => U64(self.execute_u64(AtomicU64Op::Load, 0)?),
             (Self::Bool(cell), "store_bool", [Bool(value)]) => {
                 cell.store(*value, SeqCst);
                 Bool(true)
@@ -32,9 +66,8 @@ impl Atomic {
                 cell.store(*value, SeqCst);
                 Bool(true)
             }
-            (Self::Unsigned(cell), "store_u64", [U64(value)]) => {
-                cell.store(*value, SeqCst);
-                Bool(true)
+            (Self::Unsigned(_), "store_u64", [U64(value)]) => {
+                Bool(self.execute_u64(AtomicU64Op::Store, *value)? != 0)
             }
             (Self::Bool(cell), "exchange_bool", [Bool(value)]) => Bool(cell.swap(*value, SeqCst)),
             (Self::Signed(cell), "exchange_i64", [I64(value)]) => I64(cell.swap(*value, SeqCst)),
@@ -57,9 +90,7 @@ impl Atomic {
             (Self::Signed(cell), "fetch_sub_i64", [I64(delta)]) => I64(cell
                 .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic i64 subtraction overflow")?),
-            (Self::Unsigned(cell), "fetch_add_u64", [U64(delta)]) => U64(cell
-                .try_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
-                .map_err(|_| "atomic u64 addition overflow")?),
+            (Self::Unsigned(_), "fetch_add_u64", [U64(delta)]) => U64(self.execute_u64(AtomicU64Op::FetchAdd, *delta)?),
             (Self::Unsigned(cell), "fetch_sub_u64", [U64(delta)]) => U64(cell
                 .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic u64 subtraction underflow")?),

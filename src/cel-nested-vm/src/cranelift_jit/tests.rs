@@ -117,7 +117,7 @@ fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
         ("uints", vec![Value::U64(0),Value::U64(u64::MAX)]),
         ("uints", vec![]),
     ] {
-        let args = [Value::Vector { elements, capacity: 32 }];
+        let args = [Value::Vector { elements: elements.into(), capacity: 32 }];
         let run = |opts| program.run_with_engine(name, &args, opts, Engine::CraneliftJit);
         let ok = run(Options::default());
         assert_eq!(ok.reply.as_ref(), Some(&args[0]));
@@ -127,7 +127,7 @@ fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
         assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1,
             ..Options::default() }).error, Some(Error::FuelExceeded));
     }
-    let wrong = [Value::Vector { elements: vec![Value::Bool(true)], capacity: 1 }];
+    let wrong = [Value::Vector { elements: vec![Value::Bool(true)].into(), capacity: 1 }];
     assert!(matches!(program.run_with_engine("uints", &wrong, Options::default(), Engine::CraneliftJit).error,
         Some(Error::InvalidValue(_))));
 }
@@ -758,7 +758,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     return Value::Vector { capacity: 1, elements: vec![Value::Ok(Box::new(Value::Record(vec![
                         Value::U64(0), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
                         Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![].into()),
-                    ])))] };
+                    ])))].into() };
                 } else if name == "std::term::decode_tokens" {
                     Value::Atom("ok".into())
                 } else if name == "std::binary::concat_parts" {
@@ -768,7 +768,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 } else {
                     json(r#"{"k":1}"#)
                 };
-                Value::Vector { elements: vec![value.clone(), value], capacity: 2 }
+                Value::Vector { elements: vec![value.clone(), value].into(), capacity: 2 }
             }
             "Map" => Value::Map(vec![(Value::Text("x".into()), json("42"))].into()),
             _ => panic!("uncovered input type {ty:?} for {name}"),
@@ -1629,7 +1629,7 @@ fn print_builtins_and_entry_collection_codecs_match_mir() {
     assert_eq!(jit.output, b"hi:cel");
 
     let v_arg = Value::Vector {
-        elements: vec![Value::U64(3), Value::U64(5), Value::U64(7)],
+        elements: vec![Value::U64(3), Value::U64(5), Value::U64(7)].into(),
         capacity: 3,
     };
     assert_matches_mir(&program, "double_vec", &[v_arg]);
@@ -3041,4 +3041,125 @@ fn atom_ids_are_shared_between_mir_jit_and_atom_table_keys(){
     assert_eq!(super::decode_value(&shape,&slots),Some((Value::Atom(id),1)));
     assert!(super::decode_value(&shape,&[u64::MAX]).is_none());
     assert!(super::decode_value(&shape,&[0]).is_none());
+}
+
+#[test]
+#[ignore = "F-7 real Cranelift IR microbenchmark; run in --release with --ignored --nocapture"]
+fn f7_cranelift_ir_vec_and_map_crud_bench() {
+    let source = r#"
+        fn vec_crud_once(size: u64) -> u64 {
+            v: Vec<u64> = vec_new();
+            i: u64 = 0;
+            while i < size { vec_push(v, i + 1); i += 1; }
+
+            reading = clone(v);
+            i = 0;
+            read_sum: u64 = 0;
+            while i < size { read_sum += reading[i]; i += 1; }
+
+            i = 0;
+            while i < size { v[i] = i + 2; i += 1; }
+
+            walking = clone(v);
+            walk_sum: u64 = 0;
+            for x in walking { walk_sum += x; }
+
+            while len(v) > 0 { _ = vec_pop(v); }
+            return read_sum + walk_sum;
+        }
+
+        fn map_crud_once(size: u64) -> u64 {
+            m: Map<u64, u64> = map_new();
+            i: u64 = 1;
+            while i <= size { map_put(m, i, i); i += 1; }
+
+            reading = clone(m);
+            i = 1;
+            read_sum: u64 = 0;
+            while i <= size {
+                case map_get(reading, i) of
+                    Some(v) -> read_sum += v;
+                    None -> begin end
+                end;
+                i += 1;
+            }
+
+            i = 1;
+            while i <= size { map_put(m, i, i + 1); i += 1; }
+
+            walking = clone(m);
+            walk_sum: u64 = 0;
+            for v in [val || _ := val <- walking] { walk_sum += v; }
+
+            i = 1;
+            while i <= size { map_remove(m, i); i += 1; }
+            return read_sum + walk_sum + len(m);
+        }
+
+        fn vec_bench(size: u64, reps: u64) -> u64 {
+            acc: u64 = 0;
+            r: u64 = 0;
+            while r < reps {
+                acc += vec_crud_once(size);
+                r += 1;
+            }
+            return acc;
+        }
+
+        fn map_bench(size: u64, reps: u64) -> u64 {
+            acc: u64 = 0;
+            r: u64 = 0;
+            while r < reps {
+                acc += map_crud_once(size);
+                r += 1;
+            }
+            return acc;
+        }
+    "#;
+    let program = build_program(source);
+    let size = 256u64;
+    let expected_once = (size * (size + 1)) + size;
+    let opts = Options {
+        fuel: u64::MAX,
+        ..Options::default()
+    };
+
+    for entry in ["vec_bench", "map_bench"] {
+        assert!(
+            program.supports_cranelift_jit(entry),
+            "{entry} should compile natively in cranelift_jit without falling back to resumable"
+        );
+        // Warmup JIT compilation and single repetition checksum check
+        let warm = program.run_with_engine(
+            entry,
+            &[Value::U64(size), Value::U64(1)],
+            opts.clone(),
+            Engine::CraneliftJit,
+        );
+        assert_eq!(warm.error, None, "{entry} warmup error");
+        assert_eq!(warm.stats.backend, "cranelift-jit");
+        assert_eq!(warm.stats.jit_frames, "native-stack");
+        assert_eq!(warm.reply, Some(Value::U64(expected_once)));
+
+        let reps = 200u64;
+        let t0 = Instant::now();
+        let res = program.run_with_engine(
+            entry,
+            &[Value::U64(size), Value::U64(reps)],
+            opts.clone(),
+            Engine::CraneliftJit,
+        );
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        assert_eq!(res.error, None, "{entry} bench error");
+        assert_eq!(res.stats.backend, "cranelift-jit");
+        assert_eq!(res.stats.jit_frames, "native-stack");
+        assert_eq!(res.reply, Some(Value::U64(expected_once * reps)));
+        let ns_per_item = elapsed_ns / ((size * reps) as f64);
+        eprintln!(
+            "F7_REAL_CRANELIFT_IR entry={entry} size={size} reps={reps} total_ms={:.3} ns_per_item={:.2} fuel={}",
+            elapsed_ns / 1_000_000.0,
+            ns_per_item,
+            res.stats.fuel_used
+        );
+    }
 }

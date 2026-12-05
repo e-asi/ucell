@@ -1,8 +1,10 @@
 //! Local Actor resources. The registry belongs to the scheduler domain and
 //! is independent of the Shared cell tracer. Never acquire an Actor lock here.
 mod atomic;
+pub(crate) use atomic::AtomicU64Op;
 mod mutex;
 mod reclaim;
+mod slot_dir;
 mod table;
 
 use crate::{scheduled_actor::Effect, Fault};
@@ -92,9 +94,9 @@ impl Resource {
         }
     }
 }
-#[derive(Default)]
 struct Resources {
-    entries: HashMap<u64, (u64, Resource)>,
+    entries: HashMap<u64, (u64, usize)>,
+    free_slots: Vec<usize>,
     table_ids: std::collections::BTreeSet<u64>,
     // Reverse ownership index, maintained under the same write guard as
     // entries. Actor retirement visits only that owner's live handles.
@@ -112,6 +114,24 @@ struct Resources {
     reserved: usize,
     rows: u128,
     bytes: u128,
+}
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            free_slots: (0..MAX_RESOURCES).rev().collect(),
+            table_ids: std::collections::BTreeSet::new(),
+            by_owner: HashMap::new(),
+            known_live_actors: HashSet::new(),
+            heirs: HashMap::new(),
+            by_heir: HashMap::new(),
+            names: HashMap::new(),
+            by_id_name: HashMap::new(),
+            reserved: 0,
+            rows: 0,
+            bytes: 0,
+        }
+    }
 }
 impl Resources {
     fn release(&mut self, count: usize, (rows, bytes): (u128, u128)) {
@@ -143,8 +163,9 @@ impl Resources {
 #[derive(Default)]
 pub(crate) struct Registry {
     resources: Arc<RwLock<Resources>>,
+    slots: slot_dir::SlotDirectory<Resource>,
     waiters: mutex::Waiters,
-    reclaimer: reclaim::Reclaimer,
+    reclaimer: Arc<reclaim::Reclaimer>,
 }
 
 pub(crate) enum Action {
@@ -234,6 +255,62 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
 }
 
 impl Registry {
+    fn prepare_reclaimer_with(
+        resources: &Arc<RwLock<Resources>>,
+        reclaimer: &reclaim::Reclaimer,
+    ) -> Result<(), String> {
+        let resources = Arc::clone(resources);
+        reclaimer.prepare(move |count, limits| {
+            resources
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(count, limits)
+        })
+    }
+
+    fn dispose_tables_with(
+        resources: &Arc<RwLock<Resources>>,
+        reclaimer: &reclaim::Reclaimer,
+        mut tables: reclaim::Tables,
+    ) {
+        if tables.offload() && Self::prepare_reclaimer_with(resources, reclaimer).is_ok() {
+            tables = match reclaimer.submit(tables) {
+                Ok(()) => return,
+                Err(tables) => tables,
+            }
+        }
+        // If the thread cannot start or the service is already shutting down,
+        // destroy synchronously so no allocations or reservations leak.
+        let (count, limits) = tables.destroy();
+        resources
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(count, limits);
+    }
+
+    fn dispose_resource_with(
+        resources: &Arc<RwLock<Resources>>,
+        reclaimer: &reclaim::Reclaimer,
+        resource: Resource,
+    ) {
+        match resource {
+            Resource::Table(entry) => {
+                Self::dispose_tables_with(
+                    resources,
+                    reclaimer,
+                    reclaim::Tables::One(Box::new(entry.table)),
+                );
+            }
+            resource => {
+                drop(resource);
+                resources
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release(1, (0, 0));
+            }
+        }
+    }
+
     /// MEM-16: Collect live memory attribution across all tables and resources.
     pub fn memory_attribution(&self) -> TableMemoryAttribution {
         let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
@@ -245,8 +322,11 @@ impl Registry {
             pending_reclaim_tables: self.reclaimer.pending_tables(),
             ..TableMemoryAttribution::default()
         };
-        for (_, resource) in state.entries.values() {
-            match resource {
+        for &id in state.entries.keys() {
+            let Some(slot_entry) = self.slots.read(id) else {
+                continue;
+            };
+            match slot_entry.value() {
                 Resource::Table(entry) => {
                     out.table_count += 1;
                     let (entries, bytes) = entry.table.live_usage();
@@ -286,16 +366,30 @@ impl Registry {
         if state.reserved >= MAX_RESOURCES {
             return Err("Actor group shared resource limit reached".into());
         }
+        let Some(slot_idx) = state.free_slots.pop() else {
+            return Err("Actor group shared resource limit reached".into());
+        };
         // Randomize the starting namespace across process restarts. The odd
-        // multiplier permutes all u64s, keeping IDs unique within the process.
+        // multiplier permutes the nonzero generation tags in their actual
+        // bit width, so reuse of a slot can never reinstate an old handle.
         let stride =
             NAMESPACE.get_or_init(|| RandomState::new().hash_one("cel local resources") | 1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "shared resource identities exhausted")?
-            .wrapping_mul(*stride);
-        if matches!(resource,Resource::Table(_)){state.table_ids.insert(id);}
-        state.entries.insert(id, (owner, resource));
+        let gen_tag = match NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n <= slot_dir::MAX_GENERATION).then(|| n + 1)
+        }) {
+            Ok(n) => n.wrapping_mul(*stride) & slot_dir::MAX_GENERATION,
+            Err(_) => {
+                state.free_slots.push(slot_idx);
+                return Err("shared resource identities exhausted".into());
+            }
+        };
+        let id = slot_dir::encode_handle(slot_idx, gen_tag);
+        let is_table = matches!(resource, Resource::Table(_));
+        self.slots.install(slot_idx, id, owner, resource);
+        if is_table {
+            state.table_ids.insert(id);
+        }
+        state.entries.insert(id, (owner, slot_idx));
         state.by_owner.entry(owner).or_default().insert(id);
         state.known_live_actors.insert(owner);
         state.reserved += 1;
@@ -304,84 +398,104 @@ impl Registry {
         Ok(Value::U64(id))
     }
     fn remove(&self, owner: u64, module: &str, id: u64) -> Result<Value, String> {
-        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-        let Some((creator, resource)) = state.entries.get(&id) else {
-            return Ok(Value::Bool(false));
-        };
-        if resource.module() != module || *creator != owner {
-            return Err("only the owner can close a matching resource".into());
-        }
-        let (_, resource) = state.entries.remove(&id).unwrap();
-        state.table_ids.remove(&id);
-        state.unregister_name(id);
-        state.clear_heir(id);
-        let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
-        let indexed = handles.remove(&id);
-        debug_assert!(indexed);
-        if handles.is_empty() {
-            state.by_owner.remove(&owner);
-        }
-        drop(state);
-        match resource {
-            Resource::Table(entry) => self.dispose_tables(reclaim::Tables::One(Box::new(entry.table))),
-            resource => {
-                resource.close();
-                drop(resource);
-                self.resources
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .release(1, (0, 0));
+        let detached = {
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, slot_idx)) = state.entries.get(&id) else {
+                return Ok(Value::Bool(false));
+            };
+            {
+                let entry = self
+                    .slots
+                    .read(id)
+                    .expect("indexed slot present in directory");
+                if entry.value().module() != module || creator != owner {
+                    return Err("only the owner can close a matching resource".into());
+                }
             }
+            state.entries.remove(&id).unwrap();
+            state.table_ids.remove(&id);
+            state.unregister_name(id);
+            state.clear_heir(id);
+            let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
+            let indexed = handles.remove(&id);
+            debug_assert!(indexed);
+            if handles.is_empty() {
+                state.by_owner.remove(&owner);
+            }
+            let entry = self.slots.detach_slot(slot_idx, id);
+            state.free_slots.push(slot_idx);
+            entry
+        };
+        if let Some(resource) = self.take_or_dispose(detached) {
+            Self::dispose_resource_with(&self.resources, &self.reclaimer, resource);
         }
         Ok(Value::Bool(true))
     }
+    // Notify waiters as part of logical close, outside the index lock. The
+    // reservation stays charged until the last reader and table storage are gone.
+    fn take_or_dispose(&self, entry: Arc<slot_dir::SlotEntry<Resource>>) -> Option<Resource> {
+        entry.value().close();
+        let resources = Arc::clone(&self.resources);
+        let reclaimer = Arc::clone(&self.reclaimer);
+        self.slots.retire_detached(entry, move |res| {
+            Self::dispose_resource_with(&resources, &reclaimer, res);
+        })
+    }
     pub(crate) fn retire(&self, owner: u64) {
-        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-        state.known_live_actors.remove(&owner);
-        // If this exiting actor was designated as an heir for any live tables,
-        // clear those heir designations so they never transfer to a dead actor.
-        if let Some(pending_heirs) = state.by_heir.remove(&owner) {
-            for table_id in pending_heirs {
-                state.heirs.remove(&table_id);
+        let detached = {
+            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
+            state.known_live_actors.remove(&owner);
+            // If this exiting actor was designated as an heir for any live tables,
+            // clear those heir designations so they never transfer to a dead actor.
+            if let Some(pending_heirs) = state.by_heir.remove(&owner) {
+                for table_id in pending_heirs {
+                    state.heirs.remove(&table_id);
+                }
             }
-        }
-        let Some(handles) = state.by_owner.remove(&owner) else {
-            return;
+            let Some(handles) = state.by_owner.remove(&owner) else {
+                return;
+            };
+            let mut detached = Vec::with_capacity(handles.len());
+            for id in handles {
+                // Check whether this table has a live heir to inherit ownership.
+                let live_heir = state
+                    .heirs
+                    .get(&id)
+                    .copied()
+                    .filter(|&heir| heir != owner && state.known_live_actors.contains(&heir));
+                if let Some(heir) = live_heir {
+                    state.clear_heir(id);
+                    if let Some((creator, _)) = state.entries.get_mut(&id) {
+                        debug_assert_eq!(*creator, owner);
+                        *creator = heir;
+                        self.slots.update_owner(id, heir);
+                        state.by_owner.entry(heir).or_default().insert(id);
+                        continue;
+                    }
+                }
+                state.clear_heir(id);
+                let (creator, slot_idx) = state.entries.remove(&id).expect("indexed resource");
+                state.table_ids.remove(&id);
+                debug_assert_eq!(creator, owner);
+                state.unregister_name(id);
+                detached.push(self.slots.detach_slot(slot_idx, id));
+                state.free_slots.push(slot_idx);
+            }
+            detached
         };
         let mut other = Vec::new();
         let mut tables = Vec::new();
-        for id in handles {
-            // Check whether this table has a live heir to inherit ownership.
-            let live_heir = state
-                .heirs
-                .get(&id)
-                .copied()
-                .filter(|&heir| heir != owner && state.known_live_actors.contains(&heir));
-            if let Some(heir) = live_heir {
-                state.clear_heir(id);
-                if let Some((creator, _)) = state.entries.get_mut(&id) {
-                    debug_assert_eq!(*creator, owner);
-                    *creator = heir;
-                    state.by_owner.entry(heir).or_default().insert(id);
-                    continue;
+        for entry in detached {
+            if let Some(resource) = self.take_or_dispose(entry) {
+                match resource {
+                    Resource::Table(entry) => tables.push(entry.table),
+                    resource => other.push(resource),
                 }
             }
-            state.clear_heir(id);
-            let (creator, resource) = state.entries.remove(&id).expect("indexed resource");
-            state.table_ids.remove(&id);
-            debug_assert_eq!(creator, owner);
-            state.unregister_name(id);
-            match resource {
-                Resource::Table(entry) => tables.push(entry.table),
-                resource => other.push(resource),
-            }
         }
-        drop(state);
         if !other.is_empty() {
             let count = other.len();
-            for resource in other {
-                resource.close();
-            }
+            drop(other);
             self.resources
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
@@ -392,46 +506,31 @@ impl Registry {
         }
     }
     fn prepare_reclaimer(&self) -> Result<(), String> {
-        let resources = Arc::clone(&self.resources);
-        self.reclaimer.prepare(move |count, limits| {
-            resources
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .release(count, limits)
-        })
+        Self::prepare_reclaimer_with(&self.resources, &self.reclaimer)
     }
-    fn dispose_tables(&self, mut tables: reclaim::Tables) {
-        if tables.offload() && self.prepare_reclaimer().is_ok() {
-            tables = match self.reclaimer.submit(tables) {
-                Ok(()) => return,
-                Err(tables) => tables,
-            }
-        }
-        // If the thread cannot start or the service is already shutting down,
-        // destroy synchronously so no allocations or reservations leak.
-        let (count, limits) = tables.destroy();
-        self.resources
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .release(count, limits);
+    fn dispose_tables(&self, tables: reclaim::Tables) {
+        Self::dispose_tables_with(&self.resources, &self.reclaimer, tables);
     }
     pub(crate) fn finish(&self) {
+        self.slots.drain_all();
         self.reclaimer.finish();
     }
     pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
         use std::ops::Bound::{Excluded,Unbounded};
         let state=self.resources.try_read().ok()?;
         let rows=state.table_ids.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|id|{
-            let (owner,Resource::Table(entry))=state.entries.get(id)? else{return None};
+            let owner=state.entries.get(id)?.0;
+            let slot=self.slots.read(*id)?;
+            let Resource::Table(entry)=slot.value() else{return None};
             let (count,bytes)=match &entry.table{ManagedTable::OrderedSet(t)=>t.try_usage()?,t=>t.live_usage()};
-            Some(crate::scheduled_actor::observer::TableInfo{id:*id,owner:*owner,name:state.by_id_name.get(id).cloned(),kind:entry.table.module(),
+            Some(crate::scheduled_actor::observer::TableInfo{id:*id,owner,name:state.by_id_name.get(id).cloned(),kind:entry.table.module(),
                 rows:count,bytes,limits:entry.table.limits(),access:match entry.access.load(Ordering::Acquire){ACCESS_PRIVATE=>"private",ACCESS_PROTECTED=>"protected",_=>"public"},browse:entry.access.load(Ordering::Acquire)!=ACCESS_PRIVATE})
         }).collect::<Option<Vec<_>>>()?;
         Some((state.table_ids.len(),rows))
     }
     pub(crate) fn observer_rows(&self,id:u64,cursor:u64,limit:usize,key:Option<&[u8]>)->Result<Option<(Option<u64>,Vec<cel_table::snapshots::RowPreview>)>, &'static str>{
-        let Ok(state)=self.resources.try_read() else{return Ok(None)};
-        let Some((_,Resource::Table(entry)))=state.entries.get(&id) else{return Err("Table closed")};
+        let Some(slot_entry)=self.slots.read(id) else{return Err("Table closed")};
+        let Resource::Table(entry)=slot_entry.value() else{return Err("Table closed")};
         if entry.access.load(Ordering::Acquire)==ACCESS_PRIVATE{return Err("Private table");}
         Ok(match &entry.table{
             ManagedTable::Set(t)=>t.preview(cursor,limit),
@@ -443,21 +542,163 @@ impl Registry {
     }
     pub(crate) fn table_point(
         &self, owner: u64, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
+        owns_resources: &mut bool,
     ) -> Result<Value, String> {
+        if point.operation == "new"
+            || point.operation.starts_with("new_")
+            || point.operation == "close"
+            || point.operation == "scan"
+        {
+            return match self.execute(owner, &Weak::new(), point.module, point.operation, args, owns_resources)? {
+                Action::Reply(reply) => Ok(reply),
+                _ => Err("unexpected wait in table_point".into()),
+            };
+        }
         let Some((Value::U64(id), args)) = args.split_first_mut() else {
             return Err("expected a shared resource handle".into());
         };
-        // Hold the same registry read guard as execute() until the operation
-        // completes. Close and ownership transfers must observe this ordering.
-        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-        let Some((creator, Resource::Table(entry))) = state.entries.get(id) else {
+        let Some(slot_entry) = self.slots.read(*id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
-        let ManagedTable::Set(set) = &entry.table else {
+        if slot_entry.value().module() != point.module {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        }
+        match slot_entry.value() {
+            Resource::Atomic(cell) => cell.execute(point.operation, args),
+            Resource::Table(entry) => {
+                let creator = slot_entry.owner.load(Ordering::Acquire);
+                entry.check_access(owner, creator, table::is_write_op(point.module, point.operation))?;
+                #[cfg(feature = "actor-profile")]
+                let (reply, detached) = crate::perf::request::table(true, || {
+                    table::execute(&entry.table, point.operation, args)
+                })?;
+                #[cfg(not(feature = "actor-profile"))]
+                let (reply, detached) = table::execute(&entry.table, point.operation, args)?;
+                drop(slot_entry);
+                if let Some((count, payloads)) = detached {
+                    if count > reclaim::INLINE_DETACHED_ENTRIES
+                        && self.prepare_reclaimer().is_ok()
+                    {
+                        self.reclaimer.submit_detached(payloads);
+                    } else {
+                        drop(payloads);
+                    }
+                }
+                Ok(reply)
+            }
+            Resource::Mutex(_) => Err("closed, foreign or incorrect shared resource handle".into()),
+        }
+    }
+
+    pub(crate) fn table_get_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let module = if ordered { "ordered_set_table" } else { "table" };
+        let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
-        entry.check_access(owner, *creator, table::is_write_op("table", point.operation))?;
-        table::execute_set(set, point.operation, args)
+        if slot_entry.value().module() != module {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let out = match &entry.table {
+            reclaim::ManagedTable::Set(t) => t.get(key).map(|s| s.bytes.as_slice().to_vec()),
+            reclaim::ManagedTable::OrderedSet(t) => t.get(key).map(|s| s.bytes.as_slice().to_vec()),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    pub(crate) fn table_put_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8], val: &[u8], if_absent: bool) -> Result<bool, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        if val.len() > 512 * 1024 {
+            return Err("expected Binary up to 524288 bytes".into());
+        }
+        let module = if ordered { "ordered_set_table" } else { "table" };
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        if slot_entry.value().module() != module {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let cond = if if_absent {
+            cel_table::snapshots::Condition::Absent
+        } else {
+            cel_table::snapshots::Condition::Any
+        };
+        let res = match &entry.table {
+            reclaim::ManagedTable::Set(t) => t.put_bytes(std::borrow::Cow::Borrowed(key), val, cond),
+            reclaim::ManagedTable::OrderedSet(t) => t.put_bytes(std::borrow::Cow::Borrowed(key), val, cond),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        res.map_err(table::message)
+    }
+
+    pub(crate) fn table_remove_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<bool, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let module = if ordered { "ordered_set_table" } else { "table" };
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        if slot_entry.value().module() != module {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let out = match &entry.table {
+            reclaim::ManagedTable::Set(t) => t.remove(key, None),
+            reclaim::ManagedTable::OrderedSet(t) => t.remove(key, None),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    pub(crate) fn table_len_raw(&self, owner: u64, ordered: bool, id: u64) -> Result<u64, String> {
+        let module = if ordered { "ordered_set_table" } else { "table" };
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        if slot_entry.value().module() != module {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let out = match &entry.table {
+            reclaim::ManagedTable::Set(t) => t.len() as u64,
+            reclaim::ManagedTable::OrderedSet(t) => t.len() as u64,
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    pub(crate) fn atomic_u64(&self, op: AtomicU64Op, id: u64, arg: u64) -> Result<u64, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Atomic(cell) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        cell.execute_u64(op, arg)
     }
     pub(crate) fn execute(
         &self,
@@ -511,10 +752,9 @@ impl Registry {
             };
             let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
             let found = state.names.get(name.as_str()).copied().filter(|id| {
-                state
-                    .entries
-                    .get(id)
-                    .is_some_and(|(_, r)| r.module() == module)
+                self.slots
+                    .read(*id)
+                    .is_some_and(|e| e.value().module() == module)
             });
             return Ok(Action::Reply(
                 found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))),
@@ -531,11 +771,14 @@ impl Registry {
                 return Err("set_heir expects a table handle and heir actor id".into());
             };
             let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some((creator, resource)) = state.entries.get(id) else {
+            let Some(&(creator, _)) = state.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
-            if resource.module() != module || *creator != owner {
-                return Err("only the owner can configure a table heir".into());
+            {
+                let entry = self.slots.read(*id).expect("indexed slot");
+                if entry.value().module() != module || creator != owner {
+                    return Err("only the owner can configure a table heir".into());
+                }
             }
             if *heir == 0 {
                 state.clear_heir(*id);
@@ -555,11 +798,14 @@ impl Registry {
                 return Err("give_away expects a table handle and target actor id".into());
             };
             let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some((creator, resource)) = state.entries.get(id) else {
+            let Some(&(creator, _)) = state.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
-            if resource.module() != module || *creator != owner {
-                return Err("only the owner can give away a table".into());
+            {
+                let entry = self.slots.read(*id).expect("indexed slot");
+                if entry.value().module() != module || creator != owner {
+                    return Err("only the owner can give away a table".into());
+                }
             }
             if *new_owner == owner {
                 return Ok(Action::Reply(Value::Bool(true)));
@@ -577,6 +823,7 @@ impl Registry {
                 state.clear_heir(*id);
             }
             state.entries.get_mut(id).unwrap().0 = *new_owner;
+            self.slots.update_owner(*id, *new_owner);
             state.by_owner.entry(*new_owner).or_default().insert(*id);
             return Ok(Action::Reply(Value::Bool(true)));
         }
@@ -588,11 +835,14 @@ impl Registry {
                 return Err("table name must be 1..=128 bytes".into());
             }
             let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some((creator, resource)) = state.entries.get(id) else {
+            let Some(&(creator, _)) = state.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
-            if resource.module() != module || *creator != owner {
-                return Err("only the owner can register a table name".into());
+            {
+                let entry = self.slots.read(*id).expect("indexed slot");
+                if entry.value().module() != module || creator != owner {
+                    return Err("only the owner can register a table name".into());
+                }
             }
             if state.names.contains_key(name.as_str()) {
                 return Ok(Action::Reply(Value::Bool(false)));
@@ -602,34 +852,34 @@ impl Registry {
             state.by_id_name.insert(*id, name.clone());
             return Ok(Action::Reply(Value::Bool(true)));
         }
-        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-        let (creator, resource) = state
-            .entries
-            .get(id)
-            .filter(|(_, r)| r.module() == module)
+        let slot_entry = self
+            .slots
+            .read(*id)
+            .filter(|e| e.value().module() == module)
             .ok_or("closed, foreign or incorrect shared resource handle")?;
-        let value = match resource {
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        let value = match slot_entry.value() {
             Resource::Atomic(cell) => cell.execute(op, args)?,
             Resource::Table(entry) => {
                 if op == "owner_id" {
                     if !args.is_empty() {
                         return Err("owner_id expects only the table handle".into());
                     }
-                    Value::U64(*creator)
+                    Value::U64(creator)
                 } else if op == "set_access" {
                     let [Value::Text(mode)] = args else {
                         return Err("set_access expects a mode string".into());
                     };
-                    if *creator != owner {
+                    if creator != owner {
                         return Err("only the owner can change table access".into());
                     }
                     entry.set_access(mode)?;
                     Value::Bool(true)
                 } else {
-                    entry.check_access(owner, *creator, table::is_write_op(module, op))?;
+                    entry.check_access(owner, creator, table::is_write_op(module, op))?;
                     let (reply, detached) = table::execute(&entry.table, op, args)?;
+                    drop(slot_entry);
                     if let Some((count, payloads)) = detached {
-                        drop(state);
                         if count > reclaim::INLINE_DETACHED_ENTRIES
                             && self.prepare_reclaimer().is_ok()
                         {
@@ -664,10 +914,11 @@ impl Registry {
         self.waiters.poll()
     }
     pub(crate) fn wait_mutex(&self, effect: Effect) -> Result<bool, Fault> {
+        // The waiter may outlive this lookup. Keep the mutex itself, not its
+        // directory entry or reservation. Logical close still wakes the waiter.
         let lock = match effect.request().arguments.as_slice() {
             [Value::U64(id), Value::U64(_)] => {
-                let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-                state.entries.get(id).and_then(|(_, r)| match r {
+                self.slots.read(*id).and_then(|e| match e.value() {
                     Resource::Mutex(lock) => Some(Arc::clone(lock)),
                     _ => None,
                 })
@@ -686,6 +937,137 @@ mod reclaim_tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use cel_table::snapshots::{Condition, SnapshotTable};
+
+    fn small_table(pool: &Registry, owner: u64) -> u64 {
+        let table = ManagedTable::Set(SnapshotTable::new(1, 2, 8));
+        let resource = Resource::Table(Box::new(TableEntry::new(table)));
+        let Value::U64(id) = pool.insert(owner, resource).unwrap() else { panic!("table handle") };
+        id
+    }
+
+    fn quotas(pool: &Registry) -> (usize, u128, u128) {
+        let state = pool.resources.read().unwrap();
+        (state.reserved, state.rows, state.bytes)
+    }
+
+    #[test]
+    fn raw_table_put_reports_the_same_quota_errors_as_managed_put() {
+        let pool = Registry::default();
+        let owner = 1;
+        let id = small_table(&pool, owner);
+        let point = celc_async_mir::owned::table_point("std::table::put").unwrap();
+        let check = |key: &[u8], value: &[u8], expected: &str| {
+            let mut args = [Value::U64(id), Value::bytes(key.to_vec()), Value::bytes(value.to_vec())];
+            assert_eq!(pool.table_point(owner, point, &mut args, &mut false).unwrap_err(), expected);
+            assert_eq!(pool.table_put_raw(owner, false, id, key, value, false).unwrap_err(), expected);
+        };
+
+        check(b"a", b"012345678", "table byte limit reached");
+        assert!(pool.table_put_raw(owner, false, id, b"a", b"1", false).unwrap());
+        assert!(pool.table_put_raw(owner, false, id, b"b", b"2", false).unwrap());
+        check(b"c", b"3", "table entry limit reached");
+    }
+
+    #[test]
+    fn unrelated_reader_does_not_hold_closed_resource_quota_at_capacity() {
+        let pool = Registry::default();
+        let other = Registry::default();
+        let foreign = small_table(&other, 1);
+        let id = small_table(&pool, 2);
+        for _ in 1..MAX_RESOURCES {
+            let cell = atomic::create("new_u64", &[Value::U64(0)]).unwrap();
+            pool.insert(3, Resource::Atomic(cell)).unwrap();
+        }
+
+        let held = other.slots.read(foreign).unwrap();
+        // Keep the foreign read active from before close through replacement admission.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(pool.remove(2, "table", id).unwrap(), Value::Bool(true));
+                assert_eq!(quotas(&pool), (MAX_RESOURCES - 1, 0, 0));
+                let replacement = small_table(&pool, 2);
+                assert_ne!(replacement, id);
+                assert_eq!(quotas(&pool), (MAX_RESOURCES, 2, 8));
+            });
+        });
+        assert_eq!(held.id, foreign);
+    }
+
+    #[test]
+    fn owner_retirement_returns_each_quota_after_its_own_last_reader() {
+        let pool = Registry::default();
+        let held = small_table(&pool, 1);
+        let unheld = small_table(&pool, 1);
+        let outer = pool.slots.read(held).unwrap();
+        assert_eq!(outer.id, held);
+        let inner = pool.slots.read(held).unwrap();
+        assert_eq!(inner.id, held);
+        std::thread::scope(|s| { s.spawn(|| pool.retire(1)); });
+        assert_eq!(quotas(&pool), (1, 2, 8), "only the table being read still owns quota");
+        assert_eq!(pool.remove(1, "table", held).unwrap(), Value::Bool(false));
+        assert_eq!(pool.remove(1, "table", unheld).unwrap(), Value::Bool(false));
+        drop(outer);
+        assert_eq!(quotas(&pool), (1, 2, 8));
+        drop(inner);
+        // Deliberately no insert, remove, poll or finish to drive reclamation.
+        assert_eq!(quotas(&pool), (0, 0, 0));
+    }
+
+    #[test]
+    fn nested_reads_of_old_generation_do_not_charge_its_replacement() {
+        // Exercise both an early guard and a guard acquired after exhausting
+        // ArcSwap's fast per-thread slots as the last outstanding reader.
+        for last_index in [0, 31] {
+            let pool = Registry::default();
+            let old = small_table(&pool, 1);
+            let mut readers: Vec<_> = (0..32).map(|_| pool.slots.read(old).unwrap()).collect();
+            let last = readers.swap_remove(last_index);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_eq!(pool.remove(1, "table", old).unwrap(), Value::Bool(true));
+                    assert_eq!(quotas(&pool), (1, 2, 8));
+                    let new = small_table(&pool, 2);
+                    assert_eq!(slot_dir::slot_index(old), slot_dir::slot_index(new));
+                    assert_ne!(old, new);
+                    assert!(pool.slots.read(old).is_none());
+                    assert_eq!(pool.slots.read(new).unwrap().id, new);
+                    assert_eq!(quotas(&pool), (2, 4, 16));
+                    assert_eq!(pool.remove(2, "table", new).unwrap(), Value::Bool(true));
+                    assert_eq!(quotas(&pool), (1, 2, 8));
+                });
+            });
+            drop(readers);
+            assert_eq!(last.id, old);
+            assert_eq!(quotas(&pool), (1, 2, 8));
+            drop(last);
+            assert_eq!(quotas(&pool), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn close_invalidates_a_pinned_mutex_before_its_slot_is_reused() {
+        let pool = Registry::default();
+        let Value::U64(old) = pool.insert(1, Resource::Mutex(Arc::default())).unwrap()
+            else { panic!("mutex handle") };
+        let reader = pool.slots.read(old).unwrap();
+        let Resource::Mutex(lock) = reader.value() else { panic!("expected mutex") };
+        let live = Arc::new(AtomicBool::new(true));
+        assert_eq!(lock.try_lock(&Arc::downgrade(&live), 1), Ok(true));
+        let new = std::thread::scope(|s| s.spawn(|| {
+            assert_eq!(pool.remove(1, "mutex", old).unwrap(), Value::Bool(true));
+            small_table(&pool, 2)
+        }).join().unwrap());
+        assert_eq!(slot_dir::slot_index(old), slot_dir::slot_index(new));
+        assert!(pool.slots.read(old).is_none());
+        assert_eq!(lock.holder(), None);
+        assert!(lock.try_lock(&Arc::downgrade(&live), 2).is_err());
+        assert_eq!(quotas(&pool), (2, 2, 8));
+        drop(reader);
+        assert_eq!(quotas(&pool), (1, 2, 8));
+        assert_eq!(pool.remove(1, "mutex", old).unwrap(), Value::Bool(false));
+        assert_eq!(pool.remove(2, "table", new).unwrap(), Value::Bool(true));
+        assert_eq!(quotas(&pool), (0, 0, 0));
+    }
 
     #[test]
     fn owner_index_retirement_preserves_foreign_handles_and_exact_reservations() {
@@ -740,6 +1122,12 @@ mod reclaim_tests {
 
     #[test]
     fn empty_but_allocated_table_holds_quotas_until_background_reclamation_finishes() {
+        for keep_reader in [false, true] {
+            check_background_reclamation(keep_reader);
+        }
+    }
+
+    fn check_background_reclamation(keep_reader: bool) {
         let pool = Registry::default();
         let resources = Arc::clone(&pool.resources);
         let (dropped, observed) = mpsc::channel();
@@ -768,8 +1156,14 @@ mod reclaim_tests {
         else {
             panic!("table handle")
         };
+        let reader = keep_reader.then(|| pool.slots.read(id).unwrap());
         assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(true));
         assert_eq!(pool.remove(23, "table", id).unwrap(), Value::Bool(false));
+        if keep_reader {
+            assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert_eq!(quotas(&pool), (1, 1_048_576, 64 * 1024 * 1024));
+        }
+        drop(reader);
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
         {
             let state = pool.resources.read().unwrap();

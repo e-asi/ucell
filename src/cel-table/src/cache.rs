@@ -15,6 +15,7 @@
 //! - `evict_expired()` enforces a bounded scan budget per call via rotating shard cursor.
 
 use crate::fast_hash::FastBuildHasher;
+use crate::small_bytes::SmallBytes;
 use crate::snapshots::Error;
 use indexmap::IndexMap;
 use std::hash::{BuildHasher, Hasher};
@@ -28,7 +29,7 @@ const SAMPLE_K: usize = 5;
 struct CachePadded<T>(T);
 
 struct CacheEntry {
-    value: Arc<[u8]>,
+    value: SmallBytes,
     /// Monotonic milliseconds since `CacheTable::epoch`. `0` means no expiration.
     expires_at_ms: u64,
     /// Monotonic last-access timestamp (updated via `fetch_max` under read lock).
@@ -43,7 +44,7 @@ impl CacheEntry {
 }
 
 struct CacheShard {
-    entries: IndexMap<Box<[u8]>, CacheEntry, FastBuildHasher>,
+    entries: IndexMap<SmallBytes, CacheEntry, FastBuildHasher>,
     payload_bytes: usize,
     expire_cursor: usize,
     rng_state: u64,
@@ -69,10 +70,10 @@ impl CacheShard {
         x as usize
     }
 
-    fn insert_fresh(&mut self, key: &[u8], value: Arc<[u8]>, expires_at_ms: u64, now: u64) {
+    fn insert_fresh(&mut self, key: &[u8], value: SmallBytes, expires_at_ms: u64, now: u64) {
         self.payload_bytes += key.len() + value.len();
         self.entries.insert(
-            Box::from(key),
+            SmallBytes::from_slice(key),
             CacheEntry {
                 value,
                 expires_at_ms,
@@ -94,7 +95,7 @@ impl CacheShard {
         (bytes, entry)
     }
 
-    fn remove_key_entry(&mut self, key: &[u8]) -> Option<(usize, Arc<[u8]>)> {
+    fn remove_key_entry(&mut self, key: &[u8]) -> Option<(usize, SmallBytes)> {
         let index = self.entries.get_index_of(key)?;
         let (bytes, entry) = self.remove_index(index);
         Some((bytes, entry.value))
@@ -106,7 +107,7 @@ impl CacheShard {
         &mut self,
         now: u64,
         protect: Option<usize>,
-    ) -> Option<(usize, bool, Arc<[u8]>)> {
+    ) -> Option<(usize, bool, SmallBytes)> {
         let available = self.entries.len() - usize::from(protect.is_some());
         if available == 0 {
             return None;
@@ -344,7 +345,7 @@ impl CacheTable {
                             entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
                         }
                         self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
-                        return Some(Arc::clone(&entry.value));
+                        return Some(entry.value.to_arc());
                     }
                     true
                 }
@@ -389,7 +390,7 @@ impl CacheTable {
             return Err(Error::ByteLimit);
         }
         let idx = self.shard_index(key);
-        let value: Arc<[u8]> = Arc::from(value);
+        let value = SmallBytes::from_slice(value);
         let mut remaining = 256usize;
         let mut dropped = Vec::new();
         for _ in 0..4 {
@@ -480,7 +481,7 @@ impl CacheTable {
         }
     }
 
-    fn release_victim(&self, (bytes, expired, value): (usize, bool, Arc<[u8]>)) -> Arc<[u8]> {
+    fn release_victim(&self, (bytes, expired, value): (usize, bool, SmallBytes)) -> SmallBytes {
         self.used_bytes.0.fetch_sub(bytes, Ordering::Release);
         self.entry_count.0.fetch_sub(1, Ordering::Release);
         let counter = if expired {

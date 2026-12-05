@@ -1,0 +1,79 @@
+﻿[
+    {
+        "case":  "vector",
+        "size":  256,
+        "resumableNs":  895.08,
+        "nativeNs":  154.55,
+        "speedup":  5.83,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  3033895,
+        "onFuel":  673920
+    },
+    {
+        "case":  "map",
+        "size":  256,
+        "resumableNs":  1646.53,
+        "nativeNs":  461.25,
+        "speedup":  3.59,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  35646671,
+        "onFuel":  7353613
+    },
+    {
+        "case":  "set",
+        "size":  256,
+        "resumableNs":  3181.25,
+        "nativeNs":  2990.23,
+        "speedup":  1.06,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  42342084,
+        "onFuel":  40085813
+    },
+    {
+        "case":  "queue",
+        "size":  256,
+        "resumableNs":  5539.67,
+        "nativeNs":  5531.32,
+        "speedup":  1,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  44312528,
+        "onFuel":  44235321
+    },
+    {
+        "case":  "stack",
+        "size":  256,
+        "resumableNs":  1889.4,
+        "nativeNs":  1887.01,
+        "speedup":  1,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  13938464,
+        "onFuel":  13866255
+    },
+    {
+        "case":  "ordset",
+        "size":  256,
+        "resumableNs":  115265.32,
+        "nativeNs":  14513.48,
+        "speedup":  7.96,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  176404124,
+        "onFuel":  30734733
+    },
+    {
+        "case":  "process_dict",
+        "size":  256,
+        "resumableNs":  6860.1,
+        "nativeNs":  5315.98,
+        "speedup":  1.29,
+        "offFrames":  "resumable",
+        "onFrames":  "native-stack",
+        "offFuel":  6072048,
+        "onFuel":  5993489
+    }
+]

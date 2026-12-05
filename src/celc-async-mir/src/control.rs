@@ -94,6 +94,127 @@ pub fn statement_await(statement: &Statement) -> bool {
 fn returns(statement: &Statement) -> bool {
     matches!(statement, Statement::Return(_)) || bodies(statement).into_iter().any(returns)
 }
+fn rewrite_sync_loop_returns(body: &[Statement], early: &str) -> Option<Vec<Statement>> {
+    let mut out = Vec::with_capacity(body.len());
+    for stmt in body {
+        // Conservatively bail out if any expression embeds a Case containing a Return.
+        if expressions(stmt).into_iter().any(expr_has_return) {
+            return None;
+        }
+        match stmt {
+            Statement::While { .. } | Statement::For { .. } => {
+                // Keep nested loops out of the single-break rewrite if they contain returns.
+                if returns(stmt) { return None; }
+                out.push(stmt.clone());
+            }
+            Statement::Return(Some(expr)) => {
+                out.push(Statement::Expr(Expr::Binary {
+                    operator: "=".into(),
+                    left: Box::new(Expr::Variable(early.into())),
+                    right: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Variable("Some".into())),
+                        arguments: vec![expr.clone()],
+                    }),
+                }));
+                out.push(Statement::Break);
+            }
+            Statement::Return(None) => return None,
+            Statement::Block(inner) => out.push(Statement::Block(rewrite_sync_loop_returns(inner, early)?)),
+            Statement::If { condition, then_body, else_body } => out.push(Statement::If {
+                condition: condition.clone(),
+                then_body: rewrite_sync_loop_returns(then_body, early)?,
+                else_body: rewrite_sync_loop_returns(else_body, early)?,
+            }),
+            Statement::Match { scrutinee, arms } => {
+                let mut new_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    new_arms.push(ast::MatchArm {
+                        pattern: arm.pattern.clone(),
+                        body: rewrite_sync_loop_returns(&arm.body, early)?,
+                    });
+                }
+                out.push(Statement::Match { scrutinee: scrutinee.clone(), arms: new_arms });
+            }
+            _ => out.push(stmt.clone()),
+        }
+    }
+    Some(out)
+}
+// A terminal Err arm may suspend during cleanup. Leave the match and success
+// work in the loop and pass the error to the cleanup segment after breaking.
+struct LoopError<'a> {
+    outer: &'a [Parameter],
+    types: &'a [ast::TypeDecl],
+    early: &'a str,
+    locals: Vec<Parameter>,
+    exit: Option<(Parameter, Vec<Statement>)>,
+}
+impl LoopError<'_> {
+    fn rewrite(&mut self, body: &mut [Statement]) -> Option<()> {
+        let depth = self.locals.len();
+        for statement in body {
+            if let Statement::Let { name, ty: Some(ty), .. } = statement {
+                self.locals.push(Parameter { name: name.clone(), ty: ty.clone() });
+            }
+            if !statement_await(statement) { continue; }
+            match statement {
+                Statement::Block(body) => self.rewrite(body)?,
+                Statement::Match { scrutinee, arms } => self.outline_arm(scrutinee, arms)?,
+                _ => return None,
+            }
+        }
+        self.locals.truncate(depth);
+        Some(())
+    }
+
+    fn outline_arm(&mut self, scrutinee: &Expr, arms: &mut [ast::MatchArm]) -> Option<()> {
+        if self.exit.is_some() { return None; }
+        let Expr::Variable(input) = bare(scrutinee) else { return None; };
+        let ty = &self.locals.iter().rev().chain(self.outer.iter().rev()).find(|local| local.name == *input)?.ty;
+        if ty.name != "Result" || arms.len() != 2 { return None; }
+        let arm = arms.iter_mut().find(|arm|
+            matches!(&arm.pattern, ast::Pattern::Variant { name, .. } if name == "Err"))?;
+        let error = matching::binding(ty, &arm.pattern, self.types).ok()??;
+        if self.outer.iter().any(|local| local.name == error.name) { return None; }
+        let (Statement::Return(_), cleanup) = arm.body.split_last()? else { return None; };
+        if cleanup.iter().any(|statement| escapes(statement, 0)) || ast::block_has_return(cleanup) {
+            return None;
+        }
+        let mut used = HashSet::new();
+        let bound = HashSet::from([error.name.clone()]);
+        for statement in &arm.body { opaque_reads(statement, &mut used, &bound); }
+        if self.locals.iter().any(|local| used.contains(&local.name)) { return None; }
+        let save = Statement::Expr(Expr::Binary {
+            operator: "=".into(),
+            left: Box::new(Expr::Variable(self.early.into())),
+            right: Box::new(Expr::Call {
+                callee: Box::new(Expr::Variable("Some".into())),
+                arguments: vec![Expr::Variable(error.name.clone())],
+            }),
+        });
+        let cleanup = std::mem::replace(&mut arm.body, vec![save, Statement::Break]);
+        self.exit = Some((error, cleanup));
+        Some(())
+    }
+}
+fn outline_loop_error(
+    body: &[Statement], outer: &[Parameter], types: &[ast::TypeDecl], early: &str,
+) -> Option<(Vec<Statement>, Parameter, Vec<Statement>)> {
+    let mut body = body.to_vec();
+    let mut rewrite = LoopError { outer, types, early, locals: Vec::new(), exit: None };
+    rewrite.rewrite(&mut body)?;
+    let (error, cleanup) = rewrite.exit?;
+    if ast::block_has_return(&body) || body.iter().any(statement_await) { return None; }
+    Some((body, error, cleanup))
+}
+fn expr_has_return(expr: &Expr) -> bool {
+    match expr {
+        Expr::Case { scrutinee, arms } => {
+            expr_has_return(scrutinee) || arms.iter().any(|arm| arm.body.iter().any(returns))
+        }
+        _ => children(expr).into_iter().any(expr_has_return),
+    }
+}
 fn escapes(statement: &Statement, loops: usize) -> bool {
     match statement {
         Statement::Return(_) => true,
@@ -160,6 +281,41 @@ impl Builder<'_> {
                 }
                 Statement::While { condition, body } if statement_await(statement) || escapes(statement, 0) => {
                     if has_await(condition) { return fail("await in a loop condition is not supported"); }
+                    if self.keep_sync_tails && loop_.is_none() && !expr_has_return(condition) {
+                        let early = format!("{PREFIX}early{}", self.nodes.len());
+                        let exit = if statement_await(statement) {
+                            outline_loop_error(body, &env, self.types, &early)
+                        } else {
+                            self.result.clone().filter(|ty| ty.name != celc_parser::VOID_TYPE).and_then(|ty| {
+                                let body = rewrite_sync_loop_returns(body, &early)?;
+                                let name = format!("{PREFIX}ret{}", self.nodes.len());
+                                let ret = Statement::Return(Some(Expr::Variable(name.clone())));
+                                Some((body, Parameter { name, ty }, vec![ret]))
+                            })
+                        };
+                        if let Some((body, binding, exit)) = exit {
+                            let opt_ty = Type { name: "Option".into(), arguments: vec![binding.ty.clone()] };
+                            self.nodes[entry].body.push(Statement::Let {
+                                name: early.clone(), ty: Some(opt_ty.clone()), value: Expr::Variable("None".into()),
+                            });
+                            self.nodes[entry].body.push(Statement::While { condition: condition.clone(), body });
+                            let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
+                            let binding_name = binding.name.clone();
+                            let mut exit_env = env.clone();
+                            exit_env.push(binding);
+                            let exit = self.sequence(&exit, exit_env, None, None)?;
+                            self.nodes[entry].available = env;
+                            self.nodes[entry].available.push(Parameter { name: early.clone(), ty: opt_ty });
+                            self.nodes[entry].end = End::Match {
+                                scrutinee: Expr::Variable(early),
+                                arms: vec![
+                                    (ast::Pattern::Variant { name: "Some".into(), binding: Some(binding_name) }, exit),
+                                    (ast::Pattern::Variant { name: "None".into(), binding: None }, join),
+                                ],
+                            };
+                            return Ok(entry);
+                        }
+                    }
                     let exit = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
                     let header = self.node(env.clone())?;
                     let yes = self.sequence(body, env.clone(), Some(header), Some(Loop { exit, header }))?;

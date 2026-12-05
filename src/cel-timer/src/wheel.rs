@@ -1,0 +1,850 @@
+//! Four-level 64-slot bitmap hierarchical timing wheel with intrusive doubly-linked
+//! buckets, compact generational slab slots, and exact sub-millisecond `Instant` ordering.
+
+use std::num::NonZeroU64;
+use std::ops::{Index, IndexMut};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::time::Instant;
+
+const LEVELS: usize = 4;
+const SLOTS: usize = 64;
+const NONE: u32 = u32::MAX;
+const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
+const NODES_PER_CHUNK: usize = 256;
+const ASCENDING: u8 = 1;
+const DESCENDING: u8 = 2;
+const UNKNOWN_ORDER: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimerHandle(NonZeroU64);
+
+impl TimerHandle {
+    #[inline]
+    pub fn raw(self) -> u64 {
+        self.0.get()
+    }
+
+    #[inline]
+    pub fn from_raw(raw: u64) -> Option<Self> {
+        NonZeroU64::new(raw).map(Self)
+    }
+}
+
+struct Node<T> {
+    at: Instant,
+    order: u64,
+    generation: u32,
+    prev: u32,
+    next: u32,
+    bucket: u16,
+    payload: Option<T>,
+}
+
+// Keep live nodes in place when the slab grows. Handles and bucket links
+// still use a single dense index.
+struct NodeSlab<T> {
+    chunks: Vec<Vec<Node<T>>>,
+    len: usize,
+}
+
+impl<T> NodeSlab<T> {
+    fn new() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn capacity(&self) -> usize {
+        self.chunks.len() * NODES_PER_CHUNK
+    }
+
+    fn get(&self, index: usize) -> Option<&Node<T>> {
+        self.chunks.get(index / NODES_PER_CHUNK)?.get(index % NODES_PER_CHUNK)
+    }
+
+    fn push(&mut self, node: Node<T>) {
+        if self.len % NODES_PER_CHUNK == 0 {
+            self.chunks.push(Vec::with_capacity(NODES_PER_CHUNK));
+        }
+        self.chunks.last_mut().unwrap().push(node);
+        self.len += 1;
+    }
+}
+
+impl<T> Index<usize> for NodeSlab<T> {
+    type Output = Node<T>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+    }
+}
+
+impl<T> IndexMut<usize> for NodeSlab<T> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+    }
+}
+
+/// 4-level (64^4 = 16,777,216 ms ≈ 4.66 h) hierarchical timing wheel plus overflow list.
+pub struct HierarchicalWheel<T> {
+    origin: Option<Instant>,
+    current_tick: u64,
+    nodes: NodeSlab<T>,
+    free: u32,
+    order: u64,
+    first_generation: u32,
+    highest_generation: u32,
+    len: usize,
+    // Index of a live node with the earliest deadline, or NONE if unknown.
+    // Concurrent shared readers may recompute the same index.
+    earliest: AtomicU32,
+    bitmaps: [u64; LEVELS],
+    heads: [[u32; SLOTS]; LEVELS],
+    tails: [[u32; SLOTS]; LEVELS],
+    overflow_head: u32,
+    overflow_tail: u32,
+    // Classify lazily when a query or cascade needs the bucket's order.
+    // Shared readers can publish the same flags without changing any links.
+    bucket_order: [[AtomicU8; SLOTS]; LEVELS],
+}
+
+impl<T> Default for HierarchicalWheel<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> HierarchicalWheel<T> {
+    pub fn new() -> Self {
+        Self {
+            origin: None,
+            current_tick: 0,
+            nodes: NodeSlab::new(),
+            free: NONE,
+            order: 0,
+            first_generation: 1,
+            highest_generation: 1,
+            len: 0,
+            earliest: AtomicU32::new(NONE),
+            bitmaps: [0; LEVELS],
+            heads: [[NONE; SLOTS]; LEVELS],
+            tails: [[NONE; SLOTS]; LEVELS],
+            overflow_head: NONE,
+            overflow_tail: NONE,
+            bucket_order: [const { [const { AtomicU8::new(UNKNOWN_ORDER) }; SLOTS] }; LEVELS],
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn slab_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
+    #[inline]
+    fn tick_of(origin: Instant, at: Instant) -> u64 {
+        let ms = at.saturating_duration_since(origin).as_millis();
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn encode_bucket(level: usize, slot: usize) -> u16 {
+        ((level * SLOTS) + slot) as u16
+    }
+
+    /// XOR-digit bucketing ensures every non-empty slot index in level `l` is `>= cur_digit`
+    /// (`>` for `l > 0`), so `bitmaps[l].trailing_zeros()` always yields the earliest bucket
+    /// without rotating bitmaps.
+    #[inline]
+    fn bucket_for(current_tick: u64, tick: u64) -> u16 {
+        if tick <= current_tick {
+            return Self::encode_bucket(0, (current_tick & 63) as usize);
+        }
+        let diff = current_tick ^ tick;
+        if (diff >> 6) == 0 {
+            Self::encode_bucket(0, (tick & 63) as usize)
+        } else if (diff >> 12) == 0 {
+            Self::encode_bucket(1, ((tick >> 6) & 63) as usize)
+        } else if (diff >> 18) == 0 {
+            Self::encode_bucket(2, ((tick >> 12) & 63) as usize)
+        } else if (diff >> 24) == 0 {
+            Self::encode_bucket(3, ((tick >> 18) & 63) as usize)
+        } else {
+            OVERFLOW_BUCKET
+        }
+    }
+
+    fn bucket_tail(&self, bucket: u16) -> u32 {
+        if bucket == OVERFLOW_BUCKET {
+            self.overflow_tail
+        } else {
+            self.tails[bucket as usize / SLOTS][bucket as usize % SLOTS]
+        }
+    }
+
+    fn link_node(&mut self, id: u32, bucket: u16) {
+        let tail = self.bucket_tail(bucket);
+        let node = &mut self.nodes[id as usize];
+        node.bucket = bucket;
+        node.prev = tail;
+        node.next = NONE;
+        let key = (node.at, node.order);
+        self.append_to_bucket(id, bucket, tail, key);
+    }
+
+    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, key: (Instant, u64)) {
+        if bucket == OVERFLOW_BUCKET {
+            if tail == NONE {
+                self.overflow_head = id;
+            } else {
+                self.nodes[tail as usize].next = id;
+            }
+            self.overflow_tail = id;
+            return;
+        }
+        let level = (bucket as usize) / SLOTS;
+        let slot = (bucket as usize) % SLOTS;
+        let bit = 1u64 << slot;
+        if tail == NONE {
+            self.heads[level][slot] = id;
+            self.bitmaps[level] |= bit;
+            *self.bucket_order[level][slot].get_mut() = UNKNOWN_ORDER;
+        } else {
+            let previous = &mut self.nodes[tail as usize];
+            let flags = self.bucket_order[level][slot].get_mut();
+            if *flags & (ASCENDING | DESCENDING) != 0 {
+                *flags &= Self::pair_order((previous.at, previous.order), key);
+            }
+            previous.next = id;
+        }
+        self.tails[level][slot] = id;
+    }
+
+    fn pair_order(previous: (Instant, u64), next: (Instant, u64)) -> u8 {
+        match previous.0.cmp(&next.0) {
+            std::cmp::Ordering::Less => ASCENDING,
+            std::cmp::Ordering::Greater => DESCENDING,
+            std::cmp::Ordering::Equal if previous.1 <= next.1 => ASCENDING | DESCENDING,
+            std::cmp::Ordering::Equal => 0,
+        }
+    }
+
+    fn order_of_bucket(&self, level: usize, slot: usize) -> u8 {
+        let cached = &self.bucket_order[level][slot];
+        let flags = cached.load(Ordering::Relaxed);
+        if flags != UNKNOWN_ORDER {
+            return flags;
+        }
+        let first = &self.nodes[self.heads[level][slot] as usize];
+        let mut previous = (first.at, first.order);
+        let mut cursor = first.next;
+        let mut order = ASCENDING | DESCENDING;
+        while cursor != NONE && order != 0 {
+            let node = &self.nodes[cursor as usize];
+            let key = (node.at, node.order);
+            order &= Self::pair_order(previous, key);
+            previous = key;
+            cursor = node.next;
+        }
+        cached.store(order, Ordering::Relaxed);
+        order
+    }
+
+    fn unlink_node(&mut self, id: u32) {
+        let (prev, next, bucket) = {
+            let n = &self.nodes[id as usize];
+            (n.prev, n.next, n.bucket)
+        };
+        if bucket == OVERFLOW_BUCKET {
+            if prev != NONE {
+                self.nodes[prev as usize].next = next;
+            } else {
+                self.overflow_head = next;
+            }
+            if next != NONE {
+                self.nodes[next as usize].prev = prev;
+            } else {
+                self.overflow_tail = prev;
+            }
+        } else {
+            let level = (bucket as usize) / SLOTS;
+            let slot = (bucket as usize) % SLOTS;
+            if prev != NONE {
+                self.nodes[prev as usize].next = next;
+            } else {
+                self.heads[level][slot] = next;
+            }
+            if next != NONE {
+                self.nodes[next as usize].prev = prev;
+            } else {
+                self.tails[level][slot] = prev;
+            }
+            if self.heads[level][slot] == NONE {
+                self.bitmaps[level] &= !(1u64 << slot);
+            }
+        }
+    }
+
+    fn ensure_l0_sorted(&mut self, slot: usize) {
+        let order = self.order_of_bucket(0, slot);
+        if order & ASCENDING != 0 {
+            return;
+        }
+        if order & DESCENDING != 0 {
+            self.reverse_deadline_groups(slot);
+            *self.bucket_order[0][slot].get_mut() = ASCENDING;
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut cur = self.heads[0][slot];
+        while cur != NONE {
+            ids.push(cur);
+            cur = self.nodes[cur as usize].next;
+        }
+        if ids.len() > 1 {
+            ids.sort_unstable_by(|&a, &b| {
+                let na = &self.nodes[a as usize];
+                let nb = &self.nodes[b as usize];
+                (na.at, na.order).cmp(&(nb.at, nb.order))
+            });
+            for i in 0..ids.len() {
+                let id = ids[i];
+                self.nodes[id as usize].prev = if i == 0 { NONE } else { ids[i - 1] };
+                self.nodes[id as usize].next = if i + 1 == ids.len() { NONE } else { ids[i + 1] };
+            }
+            self.heads[0][slot] = ids[0];
+            self.tails[0][slot] = *ids.last().unwrap();
+        }
+        *self.bucket_order[0][slot].get_mut() = ASCENDING;
+    }
+
+    // Reverse the order of deadline groups while leaving each FIFO group intact.
+    fn reverse_deadline_groups(&mut self, slot: usize) {
+        let mut head = self.heads[0][slot];
+        let mut sorted_head = NONE;
+        while head != NONE {
+            let at = self.nodes[head as usize].at;
+            let mut tail = head;
+            let mut next = self.nodes[tail as usize].next;
+            while next != NONE && self.nodes[next as usize].at == at {
+                tail = next;
+                next = self.nodes[tail as usize].next;
+            }
+            if sorted_head == NONE {
+                self.tails[0][slot] = tail;
+            } else {
+                self.nodes[sorted_head as usize].prev = tail;
+            }
+            self.nodes[tail as usize].next = sorted_head;
+            sorted_head = head;
+            head = next;
+        }
+        self.nodes[sorted_head as usize].prev = NONE;
+        self.heads[0][slot] = sorted_head;
+    }
+
+    fn release_slot(&mut self, id: u32) -> T {
+        let earliest = self.earliest.get_mut();
+        if *earliest == id {
+            *earliest = NONE;
+        }
+        let node = &mut self.nodes[id as usize];
+        if let Some(generation) = node.generation.checked_add(1) {
+            node.generation = generation;
+            self.highest_generation = self.highest_generation.max(generation);
+            node.next = self.free;
+            self.free = id;
+        }
+        self.len -= 1;
+        node.payload.take().unwrap()
+    }
+
+    fn release_idle_storage(&mut self) {
+        if self.len == 0 {
+            self.origin = None;
+            self.current_tick = 0;
+            self.bitmaps = [0; LEVELS];
+            if self.nodes.capacity() >= 4096 {
+                if let Some(generation) = self.highest_generation.checked_add(1) {
+                    self.first_generation = generation;
+                    self.highest_generation = generation;
+                    self.nodes = NodeSlab::new();
+                    self.free = NONE;
+                    self.order = 0;
+                }
+            }
+        }
+    }
+
+    pub fn insert(&mut self, at: Instant, payload: T) -> TimerHandle {
+        let origin = *self.origin.get_or_insert(at);
+        let tick = Self::tick_of(origin, at);
+        self.order = self.order.checked_add(1).expect("timer order exhausted");
+        let order = self.order;
+        let (id, generation) = if self.free == NONE {
+            let id = u32::try_from(self.nodes.len()).expect("timer slab index overflow");
+            assert_ne!(id, NONE, "timer slab exhausted");
+            (id, self.first_generation)
+        } else {
+            let id = self.free;
+            let node = &self.nodes[id as usize];
+            self.free = node.next;
+            (id, node.generation)
+        };
+        let bucket = Self::bucket_for(self.current_tick, tick);
+        let tail = self.bucket_tail(bucket);
+        let node = Node {
+            at,
+            order,
+            generation,
+            prev: tail,
+            next: NONE,
+            bucket,
+            payload: Some(payload),
+        };
+        if id as usize == self.nodes.len() {
+            self.nodes.push(node);
+        } else {
+            self.nodes[id as usize] = node;
+        }
+        self.append_to_bucket(id, bucket, tail, (at, order));
+        let earliest = self.earliest.get_mut();
+        if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
+            *earliest = id;
+        }
+        self.len += 1;
+        TimerHandle(NonZeroU64::new(u64::from(generation) << 32 | u64::from(id)).unwrap())
+    }
+
+    pub fn remove(&mut self, handle: TimerHandle) -> Option<T> {
+        let id = handle.0.get() as u32;
+        let node = self.nodes.get(id as usize)?;
+        if node.generation != (handle.0.get() >> 32) as u32 || node.payload.is_none() {
+            return None;
+        }
+        self.unlink_node(id);
+        let payload = self.release_slot(id);
+        self.release_idle_storage();
+        Some(payload)
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut earliest = self.earliest.load(Ordering::Relaxed);
+        if earliest == NONE {
+            earliest = self.find_earliest();
+            self.earliest.store(earliest, Ordering::Relaxed);
+        }
+        Some(self.nodes[earliest as usize].at)
+    }
+
+    fn find_earliest(&self) -> u32 {
+        for level in 0..LEVELS {
+            let bm = self.bitmaps[level];
+            if bm != 0 {
+                let slot = bm.trailing_zeros() as usize;
+                let head = self.heads[level][slot];
+                let order = self.order_of_bucket(level, slot);
+                if order & ASCENDING != 0 {
+                    return head;
+                }
+                if order & DESCENDING != 0 {
+                    return self.tails[level][slot];
+                }
+                return self.earliest_in_chain(head);
+            }
+        }
+        self.earliest_in_chain(self.overflow_head)
+    }
+
+    fn earliest_in_chain(&self, head: u32) -> u32 {
+        let mut best = head;
+        let mut cur = self.nodes[head as usize].next;
+        while cur != NONE {
+            if self.nodes[cur as usize].at < self.nodes[best as usize].at {
+                best = cur;
+            }
+            cur = self.nodes[cur as usize].next;
+        }
+        best
+    }
+
+    fn cascade_level(&mut self, origin: Instant, level: usize, slot: usize) {
+        let mut cur = self.heads[level][slot];
+        let tail = self.tails[level][slot];
+        let bit = 1u64 << slot;
+        let order = self.order_of_bucket(level, slot);
+        self.heads[level][slot] = NONE;
+        self.tails[level][slot] = NONE;
+        self.bitmaps[level] &= !bit;
+        // For a monotone chain, equal destinations for both endpoints imply
+        // that every timer goes to that bucket. Keep the existing links.
+        if order != 0 {
+            let first_tick = Self::tick_of(origin, self.nodes[cur as usize].at);
+            let last_tick = Self::tick_of(origin, self.nodes[tail as usize].at);
+            let bucket = Self::bucket_for(self.current_tick, first_tick);
+            let end_bucket = Self::bucket_for(self.current_tick, last_tick);
+            let dest_level = bucket as usize / SLOTS;
+            let dest_slot = bucket as usize % SLOTS;
+            if bucket == end_bucket && dest_level < level && self.heads[dest_level][dest_slot] == NONE {
+                self.heads[dest_level][dest_slot] = cur;
+                self.tails[dest_level][dest_slot] = tail;
+                let dest_bit = 1u64 << dest_slot;
+                self.bitmaps[dest_level] |= dest_bit;
+                *self.bucket_order[dest_level][dest_slot].get_mut() = order;
+                while cur != NONE {
+                    let node = &mut self.nodes[cur as usize];
+                    node.bucket = bucket;
+                    cur = node.next;
+                }
+                return;
+            }
+        }
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            let next = node.next;
+            let tick = Self::tick_of(origin, node.at);
+            let bucket = Self::bucket_for(self.current_tick, tick);
+            self.link_node(cur, bucket);
+            cur = next;
+        }
+    }
+
+    fn rebucket_overflow(&mut self, origin: Instant) {
+        let mut cur = self.overflow_head;
+        self.overflow_head = NONE;
+        self.overflow_tail = NONE;
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            let next = node.next;
+            let tick = Self::tick_of(origin, node.at);
+            let bucket = Self::bucket_for(self.current_tick, tick);
+            self.link_node(cur, bucket);
+            cur = next;
+        }
+    }
+
+    pub fn expire_due(&mut self, now: Instant, limit: usize, out: &mut Vec<T>) -> usize {
+        if self.len == 0 || limit == 0 {
+            return 0;
+        }
+        let origin = self.origin.expect("non-empty wheel must have origin");
+        let target_tick = Self::tick_of(origin, now);
+        let start = out.len();
+
+        while out.len() - start < limit && self.len > 0 {
+            let bm0 = self.bitmaps[0];
+            if bm0 != 0 {
+                let slot = bm0.trailing_zeros() as usize;
+                let slot_tick = (self.current_tick & !63) | (slot as u64);
+                if slot_tick > target_tick {
+                    self.current_tick = self.current_tick.max(target_tick);
+                    break;
+                }
+                self.current_tick = self.current_tick.max(slot_tick);
+                self.ensure_l0_sorted(slot);
+                while out.len() - start < limit {
+                    let head = self.heads[0][slot];
+                    if head == NONE {
+                        break;
+                    }
+                    if slot_tick == target_tick && self.nodes[head as usize].at > now {
+                        self.current_tick = self.current_tick.max(target_tick);
+                        self.release_idle_storage();
+                        return out.len() - start;
+                    }
+                    // Expiry already knows the L0 bucket and removes its
+                    // head. Cancellation still needs arbitrary unlinking.
+                    let next = self.nodes[head as usize].next;
+                    self.heads[0][slot] = next;
+                    if next == NONE {
+                        self.tails[0][slot] = NONE;
+                        self.bitmaps[0] &= !(1u64 << slot);
+                    } else {
+                        self.nodes[next as usize].prev = NONE;
+                    }
+                    let payload = self.release_slot(head);
+                    out.push(payload);
+                }
+                continue;
+            }
+
+            let mut cascaded = false;
+            for level in 1..LEVELS {
+                let bm = self.bitmaps[level];
+                if bm != 0 {
+                    let slot = bm.trailing_zeros() as usize;
+                    let level_mask = (1u64 << ((level + 1) * 6)) - 1;
+                    let bucket_start = (self.current_tick & !level_mask) | ((slot as u64) << (level * 6));
+                    if bucket_start > target_tick {
+                        self.current_tick = self.current_tick.max(target_tick);
+                        self.release_idle_storage();
+                        return out.len() - start;
+                    }
+                    self.current_tick = self.current_tick.max(bucket_start);
+                    self.cascade_level(origin, level, slot);
+                    cascaded = true;
+                    break;
+                }
+            }
+            if cascaded {
+                continue;
+            }
+
+            if self.overflow_head != NONE {
+                // Instant order also orders the millisecond ticks. Convert
+                // just the minimum deadline while scanning overflow.
+                let earliest = self.earliest_in_chain(self.overflow_head);
+                let min_tick = Self::tick_of(origin, self.nodes[earliest as usize].at);
+                self.current_tick = self.current_tick.max(min_tick.min(target_tick));
+                // Even a poll before the first deadline can put it within the
+                // four wheel levels. Restore the bucket invariant before a
+                // later insert or next_due can observe the new cursor.
+                if Self::bucket_for(self.current_tick, min_tick) != OVERFLOW_BUCKET {
+                    self.rebucket_overflow(origin);
+                }
+                if min_tick > target_tick {
+                    break;
+                }
+            }
+        }
+
+        self.release_idle_storage();
+        out.len() - start
+    }
+
+    pub fn drain_all(&mut self, out: &mut Vec<T>) {
+        if self.len == 0 {
+            return;
+        }
+        for level in 0..LEVELS {
+            for slot in 0..SLOTS {
+                let mut cur = self.heads[level][slot];
+                self.heads[level][slot] = NONE;
+                self.tails[level][slot] = NONE;
+                while cur != NONE {
+                    let next = self.nodes[cur as usize].next;
+                    self.nodes[cur as usize].prev = NONE;
+                    self.nodes[cur as usize].next = NONE;
+                    out.push(self.release_slot(cur));
+                    cur = next;
+                }
+            }
+            self.bitmaps[level] = 0;
+        }
+        let mut cur = self.overflow_head;
+        self.overflow_head = NONE;
+        self.overflow_tail = NONE;
+        while cur != NONE {
+            let next = self.nodes[cur as usize].next;
+            self.nodes[cur as usize].prev = NONE;
+            self.nodes[cur as usize].next = NONE;
+            out.push(self.release_slot(cur));
+            cur = next;
+        }
+        self.release_idle_storage();
+    }
+
+    pub fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        for level in 0..LEVELS {
+            for slot in 0..SLOTS {
+                let mut cur = self.heads[level][slot];
+                self.heads[level][slot] = NONE;
+                self.tails[level][slot] = NONE;
+                while cur != NONE {
+                    let next = self.nodes[cur as usize].next;
+                    self.nodes[cur as usize].prev = NONE;
+                    self.nodes[cur as usize].next = NONE;
+                    drop(self.release_slot(cur));
+                    cur = next;
+                }
+            }
+            self.bitmaps[level] = 0;
+        }
+        let mut cur = self.overflow_head;
+        self.overflow_head = NONE;
+        self.overflow_tail = NONE;
+        while cur != NONE {
+            let next = self.nodes[cur as usize].next;
+            self.nodes[cur as usize].prev = NONE;
+            self.nodes[cur as usize].next = NONE;
+            drop(self.release_slot(cur));
+            cur = next;
+        }
+        self.release_idle_storage();
+    }
+
+    pub fn compact_if_sparse(&mut self, mut rebind: impl FnMut(T, TimerHandle))
+    where
+        T: Copy,
+    {
+        if self.nodes.capacity() < 65_536 || self.len > 1024 || self.len == 0 {
+            return;
+        }
+        let Some(generation) = self.highest_generation.checked_add(1) else {
+            return;
+        };
+        let mut items: Vec<(Instant, u64, T)> = Vec::with_capacity(self.len);
+        for level in 0..LEVELS {
+            for slot in 0..SLOTS {
+                let mut cur = self.heads[level][slot];
+                while cur != NONE {
+                    let n = &self.nodes[cur as usize];
+                    items.push((n.at, n.order, n.payload.unwrap()));
+                    cur = n.next;
+                }
+            }
+        }
+        let mut cur = self.overflow_head;
+        while cur != NONE {
+            let n = &self.nodes[cur as usize];
+            items.push((n.at, n.order, n.payload.unwrap()));
+            cur = n.next;
+        }
+        items.sort_unstable_by_key(|&(at, order, _)| (at, order));
+        let mut compact = Self::new();
+        compact.origin = self.origin;
+        compact.current_tick = self.current_tick;
+        compact.first_generation = generation;
+        compact.highest_generation = generation;
+        for (at, _, payload) in items {
+            let h = compact.insert(at, payload);
+            rebind(payload, h);
+        }
+        *self = compact;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn delay_zero_and_past_deadlines_never_wrap() {
+        let origin = Instant::now();
+        let mut w = HierarchicalWheel::new();
+        let h0 = w.insert(origin, 10u64);
+        assert_eq!(w.next_due(), Some(origin));
+        let mut out = Vec::new();
+        assert_eq!(w.expire_due(origin, 16, &mut out), 1);
+        assert_eq!(out, [10]);
+        assert_eq!(w.remove(h0), None);
+
+        // Non-empty wheel with current_tick = 100ms, inserting past deadline clamps to L0 current slot.
+        let future = origin + Duration::from_millis(100);
+        w.insert(future, 100);
+        out.clear();
+        assert_eq!(w.expire_due(future, 16, &mut out), 1);
+
+        let now2 = origin + Duration::from_millis(150);
+        w.insert(now2 + Duration::from_secs(10), 200);
+        out.clear();
+        w.expire_due(now2, 16, &mut out);
+        // Now origin is future (+100ms), current_tick is 50ms (=150ms), insert past deadline (120ms):
+        w.insert(origin + Duration::from_millis(120), 300);
+        assert_eq!(w.next_due(), Some(origin + Duration::from_millis(120)));
+        assert_eq!(w.expire_due(now2, 16, &mut out), 1);
+        assert_eq!(out, [300]);
+    }
+
+    #[test]
+    fn four_levels_and_overflow_cascade_in_exact_order() {
+        let origin = Instant::now();
+        let mut w = HierarchicalWheel::new();
+        let pts = [
+            0u64,
+            1,
+            63,
+            64,
+            4095,
+            4096,
+            262_143,
+            262_144,
+            16_777_215,
+            16_777_216,
+            100_000_000,
+        ];
+        for &ms in pts.iter().rev() {
+            w.insert(origin + Duration::from_millis(ms), ms);
+        }
+        assert_eq!(w.len(), pts.len());
+        let mut out = Vec::new();
+        for &ms in &pts {
+            assert_eq!(w.next_due(), Some(origin + Duration::from_millis(ms)));
+            out.clear();
+            assert_eq!(w.expire_due(origin + Duration::from_millis(ms), 16, &mut out), 1);
+            assert_eq!(out, [ms]);
+        }
+        assert!(w.is_empty());
+        assert_eq!(w.next_due(), None);
+    }
+
+    #[test]
+    fn stale_handles_and_compaction() {
+        let origin = Instant::now();
+        let mut w = HierarchicalWheel::new();
+        let handles: Vec<_> = (0..65_536u64)
+            .map(|i| w.insert(origin + Duration::from_millis(i % 16), i))
+            .collect();
+        for (i, &h) in handles.iter().enumerate() {
+            if i % 512 != 0 {
+                assert_eq!(w.remove(h), Some(i as u64));
+                assert_eq!(w.remove(h), None);
+            }
+        }
+        let mut rebound = 0usize;
+        w.compact_if_sparse(|_, _| rebound += 1);
+        assert_eq!(rebound, w.len());
+        assert!(w.slab_capacity() < 1024);
+        for &h in &handles {
+            assert_eq!(w.remove(h), None);
+        }
+    }
+
+    #[test]
+    fn hundred_thousand_insert_cancel_expire_stress() {
+        let origin = Instant::now();
+        let mut w = HierarchicalWheel::new();
+        const N: usize = 100_000;
+        let mut handles = Vec::with_capacity(N);
+        for i in 0..N {
+            let ms = ((i as u64).wrapping_mul(2654435761)) % 300_000;
+            handles.push((i as u64, w.insert(origin + Duration::from_millis(ms), i as u64)));
+        }
+        let mut removed = 0usize;
+        for (i, &(_, h)) in handles.iter().enumerate() {
+            if i % 3 == 0 {
+                assert_eq!(w.remove(h), Some(i as u64));
+                removed += 1;
+            }
+        }
+        let expected_left = N - removed;
+        assert_eq!(w.len(), expected_left);
+        let mut out = Vec::with_capacity(1024);
+        let mut fired = 0usize;
+        while !w.is_empty() {
+            out.clear();
+            let n = w.expire_due(origin + Duration::from_millis(300_000), 1024, &mut out);
+            assert!(n > 0);
+            fired += n;
+        }
+        assert_eq!(fired, expected_left);
+    }
+}

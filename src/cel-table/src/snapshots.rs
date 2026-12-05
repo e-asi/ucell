@@ -1,17 +1,20 @@
 //! Per-key atomic, versioned byte snapshots for managed Actor tables.
-use super::{read, write, AlignedShard};
+use super::{
+    read, write, AlignedShard, ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK,
+    ROW_LEASE_CHUNK,
+};
 use crate::fast_hash::FastBuildHasher;
+use crate::small_bytes::SmallBytes;
 use indexmap::map::raw_entry_v1::RawEntryMut;
 use indexmap::map::RawEntryApiV1;
 use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::hash::BuildHasher;
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc, RwLock,
+    atomic::{AtomicU64, Ordering},
+    RwLock,
 };
 
-/// An immutable value and its revision. Cloning pins its storage.
 /// One owned key paired with its immutable row snapshot.
 pub type KeyedRow = (Box<[u8]>, Row);
 /// Next scan cursor paired with one bounded page of keyed rows.
@@ -21,14 +24,14 @@ pub type ScanPage = (u64, Vec<KeyedRow>);
 pub struct Row {
     /// Compare revisions of successive observations of the same key.
     pub version: u64,
-    /// Compact shared storage for the value bytes.
-    pub bytes: Arc<[u8]>,
+    /// Compact inline/shared storage for the value bytes.
+    pub bytes: SmallBytes,
 }
 impl Row {
     /// Read the eight-byte big-endian representation used by table counters.
     pub fn counter(&self) -> Result<i64, Error> {
         self.bytes
-            .as_ref()
+            .as_slice()
             .try_into()
             .map(i64::from_be_bytes)
             .map_err(|_| Error::InvalidCounter)
@@ -61,13 +64,11 @@ pub enum Error {
     Overflow,
 }
 
-/// Bounds key and value bytes as well as entry count, across all shards.
-#[repr(align(64))]
-struct AlignedAtomicUsize(AtomicUsize);
-
 struct SnapshotShard {
-    entries: IndexMap<Box<[u8]>, Row, FastBuildHasher>,
+    entries: IndexMap<SmallBytes, Row, FastBuildHasher>,
     payload_bytes: usize,
+    row_lease: ShardLease,
+    byte_lease: ShardLease,
 }
 
 impl SnapshotShard {
@@ -75,6 +76,8 @@ impl SnapshotShard {
         Self {
             entries: IndexMap::with_hasher(hasher),
             payload_bytes: 0,
+            row_lease: ShardLease::default(),
+            byte_lease: ShardLease::default(),
         }
     }
 }
@@ -84,10 +87,10 @@ pub struct RowPreview { pub key:Vec<u8>, pub key_len:usize, pub value:Vec<u8>, p
 pub struct SnapshotTable {
     shards: Vec<AlignedShard<SnapshotShard>>,
     shard_hash: FastBuildHasher,
-    size: AlignedAtomicUsize,
+    shard_live: Vec<ShardLive>,
+    row_quota: ChunkedQuota,
+    byte_quota: ChunkedQuota,
     max_entries: usize,
-    // Cache-line-isolated atomic byte quota eliminates false sharing with `size`.
-    bytes: AlignedAtomicUsize,
     max_bytes: usize,
     revisions: Vec<Revision>,
 }
@@ -113,9 +116,10 @@ impl SnapshotTable {
                 .map(|_| AlignedShard(RwLock::new(SnapshotShard::new(shard_hash))))
                 .collect(),
             shard_hash,
-            size: AlignedAtomicUsize(AtomicUsize::new(0)),
+            shard_live: (0..shards).map(|_| ShardLive::new()).collect(),
+            row_quota: ChunkedQuota::new(entries, shards, ROW_LEASE_CHUNK),
+            byte_quota: ChunkedQuota::new(max_bytes, shards, BYTE_LEASE_CHUNK),
             max_entries: entries,
-            bytes: AlignedAtomicUsize(AtomicUsize::new(0)),
             max_bytes,
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
         }
@@ -133,7 +137,10 @@ impl SnapshotTable {
 
     /// Number of admitted rows at the time of the read.
     pub fn len(&self) -> usize {
-        self.size.0.load(Ordering::Acquire)
+        self.shard_live
+            .iter()
+            .map(|s| s.rows.load(Ordering::Acquire))
+            .sum()
     }
 
     /// Returns true when no rows are admitted.
@@ -152,7 +159,12 @@ impl SnapshotTable {
                 s.entries.capacity()
             })
             .sum();
-        (slots, self.bytes.0.load(Ordering::Relaxed))
+        let bytes = self
+            .shard_live
+            .iter_mut()
+            .map(|s| *s.bytes.get_mut())
+            .sum();
+        (slots, bytes)
     }
 
     /// Only the Arc is copied under the read lock. The caller can copy or decode later.
@@ -177,42 +189,18 @@ impl SnapshotTable {
 
     /// Current logical key+value bytes admitted across all shards.
     pub fn used_bytes(&self) -> usize {
-        self.bytes.0.load(Ordering::Acquire)
+        self.shard_live
+            .iter()
+            .map(|s| s.bytes.load(Ordering::Acquire))
+            .sum()
     }
 
-    #[inline]
-    fn try_reserve_entry(&self) -> Result<(), Error> {
-        self.size
-            .0
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
-                (count < self.max_entries).then(|| count + 1)
-            })
-            .map(|_| ())
-            .map_err(|_| Error::Full)
-    }
-
-    #[inline]
-    fn try_adjust_bytes(&self, old_bytes: usize, new_bytes: usize) -> Result<(), Error> {
-        if new_bytes == old_bytes {
-            return Ok(());
+    fn reclaim_leases(&self) {
+        for shard in &self.shards {
+            let mut guard = write(&shard.0);
+            self.row_quota.flush(&mut guard.row_lease);
+            self.byte_quota.flush(&mut guard.byte_lease);
         }
-        if new_bytes < old_bytes {
-            self.bytes
-                .0
-                .fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
-            return Ok(());
-        }
-        let delta = new_bytes - old_bytes;
-        if delta > self.max_bytes {
-            return Err(Error::ByteLimit);
-        }
-        self.bytes
-            .0
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
-                used.checked_add(delta).filter(|&n| n <= self.max_bytes)
-            })
-            .map(|_| ())
-            .map_err(|_| Error::ByteLimit)
     }
 
     /// Return false on a condition mismatch. An admission error preserves the old row.
@@ -233,82 +221,129 @@ impl SnapshotTable {
         bytes: &[u8],
         condition: Condition,
     ) -> Result<bool, Error> {
-        let hash = self.shard_hash.hash_one(key.as_ref());
+        if bytes.len() > self.max_bytes {
+            return Err(Error::ByteLimit);
+        }
+        let mut owned_key = Some(key);
+        let key_ref = owned_key.as_deref().unwrap();
+        let hash = self.shard_hash.hash_one(key_ref);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
-        let mut guard = write(&self.shards[shard_idx].0);
-        let SnapshotShard {
-            entries,
-            payload_bytes,
-        } = &mut *guard;
-        // Every shard uses the same FastBuildHasher seed as shard selection.
-        let entry = entries
-            .raw_entry_mut_v1()
-            .from_key_hashed_nocheck(hash, key.as_ref());
-        let (version, retired) = match entry {
-            RawEntryMut::Occupied(mut slot) => {
-                let row = slot.get_mut();
-                match condition {
-                    Condition::Absent => return Ok(false),
-                    Condition::Version(n) if row.version != n => return Ok(false),
-                    _ => {}
+        for attempt in 0..3 {
+            let greedy = attempt == 0;
+            let mut guard = write(&self.shards[shard_idx].0);
+            let SnapshotShard {
+                entries,
+                payload_bytes,
+                row_lease,
+                byte_lease,
+            } = &mut *guard;
+            // Every shard uses the same FastBuildHasher seed as shard selection.
+            let entry = entries
+                .raw_entry_mut_v1()
+                .from_key_hashed_nocheck(hash, owned_key.as_deref().unwrap());
+            let mut retry = false;
+            let mut deferred_err = None;
+            let (version, retired) = match entry {
+                RawEntryMut::Occupied(mut slot) => {
+                    let row = slot.get_mut();
+                    match condition {
+                        Condition::Absent => return Ok(false),
+                        Condition::Version(n) if row.version != n => return Ok(false),
+                        _ => {}
+                    }
+                    let version = self.next_version(shard_idx)?;
+                    let old_len = row.bytes.len();
+                    if bytes.len() > old_len {
+                        let delta = bytes.len() - old_len;
+                        if delta > self.max_bytes {
+                            return Err(Error::ByteLimit);
+                        }
+                        if self.byte_quota.try_take(byte_lease, delta, greedy).is_err() {
+                            retry = true;
+                            deferred_err = Some(Error::ByteLimit);
+                            (0, None)
+                        } else {
+                            let retired = Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)));
+                            row.version = version;
+                            *payload_bytes += delta;
+                            (version, retired)
+                        }
+                    } else {
+                        self.byte_quota.release(byte_lease, old_len - bytes.len());
+                        let retired = if old_len == bytes.len() && row.bytes.try_overwrite_in_place(bytes) {
+                            None
+                        } else {
+                            Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)))
+                        };
+                        row.version = version;
+                        *payload_bytes -= old_len - bytes.len();
+                        (version, retired)
+                    }
                 }
-                let version = self.next_version(shard_idx)?;
-                let old_len = row.bytes.len();
-                self.try_adjust_bytes(old_len, bytes.len())?;
-                // A pinned Row must keep seeing its original immutable bytes.
-                let unique = if old_len == bytes.len() {
-                    Arc::get_mut(&mut row.bytes)
-                } else {
-                    None
-                };
-                let retired = if let Some(dest) = unique {
-                    dest.copy_from_slice(bytes);
-                    None
-                } else {
-                    Some(std::mem::replace(&mut row.bytes, Arc::from(bytes)))
-                };
-                row.version = version;
-                *payload_bytes = *payload_bytes - old_len + bytes.len();
-                (version, retired)
+                RawEntryMut::Vacant(slot) => {
+                    if matches!(condition, Condition::Version(_)) {
+                        return Ok(false);
+                    }
+                    let added = bytes
+                        .len()
+                        .checked_add(owned_key.as_deref().unwrap().len())
+                        .ok_or(Error::ByteLimit)?;
+                    if added > self.max_bytes {
+                        return Err(Error::ByteLimit);
+                    }
+                    let version = self.next_version(shard_idx)?;
+                    if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
+                        retry = true;
+                        deferred_err = Some(Error::Full);
+                        (0, None)
+                    } else if self.byte_quota.try_take(byte_lease, added, greedy).is_err() {
+                        self.row_quota.release(row_lease, 1);
+                        retry = true;
+                        deferred_err = Some(Error::ByteLimit);
+                        (0, None)
+                    } else {
+                        slot.insert_hashed_nocheck(
+                            hash,
+                            SmallBytes::from_cow(owned_key.take().unwrap()),
+                            Row {
+                                version,
+                                bytes: SmallBytes::from_slice(bytes),
+                            },
+                        );
+                        *payload_bytes += added;
+                        (version, None)
+                    }
+                }
+            };
+            if retry {
+                drop(guard);
+                if attempt < 2 {
+                    self.reclaim_leases();
+                    continue;
+                }
+                return Err(deferred_err.unwrap());
             }
-            RawEntryMut::Vacant(slot) => {
-                if matches!(condition, Condition::Version(_)) {
-                    return Ok(false);
-                }
-                let version = self.next_version(shard_idx)?;
-                let added = bytes
-                    .len()
-                    .checked_add(key.as_ref().len())
-                    .ok_or(Error::ByteLimit)?;
-                self.try_reserve_entry()?;
-                if let Err(err) = self.try_adjust_bytes(0, added) {
-                    self.size.0.fetch_sub(1, Ordering::AcqRel);
-                    return Err(err);
-                }
-                slot.insert_hashed_nocheck(
-                    hash,
-                    key.into_owned().into_boxed_slice(),
-                    Row {
-                        version,
-                        bytes: Arc::from(bytes),
-                    },
-                );
-                *payload_bytes += added;
-                (version, None)
-            }
-        };
-        self.revisions[shard_idx]
-            .0
-            .store(version, Ordering::Relaxed);
-        drop(guard);
-        drop(retired);
-        Ok(true)
+            self.revisions[shard_idx]
+                .0
+                .store(version, Ordering::Relaxed);
+            self.shard_live[shard_idx]
+                .rows
+                .store(entries.len(), Ordering::Release);
+            self.shard_live[shard_idx]
+                .bytes
+                .store(*payload_bytes, Ordering::Release);
+            drop(guard);
+            drop(retired);
+            return Ok(true);
+        }
+        unreachable!()
     }
 
     /// Delete a matching key. Supplying a revision also checks for intervening writes.
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
+        let shard_idx = self.shard(key);
         let removed = {
-            let mut shard = write(&self.shards[self.shard(key)].0);
+            let mut shard = write(&self.shards[shard_idx].0);
             if version.is_some_and(|v| shard.entries.get(key).is_none_or(|row| row.version != v)) {
                 return false;
             }
@@ -317,10 +352,24 @@ impl SnapshotTable {
             };
             let bytes = owned_key.len() + row.bytes.len();
             shard.payload_bytes -= bytes;
-            self.bytes.0.fetch_sub(bytes, Ordering::AcqRel);
-            self.size.0.fetch_sub(1, Ordering::AcqRel);
-            if shard.entries.len() <= 256 && shard.entries.capacity() >= 8192 {
-                shard.entries.shrink_to_fit();
+            let live_rows = shard.entries.len();
+            let live_bytes = shard.payload_bytes;
+            let SnapshotShard {
+                entries,
+                row_lease,
+                byte_lease,
+                ..
+            } = &mut *shard;
+            self.row_quota.release(row_lease, 1);
+            self.byte_quota.release(byte_lease, bytes);
+            self.shard_live[shard_idx]
+                .rows
+                .store(live_rows, Ordering::Release);
+            self.shard_live[shard_idx]
+                .bytes
+                .store(live_bytes, Ordering::Release);
+            if entries.len() <= 256 && entries.capacity() >= 8192 {
+                entries.shrink_to_fit();
             }
             (owned_key, row)
         };
@@ -339,12 +388,16 @@ impl SnapshotTable {
     pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let mut total = 0usize;
         let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
-        for shard in &self.shards {
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
             let old = {
                 let mut guard = write(&shard.0);
                 let old = std::mem::replace(&mut *guard, SnapshotShard::new(self.shard_hash));
-                self.bytes.0.fetch_sub(old.payload_bytes, Ordering::AcqRel);
-                self.size.0.fetch_sub(old.entries.len(), Ordering::AcqRel);
+                self.row_quota
+                    .release_global(old.entries.len() + old.row_lease.credit);
+                self.byte_quota
+                    .release_global(old.payload_bytes + old.byte_lease.credit);
+                self.shard_live[shard_idx].rows.store(0, Ordering::Release);
+                self.shard_live[shard_idx].bytes.store(0, Ordering::Release);
                 old
             };
             total += old.entries.len();
@@ -388,7 +441,7 @@ impl SnapshotTable {
                         return Ok((next, out));
                     }
                     remaining -= entry_bytes;
-                    out.push((key.clone(), row.clone()));
+                    out.push((key.to_boxed(), row.clone()));
                     consumed += 1;
                 }
             }
@@ -442,10 +495,9 @@ impl SnapshotTable {
         self.revisions[shard_idx]
             .0
             .store(slot.version, Ordering::Relaxed);
-        if let Some(buf) = Arc::get_mut(&mut slot.bytes) {
-            buf.copy_from_slice(&next.to_be_bytes());
-        } else {
-            slot.bytes = Arc::from(next.to_be_bytes().as_slice());
+        let encoded = next.to_be_bytes();
+        if !slot.bytes.try_overwrite_in_place(&encoded) {
+            slot.bytes = SmallBytes::from_slice(&encoded);
         }
         Ok(next)
     }
@@ -473,7 +525,7 @@ mod tests {
         assert!(table
             .put(b(b"a"), b(b""), Condition::Version(saved.version))
             .unwrap());
-        assert_eq!(saved.bytes.as_ref(), b"12");
+        assert_eq!(saved.bytes.as_slice(), b"12");
         assert!(!table.remove(b"a", Some(saved.version)));
         assert!(table.remove(b"a", None));
         assert!(table.put(b(b"a"), b(b"34"), Condition::Absent).unwrap());
@@ -484,30 +536,51 @@ mod tests {
     }
     #[test]
     fn equal_length_writes_reuse_only_unpinned_snapshot_storage() {
-        let table = SnapshotTable::new(3, 1, 5);
+        let table = SnapshotTable::new(3, 2, 64);
+        // Inline values (<= 15B) remain isolated on clone without heap allocs.
         let key = b"k".as_slice();
         assert!(table
             .put_bytes(Cow::Borrowed(key), b"1234", Condition::Absent)
             .unwrap());
-        let original = table.get(key).unwrap().bytes.as_ptr();
+        assert!(table.get(key).unwrap().bytes.is_inline());
         assert!(table
             .put_bytes(Cow::Owned(key.to_vec()), b"abcd", Condition::Any)
             .unwrap());
-        let pinned = table.get(key).unwrap();
-        assert_eq!(pinned.bytes.as_ptr(), original);
+        let pinned_inline = table.get(key).unwrap();
+        assert_eq!(pinned_inline.bytes.as_slice(), b"abcd");
         assert!(table
             .put_bytes(
                 Cow::Borrowed(key),
                 b"5678",
-                Condition::Version(pinned.version)
+                Condition::Version(pinned_inline.version)
             )
             .unwrap());
-        let current = table.get(key).unwrap();
+        assert_eq!(pinned_inline.bytes.as_slice(), b"abcd");
+        assert_eq!(table.get(key).unwrap().bytes.as_slice(), b"5678");
+
+        // Heap-backed values (>= 16B) reuse storage only when unpinned.
+        let hkey = b"h".as_slice();
+        let v1 = b"0123456789abcdef";
+        let v2 = b"fedcba9876543210";
+        let v3 = b"aaaaaaaaaaaaaaaa";
+        assert!(table
+            .put_bytes(Cow::Borrowed(hkey), v1, Condition::Absent)
+            .unwrap());
+        let original = table.get(hkey).unwrap().bytes.as_ptr();
+        assert!(table
+            .put_bytes(Cow::Borrowed(hkey), v2, Condition::Any)
+            .unwrap());
+        let pinned = table.get(hkey).unwrap();
+        assert_eq!(pinned.bytes.as_ptr(), original);
+        assert!(table
+            .put_bytes(Cow::Borrowed(hkey), v3, Condition::Version(pinned.version))
+            .unwrap());
+        let current = table.get(hkey).unwrap();
         assert_ne!(current.bytes.as_ptr(), pinned.bytes.as_ptr());
-        assert_eq!(pinned.bytes.as_ref(), b"abcd");
-        assert_eq!(current.bytes.as_ref(), b"5678");
+        assert_eq!(pinned.bytes.as_slice(), v2);
+        assert_eq!(current.bytes.as_slice(), v3);
         assert!(current.version > pinned.version);
-        assert_eq!(table.used_bytes(), 5);
+        assert_eq!(table.used_bytes(), 5 + 17);
     }
 
     #[test]

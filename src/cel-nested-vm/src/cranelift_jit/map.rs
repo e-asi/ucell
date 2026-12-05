@@ -5,15 +5,18 @@
 //! alongside a dense entry vector.
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 
+use celc_mir::const_table::FastBuildHasher;
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
-    pub index: HashMap<K, usize>,
-    ordinal_cursor: (usize, usize),
+    pub index: HashMap<K, usize, FastBuildHasher>,
+    ordinal_cursor: Cell<(usize, usize)>,
     reserved: usize,
 }
 
@@ -21,8 +24,8 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            index: HashMap::new(),
-            ordinal_cursor: (0, 0),
+            index: HashMap::with_hasher(FastBuildHasher::default()),
+            ordinal_cursor: Cell::new((0, 0)),
             reserved: 0,
         }
     }
@@ -92,7 +95,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let pos = self.index.remove(key)?;
-        self.ordinal_cursor = (0, 0);
+        self.ordinal_cursor.set((0, 0));
         let (_, val) = self.entries.get_mut(pos)?.take()?;
         if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
             self.compact();
@@ -105,19 +108,20 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         for (pos, (key, _)) in self.entries.iter().flatten().enumerate() {
             *self.index.get_mut(key).expect("live map index") = pos;
         }
-        self.ordinal_cursor = (0, 0);
+        self.ordinal_cursor.set((0, 0));
     }
 
     // A forward traversal visits each physical slot once, including tombstones.
-    fn at(&mut self, ordinal: usize) -> Option<(&(K, V), usize)> {
+    fn at(&self, ordinal: usize) -> Option<(&(K, V), usize)> {
         if ordinal >= self.len() { return None; }
         if self.len() == self.entries.len() {
             return Some((self.entries[ordinal].as_ref()?, 1));
         }
-        let (rank, start) = if ordinal >= self.ordinal_cursor.0 { self.ordinal_cursor } else { (0, 0) };
+        let cursor = self.ordinal_cursor.get();
+        let (rank, start) = if ordinal >= cursor.0 { cursor } else { (0, 0) };
         let (offset, entry) = self.entries[start..].iter().enumerate()
             .filter_map(|(i, e)| Some((i, e.as_ref()?))).nth(ordinal - rank)?;
-        self.ordinal_cursor = (ordinal, start + offset);
+        self.ordinal_cursor.set((ordinal, start + offset));
         Some((entry, offset + 1))
     }
 
@@ -130,7 +134,7 @@ impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
     fn clone(&self) -> Self {
         let mut entries = Vec::with_capacity(self.reserved);
         entries.extend(self.entries.iter().cloned());
-        Self { entries, index: self.index.clone(), ordinal_cursor: self.ordinal_cursor, reserved: self.reserved }
+        Self { entries, index: self.index.clone(), ordinal_cursor: Cell::new(self.ordinal_cursor.get()), reserved: self.reserved }
     }
 }
 
@@ -144,13 +148,13 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
-        entries: OrderedTable<u64, u64>,
+        entries: Rc<OrderedTable<u64, u64>>,
     },
     Multi {
         key_slots: usize,
         val_slots: usize,
         max_len: usize,
-        entries: OrderedTable<Vec<u64>, Vec<u64>>,
+        entries: Rc<OrderedTable<Vec<u64>, Vec<u64>>>,
     },
 }
 
@@ -161,17 +165,37 @@ impl JitMap {
             Self::Multi { entries, .. } => entries.len(),
         }
     }
-    pub(super) fn clone_map(&self) -> Self {
+    pub(super) fn is_unique(&self) -> bool {
+        match self {
+            Self::Scalar { entries, .. } => Rc::strong_count(entries) == 1,
+            Self::Multi { entries, .. } => Rc::strong_count(entries) == 1,
+        }
+    }
+    pub(super) fn shallow_clone(&self) -> Self {
         match self {
             Self::Scalar { max_len, entries } => Self::Scalar {
                 max_len: *max_len,
-                entries: entries.clone(),
+                entries: Rc::clone(entries),
             },
             Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
-                entries: entries.clone(),
+                entries: Rc::clone(entries),
+            },
+        }
+    }
+    pub(super) fn clone_map(&self) -> Self {
+        match self {
+            Self::Scalar { max_len, entries } => Self::Scalar {
+                max_len: *max_len,
+                entries: Rc::new((**entries).clone()),
+            },
+            Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
+                key_slots: *key_slots,
+                val_slots: *val_slots,
+                max_len: *max_len,
+                entries: Rc::new((**entries).clone()),
             },
         }
     }
@@ -294,14 +318,14 @@ pub(super) extern "C" fn jit_map_new(
     let map = if key_slots == 1 && val_slots == 1 {
         JitMap::Scalar {
             max_len: max_len as usize,
-            entries: OrderedTable::new(),
+            entries: Rc::new(OrderedTable::new()),
         }
     } else {
         JitMap::Multi {
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
             max_len: max_len as usize,
-            entries: OrderedTable::new(),
+            entries: Rc::new(OrderedTable::new()),
         }
     };
     ctx.maps.push(map);
@@ -315,9 +339,31 @@ pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap>
     Some(ctx.maps[idx].clone_map())
 }
 
+fn ensure_writable(ctx: &mut JitContext, idx: usize, moved: u8) -> Option<usize> {
+    if moved != 0 {
+        let Some(map) = ctx.maps.get(idx) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return None;
+        };
+        if !map.is_unique() {
+            let detached = budgeted_clone(ctx, idx)?;
+            ctx.maps[idx] = detached;
+        }
+        Some(idx)
+    } else {
+        let cloned = budgeted_clone(ctx, idx)?;
+        let new_id = ctx.maps.len();
+        ctx.maps.push(cloned);
+        Some(new_id)
+    }
+}
+
 pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cloned) = budgeted_clone(ctx, handle as usize) else { return 0; };
+    let Some(cloned) = ctx.maps.get(handle as usize).map(JitMap::shallow_clone) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
     let id = ctx.maps.len() as u64;
     ctx.maps.push(cloned);
     id
@@ -336,21 +382,10 @@ pub(super) extern "C" fn jit_map_put1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let idx = handle as usize;
-    let target_idx = if moved != 0 {
-        if idx >= ctx.maps.len() {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        }
-        idx
-    } else {
-        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
-        let new_id = ctx.maps.len();
-        ctx.maps.push(cloned);
-        new_id
-    };
+    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries } => {
+            let entries = Rc::get_mut(entries).expect("ensure_writable guarantees unique Rc");
             if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
                 if let Some(existing) = entries.get_mut(&key) {
                     *existing = val;
@@ -402,21 +437,9 @@ pub(super) extern "C" fn jit_map_remove1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let idx = handle as usize;
-    let target_idx = if moved != 0 {
-        if idx >= ctx.maps.len() {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        }
-        idx
-    } else {
-        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
-        let new_id = ctx.maps.len();
-        ctx.maps.push(cloned);
-        new_id
-    };
+    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let removed = match &mut ctx.maps[target_idx] {
-        JitMap::Scalar { entries, .. } => entries.remove(&key),
+        JitMap::Scalar { entries, .. } => Rc::get_mut(entries).expect("unique Rc").remove(&key),
         JitMap::Multi { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
@@ -438,21 +461,10 @@ pub(super) extern "C" fn jit_map_remove1(
 /// Multi-slot put: key in `ctx.map_key_tmp[..key_slots]`, value in `ctx.vec_tmp[..val_slots]`.
 pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let idx = handle as usize;
-    let target_idx = if moved != 0 {
-        if idx >= ctx.maps.len() {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        }
-        idx
-    } else {
-        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
-        let new_id = ctx.maps.len();
-        ctx.maps.push(cloned);
-        new_id
-    };
+    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries } => {
+            let entries = Rc::get_mut(entries).expect("unique Rc");
             let key = &ctx.map_key_tmp[..*key_slots];
             let value = &ctx.vec_tmp[..*val_slots];
             if let Some(existing) = entries.get_mut(key) {
@@ -502,22 +514,12 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
 /// Multi-slot remove: key in `ctx.map_key_tmp[..key_slots]`; tag in `ctx.wide_tmp[0]`, value in `ctx.vec_tmp`.
 pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let idx = handle as usize;
-    let target_idx = if moved != 0 {
-        if idx >= ctx.maps.len() {
-            ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
-        }
-        idx
-    } else {
-        let Some(cloned) = budgeted_clone(ctx, idx) else { return 0; };
-        let new_id = ctx.maps.len();
-        ctx.maps.push(cloned);
-        new_id
-    };
+    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let key_tmp = &ctx.map_key_tmp;
     let removed = match &mut ctx.maps[target_idx] {
-        JitMap::Multi { key_slots, entries, .. } => entries.remove(&key_tmp[..*key_slots]),
+        JitMap::Multi { key_slots, entries, .. } => {
+            Rc::get_mut(entries).expect("unique Rc").remove(&key_tmp[..*key_slots])
+        }
         JitMap::Scalar { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;

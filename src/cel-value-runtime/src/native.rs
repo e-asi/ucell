@@ -249,7 +249,7 @@ impl Drop for BorrowedBuffer<'_>{
  #[test]fn native_owned_bridge_nested_heap_values_and_tagged_layouts_roundtrip(){
   let json=ValueShape::parse(&celc_parser::Type{name:"Json".into(),arguments:vec![]}).unwrap();
   let shape=ValueShape::Option(Box::new(ValueShape::Vector(Box::new(json))));
-  let value=Value::Some(Box::new(Value::Vector{elements:vec![Value::Record(vec![Value::Text("{\"message\":\"你好\"}".into())])],capacity:4}));
+  let value=Value::Some(Box::new(Value::Vector{elements:vec![Value::Record(vec![Value::Text("{\"message\":\"你好\"}".into())])].into(),capacity:4}));
   let mut buffer=Buffer::encode(shape,&value).unwrap();assert_eq!(unsafe{buffer.accept().unwrap()},value);
  }
 }

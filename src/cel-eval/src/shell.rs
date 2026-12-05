@@ -870,8 +870,12 @@ fn value_bytes(value: &Value) -> Result<usize> {
     let mut add = |bytes: usize| -> Result<()> { total = total.checked_add(bytes).ok_or_else(overflow)?; Ok(()) };
     match value {
         Value::Text(text) => add(text.capacity())?, Value::Atom(name) => add(name.len())?, Value::Bytes(bytes) => add(bytes.capacity())?,
-        Value::Array(values)|Value::Slice(values)|Value::Record(values)|Value::Vector { elements: values, .. } => {
-            let capacity = match value { Value::Vector { capacity, .. } => (*capacity).max(values.capacity()), _ => values.capacity() };
+        Value::Array(values)|Value::Slice(values)|Value::Record(values) => {
+            add(values.capacity().checked_mul(std::mem::size_of::<Value>()).ok_or_else(overflow)?)?;
+            for child in values { add(value_bytes(child)? - std::mem::size_of::<Value>())?; }
+        }
+        Value::Vector { elements: values, capacity } => {
+            let capacity = (*capacity).max(values.capacity());
             add(capacity.checked_mul(std::mem::size_of::<Value>()).ok_or_else(overflow)?)?;
             for child in values { add(value_bytes(child)? - std::mem::size_of::<Value>())?; }
         }

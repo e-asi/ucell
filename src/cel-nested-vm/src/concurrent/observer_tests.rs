@@ -111,8 +111,8 @@ fn pages_across_all_table_kinds_and_private_access() {
         }
         assert_eq!(count, 127);
         {
-            let state = pool.resources.read().unwrap();
-            let (_, Resource::Table(entry)) = &state.entries[&id] else {
+            let slot = pool.slots.read(id).unwrap();
+            let Resource::Table(entry) = slot.value() else {
                 panic!()
             };
             entry.set_access("private").unwrap();

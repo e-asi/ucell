@@ -226,6 +226,7 @@ fn slice_pin_tracks_recursive_helpers_and_segment_changes(){
  let mut expected=None;
  for slice in [1,2,17,64,16384]{
   let mut execution=frame(source,&[Value::I64(3)],Options::default());
+  execution.set_strict_audit(true);
   let outcome=loop{match execution.poll(slice){Poll::Yielded=>{},terminal=>break terminal}};
   assert_eq!(outcome,Poll::Complete(Some(Value::I64(21))));
   let stats=execution.statistics();let cost=(stats.steps,stats.fuel_used,stats.max_depth,stats.peak_memory_bytes);
@@ -357,6 +358,7 @@ fn an_ordinary_call_after_await_keeps_its_guest_fuel_across_slices() {
   let ledger=Arc::new(SharedBudget::new(fuel,64));
   let mut f=Frame::with_executable(Arc::new(CodeImage::new(1,[0;32],1,())),exe.clone(),&[Value::U64(n)],
       Options{fuel,shared:Some(ledger.clone()),..Default::default()}).unwrap();
+  f.set_strict_audit(true);
   let mut awaits=0;
   let mut yields=0;
   let result=loop{match f.poll(slice){
@@ -389,13 +391,14 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
    let shared=shared.then(||Arc::new(SharedBudget::new(fuel,64)));
    let mut f=Frame::with_executable(image.clone(),exe.clone(),&[Value::U64(70),Value::U64(seed)],
     Options{fuel,shared:shared.clone(),..Default::default()}).unwrap();
+   f.set_strict_audit(true);
    let end=if slice==0{
     // Execute only the general compiled body as the reference. The optimized
     // loop supports mid-block resume, so even poll(1) can use word registers.
     f.stats.backend="cranelift-jit";
     let body=f.machine.as_mut().unwrap().take_jit_body().unwrap().1;
     loop{
-     let mut host=FrameHost{frame:&mut f,error:None,send_host:None};let mut one=1;
+     let mut host=FrameHost{frame:&mut f,error:None,send_host:None,poll_budget:1};let mut one=1;
      match body.run(&mut host,&mut one){
       Ok(crate::resumable_jit::Stop::Complete(done))=>break f.complete_segment(done.reply,None).unwrap(),
       Ok(crate::resumable_jit::Stop::Yielded|crate::resumable_jit::Stop::Switched)=>{},
@@ -450,14 +453,16 @@ fn check_scalar_yields(source: &str, n: u64, cases: &[(u64,u64)], slices: &[u32]
             let new_frame = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(n), Value::U64(seed)],
                 Options { fuel, cancel: Some(Arc::new(AtomicBool::new(false))), ..Default::default() }).unwrap();
             let mut fast = new_frame();
+            fast.set_strict_audit(true);
             let mut reference = new_frame();
+            reference.set_strict_audit(true);
             let body = reference.machine.as_mut().unwrap().take_jit_body().unwrap().1;
             assert!(body.scalar.is_some());
             loop {
                 let actual = fast.poll(slice);
                 let mut expected = Poll::Yielded;
                 for _ in 0..slice {
-                    let mut host = FrameHost { frame: &mut reference, error: None, send_host: None };
+                    let mut host = FrameHost { frame: &mut reference, error: None, send_host: None, poll_budget: 0 };
                     match body.run(&mut host, &mut 1) {
                         Ok(crate::resumable_jit::Stop::Yielded) => (),
                         Ok(crate::resumable_jit::Stop::Complete(done)) => {
@@ -519,7 +524,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
             let result = actual.poll(slice);
             let mut expected = Poll::Yielded;
             for _ in 0..slice {
-                let mut host = FrameHost { frame: &mut reference, error: None, send_host: None };
+                let mut host = FrameHost { frame: &mut reference, error: None, send_host: None, poll_budget: 0 };
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Yielded => (),
                     crate::resumable_jit::Stop::Complete(done) => {
@@ -596,12 +601,13 @@ fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
     let run = |slice: u32| {
         let mut frame = Frame::with_executable(Arc::new(CodeImage::new(1, [0;32], 1, ())),
             executable.clone(), &[Value::U64(7), Value::Text("alive".repeat(40))], Options::default()).unwrap();
+        frame.set_strict_audit(true);
         let body = frame.machine.as_mut().unwrap().take_jit_body().unwrap().1;
         assert!(body.scalar.is_some());
         let result = if slice == 0 {
             frame.stats.backend = "cranelift-jit";
             loop {
-                let mut host = FrameHost {frame: &mut frame, error: None, send_host: None};
+                let mut host = FrameHost {frame: &mut frame, error: None, send_host: None, poll_budget: 0};
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Complete(done) => break frame.complete_segment(done.reply,None).unwrap(),
                     crate::resumable_jit::Stop::Yielded => (),
@@ -670,6 +676,7 @@ fn value_builtin_waits_for_slice_credit_and_charges_its_input_once() {
     assert_eq!(f.statistics().fuel_used - loaded, 38);
 
     let mut funded = new_frame();
+    funded.set_strict_audit(true);
     let loaded = funded.statistics().fuel_used;
     assert_eq!(funded.poll(4096), Poll::Complete(Some(Value::U64(8))));
     assert_eq!(funded.statistics().fuel_used - loaded, 38);
@@ -683,6 +690,7 @@ fn async_call_to_ordinary_helper_charges_large_argument_copies() {
         }";
     let run = |text: String| {
         let mut f = frame(source, &[Value::Text(text)], Options::default());
+        f.set_strict_audit(true);
         let after_load = f.statistics().fuel_used;
         loop {
             match f.poll(4096) {
@@ -714,6 +722,7 @@ fn async_call_charges_combined_small_array_arguments() {
     let arr = Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)]);
     let run = |src: &str| {
         let mut f = frame(src, std::slice::from_ref(&arr), Options::default());
+        f.set_strict_audit(true);
         let after_load = f.statistics().fuel_used;
         loop {
             match f.poll(4096) {
@@ -794,6 +803,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
         let mut baseline: Option<(Value, u64)> = None;
         for slice in [1u32, 7, 4096] {
             let mut f = frame(src, args, Options::default());
+            f.set_strict_audit(true);
             if slice == 4096 && expect_kernel {
                 let pin = f.machine.as_mut().unwrap().take_jit_body().unwrap();
                 assert!(
@@ -943,10 +953,11 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     use crate::resumable_jit::scalar_test_counters as counters;
     let run_to_done = |src: &str, args: &[Value], slice: u32| -> (Value, u64) {
         let mut f = frame(src, args, Options::default());
+        f.set_strict_audit(true);
         let reply = if slice == 0 {
             let body = f.machine.as_mut().unwrap().take_jit_body().unwrap().1;
             loop {
-                let mut host = FrameHost { frame: &mut f, error: None, send_host: None };
+                let mut host = FrameHost { frame: &mut f, error: None, send_host: None, poll_budget: 0 };
                 match body.run(&mut host, &mut 1).unwrap() {
                     crate::resumable_jit::Stop::Complete(done) => {
                         break match f.complete_segment(done.reply,None).unwrap() {
@@ -1105,6 +1116,8 @@ fn compare_frames(fast: Frame, reference: Frame, slice: u32) -> Poll {
 }
 
 fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> (Poll, u64) {
+    fast.set_strict_audit(true);
+    reference.set_strict_audit(true);
     reference.generic_jit_only = true;
     fast.trace_terminal = true;
     reference.trace_terminal = true;
@@ -2063,7 +2076,7 @@ fn scalar_index_and_invariant_vector_phi_keep_fixed_iteration_fuel() {
     let src = "async fn entry(xs:Vec<u64>,n:u64)->u64{i:u64=0;x:u64=0;
         while i<n{x+=xs[0];i+=1;}return x;}";
     let run = |len, n| {
-        let mut f = frame(src, &[Value::Vector { elements: vec![Value::U64(1); len], capacity: len },
+        let mut f = frame(src, &[Value::Vector { elements: vec![Value::U64(1); len].into(), capacity: len },
                                 Value::U64(n)], Options::default());
         loop {
             match f.poll(4096) {
@@ -2098,7 +2111,7 @@ fn vector_push_cost_matches_owned_storage_after_moves_and_copies() {
         for (backing, logical) in [(1, 1), (1, 12), (12, 1)] {
             let mut elements = Vec::with_capacity(backing);
             elements.push(row());
-            let rows = Value::Vector { elements, capacity: logical };
+            let rows = Value::Vector { elements: elements.into(), capacity: logical };
             let mut machine = Machine::frame_owned(Arc::new(CodeImage::new(1,[0;32],1,())), f.clone(),
                 &signatures, vec![rows, row()], false, false).unwrap();
             machine.push_vector(dest, source, item, moved).unwrap();
@@ -2145,6 +2158,8 @@ fn scalar_controlled_leaves_replay_shared_exhaustion_and_arithmetic_faults() {
         Options { deadline: Some(deadline), ..Default::default() }).unwrap();
     let mut fast = build();
     let mut reference = build();
+    fast.set_strict_audit(true);
+    reference.set_strict_audit(true);
     reference.generic_jit_only = true;
     hits::reset();
     assert_eq!(fast.poll(75), Poll::Yielded);
@@ -2226,7 +2241,7 @@ fn owned_scalar_index_updates_charge_linear_work() {
     let executable = Executable::prepare(Arc::new(plan)).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let [small, large] = [256usize, 1024].map(|size| {
-        let args = [Value::Vector { elements: vec![Value::U64(0); size], capacity: size }];
+        let args = [Value::Vector { elements: vec![Value::U64(0); size].into(), capacity: size }];
         let build = |options| Frame::with_executable(
             image.clone(), executable.clone(), &args,
             options,
@@ -2255,11 +2270,11 @@ fn sibling_helper_invocations_validate_their_own_parameters() {
         async fn entry(a:Vec<u64>,b:Vec<u64>,n:u64)->u64{x=calc(a,n);return x+calc(b,n);}";
     let args = vec![
         Value::Vector {
-            elements: vec![Value::U64(1); 64],
+            elements: vec![Value::U64(1); 64].into(),
             capacity: 64,
         },
         Value::Vector {
-            elements: vec![Value::U64(3); 128],
+            elements: vec![Value::U64(3); 128].into(),
             capacity: 128,
         },
         Value::U64(20),
@@ -2302,6 +2317,7 @@ fn sibling_helper_invocations_validate_their_own_parameters() {
             .unwrap()
             .into(),
     );
+    execution.set_strict_audit(true);
     hits::reset();
     let result = loop {
         let p = execution.poll(4096);
@@ -2312,6 +2328,44 @@ fn sibling_helper_invocations_validate_their_own_parameters() {
     assert_eq!(result, Poll::Complete(Some(Value::U64(80))));
     assert_eq!(hits::seq_elem_checks(), 64 + 128);
     assert!(hits::index_executions() >= 36);
+}
+
+#[test]
+fn native_helper_jit_executes_pure_helpers_without_frame_switch() {
+    let source = r#"
+        fn sum_vec(n: u64) -> u64 {
+            v: Vec<u64> = vec_new();
+            i: u64 = 1;
+            while i <= n { vec_push(v, i); i += 1; }
+            acc: u64 = 0;
+            for x in v { acc += x; }
+            return acc;
+        }
+        async fn entry(n: u64) -> u64 {
+            return sum_vec(n);
+        }
+    "#;
+    let ast = celc_parser::parse(source).unwrap();
+    let program = Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap());
+    let control = Executable::prepare_with_actor_native_jit(program.clone(), false).unwrap();
+    let exe = Executable::prepare_with_actor_native_jit(program, true).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let mut baseline = Frame::with_executable(image.clone(), control, &[Value::U64(64)], Options::default()).unwrap();
+    assert_eq!(baseline.poll(16384), Poll::Complete(Some(Value::U64(2080))));
+    assert_eq!(baseline.statistics().jit_frames, "resumable");
+    // Only the experimental executable attempts the native-stack path.
+    let mut fast = Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(64)], Options::default()).unwrap();
+    assert_eq!(fast.poll(16384), Poll::Complete(Some(Value::U64(2080))));
+    assert_eq!(fast.statistics().jit_frames, "native-stack");
+    // Tiny cooperative slice falls back cleanly to resumable_jit and still completes accurately.
+    let mut tiny = Frame::with_executable(image, exe, &[Value::U64(64)], Options::default()).unwrap();
+    let out = loop {
+        match tiny.poll(5) {
+            Poll::Yielded => (),
+            other => break other,
+        }
+    };
+    assert_eq!(out, Poll::Complete(Some(Value::U64(2080))));
 }
 
 #[test]
@@ -2345,7 +2399,7 @@ fn scalar_capacity_reads_logical_reservation_and_leaf_respects_memory_pressure()
             src,
             &[
                 Value::Vector {
-                    elements: vec![],
+                    elements: Default::default(),
                     capacity: 17
                 },
                 Value::U64(30)
@@ -2515,6 +2569,7 @@ fn phi_proofs_and_recycled_calls_on_original_workloads() {
             image.clone(), exe.clone(), &[Value::U64(n), Value::U64(7)], options,
         ).unwrap();
         let mut f = build(1024, Options::default());
+        f.set_strict_audit(true);
         hits::reset();
         FRESH_FRAMES.set(0);
         REUSED_FRAMES.set(0);
@@ -2715,6 +2770,7 @@ fn prepared_binary_word_sites_keep_endianness_faults_and_slice_charges() {
         let word=u64::MAX-1;
         let args=[Value::I64(-2),Value::U64(word),Value::Bool(little),Value::U64(if little{word.swap_bytes()}else{word})];
         let mut baseline=frame(source,&args,Options::default());
+        baseline.set_strict_audit(true);
         assert_eq!(baseline.poll(4096),Poll::Complete(Some(Value::Bool(true))));
         let peak=baseline.statistics().peak_memory_bytes;
         let fuel=baseline.statistics().fuel_used;
@@ -2747,6 +2803,95 @@ fn managed_table_frame(source:&str,parameters:&[Value],options:Options)->Frame{
 #[test]
 fn managed_table_point_reply_matches_ticketed_resume_and_fuel() {
     check_table_point_reply(managed_table_frame);
+}
+
+struct TableWrites<'a> {
+    count: std::cell::Cell<u64>,
+    shared: Option<(&'a SharedBudget, u64)>,
+}
+
+impl TableWrites<'_> {
+    fn write(&self, table: u64, key: &[u8], value: &[u8]) {
+        let index = self.count.get();
+        assert_eq!(table, 47);
+        assert_eq!(key, index.to_be_bytes());
+        assert_eq!(value, key);
+        if let Some((shared, loaded)) = self.shared {
+            assert!(shared.fuel_used() > loaded, "the host write must enter with fuel charged");
+            // A sibling uses the rest of the quota while this host operation runs.
+            shared.charge(shared.fuel_available()).unwrap();
+        }
+        self.count.set(index + 1);
+    }
+}
+
+impl DirectSendHost for TableWrites<'_> {
+    fn send_inline(&self, _: &str, _: u64, _: u64, _: DirectArgs, _: &Options) -> Result<(), Fault> {
+        unreachable!()
+    }
+
+    fn table_point(&self, name: &str, args: &mut [Value], _: Option<&ValueShape>) -> Result<Option<Value>, Fault> {
+        assert_eq!(name, "std::table::put");
+        let [Value::U64(table), Value::Bytes(key), Value::Bytes(value)] = args else {
+            panic!("unexpected table write arguments");
+        };
+        self.write(*table, key.as_slice(), value.as_slice());
+        Ok(Some(Value::Ok(Box::new(Value::Bool(true)))))
+    }
+
+    fn table_put_raw(&self, ordered: bool, table: u64, key: &[u8], value: &[u8], if_absent: bool) -> Option<Result<bool, String>> {
+        assert!(!ordered && !if_absent);
+        self.write(table, key, value);
+        Some(Ok(true))
+    }
+}
+
+fn table_write_loop_with_native_jit(rows: u64, options: Options) -> Frame {
+    let source = r#"
+        async fn entry(t:u64, n:u64)->Result<u64,String> {
+            i:u64=0;
+            while i<n {
+                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?);
+                i+=1;
+            }
+            return Ok(i);
+        }
+    "#;
+    let ast = celc_parser::parse(source).unwrap();
+    let program = Arc::new(celc_async_mir::owned::lower_managed_program(&ast, "entry").unwrap());
+    let executable = Executable::prepare_with_actor_native_jit(program, true).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    Frame::with_executable(image, executable, &[Value::U64(47), Value::U64(rows)], options).unwrap()
+}
+
+#[test]
+fn table_write_loop_yields_without_replay_with_native_jit_enabled() {
+    let rows = 512;
+    let mut frame = table_write_loop_with_native_jit(rows, Options::default());
+    let host = TableWrites { count: Default::default(), shared: None };
+    assert_eq!(frame.poll_with_send(1024, Some(&host)), Poll::Yielded);
+    assert!((1..rows).contains(&host.count.get()));
+    for _ in 0..rows {
+        match frame.poll_with_send(1024, Some(&host)) {
+            Poll::Yielded => continue,
+            poll => {
+                assert_eq!(poll, Poll::Complete(Some(Value::Ok(Box::new(Value::U64(rows))))));
+                assert_eq!(host.count.get(), rows);
+                return;
+            }
+        }
+    }
+    panic!("table write loop did not complete");
+}
+
+#[test]
+fn table_write_charges_shared_fuel_before_the_host_effect_with_native_jit_enabled() {
+    let shared = Arc::new(SharedBudget::new(10_000, 0));
+    let mut frame = table_write_loop_with_native_jit(2, Options { shared: Some(shared.clone()), ..Default::default() });
+    let host = TableWrites { count: Default::default(), shared: Some((&shared, shared.fuel_used())) };
+    assert_eq!(frame.poll_with_send(1024, Some(&host)), Poll::Failed(Error::FuelExceeded));
+    assert_eq!(host.count.get(), 1);
+    assert_eq!(shared.fuel_available(), 0);
 }
 
 #[test]

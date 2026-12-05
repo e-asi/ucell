@@ -4,7 +4,10 @@ pub mod cache;
 pub mod zset;
 mod fast_hash;
 pub mod ordered_set;
+pub mod small_bytes;
 pub mod snapshots;
+pub use fast_hash::FastBuildHasher;
+pub use small_bytes::SmallBytes;
 
 thread_local! {
  static ACTIVE_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -52,7 +55,6 @@ fn assert_not_reentrant(addr: usize) {
   );
  });
 }
-use fast_hash::FastBuildHasher;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize,Ordering};
@@ -89,7 +91,138 @@ impl Drop for CapacityReservation<'_>{
  }
 }
 #[repr(align(64))]
+pub(crate) struct AlignedAtomicUsize(pub(crate) AtomicUsize);
+
+#[repr(align(64))]
 pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
+
+pub(crate) const ROW_LEASE_CHUNK: usize = 64;
+pub(crate) const BYTE_LEASE_CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NeedsReclaim;
+
+#[derive(Default, Debug)]
+pub(crate) struct ShardLease {
+    pub(crate) credit: usize,
+}
+
+#[repr(align(64))]
+pub(crate) struct ShardLive {
+    pub(crate) rows: AtomicUsize,
+    pub(crate) bytes: AtomicUsize,
+}
+
+impl ShardLive {
+    pub(crate) const fn new() -> Self {
+        Self {
+            rows: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub(crate) struct ChunkedQuota {
+    leased: AlignedAtomicUsize,
+    limit: usize,
+    default_chunk: usize,
+}
+
+impl ChunkedQuota {
+    pub(crate) fn new(limit: usize, shards: usize, default_chunk: usize) -> Self {
+        let effective_chunk = if limit == usize::MAX {
+            default_chunk
+        } else {
+            (limit / shards.saturating_mul(2).max(1)).clamp(1, default_chunk)
+        };
+        Self {
+            leased: AlignedAtomicUsize(AtomicUsize::new(0)),
+            limit,
+            default_chunk: effective_chunk,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_take(
+        &self,
+        lease: &mut ShardLease,
+        needed: usize,
+        greedy: bool,
+    ) -> Result<(), NeedsReclaim> {
+        if needed == 0 {
+            return Ok(());
+        }
+        if lease.credit >= needed {
+            lease.credit -= needed;
+            return Ok(());
+        }
+        if needed > self.limit {
+            return Err(NeedsReclaim);
+        }
+        let shortfall = needed - lease.credit;
+        let mut actual_take = 0usize;
+        let updated = self
+            .leased
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                let avail = self.limit.checked_sub(cur)?;
+                if avail < shortfall {
+                    return None;
+                }
+                let take = if !greedy || avail <= self.limit / 4 {
+                    shortfall
+                } else {
+                    avail.min(shortfall.max(self.default_chunk))
+                };
+                actual_take = take;
+                cur.checked_add(take)
+            });
+        match updated {
+            Ok(_) => {
+                lease.credit += actual_take;
+                lease.credit -= needed;
+                Ok(())
+            }
+            Err(_) => Err(NeedsReclaim),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release(&self, lease: &mut ShardLease, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        let new_credit = lease.credit.saturating_add(amount);
+        let cap = self.default_chunk.saturating_mul(2);
+        if new_credit > cap {
+            let give_back = new_credit - self.default_chunk;
+            lease.credit = self.default_chunk;
+            self.leased.0.fetch_sub(give_back, Ordering::AcqRel);
+        } else {
+            lease.credit = new_credit;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush(&self, lease: &mut ShardLease) {
+        let credit = std::mem::take(&mut lease.credit);
+        if credit > 0 {
+            self.leased.0.fetch_sub(credit, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release_global(&self, amount: usize) {
+        if amount > 0 {
+            self.leased.0.fetch_sub(amount, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.leased.0.store(0, Ordering::Release);
+    }
+}
 
 pub struct ShardedTable<K,V>{
  shards:Vec<AlignedShard<HashMap<K,V,FastBuildHasher>>>,

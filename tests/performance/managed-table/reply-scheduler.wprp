@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="UCell">
+  <Profiles>
+    <SystemCollector Id="Collector" Name="UCell T2.4 Scheduler">
+      <BufferSize Value="64"/>
+      <Buffers Value="128"/>
+    </SystemCollector>
+    <SystemProvider Id="Scheduler">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+      </Keywords>
+    </SystemProvider>
+    <Profile Id="Reply.Verbose.File" Name="Reply" Description="Local Actor reply scheduling" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="Collector">
+          <SystemProviderId Value="Scheduler"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

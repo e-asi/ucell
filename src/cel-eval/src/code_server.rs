@@ -37,7 +37,7 @@ fn strings(iter: impl Iterator<Item = String>) -> Value {
     let elements = iter.map(Value::Text).collect::<Vec<_>>();
     Value::Vector {
         capacity: elements.len(),
-        elements,
+        elements: elements.into(),
     }
 }
 pub(crate) fn attach(

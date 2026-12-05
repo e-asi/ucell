@@ -149,7 +149,7 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
             for index in 0..len { values.push(decode(child, data.add(index * stride), budget)?); }
             let p=ptr::read_unaligned(source.cast::<*const u8>());
             let capacity=ptr::read_unaligned(p.add(16).cast::<u64>()) as usize;
-            Value::Vector { elements: values, capacity }
+            Value::Vector { elements: values.into(), capacity }
         }
         ValueShape::Option(_)|ValueShape::Result(_,_)|ValueShape::Enum{..}=>{
             let tag=if shape.tag_size()==4{ptr::read_unaligned(source.cast::<u32>())}else{u32::from(*source)};

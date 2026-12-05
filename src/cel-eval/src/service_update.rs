@@ -28,7 +28,7 @@ impl Watch{
   let (ast,_)=celc_parser::parse_source(&entry.source,context,&[],&Default::default())
     .map_err(|errors|error("E_PARSE",errors.into_iter().map(|e|e.message).collect::<Vec<_>>().join("; ")))?;
   let image=Arc::new(cel_code_lifetime::CodeImage::new(entry.counter,entry.release,schema,()));
-  let mut runtime=self.runtime.clone();runtime.service_update=None;
+  let mut runtime=self.runtime.clone();
   if !entry.io{runtime.io=None;}
   if let Some(native)=&mut runtime.native{native.directory=native.directory.join(format!("release-{}-{}",entry.counter,crate::spawn::release_hex(&entry.release)));}
   let native=runtime.native.take();

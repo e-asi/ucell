@@ -95,14 +95,14 @@ primitives!(machine,moved;
    },
  VecNew{dest,capacity} => {
     let capacity=machine.sequence_index(*capacity)?;
-    machine.write(*dest,Value::Vector{elements:vec![],capacity})
+    machine.write(*dest,Value::Vector{elements:Default::default(),capacity})
    },
  VecFrom{dest,source} => {
     let elements=match machine.operand(*source,moved)?{
      Value::Array(values)|Value::Slice(values)=>values,
      _=>return Err(Fault::InvalidPlan("vec_from requires an array or slice".into())),
     };
-    let capacity=elements.len();machine.write_built(*dest,Value::Vector{elements,capacity})
+    let capacity=elements.len();machine.write_built(*dest,Value::Vector{elements:elements.into(),capacity})
    },
  Clone{dest,source} => {
     let value=machine.operand(*source,moved)?;machine.write_built(*dest,value)
@@ -165,13 +165,13 @@ primitives!(machine,moved;
    },
  VecClear{dest,source} => {
     let (_,capacity)=machine.vector(*source,moved)?;
-    machine.write(*dest,Value::Vector{elements:vec![],capacity})
+    machine.write(*dest,Value::Vector{elements:Default::default(),capacity})
    },
  VecExtend{dest,source,other} => {
     let (mut elements,capacity)=machine.vector(*source,moved)?;
-    let added=match machine.read(*other)?{
+    let added: Vec<Value>=match machine.read(*other)?{
      Value::Array(values)|Value::Slice(values)=>values,
-     Value::Vector{elements,..}=>elements,
+     Value::Vector{elements,..}=>elements.into_vec(),
      _=>return Err(Fault::InvalidPlan("Vec extension requires a sequence".into())),
     };
     let needed=elements.len().checked_add(added.len())
@@ -232,8 +232,9 @@ primitives!(machine,moved;
       .ok_or_else(||Fault::InvalidValue("map generator index out of bounds".into()))?;
      return machine.write(*dest,Value::Record(vec![key,value]));
     }
-    let values=match machine.read_ref(*source)?{
-     Value::Array(v)|Value::Slice(v)=>v,Value::Vector{elements,..}=>elements,
+    let values: &[Value]=match machine.read_ref(*source)?{
+     Value::Array(v)|Value::Slice(v)=>v.as_slice(),
+     Value::Vector{elements,..}=>elements.as_slice(),
      _=>return Err(Fault::InvalidPlan("index requires an array or slice".into())),
     };
     let value=values.get(index).cloned().ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
@@ -242,17 +243,23 @@ primitives!(machine,moved;
  WithIndex{dest,source,index,value} => {
     let index=machine.sequence_index(*index)?;
     let element=machine.read(*value)?;
-    let (mut values,capacity)=match machine.operand(*source,moved)?{
-     Value::Array(v)|Value::Slice(v)=>(v,None),
-     Value::Vector{elements,capacity}=>(elements,Some(capacity)),
+    let value=match machine.operand(*source,moved)?{
+     Value::Array(mut v)=>{
+      let target=v.get_mut(index).ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
+      *target=element;
+      Value::Array(v)
+     }
+     Value::Slice(mut v)=>{
+      let target=v.get_mut(index).ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
+      *target=element;
+      Value::Slice(v)
+     }
+     Value::Vector{mut elements,capacity}=>{
+      let target=elements.get_mut(index).ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
+      *target=element;
+      Value::Vector{elements,capacity}
+     }
      _=>return Err(Fault::InvalidPlan("index update requires an array or slice".into())),
-    };
-    let target=values.get_mut(index).ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
-    *target=element;
-    let value=match capacity{
-     Some(capacity)=>Value::Vector{elements:values,capacity},
-     None if matches!(machine.kind(*source)?,ValueShape::Array(_, _))=>Value::Array(values),
-     None=>Value::Slice(values),
     };
     machine.write_built(*dest,value)
    },
@@ -267,7 +274,7 @@ primitives!(machine,moved;
       .ok_or_else(||Fault::InvalidValue("Binary range out of bounds".into()))?.to_vec().into()),
      Value::Vector{elements,..}=>{
       let elements=elements.get(start..end).ok_or_else(||Fault::InvalidValue("Vec range out of bounds".into()))?.to_vec();
-      let capacity=elements.len();Value::Vector{elements,capacity}
+      let capacity=elements.len();Value::Vector{elements:elements.into(),capacity}
      },
      _=>return Err(Fault::InvalidPlan("slice requires a sequence".into())),
     };

@@ -358,6 +358,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::mutex::try_lock(handle: u64) -> Result<bool, String>` | 当前回合尝试立即取锁，有竞争返回 Ok(false)。 |
 | `std::mutex::lock_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在指定毫秒数内按队列取得互斥锁，超时返回 Ok(false)，0 表示尝试一次。 |
 | `std::mutex::unlock(handle: u64) -> Result<bool, String>` | 持有回合释放互斥锁，唤醒队首等待者。 |
+| `std::mutex::holder(handle: u64) -> Result<Option<u64>, String>` | 查询当前持有互斥锁的域内 Actor ID，空闲时返回 None。 |
 | `std::mutex::close(handle: u64) -> Result<bool, String>` | 创建 Actor 关闭互斥锁，排队中的回合收到错误。 |
 
 锁的持有期、取消和回收规则见 [std_mutex](../api/std_mutex.md)。
@@ -437,6 +438,9 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::binary::split(subject: Binary, pattern: Binary, global: bool) -> Vec<Binary>` | 按字节模式切分一次或全部。 |
 | `std::binary::replace(subject: Binary, pattern: Binary, replacement: Binary, global: bool) -> Result<Binary, String>` | 替换首个或全部匹配的字节模式。 |
 | `std::binary::copy(subject: Binary, count: u64) -> Result<Binary, String>` | 重复拼接二进制数据指定次数。 |
+| `std::binary::pack_i64(value: i64, little: bool) -> Binary` | 将有符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::pack_u64(value: u64, little: bool) -> Binary` | 将无符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::unpack_u64(data: Binary, little: bool) -> u64` | 将 8 字节 Binary 按大端或小端解码为无符号 64 位整数。 |
 | `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/32/64 位大端或小端读取有符号整数。 |
 | `std::binary::encode_float(value: f64, bits: u64, little: bool) -> Binary` | 将浮点数按 32/64 位大端或小端 IEEE-754 编码为字节串。 |
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
@@ -569,3 +573,30 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::cache_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `remove`。 |
 | `std::cache_table::evict_expired(table: u64, budget: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `evict_expired`。 |
 | `std::cache_table::stats(table: u64) -> Result<{u64, u64, u64, u64}, String>` | `cache_table` 共享表原语 `stats`。 |
+
+## 进程字典、时钟、批帧 TCP、观察器与代码服务扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::process_dict::get(key: Binary) -> Result<Option<Binary>, String>` | 读取当前 Actor 进程字典中的指定键。 |
+| `std::process_dict::put(key: Binary, value: Binary) -> Result<Option<Binary>, String>` | 写入或替换进程字典键值并返回原值。 |
+| `std::process_dict::erase(key: Binary) -> Result<Option<Binary>, String>` | 删除进程字典中的指定键并返回原值。 |
+| `std::process_dict::entries() -> Result<Vec<{Binary, Binary}>, String>` | 返回当前 Actor 进程字典的键值快照列表。 |
+| `std::process_dict::erase_all() -> Result<Vec<{Binary, Binary}>, String>` | 清空当前 Actor 进程字典并返回清空前的全部条目。 |
+| `std::process_dict::size() -> Result<u64, String>` | 返回当前 Actor 进程字典的条目数。 |
+| `std::time::monotonic_ns() -> u64` | 返回当前运行域单调时钟纳秒数。 |
+| `std::net::tcp_read_frames(socket: u64, max_bytes: u64, max_messages: u64) -> Result<Option<Vec<Binary>>, String>` | 从 TCP 套接字批量读取 4 字节定长帧。 |
+| `std::net::tcp_read_frames_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64) -> Result<Option<Vec<Binary>>, String>` | 带超时的 TCP 批量定长帧读取。 |
+| `std::net::tcp_write_frames(socket: u64, messages: Vec<Binary>) -> Result<u64, String>` | 向 TCP 套接字批量写入 4 字节定长帧。 |
+| `std::net::tcp_write_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64) -> Result<u64, String>` | 带超时的 TCP 批量定长帧写入。 |
+| `std::observer::listen(port: u64) -> Result<String, String>` | 在本地端口启动运行域观察器监听并返回监听地址。 |
+| `std::code::add_patha(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径头部。 |
+| `std::code::add_pathz(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径尾部。 |
+| `std::code::del_path(directory: String) -> Result<bool, String>` | 从模块搜索路径中移除指定目录。 |
+| `std::code::get_path() -> Result<Vec<String>, String>` | 返回当前模块搜索路径列表。 |
+| `std::code::which(module: String) -> Result<String, String>` | 查找模块对应的源文件路径。 |
+| `std::code::is_loaded(module: String) -> Result<bool, String>` | 查询模块是否已加载到代码服务器。 |
+| `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
+| `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
+| `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
+| `std::code::apply(module: String, function: String, arguments: Vec<String>) -> Result<String, String>` | 通过代码服务器动态调用已加载模块中的导出函数。 |

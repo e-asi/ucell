@@ -29,13 +29,13 @@ fn read_u32(bytes: &[u8]) -> u64 {
 
 /// Per-table randomly seeded `BuildHasher`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FastBuildHasher {
+pub struct FastBuildHasher {
     seed0: u64,
     seed1: u64,
 }
 
 impl FastBuildHasher {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let r0 = RandomState::new();
         let r1 = RandomState::new();
         let seed0 = r0.hash_one(K0) ^ K0;
@@ -73,7 +73,7 @@ impl BuildHasher for FastBuildHasher {
     }
 }
 
-pub(crate) struct FastHasher {
+pub struct FastHasher {
     state: u64,
     seed1: u64,
 }

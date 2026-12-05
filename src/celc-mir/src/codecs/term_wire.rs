@@ -309,7 +309,7 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
     tree.finish()?;
     Ok(Value::Vector {
         capacity: tokens.len(),
-        elements: tokens,
+        elements: tokens.into(),
     })
 }
 

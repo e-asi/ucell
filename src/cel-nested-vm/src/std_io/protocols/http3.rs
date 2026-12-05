@@ -444,7 +444,7 @@ mod tests {
 
     fn fields() -> Value {
         Value::Vector {
-            elements: vec![],
+            elements: Default::default(),
             capacity: 0,
         }
     }

@@ -1,0 +1,63 @@
+{
+  "workload": "Descending insertion deadlines in a single L1 bucket. Cancels traverse the inserted handles in reverse.",
+  "operation": "cancel",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "flags": [
+    "--edition=2021",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "codegen-units=1",
+    "-C",
+    "lto=thin"
+  ],
+  "driver_sha256": "AB0810448381A9A2EC6ED0B2241230E38ED0C7D9880F512C8D754A5986251D76",
+  "binaries": {
+    "after": {
+      "source_sha256": "37B32718857D5D669DD179C004D0F105A78E301EABF3D41F3DC258B97DAF5390",
+      "exe_sha256": "3040B14E1FD095ADAE18EEE756606C52DC210C2BCA8E47883845BCFE6F357928"
+    }
+  },
+  "samples": [
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "requests": 2000,
+      "wall_ns": 12700,
+      "ns_per_request": 6.35,
+      "verified": true,
+      "variant": "after",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "requests": 2000,
+      "wall_ns": 15600,
+      "ns_per_request": 7.8,
+      "verified": true,
+      "variant": "after",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "requests": 2000,
+      "wall_ns": 14400,
+      "ns_per_request": 7.2,
+      "verified": true,
+      "variant": "after",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "requests": 2000,
+      "wall_ns": 14200,
+      "ns_per_request": 7.1,
+      "verified": true,
+      "variant": "after",
+      "trial": 4
+    }
+  ]
+}

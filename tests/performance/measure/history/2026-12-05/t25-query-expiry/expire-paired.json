@@ -1,0 +1,116 @@
+{
+  "workload": "Descending insertion deadlines in one L1 bucket. Cancels traverse handles in reverse. Expiry advances simulated time and delivers one timer per call.",
+  "operation": "expire",
+  "reuse_slots": false,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "flags": [
+    "--edition=2021",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "codegen-units=1",
+    "-C",
+    "lto=thin"
+  ],
+  "driver_sha256": "A64627F108E9EB8F918DE3C02742C8883E008024E06A6547CA0665C348B07ED8",
+  "binaries": {
+    "before": {
+      "source_sha256": "F9CDF7B589619ECA46794CC5AB8E365ACE5765B5694732F43DB3AEC23887F8DE",
+      "exe_sha256": "A28D6DF15C8B24570CB2128E3B9CF0308E46F95E57463F09263553E05043C23E"
+    },
+    "after": {
+      "source_sha256": "8697772D733D5DC7B19C8F2A93388A2B96D2FFA5709DF590B2E19470A39575C3",
+      "exe_sha256": "BC7884011A645D2AE9339B09E472A5E675DD0201FA9F56A6039DFA40C978DDE6"
+    }
+  },
+  "samples": [
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 179300,
+      "ns_per_request": 89.65,
+      "verified": true,
+      "variant": "before",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 66500,
+      "ns_per_request": 33.25,
+      "verified": true,
+      "variant": "after",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 37800,
+      "ns_per_request": 18.9,
+      "verified": true,
+      "variant": "after",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 173900,
+      "ns_per_request": 86.95,
+      "verified": true,
+      "variant": "before",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 119200,
+      "ns_per_request": 59.6,
+      "verified": true,
+      "variant": "before",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 54800,
+      "ns_per_request": 27.4,
+      "verified": true,
+      "variant": "after",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 37300,
+      "ns_per_request": 18.65,
+      "verified": true,
+      "variant": "after",
+      "trial": 4
+    },
+    {
+      "cpu": 16,
+      "operation": "expire",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 120200,
+      "ns_per_request": 60.1,
+      "verified": true,
+      "variant": "before",
+      "trial": 4
+    }
+  ]
+}

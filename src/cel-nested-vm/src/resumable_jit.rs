@@ -22,8 +22,9 @@ pub(crate) trait Host {
         self.before(op, reduction)
     }
     fn after(&mut self) -> Result<(), Fault>;
-    fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>) -> Result<(), Fault> {
-        self.machine().begin_call(name, args, dest)
+    fn call(&mut self, name: &str, args: &[Reg], dest: Option<Reg>, _budget: u32) -> Result<Option<u32>, Fault> {
+        self.machine().begin_call(name, args, dest)?;
+        Ok(None)
     }
     fn direct_send(&mut self, _name: &str, _args: &[Reg]) -> Result<(), Fault> {
         Err(Fault::InvalidValue("local Actor driver is not attached".into()))
@@ -255,7 +256,17 @@ fn entry_site(
         })),
     })
 }
-fn runtime_op(op: &Op, primitive: Primitive) -> Site {
+fn runtime_op(op: &Op, primitive: Primitive, managed: bool) -> Site {
+    // Managed preflight reserves four times the operand bytes. These
+    // primitives leave call depth unchanged and the combined size of their
+    // destination values fits within that reservation.
+    let preflight_covers_outputs = managed && match op {
+        Op::Clone { .. } | Op::VecClone { .. } | Op::Field { .. }
+        | Op::Extract { .. } | Op::Len { .. } | Op::Capacity { .. }
+        | Op::VecPop { .. } => true,
+        Op::Record { fields, .. } => !fields.is_empty(),
+        _ => false,
+    };
     Site {
         budget: None,
         reduction: None,
@@ -264,7 +275,9 @@ fn runtime_op(op: &Op, primitive: Primitive) -> Site {
             let m = exec.host.machine();
             primitive(m)?;
             m.cursor.next_op += 1;
-            exec.host.after()?;
+            if !preflight_covers_outputs {
+                exec.host.after()?;
+            }
             Ok(0)
         })),
     }
@@ -284,7 +297,7 @@ fn binary_word_site(op: &Op) -> Option<Site> {
         let value = celc_mir::codecs::execute_builtin(builtin, &[m.read_ref(source)?, m.read_ref(order)?])
             .map_err(Fault::InvalidValue)?;
         m.write(dest, value)
-    })))
+    }), false))
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let direct: Option<(DirectEntry, Reg)> = if dest.is_none() && celc_async_mir::owned::is_direct_send(name) {
@@ -316,8 +329,12 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         reduction: None,
         operation: Some(op.clone()),
         action: SiteAction::General(Box::new(move |exec| {
-            exec.host.call(&name_owned, &args_owned, dest)?;
-            Ok(SWITCHED)
+            if let Some(spent) = exec.host.call(&name_owned, &args_owned, dest, exec.budget)? {
+                exec.budget = exec.budget.saturating_sub(spent);
+                Ok(0)
+            } else {
+                Ok(SWITCHED)
+            }
         })),
     }
 }
@@ -544,24 +561,10 @@ impl Body {
                 }
                 let (site, flow) = match op {
                     Op::Call { dest, name, args } => {
-                        let flow = if celc_async_mir::owned::is_direct_request(name)
-                            || celc_async_mir::owned::is_direct_receive(name)
-                            || celc_async_mir::owned::table_point_callee(name).is_some()
-                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
-                        {
-                            Flow::Next(sites.len() + 1)
-                        } else {
-                            Flow::Stop
-                        };
-                        (call_site(op, name, args, Some(*dest)), flow)
+                        (call_site(op, name, args, Some(*dest)), Flow::Next(sites.len() + 1))
                     }
                     Op::CallUnit { name, args } => {
-                        let flow = if celc_async_mir::owned::is_direct_send(name) {
-                            Flow::Next(sites.len() + 1)
-                        } else {
-                            Flow::Stop
-                        };
-                        (call_site(op, name, args, None), flow)
+                        (call_site(op, name, args, None), Flow::Next(sites.len() + 1))
                     }
                     _ => {
                         let moved = plan.is_some_and(|plan| {
@@ -588,7 +591,7 @@ impl Body {
                                 }
                             }
                         }
-                        (runtime_op(op, primitive), Flow::Next(sites.len() + 1))
+                        (runtime_op(op, primitive, actor), Flow::Next(sites.len() + 1))
                     }
                 };
                 sites.push(site);

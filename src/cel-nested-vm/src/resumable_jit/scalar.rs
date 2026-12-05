@@ -474,7 +474,24 @@ fn validate_views_mask(cache: &mut ViewCache, fields: &[Box<[(usize, Payload)]>]
                 | Value::Map(_),
             ) => true,
             (ViewKind::Binary, Value::Bytes(_)) => true,
-            (ViewKind::ScalarSeq(elem), Value::Array(v) | Value::Slice(v) | Value::Vector { elements: v, .. }) => {
+            (ViewKind::ScalarSeq(elem), Value::Vector { elements: v, .. }) => {
+                if cache.proof(spec.reg) == Some(*elem) {
+                    true
+                } else {
+                    #[cfg(test)]
+                    {
+                        test_counters::SEQ_SCANS.set(test_counters::SEQ_SCANS.get() + 1);
+                        test_counters::SEQ_ELEM_CHECKS.set(test_counters::SEQ_ELEM_CHECKS.get() + v.len() as u64);
+                    }
+                    let valid = v.iter().all(|item| elem.matches_value(item).is_some());
+                    if valid {
+                        if cache.sequence_proofs.is_empty() { cache.sequence_proofs.resize(values.len(), None); }
+                        cache.restore_proof(spec.reg, Some(*elem));
+                    }
+                    valid
+                }
+            }
+            (ViewKind::ScalarSeq(elem), Value::Array(v) | Value::Slice(v)) => {
                 if cache.proof(spec.reg) == Some(*elem) {
                     true
                 } else {
@@ -548,7 +565,10 @@ fn read_view(spec: &ViewSpec, values: &mut [Option<Value>]) -> ReadView {
     if let Some(len) = word { return ReadView::buffer(std::ptr::null(), len); }
     match value {
         Value::Bytes(bytes) => ReadView::buffer(bytes.as_ptr(), bytes.len() as u64),
-        Value::Array(v) | Value::Slice(v) | Value::Vector { elements: v, .. } => {
+        Value::Array(v) | Value::Slice(v) => {
+            ReadView::buffer(v.as_ptr().cast(), v.len() as u64)
+        }
+        Value::Vector { elements: v, .. } => {
             ReadView::buffer(v.as_ptr().cast(), v.len() as u64)
         }
         Value::Record(vals) => ReadView::buffer(vals.as_ptr().cast(), vals.len() as u64),

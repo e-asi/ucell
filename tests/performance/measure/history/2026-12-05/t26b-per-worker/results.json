@@ -1,0 +1,10 @@
+﻿{
+  "throughput_mops_per_sec": [
+    {"threads":1,"global_mops":4.88,"sharded_mops":4.46,"speedup":0.91},
+    {"threads":2,"global_mops":4.85,"sharded_mops":8.39,"speedup":1.73},
+    {"threads":4,"global_mops":6.12,"sharded_mops":14.88,"speedup":2.43},
+    {"threads":8,"global_mops":6.90,"sharded_mops":23.37,"speedup":3.39}
+  ],
+  "cross_core_cancel_ns": {"global_p50":0,"global_p99":100,"sharded_p50":0,"sharded_p99":100},
+  "expiry_2ms_us": {"samples":500,"global_p50":499.9,"global_p99":535.0,"global_max":554.7,"sharded_p50":501.8,"sharded_p99":539.6,"sharded_max":595.6}
+}

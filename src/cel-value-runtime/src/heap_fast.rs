@@ -503,7 +503,7 @@ mod tests {
                 Box::new(ValueShape::HeapText),
             )));
             let value = Value::Some(Box::new(Value::Ok(Box::new(Value::Vector {
-                elements: vec![Value::Text("live".into())],
+                elements: vec![Value::Text("live".into())].into(),
                 capacity: 1,
             }))));
             let input = native::Buffer::encode(wrapped.clone(), &value).unwrap();

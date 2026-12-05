@@ -117,7 +117,11 @@ pub enum Poll{Idle,Yielded,Awaiting(AwaitTicket),Finished{handler_id:u32,committ
 #[derive(Debug)]
 pub struct Rejected{pub fault:Fault,pub arguments:Vec<Value>}
 #[derive(Clone,Debug,Default)]
-pub struct CallReport{pub stats:crate::eval::Stats,pub output:Vec<u8>}
+pub struct CallReport{
+ pub stats:crate::eval::Stats,pub output:Vec<u8>,
+ #[cfg(feature="actor-profile")]
+ pub timing:Option<Box<crate::perf::request::Timing>>,
+}
 /// Zero-allocation structural type validation for local Actor message values.
 /// Replaces full wire encoding on local enqueue/reply paths when no `Owned<T>`
 /// boundary carrier freezing is required.
@@ -178,7 +182,11 @@ impl Queued {
   self.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))
  }
 }
-struct Active{call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Option<Arc<Mutex<CallReport>>>,turn:Option<crate::service_events::Turn>,log_offset:usize,_reservation:Option<MailboxReservation>}
+struct Active{
+ call:VmActorCall,frame:owned_async::Frame,revision:u64,original:Option<Arc<WireValue>>,failure:Option<Fault>,report:Option<Arc<Mutex<CallReport>>>,turn:Option<crate::service_events::Turn>,log_offset:usize,_reservation:Option<MailboxReservation>,
+ #[cfg(feature="actor-profile")]
+ timing:Option<Box<crate::perf::request::Timing>>,
+}
 /// Stack-lived reusable single-segment Frame for draining fire-and-forget
 /// direct messages without per-message Frame/Machine/Active allocations.
 pub(crate) struct FastBurst{
@@ -221,7 +229,7 @@ pub struct Actor{
  events:Option<(u64,Arc<crate::service_events::Journal>)>,
  // Direct turns record statistics locally until the host reads the report.
  output_report:Option<crate::local_actor::Handle>,
- unreported_stats:Option<crate::eval::Stats>,
+ unreported_stats:Option<Box<crate::eval::Stats>>,
  plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
  queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
  options:Arc<owned_async::Options>,
@@ -351,7 +359,7 @@ impl Actor{
  }
  pub(crate) fn flush_unreported_stats(&mut self){
   if let (Some(report),Some(stats))=(&self.output_report,self.unreported_stats.take()){
-   report.collect_stats(stats);
+   report.collect_stats(*stats);
   }
  }
  fn event_turn(&self,frame:&owned_async::Frame,handler:u32)->Option<crate::service_events::Turn>{
@@ -515,11 +523,18 @@ impl Actor{
   };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
+  let call=VmActorCall::new(handler,arguments,sender);
+  #[cfg(windows)]
+  let call={let mut call=call;call.reply.note_caller_cpu();call};
   Ok((Invocation{receiver,report:Arc::clone(&report)},Queued{
-   call:VmActorCall::new(handler,arguments,sender),direct_args:None,bytes,options,report:Some(report),reservation
+   call,direct_args:None,bytes,options,report:Some(report),reservation
   }))
  }
  pub(crate) fn queue_reported(&mut self,queued:Queued){
+  #[cfg(feature="actor-profile")]
+  if let Some(timing)=crate::perf::request::enqueued(){
+   if let Some(report)=&queued.report{crate::lock(report).timing=Some(timing);}
+  }
   self.queued_bytes+=queued.bytes;
   self.queue.push_back(queued);
  }
@@ -747,7 +762,9 @@ impl Actor{
     let rev=self.hot_state.as_ref().unwrap().revision;
     self.current=Some(Box::new(Active{
      call:VmActorCall::fire_and_forget(handler_id,Vec::new()),
-     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None
+     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None,
+     #[cfg(feature="actor-profile")]
+     timing:None,
     }));
     Ok(Poll::Yielded)
    }
@@ -757,7 +774,9 @@ impl Actor{
     let rev=self.hot_state.as_ref().unwrap().revision;
     self.current=Some(Box::new(Active{
      call:VmActorCall::fire_and_forget(handler_id,Vec::new()),
-     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None
+     frame:b.frame,revision:rev,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:None,
+     #[cfg(feature="actor-profile")]
+     timing:None,
     }));
     Ok(Poll::Awaiting(ticket))
    }
@@ -803,19 +822,21 @@ impl Actor{
    Ok((frame,revision,original))
   })();
   match result{
-   Ok((mut frame,revision,original))=>{let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original,failure:None,report,turn,log_offset:0,_reservation:None})}
+   Ok((mut frame,revision,original))=>{let turn=self.event_turn(&frame,call.handler_id);if turn.is_some(){frame.trace_terminal();}Ok(Active{call,frame,revision,original,failure:None,report,turn,log_offset:0,_reservation:None,#[cfg(feature="actor-profile")] timing:None})}
    Err(fault)=>{call.arguments.truncate(arguments);Err((call,fault))},
   }
  }
  fn finish(&mut self,result:Result<Option<Value>,Fault>)->Poll{
   let mut active=self.current.take().expect("active async turn");
+  #[cfg(feature="actor-profile")]
+  if let Some(timing)=&mut active.timing{timing.handler_done=Some(std::time::Instant::now());}
   if let Some((id,j))=&self.events{j.trace.record(*id,if result.is_ok(){"complete"}else{"failure"},Some(active.call.handler_id));}
   if let Some(buffers)=active.frame.take_spare_buffers(){
    if let Some(previous)=self.spare_buffers.replace(Box::new(buffers)){(*previous).recycle();}
   }
   self.flush_logs(&mut active);let execution_failed=result.is_err();
   self.last_stats=active.frame.statistics();
-  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output(),..CallReport::default()};}
   else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   let handler=active.call.handler_id;
   if active.call.reply.is_discard()&&self.hot_state_eligible(){
@@ -871,7 +892,21 @@ impl Actor{
   });
   if let Err(error)=&result{self.publish_failure(&active,error,if execution_failed{"execute"}else{"commit"});}
   self.last_failure=result.as_ref().err().cloned().map(Box::new);
-  let committed=result.is_ok();let _=active.call.reply.send(result);
+  let committed=result.is_ok();
+  #[cfg(all(feature="actor-profile",windows))]
+  let mut send_timing=None;
+  #[cfg(feature="actor-profile")]
+  if let (Some(mut timing),Some(report))=(active.timing.take(),&active.report){
+   timing.reply_ready=Some(std::time::Instant::now());
+   #[cfg(windows)]
+   {send_timing=timing.send.clone();}
+   crate::lock(report).timing=Some(timing);
+  }
+  #[cfg(all(feature="actor-profile",windows))]
+  if let Some(timing)=&send_timing{timing.start();}
+  let _=active.call.reply.send(result);
+  #[cfg(all(feature="actor-profile",windows))]
+  if let Some(timing)=&send_timing{timing.end();}
   Poll::Finished{handler_id:handler,committed,has_waiter}
  }
  pub fn poll(&mut self,budget:u32)->Poll{
@@ -885,6 +920,15 @@ impl Actor{
   self.apply_pending_upgrade();
   if self.current.is_none(){
    let Some(mut queued)=self.queue.pop_front() else{return Poll::Idle;};
+   #[cfg(feature="actor-profile")]
+   let timing={
+    let mut timing=queued.report.as_ref().and_then(|report|crate::lock(report).timing.take());
+    if let Some(timing)=&mut timing{
+     timing.dequeued=Some(std::time::Instant::now());
+     timing.dequeued_on_caller=timing.caller==std::thread::current().id();
+    }
+    timing
+   };
    self.queued_bytes-=queued.bytes;
    self.last_stats=Default::default();
    self.remember_options(&queued.options);
@@ -908,7 +952,12 @@ impl Actor{
    if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(queued.call.handler_id));}
    if let Some(args)=queued.direct_args.take(){queued.call.arguments=args.into_vec();}
    match self.start(queued.call,queued.options,queued.report){
-    Ok(mut active)=>{active._reservation=reservation;self.current=Some(Box::new(active));},
+    Ok(mut active)=>{
+     active._reservation=reservation;
+     #[cfg(feature="actor-profile")]
+     {active.timing=timing;}
+     self.current=Some(Box::new(active));
+    },
     Err((call,fault))=>{
      self.last_failure=Some(Box::new(fault.clone()));let handler=call.handler_id;
      if let Some((id,journal))=&self.events{if journal.enabled(){
@@ -923,7 +972,13 @@ impl Actor{
   }
   let active=self.current.as_mut().unwrap();
   if let Some(fault)=active.failure.take(){return self.finish(Err(fault));}
-  let step={let _profile=crate::perf::Span::new(crate::perf::Stage::Run);active.frame.poll_with_send(budget,send_host)};
+  let step={
+   let _profile=crate::perf::Span::new(crate::perf::Stage::Run);
+   #[cfg(feature="actor-profile")]
+   {crate::perf::request::poll(active.timing.as_deref_mut(),||active.frame.poll_with_send(budget,send_host))}
+   #[cfg(not(feature="actor-profile"))]
+   {active.frame.poll_with_send(budget,send_host)}
+  };
   // The frame has yielded or parked, so this copies new bytes without
   // holding a scheduler thread in stderr I/O or waiting for turn completion.
   if self.current.as_ref().is_some_and(|active|active.turn.is_some()){let mut active=self.current.take().unwrap();self.flush_logs(&mut active);self.current=Some(active);}
@@ -950,7 +1005,7 @@ impl Actor{
   let Some(mut active)=self.current.take() else{return false;};
   self.flush_logs(&mut active);self.publish_failure(&active,&fault,"retire");
   self.last_stats=active.frame.statistics();
-  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output(),..CallReport::default()};}
   else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   self.last_failure=Some(Box::new(fault.clone()));active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }
@@ -1094,6 +1149,8 @@ impl Actor{
    self.current=Some(Box::new(Active{
     call:VmActorCall::local_callback(handler_id,Vec::new(),on_done),
     frame,revision,original:None,failure:None,report:None,turn:None,log_offset:0,_reservation:reservation,
+    #[cfg(feature="actor-profile")]
+    timing:None,
    }));
   }
  pub fn shutdown(&mut self){

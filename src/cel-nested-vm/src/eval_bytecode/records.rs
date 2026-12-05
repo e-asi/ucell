@@ -158,7 +158,7 @@ impl Stored {
                     elements.extend(chunk.iter().map(|&row| layout.unpack(row)));
                 }
                 Ok(Value::Vector {
-                    elements,
+                    elements: elements.into(),
                     capacity: buffer.capacity,
                 })
             }

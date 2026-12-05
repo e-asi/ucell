@@ -52,7 +52,7 @@ pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
 }
 fn message(mut elements:Vec<Value>,fields:&HeaderMap)->Value{
     for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec().into()));elements.push(Value::Bytes(value.as_bytes().to_vec().into()));}
-    Value::Vector{capacity:elements.len(),elements}
+    Value::Vector{capacity:elements.len(),elements:elements.into()}
 }
 pub(super) fn response(status:StatusCode,fields:&HeaderMap,body:Vec<u8>)->Value{
     message(vec![Value::Bytes(status.as_str().as_bytes().to_vec().into()),Value::Bytes(body.into())],fields)

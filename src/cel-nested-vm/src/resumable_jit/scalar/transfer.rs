@@ -58,7 +58,11 @@ impl Change {
             (Self::Byte(b), Value::Bytes(bytes)) => bytes.push(b),
             (
                 Self::Replace(i, _),
-                Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements),
+                Value::Vector { elements, .. },
+            ) => elements.make_mut()[i] = value.unwrap(),
+            (
+                Self::Replace(i, _),
+                Value::Array(elements) | Value::Slice(elements),
             ) => elements[i] = value.unwrap(),
             _ => unreachable!("checked collection transfer"),
         }
@@ -75,12 +79,12 @@ impl Transfer {
         match (&self.action, container) {
             (Action::Phi { .. }, _) => Some(Change::Move),
             (Action::Push(r) | Action::PushRecord(r, _), Value::Vector { elements, capacity })
-                if elements.len() < *capacity && elements.len() < elements.capacity() =>
+                if elements.is_unique() && elements.len() < *capacity && elements.len() < elements.capacity() =>
             {
                 Some(Change::Push(*r))
             }
             (Action::Insert { index, value }, Value::Vector { elements, capacity })
-                if elements.len() < *capacity && elements.len() < elements.capacity() =>
+                if elements.is_unique() && elements.len() < *capacity && elements.len() < elements.capacity() =>
             {
                 let i = number(*index)?;
                 (i <= elements.len()).then_some(Change::Insert(i, *value))
@@ -93,7 +97,17 @@ impl Transfer {
             }
             (
                 Action::Replace { index, value, .. },
-                Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements),
+                Value::Vector { elements, .. },
+            ) if elements.is_unique() => {
+                let i = number(*index)?;
+                if i >= elements.len() {
+                    return None;
+                }
+                Some(Change::Replace(i, *value))
+            }
+            (
+                Action::Replace { index, value, .. },
+                Value::Array(elements) | Value::Slice(elements),
             ) => {
                 let i = number(*index)?;
                 if i >= elements.len() {
@@ -308,6 +322,7 @@ extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining:
         let cost = 1 + bytes as u64 / 64;
         if cost > remaining || bytes > w.live_bytes { return u64::MAX; }
         let Some(Value::Vector { elements, .. }) = &mut regs[site.source.0] else { return u64::MAX };
+        if !elements.is_unique() { return u64::MAX; }
         let non_empty = !elements.is_empty();
         if let Some(last) = elements.last() {
             if !crate::is_scalar_value(last) { return u64::MAX; }
@@ -475,10 +490,10 @@ pub(super) fn live_reads(f: &Function, writes: &[u128]) -> Vec<bool> {
 /// A changing sequence cannot retain a whole-buffer type proof across writes.
 /// Check just the indexed value before loading its scalar payload.
 extern "C" fn element<const TYPE: u8>(slot: &Option<Value>, index: u64) -> *const Value {
-    let Some(Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements)) =
-        slot
-    else {
-        return std::ptr::null();
+    let elements: &[Value] = match slot {
+        Some(Value::Vector { elements, .. }) => elements.as_slice(),
+        Some(Value::Array(elements) | Value::Slice(elements)) => elements.as_slice(),
+        _ => return std::ptr::null(),
     };
     let Some(value) = usize::try_from(index).ok().and_then(|i| elements.get(i)) else {
         return std::ptr::null();

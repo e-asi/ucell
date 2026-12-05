@@ -55,7 +55,7 @@ Cel 的执行预算可通过 `-Fuel` 指定，配对脚本默认使用 `40000000
 
 每行 NDJSON 对应一个结构的一个阶段。`wall_ns` 为该阶段各样本耗时之和，`ns_per_item` 和 `items_per_second` 按该阶段处理的元素数量计算。未定义的操作不产生记录。Erlang 特有的 `persistent_term`、`gb_trees` 和外部 NIF 容器保留原始基准入口。
 
-Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。这里的阶段计时经由托管 Host，工作负载使用启用资源计量的可恢复帧。[四语言报告](../four-language/report.html) 中标注 `jit_metered=no` 的数据来自未计量的同步内核。
+Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。阶段时钟经由托管 Host，执行路径以当次二进制报告的字段为准。一条记录里的 `metered=true` 不能证明热循环实际发生过让出和恢复。[四语言报告](../four-language/report.html) 中标注 `jit_metered=no` 的数据来自未计量的同步内核。
 
 向量和 Map 的热循环放在独立函数内，由外层围绕整个阶段取时钟。扫描共享表和枚举进程字典时，拿到记录后也由独立函数遍历解码。这样能让编译器对容器循环使用专用路径，同时保持原有的 API 访问次数和校验。
 
@@ -65,3 +65,21 @@ Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。这里的阶段计�
 ./tests/performance/measure/run-paired.ps1 -PerOperation -WithRust -Repetitions 24 -Size 64 -Trials 6 -Output target/measure-crud.ndjson
 ./tests/performance/measure/run-paired.ps1 -PerOperation -Cases list,map,process_dict -Repetitions 10 -Size 32
 ```
+
+### 登记可复核的 CRUD 基线（T0.6）
+
+用 PowerShell 7.4 或更高版本运行。以下命令关闭小函数内联，登记 vector 和 map 的同版本对照。省略 `-Cases` 可选取全部 11 类。
+
+```powershell
+$env:CEL_MIR_INLINE = '0'
+$env:CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT = '0'
+./tests/performance/measure/register-baseline.ps1 -Directory target/t06-control -Cases vector,map -Fuel 800000000
+```
+
+每次使用一个新目录。脚本通过 Cargo 的构建消息定位本次 release 产物，登记提交、相对提交有变动的构建及负载输入的 SHA-256、二进制 SHA-256、工具链、CPU、亲和性和 OTP 调度器数。默认对 64、256、1024 项各跑 6 个独立 trial，每个运行时每轮先预热 4 次，再采 24 个批次。工作负载自带结果断言。
+
+托管 Actor 默认走可恢复帧。只有显式设置 `CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT=1` 才会尝试实验性的整段原生执行和辅助函数直调。该路径在 Actor 循环的计量回归中未通过，仅供专项验证；普通同步函数的原生 JIT 不受这个开关影响。
+
+在本轮工作区，1024 项 Map 的默认路径完成预热和 24 个批次共用约 5.61 亿 fuel。上例为三个规模统一提供 8 亿 fuel；使用脚本默认的 4 亿时，该用例会报告 `E_FUEL`。
+
+`phases.ndjson` 保留逐阶段数据。`summary.json` 先在每轮内将各阶段每项耗时相加，再给出跨轮中位数和范围。只有各阶段收齐且复核输入及二进制未变化，`manifest.json` 才会标记为 `complete`。中断的目录可用于诊断，重跑时另选目录。比较候选配置时保持相同用例、规模和硬件设置，按实验要求设置开关；基线数据本身不能说明某项优化的收益。

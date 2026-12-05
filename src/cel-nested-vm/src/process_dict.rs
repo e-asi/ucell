@@ -1,6 +1,7 @@
 //! Ephemeral, Actor-owned dictionary. Access runs under the Actor turn lock.
 use std::collections::HashMap;
 
+use cel_table::{small_bytes::INLINE_CAP, FastBuildHasher, SmallBytes};
 use celc_mir::sum_layout::{SharedBytes, Value};
 
 const MAX_ENTRIES: usize = 4096;
@@ -8,10 +9,18 @@ const MAX_BYTES: usize = 1 << 20;
 const MAX_KEY: usize = 4096;
 const MAX_VALUE: usize = 512 << 10;
 
-#[derive(Default)]
 pub(crate) struct Dictionary {
-    entries: HashMap<Box<[u8]>, SharedBytes>,
+    entries: HashMap<SmallBytes, SmallBytes, FastBuildHasher>,
     bytes: usize,
+}
+
+impl Default for Dictionary {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::with_hasher(FastBuildHasher::new()),
+            bytes: 0,
+        }
+    }
 }
 
 fn binary(value: &Value, limit: usize) -> Result<&[u8], String> {
@@ -21,52 +30,152 @@ fn binary(value: &Value, limit: usize) -> Result<&[u8], String> {
     }
 }
 
-fn option(value: Option<SharedBytes>) -> Value {
-    value.map_or(Value::None, |bytes| Value::Some(Box::new(Value::Bytes(bytes))))
+fn to_shared_bytes(bytes: &SmallBytes) -> SharedBytes {
+    if let Some(arc) = bytes.as_heap_arc() {
+        SharedBytes::from(std::sync::Arc::clone(arc))
+    } else if let Ok(word) = <[u8; 8]>::try_from(bytes.as_slice()) {
+        SharedBytes::from(word)
+    } else {
+        SharedBytes::from(bytes.as_slice())
+    }
 }
 
-fn pair(key: Vec<u8>, value: SharedBytes) -> Value {
-    Value::Record(vec![Value::bytes(key), Value::Bytes(value)])
+fn option(value: Option<&SmallBytes>) -> Value {
+    value.map_or(Value::None, |bytes| {
+        Value::Some(Box::new(Value::Bytes(to_shared_bytes(bytes))))
+    })
+}
+
+fn pair(key: Vec<u8>, value: &SmallBytes) -> Value {
+    Value::Record(vec![Value::bytes(key), Value::Bytes(to_shared_bytes(value))])
 }
 
 fn vector(elements: Vec<Value>) -> Value {
-    Value::Vector { capacity: elements.capacity(), elements }
+    Value::Vector { capacity: elements.capacity(), elements: elements.into() }
 }
 
 impl Dictionary {
     fn put(&mut self, key: &[u8], value: &mut Value, len: usize) -> Result<Value, String> {
-        let full = self.entries.len() >= MAX_ENTRIES;
-        let existing = self.entries.get_mut(key);
-        let without_old = match &existing {
-            Some(old) => self.bytes - old.len(),
-            None if full => return Err("process dictionary entry limit reached".into()),
-            None => self.bytes + key.len(),
-        };
+        if let Some(slot) = self.entries.get_mut(key) {
+            let without_old = self.bytes - slot.len();
+            if without_old + len > MAX_BYTES {
+                return Err("process dictionary byte limit reached".into());
+            }
+            let Value::Bytes(raw) = std::mem::replace(value, Value::None) else {
+                unreachable!("dictionary value was validated");
+            };
+            let bytes = if len <= INLINE_CAP {
+                SmallBytes::from_slice(raw.as_slice())
+            } else {
+                let mut vec = raw.into_vec();
+                if vec.capacity() != vec.len() {
+                    vec.shrink_to_fit();
+                }
+                SmallBytes::from_vec(vec)
+            };
+            let old = std::mem::replace(slot, bytes);
+            self.bytes = without_old + len;
+            return Ok(option(Some(&old)));
+        }
+        if self.entries.len() >= MAX_ENTRIES {
+            return Err("process dictionary entry limit reached".into());
+        }
+        let without_old = self.bytes + key.len();
         if without_old + len > MAX_BYTES {
             return Err("process dictionary byte limit reached".into());
         }
-        let Value::Bytes(value) = std::mem::replace(value, Value::None) else {
+        let Value::Bytes(raw) = std::mem::replace(value, Value::None) else {
             unreachable!("dictionary value was validated");
         };
-        // Do not pin a large vector capacity or a shared batch through a small slice.
-        let mut vec = value.into_vec();
-        if vec.capacity() != vec.len() {
-            vec.shrink_to_fit();
-        }
-        let bytes = SharedBytes::from(vec);
-        let old = match existing {
-            Some(old) => Some(std::mem::replace(old, bytes)),
-            None => self.entries.insert(key.into(), bytes),
+        let bytes = if len <= INLINE_CAP {
+            SmallBytes::from_slice(raw.as_slice())
+        } else {
+            let mut vec = raw.into_vec();
+            if vec.capacity() != vec.len() {
+                vec.shrink_to_fit();
+            }
+            SmallBytes::from_vec(vec)
         };
+        self.entries.insert(SmallBytes::from_slice(key), bytes);
         self.bytes = without_old + len;
-        Ok(option(old))
+        Ok(Value::None)
     }
 
-    fn erase(&mut self, key: &[u8]) -> Option<SharedBytes> {
+    fn erase(&mut self, key: &[u8]) -> Option<SmallBytes> {
         let value = self.entries.remove(key)?;
         self.bytes -= key.len() + value.len();
         Some(value)
     }
+}
+
+pub(crate) fn get_raw(
+    dictionary: &Option<Box<Dictionary>>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    if key.len() > MAX_KEY {
+        return Err(format!("expected Binary up to {MAX_KEY} bytes"));
+    }
+    Ok(dictionary
+        .as_deref()
+        .and_then(|d| d.entries.get(key))
+        .map(|b| b.as_slice().to_vec()))
+}
+
+pub(crate) fn put_raw(
+    dictionary: &mut Option<Box<Dictionary>>,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    if key.len() > MAX_KEY {
+        return Err(format!("expected Binary up to {MAX_KEY} bytes"));
+    }
+    if value.len() > MAX_VALUE {
+        return Err(format!("expected Binary up to {MAX_VALUE} bytes"));
+    }
+    let dict = dictionary.get_or_insert_with(|| Box::new(Dictionary::default()));
+    let len = value.len();
+    if let Some(slot) = dict.entries.get_mut(key) {
+        let without_old = dict.bytes - slot.len();
+        if without_old + len > MAX_BYTES {
+            return Err("process dictionary byte limit reached".into());
+        }
+        let bytes = SmallBytes::from_slice(value);
+        let old = std::mem::replace(slot, bytes);
+        dict.bytes = without_old + len;
+        return Ok(Some(old.as_slice().to_vec()));
+    }
+    if dict.entries.len() >= MAX_ENTRIES {
+        return Err("process dictionary entry limit reached".into());
+    }
+    let without_old = dict.bytes + key.len();
+    if without_old + len > MAX_BYTES {
+        return Err("process dictionary byte limit reached".into());
+    }
+    dict.entries
+        .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(value));
+    dict.bytes = without_old + len;
+    Ok(None)
+}
+
+pub(crate) fn erase_raw(
+    dictionary: &mut Option<Box<Dictionary>>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    if key.len() > MAX_KEY {
+        return Err(format!("expected Binary up to {MAX_KEY} bytes"));
+    }
+    let old = dictionary
+        .as_deref_mut()
+        .and_then(|d| d.erase(key))
+        .map(|b| b.as_slice().to_vec());
+    if dictionary.as_deref().is_some_and(|d| d.entries.is_empty()) {
+        *dictionary = None;
+    }
+    Ok(old)
+}
+
+pub(crate) fn size_raw(dictionary: &Option<Box<Dictionary>>) -> u64 {
+    dictionary.as_deref().map_or(0, |d| d.entries.len() as u64)
 }
 
 pub(crate) fn execute(
@@ -77,7 +186,7 @@ pub(crate) fn execute(
     match (op, args) {
         ("get", [key]) => {
             let key = binary(key, MAX_KEY)?;
-            Ok(option(dictionary.as_ref().and_then(|data| data.entries.get(key)).cloned()))
+            Ok(option(dictionary.as_ref().and_then(|data| data.entries.get(key))))
         }
         ("put", [key, value]) => {
             let key = binary(key, MAX_KEY)?;
@@ -86,13 +195,13 @@ pub(crate) fn execute(
         }
         ("erase", [key]) => {
             let key = binary(key, MAX_KEY)?;
-            Ok(option(dictionary.as_mut().and_then(|data| data.erase(key))))
+            Ok(option(dictionary.as_mut().and_then(|data| data.erase(key)).as_ref()))
         }
         ("entries", []) => Ok(vector(dictionary.as_ref().map_or_else(Vec::new, |data| {
-            data.entries.iter().map(|(key, value)| pair(key.to_vec(), value.clone())).collect()
+            data.entries.iter().map(|(key, value)| pair(key.to_vec(), value)).collect()
         }))),
         ("erase_all", []) => Ok(vector(dictionary.take().map_or_else(Vec::new, |data| {
-            data.entries.into_iter().map(|(key, value)| pair(key.into_vec(), value)).collect()
+            data.entries.into_iter().map(|(key, value)| pair(key.into_vec(), &value)).collect()
         }))),
         ("size", []) => Ok(Value::U64(dictionary.as_ref().map_or(0, |data| data.entries.len() as u64))),
         _ => Err("invalid process dictionary operation".into()),
@@ -134,7 +243,32 @@ mod tests {
             put(&mut dict, key.to_be_bytes().to_vec(), 0).unwrap();
         }
         assert!(put(&mut dict, MAX_ENTRIES.to_be_bytes().to_vec(), 0).is_err());
-        assert_eq!(put(&mut dict, 0usize.to_be_bytes().to_vec(), 1).unwrap(), option(Some(SharedBytes::new())));
+        assert_eq!(put(&mut dict, 0usize.to_be_bytes().to_vec(), 1).unwrap(), option(Some(&SmallBytes::new())));
         assert_eq!(dict.unwrap().entries.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn inline_u64_keys_and_values_stay_unboxed_without_heap_alloc() {
+        let mut dict = None;
+        let k = 42u64.to_be_bytes().to_vec();
+        let v1 = 100u64.to_be_bytes().to_vec();
+        let v2 = 200u64.to_be_bytes().to_vec();
+        assert_eq!(
+            execute(&mut dict, "put", &mut [Value::bytes(k.clone()), Value::bytes(v1.clone())]).unwrap(),
+            Value::None
+        );
+        let d = dict.as_ref().unwrap();
+        let (stored_k, stored_v) = d.entries.get_key_value(k.as_slice()).unwrap();
+        assert!(stored_k.is_inline());
+        assert!(stored_v.is_inline());
+
+        assert_eq!(
+            execute(&mut dict, "put", &mut [Value::bytes(k.clone()), Value::bytes(v2.clone())]).unwrap(),
+            Value::Some(Box::new(Value::bytes(v1)))
+        );
+        assert_eq!(
+            execute(&mut dict, "get", &mut [Value::bytes(k)]).unwrap(),
+            Value::Some(Box::new(Value::bytes(v2)))
+        );
     }
 }

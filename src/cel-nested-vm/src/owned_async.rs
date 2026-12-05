@@ -181,6 +181,16 @@ pub(crate) trait DirectSendHost{
  fn bind_scalar_send(&self,_callee:&str,_domain:u64,_slot:u64,_options:&Options)->Result<Option<BoundScalarSend<'_>>,Fault>{Ok(None)}
  /// Return None when this host leaves point operations to the external driver.
  fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
+ fn monotonic_raw(&self,_op:&str)->Option<u64>{None}
+ fn pdict_get_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_put_raw(&self,_key:&[u8],_val:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_erase_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_size_raw(&self)->Option<Result<u64,String>>{None}
+ fn table_get_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn table_put_raw(&self,_ordered:bool,_id:u64,_key:&[u8],_val:&[u8],_if_absent:bool)->Option<Result<bool,String>>{None}
+ fn table_remove_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<bool,String>>{None}
+ fn table_len_raw(&self,_ordered:bool,_id:u64)->Option<Result<u64,String>>{None}
+ fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
@@ -231,8 +241,9 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  }
  out
 }
- pub struct Frame{
+pub struct Frame{
  #[cfg(test)] generic_jit_only:bool,
+ strict_audit:bool,
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
  lifetime:std::sync::OnceLock<Arc<AtomicBool>>,
  plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
@@ -247,8 +258,127 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
 }
+fn is_acyclic(func:&nested::Function)->bool{
+ let n=func.blocks.len();
+ if n==0{return true;}
+ let mut state=vec![0u8;n];
+ let mut stack=Vec::with_capacity(n*2);
+ stack.push((0usize,false));
+ while let Some((node,exiting))=stack.pop(){
+  if exiting{state[node]=2;continue;}
+  match state[node]{2=>continue,1=>return false,_=>{}}
+  state[node]=1;
+  stack.push((node,true));
+  match func.blocks[node].exit.as_ref(){
+   Some(nested::Exit::Jump(b))=>{
+    if b.0>=n||state[b.0]==1{return false;}
+    if state[b.0]==0{stack.push((b.0,false));}
+   }
+   Some(nested::Exit::Branch{yes,no,..})=>{
+    for b in [yes.0,no.0]{
+     if b>=n||state[b]==1{return false;}
+     if state[b]==0{stack.push((b,false));}
+    }
+   }
+   _=>{}
+  }
+ }
+ true
+}
+fn has_heap_container_shape(shape:&celc_mir::sum_layout::ValueShape)->bool{
+ use celc_mir::sum_layout::ValueShape;
+ match shape{
+  ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary|ValueShape::HeapText=>true,
+  ValueShape::Struct{fields,..}=>fields.iter().any(|(_,f)|has_heap_container_shape(f)),
+  ValueShape::Option(inner)=>has_heap_container_shape(inner),
+  ValueShape::Result(ok,err)=>has_heap_container_shape(ok)||has_heap_container_shape(err),
+  ValueShape::Enum{variants,..}=>variants.iter().any(|(_,p)|p.as_ref().is_some_and(has_heap_container_shape)),
+  _=>false,
+ }
+}
+fn touches_heap_container(func:&nested::Function)->bool{
+ func.kinds.iter().any(has_heap_container_shape)
+}
+struct HelperJit{
+ plan:Arc<OwnedPlan>,
+ seg_count:usize,
+ index:HashMap<String,usize>,
+ pure:Vec<bool>,
+ seg_eligible:Vec<bool>,
+ seg_has_table_point:Vec<bool>,
+ cache:crate::cranelift_jit::EntryCache,
+}
+impl HelperJit{
+ fn new(plan:Arc<OwnedPlan>)->Self{
+  let segments=plan.segments();
+  let helpers=plan.helpers();
+  let effects=celc_mir::effect_summary::summarize(helpers);
+  let mut index=HashMap::with_capacity(helpers.len());
+  let mut pure=Vec::with_capacity(helpers.len());
+  for (i,func) in helpers.iter().enumerate(){
+   index.insert(func.name.clone(),i);
+   pure.push(effects.get(&func.name).is_some_and(|e|e.deterministic_local()));
+  }
+  let mut seg_eligible=Vec::with_capacity(segments.len());
+  let mut seg_has_table_point=Vec::with_capacity(segments.len());
+  for seg in segments{
+   let mut eligible=is_acyclic(&seg.function)||touches_heap_container(&seg.function);
+   let mut has_tp=false;
+   for block in &seg.function.blocks{
+    for op in &block.operations{
+     let name=match op{
+      nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>name.as_str(),
+      _=>continue,
+     };
+     if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+      has_tp=true;
+       // Only the resumable path charges shared fuel before a host effect and
+       // can yield and continue without replaying an operation.
+      if !celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
+        eligible=false;
+      }
+     }else if is_print(name)
+      || name==nested::STACKTRACE
+      || crate::nif::parse_nif_callee(name).is_some()
+      || celc_async_mir::owned::is_direct_local_op(name)
+      || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+     {
+      eligible=false;
+     }else if let Some(&hi)=index.get(name){
+      if !pure[hi]{eligible=false;}
+     }
+    }
+   }
+   seg_eligible.push(eligible);
+   seg_has_table_point.push(has_tp);
+  }
+  let seg_count=segments.len();
+  let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
+  Self{plan,seg_count,index,pure,seg_eligible,seg_has_table_point,cache}
+ }
+ fn lookup(&self,callee:&str)->Option<(usize,&nested::Function)>{
+  if let Some(&hi)=self.index.get(callee){
+   return Some((self.seg_count+hi,&self.plan.helpers()[hi]));
+  }
+  self.plan.segments().iter().enumerate()
+   .find(|(_,s)|s.function.name==callee)
+   .map(|(si,s)|(si,&s.function))
+ }
+ fn compiled(&self,name:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
+  let &idx=self.index.get(name)?;
+  if !self.pure[idx]{return None;}
+  self.cache.require(name,|callee|self.lookup(callee)).ok()
+ }
+ fn compiled_segment(&self,segment:usize)->Option<(bool,&crate::cranelift_jit::CompiledProgram)>{
+  if !*self.seg_eligible.get(segment)?{return None;}
+  let seg_name=self.plan.segments()[segment].function.name.as_str();
+  let compiled=self.cache.require(seg_name,|callee|self.lookup(callee)).ok()?;
+  Some((self.seg_has_table_point[segment],compiled))
+ }
+}
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
+ helper_jits:HashMap<String,Arc<HelperJit>>,
  native:Option<Arc<crate::native_segments::Engine>>,
  local_loop:Option<Arc<local_send::Plan>>,
 }
@@ -291,6 +421,7 @@ impl Frame{
   else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()));}
   if stack.len()>64{stack.drain(..stack.len()-64);}stack
  }
+ pub fn set_strict_audit(&mut self,strict:bool){self.strict_audit=strict;}
  pub(crate) fn trace_terminal(&mut self){self.trace_terminal=true;}
  pub(crate) fn is_native(&self)->bool{self.executable.as_ref().is_some_and(|exe|exe.native.is_some())}
  pub(crate) fn turn_id(&self)->u64{self.parents.first().map_or(self.invocation,|parent|parent.invocation)}
@@ -313,8 +444,15 @@ impl Frame{
 }
 impl Executable{
  pub fn prepare(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
+  // Whole native segments and ordinary native helpers do not yet share the
+  // resumable frame's accounting and yield contract. Keep them opt-in.
+  let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()==Ok("1");
+  Self::prepare_with_actor_native_jit(program,native_jit)
+ }
+ fn prepare_with_actor_native_jit(program:Arc<OwnedProgram>,native_jit:bool)->Result<Arc<Self>,Error>{
   program.verify().map_err(|error|Error::Plan(error.0))?;
   let mut machines=HashMap::new();
+  let mut helper_jits=HashMap::new();
   for (name,plan) in program.functions(){
    let cache=Arc::new(crate::resumable_jit::Cache::with_segments(
     plan.segments().iter().map(|s|s.function.name.clone())));
@@ -325,16 +463,18 @@ impl Executable{
     table.insert(function.name.clone(),Arc::clone(&function));
     let mut prepared=Machine::prepare_functions(function,Arc::new(table),true)?;
     prepared.compile_into(Arc::clone(&cache))?;segments.push(prepared);
-   }machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
+   }
+   machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
+   if native_jit{helper_jits.insert(name.clone(),Arc::new(HelperJit::new(Arc::clone(plan))));}
   }
-  let mut e=Arc::new(Self{program,machines,native:None,local_loop:None});
+  let mut e=Arc::new(Self{program,machines,helper_jits,native:None,local_loop:None});
   let fused=local_send::Plan::prepare(&e);
   Arc::get_mut(&mut e).expect("unpublished executable").local_loop=fused;
   Ok(e)
  }
  pub fn program(&self)->&OwnedProgram{&self.program}
  pub(crate) fn program_arc(&self)->Arc<OwnedProgram>{Arc::clone(&self.program)}
- pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),native:Some(native),local_loop:None})}
+ pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),helper_jits:self.helper_jits.clone(),native:Some(native),local_loop:None})}
 }
 fn fresh_invocation()->Result<u64,Error>{
  static NEXT:AtomicU64=AtomicU64::new(1);
@@ -412,7 +552,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -599,7 +739,7 @@ impl Frame{
      if control{
       if let Some(nested::Op::CallUnit{name,args})=operation{
        if celc_async_mir::owned::is_direct_send(name){
-        let mut host=FrameHost{frame:self,error:None,send_host};
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
         use crate::resumable_jit::Host as _;
         host.direct_send(name,args).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
         quantum=quantum.saturating_sub(1);
@@ -608,7 +748,7 @@ impl Frame{
       }
       if let Some(nested::Op::Call{dest,name,args})=operation{
        if celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
-        let mut host=FrameHost{frame:self,error:None,send_host};
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
         use crate::resumable_jit::Host as _;
         let done=if celc_async_mir::owned::is_direct_request(name){
          host.direct_request(name,args,*dest)
@@ -641,8 +781,93 @@ impl Frame{
     engine.yielded();Ok(Poll::Yielded)
    })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
   }
-  let mut quantum=budget.min(crate::MAX_SLICE_BUDGET as u32);
+  let poll_budget=budget.min(crate::MAX_SLICE_BUDGET as u32);
+  let mut quantum=poll_budget;
   loop{
+   #[cfg(test)]
+   let allow_native_seg=!self.strict_audit && !self.generic_jit_only;
+   #[cfg(not(test))]
+   let allow_native_seg=!self.strict_audit;
+   if allow_native_seg && quantum>=1024 && self.remaining>0 {
+    let at_entry=self.machine.as_ref().is_some_and(|m|
+     m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
+    );
+    if at_entry {
+     let seg_jit=self.executable.as_ref()
+      .and_then(|exe|exe.helper_jits.get(self.plan.name()))
+      .cloned();
+      if let Some((has_tp,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
+      if !has_tp || send_host.is_some() {
+       if let Err(err)=self.check_control(){return self.fail(err);}
+       let machine=self.machine.as_ref().unwrap();
+       let param_count=self.plan.segments()[self.segment].function.parameters.len();
+       let base_depth=self.parents.len();
+       let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+       let base_mem=self.ancestor_bytes().ok();
+       if let (Some(avail_depth),Some(base_mem))=(
+        self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+        base_mem,
+       ) {
+        if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
+         let mut params=Vec::with_capacity(param_count);
+         let mut params_ok=true;
+         for i in 0..param_count{
+          match machine.read(nested::Reg(i)){
+           Ok(v)=>params.push(v),
+           Err(_)=>{params_ok=false;break;}
+          }
+         }
+         if params_ok {
+          let shared_cap=self.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
+           let avail_fuel=self.remaining.min(shared_cap).min(u64::from(quantum));
+          let jit_opts=crate::eval::Options{
+           fuel:avail_fuel,
+           max_depth:avail_depth,
+           max_memory_bytes:avail_mem,
+           cancel:self.options.cancel.clone(),
+           deadline:self.options.deadline,
+           ..crate::eval::Options::default()
+          };
+          let seg_name=self.plan.segments()[self.segment].function.name.as_str();
+          let outcome=compiled.run_with_host(
+           seg_name,&params,&jit_opts,if has_tp{send_host}else{None},false,
+           ||crate::eval::Outcome{
+            reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+            error:Some(crate::eval::Error::FuelExceeded),
+           },
+          );
+          if let Some(outcome)=outcome {
+           match outcome.error {
+            None => {
+             let fuel_used=outcome.stats.fuel_used;
+             if let Err(err)=self.charge(fuel_used){return self.fail(err);}
+             self.stats.steps=self.stats.steps.saturating_add(fuel_used);
+             self.stats.max_depth=self.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
+             self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+             self.stats.backend="cranelift-jit";
+             self.stats.jit_frames="native-stack";
+             let before=self.stats.fuel_used;
+             match self.complete_segment(outcome.reply,send_host){
+              Ok(Poll::Yielded)=>{
+               let consumed=self.stats.fuel_used.saturating_sub(before).saturating_add(fuel_used).clamp(1,u64::from(u32::MAX));
+               quantum=quantum.saturating_sub(consumed as u32);
+               if quantum!=0{continue;}
+               return Poll::Yielded;
+              }
+              Ok(poll)=>return poll,
+              Err(error)=>return self.fail(error),
+             }
+            }
+            Some(_) => {}
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
    let Some(machine)=self.machine.as_mut() else{return self.fail(Error::Plan("missing active Owned async segment".into()));};
    let pin=match machine.take_jit_body(){Ok(pin)=>pin,Err(error)=>return self.fail(Error::Machine(error))};
    let body=&pin.1;
@@ -656,7 +881,7 @@ impl Frame{
     if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
     if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
-     let mut host=FrameHost{frame:self,error:None,send_host};
+     let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
      match kernel.try_checkpoint(&mut host,&mut quantum) {
       Ok(true)=>{host.frame.machine.as_mut().unwrap().keep_jit_body(pin);continue;}
       Ok(false)=>(),
@@ -664,7 +889,7 @@ impl Frame{
      }
     }
    }
-   let mut host=FrameHost{frame:self,error:None,send_host};
+   let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
    // Backend dispatch is not guest work. Pass the actual remaining slice
    // through both engines; a native handoff may return with credit left.
    let result=if kernel.is_some(){
@@ -845,6 +1070,9 @@ impl Frame{
   let machine=self.machine.as_ref().ok_or_else(||Error::Plan("inline table machine missing".into()))?;
   machine.kind(dest)?.validate_value(&reply).map_err(|e|Error::ReplyType(e.0))?;
   let bytes=crate::eval::logical_value_bytes(&reply)?;
+  self.finish_checked_table_point(dest,reply,bytes,external)
+ }
+ fn finish_checked_table_point(&mut self,dest:nested::Reg,reply:Value,bytes:usize,external:bool)->Result<u64,Error>{
   let work=self.charge_table_bytes(bytes,external)?;
   let machine=self.machine.as_mut().unwrap().for_jit();
   machine.store_with_cost(dest,reply,Some(bytes))?;
@@ -931,8 +1159,49 @@ impl Drop for Frame{fn drop(&mut self){
 }}
 
 /// Keep rich request faults across the native callback ABI.
-struct FrameHost<'a>{frame:&'a mut Frame,error:Option<Error>,send_host:Option<&'a dyn DirectSendHost>}
+struct FrameHost<'a>{frame:&'a mut Frame,error:Option<Error>,send_host:Option<&'a dyn DirectSendHost>,#[allow(dead_code)] poll_budget:u32}
 impl FrameHost<'_>{
+ fn atomic_u64_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Option<Result<(bool,u32),Fault>>{
+  use crate::concurrent::AtomicU64Op;
+  let op=AtomicU64Op::from_callee(name)?;
+  let registry=self.send_host?.atomic_registry()?;
+  let machine=self.frame.machine.as_ref()?;
+  let (handle,arg)=match (op,args){
+   (AtomicU64Op::Load,&[id])=>(id,0),
+   (AtomicU64Op::Store|AtomicU64Op::FetchAdd,&[id,arg])=>{
+    let Value::U64(arg)=*machine.read_ref(arg).ok()? else{return None;};
+    (id,arg)
+   }
+   _=>return None,
+  };
+  let Value::U64(id)=*machine.read_ref(handle).ok()? else{return None;};
+  let ValueShape::Result(ok,err)=machine.kind(dest).ok()? else{return None;};
+  let store=matches!(op,AtomicU64Op::Store);
+  if **err!=ValueShape::HeapText||**ok!=if store{ValueShape::Bool}else{ValueShape::U64}{return None;}
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+  let slot=std::mem::size_of::<Value>();
+  Some((||{
+   let checked=self.frame.charge_table_bytes(args.len()*slot,false);
+   let input=self.budget(checked)?;
+   for (index,&reg) in args.iter().enumerate(){
+    if (move_mask&(1<<index))!=0{self.frame.machine.as_mut().unwrap().take_return(reg)?;}
+   }
+   #[cfg(feature="actor-profile")]
+   let result=crate::perf::request::table(false,||registry.atomic_u64(op,id,arg));
+   #[cfg(not(feature="actor-profile"))]
+   let result=registry.atomic_u64(op,id,arg);
+   let output=match result{
+    Ok(value)=>{
+     let value=if store{Value::Bool(value!=0)}else{Value::U64(value)};
+     self.frame.finish_checked_table_point(dest,Value::Ok(Box::new(value)),2*slot,true)
+    }
+    Err(error)=>self.frame.finish_table_point(dest,Value::Err(Box::new(Value::Text(error))),true),
+   };
+   let output=self.budget(output)?;
+   Ok((true,(input+output).min(u64::from(u32::MAX)) as u32))
+  })())
+ }
  fn budget<T>(&mut self,result:Result<T,Error>)->Result<T,Fault>{
   result.map_err(|error|{self.error=Some(error);Fault::ExplicitTrap})
  }
@@ -1082,6 +1351,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   Ok(())
  }
  fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{
+  if let Some(result)=self.atomic_u64_point(name,args,dest){return result;}
   if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=3){
    return Err(Fault::InvalidPlan("invalid managed table call".into()));
   }
@@ -1217,10 +1487,12 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   self.suspend_inline(name,values,dest)?;
   Ok(false)
  }
- fn call(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<(),Fault>{
+ fn call(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>,budget:u32)->Result<Option<u32>,Fault>{
   if dest.is_none()&&is_print(name){
    let result=self.frame.capture_print(name,args);self.budget(result)?;
    self.machine().cursor.next_op+=1;
+   self.after()?;
+   return Ok(None);
   }else if name==nested::STACKTRACE{
    if !args.is_empty(){return self.budget(Err(Error::Plan("std::debug::stacktrace expects no arguments".into())));}
    if let Some(dest)=dest{
@@ -1228,6 +1500,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     self.machine().write(dest,Value::Text(trace))?;
    }
    self.machine().cursor.next_op+=1;
+   self.after()?;
+   return Ok(None);
   }else if let Some((module,function))=crate::nif::parse_nif_callee(name){
    let ancestors=self.frame.ancestor_bytes();let ancestors=self.budget(ancestors)?;
    let available=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
@@ -1236,8 +1510,84 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     Err(Fault::MemoryExceeded)=>return self.budget(Err(Error::MemoryExceeded)),
     result=>result?,
    }
-  }else{self.machine().begin_call(name,args,dest)?;}
-  self.after()
+   self.after()?;
+   return Ok(None);
+  }
+  #[cfg(test)]
+  let allow_native=!self.frame.strict_audit && !self.frame.generic_jit_only;
+  #[cfg(not(test))]
+  let allow_native=!self.frame.strict_audit;
+  if allow_native && budget>0 && self.frame.remaining>0 {
+   let helper_jit=self.frame.executable.as_ref()
+    .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
+    .cloned();
+   if let Some(compiled)=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
+    if self.frame.check_control().is_ok() {
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     let base_depth=self.frame.parents.len()+machine.call_depth();
+     let max_mem=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+     let base_mem=machine.managed_memory_bytes().ok()
+      .and_then(|m|self.frame.ancestor_bytes().ok().and_then(|a|m.checked_add(a)));
+     if let (Some(avail_depth),Some(base_mem))=(
+      self.frame.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+      base_mem,
+     ) {
+      if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
+       let mut arg_vals=Vec::with_capacity(args.len());
+       let mut args_ok=true;
+       for &reg in args{
+        match machine.read(reg){
+         Ok(v)=>arg_vals.push(v),
+         Err(_)=>{args_ok=false;break;}
+        }
+       }
+       if args_ok {
+        let shared_cap=self.frame.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
+        let avail_fuel=self.frame.remaining.min(shared_cap).min(u64::from(budget));
+        let jit_opts=crate::eval::Options{
+         fuel:avail_fuel,
+         max_depth:avail_depth,
+         max_memory_bytes:avail_mem,
+         cancel:self.frame.options.cancel.clone(),
+         deadline:self.frame.options.deadline,
+         ..crate::eval::Options::default()
+        };
+        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,None,false,||crate::eval::Outcome{
+         reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+         error:Some(crate::eval::Error::FuelExceeded),
+        });
+        if let Some(outcome)=outcome{
+         if outcome.error.is_none(){
+          let fuel_used=outcome.stats.fuel_used;
+          if fuel_used<=self.frame.remaining
+           && self.frame.options.shared.as_ref().is_none_or(|s|s.try_charge(fuel_used))
+          {
+           self.frame.remaining-=fuel_used;
+           self.frame.stats.fuel_used=self.frame.stats.fuel_used.saturating_add(fuel_used);
+           self.frame.stats.steps=self.frame.stats.steps.saturating_add(fuel_used);
+           self.frame.stats.max_depth=self.frame.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
+           self.frame.stats.peak_memory_bytes=self.frame.stats.peak_memory_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+           let machine=self.machine();
+           match (dest,outcome.reply){
+            (Some(reg),Some(val))=>{machine.store(reg,val)?;},
+            (None,None)=>{},
+            _=>return Err(Fault::InvalidPlan("JIT helper return mismatch".into())),
+           }
+           machine.cursor.next_op+=1;
+           self.after()?;
+           return Ok(Some(fuel_used.min(u64::from(u32::MAX)) as u32));
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  self.machine().begin_call(name,args,dest)?;
+  self.after()?;
+  Ok(None)
  }
  fn returning(&mut self,reply:Option<nested::Reg>,captures:Option<&[nested::Reg]>)->Result<Option<crate::Completed>,Fault>{
   if captures.is_some(){return Err(Fault::InvalidPlan("Actor capture in ordinary async segment".into()));}

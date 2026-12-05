@@ -282,7 +282,7 @@ fn main() {
     );
 
     // 3. Struct + Vec<u64> (64 elements) concurrent scheduling
-    let vec_template: Vec<Value> = (0..64u64).map(Value::U64).collect();
+    let vec_template: celc_mir::sum_layout::SharedVec = (0..64u64).map(Value::U64).collect();
     run_concurrent_calls(
         "struct_vec64",
         r#"

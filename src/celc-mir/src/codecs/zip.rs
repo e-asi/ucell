@@ -241,7 +241,7 @@ pub fn list_dir(archive: &[u8]) -> Result<Value> {
             ])
         })
         .collect::<Vec<_>>();
-    Ok(Value::Vector { capacity: elements.len(), elements })
+    Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
 }
 
 /// Extract all entries from a ZIP archive as `Vec<{String, Binary}>`.
@@ -275,7 +275,7 @@ pub fn extract(archive: &[u8]) -> Result<Value> {
         total_bytes = projected;
         elements.push(Value::Record(vec![Value::Text(e.name), Value::Bytes(body.into())]));
     }
-    Ok(Value::Vector { capacity: elements.len(), elements })
+    Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
 }
 
 #[cfg(test)]

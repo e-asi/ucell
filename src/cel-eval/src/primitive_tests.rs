@@ -1029,8 +1029,174 @@ fn ordinary_actor_reports_include_direct_handler_fuel_and_steps() {
     let high = run(&source(10_000)).outcome;
     assert_eq!(low.reply, Some(Value::U64(0)));
     assert_eq!(high.reply, Some(Value::U64(10_000)));
-    assert!(high.stats.fuel_used >= low.stats.fuel_used + 10_000);
+    assert!(
+        high.stats.fuel_used >= low.stats.fuel_used + 10_000,
+        "low={:?} high={:?}",
+        low.stats,
+        high.stats
+    );
     assert!(high.stats.steps > low.stats.steps);
+}
+
+#[test]
+fn atomic_u64_points_preserve_values_and_host_errors() {
+    let source = r#"
+        fn main() -> Result<bool,String> {
+            unsigned = std::atomic::new_u64(3)?;
+            signed = std::atomic::new_i64(9)?;
+            assert(std::atomic::fetch_add_u64(unsigned, 4)? == 3);
+            assert(std::atomic::load_u64(unsigned)? == 7);
+            assert(std::atomic::store_u64(unsigned, 18446744073709551615)?);
+            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1)));
+            assert(std::atomic::load_u64(unsigned)? == 18446744073709551615);
+            assert(std_result:is_err(std::atomic::load_u64(signed)));
+            assert(std_result:is_err(std::atomic::store_u64(signed, 0)));
+            assert(std_result:is_err(std::atomic::fetch_add_u64(signed, 1)));
+            assert(std::atomic::load_i64(signed)? == 9);
+            assert(std::atomic::close(unsigned)?);
+            assert(std_result:is_err(std::atomic::load_u64(unsigned)));
+            assert(std_result:is_err(std::atomic::store_u64(unsigned, 0)));
+            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1)));
+            assert(std::atomic::close(signed)?);
+            return Ok(true);
+        }
+    "#;
+    let outcome = run(source).outcome;
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
+fn atomic_loop_defer_closes_handles_on_success_and_propagated_error() {
+    let source = r#"
+        fn close_all(handles: Vec<u64>, progress: u64) -> void {
+            for handle in handles { _ = std::atomic::close(handle); }
+            _ = std::atomic::fetch_add_u64(progress, 1);
+        }
+        fn write_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
+            defer { close_all(clone(handles), progress); }
+            i: u64 = 0;
+            while i < len(handles) {
+                _ = std::atomic::store_u64(handles[i], i + 1)?;
+                _ = std::atomic::fetch_add_u64(progress, 10);
+                i += 1;
+            }
+            return Ok(i);
+        }
+        fn read_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
+            defer { close_all(clone(handles), progress); }
+            i: u64 = 0;
+            sum: u64 = 0;
+            while i < len(handles) {
+                sum += std::atomic::load_u64(handles[i])?;
+                _ = std::atomic::fetch_add_u64(progress, 10);
+                i += 1;
+            }
+            return Ok(sum);
+        }
+        fn main() -> Result<bool,String> {
+            progress = std::atomic::new_u64(0)?;
+            a = std::atomic::new_u64(0)?;
+            b = std::atomic::new_u64(0)?;
+            good: Vec<u64> = vec_from([a, b]);
+            assert(write_all(good, progress)? == 2);
+            assert(std::atomic::load_u64(progress)? == 21);
+            assert(std_result:is_err(std::atomic::load_u64(a)));
+            assert(std_result:is_err(std::atomic::load_u64(b)));
+
+            c = std::atomic::new_u64(0)?;
+            closed = std::atomic::new_u64(0)?;
+            d = std::atomic::new_u64(0)?;
+            assert(std::atomic::close(closed)?);
+            bad: Vec<u64> = vec_from([c, closed, d]);
+            result = write_all(bad, progress);
+            assert(case result of Err(message) -> len(message) > 0; Ok(_) -> false end);
+            assert(std::atomic::load_u64(progress)? == 32);
+            assert(std_result:is_err(std::atomic::load_u64(c)));
+            assert(std_result:is_err(std::atomic::load_u64(d)));
+
+            e = std::atomic::new_u64(1)?;
+            f = std::atomic::new_u64(2)?;
+            bad_read: Vec<u64> = vec_from([e, closed, f]);
+            read = read_all(bad_read, progress);
+            assert(case read of Err(message) -> len(message) > 0; Ok(_) -> false end);
+            assert(std::atomic::load_u64(progress)? == 43);
+            assert(std_result:is_err(std::atomic::load_u64(e)));
+            assert(std_result:is_err(std::atomic::load_u64(f)));
+            return Ok(true);
+        }
+    "#;
+    let outcome = run(source).outcome;
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
+fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() {
+    // 1. Tight fuel limit must deterministically fail with FuelExceeded even when native helper JIT is enabled.
+    let tight_source = r#"
+        fn sum_loop(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n { acc += i; i += 1; }
+            return acc;
+        }
+        actor Worker {
+            on Compute(n: u64) -> u64 { return sum_loop(n); }
+        }
+        fn main() -> u64 {
+            w = spawn(Worker);
+            return call(w, Worker::Compute(50000));
+        }
+    "#;
+    let tight = evaluate(
+        tight_source,
+        Mode::Program,
+        Options { fuel: 5_000, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(tight.outcome.error, Some(cel_nested_vm::eval::Error::FuelExceeded));
+    assert!(
+        tight.outcome.stats.fuel_used > 0 && tight.outcome.stats.fuel_used <= 10_000,
+        "unexpected fuel_used={}",
+        tight.outcome.stats.fuel_used
+    );
+
+    // 2. Competing fast Actor must make progress alongside a heavy looping Actor (bounded timeslice yield).
+    let competing_source = r#"
+        fn spin(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n { acc += (i % 8); i += 1; }
+            return acc;
+        }
+        actor Heavy {
+            state { done: u64 = 0; }
+            on Run(n: u64) { state.done = spin(n); }
+            on Done() -> u64 { return state.done; }
+        }
+        actor Fast {
+            on Ping(x: u64) -> u64 { return x + 1; }
+        }
+        fn main() -> u64 {
+            h = spawn(Heavy);
+            f = spawn(Fast);
+            send(h, Heavy::Run(20000));
+            p1 = call(f, Fast::Ping(10));
+            p2 = call(f, Fast::Ping(p1));
+            d = call(h, Heavy::Done());
+            return p2 + (d % 2);
+        }
+    "#;
+    let res = evaluate(
+        competing_source,
+        Mode::Program,
+        Options { fuel: 5_000_000, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(res.outcome.error, None);
+    assert_eq!(res.outcome.reply, Some(Value::U64(12)));
+    assert!(res.outcome.stats.fuel_used >= 20_000);
 }
 
 #[test]

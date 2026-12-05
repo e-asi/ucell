@@ -46,7 +46,7 @@ impl State{
   if matches!(operation.kind,Kind::NodeName|Kind::Nodes){
    let value=if operation.kind==Kind::NodeName{Value::Text(remote.local().name.to_string())}else{
     let elements=remote.nodes().into_iter().map(|name|Value::Text(name.to_string())).collect::<Vec<_>>();
-    Value::Vector{capacity:elements.len(),elements}
+    Value::Vector{capacity:elements.len(),elements:elements.into()}
    };
    result(job.effect,Some(value),job.permit,ready);return Ok(());
   }
@@ -133,7 +133,7 @@ impl State{
    let found=match lookup.pending.poll(){Ok(None)=>{keep.push(lookup);continue},Ok(Some(completion))=>completion.into_result(),Err(error)=>Err(error)};
    let found=match found{
     Ok(rpc::Answer::Found(binding)) if matches!(lookup.kind,LookupResult::Import)=>self.import_bindings(owner,vec![binding]).map(|mut values|values.remove(0)),
-    Ok(rpc::Answer::Members(bindings)) if matches!(lookup.kind,LookupResult::Members)=>self.import_bindings(owner,bindings).map(|elements|Value::Vector{capacity:elements.len(),elements}),
+    Ok(rpc::Answer::Members(bindings)) if matches!(lookup.kind,LookupResult::Members)=>self.import_bindings(owner,bindings).map(|elements|Value::Vector{capacity:elements.len(),elements:elements.into()}),
     Ok(rpc::Answer::Stopped(value)|rpc::Answer::GroupChanged(value)) if matches!(lookup.kind,LookupResult::Boolean)=>Ok(Value::Bool(value)),
     Ok(rpc::Answer::Rejected(reason))=>Err(reason),Ok(_)=>Err("unexpected remote lookup response".into()),Err(error)=>Err(error.to_string()),
    };

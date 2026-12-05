@@ -421,7 +421,7 @@ pub fn find_all(subject: &str, pattern: &str) -> Result<Value> {
         let next_idx = chars.partition_point(|&(b, _)| b < e);
         idx = if e == s { next_idx + 1 } else { next_idx };
     }
-    Ok(Value::Vector { capacity: out.len(), elements: out })
+    Ok(Value::Vector { capacity: out.len(), elements: out.into() })
 }
 
 /// Replace first or all (`global = true`) matches (like Erlang `re:replace/4`).
@@ -495,5 +495,5 @@ pub fn split(subject: &str, pattern: &str) -> Result<Value> {
         idx = if e == s { next_idx + 1 } else { next_idx };
     }
     out.push(Value::Text(subject[last_byte..].to_owned()));
-    Ok(Value::Vector { capacity: out.len(), elements: out })
+    Ok(Value::Vector { capacity: out.len(), elements: out.into() })
 }

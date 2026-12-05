@@ -12,6 +12,8 @@ param(
     [switch]$WithRust
 )
 $ErrorActionPreference = 'Stop'
+# Inspect native exit codes below so Cel's JSON diagnostic survives a failing run.
+$PSNativeCommandUseErrorActionPreference = $false
 if ($Fuel -lt 1) { throw 'Fuel must be positive' }
 if ($WithRust -and -not $PerOperation) { throw '-WithRust requires -PerOperation' }
 $available = if ($PerOperation) {

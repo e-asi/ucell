@@ -17,13 +17,26 @@ fn work(expr:&Expr)->bool{
  has_try(expr)||matches!(bare(expr),Expr::Comprehension{..}if has_await(expr))||children(expr).into_iter().any(work)
 }
 pub(super) fn needed(body:&[Statement])->bool{body.iter().any(|s|expressions(s).into_iter().any(work)||needed(&bodies(s).into_iter().cloned().collect::<Vec<_>>()))}
-enum Action{Statement(Statement),Try{input:Expr,success:String,payload:String,error:Option<String>}}
+enum Action{Statement(Statement),Try{input:Expr,success:String,payload:String,failure:ast::MatchArm}}
 fn materialize(actions:Vec<Action>,mut rest:Vec<Statement>)->Vec<Statement>{for action in actions.into_iter().rev(){match action{
  Action::Statement(statement)=>rest.insert(0,statement),
- Action::Try{input,success,payload,error}=>{let failed=if let Some(error)=&error{Expr::Call{callee:Box::new(Expr::Variable("Err".into())),arguments:vec![Expr::Variable(error.clone())]}}else{Expr::Variable("None".into())};
-  rest=vec![Statement::Match{scrutinee:input,arms:vec![ast::MatchArm{pattern:ast::Pattern::Variant{name:success,binding:Some(payload)},body:rest},ast::MatchArm{pattern:ast::Pattern::Variant{name:if error.is_some(){"Err"}else{"None"}.into(),binding:error},body:vec![Statement::Return(Some(failed))]}]}];
+ Action::Try{input,success,payload,failure}=>{
+  rest=vec![Statement::Match{scrutinee:input,arms:vec![ast::MatchArm{pattern:ast::Pattern::Variant{name:success,binding:Some(payload)},body:rest},failure]}];
  },
 }}rest}
+
+// `?` with active defers is already a case expression at this point. The
+// success arm forwards its payload and the failure arm exits the function.
+// Carry the remainder of the expression in the success arm, as for plain `?`.
+fn terminal_result_error(arms:&[ast::MatchArm])->Option<&ast::MatchArm>{
+ let [success,failure]=arms else{return None;};
+ let ast::Pattern::Variant{name:ok,binding:Some(bound)}=&success.pattern else{return None;};
+ let [Statement::Expr(Expr::Variable(value))]=success.body.as_slice() else{return None;};
+ if ok!="Ok"||bound!=value{return None;}
+ if !matches!(&failure.pattern,ast::Pattern::Variant{name,..} if name=="Err"){return None;}
+ matches!(failure.body.last(),Some(Statement::Return(_))).then_some(failure)
+}
+
 struct Expansion<'a>{hints:Hints<'a>,ordinal:usize,questions:usize}
 impl Expansion<'_>{
  fn name(&mut self)->Result<String>{if self.ordinal>=MAX_SEGMENTS{return fail("? expansion exceeds its temporary limit");}let name=format!("{TRY_PREFIX}{}",self.ordinal);self.ordinal+=1;Ok(name)}
@@ -44,6 +57,21 @@ impl Expansion<'_>{
   if !work(value){return Ok((vec![],value.clone()));}
   match bare(value){
    Expr::Case{scrutinee,arms}=>{
+    if let Some((failure,input_ty))=terminal_result_error(arms).zip(self.hints.ty(scrutinee,None).filter(|ty|ty.name=="Result")){
+     let(mut actions,input)=self.expression(scrutinee,Some(&input_ty))?;
+     let input=self.save(&mut actions,input,Some(&input_ty))?;
+     let payload=self.name()?;
+     let old=self.hints.locals.clone();
+     if let Some(error)=matching::binding(&input_ty,&failure.pattern,&self.hints.program.types)?{
+      self.hints.locals.insert(error.name,error.ty);
+     }
+     let body=self.body(&failure.body)?;
+     self.hints.locals=old;
+     if let Some(ty)=input_ty.arguments.first(){self.hints.locals.insert(payload.clone(),ty.clone());}
+     let failure=ast::MatchArm{pattern:failure.pattern.clone(),body};
+     actions.push(Action::Try{input,success:"Ok".into(),payload:payload.clone(),failure});
+     return Ok((actions,Expr::Variable(payload)));
+    }
     let ty=expected.cloned().or_else(||self.hints.ty(value,None))
      .ok_or_else(||Error("suspending case requires an inferable result type".into()))?;
     if ty.name==celc_parser::VOID_TYPE{return fail("a void case cannot be used as a value");}
@@ -115,7 +143,11 @@ impl Expansion<'_>{
     let(mut actions,input)=self.expression(operand,Some(&result))?;let input_ty=self.hints.ty(&input,Some(&result));let input=self.save(&mut actions,input,input_ty.as_ref())?;
     let payload=self.name()?;if let Some(ty)=child(input_ty.as_ref(),0){self.hints.locals.insert(payload.clone(),ty);}
     let error=if result.name=="Result"{Some(self.name()?)}else{None};
-    actions.push(Action::Try{input,success:if error.is_some(){"Ok"}else{"Some"}.into(),payload:payload.clone(),error});Ok((actions,Expr::Variable(payload)))
+    let failed=if let Some(error)=&error{Expr::Call{callee:Box::new(Expr::Variable("Err".into())),arguments:vec![Expr::Variable(error.clone())]}}else{Expr::Variable("None".into())};
+    let success=if error.is_some(){"Ok"}else{"Some"}.into();
+    let pattern=ast::Pattern::Variant{name:if error.is_some(){"Err"}else{"None"}.into(),binding:error};
+    let failure=ast::MatchArm{pattern,body:vec![Statement::Return(Some(failed))]};
+    actions.push(Action::Try{input,success,payload:payload.clone(),failure});Ok((actions,Expr::Variable(payload)))
    },
    Expr::Binary{operator,left,right}if matches!(operator.as_str(),"&&"|"||")=>{
     let(mut actions,left)=self.expression(left,Some(&plain("bool")))?;let name=self.name()?;let result=Expr::Variable(name.clone());self.hints.locals.insert(name.clone(),plain("bool"));

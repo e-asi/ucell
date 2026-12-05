@@ -1,8 +1,10 @@
 //! Dedicated bounded timer service with cancellation and ordered deadlines.
 //! Timer callbacks must be nonblocking; delivery is at-most-once (not durable).
 pub mod clock;
+pub mod sharded;
+pub mod wheel;
 use clock::DeadlineParker;
-use std::collections::{BTreeMap,HashMap};
+use wheel::{HierarchicalWheel, TimerHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc,Mutex,MutexGuard};
@@ -22,18 +24,8 @@ fn discard_untrusted<T>(value:T){
 }
 
 struct State{
- entries:BTreeMap<(Instant,u64),Action>,
- index:HashMap<u64,Instant>,
- next:u64,stopping:bool,
-}
-impl State {
- fn trim_index(&mut self) {
-  if self.index.len() <= 1024 && self.index.capacity() >= 65_536 {
-   self.index.shrink_to_fit();
-  } else if self.index.is_empty() && self.index.capacity() >= 4096 {
-   self.index=HashMap::new();
-  }
- }
+ wheel:HierarchicalWheel<Action>,
+ stopping:bool,
 }
 struct Shared{
  state:Mutex<State>,wake:DeadlineParker,capacity:usize,
@@ -46,7 +38,7 @@ pub enum TimerError{Full,Shutdown,DeadlineOverflow,IdExhausted,InvalidPinReason}
 impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
-   state:Mutex::new(State{entries:BTreeMap::new(),index:HashMap::new(),next:1,stopping:false}),
+   state:Mutex::new(State{wheel:HierarchicalWheel::new(),stopping:false}),
    wake:DeadlineParker::default(),capacity,
   });
   let context=Arc::clone(&shared);
@@ -62,22 +54,12 @@ impl TimerService{
   let result={
    let mut state=lock(&self.shared.state);
    if state.stopping{Err(TimerError::Shutdown)}
-   else if state.entries.len()>=self.shared.capacity{Err(TimerError::Full)}
+   else if state.wheel.len()>=self.shared.capacity{Err(TimerError::Full)}
    else{
-    // IDs never wrap, preserving stale TimerId cancellation safety.
-    match state.next.checked_add(1) {
-     None=>Err(TimerError::IdExhausted),
-     Some(next)=>{
-      let id=state.next;
-      state.next=next;
-      let key=(deadline,id);
-      let earlier=state.entries.first_key_value().is_none_or(|(first,_)|deadline<first.0);
-      state.index.insert(id,deadline);
-      state.entries.insert(key,task.take().expect("task owned by admission"));
-      if earlier { self.shared.wake.notify(); }
-      Ok(TimerId(id))
-     }
-    }
+    let earlier=state.wheel.next_due().is_none_or(|first|deadline<first);
+    let handle=state.wheel.insert(deadline,task.take().expect("task owned by admission"));
+    if earlier { self.shared.wake.notify(); }
+    Ok(TimerId(handle.raw()))
    }
   };
   discard_untrusted(task);
@@ -86,15 +68,15 @@ impl TimerService{
  /// Returns false if already fired or cancelled. The single Timer worker
  /// removes a deadline under lock before dispatching its callback.
  pub fn cancel(&self,id:TimerId)->bool{
-  let mut state=lock(&self.shared.state);
-  let Some(deadline)=state.index.remove(&id.0) else{return false;};
-  let cancelled=state.entries.remove(&(deadline,id.0));
-  // The old wake is safe: new earlier insertions still signal the worker.
-  state.trim_index();
-  drop(state);
+  let Some(handle)=TimerHandle::from_raw(id.0) else{return false;};
+  let cancelled={
+   let mut state=lock(&self.shared.state);
+   state.wheel.remove(handle)
+  };
+  let Some(action)=cancelled else{return false;};
   // A cancelled timer's captured native callback/drop glue must NEVER
   // run under the timer service's mutex: it may re-enter scheduling.
-  discard_untrusted(cancelled);
+  discard_untrusted(action);
   true
  }
  /// Timer callback does not block on mailbox capacity; accepted delivery is
@@ -132,20 +114,21 @@ impl TimerService{
    }
   })
  }
- pub fn pending(&self)->usize{lock(&self.shared.state).index.len()}
+ pub fn pending(&self)->usize{lock(&self.shared.state).wheel.len()}
  pub fn shutdown(&mut self){
   let pending={
    let mut state=lock(&self.shared.state);
    state.stopping=true;
-   state.index=HashMap::new();
    self.shared.wake.notify();
    // Take all callback captures out of the lock. They may own native
    // CodeImage pins and their destructors can re-enter TimerService.
-   std::mem::take(&mut state.entries)
+   let mut pending=Vec::with_capacity(state.wheel.len());
+   state.wheel.drain_all(&mut pending);
+   pending
   };
   // Free EVERY canceled timer individually; a panicking Drop may
   // otherwise abort collection teardown and leak remaining captures.
-  for (_,action) in pending{discard_untrusted(action);}
+  for action in pending{discard_untrusted(action);}
   if let Some(worker)=self.worker.take(){
    if worker.thread().id()==thread::current().id(){
     // A timer callback may own and shut down its own service.
@@ -159,19 +142,20 @@ impl TimerService{
 }
 impl Drop for TimerService{fn drop(&mut self){self.shutdown();}}
 fn worker_loop(shared:Arc<Shared>){
+ let mut fired=Vec::with_capacity(1);
  loop{
   let action={
    let mut state=lock(&shared.state);
    if state.stopping { return; }
-   let next=state.entries.first_key_value().map(|(key,_)|*key);
-   if next.is_some_and(|(at,_)|at<=Instant::now()) {
-    let ((_,id),action)=state.entries.pop_first().unwrap();
-    state.index.remove(&id);
-    state.trim_index();
-    Some(action)
+   let next=state.wheel.next_due();
+   let now=Instant::now();
+   if next.is_some_and(|at|at<=now) {
+    fired.clear();
+    state.wheel.expire_due(now,1,&mut fired);
+    fired.pop()
    } else {
     drop(state);
-    shared.wake.wait_until(next.map(|(at,_)|at));
+    shared.wake.wait_until(next);
     None
    }
   };
@@ -226,7 +210,7 @@ mod tests{
   fn drop(&mut self){
    // Deadlocks if cancelled callback is dropped with timer lock held.
    let guard=lock(&self.state.state);
-   assert!(guard.index.is_empty()||!guard.stopping);
+   assert!(guard.wheel.is_empty()||!guard.stopping);
   }
  }
  #[test]

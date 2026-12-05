@@ -1679,7 +1679,7 @@ impl<'a, R: Registers> Executor<'a, R> {
                     let rows = std::mem::take(&mut self.spare_rows);
                     self.commit_stored(dest, Stored::Records(RecordBuffer { rows, capacity }), 0)
                 } else {
-                    self.commit(dest, Value::Vector { elements: Vec::new(), capacity })
+                    self.commit(dest, Value::Vector { elements: Default::default(), capacity })
                 }
             }
             AggregateOp::VecPush {
@@ -1746,8 +1746,10 @@ impl<'a, R: Registers> Executor<'a, R> {
                     return self.commit_stored(dest, Stored::Record(row), 0);
                 }
                 let selected = self.peek(source, |value| match value {
-                    Value::Vector { elements, .. }
-                    | Value::Array(elements)
+                    Value::Vector { elements, .. } => elements.get(position).cloned().ok_or_else(|| {
+                        Error::InvalidValue("sequence index out of bounds".into())
+                    }),
+                    Value::Array(elements)
                     | Value::Slice(elements) => elements.get(position).cloned().ok_or_else(|| {
                         Error::InvalidValue("sequence index out of bounds".into())
                     }),
@@ -1757,8 +1759,8 @@ impl<'a, R: Registers> Executor<'a, R> {
             }
             AggregateOp::Len { dest, source } => {
                 let len = self.peek(source, |value| match value {
-                    Value::Vector { elements, .. }
-                    | Value::Array(elements)
+                    Value::Vector { elements, .. } => Ok(elements.len()),
+                    Value::Array(elements)
                     | Value::Slice(elements) => Ok(elements.len()),
                     _ => Err(Error::InvalidPlan("length requires a sequence".into())),
                 })?;
@@ -2325,8 +2327,9 @@ fn field_of(values: &[SlotState], source: u16, index: usize) -> Result<&Value, S
 }
 
 fn sequence_at(values: &[SlotState], source: u16, index: usize) -> Result<&Value, Step> {
-    let elements = match owned(values, source)? {
-        Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements) => elements,
+    let elements: &[Value] = match owned(values, source)? {
+        Value::Vector { elements, .. } => elements.as_slice(),
+        Value::Array(elements) | Value::Slice(elements) => elements.as_slice(),
         _ => return Err(Step::Missing),
     };
     elements.get(index).ok_or(Step::Bounds)
@@ -2354,7 +2357,8 @@ fn payload_of(values: &[SlotState], source: u16, code: u16) -> Result<&Value, St
 fn length_of(values: &[SlotState], source: u16) -> Result<u64, Step> {
     match stored(values, source)? {
         Stored::Records(buffer) => Ok(buffer.rows.len() as u64),
-        Stored::Value(Value::Vector { elements, .. } | Value::Array(elements) | Value::Slice(elements)) => {
+        Stored::Value(Value::Vector { elements, .. }) => Ok(elements.len() as u64),
+        Stored::Value(Value::Array(elements) | Value::Slice(elements)) => {
             Ok(elements.len() as u64)
         }
         _ => Err(Step::Missing),
@@ -2693,7 +2697,7 @@ mod tests {
             Value::Bool(true),
             ScalarKind::F32.value(u64::from((-0.0f32).to_bits())),
         ]);
-        let initial = Value::Vector { elements: vec![element], capacity: 1 };
+        let initial = Value::Vector { elements: vec![element].into(), capacity: 1 };
         let result = agree(&p, "main", &[initial], Options::default());
         let Some(Value::Vector { elements, .. }) = result.reply else {
             panic!("expected three points: {result:?}");

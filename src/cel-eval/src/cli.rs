@@ -541,7 +541,12 @@ impl Json{
     for byte in &bytes{self.raw(&format!("{byte:02x}"))?;}self.raw("\"}")
    },
    (ValueShape::Array(element,_)|ValueShape::Slice(element)|ValueShape::Vector(element),
-    Value::Array(values)|Value::Slice(values)|Value::Vector{elements:values,..})=>{
+    Value::Array(values)|Value::Slice(values))=>{
+    self.raw("[")?;for (index,value) in values.iter().enumerate(){
+     if index!=0{self.raw(",")?;}self.value(element,value)?;
+    }self.raw("]")
+   },
+   (ValueShape::Vector(element), Value::Vector{elements:values,..})=>{
     self.raw("[")?;for (index,value) in values.iter().enumerate(){
      if index!=0{self.raw(",")?;}self.value(element,value)?;
     }self.raw("]")

@@ -146,6 +146,7 @@ pub(super) struct JitContext<'a> {
     // allocate. Its next new depth starts exactly one frame below its peak.
     scalar_next_depth: u64,
     scalar_peak_bytes: usize,
+    pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
@@ -764,6 +765,8 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             if !matches!(elem.action, CloneAction::Copy) {
                 let idx = new_h as usize;
                 let elem_slots = ctx.vecs[idx].elem_slots;
+                // jit_vec_clone allocated a separate buffer. Move it out while
+                // cloning children, which may append new handles to ctx.vecs.
                 let mut data = std::mem::replace(&mut ctx.vecs[idx].data, ArenaVec::new_in(Arena));
                 let count = data.len() / elem_slots;
                 for i in 0..count {
@@ -793,9 +796,13 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             let Some(mut rebuilt) = map::budgeted_clone(ctx, slots[0] as usize) else { return false; };
             // Keys are immutable. Detach only values, preserving the copied index and order.
             let ok = match &mut rebuilt {
-                map::JitMap::Scalar { entries, .. } => entries.entries.iter_mut().flatten()
+                map::JitMap::Scalar { entries, .. } => std::rc::Rc::get_mut(entries)
+                    .expect("budgeted_clone returns unique Rc")
+                    .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value))),
-                map::JitMap::Multi { entries, .. } => entries.entries.iter_mut().flatten()
+                map::JitMap::Multi { entries, .. } => std::rc::Rc::get_mut(entries)
+                    .expect("budgeted_clone returns unique Rc")
+                    .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
             };
             if !ok { return false; }
@@ -1552,6 +1559,18 @@ impl CompiledProgram {
         options: &Options,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
+        self.run_with_host(entry, parameters, options, None, true, run_stackless)
+    }
+
+    pub(crate) fn run_with_host(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: &Options,
+        table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        charge_entry_copy: bool,
+        run_stackless: impl FnOnce() -> Outcome,
+    ) -> Option<Outcome> {
         let info = self.entries.get(entry)?;
         // Some embedding platforms cannot report native stack bounds. Choose
         // the heap-frame JIT there, before importing values or running effects.
@@ -1678,6 +1697,7 @@ impl CompiledProgram {
             peak_heap_bytes: 0,
             scalar_next_depth: 0,
             scalar_peak_bytes: 0,
+            table_point_host,
         };
         let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
@@ -1692,15 +1712,17 @@ impl CompiledProgram {
             if size > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
                 return entry_error(Error::MemoryExceeded);
             }
-            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
-            if ctx.slice_fuel < 0 {
-                match u32::from(jit_safepoint(&mut ctx)) {
-                    FAULT_NONE => {},
-                    FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
-                    FAULT_CANCELLED => return entry_error(Error::Cancelled),
-                    _ => return Some(make_outcome(None, Stats {
-                        backend: "cranelift-jit", fuel_used: options.fuel, ..Stats::default()
-                    }, Some(Error::FuelExceeded))),
+            if charge_entry_copy {
+                ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+                if ctx.slice_fuel < 0 {
+                    match u32::from(jit_safepoint(&mut ctx)) {
+                        FAULT_NONE => {},
+                        FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
+                        FAULT_CANCELLED => return entry_error(Error::Cancelled),
+                        _ => return Some(make_outcome(None, Stats {
+                            backend: "cranelift-jit", fuel_used: options.fuel, ..Stats::default()
+                        }, Some(Error::FuelExceeded))),
+                    }
                 }
             }
             let encoded_arg = encode_entry_value(&mut ctx, shape, val, &mut encoded);
@@ -1895,7 +1917,7 @@ fn encode_entry_value(
                     encode_entry_value(ctx, v_shape, v, &mut vs)?;
                     hm.insert(ks[0], vs[0]);
                 }
-                map::JitMap::Scalar { max_len, entries: hm }
+                map::JitMap::Scalar { max_len, entries: std::rc::Rc::new(hm) }
             } else {
                 let mut hm = map::OrderedTable::new();
                 let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
@@ -1913,7 +1935,7 @@ fn encode_entry_value(
                     key_slots: k_slots,
                     val_slots: v_slots,
                     max_len,
-                    entries: hm,
+                    entries: std::rc::Rc::new(hm),
                 }
             };
             // Encoding the values may already have appended their nested maps.
@@ -2031,7 +2053,7 @@ fn decode_entry_value(
                 }
             };
             let value = match shape {
-                ValueShape::Vector(_) => Value::Vector { capacity: v.cap_elems().max(elements.len()), elements },
+                ValueShape::Vector(_) => Value::Vector { capacity: v.cap_elems().max(elements.len()), elements: elements.into() },
                 ValueShape::Array(..) => Value::Array(elements),
                 _ => Value::Slice(elements),
             };

@@ -1,0 +1,481 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "build_profile": "release",
+  "cpu_logical_index": 16,
+  "affinity_mask_hex": "0x10000",
+  "measured_rounds_per_variant": 7,
+  "warmup_rounds_per_variant": 1,
+  "table": {
+    "workload": "tests/performance/measure crud table 1 2000",
+    "measure": "Set table, sequential operations, 8-byte binary keys and values; table creation and teardown outside measured phases.",
+    "entries_per_phase": 2000,
+    "environment": {
+      "CEL_MIR_INLINE": "1",
+      "CEL_BACKEND_OBSERVABILITY": "1"
+    },
+    "command_prefix": "cel run-project tests/performance/measure crud --json --fuel 400000000 -- table 1 2000",
+    "binaries": {
+      "archive_native": {
+        "local_build_time": "2026-12-05T10:20:25+08:00",
+        "sha256": "0a06c609d71d1509ed2b8a70f6368b8f7941db8afb3341f0e80ce9e616f384f5",
+        "CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT": "1"
+      },
+      "current": {
+        "local_build_time": "2026-12-05T10:55:56+08:00",
+        "sha256": "7122b0343f87a64b1ba842ec2810e3a07f15bba1bce4040a511776ee3b9a62ec",
+        "CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT": [
+          "0",
+          "1"
+        ]
+      }
+    },
+    "archive_scope": "Earlier working archive; additional source changes preclude attributing its difference to the latest repair alone.",
+    "script_sha256": "aace22f5f77921b3ef333ca22f3603607867313ff3838e121f7db007b6a47391",
+    "current_owned_async_sha256": "29c705f1a2810d7e61e56b22d87f1e2e46ddd97728bf24b2811a4cdd51d312c3",
+    "summary": {
+      "fixed-default": {
+        "insert_rows_per_second": {
+          "median": 1204529.0291496024,
+          "min": 1136363.6363636365,
+          "max": 1220032.940889404
+        },
+        "read_rows_per_second": {
+          "median": 287055.2437816658,
+          "min": 281337.47837218136,
+          "max": 288946.35710880277
+        },
+        "update_rows_per_second": {
+          "median": 1194101.140366589,
+          "min": 1116382.9193413341,
+          "max": 1216027.2390101538
+        },
+        "delete_rows_per_second": {
+          "median": 1418238.547723727,
+          "min": 1405777.7465382724,
+          "max": 1475470.3061600886
+        },
+        "jit_frames": [
+          "resumable"
+        ]
+      },
+      "fixed-native": {
+        "insert_rows_per_second": {
+          "median": 1163670.215860825,
+          "min": 707413.6955291454,
+          "max": 1248127.8082875686
+        },
+        "read_rows_per_second": {
+          "median": 417275.1929897768,
+          "min": 239077.16215408524,
+          "max": 427889.86114974006
+        },
+        "update_rows_per_second": {
+          "median": 1201129.0613176385,
+          "min": 666577.7896280496,
+          "max": 1216545.01216545
+        },
+        "delete_rows_per_second": {
+          "median": 1456452.0827264783,
+          "min": 823655.3825879252,
+          "max": 1478743.068391867
+        },
+        "jit_frames": [
+          "native-stack"
+        ]
+      },
+      "archive-native": {
+        "insert_rows_per_second": {
+          "median": 1233730.1832089322,
+          "min": 1084892.8668294006,
+          "max": 1251564.455569462
+        },
+        "read_rows_per_second": {
+          "median": 421540.73137316894,
+          "min": 408505.0756755653,
+          "max": 429525.5889869639
+        },
+        "update_rows_per_second": {
+          "median": 1201489.8474107895,
+          "min": 1176955.2168539986,
+          "max": 1225264.9635483674
+        },
+        "delete_rows_per_second": {
+          "median": 1447282.7266806571,
+          "min": 1323801.9592268995,
+          "max": 1480823.3377758034
+        },
+        "jit_frames": [
+          "native-stack"
+        ]
+      }
+    },
+    "trials": [
+      {
+        "variant": "fixed-native",
+        "trial": 1,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 2827200,
+        "read_ns": 8365500,
+        "update_ns": 3000400,
+        "traverse_ns": 4456000,
+        "delete_ns": 2428200
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 1,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1723800,
+        "read_ns": 7094100,
+        "update_ns": 1751000,
+        "traverse_ns": 3652900,
+        "delete_ns": 1379100
+      },
+      {
+        "variant": "archive-native",
+        "trial": 1,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1631800,
+        "read_ns": 4784300,
+        "update_ns": 1669600,
+        "traverse_ns": 2669000,
+        "delete_ns": 1510800
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 2,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1760000,
+        "read_ns": 6921700,
+        "update_ns": 1652900,
+        "traverse_ns": 3583000,
+        "delete_ns": 1355500
+      },
+      {
+        "variant": "archive-native",
+        "trial": 2,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1843500,
+        "read_ns": 4705200,
+        "update_ns": 1644900,
+        "traverse_ns": 2615600,
+        "delete_ns": 1410500
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 2,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1770300,
+        "read_ns": 4707200,
+        "update_ns": 1665100,
+        "traverse_ns": 2655100,
+        "delete_ns": 1373200
+      },
+      {
+        "variant": "archive-native",
+        "trial": 3,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1616800,
+        "read_ns": 4656300,
+        "update_ns": 1662500,
+        "traverse_ns": 2778200,
+        "delete_ns": 1366400
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 3,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1837400,
+        "read_ns": 5208900,
+        "update_ns": 1658300,
+        "traverse_ns": 2650600,
+        "delete_ns": 1371200
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 3,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1643500,
+        "read_ns": 6967300,
+        "update_ns": 1791500,
+        "traverse_ns": 3565400,
+        "delete_ns": 1422700
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 4,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1617200,
+        "read_ns": 4793000,
+        "update_ns": 1668300,
+        "traverse_ns": 2643200,
+        "delete_ns": 1352500
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 4,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1639300,
+        "read_ns": 6945800,
+        "update_ns": 1672900,
+        "traverse_ns": 3710200,
+        "delete_ns": 1420100
+      },
+      {
+        "variant": "archive-native",
+        "trial": 4,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1598000,
+        "read_ns": 4744500,
+        "update_ns": 1665800,
+        "traverse_ns": 2605400,
+        "delete_ns": 1374100
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 5,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1660400,
+        "read_ns": 7108900,
+        "update_ns": 1674900,
+        "traverse_ns": 3667500,
+        "delete_ns": 1365700
+      },
+      {
+        "variant": "archive-native",
+        "trial": 5,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1621100,
+        "read_ns": 4731200,
+        "update_ns": 1664600,
+        "traverse_ns": 2610300,
+        "delete_ns": 1350600
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 5,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1602400,
+        "read_ns": 4674100,
+        "update_ns": 1644000,
+        "traverse_ns": 2593200,
+        "delete_ns": 1390000
+      },
+      {
+        "variant": "archive-native",
+        "trial": 6,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1603000,
+        "read_ns": 4832500,
+        "update_ns": 1699300,
+        "traverse_ns": 2571300,
+        "delete_ns": 1382400
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 6,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1718700,
+        "read_ns": 5106100,
+        "update_ns": 1664600,
+        "traverse_ns": 2642000,
+        "delete_ns": 1394600
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 6,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1653000,
+        "read_ns": 7094800,
+        "update_ns": 1685300,
+        "traverse_ns": 3631300,
+        "delete_ns": 1422400
+      },
+      {
+        "variant": "fixed-native",
+        "trial": 7,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1623100,
+        "read_ns": 4716000,
+        "update_ns": 1819300,
+        "traverse_ns": 2628700,
+        "delete_ns": 1357000
+      },
+      {
+        "variant": "fixed-default",
+        "trial": 7,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1755900,
+        "read_ns": 6949400,
+        "update_ns": 1644700,
+        "traverse_ns": 3564000,
+        "delete_ns": 1410200
+      },
+      {
+        "variant": "archive-native",
+        "trial": 7,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1659600,
+        "read_ns": 4895900,
+        "update_ns": 1632300,
+        "traverse_ns": 2545500,
+        "delete_ns": 1381900
+      }
+    ]
+  },
+  "timer": {
+    "workload": "One producer alternates two shards with total capacity 2, scheduling a 60-second timer and immediately cancelling it. This forces cross-shard lease recovery on each successful pair after warm-up.",
+    "attempted_pairs_per_round": 2000,
+    "api_operations_per_successful_pair": 2,
+    "before_source_sha256": "b1c568741265be459b2986aa62db278527b2e2fff83a091f55c05e71dfe092cc",
+    "after_source_sha256": "2627f36c94707f9c4a0f11003bb58cd2b69bcd6103c5bd424b2595364c8869b5",
+    "harness_source_sha256": "2d7e25d06753bc44700f3b14384cc61678b70d2f987a0ea2d31f026ffdb67e7a",
+    "binary_sha256": "9525a4ede8fc8e3b4f16d5cddfdb07f018f1641c265c19af63ffca9775aaf09c",
+    "source_scratch": "target/repair-throughput-20261205/timer/src",
+    "summary": {
+      "before": {
+        "successful_pairs_per_second": {
+          "median": 3487966.515521451,
+          "min": 3308519.4375516954,
+          "max": 3550505.947097461
+        },
+        "full": 0
+      },
+      "after": {
+        "successful_pairs_per_second": {
+          "median": 3247280.40266277,
+          "min": 2890173.4104046244,
+          "max": 3325020.7813798836
+        },
+        "full": 0
+      }
+    },
+    "trials": [
+      {
+        "variant": "before",
+        "trial": 1,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 573400
+      },
+      {
+        "variant": "after",
+        "trial": 1,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 603400
+      },
+      {
+        "variant": "after",
+        "trial": 2,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 601500
+      },
+      {
+        "variant": "before",
+        "trial": 2,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 563300
+      },
+      {
+        "variant": "before",
+        "trial": 3,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 565000
+      },
+      {
+        "variant": "after",
+        "trial": 3,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 613600
+      },
+      {
+        "variant": "after",
+        "trial": 4,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 615900
+      },
+      {
+        "variant": "before",
+        "trial": 4,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 571000
+      },
+      {
+        "variant": "before",
+        "trial": 5,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 586900
+      },
+      {
+        "variant": "after",
+        "trial": 5,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 687500
+      },
+      {
+        "variant": "after",
+        "trial": 6,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 692000
+      },
+      {
+        "variant": "before",
+        "trial": 6,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 604500
+      },
+      {
+        "variant": "before",
+        "trial": 7,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 596800
+      },
+      {
+        "variant": "after",
+        "trial": 7,
+        "attempted_pairs": 2000,
+        "completed_pairs": 2000,
+        "elapsed_ns": 642700
+      }
+    ]
+  },
+  "median_rate_changes_percent": {
+    "fixed_native_vs_fixed_default_insert_percent": -3.392098679234301,
+    "fixed_native_vs_archive_native_insert_percent": -5.67871065340082,
+    "fixed_default_vs_archive_native_insert_percent": -2.3668995422789774,
+    "timer_after_vs_before_percent": -6.90047085565838
+  }
+}

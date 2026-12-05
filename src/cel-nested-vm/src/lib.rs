@@ -576,7 +576,7 @@ impl Machine{
    _=>Err(Fault::InvalidPlan("String operation requires String operands".into())),
   }
  }
- fn vector(&mut self,source:Reg,moved:bool)->Result<(Vec<Value>,usize),Fault>{
+ fn vector(&mut self,source:Reg,moved:bool)->Result<(celc_mir::sum_layout::SharedVec,usize),Fault>{
   match self.operand(source,moved)?{
    Value::Vector{elements,capacity}=>Ok((elements,capacity)),
    _=>Err(Fault::InvalidPlan("operation requires Vec".into())),

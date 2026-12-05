@@ -3443,6 +3443,7 @@ fn lower_captures_profile(
  program:&Program,captures:&HashMap<String,Vec<String>>,actor_vm:bool
 )->Result<Vec<Function>>{
  let (mut functions,_)=lower_profiles(program,captures,actor_vm,None)?;
+ crate::inline::inline_small_helpers(&mut functions);
  crate::clone_elision::elide_redundant_clones(&mut functions);
  crate::borrow_shadow::shadow_audit("nested",&functions);
  Ok(functions)

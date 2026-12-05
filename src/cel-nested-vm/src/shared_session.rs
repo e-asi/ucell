@@ -194,7 +194,7 @@ fn references(shape:&ValueShape,value:&Value,domain:u64,out:&mut Vec<u64>){
         },
         (ValueShape::Struct{fields,..},Value::Record(values))=>for((_,shape),value)in fields.iter().zip(values){references(shape,value,domain,out);},
         (ValueShape::Enum{variants,..},Value::Variant{tag,payload:Some(value)})=>if let Some((_,Some(shape)))=variants.get(*tag as usize){references(shape,value,domain,out);},
-        (ValueShape::Array(shape,_),Value::Array(values))|(ValueShape::Slice(shape),Value::Slice(values))|
+        (ValueShape::Array(shape,_),Value::Array(values))|(ValueShape::Slice(shape),Value::Slice(values))=>for value in values{references(shape,value,domain,out);},
         (ValueShape::Vector(shape),Value::Vector{elements:values,..})=>for value in values{references(shape,value,domain,out);},
         (ValueShape::Map(shape),Value::Map(values))=>for(_,value)in values{references(shape,value,domain,out);},
         (ValueShape::Option(shape),Value::Some(value))|(ValueShape::Result(shape,_),Value::Ok(value))|

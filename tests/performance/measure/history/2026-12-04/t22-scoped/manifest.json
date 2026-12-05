@@ -1,0 +1,385 @@
+{
+  "head": "c74e9f21da38b84aef29b10f9b72c8b1bcf7447b",
+  "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+  "os": "Windows 11 Pro 10.0.22631",
+  "cpuSets": {
+    "allowed_mask": "0xffffffff",
+    "cpus": [
+      {
+        "core": 0,
+        "cpu": 0,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 0,
+        "cpu": 1,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 2,
+        "cpu": 2,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 2,
+        "cpu": 3,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 4,
+        "cpu": 4,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 4,
+        "cpu": 5,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 6,
+        "cpu": 6,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 6,
+        "cpu": 7,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 8,
+        "cpu": 8,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 8,
+        "cpu": 9,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 10,
+        "cpu": 10,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 10,
+        "cpu": 11,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 12,
+        "cpu": 12,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 12,
+        "cpu": 13,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 14,
+        "cpu": 14,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 14,
+        "cpu": 15,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 16,
+        "cpu": 16,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 16,
+        "cpu": 17,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 18,
+        "cpu": 18,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 18,
+        "cpu": 19,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 20,
+        "cpu": 20,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 20,
+        "cpu": 21,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 22,
+        "cpu": 22,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 22,
+        "cpu": 23,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 24,
+        "cpu": 24,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 24,
+        "cpu": 25,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 26,
+        "cpu": 26,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 26,
+        "cpu": 27,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 28,
+        "cpu": 28,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 28,
+        "cpu": 29,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 30,
+        "cpu": 30,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 30,
+        "cpu": 31,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      }
+    ]
+  },
+  "llc": 16,
+  "cpus": [
+    16,
+    18,
+    20,
+    22,
+    24,
+    26,
+    28,
+    30
+  ],
+  "trials": 8,
+  "sample_ms": 240,
+  "warmups_ms": [
+    20,
+    20,
+    20,
+    20
+  ],
+  "keys": {
+    "hot": 1,
+    "uniform": 1024
+  },
+  "write_percent": [
+    0,
+    10,
+    50,
+    100
+  ],
+  "baseline": "strong",
+  "candidate": "scoped",
+  "variants": {
+    "pure_read": [
+      "epoch",
+      "strong",
+      "scoped",
+      "locked"
+    ],
+    "with_writes": [
+      "epoch",
+      "strong",
+      "scoped"
+    ]
+  },
+  "gates": {
+    "single_core_lookup_ns_lt": 80,
+    "eight_core_read_ratio_gt": 5,
+    "non_target_ns_regression_pct_max": 5
+  },
+  "source_sha256": {
+    "tests/performance/slot-directory/affinity.rs": "1425273421934f2c0286d4739e1437423c8ef9908af03471cfa00e697891205f",
+    "tests/performance/slot-directory/bench.rs": "bbdf8b031f3acc0d7aebce5917187e12f1fdf57121a0630b5814306b0e9604b4",
+    "tests/performance/slot-directory/before_quota_fix.rs": "f2302cbb6d6f7d611d0187b8892b712d7003311ee7b5d381ec9b4e3d583869b4",
+    "tests/performance/slot-directory/before_scoped_read.rs": "96531f71e7a241cb4b90abd1224867a187414ebca5340a8533c08b7976950ef5",
+    "tests/performance/slot-directory/Cargo.toml": "0527a0764faed9ba291013a479986f688383033429b9ac0b589680d8c17754f5",
+    "tests/performance/slot-directory/Cargo.lock": "744713edca7014d272fefa25644a87d50769b694b5473eef23bc9a60e47f69df",
+    "tests/performance/slot-directory/run.mjs": "994fa307db9ed720a6e39e03d042a125e2f6be736d6780fc972a87665f3fe059",
+    "tests/performance/slot-directory/summarize.mjs": "09b626e42a2b709d63f88e9be1f62ac2011e67696923d66e9088f9494f1b6c77",
+    "src/cel-nested-vm/src/concurrent/slot_dir.rs": "db6f8212501b802a56524f6c8f86b8292458dce2aa85e0cb89db74dd3675b2ba"
+  },
+  "binary_sha256": "3418ee868d7d1064b89ac21ca5cc5fd86619909d9da9e620d4373edd73e2a8ce",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "node": "v24.8.0",
+  "build": "cargo build --release --offline --locked --manifest-path tests/performance/slot-directory/Cargo.toml --target-dir target/t22-throughput",
+  "build_env": {},
+  "started": "2026-12-04T15:14:47.668Z",
+  "status": "aborted",
+  "trials_sha256": "429578b4d444e253fcd6d18b47d05e6c142ecb40a12310f3a9c9165032765ea8",
+  "completed_samples": 150,
+  "failure": {
+    "trial": 2,
+    "variant": "epoch",
+    "cores": 4,
+    "cpus": [
+      16,
+      18,
+      20,
+      22
+    ],
+    "layout": "hot",
+    "pct": 10,
+    "expected_handle": 3022970880,
+    "read_value": 3023122432,
+    "exit_code": 101,
+    "reason": "read value did not match the requested handle generation; no acceptance statistics from this run"
+  }
+}

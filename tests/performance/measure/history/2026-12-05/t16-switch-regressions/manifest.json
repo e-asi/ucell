@@ -1,0 +1,9 @@
+﻿{
+    "head":  "c74e9f21da38b84aef29b10f9b72c8b1bcf7447b",
+    "celSha256":  "5AA8A269497BF359DC05713164ACC6C1F6761D6DCCFD5B060DC42503749ABA91",
+    "trials":  6,
+    "warmups":  4,
+    "fuel":  5000000000,
+    "experimentalActorNativeJit":  false,
+    "status":  "complete"
+}

@@ -482,7 +482,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
                 let elements: Vec<_> = node.as_ref().into_iter().flat_map(|node| node.endpoint.handle().visible_nodes())
                     .map(|name| Value::Text(name.to_string())).collect();
                 Ok(shell_value(ValueShape::Vector(Box::new(ValueShape::HeapText)),
-                    Value::Vector { capacity: elements.len(), elements }, session.check_only()))
+                    Value::Vector { capacity: elements.len(), elements: elements.into() }, session.check_only()))
             }
             Some(("setcookie" | "set_cookie", argument)) =>
                 set_cookie(node_config.as_ref(), &mut node, argument, session.check_only()),

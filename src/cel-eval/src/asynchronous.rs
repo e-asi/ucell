@@ -235,7 +235,14 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  if runtime.service_status_interval.is_some(){service.enable_events();}
  let actor=service.spawn(Arc::clone(&prepared.plan),Arc::clone(&prepared.image),1)
   .map_err(|e|error("runtime","E_ACTOR",format!("{e:?}")))?;
- let call=actor.try_call(prepared.handler,std::mem::take(&mut prepared.arguments)).map_err(|e|error("admission","E_ARGUMENTS",format!("{:?}",e.fault)))?;
+ let arguments=std::mem::take(&mut prepared.arguments);
+ let call=if prepared.service.is_none()&&prepared.catalog.is_some()&&runtime.node.is_none(){
+  // This local managed evaluation waits for its reply below. Use the bounded
+  // first slice on this thread so short handlers avoid a worker round trip.
+  actor.try_call_inline(prepared.handler,arguments)
+ }else{
+  actor.try_call(prepared.handler,arguments)
+ }.map_err(|e|error("admission","E_ARGUMENTS",format!("{:?}",e.fault)))?;
  let mut status=runtime.service_status_interval.map(crate::service_status::Watch::new);
  if let Some(status)=&mut status{status.emit("service_started",&service,(&prepared).into(),None);}
  if let(Some(status),Some(node))=(&mut status,node_diagnostics){status.attach_node(node);}

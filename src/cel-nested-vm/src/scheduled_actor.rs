@@ -272,7 +272,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}),actor_type,fail_stop,isolated}))
+   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -640,7 +640,7 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
-struct State{core:Actor,deferred_host:Option<BTreeMap<u64,crate::async_actor::Queued>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<cel_net::sockets::PartialWrite>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
@@ -650,7 +650,7 @@ pub struct ScheduledActor{
  cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
- state:Mutex<State>,
+ state:Mutex<Box<State>>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
 #[doc(hidden)]
@@ -775,7 +775,7 @@ impl ScheduledActor{
  fn pending_locked(&self,state:&State)->usize{
   self.mailbox_quota.as_ref().map_or_else(||{
    // The state guard serializes the inbox consumer cursor with the worker.
-   let deferred=state.deferred_host.as_ref().map_or(0,BTreeMap::len);
+   let deferred=state.deferred_host.as_deref().map_or(0,BTreeMap::len);
    state.core.pending()+deferred.max(unsafe{self.direct_inbox.pending_consumer()})
   },|quota|quota.count())
  }
@@ -811,6 +811,10 @@ impl ScheduledActor{
  /// thread. Only an idle, unscheduled Actor is eligible; awaits and remaining
  /// work retain the ordinary scheduler/wait-registry path. Never call this
  /// from a socket Reactor or another latency-sensitive administrative loop.
+ pub fn try_call_inline(&self,handler:u32,arguments:Vec<Value>)->Result<Call,Rejected>{
+  self.try_call_inline_with_options(handler,arguments,self.env.defaults.as_ref().clone())
+ }
+ /// Inline host call using explicitly supplied per-call options.
  pub fn try_call_inline_with_options(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
   self.admit_call(handler,arguments,&mut options,false,64)
  }
@@ -870,7 +874,7 @@ impl ScheduledActor{
    if let Err((_,_))=self.direct_inbox.push(Ingress::Host(key)){
     return Err(queued.reject(Fault::Cancelled));
    }
-   state.deferred_host.get_or_insert_with(BTreeMap::new).insert(key,queued);
+   state.deferred_host.get_or_insert_with(||Box::new(BTreeMap::new())).insert(key,queued);
    invocation
   }else{
    state.core.try_call_reported(handler,arguments,options.clone())?
@@ -917,7 +921,7 @@ impl ScheduledActor{
   self.schedule_admitted(state,inline,run_inline,if leaf_only{1}else{512});
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
- fn schedule_admitted(&self,mut state:MutexGuard<'_,State>,inline:u32,run_inline:bool,turn_limit:usize){
+ fn schedule_admitted(&self,mut state:MutexGuard<'_,Box<State>>,inline:u32,run_inline:bool,turn_limit:usize){
   if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    // The atomic token also covers direct inbox producers which do not
    // take state. Reserving it prevents a competing scheduler execution.
@@ -1362,7 +1366,7 @@ impl ScheduledActor{
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
   let partial_write=state.core.take_partial_write();
   state.wait=Some(Box::new(Slot{ticket,await_ticket:request.ticket,source,business_io,result:request.result_shape.clone(),image}));
-  if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));state.partial_write=partial_write;}
+  if matches!(source,WaitSource::Rpc(_)){state.effect=Some(Box::new(request));state.partial_write=partial_write.map(Box::new);}
   if mutex_wait{
    let result=self.claim_effect(state).ok_or(Fault::Cancelled).and_then(|effect|self.env.concurrent.wait_mutex(effect));
    match result{Ok(true)=>self.env.waits.clock.notify(true),Ok(false)=>{},Err(fault)=>{self.retire_wait(state);return Err(fault);}}
@@ -1477,7 +1481,7 @@ impl ScheduledActor{
   let WaitSource::Rpc(id)=slot.source else{return None;};
   if !self.env.waits.claim_rpc_effect(slot.ticket,id){return None;}
   let ticket=slot.ticket;let request=*state.effect.take()?;
-  let partial_write=state.partial_write.take();
+  let partial_write=state.partial_write.take().map(|p|*p);
   let options=state.core.current_options()?;
   let deadline=self.env.waits.deadline(ticket);
   Some(Effect{request,partial_write,waits:Arc::clone(&self.env.waits),ticket,id,submitted:false,options,owner:self.this.clone(),scope:state.core.current_lifetime()?,created:Instant::now(),cached_deadline:deadline,operation_deadline:None})
@@ -1532,6 +1536,7 @@ struct InlineSendCtx<'a>{
  // an unconsumed reply at a suspension/slice boundary in the cold Actor state.
  last_direct_ref:std::cell::RefCell<Option<CompletedDirectRef>>,
  process_dict:std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+ created_resources:std::cell::Cell<bool>,
  cache:std::cell::RefCell<InlineSendCache>,
  req_cache:std::cell::RefCell<InlineSendCache>,
  recv_cache:std::cell::RefCell<InlineRecvCache>,
@@ -1547,6 +1552,7 @@ impl<'a> InlineSendCtx<'a>{
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
    process_dict:std::cell::RefCell::new(process_dict),
+   created_resources:std::cell::Cell::new(false),
    cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    req_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
@@ -1586,13 +1592,55 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let outcome=if point.module=="process_dict"{
    crate::process_dict::execute(&mut self.process_dict.borrow_mut(),point.operation,args)
   }else{
-   self.actor.env.concurrent.table_point(self.actor.id,point,args)
+   let mut created=false;
+   #[cfg(feature="actor-profile")]
+   let out=crate::perf::request::table(false,||self.actor.env.concurrent.table_point(self.actor.id,point,args,&mut created));
+   #[cfg(not(feature="actor-profile"))]
+   let out=self.actor.env.concurrent.table_point(self.actor.id,point,args,&mut created);
+   if created{self.created_resources.set(true);}
+   out
   };
   let result=match outcome{
    Ok(v)=>Value::Ok(Box::new(v)),
    Err(e)=>Value::Err(Box::new(Value::Text(e))),
   };
   Ok(Some(result))
+ }
+ fn monotonic_raw(&self,op:&str)->Option<u64>{
+  let elapsed=self.actor.env.process.uptime();
+  Some(match op{
+   "monotonic_ns"=>elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+   "monotonic_us"=>elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+   "monotonic_ms"=>elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+   _=>return None,
+  })
+ }
+ fn pdict_get_raw(&self,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+  Some(crate::process_dict::get_raw(&self.process_dict.borrow(),key))
+ }
+ fn pdict_put_raw(&self,key:&[u8],val:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+  Some(crate::process_dict::put_raw(&mut self.process_dict.borrow_mut(),key,val))
+ }
+ fn pdict_erase_raw(&self,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+  Some(crate::process_dict::erase_raw(&mut self.process_dict.borrow_mut(),key))
+ }
+ fn pdict_size_raw(&self)->Option<Result<u64,String>>{
+  Some(Ok(crate::process_dict::size_raw(&self.process_dict.borrow())))
+ }
+ fn table_get_raw(&self,ordered:bool,id:u64,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+  Some(self.actor.env.concurrent.table_get_raw(self.actor.id,ordered,id,key))
+ }
+ fn table_put_raw(&self,ordered:bool,id:u64,key:&[u8],val:&[u8],if_absent:bool)->Option<Result<bool,String>>{
+  Some(self.actor.env.concurrent.table_put_raw(self.actor.id,ordered,id,key,val,if_absent))
+ }
+ fn table_remove_raw(&self,ordered:bool,id:u64,key:&[u8])->Option<Result<bool,String>>{
+  Some(self.actor.env.concurrent.table_remove_raw(self.actor.id,ordered,id,key))
+ }
+ fn table_len_raw(&self,ordered:bool,id:u64)->Option<Result<u64,String>>{
+  Some(self.actor.env.concurrent.table_len_raw(self.actor.id,ordered,id))
+ }
+ fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{
+  Some(&self.actor.env.concurrent)
  }
  // Hold one resolved local route only for this bounded, nonblocking
  // source slice. Every element still checks closure, quota and admission.
@@ -1853,7 +1901,7 @@ impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=self.env.local.get(){local.wake_if_inflight();}}
  /// Admit after already published directs. Capture the FIFO boundary under the
  /// consumer lock; the token survives another worker draining while we yield.
- fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,State>{
+ fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,Box<State>>{
   let mut state=lock(&self.state);
   let boundary=unsafe{self.direct_inbox.snapshot_boundary()};
   let mut spins=0u32;
@@ -1977,7 +2025,10 @@ impl ScheduledActor{
    }
    if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
    if self.close_failed_turn(state){
-    if let Some(ctx)=&send_ctx{let _=ctx.take_process_dict();}
+    if let Some(ctx)=&send_ctx{
+     if ctx.created_resources.get(){state.owns_resources=true;}
+     let _=ctx.take_process_dict();
+    }
     return (false,true);
    }
    state.core.apply_pending_upgrade();
@@ -1985,6 +2036,7 @@ impl ScheduledActor{
     Poll::Awaiting(_)=>{
      if let Some(request)=state.core.take_request(){
       if let Some(ctx)=&send_ctx{
+       if ctx.created_resources.get(){state.owns_resources=true;}
        if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
        state.process_dict=ctx.take_process_dict();
       }
@@ -2005,6 +2057,7 @@ impl ScheduledActor{
       }
      }else{
       if let Some(ctx)=&send_ctx{
+       if ctx.created_resources.get(){state.owns_resources=true;}
        if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
        state.process_dict=ctx.take_process_dict();
       }
@@ -2014,7 +2067,10 @@ impl ScheduledActor{
      break;
     }
     Poll::Idle|Poll::Finished{..} if state.stopping=>{
-     if let Some(ctx)=&send_ctx{let _=ctx.take_process_dict();}
+     if let Some(ctx)=&send_ctx{
+      if ctx.created_resources.get(){state.owns_resources=true;}
+      let _=ctx.take_process_dict();
+     }
      self.close_locked(state);return (false,true);
     },
     Poll::Finished{..}=>{
@@ -2026,6 +2082,7 @@ impl ScheduledActor{
    }
   }
   if let Some(ctx)=&send_ctx{
+   if ctx.created_resources.get(){state.owns_resources=true;}
    if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
    if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
   }

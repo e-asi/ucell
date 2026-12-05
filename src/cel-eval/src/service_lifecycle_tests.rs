@@ -51,7 +51,7 @@ fn service_lifecycle_arguments_and_shutdown_are_service_scoped_without_io(){
  async fn main()->Vec<String>{values:Vec<String>=await std::env::args();signal:ActorRef<Signal>=await spawn(Signal);
  await send(signal,Signal::Notify());await std::process::wait_shutdown();assert(await std::process::shutdown_requested());await stop(signal,Signal);return values;}"#;
  let result=evaluate_with_runtime(source,Mode::Program,Options::default(),runtime).unwrap();
- assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::Vector{elements:vec![Value::Text("hello world".into()),Value::Text("你好".into()),Value::Text("--json".into())],capacity:3}));
+ assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::Vector{elements:vec![Value::Text("hello world".into()),Value::Text("你好".into()),Value::Text("--json".into())].into(),capacity:3}));
  assert!(context.requested());assert!(!other.requested());
  assert!(cel_nested_vm::process::Context::new(vec!["\0".into()],Arc::new(AtomicBool::new(false))).is_err());
  assert!(cel_nested_vm::process::Context::new(vec!["x".repeat(4097)],Arc::new(AtomicBool::new(false))).is_err());

@@ -43,7 +43,7 @@ fn main() {
             .collect();
         let keys = Value::Vector {
             capacity: elements.len(),
-            elements,
+            elements: elements.into(),
         };
         assert_eq!(
             call(&mut session, put, vec![table.clone(), keys.clone(), keys]),

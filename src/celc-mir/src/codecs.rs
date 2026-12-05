@@ -255,7 +255,7 @@ fn binary_matches(subject: &[u8], pattern: &[u8]) -> Result<Value> {
         return Err("binary exceeds 512KiB".into());
     }
     if pattern.is_empty() {
-        return Ok(Value::Vector { elements: vec![], capacity: 0 });
+        return Ok(Value::Vector { elements: Default::default(), capacity: 0 });
     }
     let finder = memchr::memmem::Finder::new(pattern);
     let mut out = Vec::new();
@@ -266,7 +266,7 @@ fn binary_matches(subject: &[u8], pattern: &[u8]) -> Result<Value> {
         out.push(Value::Record(vec![Value::U64(abs as u64), Value::U64(pattern.len() as u64)]));
         pos = abs + pattern.len();
     }
-    Ok(Value::Vector { capacity: out.len(), elements: out })
+    Ok(Value::Vector { capacity: out.len(), elements: out.into() })
 }
 
 fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
@@ -274,7 +274,7 @@ fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
         return Err("binary exceeds 512KiB".into());
     }
     if pattern.is_empty() {
-        return Ok(Value::Vector { elements: vec![Value::Bytes(subject.to_vec().into())], capacity: 1 });
+        return Ok(Value::Vector { elements: vec![Value::Bytes(subject.to_vec().into())].into(), capacity: 1 });
     }
     let finder = memchr::memmem::Finder::new(pattern);
     let mut out = Vec::new();
@@ -289,7 +289,7 @@ fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
         }
     }
     out.push(Value::Bytes(subject[pos..].to_vec().into()));
-    Ok(Value::Vector { capacity: out.len(), elements: out })
+    Ok(Value::Vector { capacity: out.len(), elements: out.into() })
 }
 
 fn binary_replace(subject: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> Result<Vec<u8>> {
@@ -574,7 +574,7 @@ mod tests{
    assert!(matches!(execute_builtin(JsonFloat,&[&Value::Float(FloatValue::F64(x.to_bits()))]),Ok(Value::Err(_))));
   }
   let keys=execute_builtin(JsonKeys,&[&json(serde_json::json!({"z":1,"a":0})).unwrap()]).unwrap();
-  assert_eq!(keys,some(Some(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("z".into())],capacity:2})));
+  assert_eq!(keys,some(Some(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("z".into())].into(),capacity:2})));
   for body in [vec![],vec![255,0],vec![1;65536]] {
    let wire=crate::http::encode_chunked(&body).unwrap();
    assert_eq!(crate::http::decode_chunked(&wire,65536).unwrap(),body);
@@ -632,7 +632,7 @@ mod tests{
   assert_eq!(execute("std::config::boolean",&[&json(merged.clone()).unwrap(),&Value::Text("a".into()),&Value::Bool(false)]).unwrap(),Value::Ok(Box::new(Value::Bool(true))));
   assert_eq!(execute("std::config::string",&[&json(merged.clone()).unwrap(),&Value::Text("zz".into()),&Value::Text("fallback".into())]).unwrap(),Value::Text("fallback".into()));
   assert!(matches!(execute("std::config::required",&[&json(merged.clone()).unwrap(),&Value::Text("zz".into())]).unwrap(),Value::Err(_)));
-  assert_eq!(execute("std::config::keys",&[&json(merged.clone()).unwrap()]).unwrap(),Value::Ok(Box::new(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("b".into()),Value::Text("c".into())],capacity:3})));
+  assert_eq!(execute("std::config::keys",&[&json(merged.clone()).unwrap()]).unwrap(),Value::Ok(Box::new(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("b".into()),Value::Text("c".into())].into(),capacity:3})));
   let updated=execute("std::config::set",&[&json(merged.clone()).unwrap(),&Value::Text("d".into()),&Value::Text("5".into())]).unwrap();
   let Value::Ok(updated)=updated else{panic!("set must succeed")};assert_eq!(config_get(&document(&updated).unwrap(),"d").and_then(Json::as_str),Some("5"));
  }
@@ -642,7 +642,7 @@ mod tests{
   assert!(matches!(execute("std::text::decode_utf8",&[&Value::Bytes(vec![255].into())]).unwrap(),Value::Err(_)));
   let hex=execute("std::binary::hex_encode",&[&encoded]).unwrap();assert_eq!(execute("std::binary::hex_decode",&[&hex]).unwrap(),Value::Ok(Box::new(encoded)));
   for text in ["0","gg","你好"]{assert!(matches!(execute("std::binary::hex_decode",&[&Value::Text(text.into())]).unwrap(),Value::Err(_)));}
-  let value=execute("std::json::string",&[&original]).unwrap();let array=execute("std::json::array",&[&Value::Vector{elements:vec![value],capacity:1}]).unwrap();assert_eq!(parse(&json_text(&array).unwrap()).unwrap(),serde_json::json!(["你\0😀"]));
+  let value=execute("std::json::string",&[&original]).unwrap();let array=execute("std::json::array",&[&Value::Vector{elements:vec![value].into(),capacity:1}]).unwrap();assert_eq!(parse(&json_text(&array).unwrap()).unwrap(),serde_json::json!(["你\0😀"]));
  }
  #[test]
  fn hex_decode_accepts_only_digit_pairs_and_preserves_errors_and_limits(){
@@ -685,7 +685,7 @@ mod tests{
  #[test]
  fn binary_concat_parts_preserves_order_and_enforces_the_total_limit(){
   let concat=|elements:Vec<Value>| {
-   let parts=Value::Vector{capacity:elements.len(),elements};
+   let parts=Value::Vector{capacity:elements.len(),elements:elements.into()};
    execute_builtin(ValueBuiltin::BinaryConcatParts,&[&parts])
   };
   assert_eq!(concat(vec![]),Ok(Value::Ok(Box::new(Value::Bytes(vec![].into())))));
@@ -735,7 +735,7 @@ mod tests{
    elements: vec![
     Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(b"alpha".repeat(30).into())]),
     Value::Record(vec![Value::Text("dir/b.bin".into()), Value::Bytes(vec![1, 2, 3, 4].into())]),
-   ],
+   ].into(),
   };
   let Value::Ok(archive) = execute_builtin(ValueBuiltin::ZipCreate, &[&entries]).unwrap() else {
    panic!("zip create failed");
@@ -749,7 +749,7 @@ mod tests{
 
   let bad_entries = Value::Vector {
    capacity: 1,
-   elements: vec![Value::Record(vec![Value::Text("../evil".into()), Value::Bytes(b"x".to_vec().into())])],
+   elements: vec![Value::Record(vec![Value::Text("../evil".into()), Value::Bytes(b"x".to_vec().into())])].into(),
   };
   assert!(matches!(execute_builtin(ValueBuiltin::ZipCreate, &[&bad_entries]).unwrap(), Value::Err(_)));
 
@@ -844,7 +844,7 @@ mod tests{
     elements: vec![
      Value::Record(vec![Value::U64(0), Value::U64(2)]),
      Value::Record(vec![Value::U64(2), Value::U64(2)]),
-    ],
+    ].into(),
    }
   );
   assert_eq!(

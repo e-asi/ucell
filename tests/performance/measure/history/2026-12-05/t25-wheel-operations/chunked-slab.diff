@@ -1,0 +1,210 @@
+diff --git a/src/cel-timer/src/wheel.rs b/src/cel-timer/src/wheel.rs
+index 90d5de2c..c3f6d17e 100644
+--- a/src/cel-timer/src/wheel.rs
++++ b/src/cel-timer/src/wheel.rs
+@@ -2,6 +2,7 @@
+ //! buckets, compact generational slab slots, and exact sub-millisecond `Instant` ordering.
+ 
+ use std::num::NonZeroU64;
++use std::ops::{Index, IndexMut};
+ use std::sync::atomic::{AtomicU32, Ordering};
+ use std::time::Instant;
+ 
+@@ -9,6 +10,7 @@ const LEVELS: usize = 4;
+ const SLOTS: usize = 64;
+ const NONE: u32 = u32::MAX;
+ const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
++const NODES_PER_CHUNK: usize = 256;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub struct TimerHandle(NonZeroU64);
+@@ -36,11 +38,58 @@ struct Node<T> {
+     payload: Option<T>,
+ }
+ 
++// Keep live nodes in place when the slab grows. Handles and bucket links
++// still use a single dense index.
++struct NodeSlab<T> {
++    chunks: Vec<Vec<Node<T>>>,
++    len: usize,
++}
++
++impl<T> NodeSlab<T> {
++    fn new() -> Self {
++        Self { chunks: Vec::new(), len: 0 }
++    }
++
++    fn len(&self) -> usize {
++        self.len
++    }
++
++    fn capacity(&self) -> usize {
++        self.chunks.len() * NODES_PER_CHUNK
++    }
++
++    fn get(&self, index: usize) -> Option<&Node<T>> {
++        self.chunks.get(index / NODES_PER_CHUNK)?.get(index % NODES_PER_CHUNK)
++    }
++
++    fn push(&mut self, node: Node<T>) {
++        if self.len % NODES_PER_CHUNK == 0 {
++            self.chunks.push(Vec::with_capacity(NODES_PER_CHUNK));
++        }
++        self.chunks.last_mut().unwrap().push(node);
++        self.len += 1;
++    }
++}
++
++impl<T> Index<usize> for NodeSlab<T> {
++    type Output = Node<T>;
++
++    fn index(&self, index: usize) -> &Self::Output {
++        &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
++    }
++}
++
++impl<T> IndexMut<usize> for NodeSlab<T> {
++    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
++        &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
++    }
++}
++
+ /// 4-level (64^4 = 16,777,216 ms ≈ 4.66 h) hierarchical timing wheel plus overflow list.
+ pub struct HierarchicalWheel<T> {
+     origin: Option<Instant>,
+     current_tick: u64,
+-    nodes: Vec<Node<T>>,
++    nodes: NodeSlab<T>,
+     free: u32,
+     order: u64,
+     first_generation: u32,
+@@ -69,7 +118,7 @@ impl<T> HierarchicalWheel<T> {
+         Self {
+             origin: None,
+             current_tick: 0,
+-            nodes: Vec::new(),
++            nodes: NodeSlab::new(),
+             free: NONE,
+             order: 0,
+             first_generation: 1,
+@@ -133,12 +182,26 @@ impl<T> HierarchicalWheel<T> {
+         }
+     }
+ 
++    fn bucket_tail(&self, bucket: u16) -> u32 {
++        if bucket == OVERFLOW_BUCKET {
++            self.overflow_tail
++        } else {
++            self.tails[bucket as usize / SLOTS][bucket as usize % SLOTS]
++        }
++    }
++
+     fn link_node(&mut self, id: u32, bucket: u16) {
+-        self.nodes[id as usize].bucket = bucket;
++        let tail = self.bucket_tail(bucket);
++        let node = &mut self.nodes[id as usize];
++        node.bucket = bucket;
++        node.prev = tail;
++        node.next = NONE;
++        let at = node.at;
++        self.append_to_bucket(id, bucket, tail, at);
++    }
++
++    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, at: Instant) {
+         if bucket == OVERFLOW_BUCKET {
+-            let tail = self.overflow_tail;
+-            self.nodes[id as usize].prev = tail;
+-            self.nodes[id as usize].next = NONE;
+             if tail == NONE {
+                 self.overflow_head = id;
+             } else {
+@@ -149,9 +212,6 @@ impl<T> HierarchicalWheel<T> {
+         }
+         let level = (bucket as usize) / SLOTS;
+         let slot = (bucket as usize) % SLOTS;
+-        let tail = self.tails[level][slot];
+-        self.nodes[id as usize].prev = tail;
+-        self.nodes[id as usize].next = NONE;
+         if tail == NONE {
+             self.heads[level][slot] = id;
+             self.tails[level][slot] = id;
+@@ -160,12 +220,8 @@ impl<T> HierarchicalWheel<T> {
+                 self.l0_ordered |= 1u64 << slot;
+             }
+         } else {
+-            if level == 0 {
+-                let tail_at = self.nodes[tail as usize].at;
+-                let cur_at = self.nodes[id as usize].at;
+-                if cur_at < tail_at {
+-                    self.l0_ordered &= !(1u64 << slot);
+-                }
++            if level == 0 && at < self.nodes[tail as usize].at {
++                self.l0_ordered &= !(1u64 << slot);
+             }
+             self.nodes[tail as usize].next = id;
+             self.tails[level][slot] = id;
+@@ -208,8 +264,6 @@ impl<T> HierarchicalWheel<T> {
+                 }
+             }
+         }
+-        self.nodes[id as usize].prev = NONE;
+-        self.nodes[id as usize].next = NONE;
+     }
+ 
+     fn ensure_l0_sorted(&mut self, slot: usize) {
+@@ -265,7 +319,7 @@ impl<T> HierarchicalWheel<T> {
+                 if let Some(generation) = self.highest_generation.checked_add(1) {
+                     self.first_generation = generation;
+                     self.highest_generation = generation;
+-                    self.nodes = Vec::new();
++                    self.nodes = NodeSlab::new();
+                     self.free = NONE;
+                     self.order = 0;
+                 }
+@@ -289,14 +343,16 @@ impl<T> HierarchicalWheel<T> {
+             self.free = node.next;
+             (id, node.generation)
+         };
++        let bucket = Self::bucket_for(self.current_tick, tick);
++        let tail = self.bucket_tail(bucket);
+         let node = Node {
+             at,
+             tick,
+             order,
+             generation,
+-            prev: NONE,
++            prev: tail,
+             next: NONE,
+-            bucket: 0,
++            bucket,
+             payload: Some(payload),
+         };
+         if id as usize == self.nodes.len() {
+@@ -304,8 +360,7 @@ impl<T> HierarchicalWheel<T> {
+         } else {
+             self.nodes[id as usize] = node;
+         }
+-        let bucket = Self::bucket_for(self.current_tick, tick);
+-        self.link_node(id, bucket);
++        self.append_to_bucket(id, bucket, tail, at);
+         let earliest = self.earliest.get_mut();
+         if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
+             *earliest = id;
+@@ -372,8 +427,6 @@ impl<T> HierarchicalWheel<T> {
+         self.bitmaps[level] &= !(1u64 << slot);
+         while cur != NONE {
+             let next = self.nodes[cur as usize].next;
+-            self.nodes[cur as usize].prev = NONE;
+-            self.nodes[cur as usize].next = NONE;
+             let tick = self.nodes[cur as usize].tick;
+             let bucket = Self::bucket_for(self.current_tick, tick);
+             self.link_node(cur, bucket);
+@@ -387,8 +440,6 @@ impl<T> HierarchicalWheel<T> {
+         self.overflow_tail = NONE;
+         while cur != NONE {
+             let next = self.nodes[cur as usize].next;
+-            self.nodes[cur as usize].prev = NONE;
+-            self.nodes[cur as usize].next = NONE;
+             let tick = self.nodes[cur as usize].tick;
+             let bucket = Self::bucket_for(self.current_tick, tick);
+             self.link_node(cur, bucket);

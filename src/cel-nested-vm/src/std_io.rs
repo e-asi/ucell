@@ -637,7 +637,7 @@ fn resolve(arguments:Vec<Value>)->io::Result<Value>{
  let mut args=arguments.into_iter();let(Some(Value::Text(host)),Some(Value::U64(port)))=(args.next(),args.next())else{return Err(input("invalid DNS arguments"))};
  let mut seen=std::collections::HashSet::new();let mut addresses=vec![];
  for address in (host.as_str(),port as u16).to_socket_addrs()?{if seen.insert(address){addresses.push(Value::Text(address.to_string()));if addresses.len()==16{break;}}}
- if addresses.is_empty(){return Err(io::Error::new(io::ErrorKind::NotFound,"DNS returned no addresses"));}let capacity=addresses.len();Ok(Value::Vector{elements:addresses,capacity})
+ if addresses.is_empty(){return Err(io::Error::new(io::ErrorKind::NotFound,"DNS returned no addresses"));}let capacity=addresses.len();Ok(Value::Vector{elements:addresses.into(),capacity})
 }
 fn reject_relative_symlinks(root:&Path,relative:&Path)->io::Result<()>{
  let mut cur=root.to_path_buf();
