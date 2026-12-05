@@ -1,0 +1,32 @@
+[package]
+name = "cel-release"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-arb = { path = "../cel-arb" }
+cel-cache = { path = "../cel-cache" }
+cel-loader = { path = "../cel-loader" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-native-adapter = { path = "../cel-native-adapter" }
+cel-app = { path = "../cel-app" }
+cel-schema = { path = "../cel-schema" }
+ed25519-dalek = "2"
+cel-lifecycle = { path = "../cel-lifecycle" }
+cel-counter = { path = "../cel-counter" }
+cel-wire = { path = "../cel-wire" }
+cel-async-host = { path = "../cel-async-host" }
+cel-async-vm = { path = "../cel-async-vm" }
+celc-continuation = { path = "../celc-continuation" }
+cel-runtime = { path = "../cel-runtime" }
+cel-abi = { path = "../cel-abi" }
+cel-inbox = { path = "../cel-inbox" }
+cel-effects-executor = { path = "../cel-effects-executor" }
+cel-timer = { path = "../cel-timer" }
+cel-net = { path = "../cel-net" }
+sha2 = "0.10"
+cel-nested-vm = { path = "../cel-nested-vm" }
+
+[dev-dependencies]
+celc-parser = { path = "../celc-parser" }

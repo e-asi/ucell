@@ -1,0 +1,7 @@
+[package]
+name = "celc-parser"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+[dependencies]
+celc-lexer = { path = "../celc-lexer" }

@@ -1,6 +1,6 @@
 // Frozen reference service checks: bounded functional I/O, never benchmarks.
 const fs=require('fs'),path=require('path'),net=require('net'),tls=require('tls'),assert=require('assert'),{spawn,spawnSync}=require('child_process');
-const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/frozen-http-check')),binary=path.resolve(process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/frozen-http-check')),binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 fs.mkdirSync(work,{recursive:true});const pause=ms=>new Promise(r=>setTimeout(r,ms));const active=new Set();
 const relative=p=>path.relative(root,p).split(path.sep).join('/');
 async function port(){const s=net.createServer();await new Promise((r,j)=>{s.once('error',j);s.listen(0,'127.0.0.1',r);});const p=s.address().port;await new Promise(r=>s.close(r));return p;}

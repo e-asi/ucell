@@ -1,0 +1,262 @@
+//! 基于 eGLock（AICells，MIT）的同域分槽键锁。
+module std_glock.
+export [LockPool, LockKey, LockRead, LockWrite, Txn, new/1, close/1, slot/2,
+        key/1, table_key/2, try_lock/2, lock/2, lock_timeout/3, release/2,
+        try_lock_many/2, lock_many/2, lock_many/3, release_many/2, holder/2, holders/2,
+        lock_apply/3, lock_apply/4, lock_apply_many/3, lock_apply_many/4,
+        lock_get/2, lock_get/3, txn/3, txn/4].
+
+struct LockPool { slots: Vec<u64> }
+struct LockKey { table: Option<u64>, bytes: Binary }
+struct LockRead { target: LockKey, fallback: Option<Binary> }
+struct LockWrite { target: LockKey, value: Option<Binary> }
+enum Txn<T> { Keep(T), Write({T, Vec<LockWrite>}) }
+
+/// 由长期存活的 Actor 创建，再把同一个锁池传给所有参与者。
+fn new(stripes: u64) -> Result<LockPool, String> {
+    if stripes == 0 orelse stripes > 4096 -> begin return Err("lock stripes must be 1..4096"); end end
+    slots: Vec<u64> = vec_with_capacity(stripes);
+    while len(slots) < stripes {
+        case std_mutex:new() of
+            Ok(handle) -> vec_push(slots, handle);
+            Err(error) -> begin _ = close(LockPool { slots: slots }); return Err(error); end
+        end;
+    }
+    return Ok(LockPool { slots: slots });
+}
+
+fn close(pool: LockPool) -> Result<bool, String> {
+    changed = false;
+    for handle in pool.slots {
+        if std_mutex:close(handle)? -> begin changed = true; end end
+    }
+    return Ok(changed);
+}
+
+/// 哈希碰撞使不同键共用锁槽。相同字节串总是映射到同一槽。
+fn slot(pool: LockPool, bytes: Binary) -> Result<u64, String> {
+    count = len(pool.slots);
+    if count == 0 -> begin return Err("empty lock pool"); end end
+    hash: u64 = 0;
+    i: u64 = 0;
+    while i < len(bytes) {
+        hash = (hash * 257 + bytes[i] + 1) % 4294967291;
+        i += 1;
+    }
+    return Ok(pool.slots[hash % count]);
+}
+
+fn key(bytes: Binary) -> LockKey { return LockKey { table: None, bytes: bytes }; }
+fn table_key(table: u64, bytes: Binary) -> LockKey {
+    return LockKey { table: Some(table), bytes: bytes };
+}
+
+fn key_bytes(target: LockKey) -> Binary {
+    table_id = clone(target).table;
+    bytes = target.bytes;
+    return case table_id of
+        None -> bytes;
+        Some(table) -> <<table:64/big, bytes/binary>>
+    end;
+}
+
+fn try_lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
+    return std_mutex:try_lock(slot(pool, bytes)?);
+}
+
+fn lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
+    return lock_timeout(pool, bytes, 5000);
+}
+
+fn lock_timeout(pool: LockPool, bytes: Binary, timeout_ms: u64) -> Result<bool, String> {
+    return std_mutex:lock_timeout(slot(pool, bytes)?, timeout_ms);
+}
+
+fn release(pool: LockPool, bytes: Binary) -> Result<bool, String> {
+    return std_mutex:unlock(slot(pool, bytes)?);
+}
+
+fn holder(pool: LockPool, bytes: Binary) -> Result<Option<u64>, String> {
+    return std_mutex:holder(slot(pool, bytes)?);
+}
+
+fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String> {
+    owners: Vec<Option<u64>> = vec_with_capacity(len(keys));
+    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?); }
+    return Ok(owners);
+}
+
+fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
+    handles: Vec<u64> = vec_with_capacity(len(keys));
+    for bytes in keys { vec_push(handles, slot(clone(pool), bytes)?); }
+    return Ok(std_lists:usort(handles));
+}
+
+fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
+    left = count;
+    failure: Option<String> = None;
+    while left > 0 {
+        left -= 1;
+        case std_mutex:unlock(handles[left]) of
+            Ok(_) -> _ = 0;
+            Err(error) -> failure = Some(error)
+        end;
+    }
+    return case failure of None -> Ok(true); Some(error) -> Err(error) end;
+}
+
+fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
+    i: u64 = 0;
+    while i < len(handles) {
+        handle = handles[i];
+        case std_mutex:try_lock(handle) of
+            Ok(true) -> i += 1;
+            Ok(false) -> begin release_prefix(handles, i)?; return Ok(Some(handle)); end;
+            Err(error) -> begin _ = release_prefix(handles, i); return Err(error); end
+        end;
+    }
+    return Ok(None);
+}
+
+fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
+    if timeout_ms > 86400000 -> begin return Err("lock timeout exceeds 24 hours"); end end
+    start: u64 = 0;
+    if timeout_ms > 0 -> begin start = std_time:monotonic_ms(); end end
+    while true {
+        case try_slots(clone(handles))? of
+            None -> begin return Ok(true); end;
+            Some(handle) -> begin
+                if timeout_ms == 0 -> begin return Ok(false); end end
+                elapsed = std_time:monotonic_ms() - start;
+                if elapsed >= timeout_ms -> begin return Ok(false); end end
+                // All acquired slots were released. Park on the blocked slot,
+                // then return its grant before retrying the complete batch.
+                if not std_mutex:lock_timeout(handle, timeout_ms - elapsed)? -> begin return Ok(false); end end
+                std_mutex:unlock(handle)?;
+                if std_time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false); end end
+            end
+        end;
+    }
+    return Ok(false);
+}
+
+fn try_lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
+    return lock_many(pool, keys, 0);
+}
+
+fn lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64) -> Result<bool, String> {
+    return acquire(slots_for(pool, keys)?, timeout_ms);
+}
+
+fn lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> { return lock_many(pool, keys, 5000); }
+
+fn release_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
+    handles = slots_for(pool, keys)?;
+    return release_prefix(clone(handles), len(handles));
+}
+
+fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -> Result<T, String> {
+    return lock_apply(pool, bytes, action, 5000);
+}
+
+fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
+    handle = slot(pool, bytes)?;
+    if not std_mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
+    defer { _ = std_mutex:unlock(handle); }
+    return action();
+}
+
+fn apply_many<T>(handles: Vec<u64>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
+    if not acquire(clone(handles), timeout_ms)? -> begin return Err("lock timeout"); end end
+    defer { _ = release_prefix(clone(handles), len(handles)); }
+    return action();
+}
+
+fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
+    return apply_many(slots_for(pool, keys)?, action, timeout_ms);
+}
+
+fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>) -> Result<T, String> {
+    return lock_apply_many(pool, keys, action, 5000);
+}
+
+fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
+    out: Vec<Option<Binary>> = vec_with_capacity(len(reads));
+    for item in reads {
+        value = case item.target.table of
+            None -> item.fallback;
+            Some(table) -> case std_table:get(table, clone(item.target.bytes))? of
+                Some(bytes) -> Some(bytes);
+                None -> item.fallback
+            end
+        end;
+        vec_push(out, value);
+    }
+    return Ok(out);
+}
+
+fn read_slots(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<u64>, String> {
+    keys: Vec<Binary> = [key_bytes(item.target) || item <- reads];
+    return slots_for(pool, keys);
+}
+
+fn lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64) -> Result<Vec<Option<Binary>>, String> {
+    handles = read_slots(pool, clone(reads))?;
+    read: Fn<Result<Vec<Option<Binary>>, String>> = fn_ref(read_all, reads);
+    return apply_many(handles, read, timeout_ms);
+}
+
+fn lock_get(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> { return lock_get(pool, reads, 5000); }
+
+fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
+    table = clone(target).table;
+    bytes = target.bytes;
+    for item in reads {
+        this_table = clone(item.target).table;
+        this_bytes = item.target.bytes;
+        same_table = case {table, this_table} of
+            {Some(a), Some(b)} -> a == b;
+            {None, None} -> true;
+            _ -> false
+        end;
+        if same_table andalso len(this_bytes) == len(bytes)
+            andalso std_binary:starts_with(this_bytes, clone(bytes)) -> begin return true; end end
+    }
+    return false;
+}
+
+fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>) -> Result<T, String> {
+    snapshot = read_all(clone(reads))?;
+    case action(snapshot)? of
+        Txn::Keep(value) -> begin return Ok(value); end;
+        Txn::Write(batch) -> begin
+            {value, writes} = batch;
+            for write in clone(writes) {
+                if not write_allowed(clone(reads), write.target) -> begin return Err("transaction write requires a locked key"); end end
+            }
+            for write in writes {
+                target = clone(write.target);
+                table_id = clone(target).table;
+                bytes = target.bytes;
+                case table_id of
+                    None -> _ = 0;
+                    Some(table) -> case write.value of
+                        None -> _ = std_table:remove(table, bytes)?;
+                        Some(value_bytes) -> _ = std_table:put(table, bytes, value_bytes)?
+                    end
+                end;
+            }
+            return Ok(value);
+        end
+    end;
+}
+
+fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64) -> Result<T, String> {
+    handles = read_slots(pool, clone(reads))?;
+    run: Fn<Result<T, String>> = fn_ref(update, reads, action);
+    return apply_many(handles, run, timeout_ms);
+}
+
+fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>) -> Result<T, String> {
+    return txn(pool, reads, action, 5000);
+}

@@ -1,0 +1,586 @@
+//! Bounded line/block Shell protocol; prompts only on an interactive terminal.
+use super::*;
+use std::io::{BufRead, IsTerminal};
+use crate::shell::{Config, Session};
+use cel_distributed::{cookie::Cookie, rpc_node};
+use celc_lexer::{Kind, Token, tokenize};
+use celc_mir::value_wire::{ListReader, ListTail};
+use celc_parser::list_patterns::LINKED_LIST;
+
+const HELP: &str = "help()., bindings()., definitions()., drop(\"name\")., reset()., quit().\n\
+load(\"app.math\"). checks and loads a module from --module-root (default: .).\n\
+A qualified module call searches -pa directories, the module root, -pz directories and CEL_CODE_PATH (or UCELL_CODE_PATH).\n\
+observer:start(). opens the VM Observer on 127.0.0.1:8080. Use observer:start(Port). to select a port.\n\
+reload(). checks all loaded modules and their dependencies before replacing them together.\n\
+modules(). lists explicit imports and all loaded modules, including dependencies.\n\
+node(). displays the local name; nodes(). lists connected visible peers.\n\
+setcookie(\"secret\"). sets the cookie for new connections on a named Shell.\n\
+reset(). clears bindings, definitions, modules, and local Actors.\n\
+End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
+Use abort() or :abort to discard pending multiline input.\n\
+Use user_default::help(). to call a session operation shadowed by a user definition.\n\
+Statements and expressions retain root bindings, including across implicit suspension.\n\
+Submit function, type, and actor definitions separately from expressions.\n\
+Define macros with -define(name, expression). and expand with ?name.\n\
+Use -ifdef(NAME). or -ifndef(NAME)., optionally -else., and close with -endif.";
+
+// Session operations are dispatched only for a complete, standalone call.
+fn command<'a>(tokens: &'a [Token], session: &Session) -> Option<(&'a str, Option<&'a str>)> {
+    let [body @ .., Token { kind: Kind::Eof, .. }] = tokens else { return None };
+    let (body, terminated) = match body {
+        [body @ .., Token { kind: Kind::Symbol("." | ";"), .. }] => (body, true),
+        _ => (body, false),
+    };
+    let (body, explicit) = match body {
+        [Token { kind: Kind::Ident(namespace), .. }, Token { kind: Kind::Symbol("::"), .. }, rest @ ..]
+            if namespace == "user_default" => (rest, true),
+        _ => (body, false),
+    };
+    let result = match body {
+        [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
+            Token { kind: Kind::Symbol(")"), .. }]
+            if name == "abort" || (terminated && matches!(name.as_str(), "help" | "bindings" | "definitions" | "modules" | "reload" | "reset" | "quit" | "node" | "nodes" | "setcookie" | "set_cookie")) =>
+            Some((name.as_str(), None)),
+        [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
+            Token { kind: Kind::String(argument), .. }, Token { kind: Kind::Symbol(")"), .. }]
+            if terminated && matches!(name.as_str(), "load" | "drop" | "setcookie" | "set_cookie") => Some((name.as_str(), Some(argument.as_str()))),
+        _ => None,
+    };
+    result.filter(|(name, _)| explicit || !session.has_user_name(name))
+}
+
+fn needs_more_input(tokens: &[Token]) -> bool {
+    use celc_parser::syntax_boundaries::{self as boundary,WordBoundary};
+    let mut closers=Vec::new();
+    let mut function_type=false;
+    for (index,token) in tokens.iter().enumerate(){
+        if boundary::starts_lambda(&tokens[index..]){
+            closers.push(("lambda",false));continue;
+        }
+        let top=closers.last().map(|(close,_)|*close);
+        if let Some(word)=boundary::word_boundary(tokens,index,top){
+            match word{
+                WordBoundary::Open(close)=>{
+                    if token.kind==Kind::Keyword("begin")&&top==Some("lambda"){closers.pop();}
+                    closers.push((close,token.kind==Kind::Keyword("if")));
+                }
+                WordBoundary::Switch(close)=>{*closers.last_mut().unwrap()=(close,false);}
+            }
+            continue;
+        }
+        match token.kind {
+            Kind::Symbol(":") if closers.last().is_some_and(|(close, _)| *close == "lambda") =>
+                closers.last_mut().unwrap().1 = true,
+            Kind::Symbol(":") if closers.is_empty() && index > 0 && tokens[index - 1].kind == Kind::Symbol(")") =>
+                function_type = true,
+            Kind::Symbol("->") => {
+                if let Some(&("lambda", typed)) = closers.last() {
+                    closers.pop();
+                    if typed || !celc_parser::legacy_arrow_tail(&tokens[index + 1..]) {
+                        closers.push(("end", false));
+                    }
+                } else if let Some((_, expecting_arrow)) = closers.last_mut() {
+                    *expecting_arrow = false;
+                } else if function_type || !celc_parser::legacy_arrow_tail(&tokens[index + 1..]) {
+                    closers.push((".", false));
+                }
+            }
+            Kind::Symbol("{") => {
+                if matches!(closers.last(), Some(&("lambda", _))) { closers.pop(); }
+                if closers.last() == Some(&("end", true)) {
+                    let map = index.checked_sub(1).is_some_and(|previous| tokens[previous].kind == Kind::Symbol("#"));
+                    let record = matches!(tokens.get(index + 1).map(|token| &token.kind), Some(Kind::Ident(_))) &&
+                        matches!(tokens.get(index + 2).map(|token| &token.kind), Some(Kind::Symbol(":")));
+                    if !map && !record { return false; }
+                }
+                closers.push(("}", false));
+            }
+            Kind::Symbol(".") if closers.last() == Some(&(".", false)) &&
+                !tokens.get(index + 1).is_some_and(|next| matches!(next.kind, Kind::Ident(_)) && token.span.end == next.span.start) =>
+                { closers.pop(); }
+            Kind::Symbol("(") => closers.push((")", false)),
+            Kind::Symbol("[") => closers.push(("]", false)),
+            Kind::Symbol("<<") => closers.push((">>", false)),
+            Kind::Symbol(">>") if closers.last() == Some(&(">>", false)) => { closers.pop(); }
+            Kind::Symbol(close @ ("}" | ")" | "]")) | Kind::Keyword(close @ "end") if !closers.pop().is_some_and(|(expected,_)|boundary::matches_close(expected,close)) => { return false; },
+            _ => {}
+        }
+    }
+    let has_terminator = matches!(
+        tokens,
+        [.., Token { kind: Kind::Symbol("."), .. }, Token { kind: Kind::Eof, .. }]
+    );
+    let const_terminated = matches!(tokens.first().map(|t| &t.kind), Some(Kind::Keyword("const")))
+        && matches!(tokens, [.., Token {kind: Kind::Symbol(";"), ..}, Token {kind: Kind::Eof, ..}]);
+    !closers.is_empty() || !(has_terminator || const_terminated)
+}
+fn write_line(text: &str) -> bool {
+    let mut output = io::stdout().lock();
+    writeln!(output, "{text}").and_then(|()| output.flush()).is_ok()
+}
+fn event(name: &str, detail: &str, json: bool) -> bool {
+    if !json { return write_line(detail); }
+    let mut writer = Json::new();
+    let result = (|| {
+        writer.raw("{\"event\":")?; writer.string(name)?;
+        writer.raw(",\"protocol\":\"cer-shell-v1\",\"detail\":")?;
+        writer.string(detail)?; writer.raw("}")
+    })();
+    result.is_ok() && write_line(&writer.text)
+}
+fn response(id: u64, result: std::result::Result<Execution, Vec<Diagnostic>>, json: bool, raw_shape: Option<&ValueShape>) -> bool {
+    if !json {
+        return plain_response(result, raw_shape).is_ok();
+    }
+    let fallback = "{\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"output\",\"code\":\"E_JSON_LIMIT\",\"message\":\"Shell result exceeds report limit\"}],\"checkedOnly\":false,\"resultType\":null,\"stats\":null}";
+    let encoded = encode_report(&result).unwrap_or_else(|()| fallback.into());
+    let mut writer = Json::new();
+    if writer.raw(&format!("{{\"requestId\":\"{id}\",")).and_then(|()| writer.raw(&encoded[1..])).is_err() {
+        return write_line(&format!("{{\"requestId\":\"{id}\",{}", &fallback[1..]));
+    }
+    write_line(&writer.text)
+}
+// Unlike a one-shot command, semantic failure must not be confused with
+// stdout failure. Use fallible writes so a broken pipe closes the Shell.
+fn plain_response(result: std::result::Result<Execution, Vec<Diagnostic>>, raw_shape: Option<&ValueShape>) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    let mut errors = io::stderr().lock();
+    match result {
+        Err(diagnostics) => for diagnostic in diagnostics {
+            if let Some(location) = diagnostic.location {
+                writeln!(errors, "{}:{}: {}: {}", location.line, location.column, diagnostic.code, diagnostic.message)?;
+            } else { writeln!(errors, "{}: {}", diagnostic.code, diagnostic.message)?; }
+        },
+        Ok(execution) if execution.checked_only => {
+            writeln!(output, "checked: {}", result_type_name(execution.result_type.as_ref()))?;
+        }
+        Ok(execution) => {
+            output.write_all(&execution.outcome.output)?;
+            if let Some(error) = execution.outcome.error { writeln!(errors, "{}: {error}", error.code())?; }
+            else if let (Some(shape), Some(value)) = (execution.result_type, execution.outcome.reply) {
+                match value {
+                    Value::I64(value) => writeln!(output, "{value}")?,
+                    Value::U64(value) => writeln!(output, "{value}")?,
+                    Value::Bool(value) => writeln!(output, "{value}")?,
+                    value => {
+                        let mut writer = Json::new();
+                        if display_value(&mut writer,&shape,raw_shape.unwrap_or(&shape),&value).is_err() { writeln!(errors, "E_JSON_LIMIT: result exceeds display limit")?; }
+                        else { writeln!(output, "{}", writer.text)?; }
+                    }
+                }
+            }
+        }
+    }
+    output.flush()?; errors.flush()
+}
+fn display_value(writer:&mut Json,shape:&ValueShape,raw_shape:&ValueShape,value:&Value)->std::result::Result<(),()>{
+    if let ValueShape::Enum { name, variants } = shape {
+        if name.strip_prefix(LINKED_LIST).is_some_and(|suffix| suffix.starts_with('<')) {
+            let Some((_, Some(ValueShape::Struct { fields, .. }))) = variants.get(1) else { return Err(()); };
+            let Some((_, head_shape)) = fields.first() else { return Err(()); };
+            return display_list(writer, head_shape, raw_shape, value);
+        }
+    }
+    if let (ValueShape::Struct{fields,..},ValueShape::Struct{fields:raw_fields,..},Value::Record(values))=(shape,raw_shape,value){
+        if shape.is_tuple(){
+            writer.raw("{")?;
+            for (index,(((_,shape),(_,raw_shape)),value)) in fields.iter().zip(raw_fields).zip(values).enumerate(){
+                if index!=0{writer.raw(", ")?;}
+                display_value(writer,shape,raw_shape,value)?;
+            }
+            return writer.raw("}");
+        }
+    }
+    match value{
+        Value::I64(value)=>writer.raw(&value.to_string()),
+        Value::U64(value)=>writer.raw(&value.to_string()),
+        Value::Float(value)=>writer.raw(&value.to_string()),
+        Value::Wide(value)=>writer.raw(&value.to_string()),
+        Value::Atom(name)=>display_quoted(writer, name.chars()),
+        Value::Char(character)=>{
+            writer.raw("c")?;
+            display_quoted(writer, std::iter::once(*character))
+        }
+        _=>writer.value(shape,value),
+    }
+}
+fn display_list(
+    writer: &mut Json, head_shape: &ValueShape, raw_shape: &ValueShape, value: &Value,
+) -> std::result::Result<(), ()> {
+    writer.raw("[")?;
+    let Some((head, mut tail)) = ListTail::first(value).map_err(|_| ())? else { return writer.raw("]"); };
+    let reader = ListReader::new(raw_shape).map_err(|_| ())?;
+    display_value(writer, head_shape, reader.head_shape, head)?;
+    while let Some((head, next)) = tail.next(&reader).map_err(|_| ())? {
+        writer.raw(", ")?;
+        display_value(writer, head_shape, reader.head_shape, &head)?;
+        tail = next;
+    }
+    writer.raw("]")
+}
+fn display_quoted(writer: &mut Json, characters: impl Iterator<Item = char>) -> std::result::Result<(), ()> {
+    writer.raw("'")?;
+    let mut encoded = [0; 4];
+    for character in characters {
+        writer.raw(match character {
+            '\\' => "\\\\", '\'' => "\\'", '\n' => "\\n",
+            '\r' => "\\r", '\t' => "\\t", '\0' => "\\0",
+            other => other.encode_utf8(&mut encoded),
+        })?;
+    }
+    writer.raw("'")
+}
+fn metadata(session: &Session, definitions: bool, json: bool) -> bool {
+    if !json {
+        let lines = if definitions { session.definitions().into_iter().map(str::to_owned).collect::<Vec<_>>() }
+            else { session.bindings().into_iter().map(|(name, shape)| format!("{name}: {}", type_name(&session.display_shape(shape)))).collect() };
+        return write_line(&lines.join("\n"));
+    }
+    let mut writer = Json::new();
+    let result = (|| {
+        writer.raw(if definitions { "{\"event\":\"definitions\",\"definitions\":[" } else { "{\"event\":\"bindings\",\"bindings\":[" })?;
+        if definitions {
+            for (index, name) in session.definitions().iter().enumerate() {
+                if index != 0 { writer.raw(",")?; } writer.string(name)?;
+            }
+        } else {
+            for (index, (name, shape)) in session.bindings().iter().enumerate() {
+                if index != 0 { writer.raw(",")?; }
+                writer.raw("{\"name\":")?; writer.string(name)?;
+                writer.raw(",\"type\":")?; writer.string(&type_name(&session.display_shape(shape)))?; writer.raw("}")?;
+            }
+        }
+        writer.raw("],\"checkedOnly\":")?;
+        writer.raw(if session.check_only() { "true}" } else { "false}" })
+    })();
+    result.is_ok() && write_line(&writer.text)
+}
+fn module_metadata(session: &Session, json: bool) -> bool {
+    let imports = session.module_imports();
+    let modules = session.modules();
+    if !json {
+        return write_line(&format!("imports: {}\nall modules: {}",
+            if imports.is_empty() { "(none)".into() } else { imports.join(", ") },
+            if modules.is_empty() { "(none)".into() } else { modules.join(", ") }));
+    }
+    let mut writer = Json::new();
+    let result = (|| {
+        writer.raw("{\"event\":\"modules\",\"imports\":[")?;
+        for (index, name) in imports.iter().enumerate() {
+            if index != 0 { writer.raw(",")?; } writer.string(name)?;
+        }
+        writer.raw("],\"allmodules\":[")?;
+        for (index, name) in modules.iter().enumerate() {
+            if index != 0 { writer.raw(",")?; } writer.string(name)?;
+        }
+        writer.raw("],\"checkedOnly\":")?;
+        writer.raw(if session.check_only() { "true}" } else { "false}" })
+    })();
+    result.is_ok() && write_line(&writer.text)
+}
+fn module_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        let mut bytes = part.bytes();
+        matches!(bytes.next(), Some(byte) if byte.is_ascii_alphabetic() || byte == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+fn read_line(input: &mut impl BufRead) -> std::result::Result<Option<String>, String> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = input.fill_buf().map_err(|error| error.to_string())?;
+        if chunk.is_empty() { if bytes.is_empty() { return Ok(None); } break; }
+        let count = chunk.iter().position(|byte| *byte == b'\n').map_or(chunk.len(), |index| index + 1);
+        if bytes.len().saturating_add(count) > MAX_SOURCE_BYTES { return Err("Shell input line exceeds 64 KiB".into()); }
+        let complete = chunk[count - 1] == b'\n';
+        bytes.extend_from_slice(&chunk[..count]); input.consume(count);
+        if complete { break; }
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| "Shell input must be UTF-8".into())
+}
+fn shell_value(shape: ValueShape, value: Value, checked: bool) -> Execution {
+    let mut outcome = crate::asynchronous::empty_outcome();
+    if !checked { outcome.reply = Some(value); }
+    Execution { result_type: Some(shape), outcome, checked_only: checked }
+}
+
+fn set_cookie(
+    config: Option<&rpc_node::Config>, node: &mut Option<rpc_node::Node>,
+    argument: Option<&str>, checked: bool,
+) -> std::result::Result<Execution, Vec<Diagnostic>> {
+    let error = |message| vec![Diagnostic::new("node", "E_SHELL_NODE", message)];
+    let secret = argument.ok_or_else(|| error("usage: setcookie(\"secret\")".to_owned()))?;
+    let config = config.ok_or_else(|| error("setcookie() requires shell --node NAME".to_owned()))?;
+    let cookie = Cookie::new(secret.as_bytes()).map_err(|e| error(e.to_string()))?;
+    if !checked {
+        if let Some(node) = node {
+            node.set_cookie(cookie).map_err(error)?;
+        } else {
+            *node = Some(config.start_shell(Some(cookie)).map_err(error)?);
+        }
+    }
+    Ok(shell_value(ValueShape::Bool, Value::Bool(true), checked))
+}
+
+fn write_prompt(output: &mut impl Write, sequence: u64, name: Option<&str>, continuing: bool) -> io::Result<()> {
+    if continuing {
+        write!(output, "... ")?;
+    } else {
+        if let Some(name) = name { write!(output, "({name})")?; }
+        write!(output, "{sequence}> ")?;
+    }
+    output.flush()
+}
+
+pub(super) fn run(parsed: Arguments) -> i32 {
+    let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
+        request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
+        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()) };
+    let mut session = match Session::new(config) { Ok(session) => session, Err(errors) => return render(Err(errors), parsed.json) };
+    let node_config = parsed.runtime.node;
+    let node_name = node_config.as_ref().map(|config| config.name.as_str());
+    let mut node = None;
+    if let Some(config) = &node_config {
+        if !session.check_only() && (config.local_dev || config.cookie_env.is_some()) {
+            match config.start_shell(None) {
+                Ok(started) => node = Some(started),
+                Err(error) => return render(Err(vec![Diagnostic::new("node", "E_SHELL_NODE", error)]), parsed.json),
+            }
+        }
+    }
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal() && !parsed.json;
+    let mut input = stdin.lock();
+    if (interactive || parsed.json) && !event("ready", if session.check_only() { "Shell static check session" } else { "cel Shell; help() for commands" }, parsed.json) { return 1; }
+    let mut pending = String::new();
+    let mut legacy_block = false;
+    let mut grouped = false;
+    let mut next = 1u64;
+    let mut sequence = 1u64;
+    let mut failed = false;
+    loop {
+        if interactive {
+            let mut prompt = io::stderr().lock();
+            if write_prompt(&mut prompt, sequence, node_name, legacy_block || !pending.is_empty()).is_err() { return 1; }
+        }
+        let line = match read_line(&mut input) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                if legacy_block || !pending.is_empty() {
+                    response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
+                    return 1;
+                }
+                return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+            }
+            Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error)]), parsed.json, None); return 1; }
+        };
+        let trimmed = line.trim();
+        let top_level = !legacy_block && pending.is_empty();
+        let line_tokens = tokenize(&line);
+        let call = line_tokens.as_deref().ok().and_then(|tokens| command(tokens, &session));
+        if trimmed == ":abort" && !top_level ||
+            call == Some(("abort", None)) && tokenize(&pending).is_ok()
+        {
+            pending.clear();
+            legacy_block = false;
+            grouped = false;
+            if !event("aborted", "multiline submission discarded", parsed.json) { return 1; }
+            continue;
+        }
+        if top_level && trimmed == ":begin" {
+            legacy_block = true;
+            continue;
+        }
+        if top_level && trimmed.is_empty() { continue; }
+        let legacy = if top_level {
+            match trimmed {
+                ":help" | ":bindings" | ":definitions" | ":modules" | ":reset" | ":quit" | ":reload" =>
+                    Some((&trimmed[1..], None)),
+                _ => match trimmed.split_whitespace().next() {
+                    Some(":load") => Some(("load", Some(trimmed[5..].trim()))),
+                    Some(":drop") if trimmed.starts_with(":drop ") => Some(("drop", Some(trimmed[5..].trim()))),
+                    _ => None,
+                },
+            }
+        } else { None };
+        let operation = if top_level { call.or(legacy) } else { None };
+        if operation.is_some() { sequence = sequence.saturating_add(1); }
+        match operation {
+            Some(("quit", _)) => return if (!parsed.json || event("closed", "quit", true)) && !(session.check_only() && failed) { 0 } else { 1 },
+            Some(("help", _)) => { if !event("help", HELP, parsed.json) { return 1; } continue; }
+            Some(("bindings" | "definitions", _)) => { if !metadata(&session, operation == Some(("definitions", None)), parsed.json) { return 1; } continue; }
+            Some(("modules", _)) => { if !module_metadata(&session, parsed.json) { return 1; } continue; }
+            Some(("reset", _)) => {
+                session.reset();
+                if !event("reset", "bindings, definitions, modules, and Shared resources cleared", parsed.json) { return 1; }
+                continue;
+            }
+            Some(("drop", Some(name))) => {
+                let removed = session.drop_binding(name);
+                if !event(if removed { "dropped" } else { "missing" }, name, parsed.json) { return 1; }
+                continue;
+            }
+            _ => {}
+        }
+        let source = if legacy_block && trimmed == ":end" {
+            legacy_block = false;
+            std::mem::take(&mut pending)
+        } else if operation.is_some() || (top_level && trimmed.starts_with(':')) {
+            line.clone()
+        } else {
+            if pending.len().saturating_add(line.len()) > MAX_SOURCE_BYTES {
+                response(next, Err(vec![Diagnostic::new("input", "E_SOURCE_LIMIT", "Shell multiline submission exceeds 64 KiB")]), parsed.json, None);
+                return 1;
+            }
+            pending.push_str(&line);
+            if legacy_block { continue; }
+            if top_level {
+                grouped = matches!(line_tokens.as_deref(), Ok([
+                    Token { kind: Kind::Keyword("begin"), .. }, Token { kind: Kind::Eof, .. }
+                ]));
+            }
+            let tokens = tokenize(&pending);
+            match tokens.as_deref() {
+                Ok(tokens) => match session.conditional_tokens(tokens) {
+                    Ok(selected) if needs_more_input(&selected) => continue,
+                    Err(error) if error.incomplete => continue,
+                    _ => {}
+                },
+                Err(errors) if errors.iter().all(|error| matches!(error.message.as_str(),
+                    "unterminated block comment"|"unterminated string literal"|"unterminated atom literal"|"unterminated character literal")) => continue,
+                _ => {}
+            }
+            let mut source = std::mem::take(&mut pending);
+            if std::mem::take(&mut grouped) {
+                match tokens.as_deref() {
+                    Ok([first, .., end_tok, dot_tok, Token { kind: Kind::Eof, .. }])
+                        if end_tok.kind == Kind::Keyword("end") && dot_tok.kind == Kind::Symbol(".") =>
+                    {
+                        source = source[first.span.end..end_tok.span.start].to_owned();
+                    }
+                    Ok([first, .., last, Token { kind: Kind::Eof, .. }])
+                        if last.kind == Kind::Keyword("end") =>
+                    {
+                        source = source[first.span.end..last.span.start].to_owned();
+                    }
+                    _ => {}
+                }
+            }
+            source
+        };
+        let Some(after) = next.checked_add(1) else { return 1; };
+        if operation.is_none() { sequence = sequence.saturating_add(1); }
+        let id = next; next = after;
+        let mut raw_shape = None;
+        let result = match operation {
+            Some(("load", Some(name))) if module_name(name) => session.load_module(name),
+            Some(("load", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: load(\"app.math\") with one dotted module name")]),
+            Some(("reload", _)) => session.reload_modules(),
+            Some(("node", _)) => Ok(shell_value(ValueShape::HeapText,
+                Value::Text(node_name.unwrap_or("nonode@nohost").to_owned()), session.check_only())),
+            Some(("nodes", _)) => {
+                let elements: Vec<_> = node.as_ref().into_iter().flat_map(|node| node.endpoint.handle().visible_nodes())
+                    .map(|name| Value::Text(name.to_string())).collect();
+                Ok(shell_value(ValueShape::Vector(Box::new(ValueShape::HeapText)),
+                    Value::Vector { capacity: elements.len(), elements: elements.into() }, session.check_only()))
+            }
+            Some(("setcookie" | "set_cookie", argument)) =>
+                set_cookie(node_config.as_ref(), &mut node, argument, session.check_only()),
+            _ if source.trim_start().starts_with(':') => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "unknown Shell command; use help()")]),
+            _ => session.submit_with_shape(&source).map(|(execution, shape)| {
+                raw_shape = shape;
+                execution
+            }),
+        };
+        failed |= !matches!(&result, Ok(execution) if execution.outcome.error.is_none());
+        if !response(id, result, parsed.json, raw_shape.as_ref()) { return 1; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{needs_more_input, tokenize, write_prompt};
+
+    #[test]
+    fn prompt_shows_the_sequence_and_optional_node() {
+        let mut output = Vec::new();
+        write_prompt(&mut output, 1, None, false).unwrap();
+        write_prompt(&mut output, 2, Some("shell@localhost"), false).unwrap();
+        write_prompt(&mut output, 2, Some("shell@localhost"), true).unwrap();
+        assert_eq!(output, b"1> (shell@localhost)2> ... ");
+    }
+
+    #[test]
+    fn conditional_submission_waits_for_end_and_period_and_rejects_old_braces_immediately() {
+        assert!(needs_more_input(&tokenize("if flag -> 42;\n").unwrap()));
+        assert!(needs_more_input(&tokenize("if flag -> 42; _ -> 0 end\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("if flag -> 42; _ -> 0 end.").unwrap()));
+        assert!(!needs_more_input(&tokenize("if flag { 42 } else { 0 }").unwrap()));
+    }
+
+    #[test]
+    fn assignment_and_expressions_wait_for_trailing_period() {
+        assert!(needs_more_input(&tokenize("n: u64 =\n").unwrap()));
+        assert!(needs_more_input(&tokenize("n: u64 = 0\n").unwrap()));
+        assert!(needs_more_input(&tokenize("x = 1,\ny = x + 2,\ny\n").unwrap()));
+        assert!(needs_more_input(&tokenize("Some({a, b}) =\n").unwrap()));
+        assert!(needs_more_input(&tokenize("bnot 0\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("bnot 0.").unwrap()));
+        assert!(!needs_more_input(&tokenize("n: u64 = 0.").unwrap()));
+        assert!(!needs_more_input(&tokenize("x = 1,\ny = x + 2,\ny.").unwrap()));
+    }
+
+    #[test]
+    fn arrow_functions_and_pipes_wait_for_their_own_terminators() {
+        for source in ["add(n: i64): i64 ->\n", "add(n: i64): i64 -> n + 1\n",
+            "1 |>\n", "1 |> add()\n", "fn (x) -> x * 2 end\n", "actor Counter version 2 {}\n"] {
+            assert!(needs_more_input(&tokenize(source).unwrap()), "{source}");
+        }
+        for source in ["add(n: i64): i64 -> n + 1.", "add(41).",
+            "1 |> add().", "fn (x) -> x * 2 end.", "actor Counter version 2 {}."] {
+            assert!(!needs_more_input(&tokenize(source).unwrap()), "{source}");
+        }
+    }
+
+    #[test]
+    fn binary_patterns_and_values_can_continue_across_lines() {
+        assert!(needs_more_input(&tokenize("<<head,\n").unwrap()));
+        assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1,\n").unwrap()));
+        assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>\n").unwrap()));
+        assert!(!needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>.").unwrap()));
+        assert!(!needs_more_input(&tokenize("value: Option<Vec<i64>> = None.").unwrap()));
+    }
+
+    #[test]
+    fn session_accepts_period_terminated_blocks_and_std_debug_module() {
+        use crate::shell::{Config, Session};
+        use celc_mir::sum_layout::Value;
+        let mut session = Session::new(Config::default()).expect("session");
+        let exec = session.submit("x = 1,\ny = x + 2,\ny.").expect("comma sequence ending with .");
+        assert_eq!(exec.outcome.reply, Some(Value::I64(3)));
+        let exec = session.submit("if x > 0 -> y * 10; _ -> 0 end.").expect("branch ending with .");
+        assert_eq!(exec.outcome.reply, Some(Value::I64(30)));
+        session.load_module("std.debug").expect("load std.debug module");
+        let trace = session.submit("std.debug.stacktrace().").expect("call std.debug.stacktrace()");
+        let Some(Value::Text(text)) = trace.outcome.reply else {
+            panic!("expected stacktrace text, got reply={:?} error={:?}", trace.outcome.reply, trace.outcome.error);
+        };
+        assert!(text.contains("__cel_shell_entry"), "got: {text}");
+        let printed = session.submit("std.debug.print_stacktrace().").expect("call std.debug.print_stacktrace()");
+        let out = String::from_utf8_lossy(&printed.outcome.output);
+        assert!(out.contains("__cel_shell_entry"), "got stdout: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod maybe_boundary_tests{
+ use super::*;
+ #[test]
+ fn shell_waits_for_maybe_end_but_not_an_extra_else_end(){
+  for source in ["maybe Some(n) ?= x,","maybe Some(n) ?= x, n else None -> 0"]{
+   assert!(needs_more_input(&tokenize(source).unwrap()));
+  }
+  assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n else None -> 0 end.").unwrap()));
+  assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n end.").unwrap()));
+ }
+}

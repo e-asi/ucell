@@ -3,9 +3,9 @@
 在仓库根目录执行：
 
 ```
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run examples/config-service/main.cer
-target/debug/ucellc.exe build examples/config-service/main.cer target/config-native.exe
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run examples/config-service/main.cer
+target/debug/celc.exe build examples/config-service/main.cer target/config-native.exe
 target/config-native.exe
 ```
 

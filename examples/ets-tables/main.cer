@@ -1,0 +1,62 @@
+// Erlang ETS 风格 4 种共享表示例：set / ordered_set / bag / duplicate_bag、
+// 访问权限、命名表注册与 heir 自动继承。
+
+actor SupervisorHeir {
+    on Id() -> Result<u64, String> {
+        return std_table:self_id();
+    }
+    on UpdateConfig(table: u64, key: Binary, val: Binary) -> Result<bool, String> {
+        return std_table:put(table, key, val);
+    }
+}
+
+actor ConfigOwner {
+    on Init(heir_id: u64) -> Result<u64, String> {
+        t = std_table:new(64, 16384)?;
+        assert(std_table:put(t, <<"env">>, <<"prod">>)?) ;
+        assert(std_table:set_access(t, "protected")?) ;
+        assert(std_table:register_name(t, "app_config")?) ;
+        assert(std_table:set_heir(t, heir_id)?) ;
+        return Ok(t);
+    }
+}
+
+fn main() -> Result<u64, String> {
+    // 1. set 表 + protected 权限 + 命名注册 + heir 自动继承
+    heir = spawn(SupervisorHeir);
+    heir_id = call(heir, SupervisorHeir::Id())?;
+    owner = spawn(ConfigOwner);
+    cfg = call(owner, ConfigOwner::Init(heir_id))?;
+    stop(owner, ConfigOwner);
+    // owner 退出后表自动移交给 heir，数据与命名表继续有效
+    assert(std_table:owner_id(cfg)? == heir_id);
+    assert(call(heir, SupervisorHeir::UpdateConfig(cfg, <<"env">>, <<"v2">>))?);
+    assert(case std_table:lookup_name("app_config")? of Some(h) -> h == cfg; None -> false end);
+
+    // 2. ordered_set 表：有序导航、前缀扫描与区间查询
+    idx = std_ordered_set_table:new(64, 16384)?;
+    assert(std_ordered_set_table:put(idx, <<"user:02">>, <<"bob">>)?) ;
+    assert(std_ordered_set_table:put(idx, <<"user:01">>, <<"alice">>)?) ;
+    assert(std_ordered_set_table:put(idx, <<"user:03">>, <<"carol">>)?) ;
+    users = std_ordered_set_table:prefix(idx, <<"user:">>, 10)?;
+
+    // 3. bag 表（一键多不重复值）与 duplicate_bag 表（允许重复值）
+    tags = std_bag_table:new(64, 8192)?;
+    assert(std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?) ;
+    assert(not std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?) ;
+    assert(std_bag_table:insert(tags, <<"post:1">>, <<"cel">>)?) ;
+
+    events = std_duplicate_bag_table:new(64, 8192)?;
+    assert(std_duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?) ;
+    assert(std_duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?) ;
+
+    total = len(users) + std_bag_table:size(tags)? + std_duplicate_bag_table:size(events)?;
+    assert(std_ordered_set_table:close(idx)?);
+    assert(std_bag_table:close(tags)?);
+    assert(std_duplicate_bag_table:close(events)?);
+    stop(heir, SupervisorHeir);
+    print("ets-tables total=");
+    print_u64(total);
+    print("\n");
+    return Ok(total);
+}

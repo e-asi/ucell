@@ -6,7 +6,7 @@
 
 - 文件和网络操作需要 `--allow-io`。文件路径受 `--io-root DIR` 限制，网络调用还受宿主配置的字节、套接字与在途操作限额约束。
 - 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
-- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `ucell run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
+- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `cel run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
 - TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
 - 纯值操作不需要 I/O 授权。类型、燃料和内存限制按执行配置生效。
 
@@ -20,7 +20,7 @@
 | 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器，等待前后的用户计算段由 Cranelift 编译。 |
 | 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 由 Actor 宿主执行。无竞争的操作在当前执行片内完成，需要等待的锁将任务挂起，恢复后继续运行编译好的代码。 |
 
-普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
+普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/cel-nested-vm/src/cranelift_jit/tests.rs)
 
 ## 封装示例
 
@@ -338,16 +338,16 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ### 新增原语或封装
 
-1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/ucellc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/ucellc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/ucell-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
-2. **异步 `std::...` 原语**。在 [异步签名表](../../src/ucellc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/ucell-nested-vm/src/std_io.rs)。
+1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/celc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/celc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/cel-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
+2. **异步 `std::...` 原语**。在 [异步签名表](../../src/celc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/cel-nested-vm/src/std_io.rs)。
 3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `std_binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
 
 新增或修改内建签名时更新对应表行。文档测试对照两张编译器注册表核验名称、参数类型、返回类型及超时变体。纯值原语另跑后端覆盖测试，需要时为新原语补充测试参数。
 
 ```sh
-cargo test --locked -p ucellc-project --test system_api_docs
-cargo test --locked -p ucell-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
-cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
+cargo test --locked -p celc-project --test system_api_docs
+cargo test --locked -p cel-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
+cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
 ```
 
 ## Actor 回合互斥锁
@@ -358,6 +358,7 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::mutex::try_lock(handle: u64) -> Result<bool, String>` | 当前回合尝试立即取锁，有竞争返回 Ok(false)。 |
 | `std::mutex::lock_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在指定毫秒数内按队列取得互斥锁，超时返回 Ok(false)，0 表示尝试一次。 |
 | `std::mutex::unlock(handle: u64) -> Result<bool, String>` | 持有回合释放互斥锁，唤醒队首等待者。 |
+| `std::mutex::holder(handle: u64) -> Result<Option<u64>, String>` | 查询当前持有互斥锁的域内 Actor ID，空闲时返回 None。 |
 | `std::mutex::close(handle: u64) -> Result<bool, String>` | 创建 Actor 关闭互斥锁，排队中的回合收到错误。 |
 
 锁的持有期、取消和回收规则见 [std_mutex](../api/std_mutex.md)。
@@ -377,7 +378,8 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 
 | 系统原语 | 行为 |
 | --- | --- |
-| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。 |
+| `std::table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。 |
 | `std::table::close(table: u64) -> Result<bool, String>` | 创建者关闭表并使别名失效。重复关闭返回 false。 |
 | `std::table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | 读取独立字节快照。缺少该键返回 None。 |
 | `std::table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | 一次读取同一条目的版本号和字节快照。 |
@@ -436,8 +438,165 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::binary::split(subject: Binary, pattern: Binary, global: bool) -> Vec<Binary>` | 按字节模式切分一次或全部。 |
 | `std::binary::replace(subject: Binary, pattern: Binary, replacement: Binary, global: bool) -> Result<Binary, String>` | 替换首个或全部匹配的字节模式。 |
 | `std::binary::copy(subject: Binary, count: u64) -> Result<Binary, String>` | 重复拼接二进制数据指定次数。 |
+| `std::binary::pack_i64(value: i64, little: bool) -> Binary` | 将有符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::pack_u64(value: u64, little: bool) -> Binary` | 将无符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::unpack_u64(data: Binary, little: bool) -> u64` | 将 8 字节 Binary 按大端或小端解码为无符号 64 位整数。 |
 | `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/32/64 位大端或小端读取有符号整数。 |
 | `std::binary::encode_float(value: f64, bits: u64, little: bool) -> Binary` | 将浮点数按 32/64 位大端或小端 IEEE-754 编码为字节串。 |
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
 | `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
 | `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+
+## ETS 与 Redis 共享表扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::table::len(table: u64) -> Result<u64, String>` | `table` 共享表原语 `len`。 |
+| `std::table::used_bytes(table: u64) -> Result<u64, String>` | `table` 共享表原语 `used_bytes`。 |
+| `std::table::clear(table: u64) -> Result<u64, String>` | `table` 共享表原语 `clear`。 |
+| `std::table::set_access(table: u64, mode: String) -> Result<bool, String>` | `table` 共享表原语 `set_access`。 |
+| `std::table::register_name(table: u64, name: String) -> Result<bool, String>` | `table` 共享表原语 `register_name`。 |
+| `std::table::whereis(name: String) -> Result<Option<u64>, String>` | `table` 共享表原语 `whereis`。 |
+| `std::table::self_id() -> Result<u64, String>` | `table` 共享表原语 `self_id`。 |
+| `std::table::memory_stats() -> Result<{u64, u64, u64, u64}, String>` | `table` 共享表原语 `memory_stats`。 |
+| `std::table::owner_id(table: u64) -> Result<u64, String>` | `table` 共享表原语 `owner_id`。 |
+| `std::table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `table` 共享表原语 `set_heir`。 |
+| `std::table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `table` 共享表原语 `give_away`。 |
+| `std::table::scan(table: u64, cursor: u64, limit: u64) -> Result<{u64, Vec<{Binary, Binary}>}, String>` | `table` 共享表原语 `scan`。 |
+| `std::ordered_set_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::ordered_set_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `new`。 |
+| `std::ordered_set_table::close(table: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `close`。 |
+| `std::ordered_set_table::len(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `len`。 |
+| `std::ordered_set_table::used_bytes(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `used_bytes`。 |
+| `std::ordered_set_table::clear(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `clear`。 |
+| `std::ordered_set_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_access`。 |
+| `std::ordered_set_table::register_name(table: u64, name: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `register_name`。 |
+| `std::ordered_set_table::whereis(name: String) -> Result<Option<u64>, String>` | `ordered_set_table` 共享表原语 `whereis`。 |
+| `std::ordered_set_table::self_id() -> Result<u64, String>` | `ordered_set_table` 共享表原语 `self_id`。 |
+| `std::ordered_set_table::owner_id(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `owner_id`。 |
+| `std::ordered_set_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_heir`。 |
+| `std::ordered_set_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `give_away`。 |
+| `std::ordered_set_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `ordered_set_table` 共享表原语 `get`。 |
+| `std::ordered_set_table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | `ordered_set_table` 共享表原语 `get_versioned`。 |
+| `std::ordered_set_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put`。 |
+| `std::ordered_set_table::put_if_absent(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put_if_absent`。 |
+| `std::ordered_set_table::compare_exchange(table: u64, key: Binary, version: u64, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `compare_exchange`。 |
+| `std::ordered_set_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove`。 |
+| `std::ordered_set_table::remove_if_version(table: u64, key: Binary, version: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove_if_version`。 |
+| `std::ordered_set_table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `init_counter`。 |
+| `std::ordered_set_table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | `ordered_set_table` 共享表原语 `get_counter`。 |
+| `std::ordered_set_table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | `ordered_set_table` 共享表原语 `update_counter`。 |
+| `std::ordered_set_table::first(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `first`。 |
+| `std::ordered_set_table::last(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `last`。 |
+| `std::ordered_set_table::next(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `next`。 |
+| `std::ordered_set_table::prev(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prev`。 |
+| `std::ordered_set_table::range(table: u64, start: Binary, end: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `range`。 |
+| `std::ordered_set_table::prefix(table: u64, prefix: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prefix`。 |
+| `std::ordered_set_table::remove_range(table: u64, start: Binary, end: Binary) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `remove_range`。 |
+| `std::bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `new`。 |
+| `std::bag_table::close(table: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `close`。 |
+| `std::bag_table::len(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `len`。 |
+| `std::bag_table::used_bytes(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `used_bytes`。 |
+| `std::bag_table::clear(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `clear`。 |
+| `std::bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `bag_table` 共享表原语 `set_access`。 |
+| `std::bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `bag_table` 共享表原语 `register_name`。 |
+| `std::bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `bag_table` 共享表原语 `whereis`。 |
+| `std::bag_table::self_id() -> Result<u64, String>` | `bag_table` 共享表原语 `self_id`。 |
+| `std::bag_table::owner_id(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `owner_id`。 |
+| `std::bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `set_heir`。 |
+| `std::bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `give_away`。 |
+| `std::bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `insert`。 |
+| `std::bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `bag_table` 共享表原语 `lookup`。 |
+| `std::bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `contains`。 |
+| `std::bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `count`。 |
+| `std::bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_key`。 |
+| `std::bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_object`。 |
+| `std::duplicate_bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::duplicate_bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `new`。 |
+| `std::duplicate_bag_table::close(table: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `close`。 |
+| `std::duplicate_bag_table::len(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `len`。 |
+| `std::duplicate_bag_table::used_bytes(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `used_bytes`。 |
+| `std::duplicate_bag_table::clear(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `clear`。 |
+| `std::duplicate_bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_access`。 |
+| `std::duplicate_bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `register_name`。 |
+| `std::duplicate_bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `duplicate_bag_table` 共享表原语 `whereis`。 |
+| `std::duplicate_bag_table::self_id() -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `self_id`。 |
+| `std::duplicate_bag_table::owner_id(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `owner_id`。 |
+| `std::duplicate_bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_heir`。 |
+| `std::duplicate_bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `give_away`。 |
+| `std::duplicate_bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `insert`。 |
+| `std::duplicate_bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `duplicate_bag_table` 共享表原语 `lookup`。 |
+| `std::duplicate_bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `contains`。 |
+| `std::duplicate_bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `count`。 |
+| `std::duplicate_bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_key`。 |
+| `std::duplicate_bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_object`。 |
+| `std::zset_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `new`。 |
+| `std::zset_table::close(table: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `close`。 |
+| `std::zset_table::len(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `len`。 |
+| `std::zset_table::used_bytes(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `used_bytes`。 |
+| `std::zset_table::clear(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `clear`。 |
+| `std::zset_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `zset_table` 共享表原语 `set_access`。 |
+| `std::zset_table::register_name(table: u64, name: String) -> Result<bool, String>` | `zset_table` 共享表原语 `register_name`。 |
+| `std::zset_table::whereis(name: String) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `whereis`。 |
+| `std::zset_table::self_id() -> Result<u64, String>` | `zset_table` 共享表原语 `self_id`。 |
+| `std::zset_table::owner_id(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `owner_id`。 |
+| `std::zset_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `set_heir`。 |
+| `std::zset_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `give_away`。 |
+| `std::zset_table::zadd(table: u64, member: Binary, score: f64) -> Result<bool, String>` | `zset_table` 共享表原语 `zadd`。 |
+| `std::zset_table::zincrby(table: u64, member: Binary, delta: f64) -> Result<f64, String>` | `zset_table` 共享表原语 `zincrby`。 |
+| `std::zset_table::zscore(table: u64, member: Binary) -> Result<Option<f64>, String>` | `zset_table` 共享表原语 `zscore`。 |
+| `std::zset_table::zrem(table: u64, member: Binary) -> Result<bool, String>` | `zset_table` 共享表原语 `zrem`。 |
+| `std::zset_table::zrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrank`。 |
+| `std::zset_table::zrevrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrevrank`。 |
+| `std::zset_table::zrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange`。 |
+| `std::zset_table::zrevrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrevrange`。 |
+| `std::zset_table::zrange_by_score(table: u64, min_score: f64, max_score: f64, limit: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange_by_score`。 |
+| `std::cache_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `new`。 |
+| `std::cache_table::close(table: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `close`。 |
+| `std::cache_table::len(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `len`。 |
+| `std::cache_table::used_bytes(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `used_bytes`。 |
+| `std::cache_table::clear(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `clear`。 |
+| `std::cache_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `cache_table` 共享表原语 `set_access`。 |
+| `std::cache_table::register_name(table: u64, name: String) -> Result<bool, String>` | `cache_table` 共享表原语 `register_name`。 |
+| `std::cache_table::whereis(name: String) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `whereis`。 |
+| `std::cache_table::self_id() -> Result<u64, String>` | `cache_table` 共享表原语 `self_id`。 |
+| `std::cache_table::owner_id(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `owner_id`。 |
+| `std::cache_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `set_heir`。 |
+| `std::cache_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `give_away`。 |
+| `std::cache_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `put`。 |
+| `std::cache_table::put_ex(table: u64, key: Binary, value: Binary, ttl_ms: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `put_ex`。 |
+| `std::cache_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `cache_table` 共享表原语 `get`。 |
+| `std::cache_table::ttl(table: u64, key: Binary) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `ttl`。 |
+| `std::cache_table::persist(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `persist`。 |
+| `std::cache_table::touch(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `touch`。 |
+| `std::cache_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `remove`。 |
+| `std::cache_table::evict_expired(table: u64, budget: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `evict_expired`。 |
+| `std::cache_table::stats(table: u64) -> Result<{u64, u64, u64, u64}, String>` | `cache_table` 共享表原语 `stats`。 |
+
+## 进程字典、时钟、批帧 TCP、观察器与代码服务扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::process_dict::get(key: Binary) -> Result<Option<Binary>, String>` | 读取当前 Actor 进程字典中的指定键。 |
+| `std::process_dict::put(key: Binary, value: Binary) -> Result<Option<Binary>, String>` | 写入或替换进程字典键值并返回原值。 |
+| `std::process_dict::erase(key: Binary) -> Result<Option<Binary>, String>` | 删除进程字典中的指定键并返回原值。 |
+| `std::process_dict::entries() -> Result<Vec<{Binary, Binary}>, String>` | 返回当前 Actor 进程字典的键值快照列表。 |
+| `std::process_dict::erase_all() -> Result<Vec<{Binary, Binary}>, String>` | 清空当前 Actor 进程字典并返回清空前的全部条目。 |
+| `std::process_dict::size() -> Result<u64, String>` | 返回当前 Actor 进程字典的条目数。 |
+| `std::time::monotonic_ns() -> u64` | 返回当前运行域单调时钟纳秒数。 |
+| `std::net::tcp_read_frames(socket: u64, max_bytes: u64, max_messages: u64) -> Result<Option<Vec<Binary>>, String>` | 从 TCP 套接字批量读取 4 字节定长帧。 |
+| `std::net::tcp_read_frames_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64) -> Result<Option<Vec<Binary>>, String>` | 带超时的 TCP 批量定长帧读取。 |
+| `std::net::tcp_write_frames(socket: u64, messages: Vec<Binary>) -> Result<u64, String>` | 向 TCP 套接字批量写入 4 字节定长帧。 |
+| `std::net::tcp_write_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64) -> Result<u64, String>` | 带超时的 TCP 批量定长帧写入。 |
+| `std::observer::listen(port: u64) -> Result<String, String>` | 在本地端口启动运行域观察器监听并返回监听地址。 |
+| `std::code::add_patha(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径头部。 |
+| `std::code::add_pathz(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径尾部。 |
+| `std::code::del_path(directory: String) -> Result<bool, String>` | 从模块搜索路径中移除指定目录。 |
+| `std::code::get_path() -> Result<Vec<String>, String>` | 返回当前模块搜索路径列表。 |
+| `std::code::which(module: String) -> Result<String, String>` | 查找模块对应的源文件路径。 |
+| `std::code::is_loaded(module: String) -> Result<bool, String>` | 查询模块是否已加载到代码服务器。 |
+| `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
+| `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
+| `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
+| `std::code::apply(module: String, function: String, arguments: Vec<String>) -> Result<String, String>` | 通过代码服务器动态调用已加载模块中的导出函数。 |

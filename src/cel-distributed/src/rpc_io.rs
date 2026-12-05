@@ -1,0 +1,324 @@
+//! Persistent per-peer logical producers and one shared socket reactor.
+//! Every item and custody lease names a session; old work cannot use a new socket.
+use super::*;
+fn reject(shared:&Arc<Shared>,name:&NodeName,session:u64,mut packet:Packet,message:&str,credit:&ReceiveCredit)->Result<(),Error>{
+ packet.kind=Kind::Error;packet.name.clear();packet.ttl=0;packet.body=message.as_bytes().to_vec();enqueue_credited(shared,name,session,&packet,None,None,Some(credit.clone()))
+}
+fn failed_write(shared:&Shared,name:&NodeName,job:Write,error:Error){
+ if let Some(reference)=job.reference{
+  let waiting={let mut map=lock(&shared.waiting);
+   if map.get(&reference).is_some_and(|entry|entry.peer==*name&&entry.session==job.session&&job.alive.as_ref().is_some_and(|alive|Arc::ptr_eq(alive,&entry.alive))){map.remove(&reference)}else{None}};
+  if let Some(waiting)=waiting{finish(waiting,Err(error),None);}
+ }
+ if let Some(ack)=job.ack{let _=ack.try_send(Err(error));}
+}
+fn successful_write(job:Write){
+ let Write{ack,message,alive,_bytes,_slot,_order,_credit,..}=job;
+ drop((message,alive,_bytes,_slot,_order,_credit));
+ if let Some(ack)=ack{let _=ack.try_send(Ok(()));}
+}
+/// Typed ownership, moved exactly once with the transport receipt. A rejected
+/// admission can return the job without allocating an Arc<Mutex<Option<Write>>>.
+pub(crate) struct WriteCompletion {
+ owner:Weak<Shared>, peer:NodeName, lease:Arc<PeerLease>, job:Write, response:bool, bytes:u64,
+}
+impl WriteCompletion {
+ pub(crate) fn success(self:Box<Self>){
+  // A single completed frame needs no temporary Vec<SendReceipt>, peer lookup
+  // or error-accounting setup. Custody still retires outside send/peer locks.
+  let Some(_shared)=self.owner.upgrade() else{return};successful_write(self.job);
+ }
+ pub(crate) fn complete(self:Box<Self>,result:crate::transport::reactor::BatchResult){
+  let Self{owner,peer,lease,job,response,bytes}=*self;
+  let Some(shared)=owner.upgrade() else{return};
+  complete_batch(&shared,&peer,&lease,[job],0,if response{[(0,0),(1,bytes)]}else{[(1,bytes),(0,0)]},result);
+ }
+ fn into_job(self:Box<Self>)->Write{self.job}
+}
+/// Called with peer.state held, after the common bounded admission. Only an
+/// empty business pipeline can bypass its producer. The transport either
+/// writes once on an idle connection or publishes its command before releasing
+/// that lock, so later jobs cannot overtake it. Completions run after unlock.
+#[expect(clippy::result_large_err)] // Return the original write allocation for queue fallback.
+pub(super) fn try_direct(shared:&Arc<Shared>,name:&NodeName,state:&mut PeerState,mut job:Write)->Result<Option<crate::transport::reactor::Immediate>,Write>{
+ let response=job.reference.is_none();let bytes=job.message.payload.len() as u64;
+ let credit=if response{&mut state.responses}else{&mut state.credit};
+ if !matches!(credit.take_tx(1,bytes),Ok(true)){return Err(job);}
+ let payload=std::mem::take(&mut job.message.payload);let message=Message{payload,..job.message.clone()};
+ job.queued_at.record(crate::perf::Stage::ProducerQueue);
+ let ack=crate::transport::reactor::Ack::Actor(Box::new(WriteCompletion{owner:Arc::downgrade(shared),peer:name.clone(),lease:Arc::clone(&state.lease),job,response,bytes}));
+ match state.lease.submit_idle_owned(vec![message],ack){
+  Ok(done)=>Ok(done),
+  Err(failure)=>{
+   // No socket I/O occurred. Restore the exact allocation and completion
+   // custody, refund this reservation, then use the ordinary bounded queue.
+   let crate::transport::reactor::Ack::Actor(completion)=failure.ack else{unreachable!("direct write completion changed type")};
+   let mut job=completion.into_job();
+   job.message.payload=failure.messages.into_iter().next().unwrap().payload;
+   let credit=if response{&mut state.responses}else{&mut state.credit};
+   credit.refund_tx(1,bytes).expect("unpublished direct reservation is refundable under peer lock");
+   Err(job)
+  }
+ }
+}
+fn complete_batch<I:IntoIterator<Item=Write>>(shared:&Arc<Shared>,name:&NodeName,lease:&PeerLease,batch:I,control_count:usize,reserved:[(u64,u64);2],result:crate::transport::reactor::BatchResult) where I::IntoIter:ExactSizeIterator{
+ let batch=batch.into_iter();
+ let peer=&shared.peers[name];let session=lease.connection_id();
+ match result{
+  Ok(receipts)=>{debug_assert_eq!(receipts.len(),batch.len()+control_count);for job in batch{successful_write(job);}},
+  Err(failure)=>{
+   let no_io=failure.completed.is_empty()&&!failure.partial&&lease.is_open()&&failure.error.transferred()==0&&matches!(failure.error,crate::transport::TransportError::Backpressure(_));
+   if no_io{
+    let refund=(||{let mut state=lock(&peer.state);if state.lease.connection_id()!=session||state.health.down.is_some(){return Ok(());}state.credit.refund_tx(reserved[0].0,reserved[0].1)?;state.responses.refund_tx(reserved[1].0,reserved[1].1)})();
+    if refund.is_err(){health::close_peer(shared,name,session,DownReason::ProtocolError);}
+   }
+   let (complete,uncertain_end)=data_progress(failure.completed.len(),failure.partial,control_count);
+   for(index,job)in batch.into_iter().enumerate(){
+    if index<complete{successful_write(job);}
+    else if index<uncertain_end{if let Some(ack)=job.ack{let _=ack.try_send(Err(Error::DeliveryUnknown));}}
+    else{failed_write(shared,name,job,Error::NotSent);}
+   }
+   if !no_io||control_count!=0{health::close_peer(shared,name,session,health::transport_reason(&failure.error));}
+  },
+ }
+}
+pub(super) fn data_progress(written:usize,partial:bool,control_count:usize)->(usize,usize){
+ let complete=written.saturating_sub(control_count);(complete,complete+usize::from(partial&&written>=control_count))
+}
+fn control_ref()->Result<Reference,Error>{Reference::fresh().map_err(|_|Error::Limit)}
+pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>){
+ let peer=&shared.peers[&name];let mut jobs:[VecDeque<Write>;2]=[VecDeque::new(),VecDeque::new()];let mut pending_control=None;let mut reply_burst=0usize;
+ let mut receipt=crate::transport::receipt::Receipt::new();
+ while !shared.closed.load(Ordering::Acquire){
+  // An inbound-only peer has no local Pending entries to expire.
+  if peer.active.load(Ordering::Acquire)!=0{expire(&shared,&name);}
+  // Separate FIFO lanes preserve call order while replies can bypass a
+  // request whose independent window is exhausted. No batching linger.
+  for _ in 0..CAPACITY+64{match receiver.try_recv(){Ok(job)=>jobs[usize::from(job.reference.is_none())].push_back(job),Err(_)=>break}}
+  let(lease,live)={let state=lock(&peer.state);(Arc::clone(&state.lease),state.health.down.is_none()&&state.lease.is_open())};
+  let session=lease.connection_id();
+  for lane in &mut jobs{
+   while lane.front().is_some_and(|job|job.session!=session||job.alive.as_ref().is_some_and(|alive|!alive.load(Ordering::Acquire))){
+    failed_write(&shared,&name,lane.pop_front().unwrap(),Error::NotSent);
+   }
+  }
+  if !live{
+   health::close_peer(&shared,&name,session,DownReason::TransportLost);
+   for lane in &mut jobs{for job in lane.drain(..){failed_write(&shared,&name,job,Error::NotSent);}}
+   let state=lock(&peer.state);
+   if state.lease.connection_id()==session&&state.health.down.is_some()&&!shared.closed.load(Ordering::Acquire){
+    drop(peer.changed.wait_timeout(state,Duration::from_millis(100)).unwrap_or_else(|e|e.into_inner()));
+   }continue;
+  }
+  let grants=(||{
+   let mut state=lock(&peer.state);
+   if state.lease.connection_id()!=session||state.health.down.is_some(){return Err(Error::StaleBinding);}
+   let changed=state.credit.needs_announce()||state.responses.needs_announce();
+   state.credit.announce()?;state.responses.announce()?;
+   Ok(changed.then(||(state.credit.announced(),state.responses.announced())))
+  })();
+  let grant_message=match grants{
+   Ok(Some((request,response)))=>{
+    let reference=match control_ref(){Ok(value)=>value,Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;}};
+    let mut body=Vec::with_capacity(32);for part in [request.frames,request.bytes,response.frames,response.bytes]{body.extend_from_slice(&part.to_le_bytes());}
+    match health::control_message(&shared,&lease,Kind::Credit,reference,body){
+     Ok(message)=>Some(message),Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;}
+    }
+   },
+   Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;},_=>None,
+  };
+  if !health::tick(&shared,&name,&lease){continue;}
+  if !monitor::tick(&shared,&name,&lease){continue;}
+  for _ in 0..4{
+   let command=pending_control.take().or_else(||controls.try_recv().ok());let Some(health::Control::Pong{session:id,reference})=command else{break};
+   if id!=session&&lock(&peer.state).lease.connection_id()==id{pending_control=Some(health::Control::Pong{session:id,reference});break;}
+   if id==session&&!health::send_control(&shared,&name,&lease,Kind::Pong,reference,vec![]){break;}
+  }
+  // Credit remains a bypass control frame, but can share the same socket
+  // submission and receipt with immediately available data. Never linger.
+  let control_count=usize::from(grant_message.is_some());
+  let mut batch=Vec::new();let mut total=grant_message.as_ref().map_or(0,|message|message.payload.len()+crate::transport::FRAME_OVERHEAD);
+  if jobs.iter().any(|lane|!lane.is_empty()){
+   let mut cancelled=Vec::new();
+   let mut state=lock(&peer.state);
+   while state.lease.connection_id()==session&&state.health.down.is_none()
+    &&batch.len()<shared.batch.messages.min(crate::transport::MAX_BATCH_MESSAGES-control_count){
+    for lane in &mut jobs{
+     while lane.front().is_some_and(|job|job.alive.as_ref().is_some_and(|alive|!alive.load(Ordering::Acquire))){
+      cancelled.push(lane.pop_front().unwrap());
+     }
+    }
+    let order=if reply_burst>=4{[0,1]}else{[1,0]};
+    let selected=order.into_iter().find(|index|jobs[*index].front().is_some_and(|job|{
+     let credit=if *index==1{&state.responses}else{&state.credit};let available=credit.available();
+     available.frames>0&&available.bytes>=job.message.payload.len() as u64
+    }));
+    let Some(index)=selected else{break};
+    let job=jobs[index].front().unwrap();let size=job.message.payload.len()+crate::transport::FRAME_OVERHEAD;
+    if !batch.is_empty()&&total+size>shared.batch.bytes{break;}
+    let credit=if index==1{&mut state.responses}else{&mut state.credit};
+    match credit.take_tx(1,job.message.payload.len() as u64){
+     Ok(true)=>{reply_burst=if index==1{(reply_burst+1).min(4)}else{0};total+=size;batch.push(jobs[index].pop_front().unwrap());},
+     _=>break,
+    }
+   }
+   drop(state);
+   // Cancellation can release credits or wake a caller that submits again.
+   for job in cancelled{failed_write(&shared,&name,job,Error::NotSent);}
+  }
+  if !batch.is_empty()||grant_message.is_some(){
+   for job in &batch{job.queued_at.record(crate::perf::Stage::ProducerQueue);}
+   let mut reserved=[(0u64,0u64);2];
+   for job in &batch{let lane=usize::from(job.reference.is_none());reserved[lane].0+=1;reserved[lane].1+=job.message.payload.len() as u64;}
+   // Only the correlation/receipt stays in the producer. Payload allocations
+   // move to the socket owner instead of being copied into encoded frames.
+   let messages=grant_message.into_iter().chain(batch.iter_mut().map(|job|{
+    let payload=std::mem::take(&mut job.message.payload);Message{payload,..job.message.clone()}
+   })).collect::<Vec<_>>();
+   let result=lease.send_batch_reusing(messages,&mut receipt);
+   complete_batch(&shared,&name,&lease,batch,control_count,reserved,result);continue;
+  }
+  let next=if peer.active.load(Ordering::Acquire)==0{None}else{
+   lock(&shared.waiting).values().filter(|entry|entry.peer==name).map(|entry|entry.at).min()
+  };
+  let mut state=lock(&peer.state);
+  if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(&shared,&name,session){continue;}
+  if let Ok(job)=receiver.try_recv(){jobs[usize::from(job.reference.is_none())].push_back(job);continue;}
+  if pending_control.is_none(){if let Ok(command)=controls.try_recv(){pending_control=Some(command);continue;}}
+  if [0,1].into_iter().any(|index|jobs[index].front().is_some_and(|job|{
+   let credit=if index==1{&state.responses}else{&state.credit};let available=credit.available();
+   job.session!=session||job.alive.as_ref().is_some_and(|a|!a.load(Ordering::Acquire))||(available.frames>0&&available.bytes>=job.message.payload.len() as u64)
+  })){continue;}
+  let mut at=Instant::now()+Duration::from_millis(100);
+  if state.health.pending.is_none(){at=at.min(state.health.next_ping);}
+  at=at.min(state.health.last_rx+shared.liveness.timeout);
+  if let Some((_,sent))=state.health.pending{at=at.min(sent+shared.liveness.timeout);}
+  if let Some(next)=next{at=at.min(next);}
+  state.writer_parked=true;
+  let(mut state,_)=peer.changed.wait_timeout(state,at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))).unwrap_or_else(|e|e.into_inner());
+  state.writer_parked=false;
+ }
+ for lane in jobs{for job in lane{failed_write(&shared,&name,job,Error::NotSent);}}
+ for job in receiver.try_iter(){failed_write(&shared,&name,job,Error::NotSent);}
+}
+pub(super) fn poll_once(shared:&Arc<Shared>,reactor:&mut crate::transport::reactor::Reactor,timeout:Duration)->bool{
+ poll_result(shared,reactor.poll_dispatch(timeout,|event|dispatch(shared,event)))
+}
+pub(super) fn poll_until(shared:&Arc<Shared>,reactor:&mut crate::transport::reactor::Reactor,timeout:Duration,ready:impl Fn()->bool)->bool{
+ poll_result(shared,reactor.poll_dispatch_until(timeout,|event|dispatch(shared,event),ready))
+}
+fn dispatch(shared:&Arc<Shared>,event:crate::transport::reactor::Event){
+ use crate::transport::reactor::Event;
+  match event{
+   Event::Actor{peer:name,id,frame,offset,..}=>{
+     let Some(peer)=shared.peers.get(&name)else{return};
+    let bytes=frame.len()-offset;
+    let measured=crate::perf::Marker::new();let packet=wire::decode_owned(frame,offset);measured.record(crate::perf::Stage::PacketDecode);
+     let measured=crate::perf::Marker::new();let result=packet.and_then(|packet|receive_packet(shared,&name,peer,id,packet,bytes));measured.record(crate::perf::Stage::ReceivePacket);
+    if let Err(error)=result{
+     health::close_peer(shared,&name,id,if error==Error::Protocol{DownReason::ProtocolError}else{DownReason::TransportLost});
+    }
+   },
+   Event::Message{peer,id,message,..}=>{drop(message);health::close_peer(shared,&peer,id,DownReason::ProtocolError);},
+   Event::Closed{peer,id,error}=>health::close_peer(shared,&peer,id,health::transport_reason(&error)),
+  }
+}
+fn poll_result(shared:&Arc<Shared>,result:std::io::Result<()>)->bool{
+  if result.is_err(){for(name,peer)in &shared.peers{let id=lock(&peer.state).lease.connection_id();health::close_peer(shared,name,id,DownReason::TransportLost);}return false;}true
+}
+fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,packet:Packet,bytes:usize)->Result<(),Error>{
+ if matches!(packet.kind,Kind::Ping|Kind::Pong|Kind::Credit)&&packet.route!=control(&shared.local){return Err(Error::Protocol);}
+ let (lease,credit)={
+  let measured=crate::perf::Marker::new();let mut state=lock(&peer.state);measured.record(crate::perf::Stage::PeerLock);
+  if state.lease.connection_id()!=session||state.health.down.is_some(){return Err(Error::StaleBinding);}
+  let lease=Arc::clone(&state.lease);
+  if health::received(shared,name,&lease,&packet,&mut state)?{return Ok(());}
+  if packet.kind.monitor(){drop(state);return monitor::receive(shared,name,&lease,packet);}
+  let response=matches!(packet.kind,Kind::Found|Kind::Reply|Kind::Error|Kind::Spawned|Kind::Stopped|Kind::GroupChanged|Kind::GroupMembers|Kind::Released);
+  let credit=if response{&mut state.responses}else{&mut state.credit};let was_pending=credit.needs_announce();credit.take_rx(bytes as u64)?;
+  if !was_pending&&credit.needs_announce(){peer.changed.notify_all();}
+  (lease,CreditCustody{shared:Arc::downgrade(shared),peer:name.clone(),session,bytes:bytes as u64,response})
+ };
+ if matches!(packet.kind,Kind::Found|Kind::Reply|Kind::Error|Kind::Spawned|Kind::Stopped|Kind::GroupChanged|Kind::GroupMembers|Kind::Released){
+  let measured=crate::perf::Marker::new();let mut waiting=lock(&shared.waiting);let std::collections::hash_map::Entry::Occupied(entry)=waiting.entry(packet.reference) else{return Ok(());};
+  let expected=entry.get();
+  let found=matches!(packet.kind,Kind::Found|Kind::Spawned);
+  let valid_kind=packet.kind==Kind::Error||match expected.packet.kind{
+   Kind::Lookup=>packet.kind==Kind::Found,Kind::Spawn=>packet.kind==Kind::Spawned,Kind::Call|Kind::CallContinuation=>packet.kind==Kind::Reply,Kind::Stop=>packet.kind==Kind::Stopped,Kind::Release=>packet.kind==Kind::Released,
+   Kind::GroupJoin|Kind::GroupLeave=>packet.kind==Kind::GroupChanged,Kind::GroupQuery=>packet.kind==Kind::GroupMembers,_=>false,
+  };
+  if expected.peer!=*name||expected.session!=session||packet.actor!=expected.packet.actor||packet.version!=expected.packet.version||packet.directory!=expected.packet.directory||packet.handler!=expected.packet.handler
+   ||!valid_kind||(found&&(packet.route.owner!=lease.info().peer.id||packet.route.owner_epoch!=lease.info().peer.incarnation))
+   ||(!found&&packet.route!=expected.packet.route){return Err(Error::Protocol);}
+  if Instant::now()>=expected.at{
+   let expected=entry.remove();drop(waiting);finish(expected,Err(Error::Timeout),None);return Ok(());
+  }
+  if packet.kind==Kind::Reply&&packet.body.len()>expected.reply_limit{
+   let expected=entry.remove();drop(waiting);
+   drop(packet);drop(credit);
+   finish(expected,Err(Error::Limit),None);return Ok(());
+  }
+  // Decode before removing custody: a malformed response closes this peer
+  // and completes every waiting operation through the usual failure path.
+  let answer=match packet.kind{
+   Kind::Found|Kind::Spawned=>Answer::Found(Binding{peer:name.clone(),connection_id:session,address:packet.route,actor_type:packet.actor,version:packet.version,directory:packet.directory}),
+   Kind::Stopped=>Answer::Stopped(packet.body[0]!=0),Kind::GroupChanged=>Answer::GroupChanged(packet.body[0]!=0),
+   Kind::GroupMembers=>Answer::Members(groups::decode_members(&packet,name,&lease)?),
+   Kind::Released=>{
+    let reply=crate::release::Reply::decode(&packet.body)?;let command=crate::release::Command::decode(&expected.packet.body)?;
+    if reply.transaction!=command.transaction||reply.release!=command.release{return Err(Error::Protocol);}Answer::Release(reply)
+   },
+   Kind::Reply=>Answer::Reply(packet.body),Kind::Error=>Answer::Rejected(String::from_utf8(packet.body).map_err(|_|Error::Protocol)?),_=>return Err(Error::Protocol),
+  };
+  let expected=entry.remove();drop(waiting);measured.record(crate::perf::Stage::ReplyMatch);
+  finish(expected,Ok(answer),Some(credit));return Ok(());
+ }
+ // Replies have one completion owner. Only incoming work that may share
+ // custody with a retriable write needs a reference-counted allocation.
+ let credit=ReceiveCredit{_custody:Arc::new(credit)};
+ if packet.route.owner!=shared.local.id||packet.route.owner_epoch!=shared.local.incarnation{return Err(Error::Protocol);}
+ if packet.kind==Kind::Release{
+  if packet.route!=control(&shared.local){return Err(Error::Protocol);}
+  if !lock(&shared.release_peers).contains(name){return reject(shared,name,session,packet,"release coordinator is not authorized",&credit);}
+  let command=crate::release::Command::decode(&packet.body)?;
+  let operation=IncomingKind::Release{scope:packet.name.clone(),command};
+  let binding=Binding{peer:shared.local.name.clone(),connection_id:0,address:packet.route,actor_type:packet.actor,version:packet.version,directory:packet.directory};
+  return admit(shared,&shared.incoming[peer.ingress],&lease,packet,credit,binding,operation);
+ }
+ if matches!(packet.kind,Kind::GroupJoin|Kind::GroupLeave|Kind::GroupQuery){return groups::receive(shared,name,session,packet,credit);}
+ if packet.kind==Kind::Spawn{
+  if packet.route!=control(&shared.local){return Err(Error::Protocol);}
+  let operation=IncomingKind::Spawn{entry:packet.name.clone(),release:packet.body[..32].try_into().map_err(|_|Error::Protocol)?,initializer:(packet.handler!=0).then_some(packet.handler)};
+  let binding=Binding{peer:shared.local.name.clone(),connection_id:0,address:packet.route,actor_type:packet.actor,version:packet.version,directory:packet.directory};
+  return admit(shared,&shared.incoming[peer.ingress],&lease,packet,credit,binding,operation);
+ }
+ let exports=lock(&shared.exports);
+ if packet.kind==Kind::Lookup{
+  if packet.route!=control(&shared.local){return Err(Error::Protocol);}
+  if let Some(export)=exports.get(&packet.name){
+   if export.binding.actor_type!=packet.actor||export.binding.version!=packet.version||export.binding.directory!=packet.directory{drop(exports);return reject(shared,name,session,packet,"remote schema mismatch",&credit);}
+   let mut found=packet;found.kind=Kind::Found;found.ttl=0;found.name.clear();found.route=export.binding.address;drop(exports);return enqueue_credited(shared,name,session,&found,None,None,Some(credit.clone()));
+  }drop(exports);return reject(shared,name,session,packet,"remote export not found",&credit);
+ }
+ let Some(export)=exports.values().find(|export|export.binding.address==packet.route) else{drop(exports);return reject(shared,name,session,packet,"remote route is stale",&credit);};
+ if export.binding.actor_type!=packet.actor||export.binding.version!=packet.version||export.binding.directory!=packet.directory||(packet.kind!=Kind::Stop&&!export.handlers.contains(&packet.handler)){drop(exports);return reject(shared,name,session,packet,"remote handler rejected",&credit);}
+ let binding=export.binding.clone();drop(exports);
+ let operation=if packet.kind==Kind::Stop{IncomingKind::Stop}else{IncomingKind::Call};
+ admit(shared,&shared.incoming[peer.ingress],&lease,packet,credit,binding,operation)
+}
+fn admit(shared:&Arc<Shared>,inbox:&inbox::Sender<Incoming>,lease:&PeerLease,packet:Packet,credit:ReceiveCredit,binding:Binding,operation:IncomingKind)->Result<(),Error>{
+ let name=lease.info().peer.name.clone();let session=lease.connection_id();
+ let bytes=match Bytes::reserve(&shared.incoming_bytes,packet.body.len()){Ok(bytes)=>bytes,Err(_)=>return reject(shared,&name,session,packet,"remote mailbox full",&credit)};
+ let mut packet=packet;let payload=std::mem::take(&mut packet.body);
+ let incoming=Incoming{operation,peer:name,connection_id:session,reference:packet.reference,binding,handler:packet.handler,payload,deadline:Instant::now()+Duration::from_millis(u64::from(packet.ttl)),shared:Arc::clone(shared),session_live:lease.open_flag(),packet,_bytes:bytes,_credit:credit,queued_at:crate::perf::Marker::new()};
+ // Lease/credit admission was validated together above. Publication need not
+ // hold peer.state while waking the consumer: Endpoint revalidates the exact
+ // session on dequeue, so replacement between validation and publication
+ // only leaves a bounded stale item to discard, never an executable old call.
+ let admitted=inbox.try_send(incoming);
+ match admitted{
+  Ok(())=>Ok(()),
+  Err(TrySendError::Full(incoming))=>{let packet=incoming.packet.header();reject(shared,&incoming.peer,session,packet,"remote mailbox full",&incoming._credit)},
+  Err(TrySendError::Disconnected(incoming))=>{let packet=incoming.packet.header();reject(shared,&incoming.peer,session,packet,"remote service closed",&incoming._credit)},
+ }
+}

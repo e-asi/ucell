@@ -26,7 +26,7 @@ Reactor 在驱动锁外销毁，旧 Incoming 出队仍检查关闭和准确连�
 
 接收占用或 custody 释放引发的 credit 通知只在 `needs_announce` 从 false 变为 true 时发出；生产线程睡眠前仍在同一 peer 锁下检查谓词，已有待处理公告不重复唤醒。Credit 窗口与累计公告值不变。
 
-`handoff-profile` 增加业务 inbox 实际 unpark 次数、消费者 poll 和后台 poll 计数/耗时。仅探针构建识别 `UCELL_PROFILE_BACKGROUND_RECEIVE`，用于在同一可执行文件中关闭协作路径作结构对照；普通构建不读取该变量。正式成绩关闭探针。
+`handoff-profile` 增加业务 inbox 实际 unpark 次数、消费者 poll 和后台 poll 计数/耗时。仅探针构建识别 `CEL_PROFILE_BACKGROUND_RECEIVE`，用于在同一可执行文件中关闭协作路径作结构对照；普通构建不读取该变量。正式成绩关闭探针。
 
 探针对照观察到后台接收约每条业务消息一次 unpark，协作接收的两次样本为零；这表示消除了该队列的显式线程通知，不等于操作系统总上下文切换为零。消费者仍会阻塞在 I/O，客户端仍有结果通知，后台也会接管。
 

@@ -1,6 +1,6 @@
-# ucell Actor 有界、可选择、串行执行的消息协调器（SRC）
+# cel Actor 有界、可选择、串行执行的消息协调器（SRC）
 
-新增 `ucell-nested-vm::actor_inbox::ActorInbox`，连接 **已有的优化邮箱** `ucell-mailbox::TaggedMailbox`、递归 Actor 类型契约、`ActorStore` 及现有 M:N `ucell-scheduler`。
+新增 `cel-nested-vm::actor_inbox::ActorInbox`，连接 **已有的优化邮箱** `cel-mailbox::TaggedMailbox`、递归 Actor 类型契约、`ActorStore` 及现有 M:N `cel-scheduler`。
 
 ## 目的与关键实现
 
@@ -32,7 +32,7 @@
 - 入站和完成端都是 Host 轮询/驱动接口，暂未实现消息到达/Handler 完成时自动激活 Actor 驱动任务；避免永久自旋占用 Scheduler。
 - 适用于当前 `ActorPlan` 的递归 MIR 续跑路径；原生 Stackless Handler 的同类自动派发还需绑定可信原生入口符号与签名发布元数据。
 - `request_id` 原样返回，已支持入队前、出队前及 Handler 完成前的截止时间检查；超时的运行中 Handler 会被请求取消，其结果**不允许提交状态**。但没有后台时间轮/自动唤醒，逾期发现依赖 Host 持续调用 `pump`；请求去重、客户端重发控制、跨节点超时恢复和分布式投递确认仍未实现。
-- 入站类型校验基于编译器形状，尚未连接完整 UCELWIRE 网络 ingress 的授权、解码、限速与框架级重试策略。
+- 入站类型校验基于编译器形状，尚未连接完整 CELWIRE1 网络 ingress 的授权、解码、限速与框架级重试策略。
 - 未运行编译、单测、并发竞态模拟、压力测试或故障注入。本阶段是 **SRC**，不能宣称已经完成大规模生产验收。
 
 新增回归源码覆盖：超时入队拒绝、积压消息过期、运行中超时不提交状态、按 Handler ID 优先选择与全局公平上限、队列满返回原消息、递归参数类型错误、旧版本排队消息在升级后拒绝、新版本消息正常入队、单 Actor 串行处理与状态 revision 增长。

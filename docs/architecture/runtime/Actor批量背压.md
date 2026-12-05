@@ -2,7 +2,7 @@
 
 **状态：** 仅源码开发检查点。未运行任何编译、单元测试、LLVM/原生验证或性能基准。
 
-## `ucell-runtime::ActorRef<M>`
+## `cel-runtime::ActorRef<M>`
 
 - `try_send(message)` 仍是单消息准入操作。
 - `try_send_batch(Vec<M>) -> Result<(), SendBatchError<M>>` 是**全有或全无**的 FIFO 准入：一次邮箱互斥锁获取、一次待处理容量检查、至多一次调度就绪令牌发布。
@@ -11,7 +11,7 @@
 - `available_capacity() -> usize` 是信息性快照，**不是**预留。多个生产者必须始终处理 `try_send_batch` 的权威结果。已停止/已关闭的邮箱报告零。
 - 空批次是成功的空操作，包括在 Actor 关闭/停机之后。
 
-## `ucell-mailbox::TaggedMailbox<M>`
+## `cel-mailbox::TaggedMailbox<M>`
 
 - `try_send_batch(Vec<(Tag,M)>)` 原子地把标签/消息对追加到全局侵入式 FIFO 与各标签队列，保持选择性接收语义。每个对只移动一次；该方法不克隆载荷。
 - 批次在首次变更之前检查容量与**整个未来的 u64 序号区间**。序号空间耗尽会把整批判为 `SequenceExhausted`；队列保持不变。

@@ -1,0 +1,4 @@
+﻿{"mode":"host-burst","count":100000,"producers":1}
+{"stage":"base","ms":0.001,"process_cpu_s":null,"rss_bytes":4636672,"cpu_cycles":229095}
+{"stage":"register","ms":9.165,"process_cpu_s":null,"rss_bytes":16728064,"cpu_cycles":41329575}
+{"stage":"host_burst_late","p99_ms":13.943,"last_ms":14.070}

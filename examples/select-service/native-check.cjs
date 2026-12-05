@@ -1,7 +1,7 @@
 // Focused native Owned values, recovery and quota checks, not a benchmark.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/native-owned-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe');
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe');
 const cases=[
  ['owned-recovery',`fn append(items:Vec<Json>,text:String)->Vec<Json>{vec_push(items,std::json::string(text));return items;}
  actor Store{state{@id(1) items:Vec<Json>=vec_new()}

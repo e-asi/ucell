@@ -8,18 +8,19 @@ use std::sync::Arc;
 use std::sync::mpsc::{TryRecvError,sync_channel};
 use std::time::{Duration,Instant};
 use ed25519_dalek::SigningKey;
-use ucell_cache::ImageCache;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_nested_vm::vm_actor_upgrade_batch::{CooperativeBatchError,PausedCooperativeUpgradeBatch};
-use ucell_release::{prepare_signed_stackless,PreparedStacklessRelease};
-use ucell_runtime::{ActorDecision,Vm};
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_cache::ImageCache;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_nested_vm::vm_actor_upgrade_batch::{CooperativeBatchError,PausedCooperativeUpgradeBatch};
+use cel_release::{prepare_signed_stackless,PreparedStacklessRelease};
+use cel_runtime::{ActorDecision,Vm};
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 const KEY_ID:&str="LOCAL-NATIVE-TEST-ONLY";
-const MODULE:&str="native/actor-stackless.dll";
+const LIB_NAME:&str=if cfg!(windows){"actor-stackless.dll"}else{"actor-stackless.so"};
+const MODULE:&str=if cfg!(windows){"native/actor-stackless.dll"}else{"native/actor-stackless.so"};
 const TIMEOUT:Duration=Duration::from_secs(5);
 
 fn signed_release(
@@ -31,7 +32,7 @@ fn signed_release(
     let package=run.join(Path::new(filename).with_extension("arb"));
     let status=Command::new(compiler).arg("actor-arb-sign")
         .arg(source).arg("Counter").arg(version.to_string())
-        .arg("stackless").arg(project).arg(project.join("actor-stackless.dll"))
+        .arg("stackless").arg(project).arg(project.join(LIB_NAME))
         .arg(target).arg(KEY_ID).arg(run.join("development-only.key"))
         .arg(version.to_string()).arg(&package)
         .status().map_err(|e|format!("launch compiler signer: {e}"))?;
@@ -56,10 +57,9 @@ fn signed_release(
 }
 
 fn main()->Result<(),String>{
-    if !cfg!(windows){return Err("this integration gate expects Windows DLLs".into());}
     let args=std::env::args_os().skip(1).map(PathBuf::from).collect::<Vec<_>>();
     if !(4..=5).contains(&args.len()){
-        return Err("usage: native_hot_upgrade UCELLC V1_PROJECT V2_PROJECT NEW_RUN_DIR [CODE_CHANGE_PROJECT]".into());
+        return Err("usage: native_hot_upgrade CELC V1_PROJECT V2_PROJECT NEW_RUN_DIR [CODE_CHANGE_PROJECT]".into());
     }
     let compiler=args[0].canonicalize().map_err(|e|e.to_string())?;
     let v1=args[1].canonicalize().map_err(|e|e.to_string())?;
@@ -67,7 +67,13 @@ fn main()->Result<(),String>{
     std::fs::create_dir(&args[3]).map_err(|e|format!("new run directory: {e}"))?;
     let run=args[3].canonicalize().map_err(|e|e.to_string())?;
     // Intentionally public fixture key, written outside generated projects.
-    std::fs::write(run.join("development-only.key"),[83;32]).map_err(|e|e.to_string())?;
+    let key_path=run.join("development-only.key");
+    std::fs::write(&key_path,[83;32]).map_err(|e|e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path,std::fs::Permissions::from_mode(0o600)).map_err(|e|e.to_string())?;
+    }
     let old=Arc::new(ActorPlan::compile(
         &parse(include_str!("../../program.cer")).map_err(|e|format!("{e:?}"))?,
         "Counter",1,
@@ -77,7 +83,7 @@ fn main()->Result<(),String>{
         "Counter",2,
     ).map_err(|e|format!("{e:?}"))?);
     let cache=ImageCache::open(&run.join("cache")).map_err(|e|format!("{e:?}"))?;
-    let target="x86_64-pc-windows-msvc";
+    let target=if cfg!(windows){"x86_64-pc-windows-msvc"}else{"x86_64-unknown-linux-gnu"};
     let previous=signed_release(&compiler,("program.cer",&v1),&run,1,target,&old,&cache)?;
     let updated=signed_release(&compiler,("program-v2.cer",&v2),&run,2,target,&next,&cache)?;
     if let Some(migration)=args.get(4){

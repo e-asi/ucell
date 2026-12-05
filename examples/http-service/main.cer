@@ -85,7 +85,7 @@ actor Records{
             return text_response(405,"method not allowed\n",close);
          end end
         if not str_eq(method,"GET") -> return text_response(405,"method not allowed\n",close); end
-        if str_eq(target,"/") -> return text_response(200,"ucell http service\n",close); end
+        if str_eq(target,"/") -> return text_response(200,"cel http service\n",close); end
         if str_eq(target,"/health") -> return json_response(200,std::json::object(#{"ok"=>std::json::boolean(true)}),close); end
         if str_eq(target,"/stats") -> begin
             present:bool=false;case clone(state.last) of Some(value) -> present=true; None -> begin end end

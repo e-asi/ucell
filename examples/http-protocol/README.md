@@ -1,9 +1,9 @@
 # HTTP/1.1 协议库（std::http）
 
 ```
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run examples/http-protocol/main.cer
-target/debug/ucellc.exe build examples/http-protocol/main.cer target/http-native.exe
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run examples/http-protocol/main.cer
+target/debug/celc.exe build examples/http-protocol/main.cer target/http-native.exe
 target/http-native.exe
 ```
 

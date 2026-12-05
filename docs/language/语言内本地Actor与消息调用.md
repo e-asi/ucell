@@ -34,7 +34,7 @@ async fn main()->u64 {
 
 ActorRef 是编译器拥有的带 Actor 类型参数的句柄，不代表通用泛型 struct 已实现。它可复制、跨 await、作为其他 Handler 的参数，或包含在受支持的容器/聚合中；不同 Actor 类型的引用不可混用。源代码不能构造或修改内部字段，CLI --arg 也不导入 ActorRef；引用来自当前运行时的 spawn，后续增量也支持 self。
 
-`ucellc_actor::local_actor::prepare` 将类型和操作转为私有名义类型及受控 await 签名；已有 HIR、所有权、Typed MIR 和消息 codec 继续校验数据。内部签名不会作为可执行入口，也不会调用占位体。runtime Catalog 在业务执行前编译 Actor 计划与精确操作目录。
+`celc_actor::local_actor::prepare` 将类型和操作转为私有名义类型及受控 await 签名；已有 HIR、所有权、Typed MIR 和消息 codec 继续校验数据。内部签名不会作为可执行入口，也不会调用占位体。runtime Catalog 在业务执行前编译 Actor 计划与精确操作目录。
 
 引用 carrier 只有逻辑字段，不含原生指针。路由时同时检查组 identity、未复用的 slot 和 Actor type ID；已移除/关闭、类型不符或来自其他运行时的引用被拒绝。它是进程内执行组引用，不是分布式地址或可持久化句柄；命令结束后不能用于下一条命令。JSON 显示 Actor 类型与调试 ID，不暴露内部字段。
 
@@ -51,24 +51,24 @@ caller 取消会撤销本地等待并请求取消对应的目标 call；已提�
 ## 动态入口与资源额度
 
 ```text
-ucell run examples/local-actors/main.cer --check --json
-ucell run examples/local-actors/main.cer --max-actors 64 --mailbox-capacity 64 --json
-ucell run examples/local-actors/io.cer --allow-io --check --json
+cel run examples/local-actors/main.cer --check --json
+cel run examples/local-actors/main.cer --max-actors 64 --mailbox-capacity 64 --json
+cel run examples/local-actors/io.cer --allow-io --check --json
 ```
 
 以上为使用方式；本批只执行了带 --check 的编译入口。run/eval 的完整 async 程序自动接入 Actor 组；--actor/--handler 选择的根 Handler 也可执行这些操作。动态多模块目前仍不链接 Actor 声明。
 
 默认最多 64 个实例（包含入口 Actor），可设置为 1–128；默认每个源 spawn 实例 mailbox 为 64，可设置 1–4096。旧每个邮箱的 8 MiB 排队参数限制继续生效。Actor 引用全部离开作用域不会自动销毁实例，组 owner 负责其生命周期；重复 spawn 到达上限会给出错误。
 
-同组全部消息共享累计 fuel 与输出字节额度，发消息、创建新帧不重置配额；默认执行 deadline 30 秒也传给子消息。--max-depth 仍约束单个 Actor 的 async/helper 调用栈，Actor 间等待链由组容量和环检测约束。--memory-bytes 仍是各帧的逻辑内存额度，统计中的 peak 为各帧 peak 的最大值，尚不是整个组的同时占用总量，更不是 RSS 限制。
+普通本地 Actor 的每个 Handler 独立扣减默认 fuel，同一次调用中的 async/helper 继续累计使用该额度。默认执行 deadline 30 秒也传给子消息，宿主收集的输出仍受 --output-bytes 限制。CLI 显式传入 --fuel 时沿用组内共享预算。Rust 宿主也可通过 `Runtime::shared_actor_budget` 选择有限执行的共享预算，常驻宿主按请求或服务策略累计扣减。--max-depth 约束单个 Actor 的 async/helper 调用栈，Actor 间等待链由组容量和环检测约束。--memory-bytes 是各帧的逻辑内存额度，统计中的 peak 为各帧 peak 的最大值。
 
-根完成后，CLI 会继续处理已接受的消息和待交回复，直到组静止、失败或达到总预算，再关闭 Actor、等待、控制线程与 I/O。子 Actor 的运行时 Fault 会使本次命令失败，业务 Result::Err 仍是普通返回值。I/O 授权沿可达消息处理器和 async 调用图检查，不能把文件操作藏进子 Actor 绕过 --allow-io。
+根完成后，CLI 会继续处理已接受的消息和待交回复，直到组静止、失败或达到执行截止时间，再关闭 Actor、等待、控制线程与 I/O。子 Actor 的运行时 Fault 会使本次命令失败，业务 Result::Err 仍是普通返回值。I/O 授权沿可达消息处理器和 async 调用图检查。
 
-组内每次调用仍有自己的 CallReport；CLI 在回合完成/取消时收集报告，输出按报告收集顺序拼接，保持 Actor 内的打印顺序，不承诺不同 Actor 之间的全局打印时间顺序。执行统计汇总完成报告，fuel 使用组内实际累计量；跨 Actor 调用并不会把它们当作同一个函数栈。
+CLI 在有回复的回合完成或取消时收集报告，直投回合的统计先在 Actor 内累计，再在读取报告或关闭时归并。输出按收集顺序拼接，保持 Actor 内的打印顺序。普通本地运行只在实际输出时扣减组内输出额度，超限的 Handler 会在该次输出处停止。显式共享预算的宿主也可读取燃料账本的累计用量。
 
 ## 嵌入与生命周期
 
-宿主先 prepare，再用 `ucell_nested_vm::local_actor::Catalog::compile` 和 `Service::attach_local` 接入；源码由 spawn 创建的实例会持续存在于该 Service 中。宿主可以保留 owner 并显式投递更多消息、查看 local_stats/local_report 或移除实例，最后调用 shutdown；shutdown_local_report 同时关闭并交回最终汇总。
+宿主先 prepare，再用 `cel_nested_vm::local_actor::Catalog::compile` 和 `Service::attach_local` 接入；源码由 spawn 创建的实例会持续存在于该 Service 中。宿主可以保留 owner 并显式投递更多消息、查看 local_stats/local_report 或移除实例，最后调用 shutdown；shutdown_local_report 同时关闭并交回最终汇总。
 
 关闭与入队共享 owner 准入封口，清理不依赖新的 Actor worker 回合；控制线程持有 Weak owner，退出时处理等待和回执，并避免自己 join 自己。嵌入用例见 `examples/vm-actor-bridge/src/bin/local_actors.rs`，只编译未执行。
 

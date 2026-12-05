@@ -1,0 +1,370 @@
+//! Source-to-Typed-MIR evaluation without clang or executable artifacts.
+//! Synchronous functions, async main, one-shot and resident Actor calls.
+//! Execution limits are cooperative logical budgets, not an OS sandbox.
+pub mod cli;
+pub mod asynchronous;
+mod service_update;
+mod service_status;
+mod node_status;
+#[cfg(test)]
+#[path="deployment_tests.rs"] mod deployment_tests;
+pub mod resident;
+mod observer;
+mod code_server;
+pub mod release_agent;
+pub mod release_journal;
+#[cfg(test)]
+#[path="socket_service_tests.rs"] mod socket_service_tests;
+#[cfg(test)]
+#[path="service_codec_tests.rs"] mod service_codec_tests;
+#[cfg(test)]
+#[path="service_lifecycle_tests.rs"] mod service_lifecycle_tests;
+#[cfg(test)]
+#[path="operation_wait_tests.rs"] mod operation_wait_tests;
+#[cfg(test)]
+#[path="service_budget_tests.rs"] mod service_budget_tests;
+#[cfg(test)]
+#[path="service_recovery_tests.rs"] mod service_recovery_tests;
+#[cfg(test)]
+#[path="node_native_tests.rs"] mod node_native_tests;
+#[cfg(test)]
+#[path="select_tests.rs"] mod select_tests;
+#[cfg(test)]
+#[path="suspending_expression_tests.rs"] mod suspending_expression_tests;
+#[cfg(test)]
+#[path="suspending_collection_tests.rs"] mod suspending_collection_tests;
+#[cfg(test)]
+#[path="closure_session_tests.rs"] mod closure_session_tests;
+#[cfg(test)]
+#[path="shared_disabled_tests.rs"] mod shared_disabled_tests;
+#[cfg(test)]
+#[path="generic_nominal_tests.rs"] mod generic_nominal_tests;
+#[cfg(test)]
+#[path="heap_trait_tests.rs"] mod heap_trait_tests;
+#[cfg(test)]
+#[path="owned_contract_tests.rs"] mod owned_contract_tests;
+#[cfg(test)] #[path="associated_trait_tests.rs"] mod associated_trait_tests;
+#[cfg(test)] #[path="where_trait_tests.rs"] mod where_trait_tests;
+#[cfg(test)] #[path="super_trait_tests.rs"] mod super_trait_tests;
+pub mod spawn;
+mod shutdown_signals;
+pub mod shell;
+#[cfg(test)]
+#[path="ref_receive_tests.rs"]
+mod ref_receive_tests;
+#[cfg(test)]
+mod primitive_tests;
+#[cfg(test)]
+mod macro_tests;
+#[cfg(test)]
+mod conditional_tests;
+#[cfg(test)]
+mod void_tests;
+#[cfg(test)]
+mod float_tests;
+#[cfg(test)] mod syntax_parity_tests;
+#[cfg(test)]
+#[path="await_input_tests.rs"]
+mod awaited_inputs;
+use std::ops::Range;
+use celc_parser::{Item,Program};
+use celc_mir::sum_layout::ValueShape;
+pub use cel_nested_vm::eval::{Options,Outcome};
+
+pub const MAX_SOURCE_BYTES:usize=64*1024;
+const MAX_SOURCE_TOKENS:usize=4096;
+const MAX_SOURCE_NESTING:usize=64;
+const SNIPPET_ENTRY:&str=celc_project::EVAL_SNIPPET_ENTRY;
+const SNIPPET_PREFIX:&str="fn __cel_eval_entry(){\n";
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Mode{Program,Snippet}
+#[derive(Clone,Debug)]
+pub struct Location{
+ pub start:usize,pub end:usize,pub line:usize,pub column:usize,
+}
+#[derive(Clone,Debug)]
+pub struct Diagnostic{
+ pub stage:&'static str,pub code:String,pub message:String,pub location:Option<Location>,
+}
+impl Diagnostic{
+ pub fn new(stage:&'static str,code:impl Into<String>,message:impl Into<String>)->Self{
+  Self{stage,code:code.into(),message:message.into(),location:None}
+ }
+ fn source(stage:&'static str,code:&str,message:String,source:&str,span:Range<usize>)->Self{
+  let mut start=span.start.min(source.len());
+  while !source.is_char_boundary(start){start-=1;}
+  let end=span.end.max(start).min(source.len());
+  let prefix=&source[..start];
+  let line=prefix.bytes().filter(|&byte|byte==b'\n').count()+1;
+  let column=prefix.rsplit('\n').next().unwrap_or("").chars().count()+1;
+  Self{stage,code:code.into(),message,location:Some(Location{start,end,line,column})}
+ }
+}
+pub struct Execution{pub outcome:Outcome,pub result_type:Option<ValueShape>,pub checked_only:bool}
+#[derive(Clone,Debug)]
+pub struct ActorEntry{pub actor:String,pub handler:String,pub arguments:Vec<String>}
+#[derive(Clone,Debug)]
+pub struct Runtime{
+ pub code_modules:std::sync::Arc<[String]>,
+ pub application:Option<(String,String)>,
+ pub package_modules:Option<std::sync::Arc<std::collections::BTreeMap<String,String>>>,
+ pub code_path:celc_project::code_path::CodePath,
+ pub code_root:Option<std::path::PathBuf>,
+ pub observer:Option<std::net::SocketAddr>,
+ /// Optional live JSON diagnostics on stderr for an explicit service entry.
+ pub service_status_interval:Option<std::time::Duration>,
+ /// Contract schema used by program entries importing remote Actors.
+ pub schema_version:u32,
+ pub service_update:Option<crate::spawn::Options>,
+ pub service:Option<ServiceConfig>,
+ /// Explicitly share the finite invocation's fuel across local Actors.
+ pub shared_actor_budget:bool,
+ pub async_snippet:bool,pub actor:Option<ActorEntry>,pub io:Option<cel_nested_vm::std_io::Config>,
+ pub check_only:bool,
+ pub max_actors:usize,pub mailbox_capacity:usize,
+ pub node:Option<cel_distributed::rpc_node::Config>,
+ pub process:cel_nested_vm::process::Context,
+ /// One-shot managed execution bounds draining after a shutdown request.
+ /// Embedded/resident services retain their explicit host lifecycle.
+ pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
+ pub native:Option<cel_nested_vm::native_segments::Config>,
+}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,shared_actor_budget:false,async_snippet:false,actor:None,io:None,check_only:false,max_actors:64,mailbox_capacity:64,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
+/// Trusted long-running entry with explicitly selected control handlers.
+#[derive(Clone,Debug)]
+pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}
+impl Default for ServiceConfig{fn default()->Self{Self{control_handlers:vec![],request_timeout:std::time::Duration::from_secs(30)}}}
+type Result<T>=std::result::Result<T,Vec<Diagnostic>>;
+
+fn source_tokens(source:&str)->Result<Vec<celc_lexer::Token>>{
+ if source.len()>MAX_SOURCE_BYTES{
+  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT","dynamic source exceeds 64 KiB")]);
+ }
+ let tokens=celc_lexer::tokenize(source).map_err(|errors|errors.into_iter().map(|error|
+  Diagnostic::source("lex","E_LEX",error.message,source,error.span)).collect::<Vec<_>>())?;
+ if tokens.len()>MAX_SOURCE_TOKENS{
+  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT","dynamic source exceeds 4096 tokens")]);
+ }
+ Ok(tokens)
+}
+fn checked_conditionals<'a>(
+ source:&str,tokens:&'a [celc_lexer::Token],macros:&celc_parser::MacroDefinitions,
+)->Result<std::borrow::Cow<'a,[celc_lexer::Token]>>{
+ let tokens=celc_parser::select_conditionals(tokens,macros,0).map_err(|error|vec![
+  Diagnostic::source("parse","E_PARSE",error.diagnostic.message,source,error.diagnostic.span)])?;
+ let mut delimiters=Vec::new();
+ for (index,token) in tokens.iter().enumerate(){
+  if matches!(&token.kind,celc_lexer::Kind::Ident(name) if name.starts_with(celc_actor::local_actor::PREFIX)){
+   return Err(vec![Diagnostic::source("input","E_RESERVED", "reserved local Actor identifier".into(),source,token.span.clone())]);
+  }
+  if celc_parser::starts_receive_block(&tokens[index..]){delimiters.push("end");}
+  if let celc_lexer::Kind::Symbol(symbol)|celc_lexer::Kind::Keyword(symbol)=token.kind{
+   match symbol{
+    "("=>delimiters.push(")"),"["=>delimiters.push("]"),
+    "{"|"#{"=>delimiters.push("}"),"<<"=>delimiters.push(">>"),
+    "begin"|"case"|"if"=>delimiters.push("end"),
+    ")"|"]"|"}"|">>"|"end" if delimiters.last()==Some(&symbol)=>{delimiters.pop();},
+    _=>{},
+   }
+  }
+  if delimiters.len()>MAX_SOURCE_NESTING{
+   return Err(vec![Diagnostic::source("input","E_SOURCE_LIMIT",
+    "dynamic source exceeds nesting limit".into(),source,token.span.clone())]);
+  }
+ }
+ Ok(tokens)
+}
+fn check_source(source:&str)->Result<()>{
+ checked_conditionals(source,&source_tokens(source)?,&Default::default()).map(|_|())
+}
+/// Validate and lower callable values for the synchronous native executable
+/// frontend. The native entry adds only its process-result ABI restrictions.
+pub fn prepare_native_program(ast:Program)->Result<Program>{
+ prepare(ast,Mode::Program,true)
+}
+fn prepare(ast:Program,mode:Mode,native_entry:bool)->Result<Program>{
+ if !ast.imports.is_empty(){
+  return Err(vec![Diagnostic::new("link","E_IMPORTS",
+   "single-source evaluation does not resolve imports; use a linked project")]);
+ }
+ if ast.items.iter().any(|item|match item{
+  Item::Actor(_)=>true,Item::Function(function)=>function.is_async,
+ }){
+  return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED",
+   "synchronous entry cannot include Actor declarations; use Actor operations from main or --actor/--handler")]);
+ }
+ let mut ast=celc_async_mir::callables::prepare_synchronous(&ast).map_err(|error|vec![
+  Diagnostic::new("specialize","E_SPECIALIZE",error.0)])?;
+ if mode==Mode::Snippet{
+  let output=celc_hir::infer_tail(&ast,SNIPPET_ENTRY).map_err(|errors|errors.into_iter().map(|error|
+   Diagnostic::new("type",error.code,error.message)).collect::<Vec<_>>())?;
+  if let Some(Item::Function(entry))=ast.items.iter_mut().find(|item|
+   matches!(item,Item::Function(function) if function.name==SNIPPET_ENTRY)){
+   entry.output=output;
+  }
+ }
+ check_specialized_profile(&ast,native_entry)?;
+ Ok(ast)
+}
+/// Check an already-linked, synchronous AST with no generic templates left.
+/// Shell inference adds its typed result and binding captures after that pass;
+/// re-specializing would reject the compiler's own generated function names.
+fn check_specialized(ast:&Program)->Result<()>{
+ check_specialized_profile(ast,false)
+}
+fn check_specialized_profile(ast:&Program,native_entry:bool)->Result<()>{
+ let types=if native_entry{celc_hir::check(ast)}else{celc_hir::check_dynamic(ast)};
+ let mut errors:Vec<_>=types.into_iter().map(|error|
+  Diagnostic::new("type",error.code,error.message)).collect();
+ errors.extend(celc_effects::check(ast).into_iter().map(|error|
+  Diagnostic::new("effect",error.code,error.message)));
+ errors.extend(celc_ownership::check(ast).into_iter().map(|error|
+  Diagnostic::new("ownership",error.code,error.message)));
+ if !errors.is_empty(){return Err(errors);}
+ Ok(())
+}
+pub fn evaluate(source:&str,mode:Mode,options:Options)->Result<Execution>{
+ evaluate_with_runtime(source,mode,options,Runtime::default())
+}
+pub fn evaluate_with_runtime(source:&str,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
+ evaluate_source(source,"<source>",mode,options,runtime)
+}
+fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:Runtime)->Result<Execution>{
+ if mode==Mode::Program&&runtime.async_snippet{return Err(vec![Diagnostic::new("arguments","E_ARGUMENTS","async snippet mode requires a snippet")]);}
+ let ast=if mode==Mode::Program{
+  parse_checked_program(source,file)?
+ }else{
+  check_source(source)?;
+  let prefix=if runtime.async_snippet{"async fn __cel_eval_entry(){\n"}else{SNIPPET_PREFIX};
+  let wrapped=format!("{prefix}{source}\n}}");
+  let offset=prefix.len();
+  let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:offset,snippet:true};
+  let (ast,_)=celc_parser::parse_source(&wrapped,context,&[],&Default::default())
+   .map_err(|errors|errors.into_iter().map(|error|{
+    Diagnostic::source("parse","E_PARSE",error.message,source,
+     error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
+   }).collect::<Vec<_>>())?;
+  ast
+ };
+ let (ast,names)=if mode==Mode::Program{
+  runtime.code_path.directories(runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image(ast,paths))
+ }else{celc_project::link_standard_snippet(ast)}.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.code_modules=names.into();
+ dispatch(ast,mode,options,runtime)
+}
+fn parse_checked_program(source:&str,file:&str)->Result<Program>{
+ let tokens=source_tokens(source)?;
+ checked_conditionals(source,&tokens,&Default::default())?;
+ let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
+ celc_parser::parse_source_tokens(source,context,tokens).map(|(ast,_)|ast)
+  .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect())
+}
+/// Evaluate a bounded, linked synchronous or async-main project. Its loader
+/// retains its own module/path limits; diagnostics without spans stay unlocated.
+pub fn evaluate_project(root:&std::path::Path,entry_module:&str,options:Options)->Result<Execution>{
+ evaluate_project_with_runtime(root,entry_module,options,Runtime::default())
+}
+pub fn evaluate_project_with_runtime(root:&std::path::Path,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","run-project accepts a parameterless main; start linked Actors from main")]);}
+ if let Ok(cfg)=celc_project::config::ProjectConfig::load(root){
+  runtime.application=Some((cfg.app.clone(),cfg.vsn.clone()));
+  if !cfg.nifs.is_empty(){
+   cel_nested_vm::nif::build_and_load_nifs(&cfg.root,&cfg.nifs,true)
+    .map_err(|e|vec![Diagnostic::new("nif","E_NIF",e)])?;
+  }
+ }
+ runtime.code_root=Some(root.to_owned());
+ let (ast,names)=celc_project::load_path_image(root,entry_module,false,&runtime.code_path).map_err(|error|vec![
+  Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.code_modules=names.into();dispatch(ast,Mode::Program,options,runtime)
+}
+pub fn evaluate_in_memory_project_with_runtime(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,options:Options,runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
+ eval_package_modules(std::sync::Arc::new(modules.clone()),entry_module,options,runtime)
+}
+fn eval_package_modules(modules:std::sync::Arc<std::collections::BTreeMap<String,String>>,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
+ let (ast,names)=celc_project::load_memory_image(&modules,entry_module,false).map_err(|error|vec![
+  Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.package_modules=Some(modules);runtime.code_modules=names.into();dispatch(ast,Mode::Program,options,runtime)
+}
+/// Pre-compiled synchronous program that can invoke multiple 0-arity entry
+/// functions (such as `test_*`) without re-parsing, re-linking, or re-lowering.
+pub struct PreparedSyncProgram{
+ program:cel_nested_vm::eval::Program,
+ result_types:std::collections::HashMap<String,Option<ValueShape>>,
+}
+impl PreparedSyncProgram{
+ pub fn compile_standalone(source:&str,file:&str)->Result<Option<Self>>{
+   let ast=parse_checked_program(source,file)?;
+  let ast=celc_project::link_standard_imports(ast).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
+  Self::from_linked(ast)
+ }
+ pub fn compile_in_memory(modules:&std::collections::BTreeMap<String,String>,entry_module:&str)->Result<Option<Self>>{
+  let ast=celc_project::load_in_memory_dynamic(modules,entry_module).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
+  Self::from_linked(ast)
+ }
+ fn from_linked(ast:Program)->Result<Option<Self>>{
+  let has_async=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.is_async));
+  if has_async||celc_actor::local_actor::uses_operations(&ast,false){return Ok(None);}
+  let ast=prepare(ast,Mode::Program,false)?;
+  let functions=celc_mir::nested::lower(&ast).map_err(|error|vec![Diagnostic::new("lower","E_MIR",error.0)])?;
+  let result_types=functions.iter().map(|f|(f.name.clone(),f.signature.result.clone())).collect();
+  let program=cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![Diagnostic::new("verify",error.code(),error.to_string())])?;
+  Ok(Some(Self{program,result_types}))
+ }
+ pub fn run_entry(&self,entry:&str,options:Options)->Result<Execution>{
+  let target=if self.result_types.contains_key(entry){
+   entry.to_owned()
+  }else{
+   let suffix=format!("__{entry}");
+   self.result_types.keys().find(|k|k.ends_with(&suffix)).cloned().unwrap_or_else(||entry.to_owned())
+  };
+  let result_type=self.result_types.get(&target).cloned().flatten();
+  let outcome=self.program.run(&target,&[],options);
+  Ok(Execution{outcome,result_type,checked_only:false})
+ }
+}
+/// Evaluate a self-contained single-file `.ucp` package (Ways 3 & 4) directly in the VM.
+pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","package execution accepts a parameterless main")]);}
+ let pkg=celc_project::bundle::load_package(path).map_err(|error|vec![Diagnostic::new("package","E_PACKAGE",error)])?;
+ let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
+ eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
+}
+pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
+ let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main" && f.is_async))
+  ||celc_actor::local_actor::uses_operations(&ast,false);
+ let checked=if managed{asynchronous::check_linked_project(ast)}else{
+  prepare(ast,Mode::Program,false).and_then(|ast|execute_ast(&ast,"main",Options::default(),true)).map(|_|())
+ };
+ checked.map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
+}
+fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
+ celc_parser::value_limits::validate_all().map_err(|e|vec![Diagnostic::new("arguments","E_LIMIT_CONFIG",e)])?;
+ service_status::validate(&runtime)?;
+ if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
+ let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
+ let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
+ let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
+ if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
+ if runtime.io.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","standard I/O requires async main, an async snippet or an Actor entry")]);}
+ if runtime.node.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","node effects require a managed main or Actor entry")]);}
+ let check_only=runtime.check_only;
+ let ast=prepare(ast,mode,false)?;execute_ast(&ast,entry,options,check_only)
+}
+fn execute_ast(ast:&Program,entry:&str,options:Options,check_only:bool)->Result<Execution>{
+ let functions=celc_mir::nested::lower(ast).map_err(|error|vec![
+  Diagnostic::new("lower","E_MIR",error.0)])?;
+ let entry_function=functions.iter().find(|function|function.name==entry)
+  .ok_or_else(||vec![Diagnostic::new("entry","E_ENTRY","missing parameterless main function")])?;
+ if !entry_function.signature.parameters.is_empty(){return Err(vec![Diagnostic::new("entry","E_ENTRY","main must be parameterless")]);}
+ let result_type=entry_function.signature.result.clone();
+ let program=cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![
+  Diagnostic::new("verify",error.code(),error.to_string())])?;
+ let outcome=if check_only{
+  program.prepare_jit(entry).map_err(|error|vec![Diagnostic::new("jit",error.code(),error.to_string())])?;
+  asynchronous::empty_outcome()
+ }else{program.run(entry,&[],options)};
+ Ok(Execution{outcome,result_type,checked_only:check_only})
+}

@@ -18,7 +18,7 @@
 
 ## async Actor 的显式驱动
 
-`ucell_nested_vm::async_actor::Plan::compile` 编译 schema、具体 helper 和每个 Handler 的分段计划。源码写法：
+`cel_nested_vm::async_actor::Plan::compile` 编译 schema、具体 helper 和每个 Handler 的分段计划。源码写法：
 
 ```cer
 async fn fetch(key:String)->String { return key; }
@@ -56,9 +56,9 @@ actor Cache {
 ## 入口与示例
 
 ```text
-ucellc actor-vm-check examples/actor-calls/main.cer Counter 1
-ucellc actor-async-vm-check examples/async-actor/main.cer Cache 1
-ucellc actor-async-vm-mir examples/async-actor/main.cer Cache 1
+celc actor-vm-check examples/actor-calls/main.cer Counter 1
+celc actor-async-vm-check examples/async-actor/main.cer Cache 1
+celc actor-async-vm-mir examples/async-actor/main.cer Cache 1
 ```
 
 源码示例：`examples/actor-calls/main.cer`、`examples/async-actor/main.cer`；现 workspace 的 Rust 嵌入源码是 `examples/vm-actor-bridge/src/bin/resumable_calls.rs` 和 `async_actor.rs`，包含递归分片、等待期不提交、排队请求延后处理的调用方式。仅编译这些 Rust 文件，不代表内嵌 .cer 已执行。

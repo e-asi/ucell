@@ -1,16 +1,19 @@
 # .cer 标准库
 
-这里存放用 `.cer` 实现的内置标准库模块。编译器和运行时将下表中的模块随 `ucell` 可执行文件分发。单文件与多文件项目均可直接调用 `std_queue:new()`、`std_math:clamp(...)`、`std_tcp:listen(...)` 等接口。旧写法 `import std.queue;` 保持兼容。Shell 用 `load("std.queue")` 加载。
+这里存放用 `.cer` 实现的内置标准库模块。编译器和运行时将下表中的模块随 `cel` 可执行文件分发。单文件与多文件项目均可直接调用 `std_queue:new()`、`std_math:clamp(...)`、`std_tcp:listen(...)` 等接口。旧写法 `import std.queue;` 保持兼容。Shell 用 `load("std.queue")` 加载。
 
-标准库全部采用最新 `.cer` 语法（`module std_xxx.`、`export [...].` / `export_all.`、无 `pub` / 无 `fn`），并附带完整的 `//!` / `///` 文档注释。可通过 `ucell doc stdlib/std --out docs/api` 自动重新生成 [标准库 API 文档](../docs/api/README.md)。
+标准库全部采用最新 `.cer` 语法（`module std_xxx.`、`export [...].` / `export_all.`、无 `pub` / 无 `fn`），并附带完整的 `//!` / `///` 文档注释。可通过 `cel doc stdlib/std --out docs/api` 自动重新生成 [标准库 API 文档](../docs/api/README.md)。
 
 标准库用文件、网络、时钟、Actor 消息等系统能力构建可复用组件。编写自己的封装时，可查 [.cer 系统原语 API](../docs/runtime-api/system-primitives.md)。运行时负责宿主资源、I/O 和平台差异，宿主集成接口见 [Rust 运行时 API](../docs/runtime-api/README.md)。
 
 | 模块 | 类型 | 公共操作 |
 | --- | --- | --- |
 | `std_atomic` | 共享标量 | bool、i64、u64 的顺序一致读写、交换、比较交换及整数加减。[API](../docs/api/std_atomic.md) |
+| `std_glock` | 同域分槽键锁 | 单键和批量锁、持有者查询、自动释放回调及加锁读写共享表。[迁移与测试](../tests/performance/measure/README.md) |
+| `std_ut_tc`（`utTc`） | 性能测量 | 单次、重复和并发计时、百分位、吞吐量及自定义内存采样。[源码](std/utTc.cer) |
 | `std_table` | 分片共享表 | 单键快照、版本比较更新、计数器、批量读写及 Term 键和值。[API](../docs/api/std_table.md) |
 | `std_mutex` | 回合互斥 | 有时限等待、尝试获取、显式解锁和回合结束自动释放。[API](../docs/api/std_mutex.md) |
+| `std_process_dict` | Actor 私有进程字典 | 跨回合查询、写入、删除和枚举 Binary 键值，Actor 退出时释放。[源码](std/process_dict.cer) |
 | `std_math` | 数值工具 | `abs`、`abs_f32`、`abs_f64`、`min`、`max`、`clamp`、`sign`、`is_even`、`is_odd`、`pow`、`gcd`、`lcm` |
 | `std_string` | `String` 工具 | `length`、`is_empty`、`eq`、`concat`、`contains`、`starts_with`、`ends_with`、`find`、`slice`、`repeat`、`join`、`to_bytes`、`from_bytes` |
 | `std_option` | `Option<T>` | `is_some`、`is_none`、`unwrap_or`、`or_else` |
@@ -91,10 +94,10 @@
 链表尾部和二叉树子树通过 `Heap<T>` 存储。构造与读取会编码或解码子值，并受执行预算和堆值大小限制。传递拥有型实参时，可以用 `clone(value)` 保留原值。
 
 ```powershell
-ucell run examples/data-structures/queue_demo.cer
-ucell run-project examples/data-structures main --json
-ucell run-project examples/otp-demo main --json
-ucell doc stdlib/std --out docs/api --json
+cel run examples/data-structures/queue_demo.cer
+cel run-project examples/data-structures main --json
+cel run-project examples/otp-demo main --json
+cel doc stdlib/std --out docs/api --json
 ```
 
 队列示例按先进先出的顺序出队并输出 `42`。多模块示例返回 `Ok("-0.1500")`，OTP 示例返回 `Ok("otp_ok:mode=prod,strategy=one_for_one")`。[队列示例](../examples/data-structures/queue_demo.cer) · [数据结构示例](../examples/data-structures/main.cer) · [OTP 示例](../examples/otp-demo/src/main.cer) · [API 参考文档](../docs/api/README.md)

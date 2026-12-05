@@ -1,6 +1,6 @@
 # 跨 VM 与节点协调热更新（2026-11-15）
 
-后续增量已提供[命令行多入口与批次热发布](命令行批次热发布.md)，可使用 `ucell publish serve/apply/request`。本页保留基础 API 和阶段协议说明，下面“本批没有 CLI”的描述属于这一基础批次的交付边界。
+后续增量已提供[命令行多入口与批次热发布](命令行批次热发布.md)，可使用 `cel publish serve/apply/request`。本页保留基础 API 和阶段协议说明，下面“本批没有 CLI”的描述属于这一基础批次的交付边界。
 
 本批提供库级排队发布和显式驱动的节点发布协议：同一进程的多个 Service 可以共同准备、提交和放行；节点协调者可以管理多个已预装签名候选的参与节点。三节点、三 VM 的有限回环示例已实际执行。当前没有新增一条可直接管理多个 serve-node 的 CLI 发布命令。
 
@@ -29,7 +29,7 @@
 
 ## 节点阶段与控制授权
 
-`ucell_distributed::release::Coordinator` 固定 1..16 个 `(NodeName, scope)` 参与者及其 NodeId/实例代际，使用一个稳定发布事务 Reference；每次控制尝试另用独立传输 Reference。参与节点预先安装 `ucell_eval::release_agent::ReleaseAgent`，固定协调者身份和签名 release，默认拒绝其他事务。
+`cel_distributed::release::Coordinator` 固定 1..16 个 `(NodeName, scope)` 参与者及其 NodeId/实例代际，使用一个稳定发布事务 Reference；每次控制尝试另用独立传输 Reference。参与节点预先安装 `cel_eval::release_agent::ReleaseAgent`，固定协调者身份和签名 release，默认拒绝其他事务。
 
 | 阶段 | 行为 |
 | --- | --- |
@@ -46,7 +46,7 @@
 
 网络仍是共享 Cookie 握手认证的明文 Actor TCP。发布另有默认关闭的本地管理 ACL：`Handle::allow_release_coordinator`；Cookie 连通不会自动授予发布权限。ACL 在接收与 Agent 出队处理时都检查。Agent 另外校验会话、请求期限、scope、release、协调者及目的节点代际。代际变化后旧回执不能促成放行，也不把原事务发送给重启后的节点。
 
-控制包使用 UCELACT6 扩展种类 26/27，可信 Actor 后续调用为 28；命令体固定 66 字节，回执 67..195 字节，详情最多 128 UTF-8 字节。遵守原 Ref、credit、在途字节、超时及连接隔离规则。旧版本不识别这些扩展，参与端必须共同更新，目前没有能力协商降级。
+控制包使用 CELACT06 扩展种类 26/27，可信 Actor 后续调用为 28；命令体固定 66 字节，回执 67..195 字节，详情最多 128 UTF-8 字节。遵守原 Ref、credit、在途字节、超时及连接隔离规则。旧版本不识别这些扩展，参与端必须共同更新，目前没有能力协商降级。
 
 ## 宿主接入与限制
 

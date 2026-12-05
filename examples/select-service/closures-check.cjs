@@ -1,7 +1,7 @@
 // Finite functional checks for captured callbacks, generic Fn and Shell state.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/closure-session-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 function execute(label,args,input){const r=spawnSync(binary,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,0,r.stdout+r.stderr);return r.stdout;}
 for(const native of [false,true]){
  const backend=native?'native':'managed',directory=path.join(work,backend),args=['run-project',__dirname,'closures','--json'];if(native)args.push('--native-segments',directory);

@@ -124,8 +124,11 @@ parse(uri: String): Map<String, String> ->
             };
             None -> auth
         end,
-        case str:find(clone(hostport), ":") of
-            Some(pos) -> {
+        bracketed = str:starts_with(clone(hostport), "["),
+        delimiter = if bracketed -> "]:"; _ -> ":" end,
+        case str:find(clone(hostport), delimiter) of
+            Some(start) -> {
+                pos = if bracketed -> start + 1; _ -> start end;
                 map:put(out, "host", str:slice(clone(hostport), 0, pos));
                 map:put(out, "port", str:slice(hostport, pos + 1, str:len(clone(hostport))));
             };

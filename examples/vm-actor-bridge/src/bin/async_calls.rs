@@ -1,12 +1,12 @@
 //! Async call chains and per-call output. Development source, not executed.
 use std::sync::Arc;
 use std::time::Duration;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config}};
-use ucell_runtime::Vm;
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config}};
+use cel_runtime::Vm;
+use celc_mir::sum_layout::Value;
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../async-calls/main.cer")).unwrap();
+ let ast=celc_parser::parse(include_str!("../../../async-calls/main.cer")).unwrap();
  let plan=Arc::new(Plan::compile(&ast,"Trace",1).unwrap());
  let mut vm=Vm::new(2,4).unwrap();let service=Service::attach(&vm,Config::default()).unwrap();
  let actor=service.spawn(plan,Arc::new(CodeImage::new(1,[85;32],1,())),8).unwrap();

@@ -17,7 +17,7 @@
 
 每个函数都返回 `Result<成功类型, String>`。句柄与操作后缀选择的类型须一致。整数加减会检查溢出或下溢，失败的调用返回 `Err`，不会写入结果。`shared_add` 的成功结果是新值，`fetch_add_*` 的成功结果是旧值。[系统原语完整签名](../runtime-api/system-primitives.md#原子量)
 
-一次调用经过 Actor 执行段边界，宿主在读锁下查找句柄，随后直接操作 Rust 原子量并将结果交回当前帧。已关闭的句柄执行读写会得到 `Err`，重复关闭返回 `Ok(false)`。只有一个 Actor 更新的局部计数器可以直接对私有标量进行加法，省去每次宿主调用。[宿主分派](../../src/ucell-nested-vm/src/concurrent.rs) · [原子操作实现](../../src/ucell-nested-vm/src/concurrent/atomic.rs)
+一次调用经过 Actor 执行段边界，宿主在读锁下查找句柄，随后直接操作 Rust 原子量并将结果交回当前帧。已关闭的句柄执行读写会得到 `Err`，重复关闭返回 `Ok(false)`。只有一个 Actor 更新的局部计数器可以直接对私有标量进行加法，省去每次宿主调用。[宿主分派](../../src/cel-nested-vm/src/concurrent.rs) · [原子操作实现](../../src/cel-nested-vm/src/concurrent/atomic.rs)
 
 ## 并发顺序与生命周期
 

@@ -1,0 +1,1599 @@
+//! In-process Owned async SSA frames with explicit, one-shot await intents.
+//!
+//! Frame::new yields explicit intents. Frame::with_program executes declared
+//! async bodies with explicit parent frames; only external effects yield an
+//! intent. I/O/native callbacks never run here, and print stays in a bounded
+//! per-invocation buffer. A send/take is not a remote execution acknowledgement.
+//! Poll slices retain the exact MIR cursor; resume never replays earlier code.
+//! Cancellation/deadlines are cooperative at instruction boundaries. Bulk Rust
+//! primitives are indivisible, with cumulative input-size fuel charged before
+//! execution and initial/resumed frame copies. The shared Machine enforces a
+//! 64 MiB logical live-value budget.
+//! This is neither an OS sandbox, durable checkpoint nor the native frame ABI.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use cel_code_lifetime::CodeImage;
+use celc_async_mir::owned::{OwnedPlan,OwnedProgram,SegmentExit,is_print};
+use celc_mir::nested;
+use celc_mir::sum_layout::{Value,ValueShape};
+use crate::{Fault,Machine};
+#[path="owned_async_calls.rs"]
+mod calls;
+#[path="actor_send_loop.rs"]
+mod local_send;
+#[cfg(test)]
+#[path="owned_async_control_tests.rs"]
+mod control_tests;
+
+#[derive(Clone,Debug)]
+pub struct Options{
+ pub fuel:u64,pub deadline:Option<Instant>,pub cancel:Option<Arc<AtomicBool>>,
+ pub max_depth:usize,pub max_memory_bytes:usize,
+ pub max_output_bytes:usize,
+ pub shared:Option<Arc<SharedBudget>>,
+ /// Optional invocation-wide output limit for independently fueled Actors.
+ pub shared_output:Option<Arc<OutputBudget>>,
+}
+#[derive(Debug)]
+pub struct OutputBudget{remaining:AtomicUsize,exceeded:AtomicBool}
+impl OutputBudget{
+ pub fn new(bytes:usize)->Self{Self{remaining:AtomicUsize::new(bytes),exceeded:AtomicBool::new(false)}}
+ pub fn exceeded(&self)->bool{self.exceeded.load(Ordering::Acquire)}
+ fn charge(&self,bytes:usize)->Result<(),Error>{
+  if bytes==0{return Ok(());}
+  self.remaining.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
+   .map(|_|()).map_err(|_|{self.exceeded.store(true,Ordering::Release);Error::OutputExceeded})
+ }
+}
+/// Finite request quotas do not restart on child messages or suspension.
+/// Only explicitly trusted service control uses rolling external-effect fuel.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum BudgetKind{Finite,Control,Request,Startup}
+#[derive(Debug)]
+pub struct SharedBudget{initial:u64,fuel:AtomicU64,used:AtomicU64,output:Arc<AtomicUsize>,kind:BudgetKind,failed:AtomicBool,failure:std::sync::Mutex<Option<Fault>>}
+impl SharedBudget{
+ pub fn new(fuel:u64,output:usize)->Self{Self{initial:fuel,fuel:AtomicU64::new(fuel),used:AtomicU64::new(0),output:Arc::new(AtomicUsize::new(output)),kind:BudgetKind::Finite,failed:AtomicBool::new(false),failure:std::sync::Mutex::new(None)}}
+ /// Trusted service control replenishes fuel only after a validated external
+ /// completion. CPU-only loops still exhaust a finite slice of work.
+ pub fn service_control(fuel:u64,output:usize)->Self{Self{kind:BudgetKind::Control,..Self::new(fuel,output)}}
+ pub(crate) fn fork_service(&self,control:bool)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:if control{BudgetKind::Control}else{BudgetKind::Request},..Self::new(self.initial,0)})}
+ pub(crate) fn fork_startup(&self)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:BudgetKind::Startup,..Self::new(self.initial,0)})}
+ pub(crate) fn is_control(&self)->bool{self.kind==BudgetKind::Control}
+ pub(crate) fn is_request(&self)->bool{self.kind==BudgetKind::Request}
+ pub(crate) fn is_startup(&self)->bool{self.kind==BudgetKind::Startup}
+ pub(crate) fn is_scoped_work(&self)->bool{matches!(self.kind,BudgetKind::Request|BudgetKind::Startup)}
+ fn replenish_control(&self){if self.is_control(){self.fuel.store(self.initial,Ordering::Release);}}
+ pub fn fuel_available(&self)->u64{self.fuel.load(Ordering::Acquire)}
+ pub fn fuel_used(&self)->u64{if self.is_control(){self.used.load(Ordering::Acquire)}else{self.initial-self.fuel.load(Ordering::Acquire)}}
+ /// A finite ledger has no refill or separate rolling usage counter.
+ pub(crate) fn scalar_fuel(&self)->Option<(&AtomicU64,&AtomicBool)>{
+  (!self.is_control()).then_some((&self.fuel,&self.failed))
+ }
+ pub fn failure(&self)->Option<Fault>{if self.failed.load(Ordering::Acquire){crate::lock(&self.failure).clone()}else{None}}
+ pub(crate) fn fail(&self,fault:Fault){let mut failure=crate::lock(&self.failure);if failure.is_none(){*failure=Some(fault);self.failed.store(true,Ordering::Release);}}
+ pub fn charge(&self,work:u64)->Result<(),Error>{
+  if self.try_charge(work){Ok(())}else{self.fail(Fault::FuelExceeded);Err(Error::FuelExceeded)}
+ }
+ // A speculative inlined call must leave insufficient credit untouched.
+ // Its ordinary frame then charges the call and callee at their original sites.
+ pub(crate) fn try_charge(&self,work:u64)->bool{
+  if work==0{return true;}
+  if self.fuel.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work)).is_err(){return false;}
+  if self.is_control(){let _=self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
+  true
+ }
+ pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
+  self.output.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
+   .map(|_|()).map_err(|_|{self.fail(Fault::OutputExceeded);Error::OutputExceeded})
+ }
+}
+impl Options{
+ /// Fire-and-forget sends detach the caller's cancellation token, but
+ /// must inherit every other execution limit, not just the shared ledger.
+ pub(crate) fn same_detached_limits(&self,defaults:&Self)->bool{
+  self.fuel==defaults.fuel&&self.deadline==defaults.deadline&&
+  self.max_depth==defaults.max_depth&&self.max_memory_bytes==defaults.max_memory_bytes&&
+  self.max_output_bytes==defaults.max_output_bytes&&
+  match (&self.shared,&defaults.shared){
+   (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false,
+  }&&match (&self.shared_output,&defaults.shared_output){
+   (None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false,
+  }
+ }
+ pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
+  if let Some(shared)=&self.shared{shared.charge_output(bytes)?;}
+  if let Some(shared)=&self.shared_output{shared.charge(bytes)?;}
+  Ok(())
+ }
+}
+impl Default for Options{
+ fn default()->Self{Self{fuel:10_000_000,deadline:None,cancel:None,max_depth:128,max_memory_bytes:64*1024*1024,max_output_bytes:1024*1024,shared:None,shared_output:None}}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Error{
+ Plan(String),Machine(Fault),Cancelled,DeadlineExceeded,FuelExceeded,
+ AlreadyFinished,NotWaiting,StaleTicket,RequestNotTaken,ReplyType(String),TicketExhausted,
+ DepthExceeded,MemoryExceeded,OutputExceeded,
+}
+impl From<Fault> for Error{fn from(error:Fault)->Self{Self::Machine(error)}}
+/// A process-local invocation and await generation. This is a correlation
+/// fence, not authentication or a reusable durable request identity.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct AwaitTicket{invocation:u64,ordinal:u64,version:u64,release:[u8;32]}
+impl AwaitTicket{
+ pub fn invocation(&self)->u64{self.invocation}
+ pub fn ordinal(&self)->u64{self.ordinal}
+ pub fn code_version(&self)->u64{self.version}
+ pub fn release_id(&self)->[u8;32]{self.release}
+}
+/// Intentionally not Clone: taking a request transfers its effect intent.
+#[derive(Debug,PartialEq,Eq)]
+pub struct AwaitRequest{
+ pub ticket:AwaitTicket,pub callee:String,pub arguments:Vec<Value>,
+ pub result_shape:Option<ValueShape>,
+}
+#[derive(Debug,PartialEq,Eq)]
+pub enum Poll{Yielded,Awaiting(AwaitTicket),Complete(Option<Value>),Failed(Error)}
+/// Compact inline argument payload for direct local send/request (zero Vec
+/// allocation for zero- and one-argument messages).
+pub(crate) enum DirectArgs{Empty,One(Value),Many(Vec<Value>)}
+impl DirectArgs{
+ pub(crate) fn len(&self)->usize{match self{Self::Empty=>0,Self::One(_)=>1,Self::Many(v)=>v.len()}}
+ pub(crate) fn as_slice(&self)->&[Value]{match self{Self::Empty=>&[],Self::One(v)=>std::slice::from_ref(v),Self::Many(v)=>v.as_slice()}}
+ pub(crate) fn into_vec(self)->Vec<Value>{match self{Self::Empty=>Vec::new(),Self::One(v)=>vec![v],Self::Many(v)=>v}}
+ pub(crate) fn from_vec(mut values:Vec<Value>)->Self{
+  match values.len(){0=>Self::Empty,1=>Self::One(values.pop().unwrap()),_=>Self::Many(values)}
+ }
+ fn read_from(machine:&Machine,regs:&[nested::Reg])->Result<Self,Fault>{
+  Self::read_with(regs,|reg|machine.read(reg))
+ }
+ fn read_with(regs:&[nested::Reg],read:impl Fn(nested::Reg)->Result<Value,Fault>)->Result<Self,Fault>{
+  Ok(match regs{
+   []=>Self::Empty,
+   [reg]=>Self::One(read(*reg)?),
+   many=>{
+    let mut values=Vec::with_capacity(many.len());
+    for &reg in many{values.push(read(reg)?);}
+    Self::Many(values)
+   }
+  })
+ }
+ fn into_request(self,receiver:Value)->Vec<Value>{
+  match self{
+   Self::Empty=>vec![receiver],
+   Self::One(value)=>vec![receiver,value],
+   Self::Many(mut values)=>{values.insert(0,receiver);values}
+  }
+ }
+}
+pub(crate) enum InlineOpOutcome{
+ Done(Option<Value>),
+ Suspend,
+}
+pub(crate) trait ScalarSendRoute {
+ fn send(&mut self, value:u64)->Result<(),Fault>;
+ fn finish(&mut self)->Result<(),Fault>;
+}
+pub(crate) type BoundScalarSend<'a>=Box<dyn ScalarSendRoute+'a>;
+pub(crate) trait DirectSendHost{
+ fn bind_scalar_send(&self,_callee:&str,_domain:u64,_slot:u64,_options:&Options)->Result<Option<BoundScalarSend<'_>>,Fault>{Ok(None)}
+ /// Return None when this host leaves point operations to the external driver.
+ fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
+ fn monotonic_raw(&self,_op:&str)->Option<u64>{None}
+ fn pdict_get_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_put_raw(&self,_key:&[u8],_val:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_erase_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_size_raw(&self)->Option<Result<u64,String>>{None}
+ fn table_get_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn table_put_raw(&self,_ordered:bool,_id:u64,_key:&[u8],_val:&[u8],_if_absent:bool)->Option<Result<bool,String>>{None}
+ fn table_remove_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<bool,String>>{None}
+ fn table_len_raw(&self,_ordered:bool,_id:u64)->Option<Result<u64,String>>{None}
+ fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}
+ fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
+ fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
+  Ok(InlineOpOutcome::Suspend)
+ }
+ fn receive_inline(&self,_callee:&str,_reference:&Value,_timeout:&Value,_options:&Options)->Result<InlineOpOutcome,Fault>{
+  Ok(InlineOpOutcome::Suspend)
+ }
+ fn packet4_read_inline(&self,_handle:u64,_limit:usize,_max_frames:usize)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{None}
+ fn packet4_write_inline(&self,_handle:u64,_frames:&[Value])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
+}
+pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str,args:&[nested::Reg],options:&Options,read:impl Fn(nested::Reg)->Result<&'a Value,Fault>)->Result<(),Fault>{
+ let host=host.ok_or_else(||Fault::InvalidValue("local Actor driver is not attached".into()))?;
+ let Some((&receiver,payload))=args.split_first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+ let Value::Record(receiver)=read(receiver)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+ let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
+ let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
+ host.send_inline(name,*domain,*slot,payload,options)
+}
+struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,table_point:bool}
+struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
+/// Logical positions only; diagnostics never copy captured/user values.
+#[derive(Clone,Debug)]
+pub struct FrameLocation{
+ pub function:String,pub segment:usize,pub waiting_for:Option<String>,
+ pub block:Option<usize>,pub operation:Option<usize>,pub precision:&'static str,
+ pub file:Option<String>,pub line:Option<u32>,pub column:Option<u32>,
+}
+pub fn format_stacktrace(stack:&[FrameLocation])->String{
+ use std::fmt::Write;
+ let mut out=String::new();
+ for (i,frame) in stack.iter().enumerate(){
+  if i>0{out.push('\n');}
+  let _=write!(out,"at {}",frame.function);
+  if let (Some(block),Some(op))=(frame.block,frame.operation){
+   let _=write!(out," (block {block}, op {op})");
+  }else if let Some(callee)=&frame.waiting_for{
+   let _=write!(out," (segment {}, awaiting {callee})",frame.segment);
+  }else{
+   let _=write!(out," (segment {})",frame.segment);
+  }
+  if let (Some(line),Some(col))=(frame.line,frame.column){
+   if let Some(file)=&frame.file{
+    let _=write!(out," [{file}:{line}:{col}]");
+   }else{
+    let _=write!(out," [{line}:{col}]");
+   }
+  }
+ }
+ out
+}
+pub struct Frame{
+ #[cfg(test)] generic_jit_only:bool,
+ strict_audit:bool,
+ trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
+ lifetime:std::sync::OnceLock<Arc<AtomicBool>>,
+ plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
+ invocation:u64,ordinal:u64,remaining:u64,options:Options,
+ waiting:Option<Waiting>,request:Option<AwaitRequest>,finished:bool,terminal_error:Option<Error>,
+ stats:crate::eval::Stats,
+ program:Option<Arc<OwnedProgram>>,parents:Vec<Parent>,parent_bytes:usize,output:Vec<u8>,output_used:usize,
+ executable:Option<Arc<Executable>>,
+ prepared_segments:Option<Arc<[crate::call_stack::Prepared]>>,
+ spare_buffers:Option<crate::RegisterBuffers>,
+ reusable:bool,
+ local_loop:Option<Box<local_send::Run>>,
+ pending_partial_write:Option<cel_net::sockets::PartialWrite>,
+}
+fn is_acyclic(func:&nested::Function)->bool{
+ let n=func.blocks.len();
+ if n==0{return true;}
+ let mut state=vec![0u8;n];
+ let mut stack=Vec::with_capacity(n*2);
+ stack.push((0usize,false));
+ while let Some((node,exiting))=stack.pop(){
+  if exiting{state[node]=2;continue;}
+  match state[node]{2=>continue,1=>return false,_=>{}}
+  state[node]=1;
+  stack.push((node,true));
+  match func.blocks[node].exit.as_ref(){
+   Some(nested::Exit::Jump(b))=>{
+    if b.0>=n||state[b.0]==1{return false;}
+    if state[b.0]==0{stack.push((b.0,false));}
+   }
+   Some(nested::Exit::Branch{yes,no,..})=>{
+    for b in [yes.0,no.0]{
+     if b>=n||state[b]==1{return false;}
+     if state[b]==0{stack.push((b,false));}
+    }
+   }
+   _=>{}
+  }
+ }
+ true
+}
+fn has_heap_container_shape(shape:&celc_mir::sum_layout::ValueShape)->bool{
+ use celc_mir::sum_layout::ValueShape;
+ match shape{
+  ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary|ValueShape::HeapText=>true,
+  ValueShape::Struct{fields,..}=>fields.iter().any(|(_,f)|has_heap_container_shape(f)),
+  ValueShape::Option(inner)=>has_heap_container_shape(inner),
+  ValueShape::Result(ok,err)=>has_heap_container_shape(ok)||has_heap_container_shape(err),
+  ValueShape::Enum{variants,..}=>variants.iter().any(|(_,p)|p.as_ref().is_some_and(has_heap_container_shape)),
+  _=>false,
+ }
+}
+fn touches_heap_container(func:&nested::Function)->bool{
+ func.kinds.iter().any(has_heap_container_shape)
+}
+struct HelperJit{
+ plan:Arc<OwnedPlan>,
+ seg_count:usize,
+ index:HashMap<String,usize>,
+ pure:Vec<bool>,
+ seg_eligible:Vec<bool>,
+ seg_has_table_point:Vec<bool>,
+ cache:crate::cranelift_jit::EntryCache,
+}
+impl HelperJit{
+ fn new(plan:Arc<OwnedPlan>)->Self{
+  let segments=plan.segments();
+  let helpers=plan.helpers();
+  let effects=celc_mir::effect_summary::summarize(helpers);
+  let mut index=HashMap::with_capacity(helpers.len());
+  let mut pure=Vec::with_capacity(helpers.len());
+  for (i,func) in helpers.iter().enumerate(){
+   index.insert(func.name.clone(),i);
+   pure.push(effects.get(&func.name).is_some_and(|e|e.deterministic_local()));
+  }
+  let mut seg_eligible=Vec::with_capacity(segments.len());
+  let mut seg_has_table_point=Vec::with_capacity(segments.len());
+  for seg in segments{
+   let mut eligible=is_acyclic(&seg.function)||touches_heap_container(&seg.function);
+   let mut has_tp=false;
+   for block in &seg.function.blocks{
+    for op in &block.operations{
+     let name=match op{
+      nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>name.as_str(),
+      _=>continue,
+     };
+     if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+      has_tp=true;
+       // Only the resumable path charges shared fuel before a host effect and
+       // can yield and continue without replaying an operation.
+      if !celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
+        eligible=false;
+      }
+     }else if is_print(name)
+      || name==nested::STACKTRACE
+      || crate::nif::parse_nif_callee(name).is_some()
+      || celc_async_mir::owned::is_direct_local_op(name)
+      || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+     {
+      eligible=false;
+     }else if let Some(&hi)=index.get(name){
+      if !pure[hi]{eligible=false;}
+     }
+    }
+   }
+   seg_eligible.push(eligible);
+   seg_has_table_point.push(has_tp);
+  }
+  let seg_count=segments.len();
+  let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
+  Self{plan,seg_count,index,pure,seg_eligible,seg_has_table_point,cache}
+ }
+ fn lookup(&self,callee:&str)->Option<(usize,&nested::Function)>{
+  if let Some(&hi)=self.index.get(callee){
+   return Some((self.seg_count+hi,&self.plan.helpers()[hi]));
+  }
+  self.plan.segments().iter().enumerate()
+   .find(|(_,s)|s.function.name==callee)
+   .map(|(si,s)|(si,&s.function))
+ }
+ fn compiled(&self,name:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
+  let &idx=self.index.get(name)?;
+  if !self.pure[idx]{return None;}
+  self.cache.require(name,|callee|self.lookup(callee)).ok()
+ }
+ fn compiled_segment(&self,segment:usize)->Option<(bool,&crate::cranelift_jit::CompiledProgram)>{
+  if !*self.seg_eligible.get(segment)?{return None;}
+  let seg_name=self.plan.segments()[segment].function.name.as_str();
+  let compiled=self.cache.require(seg_name,|callee|self.lookup(callee)).ok()?;
+  Some((self.seg_has_table_point[segment],compiled))
+ }
+}
+pub struct Executable{
+ program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
+ helper_jits:HashMap<String,Arc<HelperJit>>,
+ native:Option<Arc<crate::native_segments::Engine>>,
+ local_loop:Option<Arc<local_send::Plan>>,
+}
+impl Executable{
+ pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
+
+ /// All default Actor segments are compiled during preparation.
+ #[deprecated(note="Actor JIT now starts at the first instruction and ignores promotion thresholds")]
+ pub fn set_jit_promotion_threshold(&self,_threshold:u64){}
+
+ pub fn is_jit_compiled(&self,name:&str)->bool{
+  self.machines.get(name).is_some_and(|segments|segments.iter().any(|segment|segment.jit.is_compiled()))
+ }
+}
+impl Frame{
+ pub(crate) fn diagnostic_stack(&self)->Vec<FrameLocation>{
+  if !self.terminal_stack.is_empty(){return self.terminal_stack.clone();}
+  let position=|plan:&OwnedPlan,segment:usize,waiting:bool|{
+   let seg=&plan.segments()[segment];
+   let loc=if waiting{seg.await_loc}else{None};
+   FrameLocation{
+    function:crate::service_events::clipped(plan.name(),512),segment,
+    waiting_for:if waiting{match &seg.exit{SegmentExit::Await{callee,..}=>Some(crate::service_events::clipped(callee,512)),_=>None}}else{None},
+    block:None,operation:None,precision:"segment",
+    file:seg.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+   }
+  };
+  let mut stack=self.parents.iter().skip(self.parents.len().saturating_sub(63)).map(|parent|position(&parent.plan,parent.segment,true)).collect::<Vec<_>>();
+  if let Some(machine)=&self.machine{
+   let locations=machine.diagnostic_locations();let count=locations.len();
+   for(index,(function,block,operation,file,loc))in locations.into_iter().enumerate(){
+    let function=if function.starts_with("__cel_owned_async_segment"){crate::service_events::clipped(self.plan.name(),512)}else{function};
+    stack.push(FrameLocation{
+     function,segment:self.segment,waiting_for:None,block:Some(block),operation:Some(operation),
+     precision:if index+1<count{"continuation"}else if self.is_native(){"native-checkpoint"}else{"jit-operation"},
+     file,line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+    });
+   }
+  }
+  else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()));}
+  if stack.len()>64{stack.drain(..stack.len()-64);}stack
+ }
+ pub fn set_strict_audit(&mut self,strict:bool){self.strict_audit=strict;}
+ pub(crate) fn trace_terminal(&mut self){self.trace_terminal=true;}
+ pub(crate) fn is_native(&self)->bool{self.executable.as_ref().is_some_and(|exe|exe.native.is_some())}
+ pub(crate) fn turn_id(&self)->u64{self.parents.first().map_or(self.invocation,|parent|parent.invocation)}
+ pub(crate) fn event_version(&self)->(u64,u32,[u8;32]){(self.code.version,self.code.state_schema,self.code.release_id)}
+ pub(crate) fn can_rebind(&self,next:&Executable)->bool{
+  self.parked()&&self.program.as_deref().is_some_and(|old|old==next.program.as_ref())
+ }
+ pub(crate) fn parked(&self)->bool{!self.finished&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some())&&self.request.is_none()}
+ pub(crate) fn rebind(&mut self,next:Arc<Executable>,image:Arc<CodeImage>){
+  debug_assert!(self.can_rebind(&next));
+  self.plan=Arc::clone(&next.program.functions()[self.plan.name()]);
+  for parent in &mut self.parents{parent.plan=Arc::clone(&next.program.functions()[parent.plan.name()]);}
+  self.prepared_segments=next.machines.get(self.plan.name()).cloned();
+  if let Some(machine)=&mut self.machine{
+   let prepared=self.prepared_segments.as_ref().and_then(|segments|segments.get(self.segment));
+   machine.rebind_prepared(Arc::clone(&image),prepared);
+  }
+  self.code=image;self.program=Some(Arc::clone(&next.program));self.executable=Some(next);
+ }
+}
+impl Executable{
+ pub fn prepare(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
+  // Whole native segments and ordinary native helpers do not yet share the
+  // resumable frame's accounting and yield contract. Keep them opt-in.
+  let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()==Ok("1");
+  Self::prepare_with_actor_native_jit(program,native_jit)
+ }
+ fn prepare_with_actor_native_jit(program:Arc<OwnedProgram>,native_jit:bool)->Result<Arc<Self>,Error>{
+  program.verify().map_err(|error|Error::Plan(error.0))?;
+  let mut machines=HashMap::new();
+  let mut helper_jits=HashMap::new();
+  for (name,plan) in program.functions(){
+   let cache=Arc::new(crate::resumable_jit::Cache::with_segments(
+    plan.segments().iter().map(|s|s.function.name.clone())));
+   let helpers=plan.helpers().iter().map(|f|(f.name.clone(),Arc::new(f.clone()))).collect::<HashMap<_,_>>();
+   let mut segments=Vec::with_capacity(plan.segments().len());
+   for segment in plan.segments(){
+    let function=Arc::new(segment.function.clone());let mut table=helpers.clone();
+    table.insert(function.name.clone(),Arc::clone(&function));
+    let mut prepared=Machine::prepare_functions(function,Arc::new(table),true)?;
+    prepared.compile_into(Arc::clone(&cache))?;segments.push(prepared);
+   }
+   machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
+   if native_jit{helper_jits.insert(name.clone(),Arc::new(HelperJit::new(Arc::clone(plan))));}
+  }
+  let mut e=Arc::new(Self{program,machines,helper_jits,native:None,local_loop:None});
+  let fused=local_send::Plan::prepare(&e);
+  Arc::get_mut(&mut e).expect("unpublished executable").local_loop=fused;
+  Ok(e)
+ }
+ pub fn program(&self)->&OwnedProgram{&self.program}
+ pub(crate) fn program_arc(&self)->Arc<OwnedProgram>{Arc::clone(&self.program)}
+ pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),helper_jits:self.helper_jits.clone(),native:Some(native),local_loop:None})}
+}
+fn fresh_invocation()->Result<u64,Error>{
+ static NEXT:AtomicU64=AtomicU64::new(1);
+ NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::TicketExhausted)
+}
+fn make_machine(code:Arc<CodeImage>,plan:&OwnedPlan,segment:usize,parameters:Vec<Value>,executable:Option<&Executable>,buffers:crate::RegisterBuffers)->Result<Machine,Error>{
+ let _profile=crate::perf::Span::new(crate::perf::Stage::MachineBuild);
+ if let Some(executable)=executable{
+  let prepared=executable.machines.get(plan.name()).and_then(|segments|segments.get(segment)).ok_or_else(||Error::Plan("prepared segment missing".into()))?;
+  return Machine::with_prepared_functions_reusing(code,prepared,parameters,true,buffers).map_err(Error::from);
+ }
+ let segment=plan.segments().get(segment).ok_or_else(||Error::Plan("Owned async segment out of range".into()))?;
+ let function=Arc::new(segment.function.clone());
+ let mut functions=plan.helpers().iter().map(|function|(function.name.clone(),Arc::new(function.clone()))).collect::<HashMap<_,_>>();
+ functions.insert(function.name.clone(),Arc::clone(&function));
+ Machine::with_output_functions_owned(code,function,Arc::new(functions),parameters).map_err(Error::from)
+}
+fn boundary_bytes<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<usize,Error>{
+ let mut bytes=0usize;
+ for value in values{
+  bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
+   .filter(|total|*total<=crate::MAX_MANAGED_FRAME_BYTES)
+   .ok_or_else(||Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())))?;
+ }
+ Ok(bytes)
+}
+fn values_budget<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<u64,Error>{
+ Ok(1+(boundary_bytes(values)? as u64)/64)
+}
+pub(crate) fn control(options:&Options)->Result<(),Error>{
+ if options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Cancelled);}
+ if options.deadline.is_some_and(|deadline|Instant::now()>=deadline){return Err(Error::DeadlineExceeded);}
+ if let Some(fault)=options.shared.as_ref().and_then(|budget|budget.failure()){return Err(Error::Machine(fault));}
+ Ok(())
+}
+enum FrameParams<'a>{Borrowed(&'a [Value]),Owned(Vec<Value>)}
+impl<'a> FrameParams<'a>{
+ fn as_slice(&self)->&[Value]{match self{Self::Borrowed(s)=>s,Self::Owned(v)=>v}}
+ fn into_vec(self)->Vec<Value>{match self{Self::Borrowed(s)=>s.to_vec(),Self::Owned(v)=>v}}
+ fn into_rejected(self)->Vec<Value>{match self{Self::Borrowed(_)=>Vec::new(),Self::Owned(v)=>v}}
+}
+impl Frame{
+ pub fn new(code:Arc<CodeImage>,plan:Arc<OwnedPlan>,parameters:&[Value],options:Options)->Result<Self,Error>{
+  Self::create(code,plan,FrameParams::Borrowed(parameters),options,None,false,crate::RegisterBuffers::default()).map_err(|(e,_)|e)
+ }
+ fn create(code:Arc<CodeImage>,plan:Arc<OwnedPlan>,parameters:FrameParams<'_>,options:Options,executable:Option<Arc<Executable>>,trusted_params:bool,buffers:crate::RegisterBuffers)->Result<Self,(Error,Vec<Value>)>{
+  if let Err(e)=control(&options){return Err((e,parameters.into_rejected()));}
+  if options.max_depth==0{return Err((Error::DepthExceeded,parameters.into_rejected()));}
+  if options.max_memory_bytes==0{return Err((Error::MemoryExceeded,parameters.into_rejected()));}
+  if executable.is_none(){let _profile=crate::perf::Span::new(crate::perf::Stage::PlanVerify);if let Err(error)=plan.verify(){return Err((Error::Plan(error.0),parameters.into_rejected()));}}
+  let slice=parameters.as_slice();
+  if slice.len()!=plan.parameters().len(){return Err((Error::ReplyType("Owned async parameter count mismatch".into()),parameters.into_rejected()));}
+  let mut initial=0usize;
+  let max_frame=crate::MAX_MANAGED_FRAME_BYTES;
+  for (shape,value) in plan.parameters().iter().zip(slice){
+   if !trusted_params{
+    if let Err(e)=shape.validate_value(value){return Err((Error::ReplyType(e.0),parameters.into_rejected()));}
+   }
+   let bytes=match crate::eval::logical_value_bytes(value){Ok(b)=>b,Err(e)=>return Err((e.into(),parameters.into_rejected()))};
+   initial=match initial.checked_add(bytes).filter(|total|*total<=max_frame){
+    Some(sum)=>sum,
+    None=>return Err((Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())),parameters.into_rejected())),
+   };
+  }
+  let loading=1+(initial as u64)/64;
+  let Some(remaining)=options.fuel.checked_sub(loading) else{return Err((Error::FuelExceeded,parameters.into_rejected()));};
+  let Some(initial)=initial.checked_mul(2).and_then(|bytes|bytes.checked_add(plan.segments()[0].function.kinds.len()*
+   (std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))) else{return Err((Error::MemoryExceeded,parameters.into_rejected()));};
+  if initial>options.max_memory_bytes.min(max_frame){return Err((Error::MemoryExceeded,parameters.into_rejected()));}
+  if let Some(shared)=&options.shared{if let Err(e)=shared.charge(loading){return Err((e,parameters.into_rejected()));}}
+  let machine=match make_machine(Arc::clone(&code),&plan,0,parameters.into_vec(),executable.as_deref(),buffers){Ok(m)=>m,Err(e)=>return Err((e,Vec::new()))};
+  if let Err(e)=control(&options){return Err((e,Vec::new()));}
+  let invocation=if executable.is_some()&&plan.segments().len()==1&&matches!(plan.segments()[0].exit,SegmentExit::Complete){0}else{match fresh_invocation(){Ok(id)=>id,Err(e)=>return Err((e,Vec::new()))}};
+  let prepared_segments=executable.as_ref().and_then(|exe|exe.machines.get(plan.name()).cloned());
+  Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
+   remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
+   stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+ }
+ /// Execute declared async bodies using an explicit, budget-sharing stack.
+ /// Frame::new retains its low-level external-intent behavior.
+ pub fn with_program(code:Arc<CodeImage>,program:Arc<OwnedProgram>,parameters:&[Value],options:Options)->Result<Self,Error>{
+  Self::with_executable(code,Executable::prepare(program)?,parameters,options)
+ }
+ pub fn with_executable(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:&[Value],options:Options)->Result<Self,Error>{
+  let entry=Arc::clone(executable.program.functions().get(executable.program.entry().name()).ok_or_else(||Error::Plan("missing async entry".into()))?);
+  Self::create(code,entry,FrameParams::Borrowed(parameters),options,Some(executable),false,crate::RegisterBuffers::default()).map_err(|(e,_)|e)
+ }
+ pub(crate) fn with_executable_owned_reusing(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:Vec<Value>,options:Options,buffers:crate::RegisterBuffers)->Result<Self,(Error,Vec<Value>)>{
+  let Some(entry)=executable.program.functions().get(executable.program.entry().name()).cloned() else{
+   return Err((Error::Plan("missing async entry".into()),parameters));
+  };
+  Self::create(code,entry,FrameParams::Owned(parameters),options,Some(executable),true,buffers)
+ }
+ pub(crate) fn take_spare_buffers(&mut self)->Option<crate::RegisterBuffers>{
+  self.spare_buffers.take()
+ }
+ pub(crate) fn set_reusable(&mut self,yes:bool){self.reusable=yes;}
+ pub(crate) fn is_single_segment_complete(executable:&Executable)->bool{
+  !executable.native_enabled()
+   &&executable.program.entry().segments().len()==1
+   &&matches!(executable.program.entry().segments()[0].exit,SegmentExit::Complete)
+ }
+ /// A reused frame runs the next message under that message's own options
+ /// (inherited quota/deadline), exactly like a freshly constructed frame.
+ pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
+ // A shared hard budget is also a progress counter observable by other
+ // Actors. Reserve only the work actually executed: speculative leases
+ // could falsely exhaust a sibling's quota and make fuel_used fall after
+ // a cancellation. Scalar and generic paths use the same exact ledger.
+ fn charge_shared(&self,work:u64)->Result<(),Error>{
+  if let Some(shared)=&self.options.shared{shared.charge(work)?;}
+  Ok(())
+ }
+ pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
+  self.local_loop=None;
+  control(options)?;
+  let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
+  let live=machine.for_jit().reset_single_segment(state,args)?;
+  let loading=1+(live as u64)/64;
+  // Reuse must charge the same logical reload cost as a fresh frame.
+  let remaining=options.fuel.checked_sub(loading).ok_or(Error::FuelExceeded)?;
+  let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
+  let initial=live.saturating_mul(2).saturating_add(storage);
+  if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  self.charge_shared(loading)?;
+  self.segment=0;self.remaining=remaining;self.finished=false;self.terminal_error=None;
+  self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
+  Ok(())
+ }
+ pub(super) fn recycle_machine(&mut self){
+  if let Some(mut machine)=self.machine.take(){
+   let buffers=machine.take_buffers();
+   let retained=buffers.registers.capacity()*std::mem::size_of::<Option<Value>>()
+    +buffers.costs.capacity()*std::mem::size_of::<usize>();
+   if retained>0&&retained<=64*1024{
+    if let Some(previous)=self.spare_buffers.replace(buffers){previous.recycle();}
+   }
+  }
+ }
+ pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
+ pub(crate) fn code_image_is(&self,image:&Arc<CodeImage>)->bool{Arc::ptr_eq(&self.code,image)}
+ pub fn is_finished(&self)->bool{self.finished}
+ pub fn fuel_remaining(&self)->u64{self.remaining}
+ pub fn statistics(&self)->crate::eval::Stats{self.stats}
+ pub fn output(&self)->&[u8]{&self.output}
+ pub fn take_output(&mut self)->Vec<u8>{std::mem::take(&mut self.output)}
+ pub(crate) fn deadline(&self)->Option<Instant>{self.options.deadline}
+ pub(crate) fn execution_options(&self)->Options{self.options.clone()}
+ pub(crate) fn task_lifetime(&self)->std::sync::Weak<AtomicBool>{Arc::downgrade(self.lifetime.get_or_init(||Arc::new(AtomicBool::new(true))))}
+ pub(crate) fn uses_budget(&self,budget:&Arc<SharedBudget>)->bool{self.options.shared.as_ref().is_some_and(|current|Arc::ptr_eq(current,budget))}
+ pub(crate) fn uses_cancel_flag(&self,flag:&Arc<AtomicBool>)->bool{
+  self.options.cancel.as_ref().is_some_and(|current|Arc::ptr_eq(current,flag))
+ }
+ pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.waiting.as_ref().map(|waiting|waiting.ticket)}
+ /// The host owns submission once this succeeds. There is no automatic
+ /// resubmission, retry, remote delivery guarantee or hidden blocking I/O.
+ pub fn take_request(&mut self)->Option<AwaitRequest>{
+  if self.finished{return None;}
+  if let Err(error)=self.check_control(){self.clear();self.finished=true;self.terminal_error=Some(error);return None;}
+  self.request.take()
+ }
+ pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{
+  self.pending_partial_write.take()
+ }
+ fn clear(&mut self){
+  self.local_loop=None;
+  if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
+  
+  self.recycle_machine();
+  self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
+ }
+ pub fn cancel(&mut self){
+  if !self.finished{self.finished=true;self.clear();self.terminal_error=Some(Error::Cancelled);}
+ }
+ fn check_control(&self)->Result<(),Error>{
+  control(&self.options)
+ }
+ fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
+ fn charge(&mut self,work:u64)->Result<(),Error>{
+  self.check_control()?;
+  if work>self.remaining{if let Some(shared)=&self.options.shared{shared.fail(Fault::FuelExceeded);}return Err(Error::FuelExceeded);}
+  self.charge_shared(work)?;
+  self.remaining-=work;self.stats.fuel_used+=work;Ok(())
+ }
+ fn instruction_budget(&self,operation:Option<&nested::Op>)->Result<(u64,usize),Error>{
+  let machine=self.machine.as_ref().ok_or_else(||Error::Plan("missing Owned async machine".into()))?;
+  let mut bytes=0usize;
+  if let Some(operation)=operation{
+   let width=match operation{
+    nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>binary_reader_width(name),
+    _=>None,
+   };
+   if let Some(width)=width{bytes=width;}else{
+    if let nested::Op::Const{value,..}=operation{bytes=crate::eval::logical_value_bytes(value)?;}
+    for reg in crate::eval::operand_iter(operation){
+     bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Error::FuelExceeded)?;
+    }
+   }
+  }else{
+   // A block entry executes a parallel Phi group; including every available
+   // register conservatively bounds its possible aggregate copies.
+   bytes=machine.live_register_bytes()?;
+  }
+  let scalar=|reg:nested::Reg|->Result<usize,Error>{match machine.registers.get(reg.0).and_then(Option::as_ref){
+   Some(Value::U64(value))=>usize::try_from(*value).map_err(|_|Error::MemoryExceeded),
+   Some(Value::I64(value))=>usize::try_from(*value).map_err(|_|Error::MemoryExceeded),
+   _=>Err(Error::Plan("sequence capacity needs an integer".into())),
+  }};
+  let growth=match operation{
+   Some(nested::Op::VecNew{capacity,..})=>scalar(*capacity)?.checked_mul(std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?,
+   Some(nested::Op::VecReserve{source,additional,..})=>{
+    let Some(Value::Vector{elements,capacity})=machine.registers.get(source.0).and_then(Option::as_ref) else{return Err(Error::Plan("Vec reserve source missing".into()));};
+    elements.len().checked_add(scalar(*additional)?).map(|needed|needed.max(capacity.saturating_mul(2)))
+     .and_then(|capacity|capacity.checked_mul(std::mem::size_of::<Value>())).ok_or(Error::MemoryExceeded)?
+   },
+   Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..})=>{
+    if celc_async_mir::owned::is_direct_send(name){0}
+    else if let Some(storage)=machine.helper_storage(){
+     if self.parents.len()+machine.call_depth()>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
+     storage
+    }else if celc_mir::codecs::is_builtin(name)||crate::nif::parse_nif_callee(name).is_some(){
+     let expanded=if name=="std::term::decode_tokens"{celc_mir::codecs::expanded_token_scratch(bytes)}else{0};
+     bytes.checked_mul(40).and_then(|size|size.checked_add(expanded+1024)).ok_or(Error::MemoryExceeded)?
+    }else{0}
+   },
+   _=>0,
+  };
+  let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).and_then(|total|total.checked_add(bytes.checked_mul(4)?))
+   .and_then(|bytes|bytes.checked_add(growth)).ok_or(Error::MemoryExceeded)?;
+  Ok((1+(bytes as u64)/64,memory))
+ }
+ /// The cooperative JIT yields before the next chargeable site when the slice
+ /// is spent. A bulk primitive may finish in one piece and use more than the
+ /// remaining slice credit. The request's total fuel limit still applies.
+ pub fn poll(&mut self,budget:u32)->Poll{
+  self.poll_with_send(budget,None)
+ }
+ pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
+  if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
+  if self.finished{return Poll::Failed(Error::AlreadyFinished);}
+  if let Err(error)=self.check_control(){return self.fail(error);}
+  if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
+  if budget==0{return Poll::Yielded;}
+  #[cfg(test)] let fused_allowed=!self.generic_jit_only;
+  #[cfg(not(test))] let fused_allowed=true;
+  if fused_allowed&&(self.local_loop.is_some()||self.executable.as_ref().is_some_and(|e|e.local_loop.is_some())){
+   if let Some(p)=local_send::poll(self,budget,send_host){return p}
+  }
+  if let Some(engine)=self.executable.as_ref().and_then(|exe|exe.native.clone()){
+   self.stats.backend=crate::native_segments::ABI_VERSION;
+   let result=(||{
+    let mut quantum=engine.quantum(budget);
+    while quantum>0{
+     self.check_control()?;let before=self.remaining;
+     let machine=self.machine.as_ref().ok_or_else(||Error::Plan("native segment machine missing".into()))?;
+     let function=Arc::clone(&machine.function);let cursor=machine.cursor;
+     let operation=if cursor.entered{function.blocks[cursor.block].operations.get(cursor.next_op)}else{None};
+     let owned_host=cursor.entered&&operation.is_some()&&engine.is_owned_host_op(self.plan.name(),self.segment,machine);
+     let control=!cursor.entered||owned_host||operation.is_none_or(celc_llvm::nested_llvm::checkpoints::host_call);
+     if control{
+      if let Some(nested::Op::CallUnit{name,args})=operation{
+       if celc_async_mir::owned::is_direct_send(name){
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
+        use crate::resumable_jit::Host as _;
+        host.direct_send(name,args).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
+        quantum=quantum.saturating_sub(1);
+        continue;
+       }
+      }
+      if let Some(nested::Op::Call{dest,name,args})=operation{
+       if celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
+        use crate::resumable_jit::Host as _;
+        let done=if celc_async_mir::owned::is_direct_request(name){
+         host.direct_request(name,args,*dest)
+        }else{
+         host.direct_receive(name,args,*dest)
+        }.map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
+        if !done{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
+        quantum=quantum.saturating_sub(1);
+        continue;
+       }
+      }
+      let(work,memory)=self.instruction_budget(operation)?;
+      if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+      self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);self.charge(work)?;self.stats.steps+=1;engine.control_step();
+      if let Some(completed)=self.machine.as_mut().unwrap().native_control_step(owned_host)?{
+       if !completed.state.is_empty(){return Err(Error::Plan("native ordinary segment returned Actor captures".into()));}
+       return self.complete_segment(completed.reply,None);
+      }
+     }else{
+      let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
+      let depth=self.parents.len()+machine.call_depth()-1;
+      engine.execute(self.plan.name(),self.segment,self.machine.as_mut().unwrap(),&self.options,&mut self.remaining,&mut self.stats,memory,depth,&mut self.output,&mut self.output_used)?;
+     }
+     let machine=self.machine.as_ref().unwrap();self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+machine.call_depth());
+     let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
+     if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+     self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+     quantum=quantum.saturating_sub(before.saturating_sub(self.remaining).max(1));
+    }
+    engine.yielded();Ok(Poll::Yielded)
+   })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
+  }
+  let poll_budget=budget.min(crate::MAX_SLICE_BUDGET as u32);
+  let mut quantum=poll_budget;
+  loop{
+   #[cfg(test)]
+   let allow_native_seg=!self.strict_audit && !self.generic_jit_only;
+   #[cfg(not(test))]
+   let allow_native_seg=!self.strict_audit;
+   if allow_native_seg && quantum>=1024 && self.remaining>0 {
+    let at_entry=self.machine.as_ref().is_some_and(|m|
+     m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
+    );
+    if at_entry {
+     let seg_jit=self.executable.as_ref()
+      .and_then(|exe|exe.helper_jits.get(self.plan.name()))
+      .cloned();
+      if let Some((has_tp,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
+      if !has_tp || send_host.is_some() {
+       if let Err(err)=self.check_control(){return self.fail(err);}
+       let machine=self.machine.as_ref().unwrap();
+       let param_count=self.plan.segments()[self.segment].function.parameters.len();
+       let base_depth=self.parents.len();
+       let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+       let base_mem=self.ancestor_bytes().ok();
+       if let (Some(avail_depth),Some(base_mem))=(
+        self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+        base_mem,
+       ) {
+        if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
+         let mut params=Vec::with_capacity(param_count);
+         let mut params_ok=true;
+         for i in 0..param_count{
+          match machine.read(nested::Reg(i)){
+           Ok(v)=>params.push(v),
+           Err(_)=>{params_ok=false;break;}
+          }
+         }
+         if params_ok {
+          let shared_cap=self.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
+           let avail_fuel=self.remaining.min(shared_cap).min(u64::from(quantum));
+          let jit_opts=crate::eval::Options{
+           fuel:avail_fuel,
+           max_depth:avail_depth,
+           max_memory_bytes:avail_mem,
+           cancel:self.options.cancel.clone(),
+           deadline:self.options.deadline,
+           ..crate::eval::Options::default()
+          };
+          let seg_name=self.plan.segments()[self.segment].function.name.as_str();
+          let outcome=compiled.run_with_host(
+           seg_name,&params,&jit_opts,if has_tp{send_host}else{None},false,
+           ||crate::eval::Outcome{
+            reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+            error:Some(crate::eval::Error::FuelExceeded),
+           },
+          );
+          if let Some(outcome)=outcome {
+           match outcome.error {
+            None => {
+             let fuel_used=outcome.stats.fuel_used;
+             if let Err(err)=self.charge(fuel_used){return self.fail(err);}
+             self.stats.steps=self.stats.steps.saturating_add(fuel_used);
+             self.stats.max_depth=self.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
+             self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+             self.stats.backend="cranelift-jit";
+             self.stats.jit_frames="native-stack";
+             let before=self.stats.fuel_used;
+             match self.complete_segment(outcome.reply,send_host){
+              Ok(Poll::Yielded)=>{
+               let consumed=self.stats.fuel_used.saturating_sub(before).saturating_add(fuel_used).clamp(1,u64::from(u32::MAX));
+               quantum=quantum.saturating_sub(consumed as u32);
+               if quantum!=0{continue;}
+               return Poll::Yielded;
+              }
+              Ok(poll)=>return poll,
+              Err(error)=>return self.fail(error),
+             }
+            }
+            Some(_) => {}
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+   let Some(machine)=self.machine.as_mut() else{return self.fail(Error::Plan("missing active Owned async segment".into()));};
+   let pin=match machine.take_jit_body(){Ok(pin)=>pin,Err(error)=>return self.fail(Error::Machine(error))};
+   let body=&pin.1;
+   self.stats.backend="cranelift-jit";
+   self.stats.jit_frames="resumable";
+   let kernel=body.scalar.as_ref();
+   #[cfg(test)] let kernel=kernel.filter(|_|!self.generic_jit_only);
+   if let Some(kernel)=kernel{
+    let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
+    let machine=self.machine.as_mut().unwrap();
+    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
+    if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
+    if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
+     let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
+     match kernel.try_checkpoint(&mut host,&mut quantum) {
+      Ok(true)=>{host.frame.machine.as_mut().unwrap().keep_jit_body(pin);continue;}
+      Ok(false)=>(),
+      Err(fault)=>{let error=host.error.unwrap_or(Error::Machine(fault));return self.fail(error);}
+     }
+    }
+   }
+   let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
+   // Backend dispatch is not guest work. Pass the actual remaining slice
+   // through both engines; a native handoff may return with credit left.
+   let result=if kernel.is_some(){
+    body.run_scalar_fallback(&mut host,&mut quantum)
+   }else{body.run(&mut host,&mut quantum)};
+   if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
+   match result{
+    Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded) if quantum!=0=>continue,
+    Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded)=>return Poll::Yielded,
+    Ok(crate::resumable_jit::Stop::Await)=>return Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket),
+    Ok(crate::resumable_jit::Stop::Complete(completed))=>{
+     if !completed.state.is_empty(){return self.fail(Error::Plan("Actor capture in ordinary async segment".into()));}
+     let before=self.stats.fuel_used;
+     match self.complete_segment(completed.reply,send_host){
+      Ok(Poll::Yielded)=>{
+       let consumed=self.stats.fuel_used.saturating_sub(before).clamp(1,u64::from(u32::MAX));
+       quantum=quantum.saturating_sub(consumed as u32);
+       if quantum!=0{continue;}
+       return Poll::Yielded;
+      }
+      Ok(poll)=>return poll,
+      Err(error)=>return self.fail(error),
+     }
+    }
+    Err(error)=>{let error=host.error.unwrap_or(Error::Machine(error));return self.fail(error);}
+   }
+  }
+ }
+ fn complete_segment(&mut self,reply:Option<Value>,host:Option<&dyn DirectSendHost>)->Result<Poll,Error>{
+  self.check_control()?;
+  let table_host=host.filter(|_|self.executable.is_some() && matches!(
+   &self.plan.segments()[self.segment].exit, SegmentExit::Await{callee,..}
+    if celc_async_mir::owned::table_point(callee).is_some()
+  ));
+  // The boundary record owns its live operands. Release the previous frame’s
+  // values before the registry can allocate the reply, as in ticketed execution.
+  if table_host.is_some(){self.retire_segment_values();}
+  match &self.plan.segments()[self.segment].exit{
+   SegmentExit::Match{targets}=>{
+    let Some(Value::Variant{tag,payload:Some(payload)})=reply else{return Err(Error::Plan("async match did not return a tagged packet".into()))};
+    let next=*targets.get(tag as usize).ok_or_else(||Error::Plan("async match tag out of range".into()))?;
+    let Value::Record(mut values)=*payload else{return Err(Error::Plan("async match payload is not a record".into()))};
+    if self.plan.segments()[next].function.signature.parameters.is_empty(){values.clear();}
+    self.load_segment(next,values)?;Ok(Poll::Yielded)
+   },
+   SegmentExit::Complete=>{
+    if self.executable.is_none(){
+     match (self.plan.result(),reply.as_ref()){
+      (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
+      _=>return Err(Error::ReplyType("Owned async return presence mismatch".into())),
+     }
+    }
+    self.check_control()?;
+    if self.parents.is_empty(){
+     self.finished=true;
+     if !self.reusable{self.clear();}
+     Ok(Poll::Complete(reply))
+    }else{self.return_async(reply)?;Ok(Poll::Yielded)}
+   }
+   SegmentExit::Await{callee,arguments,result,carry,bind_result,next}=>{
+    let Some(Value::Record(mut values))=reply else{return Err(Error::Plan("Owned async boundary did not return a record".into()));};
+    let expected=arguments.len()+carry.len();
+    if values.len()!=expected.max(1){return Err(Error::Plan("Owned async boundary field count mismatch".into()));}
+    values_budget(values.iter())?;
+    values.truncate(expected); // A zero-field boundary carries a synthetic unit.
+    let argc=arguments.len();
+    if self.executable.is_none(){
+     for (value,shape) in values.iter().zip(arguments.iter().chain(carry)){shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}
+    }
+    self.check_control()?;
+    if self.invocation==0{self.invocation=fresh_invocation()?;}
+    self.ordinal=self.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
+    let ticket=AwaitTicket{invocation:self.invocation,ordinal:self.ordinal,version:self.code.version,release:self.code.release_id};
+    if let Some(host)=table_host{
+     if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_ref())?{
+      values.drain(..argc);
+      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,table_point:false});
+      self.resume_inner(ticket,Some(reply),true)?;
+      return Ok(Poll::Yielded);
+     }
+    }
+    let mut values=values.into_iter();
+    let args=values.by_ref().take(argc).collect();
+    let carried=values.collect();
+    self.request=Some(AwaitRequest{ticket,callee:callee.clone(),arguments:args,result_shape:result.clone()});
+    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,table_point:false});
+    let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
+    self.recycle_machine();
+    if let Some(target)=target{self.enter_async(target)?;Ok(Poll::Yielded)}else{Ok(Poll::Awaiting(ticket))}
+   }
+   SegmentExit::Jump{next,carry}=>{
+    let next=*next;let count=carry.len();
+    let Some(Value::Record(mut values))=reply else{return Err(Error::Plan("async jump boundary did not return a record".into()));};
+    if values.len()!=count.max(1){return Err(Error::Plan("async jump carrier count mismatch".into()));}
+    if count==0{values.clear();}
+    self.load_segment(next,values)?;Ok(Poll::Yielded)
+   }
+   SegmentExit::Branch{yes,no,carry}=>{
+    let Some(Value::Record(mut values))=reply else{return Err(Error::Plan("async branch boundary did not return a record".into()));};
+    if values.len()!=carry.len()+1{return Err(Error::Plan("async branch carrier count mismatch".into()));}
+    let Value::Bool(condition)=values.remove(0) else{return Err(Error::Plan("async branch condition is not bool".into()));};
+    let edge=if condition{yes.clone()}else{no.clone()};
+    // Retire old registers before allocating the projected next-frame inputs.
+    self.retire_segment_values();
+    let mut bytes=self.ancestor_bytes()?;
+    for value in &values{bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or(Error::MemoryExceeded)?;}
+    bytes=bytes.checked_add(values.capacity().saturating_sub(values.len())*std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
+    let storage=edge.slots.len().checked_mul(std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
+    if bytes.checked_add(storage).is_none_or(|total|total>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)){return Err(Error::MemoryExceeded);}
+    self.charge(values.len() as u64+1)?;
+    let mut inputs=Vec::new();inputs.try_reserve_exact(edge.slots.len()).map_err(|_|Error::MemoryExceeded)?;
+    let memory=bytes.checked_add(inputs.capacity()*std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
+    if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+    self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+    let mut slots=edge.slots.iter().copied().peekable();
+    for (index,value) in values.into_iter().enumerate(){if slots.peek()==Some(&index){inputs.push(value);slots.next();}}
+    if slots.next().is_some(){return Err(Error::Plan("async branch projection out of range".into()));}
+    self.load_segment(edge.target,inputs)?;Ok(Poll::Yielded)
+   }
+  }
+ }
+ // Discard the previous segment’s live values before installing the continuation.
+ fn retire_segment_values(&mut self){
+  if let Some(machine)=self.machine.as_mut().filter(|m|{
+   m.registers.capacity()*std::mem::size_of::<Option<Value>>()
+    +m.memory.as_ref().map_or(0,|mem|mem.costs.capacity()*std::mem::size_of::<usize>())<=crate::REGISTER_POOL_ITEM_BYTES
+  }){
+   machine.for_jit().clear_values();
+  }else{self.recycle_machine();}
+ }
+ fn load_segment(&mut self,next:usize,parameters:Vec<Value>)->Result<(),Error>{
+  let segment=self.plan.segments().get(next).ok_or_else(||Error::Plan("async control target out of range".into()))?;
+  let storage=segment.function.kinds.len().checked_mul(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()).ok_or(Error::MemoryExceeded)?;
+  let mut bytes=0usize;
+  for value in &parameters{bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or(Error::MemoryExceeded)?;}
+  let memory=bytes.checked_mul(2).and_then(|bytes|bytes.checked_add(storage))
+   .and_then(|bytes|bytes.checked_add(self.ancestor_bytes().ok()?)).ok_or(Error::MemoryExceeded)?;
+  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+  self.charge(1+(bytes as u64)/64)?;
+  if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next)),self.machine.as_mut()){
+   machine.for_jit().switch_prepared_segment(prepared,parameters)?;
+   self.check_control()?;self.segment=next;return Ok(());
+  }
+  self.recycle_machine();
+  let buffers=self.spare_buffers.take().unwrap_or_default();
+  let machine=if let Some(prepared)=self.prepared_segments.as_ref().and_then(|s|s.get(next)){
+   Machine::with_prepared_functions_reusing(Arc::clone(&self.code),prepared,parameters,true,buffers).map_err(Error::from)?
+  }else{
+   make_machine(Arc::clone(&self.code),&self.plan,next,parameters,self.executable.as_deref(),buffers)?
+  };
+  self.check_control()?;self.machine=Some(machine.into());self.segment=next;Ok(())
+ }
+ /// Wrong/stale tickets and wrong reply types preserve the wait. A successful
+ /// resume consumes it once; another response cannot overwrite a newer await.
+ pub fn resume(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),Error>{
+  self.resume_inner(ticket,reply,true)
+ }
+ // Input copies and replies overlap the still-live caller registers. Budget each
+ // overlap before publishing the request or writing its result.
+ fn charge_table_bytes(&mut self,bytes:usize,external_reply:bool)->Result<u64,Error>{
+  let machine=self.machine.as_ref().ok_or_else(||Error::Plan("inline table machine missing".into()))?;
+  let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?)
+   .and_then(|live|live.checked_add(bytes)).ok_or(Error::MemoryExceeded)?;
+  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if let Some(shared)=self.options.shared.as_ref().filter(|b|external_reply&&b.is_control()){
+   self.check_control()?;
+   shared.replenish_control();
+   self.remaining=self.options.fuel;
+  }
+  let work=1+bytes as u64/64;
+  self.charge(work)?;
+  self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+  self.stats.steps=self.stats.steps.saturating_add(work);
+  Ok(work)
+ }
+ fn finish_table_point(&mut self,dest:nested::Reg,reply:Value,external:bool)->Result<u64,Error>{
+  let machine=self.machine.as_ref().ok_or_else(||Error::Plan("inline table machine missing".into()))?;
+  machine.kind(dest)?.validate_value(&reply).map_err(|e|Error::ReplyType(e.0))?;
+  let bytes=crate::eval::logical_value_bytes(&reply)?;
+  self.finish_checked_table_point(dest,reply,bytes,external)
+ }
+ fn finish_checked_table_point(&mut self,dest:nested::Reg,reply:Value,bytes:usize,external:bool)->Result<u64,Error>{
+  let work=self.charge_table_bytes(bytes,external)?;
+  let machine=self.machine.as_mut().unwrap().for_jit();
+  machine.store_with_cost(dest,reply,Some(bytes))?;
+  machine.cursor.next_op+=1;
+  Ok(work)
+ }
+ fn resume_inner(&mut self,ticket:AwaitTicket,reply:Option<Value>,external:bool)->Result<(),Error>{
+  if self.finished{return Err(Error::AlreadyFinished);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
+  if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
+  if self.request.is_some(){return Err(Error::RequestNotTaken);}
+  if waiting.table_point{
+   let dest=waiting.inline_dest.expect("inline table destination");
+   let value=reply.ok_or_else(||Error::ReplyType("inline table reply missing".into()))?;
+   return match self.finish_table_point(dest,value,external){
+    Ok(_)=>{self.waiting=None;Ok(())},
+    Err(error@Error::ReplyType(_))=>Err(error),
+    Err(error)=>{self.finished=true;self.clear();Err(error)},
+   };
+  }
+  match (&waiting.result,reply.as_ref()){
+   (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
+   _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
+  }
+  if let Some(dest)=waiting.inline_dest{
+   if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
+    
+    self.options.shared.as_ref().unwrap().replenish_control();
+    self.remaining=self.options.fuel;
+   }
+   let _waiting=self.waiting.take().unwrap();
+   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
+   if let Some(val)=reply{
+    machine.store(dest,val).map_err(Error::from)?;
+   }
+   machine.cursor.next_op+=1;
+   return Ok(());
+  }
+  let bytes=boundary_bytes(waiting.carry.iter().chain(reply.iter()))?;
+  let loading=1+(bytes as u64)/64;
+  let storage=self.plan.segments()[waiting.next].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
+  let memory=bytes.checked_mul(2).and_then(|bytes|bytes.checked_add(storage))
+   .and_then(|bytes|bytes.checked_add(self.ancestor_bytes().ok()?)).ok_or(Error::MemoryExceeded)?;
+  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){
+   self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+  }
+  self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+  if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
+   
+   self.options.shared.as_ref().unwrap().replenish_control();
+   self.remaining=self.options.fuel;
+  }
+  if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+  let mut waiting=self.waiting.take().unwrap();
+  if waiting.bind_result{waiting.carry.push(reply.unwrap());}
+  let next=waiting.next;
+  if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next)),self.machine.as_mut()){
+   machine.for_jit().switch_prepared_segment(prepared,waiting.carry)?;
+   self.check_control()?;self.segment=next;return Ok(());
+  }
+  let buffers=self.spare_buffers.take().unwrap_or_default();
+  let built=if let Some(prepared)=self.prepared_segments.as_ref().and_then(|s|s.get(next)){
+   Machine::with_prepared_functions_reusing(Arc::clone(&self.code),prepared,waiting.carry,true,buffers).map_err(Error::from)
+  }else{
+   make_machine(Arc::clone(&self.code),&self.plan,next,waiting.carry,self.executable.as_deref(),buffers)
+  };
+  match built{
+   Ok(machine)=>{
+    if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+    self.machine=Some(machine.into());self.segment=next;Ok(())
+   }
+   Err(error)=>{self.finished=true;self.clear();Err(error)}
+  }
+ }
+}
+
+impl Drop for Frame{fn drop(&mut self){
+ if let Some(lifetime)=self.lifetime.get(){lifetime.store(false,Ordering::Release);}
+ // A completed reusable machine is no longer running. Release its
+ // register storage, but never cache a Machine, executable or live Value.
+ if self.finished&&self.reusable{self.recycle_machine();}
+ if let Some(buffers)=self.spare_buffers.take(){buffers.recycle();}
+}}
+
+/// Keep rich request faults across the native callback ABI.
+struct FrameHost<'a>{frame:&'a mut Frame,error:Option<Error>,send_host:Option<&'a dyn DirectSendHost>,#[allow(dead_code)] poll_budget:u32}
+impl FrameHost<'_>{
+ fn atomic_u64_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Option<Result<(bool,u32),Fault>>{
+  use crate::concurrent::AtomicU64Op;
+  let op=AtomicU64Op::from_callee(name)?;
+  let registry=self.send_host?.atomic_registry()?;
+  let machine=self.frame.machine.as_ref()?;
+  let (handle,arg)=match (op,args){
+   (AtomicU64Op::Load,&[id])=>(id,0),
+   (AtomicU64Op::Store|AtomicU64Op::FetchAdd,&[id,arg])=>{
+    let Value::U64(arg)=*machine.read_ref(arg).ok()? else{return None;};
+    (id,arg)
+   }
+   _=>return None,
+  };
+  let Value::U64(id)=*machine.read_ref(handle).ok()? else{return None;};
+  let ValueShape::Result(ok,err)=machine.kind(dest).ok()? else{return None;};
+  let store=matches!(op,AtomicU64Op::Store);
+  if **err!=ValueShape::HeapText||**ok!=if store{ValueShape::Bool}else{ValueShape::U64}{return None;}
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+  let slot=std::mem::size_of::<Value>();
+  Some((||{
+   let checked=self.frame.charge_table_bytes(args.len()*slot,false);
+   let input=self.budget(checked)?;
+   for (index,&reg) in args.iter().enumerate(){
+    if (move_mask&(1<<index))!=0{self.frame.machine.as_mut().unwrap().take_return(reg)?;}
+   }
+   #[cfg(feature="actor-profile")]
+   let result=crate::perf::request::table(false,||registry.atomic_u64(op,id,arg));
+   #[cfg(not(feature="actor-profile"))]
+   let result=registry.atomic_u64(op,id,arg);
+   let output=match result{
+    Ok(value)=>{
+     let value=if store{Value::Bool(value!=0)}else{Value::U64(value)};
+     self.frame.finish_checked_table_point(dest,Value::Ok(Box::new(value)),2*slot,true)
+    }
+    Err(error)=>self.frame.finish_table_point(dest,Value::Err(Box::new(Value::Text(error))),true),
+   };
+   let output=self.budget(output)?;
+   Ok((true,(input+output).min(u64::from(u32::MAX)) as u32))
+  })())
+ }
+ fn budget<T>(&mut self,result:Result<T,Error>)->Result<T,Fault>{
+  result.map_err(|error|{self.error=Some(error);Fault::ExplicitTrap})
+ }
+ fn suspend_inline(&mut self,name:&str,arguments:Vec<Value>,dest:nested::Reg)->Result<(),Fault>{
+  let frame=&mut self.frame;
+  let result=(||{
+   frame.check_control()?;
+   if frame.invocation==0{frame.invocation=fresh_invocation()?;}
+   frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
+   let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
+   let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned());
+   frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:result_shape.clone()});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),table_point:celc_async_mir::owned::table_point(name).is_some()});
+   Ok(())
+  })();
+  self.budget(result)
+ }
+}
+fn binary_reader_width(name:&str)->Option<usize>{
+ celc_parser::value_builtins::ValueBuiltin::from_name(name).and_then(crate::eval::binary_reader_width)
+}
+/// Memory preflight still bounds the parallel copy group. Moving a scalar
+/// sequence does not copy its allocation. Result merges use the selected inputs.
+fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
+    let block = &machine.function.blocks[machine.cursor.block];
+    let edge = machine.cursor.predecessor.and_then(|from|
+        machine.vectors.as_ref()?.phi_edge(machine.cursor.block, from));
+    let mut bytes = 0usize;
+    let mut has_result = false;
+    let mut has_copy = false;
+    for op in &block.operations {
+        let nested::Op::Phi { dest, sources } = op else { break };
+        if crate::jit_fuel::fixed_instruction(&machine.function, op) { continue; }
+        let Some((_, source)) = sources.iter().find(|(p, _)| Some(p.0) == machine.cursor.predecessor) else {
+            return Ok(frame_work);
+        };
+        if source == dest { continue; }
+        if machine.registers[dest.0].is_none()
+            && crate::jit_fuel::scalar_sequence(&machine.function.kinds[dest.0])
+            && edge.is_some_and(|edge| edge.assignments.iter().any(|p|
+                p.dest == *dest && matches!(p.transfer, celc_mir::vector_liveness::Transfer::Move)))
+        {
+            continue;
+        }
+        has_copy = true;
+        has_result |= matches!(machine.function.kinds[dest.0], ValueShape::Result(..));
+        bytes = bytes.checked_add(machine.register_bytes(*source)?).ok_or(Error::FuelExceeded)?;
+    }
+    Ok(if !has_copy { 0 } else if has_result { 1 + bytes as u64 / 64 } else { frame_work })
+}
+impl crate::resumable_jit::Host for FrameHost<'_>{
+ fn machine(&mut self)->&mut Machine{self.frame.machine.as_mut().expect("active async segment").for_jit()}
+ fn before(&mut self,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<u32,Fault>{
+  let frame=&mut self.frame;
+  if let Some(nested::Op::CallUnit{name,..})=op{
+   if celc_async_mir::owned::is_direct_send(name){
+    let result=frame.charge(1).map(|()|{frame.stats.steps=frame.stats.steps.saturating_add(1);1});
+    return self.budget(result);
+   }
+  }
+  let result=(||{
+   let(work,memory)=frame.instruction_budget(op)?;
+   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
+   let fuel=if let Some(r)=reduction{
+    use crate::jit_fuel::ExtraCost;
+    let extra=match r.extra{
+     ExtraCost::None=>0,
+     ExtraCost::Operands=>{
+      if op.is_some(){work}else{phi_operand_cost(frame.machine.as_ref().expect("active segment"),work)?}
+     }
+     ExtraCost::InPlaceIndex=>{
+      let Some(nested::Op::WithIndex{source,dest,..})=op else{unreachable!("index update reduction requires its operation")};
+      let machine=frame.machine.as_ref().expect("active segment");
+      if machine.can_replace_scalar_index(*source,*dest){1}else{work}
+     }
+     ExtraCost::ValueCall=>{
+      let Some(nested::Op::Call{name,args,..})=op else{unreachable!("value call cost requires a call site")};
+      let input=if let Some(width)=binary_reader_width(name){width as u64}else{
+        let machine=frame.machine.as_ref().expect("active segment");
+        let mut total=0u64;
+        for &reg in args{
+         let shape=&machine.function.kinds[reg.0];
+         let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
+         total=total.checked_add(work).ok_or(Error::FuelExceeded)?;
+        }
+        total
+      };
+      crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0
+     }
+    };
+    r.base.checked_add(extra).ok_or(Error::FuelExceeded)?
+   }else{work};
+   if fuel!=0{
+    frame.charge(fuel)?;
+    frame.stats.steps=frame.stats.steps.saturating_add(fuel);
+   }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
+    frame.check_control()?;
+   }
+   // Match the Scalar kernel's reduction accounting. Logical work is the
+   // observable scheduling contract, including dynamic collection costs.
+   // A bulk site may finish atomically and saturate the current slice.
+   Ok(fuel.min(u64::from(u32::MAX)) as u32)
+  })();
+  self.budget(result)
+ }
+ fn before_planned(&mut self,plan:&crate::resumable_jit::PlannedBudget,op:Option<&nested::Op>,reduction:Option<crate::jit_fuel::Reduction>)->Result<u32,Fault>{
+  #[cfg(test)]
+  if self.frame.generic_jit_only{return self.before(op,reduction);}
+  let _=reduction;
+  let frame=&mut self.frame;
+  let checked=(||{
+   let machine=frame.machine.as_ref().expect("active async segment");
+   let (fuel,scratch)=plan.costs(machine)?;
+   let memory=machine.managed_memory_bytes()?.checked_add(frame.ancestor_bytes()?)
+    .and_then(|bytes|bytes.checked_add(scratch)).ok_or(Error::MemoryExceeded)?;
+   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
+   if fuel!=0{
+    frame.charge(fuel)?;
+    frame.stats.steps=frame.stats.steps.saturating_add(fuel);
+   }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
+    frame.check_control()?;
+   }
+   Ok(fuel.min(u64::from(u32::MAX)) as u32)
+  })();
+  self.budget(checked)
+ }
+ fn after(&mut self)->Result<(),Fault>{
+  let frame=&mut self.frame;
+  let result=(||{
+   let machine=frame.machine.as_ref().expect("active async segment");
+   frame.stats.max_depth=frame.stats.max_depth.max(frame.parents.len()+machine.call_depth());
+   let memory=machine.managed_memory_bytes()?.checked_add(frame.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
+   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);Ok(())
+  })();
+  self.budget(result)
+ }
+ fn direct_send(&mut self,name:&str,args:&[nested::Reg])->Result<(),Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  let machine=self.frame.machine.as_ref().expect("active async segment");
+  send_from_registers(self.send_host,name,args,&self.frame.options,|reg|machine.read_ref(reg))?;
+  self.machine().cursor.next_op+=1;
+  Ok(())
+ }
+ fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{
+  if let Some(result)=self.atomic_u64_point(name,args,dest){return result;}
+  if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=3){
+   return Err(Fault::InvalidPlan("invalid managed table call".into()));
+  }
+  let machine=self.frame.machine.as_ref().expect("active table frame");
+  let mut bytes=0usize;
+  for &reg in args{bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Fault::MemoryExceeded)?;}
+  let checked=self.frame.charge_table_bytes(bytes,false);
+  let input=self.budget(checked)?;
+  let machine=self.frame.machine.as_mut().unwrap();
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+  let mut values=[Value::None,Value::None,Value::None];
+  for (i,(slot,&reg)) in values.iter_mut().zip(args).enumerate(){
+   *slot=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+  }
+  if let Some(host)=self.send_host{
+   let result=host.table_point(name,&mut values[..args.len()],Some(machine.kind(dest)?))?;
+   if let Some(reply)=result{
+    drop(values);
+    let result=self.frame.finish_table_point(dest,reply,true);
+    let output=self.budget(result)?;
+    return Ok((true,(input+output).min(u64::from(u32::MAX)) as u32));
+   }
+  }
+  self.suspend_inline(name,values.into_iter().take(args.len()).collect(),dest)?;
+  Ok((false,input.min(u64::from(u32::MAX)) as u32))
+ }
+ fn packet4_io(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  if let Some(host)=self.send_host{
+   if name==celc_async_mir::builtins::TCP_READ_FRAMES{
+    if let &[h,l,m]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::U64(limit)),Ok(Value::U64(max_frames)))=(machine.read_ref(h),machine.read_ref(l),machine.read_ref(m)){
+      if let Some(frames)=host.packet4_read_inline(*handle,*limit as usize,*max_frames as usize){
+       let payload=match frames{
+        None=>Value::None,
+        Some((backing,ranges))=>{
+         let capacity=ranges.len();
+         let elements=celc_mir::sum_layout::SharedBytes::from_batch_arc(backing,&ranges)
+          .into_iter().map(Value::Bytes).collect();
+         Value::Some(Box::new(Value::Vector{elements,capacity}))
+        }
+       };
+       let machine=self.machine();
+       machine.store(dest,Value::Ok(Box::new(payload)))?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::TCP_WRITE_FRAMES{
+    if let &[h,v]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::Vector{elements,..}))=(machine.read_ref(h),machine.read_ref(v)){
+      match host.packet4_write_inline(*handle,elements){
+       cel_net::sockets::DirectWrite::Complete(written)=>{
+        let machine=self.machine();
+        machine.store(dest,Value::Ok(Box::new(Value::U64(written))))?;
+        machine.cursor.next_op+=1;
+        return Ok(true);
+       }
+       cel_net::sockets::DirectWrite::Partial(partial)=>{
+        self.frame.pending_partial_write=Some(partial);
+       }
+       cel_net::sockets::DirectWrite::Retry=>{}
+      }
+     }
+    }
+   }
+  }
+  let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(name,values,dest)?;
+  Ok(false)
+ }
+ fn direct_request(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  // Borrow the caller's ActorRef. Only payload values cross custody, and
+  // a complete inline request never needs a Vec containing the receiver.
+  let values=if let Some(host)=self.send_host{
+   let Some((&receiver_reg,payload_regs))=args.split_first() else{
+    return Err(Fault::InvalidValue("request needs ActorRef".into()));
+   };
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let receiver=machine.read_ref(receiver_reg)?;
+   let mut payload=DirectArgs::read_from(machine,payload_regs)?;
+   match host.request_inline(name,receiver,&mut payload,&self.frame.options)?{
+    InlineOpOutcome::Done(reply)=>{
+     let machine=self.machine();
+     if let Some(val)=reply{machine.write(dest,val)?;}
+     machine.cursor.next_op+=1;
+     return Ok(true);
+    }
+    InlineOpOutcome::Suspend=>payload.into_request(receiver.clone())
+   }
+  }else{
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(name,values,dest)?;
+  Ok(false)
+ }
+ fn direct_receive(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  // Successful selective receive inspects two registers directly. Build
+  // the owned argument vector only when the operation actually suspends.
+  if let Some(host)=self.send_host{
+   let [reference,timeout]=args else{
+    return Err(Fault::InvalidValue("receive requires Ref and timeout".into()));
+   };
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let outcome=host.receive_inline(name,machine.read_ref(*reference)?,machine.read_ref(*timeout)?,&self.frame.options)?;
+   if let InlineOpOutcome::Done(reply)=outcome{
+    let machine=self.machine();
+    if let Some(val)=reply{machine.write(dest,val)?;}
+    machine.cursor.next_op+=1;
+    return Ok(true);
+   }
+  }
+  let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(name,values,dest)?;
+  Ok(false)
+ }
+ fn call(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>,budget:u32)->Result<Option<u32>,Fault>{
+  if dest.is_none()&&is_print(name){
+   let result=self.frame.capture_print(name,args);self.budget(result)?;
+   self.machine().cursor.next_op+=1;
+   self.after()?;
+   return Ok(None);
+  }else if name==nested::STACKTRACE{
+   if !args.is_empty(){return self.budget(Err(Error::Plan("std::debug::stacktrace expects no arguments".into())));}
+   if let Some(dest)=dest{
+    let trace=format_stacktrace(&self.frame.diagnostic_stack());
+    self.machine().write(dest,Value::Text(trace))?;
+   }
+   self.machine().cursor.next_op+=1;
+   self.after()?;
+   return Ok(None);
+  }else if let Some((module,function))=crate::nif::parse_nif_callee(name){
+   let ancestors=self.frame.ancestor_bytes();let ancestors=self.budget(ancestors)?;
+   let available=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
+    .saturating_sub(ancestors).saturating_sub(self.machine().managed_memory_bytes()?);
+   match self.machine().call_nif(module,function,args,dest,available){
+    Err(Fault::MemoryExceeded)=>return self.budget(Err(Error::MemoryExceeded)),
+    result=>result?,
+   }
+   self.after()?;
+   return Ok(None);
+  }
+  #[cfg(test)]
+  let allow_native=!self.frame.strict_audit && !self.frame.generic_jit_only;
+  #[cfg(not(test))]
+  let allow_native=!self.frame.strict_audit;
+  if allow_native && budget>0 && self.frame.remaining>0 {
+   let helper_jit=self.frame.executable.as_ref()
+    .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
+    .cloned();
+   if let Some(compiled)=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
+    if self.frame.check_control().is_ok() {
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     let base_depth=self.frame.parents.len()+machine.call_depth();
+     let max_mem=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+     let base_mem=machine.managed_memory_bytes().ok()
+      .and_then(|m|self.frame.ancestor_bytes().ok().and_then(|a|m.checked_add(a)));
+     if let (Some(avail_depth),Some(base_mem))=(
+      self.frame.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+      base_mem,
+     ) {
+      if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
+       let mut arg_vals=Vec::with_capacity(args.len());
+       let mut args_ok=true;
+       for &reg in args{
+        match machine.read(reg){
+         Ok(v)=>arg_vals.push(v),
+         Err(_)=>{args_ok=false;break;}
+        }
+       }
+       if args_ok {
+        let shared_cap=self.frame.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
+        let avail_fuel=self.frame.remaining.min(shared_cap).min(u64::from(budget));
+        let jit_opts=crate::eval::Options{
+         fuel:avail_fuel,
+         max_depth:avail_depth,
+         max_memory_bytes:avail_mem,
+         cancel:self.frame.options.cancel.clone(),
+         deadline:self.frame.options.deadline,
+         ..crate::eval::Options::default()
+        };
+        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,None,false,||crate::eval::Outcome{
+         reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+         error:Some(crate::eval::Error::FuelExceeded),
+        });
+        if let Some(outcome)=outcome{
+         if outcome.error.is_none(){
+          let fuel_used=outcome.stats.fuel_used;
+          if fuel_used<=self.frame.remaining
+           && self.frame.options.shared.as_ref().is_none_or(|s|s.try_charge(fuel_used))
+          {
+           self.frame.remaining-=fuel_used;
+           self.frame.stats.fuel_used=self.frame.stats.fuel_used.saturating_add(fuel_used);
+           self.frame.stats.steps=self.frame.stats.steps.saturating_add(fuel_used);
+           self.frame.stats.max_depth=self.frame.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
+           self.frame.stats.peak_memory_bytes=self.frame.stats.peak_memory_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+           let machine=self.machine();
+           match (dest,outcome.reply){
+            (Some(reg),Some(val))=>{machine.store(reg,val)?;},
+            (None,None)=>{},
+            _=>return Err(Fault::InvalidPlan("JIT helper return mismatch".into())),
+           }
+           machine.cursor.next_op+=1;
+           self.after()?;
+           return Ok(Some(fuel_used.min(u64::from(u32::MAX)) as u32));
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  self.machine().begin_call(name,args,dest)?;
+  self.after()?;
+  Ok(None)
+ }
+ fn returning(&mut self,reply:Option<nested::Reg>,captures:Option<&[nested::Reg]>)->Result<Option<crate::Completed>,Fault>{
+  if captures.is_some(){return Err(Fault::InvalidPlan("Actor capture in ordinary async segment".into()));}
+  let value=reply.map(|r|self.machine().take_return(r)).transpose()?;
+  let result=self.machine().return_ordinary(value)?;
+  if result.is_none(){self.after()?;}
+  Ok(result)
+ }
+}

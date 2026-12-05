@@ -1,0 +1,135 @@
+diff --git a/src/cel-timer/src/wheel.rs b/src/cel-timer/src/wheel.rs
+index e7faa7b0..057d93dc 100644
+--- a/src/cel-timer/src/wheel.rs
++++ b/src/cel-timer/src/wheel.rs
+@@ -32,7 +32,6 @@ impl TimerHandle {
+ 
+ struct Node<T> {
+     at: Instant,
+-    tick: u64,
+     order: u64,
+     generation: u32,
+     prev: u32,
+@@ -390,8 +389,7 @@ impl<T> HierarchicalWheel<T> {
+ 
+     pub fn insert(&mut self, at: Instant, payload: T) -> TimerHandle {
+         let origin = *self.origin.get_or_insert(at);
+-        let raw_tick = Self::tick_of(origin, at);
+-        let tick = raw_tick.max(self.current_tick);
++        let tick = Self::tick_of(origin, at);
+         self.order = self.order.checked_add(1).expect("timer order exhausted");
+         let order = self.order;
+         let (id, generation) = if self.free == NONE {
+@@ -408,7 +406,6 @@ impl<T> HierarchicalWheel<T> {
+         let tail = self.bucket_tail(bucket);
+         let node = Node {
+             at,
+-            tick,
+             order,
+             generation,
+             prev: tail,
+@@ -485,7 +482,7 @@ impl<T> HierarchicalWheel<T> {
+         best
+     }
+ 
+-    fn cascade_level(&mut self, level: usize, slot: usize) {
++    fn cascade_level(&mut self, origin: Instant, level: usize, slot: usize) {
+         let mut cur = self.heads[level][slot];
+         let tail = self.tails[level][slot];
+         let bit = 1u64 << slot;
+@@ -496,8 +493,10 @@ impl<T> HierarchicalWheel<T> {
+         // For a monotone chain, equal destinations for both endpoints imply
+         // that every timer goes to that bucket. Keep the existing links.
+         if order != 0 {
+-            let bucket = Self::bucket_for(self.current_tick, self.nodes[cur as usize].tick);
+-            let end_bucket = Self::bucket_for(self.current_tick, self.nodes[tail as usize].tick);
++            let first_tick = Self::tick_of(origin, self.nodes[cur as usize].at);
++            let last_tick = Self::tick_of(origin, self.nodes[tail as usize].at);
++            let bucket = Self::bucket_for(self.current_tick, first_tick);
++            let end_bucket = Self::bucket_for(self.current_tick, last_tick);
+             let dest_level = bucket as usize / SLOTS;
+             let dest_slot = bucket as usize % SLOTS;
+             if bucket == end_bucket && dest_level < level && self.heads[dest_level][dest_slot] == NONE {
+@@ -515,21 +514,23 @@ impl<T> HierarchicalWheel<T> {
+             }
+         }
+         while cur != NONE {
+-            let next = self.nodes[cur as usize].next;
+-            let tick = self.nodes[cur as usize].tick;
++            let node = &self.nodes[cur as usize];
++            let next = node.next;
++            let tick = Self::tick_of(origin, node.at);
+             let bucket = Self::bucket_for(self.current_tick, tick);
+             self.link_node(cur, bucket);
+             cur = next;
+         }
+     }
+ 
+-    fn rebucket_overflow(&mut self) {
++    fn rebucket_overflow(&mut self, origin: Instant) {
+         let mut cur = self.overflow_head;
+         self.overflow_head = NONE;
+         self.overflow_tail = NONE;
+         while cur != NONE {
+-            let next = self.nodes[cur as usize].next;
+-            let tick = self.nodes[cur as usize].tick;
++            let node = &self.nodes[cur as usize];
++            let next = node.next;
++            let tick = Self::tick_of(origin, node.at);
+             let bucket = Self::bucket_for(self.current_tick, tick);
+             self.link_node(cur, bucket);
+             cur = next;
+@@ -565,7 +566,16 @@ impl<T> HierarchicalWheel<T> {
+                         self.release_idle_storage();
+                         return out.len() - start;
+                     }
+-                    self.unlink_node(head);
++                    // Expiry already knows the L0 bucket and removes its
++                    // head. Cancellation still needs arbitrary unlinking.
++                    let next = self.nodes[head as usize].next;
++                    self.heads[0][slot] = next;
++                    if next == NONE {
++                        self.tails[0][slot] = NONE;
++                        self.bitmaps[0] &= !(1u64 << slot);
++                    } else {
++                        self.nodes[next as usize].prev = NONE;
++                    }
+                     let payload = self.release_slot(head);
+                     out.push(payload);
+                 }
+@@ -585,7 +595,7 @@ impl<T> HierarchicalWheel<T> {
+                         return out.len() - start;
+                     }
+                     self.current_tick = self.current_tick.max(bucket_start);
+-                    self.cascade_level(level, slot);
++                    self.cascade_level(origin, level, slot);
+                     cascaded = true;
+                     break;
+                 }
+@@ -595,21 +605,16 @@ impl<T> HierarchicalWheel<T> {
+             }
+ 
+             if self.overflow_head != NONE {
+-                let mut cur = self.overflow_head;
+-                let mut min_tick = u64::MAX;
+-                while cur != NONE {
+-                    let t = self.nodes[cur as usize].tick;
+-                    if t < min_tick {
+-                        min_tick = t;
+-                    }
+-                    cur = self.nodes[cur as usize].next;
+-                }
++                // Instant order also orders the millisecond ticks. Convert
++                // just the minimum deadline while scanning overflow.
++                let earliest = self.earliest_in_chain(self.overflow_head);
++                let min_tick = Self::tick_of(origin, self.nodes[earliest as usize].at);
+                 self.current_tick = self.current_tick.max(min_tick.min(target_tick));
+                 // Even a poll before the first deadline can put it within the
+                 // four wheel levels. Restore the bucket invariant before a
+                 // later insert or next_due can observe the new cursor.
+                 if Self::bucket_for(self.current_tick, min_tick) != OVERFLOW_BUCKET {
+-                    self.rebucket_overflow();
++                    self.rebucket_overflow(origin);
+                 }
+                 if min_tick > target_tick {
+                     break;

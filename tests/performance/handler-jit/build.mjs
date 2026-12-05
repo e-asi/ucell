@@ -54,7 +54,7 @@ function snapshot(src) {
 function instrument(src) {
   // Keep the same three timestamp sites as the dated test. The second report assignment
   // is the failure path; preserve timestamps there as well.
-  const dir = path.join(src,'src/ucell-nested-vm/src');
+  const dir = path.join(src,'src/cel-nested-vm/src');
   function edit(file,changes) {
     const f = path.join(dir,file);
     let s = fs.readFileSync(f,'utf8').replaceAll('\r\n','\n');
@@ -77,7 +77,7 @@ function instrument(src) {
 function link(src,name,source,libs,flags=[]) {
   // Cargo supplies exact crate artifacts and native link paths. Compile the harness with
   // native CPU flags, as in the original measurement, leaving workspace crate flags intact.
-  const rows=capture('cargo',['build','--locked','--release','-p','ucell-nested-vm','--message-format=json'],src)
+  const rows=capture('cargo',['build','--locked','--release','-p','cel-nested-vm','--message-format=json'],src)
     .trim().split(/\r?\n/).map(JSON.parse);
   const args=['--edition=2021','-O','-C','lto=thin','-C','codegen-units=1','-C','target-cpu=native',...flags,
     '-L','dependency='+path.join(cache,'release','deps')];
@@ -94,9 +94,9 @@ function link(src,name,source,libs,flags=[]) {
 
 const src=path.join(out,'source-current');
 snapshot(src);
-link(src,'prepare-current','prepare.rs',['ucell_nested_vm','ucellc_actor','ucellc_parser']);
+link(src,'prepare-current','prepare.rs',['cel_nested_vm','celc_actor','celc_parser']);
 instrument(src);
-link(src,'current','server.rs',['ucell_nested_vm','ucellc_mir','ucellc_parser','ucell_code_lifetime','ucell_schema','ucell_runtime'],['--cfg','guest']);
+link(src,'current','server.rs',['cel_nested_vm','celc_mir','celc_parser','cel_code_lifetime','cel_schema','cel_runtime'],['--cfg','guest']);
 command('rustc',['--edition=2021','-O',path.join(here,'client.rs'),'-o',bin('client')]);
 const tokioTarget=path.join(out,'tokio-target');
 command('cargo',['build','--release','--locked','--target-dir',tokioTarget,'--manifest-path',path.join(here,'tokio/Cargo.toml')]);

@@ -1,0 +1,23 @@
+[package]
+name = "cel-async-host"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-async-vm = { path = "../cel-async-vm" }
+cel-coro = { path = "../cel-coro" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-runtime = { path = "../cel-runtime" }
+cel-schema = { path = "../cel-schema" }
+celc-continuation = { path = "../celc-continuation" }
+cel-lifecycle = { path = "../cel-lifecycle" }
+cel-abi = { path = "../cel-abi" }
+cel-native-async = { path = "../cel-native-async" }
+cel-timer = { path = "../cel-timer" }
+cel-inbox = { path = "../cel-inbox" }
+sha2 = "0.10"
+cel-effects-executor = { path = "../cel-effects-executor" }
+
+[dev-dependencies]
+celc-parser = { path = "../celc-parser" }

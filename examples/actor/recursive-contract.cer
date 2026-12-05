@@ -1,7 +1,7 @@
 module examples.actor.nested_contract;
 
 // Compile the TYPE CONTRACT only:
-// ucellc actor-type-contract recursive-contract.cer Inbox 1 ./out
+// celc actor-type-contract recursive-contract.cer Inbox 1 ./out
 //
 // Handler bodies containing Option/Result are not yet wired to the
 // scalar-only native Actor GuestV1 compiler. This fixture exercises

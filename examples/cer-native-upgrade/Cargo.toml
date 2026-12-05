@@ -10,11 +10,11 @@ name = "actor-sync-host-bench"
 path = "../../tests/performance/hosted/sync_worker.rs"
 
 [dependencies]
-ucell-arb = { path = "../../src/ucell-arb" }
-ucell-release = { path = "../../src/ucell-release" }
-ucell-app = { path = "../../src/ucell-app" }
-ucell-runtime = { path = "../../src/ucell-runtime" }
-ucell-schema = { path = "../../src/ucell-schema" }
+cel-arb = { path = "../../src/cel-arb" }
+cel-release = { path = "../../src/cel-release" }
+cel-app = { path = "../../src/cel-app" }
+cel-runtime = { path = "../../src/cel-runtime" }
+cel-schema = { path = "../../src/cel-schema" }
 ed25519-dalek = "2"
 sha2 = "0.10"
-ucell-wire = { path = "../../src/ucell-wire" }
+cel-wire = { path = "../../src/cel-wire" }

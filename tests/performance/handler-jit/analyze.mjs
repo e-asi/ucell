@@ -106,7 +106,7 @@ for(const single of [false,true]){
     assert(rates.every(r=>r.completed>0),id);
     same(rates.reduce((sum,r)=>sum+r.completed,0)/1.4,round.rps,id);
     const timed=all.slice(150);
-    for(const [k,raw] of Object.entries({q99:'ucell_mailbox_or_reference_dispatch_ns',dispatch99:'submit_to_start_ns',due99:'due_to_response_ns'}))
+    for(const [k,raw] of Object.entries({q99:'cel_mailbox_or_reference_dispatch_ns',dispatch99:'submit_to_start_ns',due99:'due_to_response_ns'}))
       same(p99(timed.map(r=>r[raw]))/1000,round[k],id+'/'+k);
   }
   const dest=single?summary.single:summary.mixed;

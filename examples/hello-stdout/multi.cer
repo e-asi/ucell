@@ -1,7 +1,7 @@
 module text_multi;
 
 banner() {
-    print("[ucell] ");
+    print("[cel] ");
 }
 
 tail(label: String) {

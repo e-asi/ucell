@@ -1,0 +1,3165 @@
+//! Differential and managed-control tests for the Tier 1 Cranelift JIT.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use celc_mir::nested;
+use celc_mir::sum_layout::{FloatValue, Value, WideValue};
+
+use crate::eval::{Engine, Error, Options, Program};
+use crate::Fault;
+
+fn build_program(source: &str) -> Program {
+    let ast = celc_parser::parse(source).expect("parse source");
+    let mir = nested::lower(&ast).expect("lower MIR");
+    Program::new(mir).expect("prepare Program")
+}
+
+fn assert_matches_mir(program: &Program, entry: &str, args: &[Value]) {
+    if !program.supports_cranelift_jit(entry) {
+        panic!("{entry} should be Cranelift JIT eligible");
+    }
+    let mir = program.run_with_engine(entry, args, Options::default(), Engine::Mir);
+    let jit = program.run_with_engine(entry, args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    assert!(!jit.stats.jit_unaccounted);
+    assert_eq!(jit.error, mir.error, "{entry}({args:?}) error mismatch");
+    assert_eq!(jit.reply, mir.reply, "{entry}({args:?}) reply mismatch");
+    assert!(jit.stats.fuel_used > 0, "{entry}({args:?}) reported zero fuel");
+}
+
+#[test]
+fn logical_memory_tracks_heterogeneous_and_recursive_active_frames() {
+    let parsed = celc_parser::parse(r#"
+        fn leaf(x:u64)->u64 { return (x+1)*2+3; }
+        fn middle(x:u64)->u64 { if x<1 -> begin return 0; end end return leaf(x); }
+        fn entry()->u64 { first:u64=middle(2);second:u64=middle(first); print_bool(true); return second; }
+        fn recurse(n:u64)->u64 { if n<1 -> begin return n; end end return recurse(n-1)+1; }
+        fn writer() { print("must not run"); }
+        fn unit() { writer(); }
+    "#).unwrap();
+    let functions=nested::lower(&parsed).unwrap();
+    let size=|name:&str| super::logical_frame_bytes(functions.iter().find(|f|f.name==name).unwrap());
+    let expected=size("entry")+size("middle")+size("leaf");
+    let recursion=size("recurse")*5;
+    let unit=size("unit")+size("writer");
+    let program=Program::new(functions).unwrap();
+    let run=|entry:&str,params:&[Value],limit| program.run_with_engine(entry,params,
+        Options{max_memory_bytes:limit,max_depth:16,..Options::default()}, Engine::CraneliftJit);
+    let ok=run("entry",&[],expected);
+    assert_eq!(ok.reply,Some(Value::U64(23)));
+    assert_eq!(ok.stats.max_depth,3);
+    assert_eq!(ok.stats.peak_memory_bytes,expected);
+    let fail=run("entry",&[],expected-1);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+    let ok=run("recurse",&[Value::U64(4)],recursion);
+    assert_eq!(ok.reply,Some(Value::U64(4)));
+    assert_eq!(ok.stats.max_depth,5);
+    assert_eq!(ok.stats.peak_memory_bytes,recursion);
+    assert_eq!(run("recurse",&[Value::U64(4)],recursion-1).error,Some(Error::MemoryExceeded));
+    let fail=run("unit",&[],unit-1);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+    let fail=run("unit",&[],unit+2);
+    assert_eq!(fail.error,Some(Error::MemoryExceeded));
+    assert!(fail.output.is_empty());
+}
+
+#[test]
+fn allocations_inside_a_callee_share_its_active_frame_budget() {
+    let program=build_program(r#"
+        fn stash()->u64 { values:Vec<u64>=vec_with_capacity(256);vec_push(values,7);return len(values); }
+        fn entry()->u64 { n:u64=stash();print_bool(true);return n; }
+    "#);
+    let run=|limit|program.run("entry",&[],Options{max_memory_bytes:limit,max_depth:16,..Options::default()});
+    let ok=run(1<<20);
+    assert_eq!(ok.reply,Some(Value::U64(1)));
+    let peak=ok.stats.peak_memory_bytes;
+    assert_eq!(run(peak).reply,ok.reply);
+    let below=run(peak-1);
+    assert_eq!(below.error,Some(Error::MemoryExceeded));
+    assert!(below.output.is_empty());
+}
+
+#[test]
+fn scalar_recursion_after_allocation_accounts_for_the_live_caller() {
+    let program = build_program(r#"
+        fn fib(n:u64)->u64 {
+            if n<2 -> begin return n; end end return fib(n-1)+fib(n-2);
+        }
+        fn entry(n:u64)->u64 {
+            first:u64=fib(n); values:Vec<u64>=vec_with_capacity(128);
+            vec_push(values,first); return values[0]+fib(n);
+        }
+    "#);
+    let run = |limit| program.run_with_engine("entry", &[Value::U64(7)], Options {
+        max_memory_bytes: limit, ..Options::default()
+    }, Engine::CraneliftJit);
+    let ok = run(1 << 20);
+    assert_eq!(ok.reply, Some(Value::U64(26)));
+    assert_eq!(ok.stats.max_depth, 8);
+    assert_eq!(run(ok.stats.peak_memory_bytes).reply, ok.reply);
+    assert_eq!(run(ok.stats.peak_memory_bytes - 1).error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
+    let program = build_program(r#"
+        fn ints(v:Vec<i64>)->Vec<i64> { return v; }
+        fn bools(v:Vec<bool>)->Vec<bool> { return v; }
+        fn uints(v:Vec<u64>)->Vec<u64> { return v; }
+    "#);
+    for (name, elements) in [
+        ("ints", vec![Value::I64(-1),Value::I64(i64::MIN)]),
+        ("bools", vec![Value::Bool(false),Value::Bool(true)]),
+        ("uints", vec![Value::U64(0),Value::U64(u64::MAX)]),
+        ("uints", vec![]),
+    ] {
+        let args = [Value::Vector { elements: elements.into(), capacity: 32 }];
+        let run = |opts| program.run_with_engine(name, &args, opts, Engine::CraneliftJit);
+        let ok = run(Options::default());
+        assert_eq!(ok.reply.as_ref(), Some(&args[0]));
+        assert_eq!(ok.stats.backend, "cranelift-jit");
+        assert_eq!(run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1,
+            ..Options::default() }).error, Some(Error::MemoryExceeded));
+        assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1,
+            ..Options::default() }).error, Some(Error::FuelExceeded));
+    }
+    let wrong = [Value::Vector { elements: vec![Value::Bool(true)].into(), capacity: 1 }];
+    assert!(matches!(program.run_with_engine("uints", &wrong, Options::default(), Engine::CraneliftJit).error,
+        Some(Error::InvalidValue(_))));
+}
+
+#[test]
+fn ordered_map_traversal_preserves_sparse_order_and_detaches_mutable_values() {
+    let program = build_program(r#"
+        fn append_tail(v: Vec<i64>) -> u64 { vec_push(v,99); return len(v); }
+        fn read() -> u64 {
+            first = vec_from([10,11]);
+            second = vec_from([20,21]);
+            third = vec_from([30,31]);
+            table: Map<String,Vec<i64>> = map_new();
+            map_put(table,"a",first); map_put(table,"b",second); map_put(table,"c",third);
+            map_remove(table,"b");
+            keys: Vec<String> = [key || key := value <- table];
+            lengths: Vec<u64> = [append_tail(value) || key := value <- table];
+            assert(str_eq(keys[0],"a")); assert(str_eq(keys[1],"c"));
+            assert(lengths[0] == 3); assert(lengths[1] == 3);
+            return case map_get(table,"c") of Some(original) -> len(original); None -> 0 end;
+        }
+    "#);
+    assert_matches_mir(&program,"read",&[]);
+    assert_eq!(program.run_with_engine("read",&[],Options::default(),Engine::CraneliftJit).reply,
+        Some(Value::U64(2)));
+}
+
+#[test]
+fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
+    use nested::{BasicBlock, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::ValueShape;
+
+    let entry = ValueShape::Struct {
+        name: "__cel_map_entry".into(),
+        fields: vec![("key".into(), ValueShape::U64), ("value".into(), ValueShape::U64)],
+    };
+    let map = ValueShape::Map(Box::new(entry.clone()));
+    let program = Program::new(vec![Function {
+        name: "last_entry".into(),
+        file: None,
+        locations: vec![],const_tables:Vec::new(),
+        signature: Signature {
+            parameters: vec![map.clone(), ValueShape::U64],
+            result: Some(entry.clone()),
+        },
+        parameters: vec![Reg(0), Reg(1)],
+        kinds: vec![map, ValueShape::U64, entry],
+        blocks: vec![BasicBlock {
+            operations: vec![Op::Index { dest: Reg(2), source: Reg(0), index: Reg(1) }],
+            exit: Some(Exit::Return(Reg(2))),
+        }],
+        captures: vec![],
+        recoverable: false,
+    }]).unwrap();
+    let args = [
+        Value::Map((0..16).map(|index| (Value::U64(index), Value::U64(index))).collect()),
+        Value::U64(15),
+    ];
+    let complete = program.run_with_engine("last_entry", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(complete.error, None);
+    assert_eq!(complete.stats.backend, "cranelift-jit");
+    let budget = Options { fuel: complete.stats.fuel_used - 1, ..Options::default() };
+    let limited = program.run_with_engine("last_entry", &args, budget, Engine::CraneliftJit);
+    assert_eq!(limited.stats.backend, "cranelift-jit");
+    assert_eq!(limited.error, Some(Error::FuelExceeded));
+}
+
+#[test]
+fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
+    let program = build_program(r#"
+        struct Pair { x:u64, y:u64 }
+        fn batch(n:u64)->u64 {
+            v:Vec<Pair> = vec_new(); count:u64 = 0; i:u64 = 0;
+            while i<n {
+                vec_push(v,Pair{x:i,y:1});
+                if len(v)==16 -> begin
+                    for p in v { count += p.y; }
+                    v=vec_new(); count += vec_capacity(v);
+                end end
+                i+=1;
+            }
+            return count+len(v);
+        }
+        fn alias()->u64 {
+            v:Vec<u64> = vec_new(); vec_push(v,41); saved=v;
+            v=vec_new(); vec_push(v,1); return saved[0]+v[0];
+        }
+        fn snapshot()->u64 {
+            v:Vec<u64> = vec_new(); vec_push(v,2); vec_push(v,3); total:u64=0;
+            for x in v { v[1]=7; total+=x; }
+            return total+v[1];
+        }
+        fn bytes(b:Binary,i:i64)->u64 {
+            binary_push(b,255); return len(b)+b[i];
+        }
+        fn empty_binaries(n:u64)->u64 {
+            i:u64=0; b:Binary=<<>>;
+            while i<n { b=<<>>; i+=1; }
+            return len(b);
+        }
+    "#);
+    for (name,expected) in [("alias",42),("snapshot",12)] {
+        let out=program.run_with_engine(name,&[],Options::default(),Engine::CraneliftJit);
+        assert_eq!(out.reply,Some(Value::U64(expected)));
+        assert_eq!(out.stats.backend,"cranelift-jit");
+    }
+    for i in [0,3] {
+        assert_matches_mir(&program,"bytes",&[Value::Bytes(vec![1,2,3].into()),Value::I64(i)]);
+    }
+    for i in [-1,4] {
+        let out=program.run_with_engine("bytes",&[Value::Bytes(vec![1,2,3].into()),Value::I64(i)],Options::default(),Engine::CraneliftJit);
+        assert!(matches!(out.error,Some(Error::InvalidValue(_))));
+    }
+    let out=program.run_with_engine("batch",&[Value::U64(16_384)],
+        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() },Engine::CraneliftJit);
+    assert_eq!(out.error,None);
+    assert_eq!(out.reply,Some(Value::U64(16_384)));
+    assert_eq!(out.stats.backend,"cranelift-jit");
+    let limited=program.run_with_engine("empty_binaries",&[Value::U64(16_384)],
+        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() },Engine::CraneliftJit);
+    assert_eq!(limited.error,Some(Error::MemoryExceeded));
+    assert_eq!(limited.stats.backend,"cranelift-jit");
+}
+
+#[test]
+fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
+    let p = build_program(r#"
+        struct Wide { a:u64, b:u64, c:u64, d:u64, e:u64, f:u64 }
+        fn boxes(n:u64)->Result<u64,String> {
+            first:Heap<Wide>=heap_new(Wide{a:11,b:12,c:13,d:14,e:15,f:16})?;
+            small:Heap<u64>=heap_new(7)?;
+            i:u64=0; total:u64=0;
+            while i<n {
+                other:Owned<Wide>=own_new(Wide{a:i,b:2,c:3,d:4,e:5,f:i})?;
+                value:Wide=own_unbox(other)?;
+                total+=value.f; i+=1;
+            }
+            x:Wide=heap_unbox(first)?; y:Wide=heap_unbox(first)?;
+            return Ok(total+x.a+y.f+heap_unbox(small)?);
+        }
+    "#);
+    // The first two shared cells stay live across successive arena reallocations.
+    for n in [0, 1, 128, 254, 255, 511] {
+        assert_matches_mir(&p, "boxes", &[Value::U64(n)]);
+    }
+    let limited = p.run_with_engine("boxes", &[Value::U64(8192)],
+        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() }, Engine::CraneliftJit);
+    assert_eq!(limited.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
+    let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Row {{ {fields} }}
+        fn combine(a:Row,b:Row)->Row {{
+            table:Map<u64,Row>=map_new(); map_put(table,7,b);
+            items:Vec<Row>=vec_new(); vec_push(items,a);
+            hit=map_get(table,7);
+            row=case hit of Some(found)->found; None->a end;
+            row.f19=row.f19+items[0].f18; return row;
+        }}
+        fn outer(a:Row,b:Row)->Row {{ return combine(a,b); }}");
+    let funcs = nested::lower(&celc_parser::parse(&source).unwrap()).unwrap();
+    let entry = funcs.iter().find(|f| f.name == "outer").unwrap();
+    let image = super::CompiledProgram::compile(entry, |name| funcs.iter().find(|f| f.name == name)).unwrap();
+    let row = |n: u64| Value::Record((0..20).map(|i| Value::U64(n+i)).collect());
+    let args = [row(0), row(100)];
+    let mut expected = row(100);
+    let Value::Record(values) = &mut expected else { unreachable!() };
+    values[19] = Value::U64(137);
+    let run = |args: &[Value], options| image.run("outer", args, &options,
+        || panic!("test platform provides stack bounds")).unwrap();
+    assert_eq!(run(&args, Options::default()).reply, Some(expected));
+    assert!(matches!(run(&args[..1], Options::default()).error, Some(Error::InvalidValue(_))));
+    assert!(matches!(run(&[Value::Bool(false), row(100)], Options::default()).error, Some(Error::InvalidValue(_))));
+    let small = Options { max_memory_bytes: 256, ..Options::default() };
+    assert_eq!(run(&args, small).error, Some(Error::MemoryExceeded));
+    assert_matches_mir(&Program::new(funcs).unwrap(), "outer", &args);
+}
+
+#[test]
+fn exporting_a_vec_checks_the_host_result_memory_budget() {
+    let program = build_program("fn build()->Vec<u64> {
+        v:Vec<u64>=vec_new(); i:u64=0;
+        while i<512 {vec_push(v,i); i+=1;}
+        print_bool(true); return v;
+    }");
+    let run = |opts| program.run_with_engine("build", &[], opts, Engine::CraneliftJit);
+    let ok = run(Options::default());
+    assert_eq!(ok.error, None);
+    let over = run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1, ..Options::default() });
+    assert_eq!(over.stats.backend, "cranelift-jit");
+    assert_eq!(over.error, Some(Error::MemoryExceeded));
+    assert_eq!(over.output, b"1");
+}
+
+#[test]
+fn heap_snapshots_preserve_more_than_255_flattened_slots() {
+    let fields = (0..32).map(|i| format!("b{i}:bool")).collect::<Vec<_>>().join(",");
+    let groups = (0..9).map(|i| format!("g{i}:Flags")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Flags {{ {fields} }} struct Wide {{ {groups} }}
+        fn inner(w:Wide)->Result<bool,String> {{
+            h:Heap<Wide>=heap_new(w)?; value:Wide=heap_unbox(h)?; return Ok(value.g8.b31);
+        }}");
+    let program = build_program(&source);
+    let group = |last| Value::Record((0..32).map(|i| Value::Bool(last && i==31)).collect());
+    let args = [Value::Record((0..9).map(|i| group(i == 8)).collect())];
+    assert_matches_mir(&program, "inner", &args);
+    let out = program.run_with_engine("inner", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+}
+
+#[test]
+fn wide_mutual_recursion_with_a_large_depth_budget_preserves_the_native_abi() {
+    let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
+    let source = format!("struct Row {{ {fields} }}
+        fn first(row:Row,n:u64)->u64 {{
+            print_u64(n);
+            if n==0 -> begin return row.f19; end end
+            return second(row,n-1)+row.f18;
+        }}
+        fn second(row:Row,n:u64)->u64 {{
+            if n==0 -> begin return row.f1; end end
+            return first(row,n-1)+row.f2;
+        }}");
+    let funcs = nested::lower(&celc_parser::parse(&source).unwrap()).unwrap();
+    let program = Program::new(funcs).unwrap();
+    program.prepare_jit("first").unwrap();
+    let row = Value::Record((0..20).map(Value::U64).collect());
+    let args = [row, Value::U64(4)];
+    let options = Options { max_depth: usize::MAX, ..Options::default() };
+    let out = program.run_with_engine("first", &args, options, Engine::CraneliftJit);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.stats.jit_frames, "native-stack");
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::U64(59)));
+    assert_eq!(out.output, b"420");
+}
+
+#[test]
+fn real_stack_growth_preserves_outputs_budgets_and_tagged_returns() {
+    let program = build_program(r#"
+        fn walk(n:u64)->Result<u64,u64> {
+            if n==0 -> begin print_u64(7); return Err(9); end end
+            r:Result<u64,u64>=walk(n-1);
+            return case r of Ok(x)->Ok(x); Err(x)->Err(x+1) end;
+        }"#);
+    program.prepare_jit("walk").unwrap();
+    let args = [Value::U64(12_000)];
+    let options = Options { max_depth: usize::MAX, ..Options::default() };
+    let reference = program.run("walk", &args, options.clone());
+    assert_eq!(reference.reply, Some(Value::Err(Box::new(Value::U64(12_009)))));
+    assert_eq!(reference.output, b"7");
+    std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let run = |opts| program.run("walk", &args, opts);
+        let out = run(options.clone());
+        assert_eq!(out, reference);
+        assert_eq!(out.stats.max_depth, 12_001);
+        let fuel = out.stats.fuel_used;
+        assert_eq!(run(Options { fuel, ..options.clone() }), out);
+        let denied = run(Options { fuel: fuel-1, ..options.clone() });
+        assert_eq!(denied.error, Some(Error::FuelExceeded));
+        assert_eq!(denied.stats.fuel_used, fuel-1);
+        assert_eq!(run(Options { max_depth: 12_000, ..options.clone() }).error, Some(Error::DepthExceeded));
+        let tight = run(Options { max_memory_bytes: out.stats.peak_memory_bytes/2, ..options });
+        assert_eq!(tight.error, Some(Error::MemoryExceeded));
+        assert!(tight.output.is_empty());
+    }).unwrap().join().unwrap();
+}
+
+#[test]
+fn recursive_result_returns_keep_guest_tags_separate_from_vm_faults() {
+    let program = build_program(r#"
+        fn descend(n:u64, value:u64, reject:bool)->Result<u64,u64> {
+            if n == 0 -> begin
+                if reject -> begin return Err(value); end end
+                return Ok(value + 1);
+            end end
+            previous:u64 = descend(n - 1, value, reject)?;
+            return Ok(previous + 1);
+        }
+        fn inspect(n:u64, value:u64, reject:bool)->u64 {
+            return case descend(n,value,reject) of Ok(x)->x; Err(_)->37 end;
+        }
+        enum Mode { Empty, Small(u64), Large(u64) }
+        fn choose(x:u64)->Mode {
+            print_bool(true);
+            return Mode::Large(x);
+        }
+        fn untag(x:u64)->u64 {
+            return case choose(x) of Mode::Empty->0; Mode::Small(_)->1; Mode::Large(v)->v end;
+        }
+    "#);
+    for (value, reject) in [(40, false), (u64::MAX, true), (u64::MAX, false)] {
+        let args = [Value::U64(4), Value::U64(value), Value::Bool(reject)];
+        for entry in ["descend", "inspect"] {
+            assert_matches_mir(&program, entry, &args);
+            let run = |options| program.run_with_engine(entry, &args, options, Engine::CraneliftJit);
+            assert_eq!(run(Options { max_depth: 2, ..Options::default() }).error, Some(Error::DepthExceeded));
+            assert_eq!(run(Options { fuel: 1, ..Options::default() }).error, Some(Error::FuelExceeded));
+        }
+    }
+    for entry in ["choose", "untag"] {
+        assert_matches_mir(&program, entry, &[Value::U64(u64::MAX)]);
+    }
+}
+
+#[test]
+fn packed_push_length_survives_growth_clear_and_a_live_alias() {
+    let program = build_program(r#"
+        struct Pair { a:u64, b:u64 }
+        fn collect(n:u64)->u64 {
+            v:Vec<Pair>=vec_new(); i:u64=0; total:u64=0;
+            while i<n {
+                vec_push(v,Pair{a:i,b:7});
+                total+=len(v);
+                if len(v)==9 -> begin v=vec_new(); end end
+                i+=1;
+            }
+            snapshot=v;
+            vec_push(v,Pair{a:1,b:2});
+            return total + len(v)*1000 + len(snapshot);
+        }
+        fn grow(n:u64)->u64 {
+            v:Vec<Pair>=vec_new(); i:u64=0;
+            while i<n { vec_push(v,Pair{a:i,b:1}); i=len(v); }
+            return i;
+        }
+    "#);
+    for n in [0, 1, 8, 9, 10, 31] {
+        let args = [Value::U64(n)];
+        assert_matches_mir(&program, "collect", &args);
+    }
+    let run = |options| program.run_with_engine("grow", &[Value::U64(129)], options, Engine::CraneliftJit);
+    let ok = run(Options::default());
+    assert_eq!(ok.reply, Some(Value::U64(129)));
+    let peak = ok.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: peak, ..Options::default() }).reply, ok.reply);
+    let tight = run(Options { max_memory_bytes: peak - 1, ..Options::default() });
+    assert_eq!(tight.reply, ok.reply);
+    assert!(tight.stats.peak_memory_bytes < peak);
+    let insufficient = run(Options { max_memory_bytes: 129 * 2 * 8 - 1, ..Options::default() });
+    assert_eq!(insufficient.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn scalar_leaf_calls_preserve_depth_fuel_and_arithmetic_faults() {
+    let program=build_program("fn inc(x:u64)->u64{return x+1;} fn twice(x:u64)->u64{return inc(inc(x));}");
+    let run=|x,opts|program.run_with_engine("twice",&[Value::U64(x)],opts,Engine::CraneliftJit);
+    let ok=run(40,Options::default());
+    assert_eq!(ok.reply,Some(Value::U64(42)));
+    assert_eq!(ok.stats.max_depth,2);
+    assert_eq!(run(40,Options{max_depth:1,..Options::default()}).error,Some(Error::DepthExceeded));
+    assert_eq!(run(40,Options{fuel:ok.stats.fuel_used-1,..Options::default()}).error,Some(Error::FuelExceeded));
+    assert_matches_mir(&program,"twice",&[Value::U64(u64::MAX-1)]);
+}
+
+#[test]
+fn inlined_record_branches_preserve_errors_depth_and_fuel() {
+    let program = build_program(r#"
+        struct Row { value:u64, enabled:bool }
+        fn score(row:Row)->Result<u64,u64> {
+            if row.enabled -> begin return Ok(row.value+1); end end
+            return Err(row.value);
+        }
+        fn entry(x:u64, enabled:bool)->u64 {
+            row:Row=Row{value:x,enabled:enabled};
+            return case score(row) of Ok(v)->v; Err(_)->0 end;
+        }
+    "#);
+    for (x, enabled) in [(40, true), (40, false), (u64::MAX, true), (u64::MAX, false)] {
+        assert_matches_mir(&program, "entry", &[Value::U64(x), Value::Bool(enabled)]);
+    }
+    let run = |options| program.run_with_engine("entry", &[Value::U64(40), Value::Bool(true)],
+        options, Engine::CraneliftJit);
+    let ok = run(Options::default());
+    let peak = ok.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: peak, ..Options::default() }).reply, ok.reply);
+    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error,
+        Some(Error::MemoryExceeded));
+    assert_eq!(ok.stats.max_depth, 2);
+    assert_eq!(run(Options { max_depth: 1, ..Options::default() }).error, Some(Error::DepthExceeded));
+    assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error,
+        Some(Error::FuelExceeded));
+}
+
+#[test]
+fn inlined_result_loop_admits_frames_only_when_called() {
+    let ast = celc_parser::parse(r#"
+        struct Row { value:u64, enabled:bool }
+        fn bump(x:u64)->u64 { return x+1; }
+        fn score(row:Row)->Result<u64,u64> {
+            if row.enabled -> begin return Ok(row.value*3+1); end end
+            return Err(row.value);
+        }
+        fn entry(n:u64, value:u64, enabled:bool)->u64 {
+            total=value;
+            i:u64=0;
+            while i<n {
+                if i<2 -> begin total=bump(total); end;
+                _ -> begin
+                    row=Row{value:total,enabled:enabled};
+                    total=case score(row) of Ok(v)->v; Err(v)->v+2 end;
+                end end
+                i+=1;
+            }
+            return total;
+        }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
+    let entry_bytes = bytes("entry");
+    let small_peak = entry_bytes + bytes("bump");
+    let large_peak = entry_bytes + bytes("score");
+    assert!(small_peak < large_peak);
+    let program = Program::new(functions).unwrap();
+    let run = |n, value, enabled, options| program.run_with_engine("entry",
+        &[Value::U64(n), Value::U64(value), Value::Bool(enabled)], options, Engine::CraneliftJit);
+
+    // Host arguments are also checked against the quota before the guest
+    // starts. This limit admits the arguments but not the smallest callee.
+    let zero = run(0, 4, true, Options { max_depth: 1, max_memory_bytes: small_peak - 1,
+        ..Options::default() });
+    assert_eq!(zero.reply, Some(Value::U64(4)), "{:?}", zero.error);
+    assert_eq!(zero.stats.max_depth, 1);
+    assert_eq!(zero.stats.peak_memory_bytes, entry_bytes);
+    let small = run(2, 4, true, Options { max_memory_bytes: small_peak, ..Options::default() });
+    assert_eq!(small.reply, Some(Value::U64(6)));
+    assert_eq!(small.stats.peak_memory_bytes, small_peak);
+    assert_eq!(run(1, 4, true, Options { max_depth: 1, ..Options::default() }).error,
+        Some(Error::DepthExceeded));
+    let too_small = run(3, 4, true, Options { max_memory_bytes: small_peak, ..Options::default() });
+    assert_eq!(too_small.error, Some(Error::MemoryExceeded));
+    assert_eq!(too_small.stats.peak_memory_bytes, small_peak);
+
+    for enabled in [true, false] {
+        let ok = run(5, 4, enabled, Options { max_memory_bytes: large_peak, ..Options::default() });
+        assert_eq!(ok.stats.backend, "cranelift-jit");
+        assert_eq!(ok.reply, Some(Value::U64(if enabled { 175 } else { 12 })));
+        assert_eq!(ok.stats.max_depth, 2);
+        assert_eq!(ok.stats.peak_memory_bytes, large_peak);
+        for fuel in 0..ok.stats.fuel_used {
+            let exhausted = run(5, 4, enabled, Options { fuel, ..Options::default() });
+            assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
+            assert_eq!(exhausted.stats.fuel_used, fuel);
+        }
+        assert_eq!(run(5, 4, enabled, Options { fuel: ok.stats.fuel_used, ..Options::default() }).reply,
+            ok.reply);
+    }
+
+    let long = run(32_768, 4, false, Options::default());
+    assert_eq!(long.reply, Some(Value::U64(65_538)));
+    let slice = super::FUEL_SLICE as u64;
+    for fuel in [slice - 1, slice, slice + 1, long.stats.fuel_used - 1] {
+        let exhausted = run(32_768, 4, false, Options { fuel, ..Options::default() });
+        assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
+        assert_eq!(exhausted.stats.fuel_used, fuel);
+    }
+    assert_eq!(run(32_768, 4, false, Options { fuel: long.stats.fuel_used,
+        ..Options::default() }).reply, long.reply);
+
+    let seed = u64::MAX / 3;
+    let arithmetic = run(3, seed, true, Options::default());
+    assert_eq!(arithmetic.error, Some(Error::Runtime(crate::Fault::Arithmetic)));
+    assert_eq!(run(3, seed, true, Options { fuel: arithmetic.stats.fuel_used - 1,
+        ..Options::default() }).error, Some(Error::FuelExceeded));
+    assert_matches_mir(&program, "entry", &[Value::U64(3), Value::U64(seed), Value::Bool(false)]);
+}
+
+#[test]
+fn conditional_increment_and_recursive_base_preserve_faults() {
+    let p=build_program(r#"
+        fn choose(x:u64,flag:bool)->u64 {
+            lo:u64=0; hi=x;
+            if flag -> begin lo=x+1; hi=lo; end; _ -> begin lo=x; end end
+            return hi-lo;
+        }
+        fn fib(n:u64)->u64 {
+            if n<2 -> begin return n; end end
+            return fib(n-1)+fib(n-2);
+        }
+    "#);
+    for flag in [false,true] {
+        assert_matches_mir(&p,"choose",&[Value::U64(u64::MAX),Value::Bool(flag)]);
+    }
+    let run=|opts|p.run_with_engine("fib",&[Value::U64(3)],opts,Engine::CraneliftJit);
+    let ok=run(Options::default());
+    assert_eq!(ok.reply,Some(Value::U64(2)));
+    assert_eq!(ok.stats.max_depth,3);
+    assert_eq!(run(Options{max_depth:2,..Options::default()}).error,Some(Error::DepthExceeded));
+    assert_eq!(run(Options{fuel:ok.stats.fuel_used-1,..Options::default()}).error,Some(Error::FuelExceeded));
+}
+
+#[test]
+fn consecutive_inline_calls_check_the_largest_active_leaf_and_charge_each_call() {
+    let ast = celc_parser::parse(r#"
+        fn small(x:u64)->u64 { return x+1; }
+        fn large(x:u64)->u64 { return (x+2)*3+4; }
+        fn entry(x:u64)->u64 { return small(large(small(x))); }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
+    assert!(bytes("small") < bytes("large"));
+    let peak = bytes("entry") + bytes("large");
+    let program = Program::new(functions).unwrap();
+    let run = |options| program.run_with_engine("entry", &[Value::U64(1)], options, Engine::CraneliftJit);
+    let ok = run(Options { max_memory_bytes: peak, ..Options::default() });
+    assert_eq!(ok.reply, Some(Value::U64(17)));
+    assert_eq!(ok.stats.peak_memory_bytes, peak);
+    assert_eq!(ok.stats.max_depth, 2);
+    assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error, Some(Error::MemoryExceeded));
+    assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error, Some(Error::FuelExceeded));
+}
+
+#[test]
+fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
+    let program = build_program(r#"
+        fn encode(s: String) -> Binary { return std::text::encode_utf8(s); }
+        fn decode(b: Binary) -> Result<String,String> { return std::text::decode_utf8(b); }
+        fn hex(b: Binary) -> String { return std::binary::hex_encode(b); }
+        fn unhex(s: String) -> Result<Binary,String> { return std::binary::hex_decode(s); }
+        fn parse(s: String) -> Result<Json,String> { return std::json::parse(s); }
+    "#);
+    for (name, arg) in [
+        ("encode", Value::Text("中文🌍".into())),
+        ("decode", Value::Bytes("中文🌍".as_bytes().to_vec().into())),
+        ("decode", Value::Bytes(vec![0xff].into())),
+        ("hex", Value::Bytes(vec![0, 0xab, 0xff].into())),
+        ("unhex", Value::Text("00aBff".into())),
+        ("unhex", Value::Text("fg".into())),
+        ("parse", Value::Text(r#"{"list":[1,true]}"#.into())),
+        ("parse", Value::Text("{".into())),
+    ] {
+        assert_matches_mir(&program, name, &[arg]);
+    }
+    for text in ["+a", "00+a"] {
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine("unhex", &[Value::Text(text.into())], Options::default(), engine);
+            assert_eq!(out.error, None);
+            assert_eq!(out.reply, Some(Value::Err(Box::new(Value::Text("invalid hex".into())))));
+            if engine == Engine::CraneliftJit { assert_eq!(out.stats.backend, "cranelift-jit"); }
+        }
+    }
+    let input = [Value::Bytes(vec![42; 1024].into())];
+    for (options, expected) in [
+        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
+        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
+    ] {
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine("hex", &input, options.clone(), engine);
+            assert_eq!(out.error.as_ref(), Some(&expected));
+        }
+    }
+    // Hex encoding crosses the former 512KiB cap consistently across MIR and Cranelift JIT.
+    let large = [Value::Bytes(vec![0; celc_mir::codecs::MAX_BYTES / 2 + 1].into())];
+    for engine in [Engine::Mir, Engine::CraneliftJit] {
+        let options = Options { fuel: 10_000_000, max_memory_bytes: 64 << 20, ..Options::default() };
+        let out = program.run_with_engine("hex", &large, options, engine);
+        assert_eq!(out.error, None);
+    }
+}
+
+#[test]
+fn every_standard_value_primitive_runs_on_cranelift() {
+    use celc_parser::value_builtins::{signature, NAMES};
+
+    fn type_name(ty: &celc_parser::Type) -> String {
+        if ty.arguments.is_empty() {
+            return ty.name.clone();
+        }
+        let parameters: Vec<_> = ty.arguments.iter().map(type_name).collect();
+        if ty.name == celc_parser::TUPLE_TYPE { return format!("{{{}}}", parameters.join(", ")); }
+        format!("{}<{}>", ty.name, parameters.join(", "))
+    }
+    fn json(text: &str) -> Value {
+        Value::Record(vec![Value::Text(text.into())])
+    }
+    fn arguments(name: &str, types: &[celc_parser::Type]) -> Vec<Value> {
+        types.iter().enumerate().map(|(i, ty)| match ty.name.as_str() {
+            "u64" if name == "std::http::build_response" => Value::U64(200),
+            "u64" => Value::U64(match (name, i) {
+                ("std::http::decode_chunked", _) => 32,
+                ("std::binary::read_i64", 2) => 8,
+                ("std::binary::encode_float", 1) => 64,
+                ("std::binary::read_f64", 2) => 32,
+                ("std::binary::encode_utf8_char", 0) => 65,
+                _ => 0,
+            }),
+            "f64" => Value::Float(FloatValue::F64(1.25f64.to_bits())),
+            "i64" => Value::I64(-5),
+            "bool" => Value::Bool(true),
+            "String" => Value::Text(match (name, i) {
+                ("std::binary::base64_decode", _) => "+/8=",
+                ("std::binary::base64url_decode", _) => "-_8",
+                ("std::binary::hex_decode", _) => "00ff",
+                ("std::json::parse", _) => r#"{"x":1}"#,
+                ("std::config::parse", _) => "x=1",
+                ("std::http::build_request", 0) => "POST",
+                ("std::http::build_request", 1) => "/echo",
+                ("std::http::build_request", 2) => "localhost",
+                ("std::http::header", _) => "Host",
+                _ => "x",
+            }.into()),
+            "Binary" => Value::Bytes(match name {
+                "std::http::parse_head" | "std::http::parse_request" =>
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+                "std::http::parse_response_head" | "std::http::parse_response" =>
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(),
+                "std::http::chunk_size" => b"2",
+                "std::http::decode_chunked" => b"2\r\nok\r\n0\r\n\r\n",
+                "std::binary::read_f64" | "std::binary::unpack_u64" => b"12345678",
+                _ => b"ok",
+            }.to_vec().into()),
+            "Json" => json(match name {
+                "std::http::build_request" | "std::http::build_response" => "{}",
+                "std::http::header" => r#"{"headers":{"host":"localhost"}}"#,
+                "std::json::at" => "[42]",
+                "std::json::as_string" => r#""x""#,
+                "std::json::as_i64" | "std::json::as_u64" => "42",
+                "std::json::as_f64" => "1.25",
+                "std::json::as_bool" => "true",
+                "std::json::is_null" => "null",
+                "std::config::boolean" => r#"{"x":"yes"}"#,
+                _ => r#"{"x":"1"}"#,
+            }),
+            "Vec" => {
+                let value = if name == "std::term::encode_tokens" {
+                    return Value::Vector { capacity: 1, elements: vec![Value::Ok(Box::new(Value::Record(vec![
+                        Value::U64(0), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
+                        Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![].into()),
+                    ])))].into() };
+                } else if name == "std::term::decode_tokens" {
+                    Value::Atom("ok".into())
+                } else if name == "std::binary::concat_parts" {
+                    Value::Bytes(vec![0, 255].into())
+                } else if name == "std::zip::create" {
+                    Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2].into())])
+                } else {
+                    json(r#"{"k":1}"#)
+                };
+                Value::Vector { elements: vec![value.clone(), value].into(), capacity: 2 }
+            }
+            "Map" => Value::Map(vec![(Value::Text("x".into()), json("42"))].into()),
+            _ => panic!("uncovered input type {ty:?} for {name}"),
+        }).collect()
+    }
+
+    for &name in NAMES {
+        let (inputs, output) = signature(name).unwrap();
+        let args = arguments(name, &inputs);
+        let vars: Vec<_> = (0..inputs.len()).map(|i| format!("p{i}")).collect();
+        let params: Vec<_> = vars.iter().zip(&inputs)
+            .map(|(var, ty)| format!("{var}: {}", type_name(ty))).collect();
+        let source = format!(
+            "fn entry({})->{} {{ return {name}({}); }}",
+            params.join(", "), type_name(&output), vars.join(", "),
+        );
+        let program = build_program(&source);
+        assert!(program.supports_cranelift_jit("entry"), "{name}");
+        let mir = program.run_with_engine("entry", &args, Options::default(), Engine::Mir);
+        let jit = program.run_with_engine("entry", &args, Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None, "{name}");
+        assert!(mir.reply.is_some(), "{name}");
+        assert_eq!(jit.stats.backend, "cranelift-jit", "{name}");
+        assert_eq!(jit.error, None, "{name}");
+        assert_eq!(jit.reply, mir.reply, "{name}");
+    }
+}
+
+#[test]
+fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
+    let program = build_program(r#"
+        fn concat(a: Binary, b: Binary) -> Result<Binary,String> {
+            return std::binary::concat(a, b);
+        }
+        fn aliases(value: Binary) -> Result<Binary,String> {
+            return std::binary::concat(value, value);
+        }
+    "#);
+    assert_matches_mir(&program, "aliases", &[Value::Bytes(vec![0, 255].into())]);
+    let half = celc_mir::codecs::MAX_BYTES / 2;
+    let at_limit = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half].into())];
+    assert_matches_mir(&program, "concat", &at_limit);
+    let beyond_old_cap = [Value::Bytes(vec![0; half].into()), Value::Bytes(vec![1; half + 1].into())];
+    let mir = program.run_with_engine("concat", &beyond_old_cap, Options::default(), Engine::Mir);
+    let jit = program.run_with_engine("concat", &beyond_old_cap, Options::default(), Engine::CraneliftJit);
+    assert_eq!(mir.error, None);
+    assert_eq!(jit.error, mir.error);
+    assert_eq!(jit.reply, mir.reply);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    for (options, expected) in [
+        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
+        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
+    ] {
+        let inputs = [Value::Bytes(vec![0; 1024].into()), Value::Bytes(vec![1; 1024].into())];
+        let jit = program.run_with_engine("concat", &inputs, options, Engine::CraneliftJit);
+        assert_eq!(jit.error, Some(expected));
+        assert_eq!(jit.stats.backend, "cranelift-jit");
+    }
+}
+
+#[test]
+fn aggregate_codec_preflights_repeated_buffer_handles() {
+    let program = build_program(r#"
+        fn join(bytes: Binary) -> Result<Binary,String> {
+            parts: Vec<Binary> = vec_new();
+            vec_push(parts, bytes);
+            vec_push(parts, bytes);
+            return std::binary::concat_parts(parts);
+        }
+    "#);
+    let inputs = [Value::Bytes(vec![9; 1024].into())];
+    assert_matches_mir(&program, "join", &inputs);
+    let options = Options { max_memory_bytes: 32 * 1024, ..Options::default() };
+    let jit = program.run_with_engine("join", &inputs, options, Engine::CraneliftJit);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    assert_eq!(jit.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+    use cel_code_lifetime::CodeImage;
+
+    let ast = celc_parser::parse(r#"
+        async fn join(socket: u64, left: Binary) -> Result<Binary,String> {
+            right = (await std::net::tcp_read(socket, 32))?;
+            return std::binary::concat(left, right);
+        }
+    "#).unwrap();
+    let plan = Arc::new(celc_async_mir::owned::lower_program(&ast, "join").unwrap());
+    let executable = Executable::prepare(plan).unwrap();
+    let image = Arc::new(CodeImage::new(1, [8; 32], 1, ()));
+    let mut frame = Frame::with_executable(
+        image,
+        Arc::clone(&executable),
+        &[Value::U64(1), Value::Bytes(vec![1, 2].into())],
+        AsyncOptions::default(),
+    ).unwrap();
+    // Even a single scheduling tick runs native code before the socket wait.
+    assert_eq!(frame.poll(1), Poll::Yielded);
+    assert_eq!(frame.statistics().backend, "cranelift-jit");
+    let Poll::Awaiting(ticket) = frame.poll(64) else { panic!("expected socket wait") };
+    let request = frame.take_request().unwrap();
+    assert_eq!(request.callee, "std::net::tcp_read");
+    assert_eq!(request.arguments, [Value::U64(1), Value::U64(32)]);
+    assert!(executable.is_jit_compiled("join"));
+    frame.resume(ticket, Some(Value::Ok(Box::new(Value::Bytes(vec![3].into()))))).unwrap();
+    let finished = (0..16).map(|_| frame.poll(4096)).find(|poll| *poll != Poll::Yielded);
+    assert_eq!(finished, Some(Poll::Complete(Some(Value::Ok(Box::new(Value::Bytes(vec![1, 2, 3].into())))))));
+    assert_eq!(frame.statistics().backend, "cranelift-jit");
+}
+
+#[test]
+fn loops_recursion_and_mutual_recursion_match_mir() {
+    let program = build_program(
+        r#"
+        fn loop_sum(n: u64, seed: u64) -> u64 {
+            i: u64 = 0;
+            total: u64 = seed;
+            while i < n {
+                total += i;
+                i += 1;
+            }
+            return total;
+        }
+        fn fib(n: u64) -> u64 {
+            if n <= 1 -> begin return n; end end
+            return fib(n - 1) + fib(n - 2);
+        }
+        fn is_even(n: u64) -> bool {
+            if n == 0 -> begin return true; end end
+            return is_odd(n - 1);
+        }
+        fn is_odd(n: u64) -> bool {
+            if n == 0 -> begin return false; end end
+            return is_even(n - 1);
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "loop_sum", &[Value::U64(1000), Value::U64(7)]);
+    assert_matches_mir(&program, "fib", &[Value::U64(14)]);
+    assert_matches_mir(&program, "is_even", &[Value::U64(10)]);
+    assert_matches_mir(&program, "is_even", &[Value::U64(11)]);
+}
+
+#[test]
+fn checked_integer_arithmetic_and_bitwise_match_mir() {
+    let program = build_program(
+        r#"
+        fn add_i(a: i64, b: i64) -> i64 { return a + b; }
+        fn sub_u(a: u64, b: u64) -> u64 { return a - b; }
+        fn mul_i(a: i64, b: i64) -> i64 { return a * b; }
+        fn div_i(a: i64, b: i64) -> i64 { return a / b; }
+        fn rem_i(a: i64, b: i64) -> i64 { return a % b; }
+        fn neg_i(a: i64) -> i64 { return -a; }
+        fn shl_i(a: i64, b: i64) -> i64 { return a bsl b; }
+        fn shr_i(a: i64, b: i64) -> i64 { return a bsr b; }
+        fn bits_u(a: u64, b: u64) -> u64 { return ((a band b) bor (a bxor b)) bxor (bnot a); }
+        "#,
+    );
+    assert_matches_mir(&program, "add_i", &[Value::I64(10), Value::I64(-3)]);
+    assert_matches_mir(&program, "add_i", &[Value::I64(i64::MAX), Value::I64(1)]);
+    assert_matches_mir(&program, "sub_u", &[Value::U64(3), Value::U64(5)]);
+    assert_matches_mir(&program, "mul_i", &[Value::I64(i64::MAX), Value::I64(2)]);
+    assert_matches_mir(&program, "div_i", &[Value::I64(10), Value::I64(0)]);
+    assert_matches_mir(&program, "div_i", &[Value::I64(i64::MIN), Value::I64(-1)]);
+    assert_matches_mir(&program, "rem_i", &[Value::I64(i64::MIN), Value::I64(-1)]);
+    assert_matches_mir(&program, "rem_i", &[Value::I64(-17), Value::I64(5)]);
+    assert_matches_mir(&program, "neg_i", &[Value::I64(i64::MIN)]);
+    assert_matches_mir(&program, "neg_i", &[Value::I64(42)]);
+    assert_matches_mir(&program, "shl_i", &[Value::I64(1), Value::I64(63)]);
+    assert_matches_mir(&program, "shl_i", &[Value::I64(1), Value::I64(64)]);
+    assert_matches_mir(&program, "shl_i", &[Value::I64(1), Value::I64(-1)]);
+    assert_matches_mir(&program, "shr_i", &[Value::I64(-16), Value::I64(2)]);
+    assert_matches_mir(&program, "shr_i", &[Value::I64(16), Value::I64(64)]);
+    assert_matches_mir(&program, "bits_u", &[Value::U64(0xF0F0_1234), Value::U64(0x0FF0_5678)]);
+}
+
+#[test]
+fn floats_structs_and_sums_match_mir() {
+    let program = build_program(
+        r#"
+        struct Point { x: i64, y: i64 }
+        enum Choice { Empty, Pair(Point), Flag(bool) }
+
+        fn float_ops(a: f64, b: f64) -> f64 {
+            c: f64 = (a + b) * (a - b) / b;
+            return c % 3.5;
+        }
+        fn float_eq(a: f64, b: f64) -> bool { return a == b; }
+        fn move_point(p: Point, dx: i64) -> Point {
+            q: Point = p;
+            q.x = q.x + dx;
+            return q;
+        }
+        fn eval_choice(c: Choice) -> Option<i64> {
+            return case c of
+                Choice::Empty -> None;
+                Choice::Pair(p) -> Some(p.x + p.y);
+                Choice::Flag(b) -> case b of true -> Some(1); false -> Some(0) end
+            end;
+        }
+        fn trap_if_zero(x: u64) -> u64 {
+            assert(x != 0);
+            return x;
+        }
+        "#,
+    );
+    assert_matches_mir(
+        &program,
+        "float_ops",
+        &[
+            Value::Float(FloatValue::F64(7.25f64.to_bits())),
+            Value::Float(FloatValue::F64(2.5f64.to_bits())),
+        ],
+    );
+    assert_matches_mir(
+        &program,
+        "float_eq",
+        &[
+            Value::Float(FloatValue::F64(f64::NAN.to_bits())),
+            Value::Float(FloatValue::F64(f64::NAN.to_bits())),
+        ],
+    );
+    let pt = Value::Record(vec![Value::I64(10), Value::I64(-4)]);
+    assert_matches_mir(&program, "move_point", &[pt.clone(), Value::I64(5)]);
+    assert_matches_mir(
+        &program,
+        "eval_choice",
+        &[Value::Variant { tag: 0, payload: None }],
+    );
+    assert_matches_mir(
+        &program,
+        "eval_choice",
+        &[Value::Variant { tag: 1, payload: Some(Box::new(pt)) }],
+    );
+    assert_matches_mir(
+        &program,
+        "eval_choice",
+        &[Value::Variant { tag: 2, payload: Some(Box::new(Value::Bool(true))) }],
+    );
+    assert_matches_mir(&program, "trap_if_zero", &[Value::U64(0)]);
+    let trapped = program.run_with_engine("trap_if_zero", &[Value::U64(0)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(trapped.error, Some(Error::Runtime(Fault::ExplicitTrap)));
+}
+
+#[test]
+fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
+    let program = build_program(
+        r#"
+        fn spin(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+        fn recurse(n: u64) -> u64 {
+            if n == 0 -> begin return 0; end end
+            return 1 + recurse(n - 1);
+        }
+        "#,
+    );
+
+    // 1. Strict fuel limit
+    let fuel_out = program.run_with_engine(
+        "spin",
+        &[Value::U64(100_000)],
+        Options { fuel: 50, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(fuel_out.error, Some(Error::FuelExceeded));
+    assert_eq!(fuel_out.stats.backend, "cranelift-jit");
+    assert!(!fuel_out.stats.jit_unaccounted);
+
+    // 2. Call depth limit
+    let depth_out = program.run_with_engine(
+        "recurse",
+        &[Value::U64(20)],
+        Options { max_depth: 5, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(depth_out.error, Some(Error::DepthExceeded));
+    assert_eq!(depth_out.stats.max_depth, 5);
+
+    // 3. Cancellation mid-loop
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        flag.store(true, Ordering::Release);
+    });
+    let cancel_out = program.run_with_engine(
+        "spin",
+        &[Value::U64(500_000_000)],
+        Options {
+            fuel: 50_000_000_000,
+            cancel: Some(cancel),
+            ..Options::default()
+        },
+        Engine::CraneliftJit,
+    );
+    handle.join().unwrap();
+    assert_eq!(cancel_out.error, Some(Error::Cancelled));
+
+    // 4. Deadline mid-loop
+    let deadline_out = program.run_with_engine(
+        "spin",
+        &[Value::U64(500_000_000)],
+        Options {
+            fuel: 50_000_000_000,
+            deadline: Some(Instant::now() + Duration::from_millis(10)),
+            ..Options::default()
+        },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(deadline_out.error, Some(Error::DeadlineExceeded));
+}
+
+#[test]
+fn print_calls_run_on_the_requested_jit() {
+    let program = build_program(
+        r#"
+        fn emit(x: u64) -> u64 {
+            print_u64(x);
+            return x;
+        }
+        "#,
+    );
+    let out = program.run_with_engine(
+        "emit",
+        &[Value::U64(42)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::U64(42)));
+    assert_eq!(out.output, b"42");
+    assert_eq!(out.stats.backend, "cranelift-jit");
+}
+
+#[test]
+fn narrow_integers_match_mir() {
+    let program = build_program(
+        r#"
+        fn add_i8(a: i8, b: i8) -> i8 { return a + b; }
+        fn sub_u8(a: u8, b: u8) -> u8 { return a - b; }
+        fn mul_i16(a: i16, b: i16) -> i16 { return a * b; }
+        fn div_i8(a: i8, b: i8) -> i8 { return a / b; }
+        fn rem_i8(a: i8, b: i8) -> i8 { return a % b; }
+        fn neg_i8(a: i8) -> i8 { return -a; }
+        fn bnot_u8(a: u8) -> u8 { return bnot a; }
+        fn shl_i8(a: i8, b: i8) -> i8 { return a bsl b; }
+        fn shr_i8(a: i8, b: i8) -> i8 { return a bsr b; }
+        fn shl_u16(a: u16, b: u16) -> u16 { return a bsl b; }
+        fn add_u32(a: u32, b: u32) -> u32 { return a + b; }
+        "#,
+    );
+    assert_matches_mir(&program, "add_i8", &[Value::I64(100), Value::I64(27)]);
+    assert_matches_mir(&program, "add_i8", &[Value::I64(100), Value::I64(28)]);
+    assert_matches_mir(&program, "sub_u8", &[Value::U64(5), Value::U64(5)]);
+    assert_matches_mir(&program, "sub_u8", &[Value::U64(5), Value::U64(6)]);
+    assert_matches_mir(&program, "mul_i16", &[Value::I64(200), Value::I64(160)]);
+    assert_matches_mir(&program, "mul_i16", &[Value::I64(200), Value::I64(200)]);
+    assert_matches_mir(&program, "div_i8", &[Value::I64(-128), Value::I64(-1)]);
+    assert_matches_mir(&program, "rem_i8", &[Value::I64(-128), Value::I64(-1)]);
+    assert_matches_mir(&program, "rem_i8", &[Value::I64(-17), Value::I64(5)]);
+    assert_matches_mir(&program, "neg_i8", &[Value::I64(-128)]);
+    assert_matches_mir(&program, "neg_i8", &[Value::I64(42)]);
+    assert_matches_mir(&program, "bnot_u8", &[Value::U64(0x0F)]);
+    assert_matches_mir(&program, "shl_i8", &[Value::I64(1), Value::I64(7)]);
+    assert_matches_mir(&program, "shl_i8", &[Value::I64(1), Value::I64(8)]);
+    assert_matches_mir(&program, "shr_i8", &[Value::I64(-64), Value::I64(2)]);
+    assert_matches_mir(&program, "shl_u16", &[Value::U64(0x1234), Value::U64(4)]);
+    assert_matches_mir(&program, "add_u32", &[Value::U64(u64::from(u32::MAX)), Value::U64(1)]);
+}
+
+#[test]
+fn wide_integers_match_mir() {
+    let program = build_program(
+        r#"
+        fn add_i128(a: i128, b: i128) -> i128 { return a + b; }
+        fn mul_u128(a: u128, b: u128) -> u128 { return a * b; }
+        fn div_i128(a: i128, b: i128) -> i128 { return a / b; }
+        fn neg_i128(a: i128) -> i128 { return -a; }
+        fn bits_u128(a: u128, b: u128) -> u128 { return ((a band b) bor (a bxor b)) bxor (bnot a); }
+        fn shl_u128(a: u128, b: u128) -> u128 { return a bsl b; }
+        fn lt_i128(a: i128, b: i128) -> bool { return a < b; }
+        fn eq_u128(a: u128, b: u128) -> bool { return a == b; }
+        "#,
+    );
+    let big_a: u128 = 1u128 << 80;
+    let big_b: u128 = (1u128 << 40) + 7;
+    assert_matches_mir(
+        &program,
+        "add_i128",
+        &[Value::Wide(WideValue::I128(i128::MAX - 5)), Value::Wide(WideValue::I128(3))],
+    );
+    assert_matches_mir(
+        &program,
+        "add_i128",
+        &[Value::Wide(WideValue::I128(i128::MAX)), Value::Wide(WideValue::I128(1))],
+    );
+    assert_matches_mir(
+        &program,
+        "mul_u128",
+        &[Value::Wide(WideValue::U128(big_a)), Value::Wide(WideValue::U128(big_b))],
+    );
+    assert_matches_mir(
+        &program,
+        "mul_u128",
+        &[Value::Wide(WideValue::U128(u128::MAX)), Value::Wide(WideValue::U128(2))],
+    );
+    assert_matches_mir(
+        &program,
+        "div_i128",
+        &[Value::Wide(WideValue::I128(i128::MIN)), Value::Wide(WideValue::I128(-1))],
+    );
+    assert_matches_mir(
+        &program,
+        "neg_i128",
+        &[Value::Wide(WideValue::I128(i128::MIN))],
+    );
+    assert_matches_mir(
+        &program,
+        "bits_u128",
+        &[Value::Wide(WideValue::U128(big_a)), Value::Wide(WideValue::U128(big_b))],
+    );
+    assert_matches_mir(
+        &program,
+        "shl_u128",
+        &[Value::Wide(WideValue::U128(1)), Value::Wide(WideValue::U128(127))],
+    );
+    assert_matches_mir(
+        &program,
+        "shl_u128",
+        &[Value::Wide(WideValue::U128(1)), Value::Wide(WideValue::U128(128))],
+    );
+    assert_matches_mir(
+        &program,
+        "lt_i128",
+        &[Value::Wide(WideValue::I128(-1)), Value::Wide(WideValue::I128(1))],
+    );
+    assert_matches_mir(
+        &program,
+        "eq_u128",
+        &[Value::Wide(WideValue::U128(big_a)), Value::Wide(WideValue::U128(big_a))],
+    );
+}
+
+#[test]
+fn cold_default_entry_uses_metered_machine_code_even_when_promotion_is_disabled() {
+    let program = build_program("fn inc(x:u64)->u64 { return x+1; }");
+    program.set_jit_promotion_threshold(0);
+    assert!(!program.is_jit_compiled());
+    let first = program.run("inc", &[Value::U64(5)], Options::default());
+    assert_eq!(first.reply, Some(Value::U64(6)));
+    assert_eq!(first.stats.backend, "cranelift-jit");
+    assert_eq!(first.stats.jit_frames, "native-stack");
+    assert!(first.stats.fuel_used > 0);
+    assert!(program.is_jit_compiled());
+    let invalid = program.run("inc", &[Value::Bool(true)], Options::default());
+    assert_eq!(invalid.stats.backend, "cranelift-jit");
+    assert!(matches!(invalid.error, Some(Error::InvalidValue(_))));
+    assert!(program.prepare_jit("missing").is_err());
+}
+
+#[test]
+fn tiered_hot_call_and_fuel_promotion_works() {
+    let program = build_program(
+        r#"
+        fn add_one(x: u64) -> u64 { return x + 1; }
+        fn heavy_loop(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+        "#,
+    );
+    program.set_jit_promotion_threshold(4);
+    assert!(!program.is_jit_compiled());
+
+    // Calls 1..=3 stay on Tier 0 with zero JIT compilation.
+    for i in 1..4u64 {
+        let out = program.run_tiered("add_one", &[Value::U64(i)], Options::default());
+        assert_eq!(out.error, None);
+        assert_eq!(out.reply, Some(Value::U64(i + 1)));
+        assert_eq!(out.stats.backend, "bytecode-stack");
+        assert!(!program.is_jit_compiled(), "JIT compiled prematurely on call {i}");
+    }
+
+    // Call 4 hits threshold -> compiles and promotes to Tier 1 cranelift-jit.
+    let promoted = program.run_tiered("add_one", &[Value::U64(4)], Options::default());
+    assert_eq!(promoted.error, None);
+    assert_eq!(promoted.reply, Some(Value::U64(5)));
+    assert_eq!(promoted.stats.backend, "cranelift-jit");
+    assert!(!promoted.stats.jit_unaccounted);
+    assert!(program.is_jit_compiled());
+
+    // Heavy loop promotes on call 2 via accumulated fuel even with high call threshold.
+    let program2 = build_program(
+        r#"
+        fn heavy_loop(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+        "#,
+    );
+    program2.set_jit_promotion_threshold(64);
+    let first = program2.run_tiered("heavy_loop", &[Value::U64(25_000)], Options::default());
+    assert_eq!(first.stats.backend, "bytecode-stack");
+    assert!(!program2.is_jit_compiled());
+
+    let second = program2.run_tiered("heavy_loop", &[Value::U64(25_000)], Options::default());
+    assert_eq!(second.reply, first.reply);
+    assert_eq!(second.stats.backend, "cranelift-jit");
+    assert!(program2.is_jit_compiled());
+
+    // Threshold 0 disables promotion entirely.
+    let program3 = build_program("fn inc(x: u64) -> u64 { return x + 1; }");
+    program3.set_jit_promotion_threshold(0);
+    for _ in 0..10 {
+        let out = program3.run_tiered("inc", &[Value::U64(1)], Options::default());
+        assert_eq!(out.stats.backend, "bytecode-stack");
+    }
+    assert!(!program3.is_jit_compiled());
+}
+
+#[test]
+fn binary_operations_and_bitmix_match_mir() {
+    let program = build_program(
+        r#"
+        fn mix(total: u64, value: u64) -> u64 {
+            return (total * 33 + value) % 1000000007;
+        }
+        fn bitmix_sample(n: u64, seed: u64) -> u64 {
+            h: u64 = 2166136261;
+            data: Binary = <<>>;
+            i: u64 = 0;
+            while i < n {
+                v = (i * 2654435761 + seed * 40503) % 65536;
+                binary_push(data, v bsr 8);
+                binary_push(data, v band 255);
+                h = (h bxor v) * 16777619;
+                h = h band 4294967295;
+                h = (h bsl 7) bor (h bsr 25);
+                h = h band 4294967295;
+                i += 1;
+            }
+            total: u64 = mix(len(data), h);
+            i = 0;
+            while i < len(data) {
+                total = mix(total, data[i] * 31 + (total bsr 3));
+                i += 1;
+            }
+            return total;
+        }
+        fn oob_read() -> u64 {
+            data: Binary = <<>>;
+            binary_push(data, 7);
+            return data[1];
+        }
+        fn bad_byte() -> u64 {
+            data: Binary = <<>>;
+            binary_push(data, 256);
+            return len(data);
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "bitmix_sample", &[Value::U64(256), Value::U64(37)]);
+    let oob = program.run_with_engine("oob_read", &[], Options::default(), Engine::CraneliftJit);
+    assert!(matches!(oob.error, Some(Error::InvalidValue(_))));
+    let bad = program.run_with_engine("bad_byte", &[], Options::default(), Engine::CraneliftJit);
+    assert!(matches!(bad.error, Some(Error::InvalidValue(_))));
+}
+
+#[test]
+fn midpoint_arithmetic_requires_the_range_guard_and_keeps_index_faults() {
+    let ast = celc_parser::parse(r#"
+        fn search(n:u64, bound:u64, needle:u64)->u64 {
+            values:Vec<u64>=vec_new();
+            i:u64=0;
+            while i<n { vec_push(values,i*2); i+=1; }
+            rounds:u64=0;
+            result:u64=0;
+            while rounds<n {
+                lo:u64=0;
+                hi=bound;
+                while lo<hi {
+                    mid=lo+(hi-lo)/2;
+                    if values[mid]<needle -> begin lo=mid+1; end;
+                    _ -> begin hi=mid; end end
+                }
+                result+=lo;
+                rounds+=1;
+            }
+            return result;
+        }
+        fn unguarded(lo:u64,hi:u64)->u64 { return lo+(hi-lo)/2; }
+    "#).unwrap();
+    let functions = nested::lower(&ast).unwrap();
+    let search = functions.iter().find(|f| f.name == "search").unwrap();
+    let mut predecessors = vec![0; search.blocks.len()];
+    for block in &search.blocks {
+        match block.exit {
+            Some(nested::Exit::Jump(target)) => predecessors[target.0] += 1,
+            Some(nested::Exit::Branch { yes, no, .. }) => {
+                predecessors[yes.0] += 1;
+                predecessors[no.0] += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(super::branches::checked_midpoint_ops(search, &predecessors).len(), 3);
+
+    let program = Program::new(functions).unwrap();
+    for (n, bound, needle) in [(0, 0, 0), (1, 1, 1), (8, 8, 7), (128, 99, 200)] {
+        let args = [Value::U64(n), Value::U64(bound), Value::U64(needle)];
+        assert_matches_mir(&program, "search", &args);
+    }
+    let args = [Value::U64(2), Value::U64(8), Value::U64(1)];
+    let invalid = program.run_with_engine("search", &args, Options::default(), Engine::CraneliftJit);
+    assert!(matches!(invalid.error, Some(Error::InvalidValue(_))));
+    assert_matches_mir(&program, "unguarded", &[Value::U64(1), Value::U64(0)]);
+}
+
+#[test]
+fn sequence_views_and_paired_appends_preserve_snapshots_and_first_fault() {
+    let program = build_program(r#"
+        fn grow(n:u64)->u64 {
+            a:Vec<u64>=vec_new(); vec_push(a,3);
+            old=clone(a); bound=len(a); i:u64=0;
+            while i<n { vec_push(a,i); i+=1; }
+            return a[bound]+old[0]+a[n];
+        }
+        fn bytes(a:u64,b:u64)->Binary {
+            data:Binary=<<>>; binary_push(data,a); binary_push(data,b); return data;
+        }
+        fn snapshot()->u64 {
+            data:Binary=<<>>; binary_push(data,1); old=clone(data);
+            binary_push(data,2); binary_push(data,3); return len(old)*10+data[2];
+        }
+        fn fault_order(a:u64,z:u64)->u64 {
+            data:Binary=<<>>; binary_push(data,a); x=1/z; binary_push(data,x); return len(data);
+        }
+        fn words(n:u64)->String {
+            text:String=""; i:u64=0;
+            while i<n {
+                text=str_concat(text,"中"); text=str_concat(text,"");
+                text=str_concat(text,"abcdefgh"); text=str_concat(text,"é"); i+=1;
+            }
+            copy=clone(text); text=str_concat(text,"!");
+            return str_concat(text,copy);
+        }
+        fn stale_bound(i:u64)->u64 {
+            a:Vec<u64>=vec_new(); vec_push(a,7); n=len(a);
+            a=vec_new();
+            if i<n -> begin return a[i]; end end
+            return 1;
+        }
+        fn other_buffer(i:u64)->u64 {
+            a:Binary=<<>>; b:Binary=<<>>; binary_push(a,1);
+            if i<len(a) -> begin return b[i]; end end
+            return 1;
+        }
+    "#);
+    assert_matches_mir(&program, "grow", &[Value::U64(300)]);
+    assert_matches_mir(&program, "bytes", &[Value::U64(0),Value::U64(255)]);
+    assert_matches_mir(&program, "snapshot", &[]);
+    assert_matches_mir(&program, "words", &[Value::U64(20)]);
+    for name in ["stale_bound","other_buffer"] {
+        let run=program.run_with_engine(name,&[Value::U64(0)],Options::default(),Engine::CraneliftJit);
+        assert!(matches!(run.error,Some(Error::InvalidValue(_))),"{name}: {:?}",run.error);
+    }
+    for (name,a,b) in [("bytes",256,1),("bytes",1,256),("fault_order",256,0)] {
+        let run=program.run_with_engine(name,&[Value::U64(a),Value::U64(b)],Options::default(),Engine::CraneliftJit);
+        assert!(matches!(run.error,Some(Error::InvalidValue(_))),"{name}: {:?}",run.error);
+    }
+}
+
+#[test]
+fn vec_scalar_and_struct_operations_match_mir() {
+    let program = build_program(
+        r#"
+        struct Row { x: u64, y: u64, enabled: bool }
+        fn sort_and_update(n: u64, seed: u64) -> u64 {
+            v: Vec<u64> = vec_new();
+            i: u64 = 0;
+            while i < n {
+                val = (i * 73 + seed) % 97;
+                pos = len(v);
+                while pos > 0 andalso v[pos - 1] > val { pos -= 1; }
+                vec_insert(v, pos, val);
+                i += 1;
+            }
+            v[0] = v[0] + 10;
+            total: u64 = 0;
+            for x in v { total = total * 33 + x; }
+            return total;
+        }
+        fn vec_of_records(n: u64) -> u64 {
+            rows: Vec<Row> = vec_new();
+            i: u64 = 0;
+            while i < n {
+                vec_push(rows, Row { x: i * 3, y: i + 1, enabled: i % 2 == 0 });
+                i += 1;
+            }
+            total: u64 = 0;
+            for r in rows {
+                if r.enabled -> begin total += r.x + r.y; end; _ -> begin total += r.y; end end
+            }
+            return total;
+        }
+        fn vec_oob() -> u64 {
+            v: Vec<u64> = vec_new();
+            vec_push(v, 1);
+            return v[2];
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "sort_and_update", &[Value::U64(32), Value::U64(11)]);
+    assert_matches_mir(&program, "vec_of_records", &[Value::U64(50)]);
+    let oob = program.run_with_engine("vec_oob", &[], Options::default(), Engine::CraneliftJit);
+    assert!(matches!(oob.error, Some(Error::InvalidValue(_))));
+}
+
+#[test]
+fn atom_array_slice_and_full_vec_methods_match_mir() {
+    let program = build_program(
+        r#"
+        fn check_atom(a: atom) -> u64 {
+            if a == 'ok' -> begin return 1; end;
+               a != 'err' -> begin return 2; end;
+               _ -> begin return 3; end end
+        }
+        fn vec_methods_demo() -> u64 {
+            arr: [u64; 4] = [10, 20, 30, 40];
+            v: Vec<u64> = vec_from(arr);
+            vec_reserve(v, 8);
+            vec_swap(v, 0, 3);
+            vec_reverse(v);
+            removed = vec_remove(v, 1);
+            last = case vec_pop(v) of Some(x) -> x; None -> 0 end;
+            arr2: [u64; 2] = [100, 200];
+            extra: Vec<u64> = vec_from(arr2);
+            vec_extend(v, extra);
+            vec_truncate(v, 3);
+            sub = v[1..3];
+            total: u64 = removed + last + len(sub) + sub[0] + sub[1];
+            vec_clear(v);
+            return total + len(v);
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "check_atom", &[Value::Atom("ok".into())]);
+    assert_matches_mir(&program, "check_atom", &[Value::Atom("err".into())]);
+    assert_matches_mir(&program, "check_atom", &[Value::Atom("other".into())]);
+    assert_matches_mir(&program, "vec_methods_demo", &[]);
+}
+
+#[test]
+fn map_scalar_and_struct_operations_match_mir() {
+    let program = build_program(
+        r#"
+        struct Pair { a: u64, b: u64 }
+        fn map_demo(n: u64, seed: u64) -> u64 {
+            m: Map<u64, u64> = #{};
+            i: u64 = 0;
+            while i < n {
+                map_put(m, i, i * 3 + seed);
+                i += 1;
+            }
+            removed = case map_remove(m, 2) of Some(v) -> v; None -> 0 end;
+            got = case map_get(m, 3) of Some(v) -> v; None -> 0 end;
+            miss = case map_get(m, 2) of Some(v) -> v; None -> 99 end;
+            return len(m) + removed + got + miss;
+        }
+        fn map_struct_demo() -> u64 {
+            m: Map<atom, Pair> = #{};
+            map_put(m, 'k1', Pair { a: 10, b: 20 });
+            return case map_get(m, 'k1') of
+                Some(p) -> p.a + p.b;
+                None -> 0
+            end;
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "map_demo", &[Value::U64(16), Value::U64(7)]);
+    assert_matches_mir(&program, "map_struct_demo", &[]);
+}
+
+#[test]
+fn string_operations_match_mir() {
+    let program = build_program(
+        r#"
+        fn text_demo(n: u64) -> u64 {
+            text: String = "";
+            i: u64 = 0;
+            while i < n {
+                if i % 3 == 0 -> begin text = str_concat(text, "xyz:tag!"); end;
+                   _ -> begin text = str_concat(text, "abc|def,"); end end
+                i += 1;
+            }
+            at: u64 = case str_find(text, "tag!") of Some(idx) -> idx + 1; None -> 0 end;
+            has: bool = str_contains(text, "xyz");
+            sw: bool = str_starts_with(text, "xyz");
+            ew: bool = str_ends_with(text, ",");
+            sub: String = str_slice(text, 0, 7);
+            str_replace_range(sub, 3, 4, "-");
+            str_truncate(sub, 5);
+            bonus: u64 = if has andalso sw -> 10; _ -> 0 end;
+            bonus2: u64 = if ew andalso sub == "xyz-t" andalso sub != "nope" -> 5; _ -> 0 end;
+            return len(text) + at + bonus + bonus2;
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "text_demo", &[Value::U64(8)]);
+}
+
+#[test]
+fn print_builtins_and_entry_collection_codecs_match_mir() {
+    let program = build_program(
+        r#"
+        fn greet(name: String) -> String {
+            print("hi:");
+            print(name);
+            return str_concat("hello ", name);
+        }
+        fn double_vec(v: Vec<u64>) -> Vec<u64> {
+            out: Vec<u64> = vec_new();
+            for x in v { vec_push(out, x * 2); }
+            return out;
+        }
+        fn print_and_trap(x: u64) -> u64 {
+            print_u64(x);
+            assert(false);
+            return x;
+        }
+        "#,
+    );
+    assert!(program.supports_cranelift_jit("greet"));
+    let mir = program.run_with_engine("greet", &[Value::Text("cel".into())], Options::default(), Engine::Mir);
+    let jit = program.run_with_engine("greet", &[Value::Text("cel".into())], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    assert_eq!(jit.reply, mir.reply);
+    assert_eq!(jit.output, mir.output);
+    assert_eq!(jit.output, b"hi:cel");
+
+    let v_arg = Value::Vector {
+        elements: vec![Value::U64(3), Value::U64(5), Value::U64(7)].into(),
+        capacity: 3,
+    };
+    assert_matches_mir(&program, "double_vec", &[v_arg]);
+
+    // Output before fault is preserved.
+    let trapped = program.run_with_engine(
+        "print_and_trap",
+        &[Value::U64(99)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(trapped.error, Some(Error::Runtime(Fault::ExplicitTrap)));
+    assert_eq!(trapped.output, b"99");
+
+    // max_output_bytes limit enforced.
+    let over = program.run_with_engine(
+        "greet",
+        &[Value::Text("cel".into())],
+        Options { max_output_bytes: 4, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(over.error, Some(Error::OutputExceeded));
+    assert_eq!(over.output, b"hi:");
+}
+
+#[test]
+fn heap_and_owned_recursion_cross_host_entries_without_exposing_arena_ids() {
+    let program = build_program(
+        r#"
+        struct Node { value: u64, next: Heap<Chain> }
+        enum Chain { End, Link(Node) }
+        fn chain_build(n: u64) -> Result<Chain, String> {
+            if n == 0 -> begin return Ok(Chain::End); end end
+            tail: Chain = chain_build(n - 1)?;
+            saved: Heap<Chain> = heap_new(tail)?;
+            return Ok(Chain::Link(Node { value: n * 3, next: saved }));
+        }
+        fn chain_sum(c: Chain) -> Result<u64, String> {
+            case c of
+                Chain::End -> Ok(0);
+                Chain::Link(node) -> begin
+                    tail: Chain = heap_unbox(node.next)?;
+                    rest: u64 = chain_sum(tail)?;
+                    return Ok(node.value + rest);
+                end
+            end
+        }
+        fn run_heap(n: u64) -> u64 {
+            c = case chain_build(n) of Ok(v) -> v; Err(_) -> Chain::End end;
+            return case chain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
+        }
+
+        struct ONode { value: u64, next: Owned<OChain> }
+        enum OChain { End, Link(ONode) }
+        fn ochain_build(n: u64) -> Result<OChain, String> {
+            if n == 0 -> begin return Ok(OChain::End); end end
+            tail: OChain = ochain_build(n - 1)?;
+            saved: Owned<OChain> = own_new(tail)?;
+            return Ok(OChain::Link(ONode { value: n * 5, next: saved }));
+        }
+        fn ochain_sum(c: OChain) -> Result<u64, String> {
+            case c of
+                OChain::End -> Ok(0);
+                OChain::Link(node) -> begin
+                    tail: OChain = own_unbox(node.next)?;
+                    rest: u64 = ochain_sum(tail)?;
+                    return Ok(node.value + rest);
+                end
+            end
+        }
+        fn run_owned(n: u64) -> u64 {
+            c = case ochain_build(n) of Ok(v) -> v; Err(_) -> OChain::End end;
+            return case ochain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "run_heap", &[Value::U64(32)]);
+    assert_matches_mir(&program, "run_owned", &[Value::U64(32)]);
+    for (build, sum, factor) in [("chain_build", "chain_sum", 3), ("ochain_build", "ochain_sum", 5)] {
+        for producer in [Engine::Mir, Engine::CraneliftJit] {
+            let built = program.run_with_engine(build, &[Value::U64(32)], Options::default(), producer);
+            if producer == Engine::CraneliftJit { assert_eq!(built.stats.backend, "cranelift-jit"); }
+            let Some(Value::Ok(chain)) = built.reply else { panic!("{built:?}"); };
+            for consumer in [Engine::CraneliftJit, Engine::Mir] {
+                let out = program.run_with_engine(sum, std::slice::from_ref(&chain), Options::default(), consumer);
+                assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::U64(528 * factor)))), "{out:?}");
+                if consumer == Engine::CraneliftJit { assert_eq!(out.stats.backend, "cranelift-jit"); }
+            }
+        }
+    }
+}
+
+#[test]
+fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
+    use celc_mir::{heap_codec, sum_layout::ValueShape};
+
+    let program = build_program(r#"
+        fn boxed(data: Binary) -> Result<Heap<Binary>, String> { return heap_new(data); }
+        fn size(boxed: Heap<Binary>) -> Result<u64, String> {
+            data: Binary = heap_unbox(boxed)?;
+            return Ok(len(data));
+        }
+        fn mixed(data: u64) -> Result<Heap<Owned<u64>>, String> {
+            inner: Owned<u64> = own_new(data)?;
+            return heap_new(inner);
+        }
+        fn from_mixed(boxed: Heap<Owned<u64>>) -> Result<u64, String> {
+            inner: Owned<u64> = heap_unbox(boxed)?;
+            return own_unbox(inner);
+        }
+        fn keep(node: Owned<u64>) -> Owned<u64> { return node; }
+    "#);
+    let jit = |entry, args: &[Value], options| {
+        let out = program.run_with_engine(entry, args, options, Engine::CraneliftJit);
+        assert_eq!(out.stats.backend, "cranelift-jit");
+        out
+    };
+    let data = Value::Bytes(vec![42; 8192].into());
+    let name = heap_codec::name(&ValueShape::Binary, false).unwrap();
+    let Value::Ok(wire) = heap_codec::execute(&name, &[&data]).unwrap() else { panic!() };
+    let portable = Value::Record(vec![*wire]);
+    let native = jit("boxed", &[data], Options::default());
+    let Some(Value::Ok(resident)) = native.reply else { panic!("{native:?}") };
+    for arg in [portable, *resident] {
+        let args = &[arg];
+        let ok = jit("size", args, Options::default());
+        assert_eq!(ok.reply, Some(Value::Ok(Box::new(Value::U64(8192)))));
+        let low_memory = Options { max_memory_bytes: 4096, ..Options::default() };
+        assert_eq!(jit("size", args, low_memory).error, Some(Error::MemoryExceeded));
+        let low_fuel = Options { fuel: 128, ..Options::default() };
+        assert_eq!(jit("size", args, low_fuel).error, Some(Error::FuelExceeded));
+    }
+    let malformed = Value::Record(vec![Value::Bytes(vec![1, 2].into())]);
+    assert_matches_mir(&program, "size", &[malformed]);
+    for invalid in [vec![], vec![Value::Bool(false)]] {
+        let expected = program.run_with_engine("size", &invalid, Options::default(), Engine::Mir);
+        assert!(matches!(expected.error, Some(Error::InvalidValue(_))));
+        assert_eq!(jit("size", &invalid, Options::default()).error, expected.error);
+    }
+    let mixed = jit("mixed", &[Value::U64(42)], Options::default());
+    let Some(Value::Ok(node)) = mixed.reply else { panic!("{mixed:?}") };
+    assert_matches_mir(&program, "from_mixed", &[*node]);
+    let make = heap_codec::owned_name(&ValueShape::U64, false).unwrap();
+    let read = heap_codec::owned_name(&ValueShape::U64, true).unwrap();
+    let Value::Ok(field) = heap_codec::execute(&make, &[&Value::U64(73)]).unwrap() else { panic!() };
+    let Value::Owned(owner) = *field else { panic!() };
+    let legacy = Value::Record(vec![Value::U64(owner.raw())]);
+    let kept = jit("keep", &[legacy], Options::default());
+    drop(owner);
+    let Some(Value::Record(fields)) = kept.reply else { panic!("{kept:?}") };
+    assert!(matches!(fields.as_slice(), [Value::Owned(_)]));
+    assert_eq!(heap_codec::execute(&read, &[&fields[0]]).unwrap(), Value::Ok(Box::new(Value::U64(73))));
+}
+
+#[test]
+fn owned_async_first_quantum_resumes_without_replay_and_preserves_fault_output() {
+    use cel_code_lifetime::CodeImage;
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+
+    let ast = celc_parser::parse(
+        r#"
+        async fn compute(n: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += i;
+                i += 1;
+            }
+            if n == 0 -> begin
+                print("zero");
+                assert(false);
+            end end
+            return acc;
+        }
+        "#,
+    )
+    .expect("parse async");
+    let program = Arc::new(
+        celc_async_mir::owned::lower_program(&ast, "compute").expect("lower owned async"),
+    );
+    let executable = Executable::prepare(program).expect("prepare executable");
+    let image = Arc::new(CodeImage::new(1, [7; 32], 1, ()));
+
+    let mut first = Frame::with_executable(
+        Arc::clone(&image), Arc::clone(&executable),
+        &[Value::U64(10)], AsyncOptions::default(),
+    ).expect("frame");
+    assert_eq!(first.poll(0), Poll::Yielded);
+    assert_eq!(first.poll(1), Poll::Yielded);
+    assert_eq!(first.statistics().backend, "cranelift-jit");
+    assert!(executable.is_jit_compiled("compute"));
+    let mut yields = 1;
+    while yields < 1000 {
+        match first.poll(1) {
+            Poll::Yielded => yields += 1,
+            Poll::Complete(value) => { assert_eq!(value, Some(Value::U64(45))); break; }
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+    assert!((10..1000).contains(&yields));
+    assert_eq!(first.statistics().steps, yields+1);
+
+    // Fault on JIT path preserves pre-fault output and fails cleanly.
+    let mut failing = Frame::with_executable(
+        Arc::clone(&image),
+        Arc::clone(&executable),
+        &[Value::U64(0)],
+        AsyncOptions::default(),
+    )
+    .expect("frame");
+    assert!(matches!(
+        failing.poll(4096),
+        Poll::Failed(crate::owned_async::Error::Machine(Fault::ExplicitTrap))
+    ));
+    assert_eq!(failing.output(), b"zero");
+}
+
+#[test]
+#[ignore]
+fn bench_owned_async_compiled_quantum_throughput() {
+    use cel_code_lifetime::CodeImage;
+    use crate::owned_async::{Executable, Frame, Options as AsyncOptions, Poll};
+
+    let ast = celc_parser::parse(
+        r#"
+        async fn handler(n: u64, seed: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = seed;
+            while i < n {
+                acc = (acc * 33 + (i % 19)) % 1000000007;
+                i += 1;
+            }
+            return acc;
+        }
+        "#,
+    )
+    .expect("parse");
+    let program = Arc::new(celc_async_mir::owned::lower_program(&ast, "handler").expect("lower"));
+    let image = Arc::new(CodeImage::new(1, [9; 32], 1, ()));
+    let calls = 2000u64;
+    let n = 512u64;
+
+    let run_bench = |quantum: u32| -> (f64, f64, u64) {
+        let exe = Executable::prepare(Arc::clone(&program)).expect("prepare");
+
+        // Warmup 100 calls
+        for i in 0..100u64 {
+            let mut f = Frame::with_executable(
+                Arc::clone(&image),
+                Arc::clone(&exe),
+                &[Value::U64(n), Value::U64(i)],
+                AsyncOptions::default(),
+            )
+            .unwrap();
+            while matches!(f.poll(quantum), Poll::Yielded) {}
+        }
+        let mut digest = 0u64;
+        let start = Instant::now();
+        for i in 0..calls {
+            let mut f = Frame::with_executable(
+                Arc::clone(&image),
+                Arc::clone(&exe),
+                &[Value::U64(n), Value::U64(i % 23)],
+                AsyncOptions::default(),
+            )
+            .unwrap();
+            let v = loop { match f.poll(quantum) {
+                Poll::Yielded => continue,
+                Poll::Complete(Some(Value::U64(v))) => break v,
+                other => panic!("unexpected result {other:?}"),
+            }};
+            digest = (digest * 33 + v) % 1_000_000_007;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        (calls as f64 / secs, (secs * 1e6) / calls as f64, digest)
+    };
+
+    let (t0_rps, t0_us, t0_d) = run_bench(16);
+    let (t1_rps, t1_us, t1_d) = run_bench(16384);
+    assert_eq!(t0_d, t1_d);
+    let reference = (0..calls).fold(0, |digest, call| {
+        let value = (0..n).fold(call % 23, |acc, i| (acc * 33 + i % 19) % 1_000_000_007);
+        (digest * 33 + value) % 1_000_000_007
+    });
+    assert_eq!(t0_d, reference);
+    println!(
+        "owned_async handler(n={n}, calls={calls}, digest={reference}): quantum=16: {t0_rps:.0} req/s ({t0_us:.2} us/req) vs quantum=16384: {t1_rps:.0} req/s ({t1_us:.2} us/req) -> {:.2}x",
+        t1_rps / t0_rps
+    );
+}
+
+#[test]
+fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
+    let program = build_program(
+        r#"
+        module demo.
+        export [calc/1, greet/1, strict_checks/1, or_and_at_patterns/3].
+
+        struct Pair { x: i64, y: i64 }
+
+        calc(n: i64): i64 ->
+            arr: [i64; 4] = [7; 4],
+            sum = 0,
+            for i in 0..n begin
+                if i == 2 -> continue; end
+                sum += i;
+            end,
+            inc = 0,
+            for j in 1..=3 begin
+                inc += j;
+            end,
+            x = arr[0] + sum,
+            y = inc,
+            p = Pair { x, y },
+            v: Vec<i64> = vec:new(),
+            vec:push(v, p.x),
+            vec:push(v, p.y),
+            picked = ?CASE(p.x > 0, v[0] + v[1], 0),
+            opt: Option<i64> = Some(5),
+            bonus = ?CASE(opt, Some(val), val, _, 0),
+            ok = ?IF(n > 0, picked > 0),
+            ?CASE(ok, picked + bonus, 0).
+
+        greet(name: String): String ->
+            "hi ${name}!".
+
+        strict_checks(n: i64): bool ->
+            same = n =:= 42,
+            diff_type_eq = n =:= "42",
+            diff_type_ne = n =/= "42",
+            same andalso (not diff_type_eq) andalso diff_type_ne.
+
+        or_and_at_patterns(tag: atom, x: i64, y: i64): i64 ->
+            code = case tag of
+                'init' | 'pending' | 'timeout' -> 10;
+                'ok' -> 1;
+                _ -> 0
+            end,
+            whole = case Pair { x, y } of
+                p @ Pair { x: px, .. } when px > 0 -> p.x + p.y;
+                _ -> 0
+            end,
+            code + whole.
+        "#,
+    );
+    assert_matches_mir(&program, "calc", &[Value::I64(5)]);
+    assert_matches_mir(&program, "greet", &[Value::Text("cel".into())]);
+    assert_matches_mir(&program, "strict_checks", &[Value::I64(42)]);
+    assert_matches_mir(&program, "strict_checks", &[Value::I64(7)]);
+    assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("pending".into()), Value::I64(20), Value::I64(12)]);
+    assert_matches_mir(&program, "or_and_at_patterns", &[Value::Atom("ok".into()), Value::I64(-1), Value::I64(5)]);
+}
+
+#[test]
+fn containers_holding_term_hit_cranelift_jit_and_match_mir() {
+    let program = build_program(
+        r#"
+        enum Term {
+            Nil,
+            Bool(bool),
+            Int(i64),
+            Str(String),
+            List(Vec<Heap<Term>>),
+            Map(Map<atom, Heap<Term>>)
+        }
+        struct Boxed { label: String, item: Term }
+
+        exercise_term(n: i64): Result<i64, String> ->
+            // Tuple holding Term
+            pair: {String, Term} = {"ok", Term::Int(n)},
+            {_, first_term} = pair,
+            // Struct holding Term
+            b = Boxed { label: "cfg", item: Term::Int(n + 1) },
+            // Vec<Heap<Term>> (List)
+            xs: Vec<Heap<Term>> = vec:new(),
+            h1: Heap<Term> = heap_new(first_term)?,
+            h2: Heap<Term> = heap_new(b.item)?,
+            vec:push(xs, h1),
+            vec:push(xs, h2),
+            // Map<atom, Heap<Term>>
+            m: Map<atom, Heap<Term>> = map:new(),
+            hl: Heap<Term> = heap_new(Term::List(xs))?,
+            map:put(m, 'list', hl),
+            got: Term = case map:get(m, 'list') of
+                Some(h) -> heap_unbox(clone(h))?;
+                None -> Term::Nil
+            end,
+            case got of
+                Term::List(elems) ->
+                    t0: Term = heap_unbox(clone(elems[0]))?,
+                    t1: Term = heap_unbox(clone(elems[1]))?,
+                    v0 = case t0 of Term::Int(x) -> x; _ -> 0 end,
+                    v1 = case t1 of Term::Int(x) -> x; _ -> 0 end,
+                    Ok(v0 + v1);
+                _ -> Err("bad")
+            end.
+        "#,
+    );
+    let r0 = program.run_with_engine("exercise_term", &[Value::I64(20)], Options::default(), Engine::Mir);
+    let r1 = program.run_with_engine("exercise_term", &[Value::I64(20)], Options::default(), Engine::CraneliftJit);
+    assert!(r0.error.is_none(), "mir err: {:?}", r0.error);
+    assert!(r1.error.is_none(), "jit err: {:?}", r1.error);
+    assert_eq!(r0.reply, r1.reply);
+    assert_eq!(r1.stats.backend, "cranelift-jit");
+}
+
+#[test]
+fn composite_and_nested_clone_isolation_matches_mir() {
+    let program = build_program(
+        r#"
+        struct Queue { inbox: Vec<u64>, outbox: Vec<u64> }
+        enum Term {
+            Nil,
+            Int(i64),
+            Map(Map<atom, Heap<Term>>)
+        }
+
+        queue_clone_isolation(): {u64, u64} ->
+            inb: Vec<u64> = vec_new(),
+            vec_push(inb, 10),
+            outb: Vec<u64> = vec_new(),
+            q1 = Queue { inbox: inb, outbox: outb },
+            q2 = clone(q1),
+            in2 = q2.inbox,
+            vec_push(in2, 20),
+            q2_updated = Queue { inbox: in2, outbox: q2.outbox },
+            {len(q1.inbox), len(q2_updated.inbox)}.
+
+        term_map_clone_isolation(): Result<{i64, i64}, String> ->
+            m: Map<atom, Heap<Term>> = map_new(),
+            v9: Heap<Term> = heap_new(Term::Int(9))?,
+            map_put(m, 'k', v9),
+            t1 = Term::Map(m),
+            t2 = clone(t1),
+            t2_updated = case t2 of
+                Term::Map(m2) ->
+                    v4: Heap<Term> = heap_new(Term::Int(4))?,
+                    map_put(m2, 'k', v4),
+                    Term::Map(m2);
+                _ -> Term::Nil
+            end,
+            orig = case t1 of
+                Term::Map(m1) ->
+                    case map_get(m1, 'k') of
+                        Some(h) ->
+                            unpacked: Term = heap_unbox(clone(h))?,
+                            case unpacked of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            copy = case t2_updated of
+                Term::Map(m2) ->
+                    case map_get(m2, 'k') of
+                        Some(h) ->
+                            unpacked: Term = heap_unbox(clone(h))?,
+                            case unpacked of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            Ok({orig, copy}).
+
+        nested_vec_clone_isolation(): {u64, u64} ->
+            inner: Vec<u64> = vec_new(),
+            vec_push(inner, 1),
+            outer1: Vec<Vec<u64>> = vec_new(),
+            vec_push(outer1, inner),
+            outer2 = clone(outer1),
+            sub = outer2[0],
+            vec_push(sub, 2),
+            outer2[0] = sub,
+            {len(outer1[0]), len(outer2[0])}.
+
+        heap_unpack_isolation(): Result<{i64, i64}, String> ->
+            m: Map<atom, Heap<Term>> = map_new(),
+            v9: Heap<Term> = heap_new(Term::Int(9))?,
+            map_put(m, 'k', v9),
+            boxed: Heap<Term> = heap_new(Term::Map(m))?,
+            u1: Term = heap_unbox(clone(boxed))?,
+            mutated = case u1 of
+                Term::Map(m1) ->
+                    v4: Heap<Term> = heap_new(Term::Int(4))?,
+                    map_put(m1, 'k', v4),
+                    Term::Map(m1);
+                _ -> Term::Nil
+            end,
+            u2: Term = heap_unbox(boxed)?,
+            first = case mutated of
+                Term::Map(mm) ->
+                    case map_get(mm, 'k') of
+                        Some(h) ->
+                            t: Term = heap_unbox(clone(h))?,
+                            case t of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            second = case u2 of
+                Term::Map(mm) ->
+                    case map_get(mm, 'k') of
+                        Some(h) ->
+                            t: Term = heap_unbox(clone(h))?,
+                            case t of Term::Int(x) -> x; _ -> -1 end;
+                        None -> -2
+                    end;
+                _ -> -3
+            end,
+            Ok({first, second}).
+        "#,
+    );
+    assert_matches_mir(&program, "queue_clone_isolation", &[]);
+    assert_matches_mir(&program, "term_map_clone_isolation", &[]);
+    assert_matches_mir(&program, "nested_vec_clone_isolation", &[]);
+    assert_matches_mir(&program, "heap_unpack_isolation", &[]);
+}
+
+#[test]
+fn extending_and_slicing_vectors_copy_nested_values() {
+    let program = build_program(r#"
+        snapshots(): {u64, u64, u64} ->
+            item: Vec<u64> = vec_new(),
+            vec_push(item, 1),
+            original: Vec<Vec<u64>> = vec_new(),
+            vec_push(original, item),
+            extended: Vec<Vec<u64>> = vec_new(),
+            vec_extend(extended, original),
+            sliced = original[0..1],
+            from_extend = vec_remove(extended, 0),
+            vec_push(from_extend, 2),
+            from_slice = vec_remove(sliced, 0),
+            vec_push(from_slice, 3),
+            {len(original[0]), len(from_extend), len(from_slice)}.
+    "#);
+    assert_matches_mir(&program, "snapshots", &[]);
+}
+
+#[test]
+fn nested_map_entry_arguments_round_trip() {
+    let program = build_program(r#"
+        echo(m: Map<u64, Map<u64, u64>>): Map<u64, Map<u64, u64>> -> m.
+        echo_pair(m: Map<u64, {u64, Map<u64,u64>}>): Map<u64, {u64, Map<u64,u64>}> -> m.
+    "#);
+    let inner = Value::Map(vec![(Value::U64(7), Value::U64(42))].into());
+    for (name, value) in [("echo", inner.clone()), ("echo_pair", Value::Record(vec![Value::U64(9), inner]))] {
+        let outer = Value::Map(vec![(Value::U64(3), value.clone()), (Value::U64(5), value)].into());
+        assert_matches_mir(&program, name, &[outer]);
+    }
+}
+
+#[test]
+fn string_map_keys_use_content_across_arguments_updates_and_clones() {
+    let program = build_program(r#"
+        edit(m: Map<String,{u64,u64}>, suffix: String): Map<String,{u64,u64}> ->
+            copied = clone(m),
+            dynamic = str_concat("po", suffix),
+            old = map_get(copied, dynamic) ?? {0,0},
+            {a,b} = old,
+            map_put(copied, "port", {a + 1,b + 1}),
+            _ = map_remove(copied, dynamic),
+            map_put(copied, dynamic, {a,b}),
+            copied.
+        lookup(): u64 ->
+            m: Map<String,u64> = #{"ab" => 42},
+            map_get(m,str_concat("a","b")) ?? 0.
+    "#);
+    let pair = Value::Record(vec![Value::U64(1), Value::U64(2)]);
+    let map = Value::Map(vec![(Value::Text("port".into()), pair.clone()), (Value::Text("other".into()), pair)].into());
+    assert_matches_mir(&program, "edit", &[map, Value::Text("rt".into())]);
+    assert_matches_mir(&program, "lookup", &[]);
+}
+
+#[test]
+fn interned_keys_survive_table_growth_and_round_trip_in_both_map_layouts() {
+    let p = build_program(r#"
+        echo(note:String, a:Map<String,String>, b:Map<String,{u64,String}>):
+            {String,Map<String,String>,Map<String,{u64,String}>} -> {note,a,b}.
+    "#);
+    let mut scalar = Vec::new();
+    let mut wide = Vec::new();
+    for i in 0..256u64 {
+        let key = Value::Text(format!("shared-key-{i}"));
+        let value = Value::Text(format!("ordinary-value-{i}"));
+        scalar.push((key.clone(), value.clone()));
+        wide.push((key, Value::Record(vec![Value::U64(i), value])));
+    }
+    wide.reverse();
+    let args = [Value::Text("ordinary text handle zero".into()), Value::Map(scalar.into()), Value::Map(wide.into())];
+    let out = p.run_with_engine("echo", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::Record(args.to_vec())));
+}
+
+#[test]
+fn inserting_a_string_key_obeys_the_jit_memory_budget() {
+    let p = build_program(r#"
+        count(key:String): u64 -> m:Map<String,u64>=map_new(), map_put(m,key,1), len(m).
+    "#);
+    let args = [Value::Text("k".repeat(4096))];
+    let run = |options| p.run_with_engine("count", &args, options, Engine::CraneliftJit);
+    let measured = run(Options::default());
+    assert_eq!(measured.reply, Some(Value::U64(1)));
+    let limit = measured.stats.peak_memory_bytes;
+    let at_limit = run(Options { max_memory_bytes: limit, ..Options::default() });
+    assert_eq!(at_limit.stats.backend, "cranelift-jit");
+    assert_eq!(at_limit.reply, Some(Value::U64(1)));
+    // A smaller budget trades spare table capacity for an exact reservation.
+    let tight = run(Options { max_memory_bytes: limit - 1, ..Options::default() });
+    assert_eq!(tight.reply, Some(Value::U64(1)));
+    assert!(tight.stats.peak_memory_bytes < limit);
+    let minimum = tight.stats.peak_memory_bytes;
+    assert_eq!(run(Options { max_memory_bytes: minimum, ..Options::default() }).reply, tight.reply);
+    let below = run(Options { max_memory_bytes: minimum - 1, ..Options::default() });
+    assert_eq!(below.stats.backend, "cranelift-jit");
+    assert_eq!(below.error, Some(Error::MemoryExceeded));
+}
+
+#[test]
+fn enum_clone_handles_low_high_managed_and_absent_tags() {
+    let variants = (0..64).map(|i| if i == 33 { format!("V{i}(String)") }
+        else { format!("V{i}(u64)") }).collect::<Vec<_>>().join(",");
+    let p = build_program(&format!("enum Item {{ {variants} }}
+        fn copy(x:Item)->Item {{ return clone(x); }}
+        fn read(m:Map<u64,Item>,k:u64)->Option<Item> {{ return map_get(m,k); }}"));
+    for tag in [0, 1, 33, 63] {
+        let payload = if tag == 33 { Value::Text("active".into()) } else { Value::U64(7) };
+        let item = Value::Variant { tag, payload: Some(Box::new(payload)) };
+        assert_matches_mir(&p, "copy", std::slice::from_ref(&item));
+        let map = Value::Map(vec![(Value::U64(1), item)].into());
+        for key in [0,1] {
+            assert_matches_mir(&p, "read", &[map.clone(), Value::U64(key)]);
+        }
+    }
+}
+
+#[test]
+fn cached_string_key_tracks_moved_concats_and_later_insertions() {
+    let p = build_program(r#"
+        update(key: String): {u64,u64,u64,u64} ->
+            m: Map<String,u64> = #{"a" => 11, "ab" => 22},
+            first = map_get(m,key) ?? 0,
+            key = str_concat(key, "b"),
+            second = map_get(m,key) ?? 0,
+            key = str_concat(key, "c"),
+            missing = map_get(m,key) ?? 0,
+            map_put(m,"abc",33),
+            {first,second,missing,map_get(m,key) ?? 0}.
+    "#);
+    let args = [Value::Text("a".into())];
+    assert_matches_mir(&p, "update", &args);
+    let result = p.run_with_engine("update", &args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(result.reply, Some(Value::Record([11,22,0,33].map(Value::U64).into())));
+}
+
+#[test]
+fn map_insertion_order_preserved_across_jit_boundary() {
+    let program = build_program(
+        r#"
+        struct Pair { a: u64, b: u64 }
+
+        scalar_map_order(): Map<u64, u64> ->
+            m: Map<u64, u64> = map:new(),
+            map:put(m, 8, 80),
+            map:put(m, 5, 50),
+            map:put(m, 4, 40),
+            map:put(m, 2, 20),
+            m.
+
+        scalar_map_update_and_remove(): Map<u64, u64> ->
+            m: Map<u64, u64> = map:new(),
+            map:put(m, 8, 80),
+            map:put(m, 5, 50),
+            map:put(m, 4, 40),
+            map:put(m, 2, 20),
+            map:put(m, 5, 55),
+            _ = map:remove(m, 4),
+            map:put(m, 9, 90),
+            m.
+
+        multi_map_order(): Map<u64, Pair> ->
+            m: Map<u64, Pair> = map:new(),
+            map:put(m, 8, Pair { a: 8, b: 80 }),
+            map:put(m, 5, Pair { a: 5, b: 50 }),
+            map:put(m, 4, Pair { a: 4, b: 40 }),
+            map:put(m, 2, Pair { a: 2, b: 20 }),
+            m.
+        "#,
+    );
+    assert_matches_mir(&program, "scalar_map_order", &[]);
+    assert_matches_mir(&program, "scalar_map_update_and_remove", &[]);
+    assert_matches_mir(&program, "multi_map_order", &[]);
+}
+
+#[test]
+fn vec_logical_capacity_matches_mir() {
+    let program = build_program(
+        r#"
+        struct Pair { a: u64, b: u64 }
+
+        reserved_clone_cap(): {u64, u64} ->
+            v: Vec<u64> = vec_new(),
+            vec_reserve(v, 32),
+            vec_push(v, 7),
+            v2 = clone(v),
+            {vec_capacity(v), vec_capacity(v2)}.
+
+        multi_slot_first_push_cap(): {u64, u64, u64} ->
+            v: Vec<Pair> = vec_new(),
+            vec_push(v, Pair { a: 1, b: 2 }),
+            c1 = vec_capacity(v),
+            vec_clear(v),
+            c2 = vec_capacity(v),
+            vec_reserve(v, 10),
+            c3 = vec_capacity(v),
+            {c1, c2, c3}.
+        "#,
+    );
+    assert_matches_mir(&program, "reserved_clone_cap", &[]);
+    assert_matches_mir(&program, "multi_slot_first_push_cap", &[]);
+}
+
+#[test]
+#[ignore]
+fn bench_std_term_vs_typed_map() {
+    use std::time::Instant;
+    let program = build_program(
+        r#"
+        enum Val { Int(i64), Str(String), Flag(bool) }
+        enum Term {
+            Nil,
+            Bool(bool),
+            Int(i64),
+            Str(String),
+            List(Vec<Heap<Term>>),
+            Map(Map<atom, Heap<Term>>)
+        }
+
+        typed_map_loop(n: i64): i64 ->
+            m: Map<atom, i64> = map:new(),
+            map:put(m, 'a', 1),
+            map:put(m, 'b', 2),
+            sum = 0,
+            for i in 0..n begin
+                map:put(m, 'x', i);
+                sum += map:get(m, 'x') ?? 0;
+            end,
+            sum.
+
+        flat_enum_map_loop(n: i64): i64 ->
+            m: Map<atom, Val> = map:new(),
+            map:put(m, 'a', Val::Int(1)),
+            map:put(m, 'b', Val::Str("hi")),
+            sum = 0,
+            for i in 0..n begin
+                map:put(m, 'x', Val::Int(i));
+                sum += case map:get(m, 'x') of
+                    Some(Val::Int(v)) -> v;
+                    _ -> 0
+                end;
+            end,
+            sum.
+
+        term_map_loop(n: i64): Result<i64, String> ->
+            m: Map<atom, Heap<Term>> = map:new(),
+            b1: Heap<Term> = heap_new(Term::Int(1))?,
+            b2: Heap<Term> = heap_new(Term::Str("hi"))?,
+            map:put(m, 'a', b1),
+            map:put(m, 'b', b2),
+            sum = 0,
+            for i in 0..n begin
+                bx: Heap<Term> = heap_new(Term::Int(i))?;
+                map:put(m, 'x', bx);
+                sum += case map:get(m, 'x') of
+                    Some(h) ->
+                        t: Term = heap_unbox(clone(h))?,
+                        case t of
+                            Term::Int(v) -> v;
+                            _ -> 0
+                        end;
+                    None -> 0
+                end;
+            end,
+            Ok(sum).
+        "#,
+    );
+
+    let n = 256i64;
+    let iters = 400usize;
+    let opts = Options::default();
+    for entry in ["typed_map_loop", "flat_enum_map_loop", "term_map_loop"] {
+        // Warmup & verify both engines produce identical results.
+        let r0 = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::Mir);
+        let r1 = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::CraneliftJit);
+        assert!(r0.error.is_none(), "mir error on {entry}: {:?}", r0.error);
+        assert!(r1.error.is_none(), "jit error on {entry}: {:?}", r1.error);
+        assert_eq!(r0.reply, r1.reply, "mismatch on {entry}");
+
+        let t0_start = Instant::now();
+        for _ in 0..iters {
+            let _ = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::Mir);
+        }
+        let t0_us = t0_start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1_start = Instant::now();
+        for _ in 0..iters {
+            let _ = program.run_with_engine(entry, &[Value::I64(n)], opts.clone(), Engine::CraneliftJit);
+        }
+        let t1_us = t1_start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        println!(
+            "{entry} (n={n}, iters={iters}): Tier0({})={t0_us:.2} us | Tier1({})={t1_us:.2} us | speedup={:.2}x | fuel={}",
+            r0.stats.backend,
+            r1.stats.backend,
+            t0_us / t1_us,
+            r1.stats.fuel_used,
+        );
+    }
+}
+
+#[test]
+fn phi_copy_edge_isolates_vec_handle_in_cranelift_jit() {
+    use celc_mir::nested::{BasicBlock, Binary, Block, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::ValueShape;
+
+    let vec_u64 = ValueShape::Vector(Box::new(ValueShape::U64));
+    // Direct MIR:
+    // bb0(r0: bool): r1 = 0, r2 = 1, r3 = 2, r4 = vec_new(r1), r5 = vec_push(r4, r2), br r0 ? bb1 : bb2
+    // bb1: jump bb3
+    // bb2: r6 = vec_new(r1), jump bb3
+    // bb3: r7 = phi((bb1, r5), (bb2, r6)), r8 = vec_push(r7, r3), r9 = len(r5), r10 = len(r8), r11 = r9 + r10, ret r11
+    let func = Function {
+        name: "phi_vec_copy".into(),
+        file: None,
+        locations: vec![],const_tables:Vec::new(),
+        signature: Signature {
+            parameters: vec![ValueShape::Bool],
+            result: Some(ValueShape::U64),
+        },
+        parameters: vec![Reg(0)],
+        kinds: vec![
+            ValueShape::Bool, // r0: flag
+            ValueShape::U64,  // r1: 0
+            ValueShape::U64,  // r2: 1
+            ValueShape::U64,  // r3: 2
+            vec_u64.clone(),  // r4: empty
+            vec_u64.clone(),  // r5: original [1]
+            vec_u64.clone(),  // r6: fresh []
+            vec_u64.clone(),  // r7: phi
+            vec_u64,          // r8: pushed
+            ValueShape::U64,  // r9: len(r5)
+            ValueShape::U64,  // r10: len(r8)
+            ValueShape::U64,  // r11: r9 + r10
+        ],
+        blocks: vec![
+            BasicBlock {
+                operations: vec![
+                    Op::Const { dest: Reg(1), value: Value::U64(0) },
+                    Op::Const { dest: Reg(2), value: Value::U64(1) },
+                    Op::Const { dest: Reg(3), value: Value::U64(2) },
+                    Op::VecNew { dest: Reg(4), capacity: Reg(1) },
+                    Op::VecPush { dest: Reg(5), source: Reg(4), value: Reg(2) },
+                ],
+                exit: Some(Exit::Branch { condition: Reg(0), yes: Block(1), no: Block(2) }),
+            },
+            BasicBlock {
+                operations: vec![],
+                exit: Some(Exit::Jump(Block(3))),
+            },
+            BasicBlock {
+                operations: vec![Op::VecNew { dest: Reg(6), capacity: Reg(1) }],
+                exit: Some(Exit::Jump(Block(3))),
+            },
+            BasicBlock {
+                operations: vec![
+                    Op::Phi {
+                        dest: Reg(7),
+                        sources: vec![(Block(1), Reg(5)), (Block(2), Reg(6))],
+                    },
+                    Op::VecPush { dest: Reg(8), source: Reg(7), value: Reg(3) },
+                    Op::Len { dest: Reg(9), source: Reg(5) },
+                    Op::Len { dest: Reg(10), source: Reg(8) },
+                    Op::Binary { dest: Reg(11), op: Binary::Add, left: Reg(9), right: Reg(10) },
+                ],
+                exit: Some(Exit::Return(Reg(11))),
+            },
+        ],
+        captures: vec![],
+        recoverable: false,
+    };
+    let program = Program::new(vec![func]).expect("prepare direct MIR program");
+    for (flag, expected) in [(true, 3u64), (false, 2u64)] {
+        let mir = program.run_with_engine("phi_vec_copy", &[Value::Bool(flag)], Options::default(), Engine::Mir);
+        let jit = program.run_with_engine("phi_vec_copy", &[Value::Bool(flag)], Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None);
+        assert_eq!(jit.error, None);
+        assert_eq!(jit.stats.backend, "cranelift-jit");
+        assert_eq!(mir.reply, Some(Value::U64(expected)));
+        assert_eq!(jit.reply, Some(Value::U64(expected)));
+    }
+}
+
+#[test]
+fn phi_copy_keeps_a_read_only_vec_snapshot_when_the_source_changes() {
+    // build_program feeds lowered MIR directly to Program::new. MIR can keep
+    // both registers live even when the source ownership checker requires clone.
+    let program = build_program(r#"
+        fn grow(v: Vec<u64>) -> u64 { vec_push(v, 2); return len(v); }
+        fn snapshot(flag: bool) -> u64 {
+            original: Vec<u64> = vec_with_capacity(4);
+            vec_push(original, 1);
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
+            vec_push(original, 2);
+            return len(original) + len(chosen);
+        }
+        fn through_call(flag: bool) -> u64 {
+            original: Vec<u64> = vec_with_capacity(4);
+            vec_push(original, 1);
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
+            size = grow(original);
+            return size + len(chosen);
+        }
+        fn later(flag: bool, write: bool) -> u64 {
+            original: Vec<u64> = vec_with_capacity(4);
+            vec_push(original, 1);
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
+            if write -> begin vec_push(original, 2); end end
+            return len(original) + len(chosen);
+        }
+    "#);
+    for name in ["snapshot", "through_call"] {
+        for flag in [true, false] {
+            assert_matches_mir(&program, name, &[Value::Bool(flag)]);
+        }
+    }
+    for flag in [true, false] {
+        for write in [true, false] {
+            assert_matches_mir(&program, "later", &[Value::Bool(flag), Value::Bool(write)]);
+        }
+    }
+}
+
+#[test]
+fn phi_copy_read_only_vec_loop_uses_bounded_memory() {
+    let program = build_program(r#"
+        fn count(flag: bool) -> u64 {
+            a: Vec<u64> = vec_new(); vec_push(a, 1);
+            b: Vec<u64> = vec_new();
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < 16384 {
+                choice: Vec<u64> = if flag -> a; _ -> b end;
+                total += len(choice) + len(a) + len(b);
+                i += 1;
+            }
+            return total;
+        }
+    "#);
+    for (flag, expected) in [(true, 32768), (false, 16384)] {
+        let out = program.run_with_engine(
+            "count",
+            &[Value::Bool(flag)],
+            Options { max_memory_bytes: 32 * 1024, ..Options::default() },
+            Engine::CraneliftJit,
+        );
+        assert_eq!(out.stats.backend, "cranelift-jit");
+        assert_eq!(out.error, None);
+        assert_eq!(out.reply, Some(Value::U64(expected)));
+    }
+}
+
+#[test]
+fn phi_copy_arrays_share_reads_and_detach_on_element_updates() {
+    let program = build_program(r#"
+        fn first(a: [u64; 4]) -> u64 { return a[0]; }
+        fn change(a: [u64; 4]) -> u64 { a[0] = 99; return a[0]; }
+        fn loop_read(flag: bool, n: u64) -> u64 {
+            a: [u64; 4] = [1, 2, 3, 4];
+            b: [u64; 4] = [5, 6, 7, 8];
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < n {
+                choice: [u64; 4] = if flag -> a; _ -> b end;
+                total += first(choice);
+                i += 1;
+            }
+            return total;
+        }
+        fn write(flag: bool) -> u64 {
+            a: [u64; 4] = [1, 2, 3, 4];
+            b: [u64; 4] = [5, 6, 7, 8];
+            choice: [u64; 4] = if flag -> a; _ -> b end;
+            updated = change(choice);
+            return updated + choice[0] + a[0] + b[0];
+        }
+    "#);
+    for (flag, first) in [(true, 1), (false, 5)] {
+        assert_matches_mir(&program, "write", &[Value::Bool(flag)]);
+        let rounds = 8192;
+        let out = program.run_with_engine(
+            "loop_read",
+            &[Value::Bool(flag), Value::U64(rounds)],
+            Options { max_memory_bytes: 64 * 1024, ..Options::default() },
+            Engine::CraneliftJit,
+        );
+        assert_eq!(out.stats.backend, "cranelift-jit");
+        assert_eq!(out.error, None);
+        assert_eq!(out.reply, Some(Value::U64(first * rounds)));
+    }
+}
+
+#[test]
+fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory() {
+    let program = build_program(r#"
+        fn zlib_roundtrip(data: Binary) -> Result<bool, String> {
+            c = std::zlib::compress(clone(data))?;
+            u = std::zlib::uncompress(c)?;
+            g = std::zlib::gzip(clone(data))?;
+            ug = std::zlib::gunzip(g)?;
+            r = std::zlib::zip(clone(data))?;
+            ur = std::zlib::unzip(r)?;
+            ok_crc = std::zlib::crc32(clone(data)) == std::zlib::crc32(u);
+            ok_adler = std::zlib::adler32(clone(data)) == std::zlib::adler32(ug);
+            ok_len = len(ur) == len(data);
+            return Ok(ok_crc andalso ok_adler andalso ok_len);
+        }
+        fn zip_roundtrip(data: Binary) -> Result<u64, String> {
+            files: Vec<{String, Binary}> = vec_new();
+            vec_push(files, {"hello.txt", data});
+            archive = std::zip::create(files)?;
+            listing = std::zip::list_dir(clone(archive))?;
+            extracted = std::zip::extract(archive)?;
+            return Ok(len(listing) + len(extracted));
+        }
+        fn crypto_and_re(data: Binary, text: String) -> Result<bool, String> {
+            h = std::crypto::hash("sha256", clone(data))?;
+            m = std::crypto::mac("sha256", std::text::encode_utf8("secret"), data)?;
+            eq_same = std::crypto::hash_equals(clone(h), h);
+            eq_diff = std::crypto::hash_equals(m, std::text::encode_utf8("wrong"));
+            found = std::re::run(clone(text), "[0-9]+")?;
+            all = std::re::find_all(clone(text), "[0-9]+")?;
+            replaced = std::re::replace(clone(text), "[0-9]+", "X", true)?;
+            parts = std::re::split(text, ",")?;
+            has_match = case found of Some(_) -> true; None -> false end;
+            return Ok(eq_same andalso (not eq_diff) andalso has_match andalso len(all) == 2 andalso str_eq(replaced, "aX,bX") andalso len(parts) == 2);
+        }
+    "#);
+
+    let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16).into());
+    assert_matches_mir(&program, "zlib_roundtrip", std::slice::from_ref(&payload));
+    assert_matches_mir(&program, "zip_roundtrip", std::slice::from_ref(&payload));
+    assert_matches_mir(&program, "crypto_and_re", &[payload.clone(), Value::Text("a12,b34".into())]);
+
+    // Verify byte-scaled fuel and memory limits on Cranelift JIT
+    let small = Value::Bytes(b"x".repeat(64).into());
+    let large = Value::Bytes(b"x".repeat(8192).into());
+    let small_out = program.run_with_engine("zlib_roundtrip", &[small], Options::default(), Engine::CraneliftJit);
+    let large_out = program.run_with_engine("zlib_roundtrip", std::slice::from_ref(&large), Options::default(), Engine::CraneliftJit);
+    assert_eq!(small_out.stats.backend, "cranelift-jit");
+    assert_eq!(large_out.stats.backend, "cranelift-jit");
+    assert!(large_out.stats.fuel_used > small_out.stats.fuel_used,
+        "expected fuel to scale with input bytes: large={} small={}",
+        large_out.stats.fuel_used, small_out.stats.fuel_used);
+
+    let fuel_fail = program.run_with_engine(
+        "zlib_roundtrip",
+        std::slice::from_ref(&large),
+        Options { fuel: large_out.stats.fuel_used / 2, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(fuel_fail.error, Some(Error::FuelExceeded));
+
+    let mem_fail = program.run_with_engine(
+        "zip_roundtrip",
+        &[large],
+        Options { max_memory_bytes: 1024, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(mem_fail.error, Some(Error::MemoryExceeded));
+
+    // Also gate AEAD, PBKDF2, and high-frequency binary builtins on Cranelift JIT
+    let ext = build_program(r#"
+        fn aead_and_binary(data: Binary) -> Result<bool, String> {
+            key = std::crypto::pbkdf2("sha256", std::text::encode_utf8("pw"), std::text::encode_utf8("salt"), 10, 32)?;
+            iv = std::text::encode_utf8("0123456789ab");
+            aad = std::text::encode_utf8("aad");
+            {ct, tag} = std::crypto::aead_encrypt("aes_256_gcm", clone(key), clone(iv), clone(data), clone(aad))?;
+            plain = std::crypto::aead_decrypt("aes_256_gcm", key, iv, ct, aad, tag)?;
+            ms = std::binary::matches(clone(plain), std::text::encode_utf8("-"));
+            parts = std::binary::split(clone(plain), std::text::encode_utf8("-"), true);
+            rep = std::binary::replace(clone(plain), std::text::encode_utf8("-"), std::text::encode_utf8("_"), true)?;
+            dup = std::binary::copy(std::text::encode_utf8("ab"), 3)?;
+            return Ok(len(plain) == len(data) andalso len(ms) > 0 andalso len(parts) == len(ms) + 1 andalso len(rep) == len(data) andalso len(dup) == 6);
+        }
+    "#);
+    assert_matches_mir(&ext, "aead_and_binary", &[payload]);
+}
+
+#[test]
+fn large_config_as_code_table_uses_log_n_bst_and_runs_fast_on_cranelift_jit() {
+    // Erlang-style config-as-code: item_cfg:get(1) -> Some(Item{...}); ...; get(10000) -> ...; get(_) -> None.
+    let count: i64 = 10_000;
+    let mut src = String::with_capacity(count as usize * 80);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    src.push_str("get(id: i64): Option<Item> ->\n  case id of\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let _ = writeln!(
+            src,
+            "    {i} -> Some(Item {{ id: {i}, atk: {}, price: {} }});",
+            i * 3,
+            i * 10
+        );
+    }
+    src.push_str("    _ -> None\n  end.\n");
+    src.push_str("lookup_atk(id: i64): i64 -> case get(id) of Some(it) -> it.atk; None -> -1 end.\n");
+
+    let t0 = Instant::now();
+    let program = build_program(&src);
+    let compile_ms = t0.elapsed().as_millis();
+
+    let t1 = Instant::now();
+    let hit_last = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(10_000)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    let jit_first_ms = t1.elapsed().as_millis();
+    assert_eq!(hit_last.stats.backend, "cranelift-jit");
+    assert_eq!(hit_last.error, None);
+    assert_eq!(hit_last.reply, Some(Value::I64(30_000)));
+    // With O(log2 10000) ~= 14 comparisons, fuel must be tiny (< 200), not ~10,000+!
+    assert!(
+        hit_last.stats.fuel_used < 200,
+        "expected O(log N) fuel for 10,000-arm config table, got {} (compile={}ms, jit={}ms)",
+        hit_last.stats.fuel_used,
+        compile_ms,
+        jit_first_ms
+    );
+
+    let miss = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(99_999)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(miss.reply, Some(Value::I64(-1)));
+    assert!(miss.stats.fuel_used < 200);
+
+    let hit_first = program.run_with_engine(
+        "lookup_atk",
+        &[Value::I64(1)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(hit_first.reply, Some(Value::I64(3)));
+    eprintln!(
+        "10,000-entry item_cfg: compile={}ms, first_jit+run={}ms, fuel(id=10000)={}",
+        compile_ms, jit_first_ms, hit_last.stats.fuel_used
+    );
+}
+
+#[test]
+fn erlang_multi_clause_100k_sparse_config_table_compiles_to_one_block_and_runs_o1() {
+    // Erlang multi-clause syntax with 100,000 sparse keys: 1, 100, 200, ... 10_000_000!
+    // Must compile to 1 basic block (Tier A ConstTable) and run in O(1) on Cranelift JIT.
+    let count: i64 = 100_000;
+    let mut src = String::with_capacity(count as usize * 64);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        if i == 1 {
+            let _ = writeln!(
+                src,
+                "get({key}): Option<Item> -> Some(Item {{ id: {key}, atk: {}, price: {} }});",
+                key * 3,
+                key * 10
+            );
+        } else {
+            let _ = writeln!(
+                src,
+                "get({key}) -> Some(Item {{ id: {key}, atk: {}, price: {} }});",
+                key * 3,
+                key * 10
+            );
+        }
+    }
+    src.push_str("get(_) -> None.\n");
+    src.push_str("lookup_atk(id: i64): i64 -> case get(id) of Some(it) -> it.atk; None -> -1 end.\n");
+
+    let t0 = Instant::now();
+    let ast = celc_parser::parse(&src).expect("parse 100k multi-clause");
+    let parse_ms = t0.elapsed().as_millis();
+    let t1 = Instant::now();
+    let mir = nested::lower(&ast).expect("lower 100k MIR");
+    let lower_ms = t1.elapsed().as_millis();
+    let get_blocks = mir.iter().find(|f| f.name == "get").expect("get fn").blocks.len();
+    assert_eq!(
+        get_blocks,
+        1,
+        "100,000-clause constant config table must fold to 1 basic block, got {}",
+        get_blocks
+    );
+
+    let program = Program::new(mir).expect("prepare Program");
+    let t2 = Instant::now();
+    let first = program.run_with_engine("lookup_atk", &[Value::I64(1)], Options::default(), Engine::CraneliftJit);
+    let jit_ms = t2.elapsed().as_millis();
+    let last_key = count * 100;
+    let last = program.run_with_engine("lookup_atk", &[Value::I64(last_key)], Options::default(), Engine::CraneliftJit);
+    let miss = program.run_with_engine("lookup_atk", &[Value::I64(777)], Options::default(), Engine::CraneliftJit);
+
+    assert_eq!(first.stats.backend, "cranelift-jit");
+    assert_eq!(last.stats.backend, "cranelift-jit");
+    assert_eq!(first.reply, Some(Value::I64(3)));
+    assert_eq!(last.reply, Some(Value::I64(last_key * 3)));
+    assert_eq!(miss.reply, Some(Value::I64(-1)));
+    // Identical O(1) fuel regardless of key=1 vs key=10,000,000!
+    assert_eq!(first.stats.fuel_used, last.stats.fuel_used);
+    assert_matches_mir(&program, "lookup_atk", &[Value::I64(last_key)]);
+    eprintln!(
+        "100,000-clause sparse Erlang multi-clause: parse={}ms, mir={}ms, jit+first_run={}ms, blocks={}, fuel(1)={}, fuel(10M)={}",
+        parse_ms, lower_ms, jit_ms, get_blocks, first.stats.fuel_used, last.stats.fuel_used
+    );
+}
+
+#[test]
+fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
+    // 1. 100,000-clause sparse static ConstTable (key = 1, 100, 200, ... 10_000_000)
+    let count: i64 = 100_000;
+    let mut src = String::with_capacity(count as usize * 64 + 512);
+    src.push_str("struct Item { id: i64, atk: i64, price: i64 }\n");
+    for i in 1..=count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        if i == 1 {
+            let _ = writeln!(src, "get({key}): Option<Item> -> Some(Item {{ id: {key}, atk: {}, price: {} }});", key * 3, key * 10);
+        } else {
+            let _ = writeln!(src, "get({key}) -> Some(Item {{ id: {key}, atk: {}, price: {} }});", key * 3, key * 10);
+        }
+    }
+    src.push_str("get(_) -> None.\n");
+    src.push_str(
+        "bench(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    v = case get(key) of Some(it) -> it.atk; None -> 0 end;\n    acc += v; i += 1;\n  end,\n  acc.\n",
+    );
+    let program = build_program(&src);
+    let opts = Options { fuel: u64::MAX / 2, ..Options::default() };
+    // Warmup JIT
+    let _ = program.run_with_engine("bench", &[Value::I64(1), Value::I64(10)], opts.clone(), Engine::CraneliftJit);
+    let iters: i64 = 1_000_000;
+    let t1 = Instant::now();
+    let r1 = program.run_with_engine("bench", &[Value::I64(1), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let ns1 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    let last_key = count * 100;
+    let t2 = Instant::now();
+    let r2 = program.run_with_engine("bench", &[Value::I64(last_key), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let ns2 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(r1.stats.backend, "cranelift-jit");
+    assert_eq!(r1.reply, Some(Value::I64(3 * iters)));
+    assert_eq!(r2.reply, Some(Value::I64(last_key * 3 * iters)));
+    eprintln!("STATIC 100k ConstTable (1M calls): key(1)={ns1:.1} ns/op, key(10M)={ns2:.1} ns/op");
+
+    // 2. 1,000-clause sparse DYNAMIC branches (Tier B: O(log2 N) BST + tail return, NOT ConstTable)
+    let dyn_count: i64 = 1_000;
+    let mut dsrc = String::with_capacity(dyn_count as usize * 64 + 512);
+    dsrc.push_str("calc(x: i64, k: i64): i64 -> x * 3 + k.\n");
+    dsrc.push_str("dyn_get(key: i64, x: i64): i64 ->\n  case key of\n");
+    for i in 1..=dyn_count {
+        use std::fmt::Write;
+        let key = if i == 1 { 1 } else { i * 100 };
+        let _ = writeln!(dsrc, "    {key} -> calc(x, {i});");
+    }
+    dsrc.push_str("    _ -> 0\n  end.\n");
+    dsrc.push_str(
+        "bench_dyn(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    acc += dyn_get(key, i);\n    i += 1;\n  end,\n  acc.\n",
+    );
+    let td0 = Instant::now();
+    let dast = celc_parser::parse(&dsrc).expect("parse 1k dynamic");
+    let dmir = nested::lower(&dast).expect("lower 1k dynamic");
+    let dblocks = dmir.iter().find(|f| f.name == "dyn_get").unwrap().blocks.len();
+    assert!(dblocks > 1, "dynamic branches must use Tier B BST, not ConstTable");
+    let dprog = Program::new(dmir).expect("prepare 1k dynamic");
+    let dcompile_ms = td0.elapsed().as_millis();
+    let _ = dprog.run_with_engine("bench_dyn", &[Value::I64(1), Value::I64(10)], opts.clone(), Engine::CraneliftJit);
+    let td1 = Instant::now();
+    let dr1 = dprog.run_with_engine("bench_dyn", &[Value::I64(1), Value::I64(iters)], opts.clone(), Engine::CraneliftJit);
+    let dns1 = td1.elapsed().as_nanos() as f64 / iters as f64;
+    let dlast_key = dyn_count * 100;
+    let td2 = Instant::now();
+    let dr2 = dprog.run_with_engine("bench_dyn", &[Value::I64(dlast_key), Value::I64(iters)], opts, Engine::CraneliftJit);
+    let dns2 = td2.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(dr1.stats.backend, "cranelift-jit");
+    assert_eq!(dr2.stats.backend, "cranelift-jit");
+    assert_eq!(dr1.error, None);
+    assert_eq!(dr2.error, None);
+    eprintln!(
+        "DYNAMIC 1k BST+TailRet (1M calls): compile={dcompile_ms}ms, blocks={dblocks}, key(1)={dns1:.1} ns/op, key(100k)={dns2:.1} ns/op"
+    );
+}
+
+#[test]
+fn review_regressions_single_binary_budget_and_byte_range() {
+    // #1: <<42/binary>> must fail typechecking/lowering rather than returning integer 42
+    let bad = celc_parser::parse("main(): i64 -> <<42/binary>>.").expect("parse");
+    assert!(
+        nested::lower(&bad).is_err(),
+        "<<42/binary>> must be rejected rather than returning i64"
+    );
+
+    // #7: bare default byte 300 must be rejected even next to an explicit segment,
+    // while explicit 300:8 truncates to 44.
+    let bad_byte = build_program("main(): Binary -> <<300, 0:8>>.");
+    let bad_byte_res = bad_byte.run_with_engine("main", &[], Options::default(), Engine::CraneliftJit);
+    assert!(
+        bad_byte_res.error.is_some(),
+        "<<300, 0:8>> must reject bare out-of-range byte 300"
+    );
+
+    let trunc = build_program("main(): u64 -> b = <<300:8, 0:8>>, b[0].");
+    let trunc_res = trunc.run_with_engine("main", &[], Options::default(), Engine::CraneliftJit);
+    assert_eq!(trunc_res.error, None);
+    assert_eq!(trunc_res.reply, Some(Value::U64(44)));
+
+    // #5: 1-byte slice from a 4 KiB Binary must decode UTF-8 under a 64 KiB memory quota
+    let slice_prog = build_program(r#"
+        decode_one(big: Binary): Result<String, String> ->
+            sub = binary_slice(big, 0, 1),
+            std::text::decode_utf8(sub).
+    "#);
+    let opts = Options { max_memory_bytes: 64 * 1024, ..Options::default() };
+    let big = Value::Bytes(vec![b'A'; 4096].into());
+    let res = slice_prog.run_with_engine("decode_one", std::slice::from_ref(&big), opts.clone(), Engine::CraneliftJit);
+    assert_eq!(res.error, None, "1-byte CowBinary slice should not be charged 4 KiB codec budget");
+    assert_eq!(res.reply, Some(Value::Ok(Box::new(Value::Text("A".into())))));
+
+    // #6 (review 2) & #3 (review 3): matching a single signed byte on a 4 KiB Binary under 64 KiB quota
+    // must succeed on BOTH Cranelift JIT and MIR interpreter without billing 44x the entire buffer.
+    let signed_prog = build_program(r#"
+        head_signed(big: Binary): i64 ->
+            case big of
+                <<x:8/signed, _/binary>> -> x;
+                _ -> 0
+            end.
+    "#);
+    let signed_jit = signed_prog.run_with_engine("head_signed", std::slice::from_ref(&big), opts.clone(), Engine::CraneliftJit);
+    assert_eq!(signed_jit.error, None, "JIT fixed-width signed read should not bill entire 4 KiB binary");
+    assert_eq!(signed_jit.reply, Some(Value::I64(b'A' as i64)));
+    let signed_mir = signed_prog.run_with_engine("head_signed", std::slice::from_ref(&big), opts, Engine::Mir);
+    assert_eq!(signed_mir.error, None, "MIR fixed-width signed read should not bill entire 4 KiB binary");
+    assert_eq!(signed_mir.reply, Some(Value::I64(b'A' as i64)));
+
+    // #4 (review 2 & 3): <<_:8, _/binary>> covers all non-empty binaries, so both <<1>> and <<_/utf8>> after it are unreachable
+    assert!(
+        celc_parser::parse("f(b: Binary): i64 -> case b of <<_:8, _/binary>> -> 1; <<1>> -> 2; <<>> -> 0 end.").is_err(),
+        "<<1>> after <<_:8, _/binary>> must be rejected as unreachable"
+    );
+    assert!(
+        celc_parser::parse("f(b: Binary): i64 -> case b of <<_:8, _/binary>> -> 1; <<_/utf8>> -> 2; <<>> -> 0 end.").is_err(),
+        "<<_/utf8>> after <<_:8, _/binary>> must be rejected as unreachable"
+    );
+    // #2 (review 3): overflowing float literals must be rejected in both /float patterns and constructors
+    assert!(
+        celc_parser::parse("f(b: Binary): bool -> case b of <<1e400:64/float>> -> true; _ -> false end.").is_err(),
+        "overflowing float literal 1e400 must be rejected in /float pattern"
+    );
+    assert!(
+        celc_parser::parse("f(): Binary -> <<1e40:32/float>>.").is_err(),
+        "overflowing f32 literal 1e40 must be rejected in 32-bit /float constructor"
+    );
+}
+
+#[test]
+fn print_bool_numeric_abi_matches_mir_and_jit_with_exact_output_budget() {
+    let program = build_program(
+        "fn emit(flag:bool)->bool { print_bool(flag); print_bool(not flag); return flag; }",
+    );
+    assert!(program.supports_cranelift_jit("emit"));
+    for (flag, expected) in [(true, b"10"), (false, b"01")] {
+        let args = [Value::Bool(flag)];
+        for engine in [Engine::Mir, Engine::CraneliftJit] {
+            let out = program.run_with_engine(
+                "emit", &args, Options { max_output_bytes: 2, ..Options::default() }, engine,
+            );
+            if engine == Engine::CraneliftJit {
+                assert_eq!(out.stats.backend, "cranelift-jit");
+            }
+            assert_eq!(out.error, None);
+            assert_eq!(out.reply, Some(Value::Bool(flag)));
+            assert_eq!(&out.output, expected);
+            let limited = program.run_with_engine(
+                "emit", &args, Options { max_output_bytes: 1, ..Options::default() }, engine,
+            );
+            assert_eq!(limited.error, Some(Error::OutputExceeded));
+            assert_eq!(limited.output.as_slice(), &expected[..1]);
+        }
+    }
+}
+
+#[test]
+fn atom_ids_are_shared_between_mir_jit_and_atom_table_keys(){
+    let input=Value::atom("ready").unwrap();
+    let shape=celc_mir::sum_layout::ValueShape::Atom;
+    let Value::Atom(id)=input else{unreachable!()};
+    let mut slots=Vec::new();
+    super::encode_value(&shape,&Value::Atom(id),&mut slots).unwrap();
+    assert_eq!(slots,vec![id.raw()]);
+    assert_eq!(super::decode_value(&shape,&slots),Some((Value::Atom(id),1)));
+    assert!(super::decode_value(&shape,&[u64::MAX]).is_none());
+    assert!(super::decode_value(&shape,&[0]).is_none());
+}
+
+#[test]
+#[ignore = "F-7 real Cranelift IR microbenchmark; run in --release with --ignored --nocapture"]
+fn f7_cranelift_ir_vec_and_map_crud_bench() {
+    let source = r#"
+        fn vec_crud_once(size: u64) -> u64 {
+            v: Vec<u64> = vec_new();
+            i: u64 = 0;
+            while i < size { vec_push(v, i + 1); i += 1; }
+
+            reading = clone(v);
+            i = 0;
+            read_sum: u64 = 0;
+            while i < size { read_sum += reading[i]; i += 1; }
+
+            i = 0;
+            while i < size { v[i] = i + 2; i += 1; }
+
+            walking = clone(v);
+            walk_sum: u64 = 0;
+            for x in walking { walk_sum += x; }
+
+            while len(v) > 0 { _ = vec_pop(v); }
+            return read_sum + walk_sum;
+        }
+
+        fn map_crud_once(size: u64) -> u64 {
+            m: Map<u64, u64> = map_new();
+            i: u64 = 1;
+            while i <= size { map_put(m, i, i); i += 1; }
+
+            reading = clone(m);
+            i = 1;
+            read_sum: u64 = 0;
+            while i <= size {
+                case map_get(reading, i) of
+                    Some(v) -> read_sum += v;
+                    None -> begin end
+                end;
+                i += 1;
+            }
+
+            i = 1;
+            while i <= size { map_put(m, i, i + 1); i += 1; }
+
+            walking = clone(m);
+            walk_sum: u64 = 0;
+            for v in [val || _ := val <- walking] { walk_sum += v; }
+
+            i = 1;
+            while i <= size { map_remove(m, i); i += 1; }
+            return read_sum + walk_sum + len(m);
+        }
+
+        fn vec_bench(size: u64, reps: u64) -> u64 {
+            acc: u64 = 0;
+            r: u64 = 0;
+            while r < reps {
+                acc += vec_crud_once(size);
+                r += 1;
+            }
+            return acc;
+        }
+
+        fn map_bench(size: u64, reps: u64) -> u64 {
+            acc: u64 = 0;
+            r: u64 = 0;
+            while r < reps {
+                acc += map_crud_once(size);
+                r += 1;
+            }
+            return acc;
+        }
+    "#;
+    let program = build_program(source);
+    let size = 256u64;
+    let expected_once = (size * (size + 1)) + size;
+    let opts = Options {
+        fuel: u64::MAX,
+        ..Options::default()
+    };
+
+    for entry in ["vec_bench", "map_bench"] {
+        assert!(
+            program.supports_cranelift_jit(entry),
+            "{entry} should compile natively in cranelift_jit without falling back to resumable"
+        );
+        // Warmup JIT compilation and single repetition checksum check
+        let warm = program.run_with_engine(
+            entry,
+            &[Value::U64(size), Value::U64(1)],
+            opts.clone(),
+            Engine::CraneliftJit,
+        );
+        assert_eq!(warm.error, None, "{entry} warmup error");
+        assert_eq!(warm.stats.backend, "cranelift-jit");
+        assert_eq!(warm.stats.jit_frames, "native-stack");
+        assert_eq!(warm.reply, Some(Value::U64(expected_once)));
+
+        let reps = 200u64;
+        let t0 = Instant::now();
+        let res = program.run_with_engine(
+            entry,
+            &[Value::U64(size), Value::U64(reps)],
+            opts.clone(),
+            Engine::CraneliftJit,
+        );
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        assert_eq!(res.error, None, "{entry} bench error");
+        assert_eq!(res.stats.backend, "cranelift-jit");
+        assert_eq!(res.stats.jit_frames, "native-stack");
+        assert_eq!(res.reply, Some(Value::U64(expected_once * reps)));
+        let ns_per_item = elapsed_ns / ((size * reps) as f64);
+        eprintln!(
+            "F7_REAL_CRANELIFT_IR entry={entry} size={size} reps={reps} total_ms={:.3} ns_per_item={:.2} fuel={}",
+            elapsed_ns / 1_000_000.0,
+            ns_per_item,
+            res.stats.fuel_used
+        );
+    }
+}

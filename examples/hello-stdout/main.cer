@@ -1,6 +1,6 @@
 module hello_stdout;
 
 main() -> i64 {
-    print("hello from ucell\n");
+    print("hello from cel\n");
     return 0;
 }

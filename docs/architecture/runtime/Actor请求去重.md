@@ -1,6 +1,6 @@
-# ucell Actor 请求幂等和有界重放缓存（SRC）
+# cel Actor 请求幂等和有界重放缓存（SRC）
 
-本阶段新增 `ucell-nested-vm::actor_dedup::DeduplicatedInbox`，作为既有 `ActorInbox` / `TaggedMailbox` 的**进程内、每 Actor 一份**的接收包装层，避免网络重试或多个连接重复投递相同请求 ID 导致同一个 Handler 运行多次。
+本阶段新增 `cel-nested-vm::actor_dedup::DeduplicatedInbox`，作为既有 `ActorInbox` / `TaggedMailbox` 的**进程内、每 Actor 一份**的接收包装层，避免网络重试或多个连接重复投递相同请求 ID 导致同一个 Handler 运行多次。
 
 ## 核心语义
 
@@ -9,7 +9,7 @@
 - 同一个 Request ID 但内容不一致：返回 `AdmissionError::Conflict`，原始请求归还调用者，原请求继续保留。
 - 请求指纹由 SHA-256 编码，覆盖 Actor type ID、schema 版本、类型目录摘要、Handler ID、CodeImage 版本/release ID 以及按已声明字段 ID 顺序编码的完整**规范化参数字节**。摘要用于比较请求等价性，**不是身份认证**。
 - 成功执行结果必须经过原有 `ActorStore` 状态 revision CAS 后由 `ActorInbox::pump` 输出，去重层才将结果缓存为 `Completed`。失败、取消或超时也作为完成结果暂存，短时间内重复提交同一请求不会再次执行失败 Handler。
-- `wire_response` 可以把缓存的 `Receipt` 序列化为 `UCELRESP`，保留原始 128 位请求关联 ID，成功时再次校验业务返回类型；失败时只返回公开的标准错误状态和 `Null`，不泄漏内部错误消息或状态。
+- `wire_response` 可以把缓存的 `Receipt` 序列化为 `CELRESP1`，保留原始 128 位请求关联 ID，成功时再次校验业务返回类型；失败时只返回公开的标准错误状态和 `Null`，不泄漏内部错误消息或状态。
 - `submit_batch` 一次性预检所有条目、重复 ID、缓存容量和邮箱容量，失败时将**全部原始消息**原样归还；重复 ID 不会在批量中被悄悄折叠。无须复制完整的递归参数载荷。
 - `close_and_take_pending` 负责关闭原邮箱、返还未执行请求并释放相应 Pending 预留。已经完成的缓存结果不会因此清除。
 
@@ -25,4 +25,4 @@
 
 当前封装的是一个固定 release 的 ActorInbox；热更新跨 release 时，去重指纹不会将不同 CodeImage 的请求视为相同消息。跨版本幂等映射、复制/迁移去重状态、基于认证连接的请求 ID 命名空间和节点间去重都还需要进一步实现。上层应使用现有强制身份认证与连接授权机制，而不是只依赖 SHA-256。
 
-已添加单条/批量、重放、非法类型、重复请求冲突、容量/过期、并发 16 发仅一次入队及 UCELRESP 关联 ID 的回归**源码用例**。本阶段未运行编译、单元测试、网络或压力验收，状态仍为 **SRC**。
+已添加单条/批量、重放、非法类型、重复请求冲突、容量/过期、并发 16 发仅一次入队及 CELRESP1 关联 ID 的回归**源码用例**。本阶段未运行编译、单元测试、网络或压力验收，状态仍为 **SRC**。

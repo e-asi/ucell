@@ -1,15 +1,15 @@
-# ucell 递归 Actor 的可恢复执行位置（实验性 SRC 实现）
+# cel 递归 Actor 的可恢复执行位置（实验性 SRC 实现）
 
-这一阶段新增 `ucell-nested-vm`：直接执行经过 `ucellc_mir::nested::verify` 的递归 SSA/CFG，而不是在 LLVM 机器函数的执行预算耗尽时**从头调用 Handler**。
+这一阶段新增 `cel-nested-vm`：直接执行经过 `celc_mir::nested::verify` 的递归 SSA/CFG，而不是在 LLVM 机器函数的执行预算耗尽时**从头调用 Handler**。
 
 ## 两条执行路径必须区分
 
 | 路径 | 当前执行方式 | 预算用尽后 | 位置/值是否保留 |
 |---|---|---|---|
 | `nested_guest_llvm` | 原生 LLVM + GuestV1 指针 ABI | 返回可恢复的失败状态，不提交新状态 | **否**；当前不能继续 LLVM 机器栈 |
-| `ucell-nested-vm::Machine` | 类型化 MIR 的栈无关执行器 | `Poll::Yielded`，释放调度线程 | **是**；保留基本块、操作游标、Phi 前驱和所有 SSA 值 |
+| `cel-nested-vm::Machine` | 类型化 MIR 的栈无关执行器 | `Poll::Yielded`，释放调度线程 | **是**；保留基本块、操作游标、Phi 前驱和所有 SSA 值 |
 
-MIR 路径适合在复杂 LLVM 续体状态机尚未实现时提供**真实**的 Actor 协作式调度，避免错误重试带来的重复计算或副作用。此阶段只有已验证的无外部副作用同步 Handler 可以进入 MIR 执行器；`Op::Call` / `Op::CallUnit` 在入队前拒绝。Actor 声明的 Handler 降级逻辑与 LLVM 路径复用 `ucellc_actor::nested_guest_llvm::lower_actor_plan`，而不是重新编写一套不一致的语法编译器。
+MIR 路径适合在复杂 LLVM 续体状态机尚未实现时提供**真实**的 Actor 协作式调度，避免错误重试带来的重复计算或副作用。此阶段只有已验证的无外部副作用同步 Handler 可以进入 MIR 执行器；`Op::Call` / `Op::CallUnit` 在入队前拒绝。Actor 声明的 Handler 降级逻辑与 LLVM 路径复用 `celc_actor::nested_guest_llvm::lower_actor_plan`，而不是重新编写一套不一致的语法编译器。
 
 ## 每个执行片的过程
 
@@ -24,14 +24,14 @@ MIR 路径适合在复杂 LLVM 续体状态机尚未实现时提供**真实**的
 ## 代码入口
 
 ```text
-src/ucell-nested-vm/src/lib.rs
-src/ucell-nested-vm/src/actor.rs
+src/cel-nested-vm/src/lib.rs
+src/cel-nested-vm/src/actor.rs
 ```
 
 示例：
 
 ```text
-cargo run -p ucell-actor-resume-demo
+cargo run -p cel-actor-resume-demo
 ```
 
 `examples/actor-resume-demo` 读取 `examples/actor/recursive-native-budgeted.cer`，创建两个 Scheduler worker，将一个 Actor Handler 在多个执行片内推进，并展示状态版本、新状态和类型化回复。**本轮尚未运行该命令。**

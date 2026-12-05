@@ -1,5 +1,5 @@
 suffix()->String {
-    local:String="你好ucell";
+    local:String="你好cel";
     local[6..]
 }
 returned_literal()->String {
@@ -20,11 +20,11 @@ repeat(text:String,count:i64)->String {
 main()->i64 {
     greeting:String="你好";
     if len(greeting)!=6 orelse str_len(greeting)!=6  -> return 71; end
-    joined=str_concat(greeting," ucell");
-    if not str_eq(joined,"你好 ucell") orelse joined!="你好 ucell"  -> return 72; end
+    joined=str_concat(greeting," cel");
+    if not str_eq(joined,"你好 cel") orelse joined!="你好 cel"  -> return 72; end
     if joined=="你好"  -> return 73; end
     if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> return 74; end
-    if suffix()!="ucell" orelse joined[..]!="你好 ucell"  -> return 75; end
+    if suffix()!="cel" orelse joined[..]!="你好 cel"  -> return 75; end
     if joined[6..6]!="" orelse ""[..]!=""  -> return 76; end
     embedded="a\0b";
     if len(embedded)!=3 orelse embedded=="a"  -> return 77; end

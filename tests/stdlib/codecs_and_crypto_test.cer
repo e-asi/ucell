@@ -14,7 +14,7 @@ test_zlib_compress_gzip_raw(): Result<bool, String> ->
 
 test_zip_archive_roundtrip(): Result<bool, String> ->
     files: Vec<{String, Binary}> = vec:new(),
-    vec:push(files, {"docs/readme.txt", std_string:to_bytes("ucell zip archive")}),
+    vec:push(files, {"docs/readme.txt", std_string:to_bytes("cel zip archive")}),
     vec:push(files, {"empty.bin", <<>>}),
     arc = zip:create(files)?,
     dir = zip:table(clone(arc))?,
@@ -22,7 +22,7 @@ test_zip_archive_roundtrip(): Result<bool, String> ->
     names = zip:entry_names(clone(arc))?,
     txt = zip:extract_text(arc, "docs/readme.txt")?,
     Ok(len(dir) == 2 andalso has_it andalso len(names) == 2
-        andalso str:eq(txt ?? "", "ucell zip archive")).
+        andalso str:eq(txt ?? "", "cel zip archive")).
 
 test_base64(): Result<bool, String> ->
     raw = std_string:to_bytes("erlang-base64-roundtrip"),

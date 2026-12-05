@@ -2,12 +2,12 @@
 //! activation. The old code remains pinned until the frame is destroyed.
 //! This is an illustrative host effect loop, not a native async Guest ABI.
 use std::sync::Arc;
-use ucell_async_vm::PlanMachine;
-use ucell_code_lifetime::{CodeImage,CodeRegistry};
-use ucell_coro::{Event,Frame,Step};
-use ucell_schema::{decode,encode,Value};
-use ucellc_continuation::lower;
-use ucellc_parser::{parse,Item};
+use cel_async_vm::PlanMachine;
+use cel_code_lifetime::{CodeImage,CodeRegistry};
+use cel_coro::{Event,Frame,Step};
+use cel_schema::{decode,encode,Value};
+use celc_continuation::lower;
+use celc_parser::{parse,Item};
 
 fn main(){
  let ast=parse(include_str!("../../continuations/async.cer")).unwrap();

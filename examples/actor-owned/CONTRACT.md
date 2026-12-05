@@ -2,7 +2,7 @@
 
 `contract.cer` 展示 String、Vec、Map、Binary、用户 struct/enum，以及递归 Option/Result 在 Actor 消息、状态和回复中的类型契约。`handlers.cer` 是同目录的实际 Handler 行为示例。当前 Owned 执行走 VM Actor profile，原 native guest ABI 不接收堆指针。
 
-Owned 字段使用 `ucellc_mir::value_wire` 的 `UCELVAL1` carrier。其类型目录包含完整逻辑类型、名义名称、字段和变体顺序，不包含 native 指针、偏移、padding、size 或 alignment。scalar 以及无 Owned 的 inline 值继续使用既有 carrier，旧 inline codec 不变。
+Owned 字段使用 `celc_mir::value_wire` 的 `CELVAL01` carrier。其类型目录包含完整逻辑类型、名义名称、字段和变体顺序，不包含 native 指针、偏移、padding、size 或 alignment。scalar 以及无 Owned 的 inline 值继续使用既有 carrier，旧 inline codec 不变。
 
 编码和解码限制为：完整 carrier 8 MiB、类型目录 64 KiB、值节点 65,536、深度 32；类型本身还必须满足现有语言布局与容器限制。解码拒绝错误目录、非法 tag/bool/UTF-8、重复 Map key、错误字段/数组数目、截断和尾随数据。String 保留全部 UTF-8 字节及 NUL，Binary 按字节保存。Map 保留插入顺序；字面量重复 key 先按后写覆盖求成一个值，wire 上重复 key 则拒绝。
 

@@ -1,18 +1,18 @@
-param(
-    [string]$Clang = $env:UCELL_CLANG,
+﻿param(
+    [string]$Clang = $env:CEL_CLANG,
     [ValidateRange(1, 300)][int]$TimeoutSeconds = 10
 )
 $ErrorActionPreference = 'Stop'
-$previousClang = $env:UCELL_CLANG
+$previousClang = $env:CEL_CLANG
 $previousErrorMode = $null
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
     # Expected llvm.trap cases must terminate without Windows crash dialogs
     # or WER interaction. The child inherits this process error mode.
-    if (-not ('UcellNativeGate.ErrorMode' -as [type])) {
+    if (-not ('CelNativeGate.ErrorMode' -as [type])) {
         Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
-namespace UcellNativeGate {
+namespace CelNativeGate {
     public static class ErrorMode {
         [DllImport("kernel32.dll")]
         public static extern uint SetErrorMode(uint mode);
@@ -20,11 +20,11 @@ namespace UcellNativeGate {
 }
 '@
     }
-    $previousErrorMode = [UcellNativeGate.ErrorMode]::SetErrorMode(2)
-    [void][UcellNativeGate.ErrorMode]::SetErrorMode($previousErrorMode -bor 2)
+    $previousErrorMode = [CelNativeGate.ErrorMode]::SetErrorMode(2)
+    [void][CelNativeGate.ErrorMode]::SetErrorMode($previousErrorMode -bor 2)
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
     $clangPath = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
-    $env:UCELL_CLANG = $clangPath
+    $env:CEL_CLANG = $clangPath
     & $clangPath --version
     if ($LASTEXITCODE -ne 0) { throw 'Cannot run Clang' }
     & ./tests/integration/compiler-smoke-windows.ps1
@@ -32,7 +32,7 @@ namespace UcellNativeGate {
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate build artifacts' }
     $metadata = $metadataJson | ConvertFrom-Json
-    $compiler = Join-Path $metadata.target_directory 'debug/ucellc.exe'
+    $compiler = Join-Path $metadata.target_directory 'debug/celc.exe'
     $output = Join-Path $metadata.target_directory 'compiler-smoke'
     $cases = @()
     $sources = Get-ChildItem examples/tagged-native, examples/mixed-native,
@@ -45,8 +45,12 @@ namespace UcellNativeGate {
     }
     foreach ($case in (Get-Content examples/native-checks/cases.json -Raw | ConvertFrom-Json)) {
         $name = 'native-checks-' + [IO.Path]::GetFileNameWithoutExtension($case.source)
-        & $compiler emit-llvm (Join-Path examples/native-checks $case.source) (Join-Path $output "$name.ll")
-        if ($LASTEXITCODE -ne 0) { throw "Native fixture emission failed: $name" }
+        $priorQuota = $env:CEL_MAX_HEAP_BYTES
+        try {
+            if ($case.maxHeapBytes) { $env:CEL_MAX_HEAP_BYTES = [string]$case.maxHeapBytes }
+            & $compiler emit-llvm (Join-Path examples/native-checks $case.source) (Join-Path $output "$name.ll")
+            if ($LASTEXITCODE -ne 0) { throw "Native fixture emission failed: $name" }
+        } finally { $env:CEL_MAX_HEAP_BYTES = $priorQuota }
         $cases += @{ Name = $name; Exit = [int]$case.exit }
     }
     & $compiler emit-llvm examples/collections/extended-types.cer (Join-Path $output 'extended-types.ll')
@@ -56,8 +60,8 @@ namespace UcellNativeGate {
     & $compiler emit-llvm tests/integration/mutual-tail.cer $mutualTailIr
     if ($LASTEXITCODE -ne 0) { throw 'Native fixture emission failed: mutual-tail' }
     $mutualTailText = Get-Content -LiteralPath $mutualTailIr -Raw
-    if ($mutualTailText -match 'call i64 @ucell_rotate\(' -or
-        [regex]::Matches($mutualTailText, 'call i64 @ucell_walk\(').Count -ne 1) {
+    if ($mutualTailText -match 'call i64 @cel_rotate\(' -or
+        [regex]::Matches($mutualTailText, 'call i64 @cel_walk\(').Count -ne 1) {
         throw 'Native mutual tail calls must lower to jumps'
     }
     $cases += @{ Name = 'mutual-tail'; Exit = 42 }
@@ -87,28 +91,28 @@ namespace UcellNativeGate {
             finally { $process.Dispose() }
         }
     }
-    # Exercise the public build command and explicit UCELL_CLANG path too.
+    # Exercise the public build command and explicit CEL_CLANG path too.
     $hello = Join-Path $output 'hello-cli.exe'
     & $compiler build examples/hello/main.cer $hello
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc build failed with UCELL_CLANG' }
-    & cargo build --locked -p ucell
-    if ($LASTEXITCODE -ne 0) { throw 'ucell build command could not be built' }
-    $runtime = Join-Path $metadata.target_directory 'debug/ucell.exe'
+    if ($LASTEXITCODE -ne 0) { throw 'celc build failed with CEL_CLANG' }
+    & cargo build --locked -p cel
+    if ($LASTEXITCODE -ne 0) { throw 'cel build command could not be built' }
+    $runtime = Join-Path $metadata.target_directory 'debug/cel.exe'
     $deployment = Join-Path $output 'native-deployment'
     New-Item -ItemType Directory -Force -Path $deployment | Out-Null
     & $compiler check examples/native-checks/callables.cer
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check failed for callable parity fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check failed for callable parity fixture' }
     & $compiler check examples/native-checks/type-aliases.cer
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check failed for type-alias parity fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check failed for type-alias parity fixture' }
     & $compiler check examples/native-checks/inherent-impl.cer
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check failed for inherent impl parity fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check failed for inherent impl parity fixture' }
     & $compiler check examples/native-checks/remainder-assignment.cer
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check failed for remainder assignment fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check failed for remainder assignment fixture' }
     & $compiler check examples/native-checks/coalesce.cer
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check failed for coalescing fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check failed for coalescing fixture' }
     $aliasProject = 'tests/integration/projects/inherent-alias'
     & $compiler check-project $aliasProject audit.main
-    if ($LASTEXITCODE -ne 0) { throw 'ucellc check-project failed for inherent alias fixture' }
+    if ($LASTEXITCODE -ne 0) { throw 'celc check-project failed for inherent alias fixture' }
     $floatEntry = 'tests/integration/native-main-float.cer'
     $floatEntryExe = Join-Path $output 'invalid-float-main.exe'
     $checked = (& $compiler check $floatEntry 2>&1 | Out-String).Trim()
@@ -139,7 +143,7 @@ namespace UcellNativeGate {
     if ($LASTEXITCODE -ne 0) { throw 'Native extended Term scalar roundtrip failed' }
     foreach ($case in $deployCases) {
         $filename = $case.Name + '.exe'
-        $built = Join-Path $output ('ucell-build-' + $filename)
+        $built = Join-Path $output ('cel-build-' + $filename)
         $buildArgs = @($case.Args) + $built
         $builder = if ($case.Compiler) { $case.Compiler } else { $runtime }
         & $builder @buildArgs
@@ -154,8 +158,8 @@ namespace UcellNativeGate {
         $info.RedirectStandardError = $true
         $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
         $info.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-        $info.Environment['UCELL_CLANG'] = Join-Path $deployment 'missing-clang.exe'
-        $info.Environment['UCELL_VALUE_RUNTIME_LIBRARY'] = Join-Path $deployment 'missing-runtime.lib'
+        $info.Environment['CEL_CLANG'] = Join-Path $deployment 'missing-clang.exe'
+        $info.Environment['CEL_VALUE_RUNTIME_LIBRARY'] = Join-Path $deployment 'missing-runtime.lib'
         $process = [Diagnostics.Process]::Start($info)
         try {
             $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -201,7 +205,7 @@ namespace UcellNativeGate {
     Write-Output "Native compiler gate passed: $($cases.Count) cases, $($results.Count) executions at O0/O2"
 }
 finally {
-    if ($null -ne $previousErrorMode) { [void][UcellNativeGate.ErrorMode]::SetErrorMode($previousErrorMode) }
-    $env:UCELL_CLANG = $previousClang
+    if ($null -ne $previousErrorMode) { [void][CelNativeGate.ErrorMode]::SetErrorMode($previousErrorMode) }
+    $env:CEL_CLANG = $previousClang
     Pop-Location
 }

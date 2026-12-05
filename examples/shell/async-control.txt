@@ -1,6 +1,6 @@
-count:i64=0;
-text:String="kept";
-async fn step(value:i64)->i64 { if value<0  -> begin return value; end end  await std::time::sleep_ms(0); return value+1; }
+count:i64=0.
+text:String="kept".
+async fn step(value:i64)->i64 { if value<0  -> begin return value; end end  await std::time::sleep_ms(0); return value+1; }.
 begin
 while count<4 {
     count+=1;
@@ -10,8 +10,8 @@ while count<4 {
     str_push(text,"!");
 }
 count
-end
-text
+end.
+text.
 begin
 if count>0  -> begin
     suffix="branch";
@@ -22,13 +22,13 @@ if count>0  -> begin
     count=1;
  end end
 text
-end
+end.
 begin
 for item in [1,2,3] {
     next=await step(item);
     count+=next;
 }
 count
-end
-bindings()
-quit()
+end.
+bindings().
+quit().

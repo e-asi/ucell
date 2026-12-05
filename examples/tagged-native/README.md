@@ -4,13 +4,13 @@
 它不是稳定的 Actor/FFI/热升级 ABI，也**尚未**构建、链接或执行。
 
 ```sh
-ucellc check examples/tagged-native/main.cer
-ucellc emit-llvm examples/tagged-native/main.cer tagged.ll
-ucellc build examples/tagged-native/main.cer tagged
+celc check examples/tagged-native/main.cer
+celc emit-llvm examples/tagged-native/main.cer tagged.ll
+celc build examples/tagged-native/main.cer tagged
 ```
 
-编译器会把带 tagged 返回类型的编译单元路由到 `ucellc-mir::tagged` 与
-`ucellc-llvm::tagged_llvm`，而不是标量 MIR。
+编译器会把带 tagged 返回类型的编译单元路由到 `celc-mir::tagged` 与
+`celc-llvm::tagged_llvm`，而不是标量 MIR。
 
 私有原生 ABI 使用显式的 1 字节判别位加独立对齐的标量负载
 （宽标量用 LLVM `{i8,i64}`，纯 bool 负载用 `{i8,i1}`）。

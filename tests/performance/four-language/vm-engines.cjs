@@ -8,7 +8,7 @@ const { micro, mix } = require('./workloads.cjs');
 const directory = process.argv[2];
 if (!directory) throw new Error('usage: node vm-engines.cjs FOUR_LANGUAGE_OUTPUT');
 const output = path.resolve(directory);
-const worker = path.join(output, 'ucell-vm-worker' + (process.platform === 'win32' ? '.exe' : ''));
+const worker = path.join(output, 'cel-vm-worker' + (process.platform === 'win32' ? '.exe' : ''));
 const modes = ['mir', 'bytecode', 'bytecode_stack', 'erlang'];
 const cases = [
     ['integer_branch', 8192, 16],

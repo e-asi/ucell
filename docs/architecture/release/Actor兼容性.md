@@ -2,7 +2,7 @@
 
 比较两个版本的源码：
 
-    cargo run -p ucellc -- actor-check-upgrade \
+    cargo run -p celc -- actor-check-upgrade \
       examples/cer-player/v1.cer examples/cer-player/v2.cer Player 1 2
 
 检查使用两个源码文件编译出的状态和 Handler 契约。目标 Actor 声明了 `code_change` 时，检查器使用旧版字段类型和新版完整 `State` 类型编译回调。结果表示迁移代码和契约通过了静态检查。回调对实际状态的结果由运行时在切换前验证。[Shell 状态迁移](../../guide/Shell.md#迁移-actor-状态)

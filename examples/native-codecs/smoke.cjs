@@ -2,8 +2,8 @@
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/native-codecs-smoke'));
 fs.mkdirSync(work,{recursive:true});
-const compiler=path.join(root,'target/debug/ucellc'+(process.platform==='win32'?'.exe':''));
-const runner=path.join(root,'target/debug/ucell'+(process.platform==='win32'?'.exe':''));
+const compiler=path.join(root,'target/debug/celc'+(process.platform==='win32'?'.exe':''));
+const runner=path.join(root,'target/debug/cel'+(process.platform==='win32'?'.exe':''));
 function run(name,exe,args,status=0){
  const result=spawnSync(exe,args,{cwd:root,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,name+'.stdout.log'),result.stdout||'');

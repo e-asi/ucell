@@ -1,0 +1,410 @@
+{
+  "table": "bag",
+  "build": {
+    "head": "c74e9f21da38b84aef29b10f9b72c8b1bcf7447b",
+    "tree_digest": "c255b7c8b81519f33a6a9f70b9edb94d2a950da2dedf1e8f191bdee599d1d764",
+    "hash_scheme": "sorted path + NUL + sha256(file bytes) + LF, before baseline overlay",
+    "files_considered": 1385,
+    "release_args": [
+      "build",
+      "--release",
+      "--locked",
+      "--offline",
+      "-j",
+      "3",
+      "-p",
+      "cel-eval",
+      "--example",
+      "t24_managed_table",
+      "--message-format=json-render-diagnostics",
+      "--target-dir",
+      "<private-build-dir>/cargo"
+    ],
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "build_env": {},
+    "lock_sha256": "5196b7bad4f1e4036aa5e766ded7c38921eabe239a4c6eb5ee72d0b9585a2c77",
+    "old_fixture_sha256": "96531f71e7a241cb4b90abd1224867a187414ebca5340a8533c08b7976950ef5",
+    "baseline_adapter": "\nimpl<T> SlotDirectory<T> { #[inline] pub(super) fn read(&self, id:u64) -> Option<Arc<SlotEntry<T>>> { self.get(id) } }\n",
+    "binaries": {
+      "strong": {
+        "sha256": "9399afc3a814f838baf45a2f9d855a0d77ffe25b07e6ca1cbc7e23b4dcef371f",
+        "slot_sha256": "4963e3c208e0d81008134763954d70e145742ddea15f8b707681c957f9488886",
+        "fresh_vm_compilation": true
+      },
+      "scoped": {
+        "sha256": "a3b8001f8a04479190ed4b5a5ed19634ae7fb6f2039e4117c9d5274559dc3406",
+        "slot_sha256": "db6f8212501b802a56524f6c8f86b8292458dce2aa85e0cb89db74dd3675b2ba",
+        "fresh_vm_compilation": true
+      }
+    }
+  },
+  "started": "2026-12-04T15:57:52.475Z",
+  "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+  "os": "Windows 11 Pro 10.0.22631",
+  "topology": {
+    "allowed_mask": "0xffffffff",
+    "cpus": [
+      {
+        "core": 0,
+        "cpu": 0,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 0,
+        "cpu": 1,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 2,
+        "cpu": 2,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 2,
+        "cpu": 3,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 4,
+        "cpu": 4,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 4,
+        "cpu": 5,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 6,
+        "cpu": 6,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 6,
+        "cpu": 7,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 8,
+        "cpu": 8,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 8,
+        "cpu": 9,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 10,
+        "cpu": 10,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 10,
+        "cpu": 11,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 12,
+        "cpu": 12,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 12,
+        "cpu": 13,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 14,
+        "cpu": 14,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 14,
+        "cpu": 15,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 0,
+        "numa": 0
+      },
+      {
+        "core": 16,
+        "cpu": 16,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 16,
+        "cpu": 17,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 18,
+        "cpu": 18,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 18,
+        "cpu": 19,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 20,
+        "cpu": 20,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 20,
+        "cpu": 21,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 22,
+        "cpu": 22,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 22,
+        "cpu": 23,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 24,
+        "cpu": 24,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 24,
+        "cpu": 25,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 26,
+        "cpu": 26,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 26,
+        "cpu": 27,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 28,
+        "cpu": 28,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 28,
+        "cpu": 29,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 30,
+        "cpu": 30,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      },
+      {
+        "core": 30,
+        "cpu": 31,
+        "eligible": true,
+        "flags": 0,
+        "group": 0,
+        "llc": 16,
+        "numa": 0
+      }
+    ]
+  },
+  "cpus": [
+    16,
+    18,
+    20,
+    22,
+    24,
+    26,
+    28,
+    30
+  ],
+  "warmups_ms": [
+    20,
+    20,
+    20,
+    20
+  ],
+  "window_ms": 240,
+  "min_requests": 10000,
+  "initial_pairs": 8,
+  "extra_pairs": 8,
+  "repeat_rule": "repeat cells whose initial paired ns/request range crosses 1.05 or P99 ratio range crosses 1.10",
+  "gates": {
+    "single_core_request_ns_lt": 80,
+    "eight_core_read_ratio_gt": 5,
+    "ns_per_request_ratio_max": 1.05,
+    "p99_ratio_max": 1.1
+  },
+  "native_actor_jit": "0",
+  "runner_sha256": {
+    "run.mjs": "e277681a513a1bf41efae7db9cb94aa7794802eb419beb027db17731fac86e25",
+    "stats.mjs": "d6f1b242007c803013baf8f7a123506a7e863d9576afeda5f4b4f34dac1b0aaf",
+    "summarize.mjs": "b77e67162c6b25ee3952ae48c34fe6056fb238f87ffd3147c19cdb34b78e1f17",
+    "by-operation.mjs": "879b1a2a3c7f57db3c5ead3d574dceb87ff68503e2fc48c13a3a3d71d0dbe6f7",
+    "build.mjs": "b157083524cffa3360f38fbd928134ae86048d8725f9edc11675805e8f8d8294",
+    "point.cer": "3cb1c7bd98b6bf3143c028744fb5beab786f19b69de619ee6e34a2493e456bde",
+    "bag.cer": "ac8505a13208ebfd0891a1c4f3c1783960fe7f32aa4ae9f77c6890e98a785a58",
+    "ordered-check.cer": "e1b79402bf48aa96f9b97cc956d1a7285ddf6ba4096f122a29fe43c613059737",
+    "measure.rs": "238ce9d07670bf0c7fdecdf6cadfd80899378524b3310a1ebdd39413e6647e18",
+    "workers.rs": "42ad700a1d5a9687af8b5583256a9364e1547c37feb3a7cd29d6db639efa0c54",
+    "main.rs": "0858a5bdbc4e9a83f747aa05a01532c9929404d342d833c1173cf6c1e0f0038f"
+  },
+  "repeat_cells": [
+    "1/hot/100",
+    "1/uniform/0",
+    "2/hot/0",
+    "2/hot/10",
+    "2/hot/50",
+    "2/hot/100",
+    "2/uniform/0",
+    "2/uniform/10",
+    "2/uniform/50",
+    "2/uniform/100",
+    "4/hot/0",
+    "4/hot/10",
+    "4/hot/50",
+    "4/hot/100",
+    "4/uniform/0",
+    "4/uniform/10",
+    "4/uniform/50",
+    "4/uniform/100",
+    "8/hot/0",
+    "8/hot/10",
+    "8/hot/50",
+    "8/hot/100",
+    "8/uniform/0",
+    "8/uniform/10",
+    "8/uniform/50",
+    "8/uniform/100"
+  ],
+  "completed": "2026-12-04T16:05:49.691Z",
+  "samples": 928,
+  "histograms_sha256": "dcbab80b56b431fcc92781b47cbb2c28dce4dc5523a4b375d99c661ee3862cac"
+}

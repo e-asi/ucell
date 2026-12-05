@@ -11,7 +11,7 @@ dispatch 返回后，`ReplySink::Callback` 收到自有结果。回调中的 pan
 Actor 内部 handler 循环相互隔离。
 
 既有的裸同步 `call_wire` 与 `commit_ticket` 路径通过 `ReplySink::Channel`
-保持原有的 mpsc 完成语义。这个通用回调**不会**给 `ucell-app` 引入网络依赖；
+保持原有的 mpsc 完成语义。这个通用回调**不会**给 `cel-app` 引入网络依赖；
 一个独立的 Host 适配层可以负责编码结果并把回复排入套接字。
 
 回调**本意**是有界/非阻塞的：它运行在 Actor 回合内，因此重活应当改走 Host 的

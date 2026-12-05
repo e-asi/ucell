@@ -1,0 +1,62 @@
+[package]
+name = "cel-nested-vm"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[features]
+actor-profile = []
+native-memory-audit = ["cel-value-runtime/native-memory-audit"]
+
+[dependencies]
+cel-timer = { path = "../cel-timer" }
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
+cel-table = { path = "../cel-table" }
+cel-tls = { path = "../cel-tls" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.28"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.3"
+celc-parser = { path = "../celc-parser" }
+celc-mir = { path = "../celc-mir" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-scheduler = { path = "../cel-scheduler" }
+cel-runtime = { path = "../cel-runtime" }
+cel-loader = { path = "../cel-loader" }
+celc-actor = { path = "../celc-actor" }
+celc-llvm = { path = "../celc-llvm" }
+cel-schema = { path = "../cel-schema" }
+cel-mailbox = { path = "../cel-mailbox" }
+cel-io = { path = "../cel-io" }
+cel-net = { path = "../cel-net" }
+cel-coro = { path = "../cel-coro" }
+cel-async-vm = { path = "../cel-async-vm" }
+cel-effects-executor = { path = "../cel-effects-executor" }
+celc-continuation = { path = "../celc-continuation" }
+celc-async-mir = { path = "../celc-async-mir" }
+cel-wire = { path = "../cel-wire" }
+cel-distributed = { path = "../cel-distributed" }
+sha2 = "0.10"
+libloading = "=0.8.9"
+indexmap = "2"
+cel-value-runtime = { path = "../cel-value-runtime" }
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"
+stacker = "0.1.25"
+arc-swap = "=1.9.2"
+
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+
+[dev-dependencies]
+cel-lifecycle = { path = "../cel-lifecycle" }

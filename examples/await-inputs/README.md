@@ -13,10 +13,10 @@ for item in await load() { ... }
 在项目根目录运行：
 
 ```powershell
-cargo build -p ucell --locked --offline
-target/debug/ucell.exe run examples/await-inputs/main.cer --json
-target/debug/ucell.exe run examples/await-inputs/actor.cer --actor Counter --handler Run --json
-Get-Content examples/await-inputs/session.txt -Raw | target/debug/ucell.exe shell --json
+cargo build -p cel --locked --offline
+target/debug/cel.exe run examples/await-inputs/main.cer --json
+target/debug/cel.exe run examples/await-inputs/actor.cer --actor Counter --handler Run --json
+Get-Content examples/await-inputs/session.txt -Raw | target/debug/cel.exe shell --json
 ```
 
 三个示例都返回 i64 `20`。main 的捕获输出为 `01230load`：循环条件检查 0、1、2、3，if 再检查 0，集合只加载一次。Actor 的状态持续保留，嵌入常驻 Session 连续调用 Run 得到 20、40。Shell 最后只有 count/total 两个用户绑定，编译器临时变量不会成为会话绑定。

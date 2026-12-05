@@ -1,10 +1,10 @@
 # .cer 混合标量 / tagged 原生 LLVM（仅源码）
 
 ```sh
-ucellc check examples/mixed-native/main.cer
-ucellc emit-mir examples/mixed-native/main.cer
-ucellc emit-llvm examples/mixed-native/main.cer mixed.ll
-ucellc build examples/mixed-native/main.cer mixed
+celc check examples/mixed-native/main.cer
+celc emit-mir examples/mixed-native/main.cer
+celc emit-llvm examples/mixed-native/main.cer mixed.ll
+celc build examples/mixed-native/main.cer mixed
 ```
 
 `twice` 的 LLVM 签名是 `i64 (i64)`；`read` 与 `main` 返回私有 tagged 聚合

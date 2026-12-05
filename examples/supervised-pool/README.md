@@ -3,11 +3,11 @@
 有限、真实 TCP 功能场景：
 
 ```powershell
-cargo build -p ucell --locked --offline
+cargo build -p cel --locked --offline
 node examples/supervised-pool/smoke.cjs target/supervised-pool-check
 ```
 
-脚本启动四字节长度帧 echo peer，再用现有 `ucell run-project` 执行 .cer 客户端。它不采样吞吐、延迟分位数或跑全量测试。
+脚本启动四字节长度帧 echo peer，再用现有 `cel run-project` 执行 .cer 客户端。它不采样吞吐、延迟分位数或跑全量测试。
 
 | 文件 | 职责 |
 | --- | --- |

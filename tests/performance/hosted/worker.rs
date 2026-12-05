@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
-use ucell_cache::ImageCache;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
-use ucell_release::{prepare_signed_stackless, PreparedStacklessRelease};
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
+use cel_cache::ImageCache;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
+use cel_release::{prepare_signed_stackless, PreparedStacklessRelease};
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
 mod common;
 use common::{answers, measure, KEY, TARGET, TIMEOUT, WARMUP};
 
@@ -59,7 +59,7 @@ fn mixed(vm: &Vm, actors: [&CooperativeVmActor; 2], n: u64, count: usize, answer
     let ping = vm.spawn(1, move |sent: Instant, _| {
         let queued = sent.elapsed();
         tx.send(queued).unwrap();
-        ucell_runtime::ActorDecision::Continue
+        cel_runtime::ActorDecision::Continue
     }).unwrap();
     let mut waits = Vec::with_capacity(count);
     let mut started = Instant::now();
@@ -122,7 +122,7 @@ fn main() {
             assert_eq!(completed(&second, &old), Value::U64((count + WARMUP) as u64));
         } else {
             println!("backend,items,calls,requests_per_second,p50_us,p95_us,p99_us");
-            measure("ucell_actor_stackless_v1", n, count, &answers, |n, seed| request(&first, n, seed));
+            measure("cel_actor_stackless_v1", n, count, &answers, |n, seed| request(&first, n, seed));
         }
         assert_eq!(completed(&first, &old), Value::U64((count + WARMUP) as u64));
         vm.shutdown();
@@ -140,9 +140,9 @@ fn main() {
         v1.spawn_actor_all(&vm, 8, Arc::clone(&old), old.contract().state_initial.clone(), QUANTUM)
     }.unwrap();
     println!("backend,items,calls,requests_per_second,p50_us,p95_us,p99_us");
-    measure("ucell_actor_vm", n, count, &answers, |n, seed| request(&interpreted, n, seed));
+    measure("cel_actor_vm", n, count, &answers, |n, seed| request(&interpreted, n, seed));
     assert_eq!(completed(&interpreted, &old), Value::U64((count + WARMUP) as u64));
-    measure("ucell_actor_stackless_v1", n, count, &answers, |n, seed| request(&native, n, seed));
+    measure("cel_actor_stackless_v1", n, count, &answers, |n, seed| request(&native, n, seed));
     assert_eq!(completed(&native, &old), Value::U64((count + WARMUP) as u64));
     let requests = (count + WARMUP) as f64;
     eprintln!("budget={budget} vm_slices_per_request={:.2} stackless_slices_per_request={:.2}",
@@ -164,7 +164,7 @@ fn main() {
     assert_eq!(native.current_code_image().version, 2);
     assert_eq!(reply.recv_timeout(TIMEOUT).unwrap().unwrap(), WireValue::U64(answers[0]));
     assert_eq!(completed(&native, &new), Value::U64((count + WARMUP + 1) as u64));
-    measure("ucell_actor_stackless_v2", n, count, &answers, |n, seed| request(&native, n, seed));
+    measure("cel_actor_stackless_v2", n, count, &answers, |n, seed| request(&native, n, seed));
     assert_eq!(completed(&native, &new), Value::U64((2 * (count + WARMUP) + 1) as u64));
     eprintln!("hot_update_us={elapsed} actor_address_and_state_verified=true");
     vm.shutdown();

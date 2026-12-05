@@ -1,0 +1,80 @@
+[package]
+name = "cel-eval"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[features]
+fast-alloc = ["dep:cel-allocator"]
+actor-profile = ["cel-nested-vm/actor-profile"]
+handoff-profile = ["cel-distributed/handoff-profile"]
+system-allocator = []
+allocation-profile = ["system-allocator"]
+native-memory-audit = ["cel-nested-vm/native-memory-audit"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dependencies]
+cel-allocator = { path = "../cel-allocator", optional = true }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", features = ["sink"] }
+serde_json = "1"
+httparse = "1"
+celc-lexer = { path = "../celc-lexer" }
+celc-parser = { path = "../celc-parser" }
+celc-hir = { path = "../celc-hir" }
+celc-mir = { path = "../celc-mir" }
+celc-effects = { path = "../celc-effects" }
+celc-ownership = { path = "../celc-ownership" }
+celc-project = { path = "../celc-project" }
+cel-nested-vm = { path = "../cel-nested-vm" }
+cel-runtime = { path = "../cel-runtime" }
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+celc-actor = { path = "../celc-actor" }
+celc-async-mir = { path = "../celc-async-mir" }
+cel-distributed = { path = "../cel-distributed" }
+cel-wire = { path = "../cel-wire" }
+cel-arb = { path = "../cel-arb" }
+ed25519-dalek = "2"
+getrandom = "0.3"
+
+[dev-dependencies]
+cel-schema = { path = "../cel-schema" }
+cel-table = { path = "../cel-table" }
+cel-scheduler = { path = "../cel-scheduler" }
+cel-timer = { path = "../cel-timer" }
+cel-allocator = { path = "../cel-allocator" }
+cel-mailbox = { path = "../cel-mailbox" }
+
+[[example]]
+name = "observer_scale"
+path = "../../tests/performance/observer_scale.rs"
+
+[[example]]
+name = "vm_control_bench"
+path = "../../tests/performance/vm_control.rs"
+
+[[example]]
+name = "table_scale"
+path = "../../tests/performance/tables/table_scale.rs"
+
+[[example]]
+name = "managed_table_crud"
+path = "../../tests/performance/tables/managed_table_crud.rs"
+
+[[example]]
+name = "managed_table_scale"
+path = "../../tests/performance/tables/managed_table_scale.rs"
+
+[[example]]
+name = "timer_scale"
+path = "../../tests/performance/timers/timer_scale.rs"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_SystemInformation"] }
+
+[[example]]
+name = "t24_managed_table"
+path = "../../tests/performance/managed-table/main.rs"

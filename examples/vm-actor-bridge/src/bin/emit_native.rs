@@ -1,14 +1,14 @@
 //! Emit a compiler-generated stackless native Actor Handler to LLVM IR.
 //! This tool emits source; it does not invoke a system linker or load code.
 use std::path::PathBuf;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_code_lifetime::CodeImage;
-use ucellc_parser::parse;
+use cel_nested_vm::actor::ActorPlan;
+use cel_code_lifetime::CodeImage;
+use celc_parser::parse;
 
 fn main(){
     let output=std::env::args_os().nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(||PathBuf::from("ucell_counter_stackless.ll"));
+        .unwrap_or_else(||PathBuf::from("cel_counter_stackless.ll"));
     let ast=parse(include_str!("../../program.cer"))
         .expect("valid Counter Actor source");
     let plan=ActorPlan::compile(&ast,"Counter",1)

@@ -14,7 +14,7 @@
 | `Shared<T>` | 句柄可复制、传消息或存到状态中。所有别名都指向同一个 cell。创建者退出后，其他持有者可以继续访问。`shared_close` 使该 cell 的所有别名失效。 |
 | `ActorRef<T>`、`Ref` | 复制句柄会保留同一个目标或请求标识。Actor 的状态留在目标实例。`Ref` 回复按接收方邮箱及其类型规则交付。 |
 | 闭包、结构体、枚举与集合 | 包装方式不会改变载荷的语义。捕获普通拥有型值会移动它，显式 `clone` 可保留原值。捕获或复制里面的 `Shared<T>` 仍访问同一个 cell。 |
-| 套接字句柄 | 数值句柄指向 VM 托管的连接。复制数字仍指向同一连接。TCP 的关闭回收责任和主动收包由控制 Actor 管理，`controlling_process` 用于移交控制权。 |
+| 套接字句柄 | 数值句柄指向 VM 托管的连接。复制数字仍指向同一连接。TCP 的关闭回收责任、主动收包以及被动 Packet4 批量非阻塞直通快路径均由控制 Actor 管理，`controlling_process` 用于移交控制权。 |
 
 查看[闭包和 Shared 操作](匿名函数与共享可变捕获.md)、[Ref 规则](Ref与选择性接收.md)及 [TCP 控制权](../architecture/services/启动参数连接控制权与优雅停机.md)。
 
@@ -55,7 +55,7 @@ fn main() -> Result<u64, String> {
 
 这个程序返回 `Ok(1)`。复制 `data` 让调用方可以继续用原 Binary。传给 `Add` 的则是指向同一个计数 cell 的句柄。
 
-实现入口见[邮箱准入与建帧](../../src/ucell-nested-vm/src/async_actor.rs#L189)、[类型化编解码](../../src/ucellc-actor/src/nested_contract.rs#L59)和[拥有型值的边界编码](../../src/ucellc-mir/src/owned_boundary.rs)。
+实现入口见[邮箱准入与建帧](../../src/cel-nested-vm/src/async_actor.rs#L189)、[类型化编解码](../../src/celc-actor/src/nested_contract.rs#L59)和[拥有型值的边界编码](../../src/celc-mir/src/owned_boundary.rs)。
 
 ## Shared GC 会停住哪些 Actor
 
@@ -65,7 +65,7 @@ fn main() -> Result<u64, String> {
 
 包含 Shared cell 类型的本地服务会启用收集。启用后，本地控制循环在处理命令或等待到期后尝试扫描。通常遇到正在执行的 Actor 就跳过本轮。连续因执行锁争用推迟 8 次后，会等到执行片边界再收集。执行片约束的是 Actor 让出锁的时机，整轮收集仍要扫描当前根图，其耗时随 Actor 数量、可检查的状态和帧、可达 cell 与回复的数量变化。当前实现没有按固定时间切分标记工作，也没有已验证的 GC 停顿上界。宿主的 `shared_stats()` 可以看到收集轮数、活跃和已回收 cell 数，延迟需结合实际服务负载测量。
 
-查看[根图与回收触发](../architecture/services/服务Shared跨Actor自动回收.md)、[收集器实现](../../src/ucell-nested-vm/src/shared_gc.rs#L8)及[争用推迟阈值](../../src/ucell-nested-vm/src/shared_resources.rs#L31)。
+查看[根图与回收触发](../architecture/services/服务Shared跨Actor自动回收.md)、[收集器实现](../../src/cel-nested-vm/src/shared_gc.rs#L8)及[争用推迟阈值](../../src/cel-nested-vm/src/shared_resources.rs#L31)。
 
 ## 按数据归属选择存储
 
@@ -74,6 +74,7 @@ Actor 内可以继续使用所有原有的普通数据类型。共享缓存、�
 | 用途 | 类型和操作 | 原子范围 | 回收和复制成本 |
 | --- | --- | --- | --- |
 | 一个 Actor 更新的状态、队列或索引 | 私有 `state`、`Vec`、`Map` 以及标准集合 | Handler 独占本 Actor 的回合，成功后提交候选状态 | 普通值随所有者释放。若含 `Shared<T>` 或 `Ref`，收集器会沿可能含句柄的路径查找根。消息和提交的成本见上表。 |
+| 一个 Actor 跨回合存储动态键值 | [进程字典 `std_process_dict`](../../stdlib/std/process_dict.cer) | `put`、`get`、`erase` 及整表快照在本 Actor 的执行锁内完成 | 每个 Actor 独立按需分配，退出时释放。字典属于运行时内存，已完成的操作立即生效。 |
 | 少量 Actor 要共享一个任意类型的值 | `Shared<T>` 的 `shared_get/set/swap`，整数还有 `shared_add` | 一个 cell 的一次操作。整数加法检查溢出，返回新值 | 纳入本域可达性 GC。复制句柄保留别名，读取普通载荷得到快照。 |
 | 高频共享计数器和开关 | `std_atomic` 支持 `bool`、`i64`、`u64` | 每次 load、store、exchange、CAS 和整数 fetch 操作具有顺序一致性。整数 fetch 返回旧值，溢出返回 Err | 数值保存在宿主原子量，Shared GC 不遍历。复制句柄不复制数值。 |
 | 多个 Actor 按键读写缓存、索引和路由 | `std_table`，字节快照或编码的 `std_term::Term` | 单键读、写、插入、版本比较更新、删除和计数。批量接口逐键生效 | 使用带读写锁的分片散列表。读出的记录是副本，表内纯数据不进入 Shared 根图。 |
@@ -102,4 +103,4 @@ API、限额和等待语义见[共享表](../api/std_table.md)、[原子量](../
 
 ## Term 的字节快照
 
-`std_term:term_to_binary` 将动态纯值写为 ucell 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/std_term.md)
+`std_term:term_to_binary` 将动态纯值写为 cel 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/std_term.md)

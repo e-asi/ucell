@@ -1,14 +1,14 @@
-param([string]$Clang = $env:UCELL_CLANG)
+param([string]$Clang = $env:CEL_CLANG)
 $ErrorActionPreference = 'Stop'
-$priorClang = $env:UCELL_CLANG
+$priorClang = $env:CEL_CLANG
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
-    $env:UCELL_CLANG = (Get-Command $Clang -CommandType Application).Source
-    cargo build --locked -p ucellc -p cer-native-upgrade --bins
+    $env:CEL_CLANG = (Get-Command $Clang -CommandType Application).Source
+    cargo build --locked -p celc -p cer-native-upgrade --bins
     if ($LASTEXITCODE -ne 0) { throw 'GuestV1 code_change tools failed to build' }
     $metadata = (cargo metadata --locked --no-deps --format-version 1) | ConvertFrom-Json
-    $compiler = Join-Path $metadata.target_directory 'debug/ucellc.exe'
+    $compiler = Join-Path $metadata.target_directory 'debug/celc.exe'
     $test = Join-Path $metadata.target_directory 'debug/guest_code_change.exe'
     $root = Join-Path $metadata.target_directory ('guest code change/' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root -Force | Out-Null
@@ -43,6 +43,6 @@ try {
     }
 }
 finally {
-    $env:UCELL_CLANG = $priorClang
+    $env:CEL_CLANG = $priorClang
     Pop-Location
 }

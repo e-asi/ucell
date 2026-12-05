@@ -212,7 +212,7 @@ process_case("worker_fanout") ->
     end, 0, References).
 
 tcp_echo(Port) ->
-    Payload = <<"ucell-bench:loopback\n">>,
+    Payload = <<"cel-bench:loopback\n">>,
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
     ok = gen_tcp:send(Socket, Payload),
     ok = gen_tcp:shutdown(Socket, write),

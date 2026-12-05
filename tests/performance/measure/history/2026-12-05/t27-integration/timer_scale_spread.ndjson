@@ -1,0 +1,8 @@
+﻿{"mode":"spread","count":100000,"producers":4}
+{"stage":"base","ms":0.002,"process_cpu_s":null,"rss_bytes":5029888,"cpu_cycles":396405}
+{"stage":"register","ms":30.855,"process_cpu_s":0.031250,"rss_bytes":40509440,"cpu_cycles":283105258}
+{"stage":"idle","ms":2000.416,"process_cpu_s":null,"rss_bytes":40521728,"cpu_cycles":10562805}
+{"stage":"cancel_half","ms":13.895,"process_cpu_s":null,"rss_bytes":40525824,"cpu_cycles":62675820}
+{"stage":"probe_late","samples":128,"p50_us":601.800,"p99_us":1148.600,"max_us":1150.200}
+{"stage":"expire_and_dispatch","ms":18.099,"process_cpu_s":0.015625,"rss_bytes":41218048,"cpu_cycles":178690950}
+{"stage":"consume_verify","ms":12.106,"process_cpu_s":null,"rss_bytes":27770880,"cpu_cycles":54550755}

@@ -37,15 +37,19 @@
 //!
 //! ## 限额和生命周期
 //!
-//! 单表可申请 1 至 1,048,576 条、1 字节至 64 MiB。所有表申请的上限在同一运行域合计最多 1,048,576 条、256 MiB，同时最多有 4,096 个表、原子量和锁句柄。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。单键最大 4,096 字节，单值最大 512 KiB。每批最多 256 个键，批量写入的键值合计、批量读取的返回载荷各限 512 KiB。
+//! 无参数 new() 创建按需增长的 ETS 表。需要配额时使用 new(max_entries,max_bytes)，两个参数均为正数。同域各表可分别配置容量。无参数建表按实际用量计入内存统计，声明配额统计只累计显式容量。同域最多有 4,096 个表、原子量和锁句柄。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。单键最大 4,096 字节，单值最大 512 KiB。每批最多 256 个键，批量写入的键值合计、批量读取的返回载荷各限 512 KiB。
 //!
 //! 持有句柄的最后一个变量离开作用域时，表仍归创建 Actor 所有。表行只保存字节，不会为编码进去的整数句柄维持任何资源的生命期。当前接口供同一运行域使用，表由创建者负责关闭。单键接口提供独立的原子操作，批量操作不提供整表快照或跨键事务。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
 //!
-//! 关闭或创建者退出时，宿主先使句柄失效。小表可直接释放，大表交给同域的后台线程释放，Actor 可以先处理后续消息。已分配的桶也计入大小，因此一张曾经很大、后来删空的表仍可在后台释放。创建者一次退出时，如果遗留超过 64 张表、已分配桶的容量总和超过 1,024，或键值合计超过 1 MiB，整批会交给后台线程。表占用的域配额在存储交还分配器后归还。如果所有配额此前都已用尽，紧接着申请同样大小的新表可能暂时返回配额错误。服务关闭会等待后台释放完成。
+//! 关闭或创建者退出时，宿主先使句柄失效。小表可直接释放，大表交给同域的后台线程释放，Actor 可以先处理后续消息。已分配的桶也计入大小，因此一张曾经很大、后来删空的表仍可在后台释放。创建者一次退出时，如果遗留超过 64 张表、已分配桶的容量总和超过 1,024，或键值合计超过 1 MiB，整批会交给后台线程。表占用的域配额在存储交还分配器后归还。如果同域的资源句柄均已占满，申请新句柄需等待回收。服务关闭会等待后台释放完成。
 module std_table.
 export_all.
 
-/// 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。
+/// 创建按需增长的表，容量由可用内存决定。
+new(): Result<u64, String> ->
+    std::table::new_unbounded().
+
+/// 创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
     std::table::new(max_entries, max_bytes).
 
@@ -125,3 +129,50 @@ get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<
         None -> Ok(None)
     end.
 
+/// 返回当前表内条目数量。
+size(table: u64): Result<u64, String> ->
+    std::table::len(table).
+
+/// 返回当前表已占用的逻辑键值字节数。
+used_bytes(table: u64): Result<u64, String> ->
+    std::table::used_bytes(table).
+
+/// 清空全表并返回删除的条目数量。
+clear(table: u64): Result<u64, String> ->
+    std::table::clear(table).
+
+/// 有界分片游标扫描。cursor=0 表示从头开始；返回的新 cursor=0 表示扫描结束。
+scan(table: u64, cursor: u64, limit: u64): Result<{u64, Vec<{Binary, Binary}>}, String> ->
+    std::table::scan(table, cursor, limit).
+
+/// 设置访问权限："public"、"protected" 或 "private"（仅创建者可修改）。
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::table::set_access(table, mode).
+
+/// 为表注册域内唯一名称（1..=128 字节）。名称已被占用返回 false。
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::table::register_name(table, name).
+
+/// 按名称查找同域已注册的 set 表句柄。
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::table::whereis(name).
+
+/// 返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。
+self_id(): Result<u64, String> ->
+    std::table::self_id().
+
+/// 返回当前表的所有者 Actor ID。
+owner_id(table: u64): Result<u64, String> ->
+    std::table::owner_id(table).
+
+/// 设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。
+set_heir(table: u64, heir: u64): Result<bool, String> ->
+    std::table::set_heir(table, heir).
+
+/// 立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
+give_away(table: u64, new_owner: u64): Result<bool, String> ->
+    std::table::give_away(table, new_owner).
+
+/// MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。
+memory_stats(): Result<{u64, u64, u64, u64}, String> ->
+    std::table::memory_stats().

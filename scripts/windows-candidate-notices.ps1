@@ -19,7 +19,7 @@ function Copy-CandidateNotices {
         throw 'The candidate dependency inventory is incomplete'
     }
 
-    $notices = @('ucell Windows x64 candidate', '', 'ucell workspace Cargo license declaration: MIT OR Apache-2.0', '',
+    $notices = @('cel Windows x64 candidate', '', 'cel workspace Cargo license declaration: MIT OR Apache-2.0', '',
         'Cargo dependencies selected for this Windows build, including build dependencies.',
         'The corresponding upstream license and notice files are in licenses/.', '')
     foreach ($dependency in $dependencies) {

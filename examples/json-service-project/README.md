@@ -1,8 +1,8 @@
 # 多文件 .cer Actor JSON 服务
 
 ```powershell
-cargo build -p ucell --locked --offline
-target/debug/ucell.exe run-project examples/json-service-project app --allow-io --timeout-ms 60000 --json
+cargo build -p cel --locked --offline
+target/debug/cel.exe run-project examples/json-service-project app --allow-io --timeout-ms 60000 --json
 ```
 
 默认监听 `127.0.0.1:4051`，四字节大端长度帧，请求 `{"add":2,"echo":["你好",true]}` 返回 `{"echo":["你好",true],"total":2}`。使用[现有客户端](../json-service/README.md)连接；启动端口、连接数和行协议选项目前在 `app.cer` 中配置，尚未接进程启动参数。

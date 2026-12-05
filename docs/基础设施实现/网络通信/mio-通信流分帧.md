@@ -1,8 +1,8 @@
 # 版本化 Actor Wire 消息的增量 TCP 分帧
 
-`ucell-net::wire_frames` 在已定义的 `ucell-wire` v1 规范信封外面，加了一层
+`cel-net::wire_frames` 在已定义的 `cel-wire` v1 规范信封外面，加了一层
 无歧义的 4 字节小端负载长度前缀。前缀本身不包含自己的 4 个字节；其负载长度
-不得超过 `ucell_wire::MAX_FRAME`（1 MiB）。内层信封已经编码了稳定的 Actor 类型、
+不得超过 `cel_wire::MAX_FRAME`（1 MiB）。内层信封已经编码了稳定的 Actor 类型、
 消息 handler ID、schema 版本、请求关联 ID 以及一份 SHA256 完整性校验和。
 
 `WireDecoder` 接受任意切分的 TCP 字节块，最多只保留一个不完整帧。它同时处理

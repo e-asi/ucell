@@ -6,7 +6,7 @@ version = 4
 name = "actor-counter"
 version = "0.0.1"
 dependencies = [
- "ucell-runtime",
+ "cel-runtime",
 ]
 
 [[package]]
@@ -37,26 +37,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "async-frame-demo"
 version = "0.0.1"
 dependencies = [
- "ucell-async-vm",
- "ucell-code-lifetime",
- "ucell-coro",
- "ucell-schema",
- "ucellc-continuation",
- "ucellc-parser",
+ "cel-async-vm",
+ "cel-code-lifetime",
+ "cel-coro",
+ "cel-schema",
+ "celc-continuation",
+ "celc-parser",
 ]
 
 [[package]]
 name = "async-ticket-demo"
 version = "0.0.1"
 dependencies = [
- "ucell-app",
- "ucell-code-lifetime",
- "ucell-effects-executor",
- "ucell-runtime",
- "ucell-schema",
+ "cel-app",
+ "cel-code-lifetime",
+ "cel-effects-executor",
+ "cel-runtime",
+ "cel-schema",
 ]
 
 [[package]]
@@ -112,17 +121,672 @@ dependencies = [
 ]
 
 [[package]]
-name = "cer-native-upgrade"
+name = "cel"
+version = "1.0.0-rc.1"
+dependencies = [
+ "cel-allocator",
+ "cel-arb",
+ "cel-distributed",
+ "cel-eval",
+ "celc",
+ "ed25519-dalek",
+]
+
+[[package]]
+name = "cel-abi"
+version = "0.0.1"
+
+[[package]]
+name = "cel-actor-async-wake-demo"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-effects-executor",
+ "cel-nested-vm",
+ "cel-scheduler",
+ "cel-schema",
+ "celc-continuation",
+ "celc-parser",
+]
+
+[[package]]
+name = "cel-actor-resume-demo"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-nested-vm",
+ "cel-scheduler",
+ "celc-mir",
+ "celc-parser",
+]
+
+[[package]]
+name = "cel-allocator"
+version = "0.0.1"
+dependencies = [
+ "mimalloc",
+]
+
+[[package]]
+name = "cel-app"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-runtime",
+ "cel-schema",
+ "cel-wire",
+ "sha2",
+]
+
+[[package]]
+name = "cel-arb"
 version = "0.0.1"
 dependencies = [
  "ed25519-dalek",
  "sha2",
- "ucell-app",
- "ucell-arb",
- "ucell-release",
- "ucell-runtime",
- "ucell-schema",
- "ucell-wire",
+]
+
+[[package]]
+name = "cel-async-host"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-async-vm",
+ "cel-code-lifetime",
+ "cel-coro",
+ "cel-effects-executor",
+ "cel-inbox",
+ "cel-lifecycle",
+ "cel-native-async",
+ "cel-runtime",
+ "cel-schema",
+ "cel-timer",
+ "celc-continuation",
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "cel-async-vm"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-coro",
+ "cel-schema",
+ "celc-continuation",
+ "celc-parser",
+]
+
+[[package]]
+name = "cel-cache"
+version = "0.0.1"
+dependencies = [
+ "cel-arb",
+ "sha2",
+]
+
+[[package]]
+name = "cel-code-lifetime"
+version = "0.0.1"
+
+[[package]]
+name = "cel-coro"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+]
+
+[[package]]
+name = "cel-counter"
+version = "0.0.1"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "cel-distributed"
+version = "0.0.1"
+dependencies = [
+ "cel-allocator",
+ "cel-mailbox",
+ "cel-runtime",
+ "cel-wire",
+ "getrandom 0.3.4",
+ "hmac",
+ "mio",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
+name = "cel-effects-executor"
+version = "0.0.1"
+
+[[package]]
+name = "cel-eval"
+version = "0.0.1"
+dependencies = [
+ "cel-allocator",
+ "cel-arb",
+ "cel-code-lifetime",
+ "cel-distributed",
+ "cel-mailbox",
+ "cel-nested-vm",
+ "cel-runtime",
+ "cel-scheduler",
+ "cel-schema",
+ "cel-table",
+ "cel-timer",
+ "cel-wire",
+ "celc-actor",
+ "celc-async-mir",
+ "celc-effects",
+ "celc-hir",
+ "celc-lexer",
+ "celc-mir",
+ "celc-ownership",
+ "celc-parser",
+ "celc-project",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.3.4",
+ "httparse",
+ "libc",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cel-inbox"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "fs2",
+ "sha2",
+]
+
+[[package]]
+name = "cel-io"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-lifecycle",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cel-lifecycle"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+]
+
+[[package]]
+name = "cel-loader"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-code-lifetime",
+ "libloading",
+ "sha2",
+]
+
+[[package]]
+name = "cel-mailbox"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.3.4",
+]
+
+[[package]]
+name = "cel-memory"
+version = "0.0.1"
+dependencies = [
+ "bumpalo",
+]
+
+[[package]]
+name = "cel-native-adapter"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-app",
+ "cel-code-lifetime",
+ "cel-loader",
+ "cel-runtime",
+ "cel-schema",
+]
+
+[[package]]
+name = "cel-native-async"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-async-vm",
+ "cel-code-lifetime",
+ "cel-coro",
+ "cel-loader",
+ "cel-schema",
+]
+
+[[package]]
+name = "cel-native-guest"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-schema",
+]
+
+[[package]]
+name = "cel-nested-vm"
+version = "0.0.1"
+dependencies = [
+ "allocator-api2",
+ "arc-swap",
+ "bytes",
+ "cel-async-vm",
+ "cel-code-lifetime",
+ "cel-coro",
+ "cel-distributed",
+ "cel-effects-executor",
+ "cel-io",
+ "cel-lifecycle",
+ "cel-loader",
+ "cel-mailbox",
+ "cel-net",
+ "cel-runtime",
+ "cel-scheduler",
+ "cel-schema",
+ "cel-table",
+ "cel-timer",
+ "cel-tls",
+ "cel-value-runtime",
+ "cel-wire",
+ "celc-actor",
+ "celc-async-mir",
+ "celc-continuation",
+ "celc-llvm",
+ "celc-mir",
+ "celc-parser",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "futures-util",
+ "getrandom 0.3.4",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "http",
+ "indexmap",
+ "libloading",
+ "mimalloc",
+ "quinn",
+ "sha2",
+ "stacker",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "cel-net"
+version = "0.0.1"
+dependencies = [
+ "cel-app",
+ "cel-code-lifetime",
+ "cel-io",
+ "cel-lifecycle",
+ "cel-runtime",
+ "cel-schema",
+ "cel-tls",
+ "cel-wire",
+ "getrandom 0.3.4",
+ "libc",
+ "mio",
+ "sha2",
+]
+
+[[package]]
+name = "cel-noded"
+version = "1.0.0-rc.1"
+dependencies = [
+ "cel-distributed",
+]
+
+[[package]]
+name = "cel-protocol"
+version = "0.0.1"
+
+[[package]]
+name = "cel-release"
+version = "0.0.1"
+dependencies = [
+ "cel-abi",
+ "cel-app",
+ "cel-arb",
+ "cel-async-host",
+ "cel-async-vm",
+ "cel-cache",
+ "cel-code-lifetime",
+ "cel-counter",
+ "cel-effects-executor",
+ "cel-inbox",
+ "cel-lifecycle",
+ "cel-loader",
+ "cel-native-adapter",
+ "cel-nested-vm",
+ "cel-net",
+ "cel-runtime",
+ "cel-schema",
+ "cel-timer",
+ "cel-wire",
+ "celc-continuation",
+ "celc-parser",
+ "ed25519-dalek",
+ "sha2",
+]
+
+[[package]]
+name = "cel-rpc"
+version = "0.0.1"
+dependencies = [
+ "cel-runtime",
+]
+
+[[package]]
+name = "cel-runtime"
+version = "0.0.1"
+dependencies = [
+ "cel-scheduler",
+]
+
+[[package]]
+name = "cel-scheduler"
+version = "0.0.1"
+dependencies = [
+ "crossbeam-deque",
+ "libc",
+]
+
+[[package]]
+name = "cel-schema"
+version = "0.0.1"
+
+[[package]]
+name = "cel-store"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "sha2",
+]
+
+[[package]]
+name = "cel-supervisor"
+version = "0.0.1"
+dependencies = [
+ "cel-runtime",
+]
+
+[[package]]
+name = "cel-table"
+version = "0.0.1"
+dependencies = [
+ "indexmap",
+]
+
+[[package]]
+name = "cel-timer"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-lifecycle",
+ "cel-runtime",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cel-tls"
+version = "0.0.1"
+dependencies = [
+ "rustls",
+ "rustls-pemfile",
+ "webpki-roots",
+]
+
+[[package]]
+name = "cel-upgrade"
+version = "0.0.1"
+dependencies = [
+ "cel-code-lifetime",
+ "cel-runtime",
+ "cel-schema",
+]
+
+[[package]]
+name = "cel-value-audit"
+version = "0.0.1"
+dependencies = [
+ "cel-value-runtime",
+]
+
+[[package]]
+name = "cel-value-runtime"
+version = "0.0.1"
+dependencies = [
+ "celc-mir",
+ "celc-parser",
+]
+
+[[package]]
+name = "cel-vm-actor-bridge-demo"
+version = "0.0.1"
+dependencies = [
+ "cel-cache",
+ "cel-code-lifetime",
+ "cel-nested-vm",
+ "cel-release",
+ "cel-runtime",
+ "cel-schema",
+ "celc-actor",
+ "celc-async-mir",
+ "celc-mir",
+ "celc-parser",
+ "ed25519-dalek",
+]
+
+[[package]]
+name = "cel-wire"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "sha2",
+]
+
+[[package]]
+name = "celc"
+version = "1.0.0-rc.1"
+dependencies = [
+ "cel-eval",
+ "cel-nested-vm",
+ "celc-actor",
+ "celc-async-llvm",
+ "celc-async-mir",
+ "celc-compat",
+ "celc-continuation",
+ "celc-effects",
+ "celc-hir",
+ "celc-lexer",
+ "celc-llvm",
+ "celc-mir",
+ "celc-native-async",
+ "celc-ownership",
+ "celc-packager",
+ "celc-parser",
+ "celc-project",
+ "ed25519-dalek",
+]
+
+[[package]]
+name = "celc-actor"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "cel-wire",
+ "celc-async-mir",
+ "celc-effects",
+ "celc-hir",
+ "celc-llvm",
+ "celc-mir",
+ "celc-native-async",
+ "celc-ownership",
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "celc-async-llvm"
+version = "0.0.1"
+dependencies = [
+ "celc-async-mir",
+ "celc-continuation",
+ "celc-parser",
+]
+
+[[package]]
+name = "celc-async-mir"
+version = "0.0.1"
+dependencies = [
+ "celc-continuation",
+ "celc-effects",
+ "celc-hir",
+ "celc-mir",
+ "celc-ownership",
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "celc-compat"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "celc-actor",
+ "celc-parser",
+]
+
+[[package]]
+name = "celc-continuation"
+version = "0.0.1"
+dependencies = [
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "celc-effects"
+version = "0.0.1"
+dependencies = [
+ "celc-parser",
+]
+
+[[package]]
+name = "celc-hir"
+version = "0.0.1"
+dependencies = [
+ "celc-parser",
+]
+
+[[package]]
+name = "celc-lexer"
+version = "0.0.1"
+
+[[package]]
+name = "celc-llvm"
+version = "0.0.1"
+dependencies = [
+ "celc-mir",
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "celc-mir"
+version = "0.0.1"
+dependencies = [
+ "base64ct",
+ "celc-parser",
+ "hmac",
+ "memchr",
+ "ring",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "celc-native-async"
+version = "0.0.1"
+dependencies = [
+ "cel-schema",
+ "celc-async-llvm",
+ "celc-async-mir",
+ "celc-continuation",
+ "celc-parser",
+ "sha2",
+]
+
+[[package]]
+name = "celc-ownership"
+version = "0.0.1"
+dependencies = [
+ "celc-hir",
+ "celc-parser",
+]
+
+[[package]]
+name = "celc-packager"
+version = "0.0.1"
+dependencies = [
+ "cel-arb",
+ "cel-schema",
+ "cel-wire",
+ "ed25519-dalek",
+ "sha2",
+]
+
+[[package]]
+name = "celc-parser"
+version = "0.0.1"
+dependencies = [
+ "celc-lexer",
+]
+
+[[package]]
+name = "celc-project"
+version = "1.0.0-rc.1"
+dependencies = [
+ "celc-async-mir",
+ "celc-llvm",
+ "celc-parser",
+ "serde_json",
+]
+
+[[package]]
+name = "cer-native-upgrade"
+version = "0.0.1"
+dependencies = [
+ "cel-app",
+ "cel-arb",
+ "cel-release",
+ "cel-runtime",
+ "cel-schema",
+ "cel-wire",
+ "ed25519-dalek",
+ "sha2",
 ]
 
 [[package]]
@@ -687,9 +1351,9 @@ dependencies = [
 name = "hot-upgrade-game"
 version = "0.0.1"
 dependencies = [
- "ucell-code-lifetime",
- "ucell-schema",
- "ucell-upgrade",
+ "cel-code-lifetime",
+ "cel-schema",
+ "cel-upgrade",
 ]
 
 [[package]]
@@ -812,32 +1476,32 @@ dependencies = [
 name = "native-async-demo"
 version = "0.0.1"
 dependencies = [
+ "cel-abi",
+ "cel-arb",
+ "cel-release",
+ "cel-runtime",
+ "cel-schema",
  "ed25519-dalek",
- "ucell-abi",
- "ucell-arb",
- "ucell-release",
- "ucell-runtime",
- "ucell-schema",
 ]
 
 [[package]]
 name = "native-async-guest"
 version = "0.0.1"
 dependencies = [
- "ucell-abi",
- "ucell-schema",
+ "cel-abi",
+ "cel-schema",
 ]
 
 [[package]]
 name = "native-hot-upgrade"
 version = "0.0.1"
 dependencies = [
+ "cel-app",
+ "cel-arb",
+ "cel-release",
+ "cel-runtime",
+ "cel-schema",
  "ed25519-dalek",
- "ucell-app",
- "ucell-arb",
- "ucell-release",
- "ucell-runtime",
- "ucell-schema",
 ]
 
 [[package]]
@@ -1445,641 +2109,6 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
-name = "ucell"
-version = "1.0.0-rc.1"
-dependencies = [
- "ed25519-dalek",
- "ucell-allocator",
- "ucell-arb",
- "ucell-distributed",
- "ucell-eval",
- "ucellc",
-]
-
-[[package]]
-name = "ucell-abi"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-actor-async-wake-demo"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-effects-executor",
- "ucell-nested-vm",
- "ucell-scheduler",
- "ucell-schema",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-actor-resume-demo"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-nested-vm",
- "ucell-scheduler",
- "ucellc-mir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-allocator"
-version = "0.0.1"
-dependencies = [
- "mimalloc",
-]
-
-[[package]]
-name = "ucell-app"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-code-lifetime",
- "ucell-runtime",
- "ucell-schema",
- "ucell-wire",
-]
-
-[[package]]
-name = "ucell-arb"
-version = "0.0.1"
-dependencies = [
- "ed25519-dalek",
- "sha2",
-]
-
-[[package]]
-name = "ucell-async-host"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-abi",
- "ucell-async-vm",
- "ucell-code-lifetime",
- "ucell-coro",
- "ucell-effects-executor",
- "ucell-inbox",
- "ucell-lifecycle",
- "ucell-native-async",
- "ucell-runtime",
- "ucell-schema",
- "ucell-timer",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-async-vm"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-coro",
- "ucell-schema",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-cache"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-arb",
-]
-
-[[package]]
-name = "ucell-code-lifetime"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-coro"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
-]
-
-[[package]]
-name = "ucell-counter"
-version = "0.0.1"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "ucell-distributed"
-version = "0.0.1"
-dependencies = [
- "getrandom 0.3.4",
- "hmac",
- "mio",
- "sha2",
- "subtle",
- "ucell-allocator",
- "ucell-mailbox",
- "ucell-runtime",
- "ucell-wire",
-]
-
-[[package]]
-name = "ucell-effects-executor"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-eval"
-version = "0.0.1"
-dependencies = [
- "ed25519-dalek",
- "ucell-allocator",
- "ucell-arb",
- "ucell-code-lifetime",
- "ucell-distributed",
- "ucell-mailbox",
- "ucell-nested-vm",
- "ucell-runtime",
- "ucell-wire",
- "ucellc-actor",
- "ucellc-async-mir",
- "ucellc-effects",
- "ucellc-hir",
- "ucellc-lexer",
- "ucellc-mir",
- "ucellc-ownership",
- "ucellc-parser",
- "ucellc-project",
-]
-
-[[package]]
-name = "ucell-inbox"
-version = "0.0.1"
-dependencies = [
- "fs2",
- "sha2",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-io"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-lifecycle",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ucell-lifecycle"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
-]
-
-[[package]]
-name = "ucell-loader"
-version = "0.0.1"
-dependencies = [
- "libloading",
- "sha2",
- "ucell-abi",
- "ucell-code-lifetime",
-]
-
-[[package]]
-name = "ucell-mailbox"
-version = "0.0.1"
-dependencies = [
- "getrandom 0.3.4",
-]
-
-[[package]]
-name = "ucell-memory"
-version = "0.0.1"
-dependencies = [
- "bumpalo",
-]
-
-[[package]]
-name = "ucell-native-adapter"
-version = "0.0.1"
-dependencies = [
- "ucell-abi",
- "ucell-app",
- "ucell-code-lifetime",
- "ucell-loader",
- "ucell-runtime",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-native-async"
-version = "0.0.1"
-dependencies = [
- "ucell-abi",
- "ucell-async-vm",
- "ucell-code-lifetime",
- "ucell-coro",
- "ucell-loader",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-native-guest"
-version = "0.0.1"
-dependencies = [
- "ucell-abi",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-nested-vm"
-version = "0.0.1"
-dependencies = [
- "allocator-api2",
- "bytes",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "futures-util",
- "getrandom 0.3.4",
- "h2",
- "h3",
- "h3-quinn",
- "http",
- "indexmap",
- "libloading",
- "mimalloc",
- "quinn",
- "sha2",
- "stacker",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "ucell-async-vm",
- "ucell-code-lifetime",
- "ucell-coro",
- "ucell-distributed",
- "ucell-effects-executor",
- "ucell-io",
- "ucell-lifecycle",
- "ucell-loader",
- "ucell-mailbox",
- "ucell-net",
- "ucell-runtime",
- "ucell-scheduler",
- "ucell-schema",
- "ucell-table",
- "ucell-tls",
- "ucell-value-runtime",
- "ucell-wire",
- "ucellc-actor",
- "ucellc-async-mir",
- "ucellc-continuation",
- "ucellc-llvm",
- "ucellc-mir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-net"
-version = "0.0.1"
-dependencies = [
- "getrandom 0.3.4",
- "libc",
- "mio",
- "sha2",
- "ucell-app",
- "ucell-code-lifetime",
- "ucell-io",
- "ucell-lifecycle",
- "ucell-runtime",
- "ucell-schema",
- "ucell-tls",
- "ucell-wire",
-]
-
-[[package]]
-name = "ucell-noded"
-version = "1.0.0-rc.1"
-dependencies = [
- "ucell-distributed",
-]
-
-[[package]]
-name = "ucell-protocol"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-release"
-version = "0.0.1"
-dependencies = [
- "ed25519-dalek",
- "sha2",
- "ucell-abi",
- "ucell-app",
- "ucell-arb",
- "ucell-async-host",
- "ucell-async-vm",
- "ucell-cache",
- "ucell-code-lifetime",
- "ucell-counter",
- "ucell-effects-executor",
- "ucell-inbox",
- "ucell-lifecycle",
- "ucell-loader",
- "ucell-native-adapter",
- "ucell-nested-vm",
- "ucell-net",
- "ucell-runtime",
- "ucell-schema",
- "ucell-timer",
- "ucell-wire",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-rpc"
-version = "0.0.1"
-dependencies = [
- "ucell-runtime",
-]
-
-[[package]]
-name = "ucell-runtime"
-version = "0.0.1"
-dependencies = [
- "ucell-scheduler",
-]
-
-[[package]]
-name = "ucell-scheduler"
-version = "0.0.1"
-dependencies = [
- "crossbeam-deque",
-]
-
-[[package]]
-name = "ucell-schema"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-store"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-supervisor"
-version = "0.0.1"
-dependencies = [
- "ucell-runtime",
-]
-
-[[package]]
-name = "ucell-table"
-version = "0.0.1"
-
-[[package]]
-name = "ucell-timer"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-lifecycle",
- "ucell-runtime",
-]
-
-[[package]]
-name = "ucell-tls"
-version = "0.0.1"
-dependencies = [
- "rustls",
- "rustls-pemfile",
- "webpki-roots",
-]
-
-[[package]]
-name = "ucell-upgrade"
-version = "0.0.1"
-dependencies = [
- "ucell-code-lifetime",
- "ucell-runtime",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucell-value-audit"
-version = "0.0.1"
-dependencies = [
- "ucell-value-runtime",
-]
-
-[[package]]
-name = "ucell-value-runtime"
-version = "0.0.1"
-dependencies = [
- "ucellc-mir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-vm-actor-bridge-demo"
-version = "0.0.1"
-dependencies = [
- "ed25519-dalek",
- "ucell-cache",
- "ucell-code-lifetime",
- "ucell-nested-vm",
- "ucell-release",
- "ucell-runtime",
- "ucell-schema",
- "ucellc-actor",
- "ucellc-async-mir",
- "ucellc-mir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucell-wire"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-schema",
-]
-
-[[package]]
-name = "ucellc"
-version = "1.0.0-rc.1"
-dependencies = [
- "ed25519-dalek",
- "ucell-eval",
- "ucell-nested-vm",
- "ucellc-actor",
- "ucellc-async-llvm",
- "ucellc-async-mir",
- "ucellc-compat",
- "ucellc-continuation",
- "ucellc-effects",
- "ucellc-hir",
- "ucellc-lexer",
- "ucellc-llvm",
- "ucellc-mir",
- "ucellc-native-async",
- "ucellc-ownership",
- "ucellc-packager",
- "ucellc-parser",
- "ucellc-project",
-]
-
-[[package]]
-name = "ucellc-actor"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-schema",
- "ucell-wire",
- "ucellc-async-mir",
- "ucellc-effects",
- "ucellc-hir",
- "ucellc-llvm",
- "ucellc-mir",
- "ucellc-native-async",
- "ucellc-ownership",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-async-llvm"
-version = "0.0.1"
-dependencies = [
- "ucellc-async-mir",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-async-mir"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucellc-continuation",
- "ucellc-effects",
- "ucellc-hir",
- "ucellc-mir",
- "ucellc-ownership",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-compat"
-version = "0.0.1"
-dependencies = [
- "ucell-schema",
- "ucellc-actor",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-continuation"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-effects"
-version = "0.0.1"
-dependencies = [
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-hir"
-version = "0.0.1"
-dependencies = [
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-lexer"
-version = "0.0.1"
-
-[[package]]
-name = "ucellc-llvm"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucellc-mir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-mir"
-version = "0.0.1"
-dependencies = [
- "base64ct",
- "hmac",
- "memchr",
- "ring",
- "serde_json",
- "sha1",
- "sha2",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-native-async"
-version = "0.0.1"
-dependencies = [
- "sha2",
- "ucell-schema",
- "ucellc-async-llvm",
- "ucellc-async-mir",
- "ucellc-continuation",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-ownership"
-version = "0.0.1"
-dependencies = [
- "ucellc-hir",
- "ucellc-parser",
-]
-
-[[package]]
-name = "ucellc-packager"
-version = "0.0.1"
-dependencies = [
- "ed25519-dalek",
- "sha2",
- "ucell-arb",
- "ucell-schema",
- "ucell-wire",
-]
-
-[[package]]
-name = "ucellc-parser"
-version = "0.0.1"
-dependencies = [
- "ucellc-lexer",
-]
-
-[[package]]
-name = "ucellc-project"
-version = "0.0.1"
-dependencies = [
- "ucellc-async-mir",
- "ucellc-llvm",
- "ucellc-parser",
-]
 
 [[package]]
 name = "unicode-ident"

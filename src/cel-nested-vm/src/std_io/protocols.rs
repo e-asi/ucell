@@ -1,0 +1,452 @@
+use super::*;
+use std::any::Any;
+use tokio::sync::oneshot;
+
+mod http2;
+mod http3;
+mod http_fields;
+mod ws;
+
+type Resources = Arc<Mutex<BTreeMap<u64, Entry>>>;
+/// Close the selected handles and their accepted request streams. Accepted
+/// connections have their own lifetime independent of the listener.
+fn retire_entries(table: &Resources, predicate: impl Fn(u64, &Entry) -> bool) {
+    let mut table = lock(table);
+    let retired: std::collections::HashSet<_> = table
+        .iter()
+        .filter_map(|(&id, e)| predicate(id, e).then_some(id))
+        .collect();
+    if retired.is_empty() {
+        return;
+    }
+    table.retain(|&id, e| {
+        if retired.contains(&id) || e.parent.is_some_and(|parent| retired.contains(&parent)) {
+            e.closed.send_replace(true);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+type Payload = Arc<dyn Any + Send + Sync>;
+struct Entry {
+    _slot: sockets::SocketSlot,
+    module: &'static str,
+    owner: Option<Arc<SocketOwner>>,
+    payload: Payload,
+    parent: Option<u64>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+/// Resources created by this operation stay provisional until publication.
+pub(super) struct Context {
+    table: Resources,
+    module: &'static str,
+    owner: Option<Arc<SocketOwner>>,
+    parent: Option<u64>,
+    slots: sockets::SocketSlots,
+    bytes: usize,
+    created: Vec<u64>,
+    owner_only: bool,
+}
+
+impl Context {
+    fn owns(&self, entry: &Entry) -> bool {
+        match (&self.owner, &entry.owner) {
+            (Some(caller), Some(owner)) => caller.actor_id == owner.actor_id,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn limit(&self) -> usize {
+        self.bytes
+    }
+    fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
+        let mut table = lock(&self.table);
+        let slot = self.slots.acquire().map_err(|e| e.to_string())?;
+        if self.parent.is_some_and(|id| !table.contains_key(&id)) {
+            return Err("parent session closed".into());
+        }
+        let id = loop {
+            let candidate = getrandom::u64().map_err(|err| err.to_string())? | (1 << 63);
+            if !table.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        table.insert(
+            id,
+            Entry {
+                _slot: slot,
+                module: self.module,
+                owner: self.owner.clone(),
+                payload: Arc::new(value),
+                parent: self.parent,
+                closed: tokio::sync::watch::channel(false).0,
+            },
+        );
+        self.created.push(id);
+        Ok(Value::U64(id))
+    }
+    fn get<T: Any + Send + Sync>(&self, id: u64) -> Result<Arc<T>, String> {
+        lock(&self.table)
+            .get(&id)
+            .filter(|entry| entry.module == self.module && (!self.owner_only || self.owns(entry)))
+            .and_then(|entry| entry.payload.clone().downcast::<T>().ok())
+            .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into())
+    }
+    fn close(&self, id: u64) -> Result<bool, String> {
+        let mut table = lock(&self.table);
+        let Some(entry) = table.get(&id).filter(|entry| entry.module == self.module) else {
+            return Ok(false);
+        };
+        if !self.owns(entry) {
+            return Err("only the controlling Actor can close this protocol handle".into());
+        }
+        table.retain(|&key, e| {
+            if key == id || e.parent == Some(id) {
+                e.closed.send_replace(true);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(true)
+    }
+    #[cfg(test)]
+    fn test(module: &'static str, limit: usize) -> Self {
+        Self {
+            table: Default::default(),
+            module,
+            owner: None,
+            parent: None,
+            slots: sockets::SocketSlots::new(32),
+            bytes: limit,
+            created: vec![],
+            owner_only: false,
+        }
+    }
+    pub(super) fn publish(&mut self) {
+        self.created.clear();
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !self.created.is_empty() {
+            retire_entries(&self.table, |id, _| self.created.contains(&id));
+        }
+    }
+}
+
+struct Pending {
+    job: Job,
+    task: tokio::task::JoinHandle<()>,
+    receiver: oneshot::Receiver<(Result<Value, String>, Context)>,
+    cancel_handle: Option<(u64, &'static str, u64)>,
+}
+pub(super) struct Driver {
+    runtime: Option<tokio::runtime::Runtime>,
+    table: Resources,
+    slots: sockets::SocketSlots,
+    pending: Vec<Pending>,
+}
+impl Driver {
+    pub(super) fn new(slots: sockets::SocketSlots) -> Self {
+        Self {
+            runtime: None,
+            table: Default::default(),
+            slots,
+            pending: vec![],
+        }
+    }
+    pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
+        use std::ops::Bound::{Excluded,Unbounded};
+        Some(self.table.try_lock().ok()?.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,e)|
+            ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}).collect())
+    }
+    pub(super) fn len(&self) -> usize {
+        lock(&self.table).len()
+    }
+    pub(super) fn retire(&self, actor: u64) {
+        retire_entries(&self.table, |_, e| {
+            e.owner.as_ref().is_some_and(|o| o.actor_id == actor)
+        });
+    }
+    pub(super) fn adopt(&self, source: u64, owner: SocketOwner) -> Context {
+        let owner = Arc::new(owner);
+        let mut adopted = Vec::new();
+        for (&id, entry) in lock(&self.table).iter_mut() {
+            if entry
+                .owner
+                .as_ref()
+                .is_some_and(|entry| entry.actor_id == source)
+            {
+                entry.owner = Some(owner.clone());
+                adopted.push(id);
+            }
+        }
+        // Reuse the publication guard so cancellation closes adopted resources.
+        Context {
+            table: self.table.clone(),
+            module: "",
+            owner: Some(owner),
+            parent: None,
+            slots: self.slots.clone(),
+            bytes: 0,
+            created: adopted,
+            owner_only: false,
+        }
+    }
+    pub(super) fn submit(&mut self, mut job: Job, replies: &mut VecDeque<Completed>) {
+        if !job.effect.begin_submission() {
+            return;
+        }
+        if self.runtime.is_none() {
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("cel-protocol")
+                .build()
+            {
+                Ok(runtime) => self.runtime = Some(runtime),
+                Err(e) => {
+                    if let Some(reply) = complete(job, Err(e.to_string())) {
+                        replies.push_back(reply);
+                    }
+                    return;
+                }
+            }
+        }
+        let (module, op) = job
+            .effect
+            .request()
+            .callee
+            .strip_prefix("std::")
+            .unwrap()
+            .split_once("::")
+            .unwrap();
+        let module = match module {
+            "ws" => "ws",
+            "http2" => "http2",
+            "http3" => "http3",
+            _ => unreachable!(),
+        };
+        let op = op.to_owned();
+        let args = job.effect.take_arguments();
+        let shared = &job.permit.shared;
+        let owner_only = matches!(
+            (module, op.as_str()),
+            ("ws", "recv" | "send") | (_, "read_request" | "respond")
+        );
+        let owner = Arc::new(SocketOwner::for_effect(
+            &job.effect,
+            job.effect.socket_owner(),
+        ));
+        let mut cx = Context {
+            table: self.table.clone(),
+            module,
+            owner: Some(owner.clone()),
+            parent: if op == "accept_request" {
+                match args.first() {
+                    Some(Value::U64(h)) => Some(*h),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            slots: self.slots.clone(),
+            bytes: shared.config.max_bytes,
+            created: vec![],
+            owner_only,
+        };
+        let (watched, cancel_handle) = match args.first() {
+            Some(Value::U64(id)) if op != "close" => lock(&self.table)
+                .get(id)
+                .filter(|entry| entry.module == module && (!owner_only || cx.owns(entry)))
+                .map_or((None, None), |entry| {
+                    (
+                        Some(entry.closed.clone()),
+                        owner_only.then_some((*id, module, owner.actor_id)),
+                    )
+                }),
+            _ => (None, None),
+        };
+        let (tx, receiver) = oneshot::channel();
+        let wake = shared.waker.clone();
+        let reservation = job.permit.clone();
+        let task = self.runtime.as_ref().unwrap().spawn(async move {
+            let _reservation = reservation;
+            let result = if op == "close" {
+                match args.as_slice() {
+                    [Value::U64(id)] => cx.close(*id).map(Value::Bool),
+                    _ => Err("close requires a handle".into()),
+                }
+            } else {
+                let cancelled = async {
+                    if let Some(sender) = watched {
+                        let mut signal = sender.subscribe();
+                        let _ = signal.wait_for(|closed| *closed).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let operation = async {
+                    match module {
+                        "ws" => ws::run(&mut cx, &op, args).await,
+                        "http2" => http2::run(&mut cx, &op, args).await,
+                        _ => http3::run(&mut cx, &op, args).await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancelled => Err("protocol handle was closed".into()),
+                    result = operation => result,
+                }
+            };
+            let _ = tx.send((result, cx));
+            let _ = wake.wake();
+        });
+        self.pending.push(Pending {
+            job,
+            task,
+            receiver,
+            cancel_handle,
+        });
+    }
+    pub(super) fn poll(&mut self, replies: &mut VecDeque<Completed>) {
+        use oneshot::error::TryRecvError;
+        retire_entries(&self.table, |_, e| {
+            e.owner.as_ref().is_some_and(|o| o.expired())
+        });
+        let mut i = 0;
+        while i < self.pending.len() {
+            let item = &mut self.pending[i];
+            let cancelled = !live(&item.job.permit.shared, &item.job.effect)
+                || Instant::now() >= item.job.deadline;
+            let answer = if cancelled {
+                Err(TryRecvError::Closed)
+            } else {
+                item.receiver.try_recv()
+            };
+            if matches!(answer, Err(TryRecvError::Empty)) {
+                i += 1;
+                continue;
+            }
+            let item = self.pending.swap_remove(i);
+            match answer {
+                Ok((result, context)) => {
+                    let success = result.is_ok();
+                    if let Some(mut reply) = complete(item.job, result) {
+                        if success {
+                            reply.protocol = Some(context);
+                        }
+                        replies.push_back(reply);
+                    }
+                }
+                Err(_) => {
+                    item.task.abort();
+                    if let Some((id, module, actor)) = item.cancel_handle {
+                        retire_entries(&self.table, |key, entry| {
+                            key == id
+                                && entry.module == module
+                                && entry
+                                    .owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.actor_id == actor)
+                        });
+                    }
+                    if let Some(reply) = complete(
+                        item.job,
+                        Err("protocol operation cancelled or timed out".into()),
+                    ) {
+                        replies.push_back(reply);
+                    }
+                }
+            }
+        }
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        for p in self.pending.drain(..) {
+            p.task.abort();
+            p.job.effect.cancel_wait();
+        }
+        lock(&self.table).clear();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault> {
+    let req = effect.request();
+    let (params, out) = builtins::protocol_signature(&req.callee)
+        .ok_or_else(|| invalid("unknown protocol operation"))?;
+    let binaries = || ValueShape::Vector(Box::new(ValueShape::Binary));
+    let shape = match out {
+        "u64" => ValueShape::U64,
+        "String" => ValueShape::HeapText,
+        "bool" => ValueShape::Bool,
+        "Vec<Binary>" => binaries(),
+        _ => return Err(invalid("protocol result type")),
+    };
+    if req.result_shape
+        != Some(ValueShape::Result(
+            Box::new(shape),
+            Box::new(ValueShape::HeapText),
+        ))
+        || params.len() != req.arguments.len()
+    {
+        return Err(invalid("protocol signature mismatch"));
+    }
+    let mut size = 128;
+    for ((field, kind), v) in params.iter().zip(&req.arguments) {
+        size += match (*kind, v) {
+            ("u64", Value::U64(_)) => 8,
+            ("String", Value::Text(text))
+                if text.len()
+                    <= if matches!(*field, "certificate" | "key" | "ca") {
+                        65536
+                    } else {
+                        8192
+                    } =>
+            {
+                text.len()
+            }
+            ("Binary", Value::Bytes(b)) if b.len() <= config.max_bytes => b.len(),
+            ("Vec<String>", Value::Vector { elements, .. }) if elements.len() <= 32 => {
+                let mut total = 0;
+                for v in elements {
+                    let Value::Text(s) = v else {
+                        return Err(invalid("expected protocol name"));
+                    };
+                    if s.len() > 128 {
+                        return Err(invalid("protocol name exceeds 128 bytes"));
+                    }
+                    total += s.len();
+                }
+                total
+            }
+            ("Vec<Binary>", Value::Vector { elements, .. }) if elements.len() <= 200 => {
+                let mut total = 0;
+                for v in elements {
+                    let Value::Bytes(b) = v else {
+                        return Err(invalid("header must be binary"));
+                    };
+                    total += b.len();
+                    if total > 16384 {
+                        return Err(invalid("headers exceed 16KiB"));
+                    }
+                }
+                total
+            }
+            _ => return Err(invalid("protocol argument type or size limit")),
+        };
+    }
+    if out == "Vec<Binary>" {
+        size += config.max_bytes + 16384;
+    }
+    Ok(size)
+}

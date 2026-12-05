@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc,mpsc};
 use std::time::Duration;
-use ucell_app::{self,GuestError,GuestProgram};
-use ucell_code_lifetime::CodeImage;
-use ucell_effects_executor::EffectExecutor;
-use ucell_runtime::Runtime;
-use ucell_schema::{decode,Field,Kind,Schema,Value};
+use cel_app::{self,GuestError,GuestProgram};
+use cel_code_lifetime::CodeImage;
+use cel_effects_executor::EffectExecutor;
+use cel_runtime::Runtime;
+use cel_schema::{decode,Field,Kind,Schema,Value};
 
 fn program(version:u32)->Arc<GuestProgram>{
  let mut fields=vec![Field{id:1,name:"balance".into(),kind:Kind::I64,default:None}];
@@ -31,7 +31,7 @@ fn program(version:u32)->Arc<GuestProgram>{
 }
 fn main(){
  let runtime=Runtime::new(2,16).expect("Actor scheduler");
- let actor=ucell_app::spawn(&runtime,32,program(1),
+ let actor=cel_app::spawn(&runtime,32,program(1),
   Value::Record(BTreeMap::from([(1,Value::I64(0))]))
  ).expect("spawn Actor");
  let mut pool=EffectExecutor::new(2,8).expect("bounded effect pool");
@@ -57,7 +57,7 @@ fn main(){
  actor.migrate_additive(program(2)).expect("additive migration");
  unblock_tx.send(()).expect("finish slow effect");
  let stale=result_rx.recv_timeout(Duration::from_secs(2)).expect("stale response");
- assert_eq!(stale,Err(ucell_app::CallError::Guest(GuestError::StateConflict)));
+ assert_eq!(stale,Err(cel_app::CallError::Guest(GuestError::StateConflict)));
 
  // A new invocation reads version 2 and preserves all required fields.
  let fresh_ticket=actor.snapshot_ticket().expect("current state");

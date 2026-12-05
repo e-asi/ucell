@@ -1,0 +1,72 @@
+//! Redis 风格有序集合共享表（`zset_table`）。
+//!
+//! 独立于 4 张核心 Erlang ETS 表，专用于排行榜、优先级队列和分数区间查询。
+//! 支持 O(1) 分数查询、O(log N) 增删改与分数区间扫描，以及访问控制、命名注册、heir 继承与 give_away 移交。
+module std_zset_table.
+export_all.
+
+new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
+    std::zset_table::new(max_entries, max_bytes).
+
+close(table: u64): Result<bool, String> ->
+    std::zset_table::close(table).
+
+size(table: u64): Result<u64, String> ->
+    std::zset_table::len(table).
+
+zcard(table: u64): Result<u64, String> ->
+    std::zset_table::len(table).
+
+used_bytes(table: u64): Result<u64, String> ->
+    std::zset_table::used_bytes(table).
+
+clear(table: u64): Result<u64, String> ->
+    std::zset_table::clear(table).
+
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::zset_table::set_access(table, mode).
+
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::zset_table::register_name(table, name).
+
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::zset_table::whereis(name).
+
+self_id(): Result<u64, String> ->
+    std::zset_table::self_id().
+
+owner_id(table: u64): Result<u64, String> ->
+    std::zset_table::owner_id(table).
+
+set_heir(table: u64, heir: u64): Result<bool, String> ->
+    std::zset_table::set_heir(table, heir).
+
+give_away(table: u64, new_owner: u64): Result<bool, String> ->
+    std::zset_table::give_away(table, new_owner).
+
+zadd(table: u64, member: Binary, score: f64): Result<bool, String> ->
+    std::zset_table::zadd(table, member, score).
+
+zincrby(table: u64, member: Binary, delta: f64): Result<f64, String> ->
+    std::zset_table::zincrby(table, member, delta).
+
+zscore(table: u64, member: Binary): Result<Option<f64>, String> ->
+    std::zset_table::zscore(table, member).
+
+zrem(table: u64, member: Binary): Result<bool, String> ->
+    std::zset_table::zrem(table, member).
+
+zrank(table: u64, member: Binary): Result<Option<u64>, String> ->
+    std::zset_table::zrank(table, member).
+
+zrevrank(table: u64, member: Binary): Result<Option<u64>, String> ->
+    std::zset_table::zrevrank(table, member).
+
+zrange(table: u64, start: u64, stop: u64): Result<Vec<{Binary, f64}>, String> ->
+    std::zset_table::zrange(table, start, stop).
+
+zrevrange(table: u64, start: u64, stop: u64): Result<Vec<{Binary, f64}>, String> ->
+    std::zset_table::zrevrange(table, start, stop).
+
+zrange_by_score(table: u64, min_score: f64, max_score: f64, limit: u64): Result<Vec<{Binary, f64}>, String> ->
+    std::zset_table::zrange_by_score(table, min_score, max_score, limit).

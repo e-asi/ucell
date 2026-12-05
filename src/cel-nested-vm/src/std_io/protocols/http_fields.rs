@@ -1,0 +1,62 @@
+use super::Value;
+use http::{HeaderMap,HeaderName,HeaderValue,Method,StatusCode,Uri};
+
+/// Validate representation length on both sides of a bounded HTTP exchange.
+/// HEAD and 304 metadata may describe the length of the selected representation.
+pub(super) fn check_body(
+    fields: &HeaderMap, size: usize, response: Option<(&Method, StatusCode)>,
+) -> Result<(), String> {
+    use http::header::CONTENT_LENGTH;
+    let metadata = response.is_some_and(|(method, status)| {
+        *method == Method::HEAD || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    });
+    if metadata && size != 0 {
+        return Err("unexpected HTTP response body".into());
+    }
+    if response.is_some_and(|(_, status)| status == StatusCode::NO_CONTENT) && fields.contains_key(CONTENT_LENGTH) {
+        return Err("204 responses cannot contain content-length".into());
+    }
+    let mut expected = None;
+    for value in fields.get_all(CONTENT_LENGTH) {
+        let value = value.to_str().map_err(|_| "invalid HTTP content-length")?;
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid HTTP content-length".into());
+        }
+        let n = value.parse::<u64>().map_err(|_| "invalid HTTP content-length")?;
+        if expected.replace(n).is_some_and(|prev| prev != n) {
+            return Err("conflicting content-length".into());
+        }
+    }
+    if !metadata && expected.is_some_and(|n| n != size as u64) {
+        return Err("HTTP content-length differs from body length".into());
+    }
+    Ok(())
+}
+
+pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
+    let Value::Vector{elements,..}=value else{return Err("expected header pairs".into());};
+    if elements.len()%2!=0 || elements.len()>200{return Err("expected at most 100 header pairs".into());}
+    let mut fields=HeaderMap::new();
+    let mut it=elements.into_iter();
+    while let Some(key)=it.next(){
+        let (Value::Bytes(key),Some(Value::Bytes(value)))=(key,it.next()) else{return Err("expected binary header pair".into());};
+        let key=HeaderName::from_bytes(&key).map_err(|e|e.to_string())?;
+        let value=HeaderValue::from_bytes(&value).map_err(|e|e.to_string())?;
+        if matches!(key.as_str(),"connection"|"transfer-encoding"|"upgrade"|"keep-alive"|"proxy-connection")
+            || key=="te" && !value.as_bytes().eq_ignore_ascii_case(b"trailers") {
+            return Err("connection-specific field in an HTTP/2 or HTTP/3 message".into());
+        }
+        fields.append(key,value);
+    }
+    Ok(fields)
+}
+fn message(mut elements:Vec<Value>,fields:&HeaderMap)->Value{
+    for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec().into()));elements.push(Value::Bytes(value.as_bytes().to_vec().into()));}
+    Value::Vector{capacity:elements.len(),elements:elements.into()}
+}
+pub(super) fn response(status:StatusCode,fields:&HeaderMap,body:Vec<u8>)->Value{
+    message(vec![Value::Bytes(status.as_str().as_bytes().to_vec().into()),Value::Bytes(body.into())],fields)
+}
+pub(super) fn request(method:&Method,uri:&Uri,fields:&HeaderMap,body:Vec<u8>)->Value{
+    message(vec![Value::Bytes(method.as_str().as_bytes().to_vec().into()),Value::Bytes(uri.to_string().into_bytes().into()),Value::Bytes(body.into())],fields)
+}

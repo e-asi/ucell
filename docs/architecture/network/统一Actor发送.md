@@ -89,7 +89,7 @@ for completed in pump.poll(64) {
 
 ## 规范响应包与可选的持久重放
 
-`ucell-wire/src/response.rs` 现在为响应帧定义了独立的 `UCELRESP` 格式（不会被误解释为 `UCELWIRE` 请求）。版本化帧包含 Actor 类型 ID、处理器 ID、客户端 schema 版本、原始 128 位请求 ID、稳定的公开响应状态与规范结果 Value。SHA-256 用于发现意外损坏；它**不**认证客户端。
+`cel-wire/src/response.rs` 现在为响应帧定义了独立的 `CELRESP1` 格式（不会被误解释为 `CELWIRE1` 请求）。版本化帧包含 Actor 类型 ID、处理器 ID、客户端 schema 版本、原始 128 位请求 ID、稳定的公开响应状态与规范结果 Value。SHA-256 用于发现意外损坏；它**不**认证客户端。
 
 `ActorRoutePump::poll_frames(max_steps)` 把同步与异步完成转换为有界、经校验和验证的响应帧。私有宿主错误消息不会出现在通信线上。超过 1 MiB 帧边界的会被替换为一个保留原始请求身份的小型 `Internal` 响应。
 

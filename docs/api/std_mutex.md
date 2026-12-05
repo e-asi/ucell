@@ -63,6 +63,14 @@ unlock(handle: u64): Result<bool, String>
 
 释放当前 Handler 回合持有的锁并唤醒队首等待者。其他回合调用返回 Err。
 
+### `std_mutex:holder/1`
+
+```cer
+holder(handle: u64): Result<Option<u64>, String>
+```
+
+查询当前持锁 Actor 的域内 ID。锁空闲或持有回合已退出时返回 `None`。
+
 ### `std_mutex:close/1`
 
 ```cer

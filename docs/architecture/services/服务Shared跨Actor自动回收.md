@@ -57,7 +57,7 @@ Shared 写入仍在 cell 回合独立提交；调用方后续失败不撤销已�
 ## 可运行示例与边界
 
 ```powershell
-target/debug/ucell.exe serve examples/select-service/shared_auto.cer --actor Root
+target/debug/cel.exe serve examples/select-service/shared_auto.cer --actor Root
 node examples/select-service/shared-auto-check.cjs
 ```
 

@@ -28,6 +28,14 @@ monotonic_us(): u64
 
 返回当前进程上下文的单调微秒计数，用于计算间隔。
 
+### `std_time:monotonic_ns/0`
+
+```cer
+monotonic_ns(): u64
+```
+
+返回当前进程上下文的单调计数，单位为纳秒。实际分辨率由宿主时钟决定。
+
 ### `std_time:unix_ms/0`
 
 ```cer

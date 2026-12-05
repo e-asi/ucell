@@ -5,15 +5,15 @@
 在仓库根目录运行：
 
 ```powershell
-cargo build -p ucell --locked --offline
-target/debug/ucell.exe run-project examples/service-lifecycle app --allow-io --timeout-ms 600000 --grace-ms 5000 --json -- 127.0.0.1:4051 length
+cargo build -p cel --locked --offline
+target/debug/cel.exe run-project examples/service-lifecycle app --allow-io --timeout-ms 600000 --grace-ms 5000 --json -- 127.0.0.1:4051 length
 ```
 
 `--` 后都是应用字符串：监听地址、`length`/`line`、可选自动停机毫秒数（0 表示等待外部通知）。示例默认两名 Worker；参数只在启动时解析，不改写源文件或增加服务包装命令。端点仍要求数字 IP:port，DNS 客户端沿用[JSON 服务示例](../json-service/README.md)。
 
 ```powershell
 # 使用行协议，3 秒后请求停机
-target/debug/ucell.exe run-project examples/service-lifecycle app --allow-io --timeout-ms 30000 --grace-ms 5000 --json -- 127.0.0.1:4051 line 3000
+target/debug/cel.exe run-project examples/service-lifecycle app --allow-io --timeout-ms 30000 --grace-ms 5000 --json -- 127.0.0.1:4051 line 3000
 ```
 
 请求/响应与原 JSON 累加服务相同。可选 `delay_ms`（最大 2000）用于观察在途业务排空，例如 `{"add":3,"delay_ms":1100,"echo":["你好",true]}`。

@@ -5,7 +5,7 @@ module examples.actor.recursive_transaction;
 // in one private LLVM aggregate. GuestV1 validates each output first;
 // Host only receives the new state after the whole result is valid.
 //
-// ucellc actor-nested-llvm-generate recursive-native-transaction.cer Inbox 1 ./out
+// celc actor-nested-llvm-generate recursive-native-transaction.cer Inbox 1 ./out
 
 actor Inbox {
     state {

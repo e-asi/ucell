@@ -49,12 +49,12 @@ impl ServiceCodec for JsonRecordCodec{}
 ServiceCodec 组合两个共享 Decode 的父接口，以 trait where 要求 Item 的校验/编码能力。Traced<C> 提供泛型适配，Actor 只写 `C:ServiceCodec`，即可保存 `Option<C::Item>`、处理 JSON 并提供 Snapshot/Count/Clear。错误请求保留旧状态，清空后继续服务。
 
 ```powershell
-target/debug/ucell.exe run-project examples/select-service inherited_record_service --json
-target/debug/ucell.exe run-project examples/select-service inherited_record_service --json -- '{"name":"next","count":9}'
+target/debug/cel.exe run-project examples/select-service inherited_record_service --json
+target/debug/cel.exe run-project examples/select-service inherited_record_service --json -- '{"name":"next","count":9}'
 node examples/select-service/super-trait-check.cjs
 ```
 
-有限脚本检查同源码受管/LLVM 原生段、常驻泛型根、Shell 的继承默认回调和嵌套捕获、模块 reload、类型化快照及错误载荷的启动前拒绝。常驻服务从相同模块声明组合单源，以 `InheritedGateway<JsonRecordCodec>` 为根；serve 仍接收单源。同步 [super_values.cer](../../examples/select-service/super_values.cer) 经 ucellc build 生成 exe 并执行菱形继承/默认方法断言。
+有限脚本检查同源码受管/LLVM 原生段、常驻泛型根、Shell 的继承默认回调和嵌套捕获、模块 reload、类型化快照及错误载荷的启动前拒绝。常驻服务从相同模块声明组合单源，以 `InheritedGateway<JsonRecordCodec>` 为根；serve 仍接收单源。同步 [super_values.cer](../../examples/select-service/super_values.cer) 经 celc build 生成 exe 并执行菱形继承/默认方法断言。
 
 ## 后续边界
 

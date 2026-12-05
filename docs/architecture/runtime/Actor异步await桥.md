@@ -1,9 +1,9 @@
-# ucell 源级 async/await 与 Actor 等待票据调度贯通（SRC）
+# cel 源级 async/await 与 Actor 等待票据调度贯通（SRC）
 
-> **2026-11-05 架构更新：**对外统一称 **ucell VM**（虚拟机运行时）。下文历史描述的 Host 执行层即 VM 内部执行层；`Host`/ `Guest` ABI 符号保持兼容。已取消崩溃后持久化恢复、WAL、durable effect journal、结果跨进程重放等规划。仅保留进程内异步续体、背压和热更新状态迁移。下文涉及持久化恢复的内容为历史讨论，不再是开发目标。详见 `工程记录/核心路线图.md`。
+> **2026-11-05 架构更新：**对外统一称 **cel VM**（虚拟机运行时）。下文历史描述的 Host 执行层即 VM 内部执行层；`Host`/ `Guest` ABI 符号保持兼容。已取消崩溃后持久化恢复、WAL、durable effect journal、结果跨进程重放等规划。仅保留进程内异步续体、背压和热更新状态迁移。下文涉及持久化恢复的内容为历史讨论，不再是开发目标。详见 `工程记录/核心路线图.md`。
 
 
-本次在 `ucell-nested-vm` 新增 `async_wake::AsyncWakeTask`：直接复用已有 `ucellc-continuation::lower`、`ucell-async-vm::PlanMachine` 和 `ucell-coro::Frame`，通过前一阶段的 `wait_registry::WaitRegistry` 实现 **受限 `.cer async fn` 到一次性等待、唤醒和恢复执行的完整进程内路径**。
+本次在 `cel-nested-vm` 新增 `async_wake::AsyncWakeTask`：直接复用已有 `celc-continuation::lower`、`cel-async-vm::PlanMachine` 和 `cel-coro::Frame`，通过前一阶段的 `wait_registry::WaitRegistry` 实现 **受限 `.cer async fn` 到一次性等待、唤醒和恢复执行的完整进程内路径**。
 
 这不是新的语言级 `await` 解析器，也不会将普通同步/递归 `Option/Result` Actor Handler 自动转换为异步函数。原先的 async 降级规则（显式局部类型、顶层有限 await、标量 frame、有限控制流）仍然适用。
 
@@ -20,10 +20,10 @@ async fn query(id:i64)->i64 {
 完整示例位于 `examples/actor-async-wake-demo`：
 
 ```text
-cargo run -p ucell-actor-async-wake-demo
+cargo run -p cel-actor-async-wake-demo
 ```
 
-示例将源码解析和降级为 ContinuationPlan，建立两个 M:N worker，启动 AsyncWakeTask。每次 `await` 只生成一个拥有唯一关联 ID 的 PendingEffect；Host 模拟外部回复并通过 `WaitRegistry::complete_rpc` 唤醒原有 Frame。第二个 effect 使用第一次回复产生的局部变量，证明**不是重复执行 await 之前的表达式**。最终通过 ucell-schema 的规范化字节编码接收返回值。此示例未运行。
+示例将源码解析和降级为 ContinuationPlan，建立两个 M:N worker，启动 AsyncWakeTask。每次 `await` 只生成一个拥有唯一关联 ID 的 PendingEffect；Host 模拟外部回复并通过 `WaitRegistry::complete_rpc` 唤醒原有 Frame。第二个 effect 使用第一次回复产生的局部变量，证明**不是重复执行 await 之前的表达式**。最终通过 cel-schema 的规范化字节编码接收返回值。此示例未运行。
 
 ## 任务状态机
 
@@ -46,10 +46,10 @@ cargo run -p ucell-actor-async-wake-demo
 
 ## 资源与系统边界
 
-- 仍复用 `ucellc-continuation` 和 `ucell-async-vm` 已有的执行计划及 frame 限制，当前仅支持它们能安全验证的受限同步计算 + await，不支持递归 Option/Result Actor 状态直接跨 await。
+- 仍复用 `celc-continuation` 和 `cel-async-vm` 已有的执行计划及 frame 限制，当前仅支持它们能安全验证的受限同步计算 + await，不支持递归 Option/Result Actor 状态直接跨 await。
 - RPC 载荷缓存受到 WaitRegistry 的单条 1 MiB、全表默认 8 MiB、配置最高 64 MiB 限制；等待票据也有容量上限。被拒绝的回复需要由 Host 处理背压，不应自动丢弃或循环重发。
 - `AsyncWakeTask` 保存外部效果意图而**不执行**外部 I/O；实际 TCP/文件/HTTP 的网络提交由 Host 的专门 Reactor/EffectExecutor 完成。真正内核 I/O 完成路径还需保证 `OperationTable` 最终 OS ACK 和 CodeImage pin 生命周期。
-- 该接口接收 `ucell-schema::encode(Value)` 的规范回复字节，不是未验证的任意 TCP 原始数据；类型错误会由 PlanMachine 拒绝，不能向 Actor StateStore 提交不完整状态。
+- 该接口接收 `cel-schema::encode(Value)` 的规范回复字节，不是未验证的任意 TCP 原始数据；类型错误会由 PlanMachine 拒绝，不能向 Actor StateStore 提交不完整状态。
 - ActorStore 的 revision CAS 和 typed state commit 仍是另一层。此阶段**未把 `.cer async fn` 自动生成一个支持状态修改的递归 Actor Handler**，也未完成原生 LLVM await 的全自动路由。
 - Task 源码没有 OS 线程等待或任何定时器后台协程；Host 需要主动驱动效果发送、I/O 完成和 deadline sweep。活跃效果超时或取消时，外部副作用不能自动回滚。
 
@@ -136,9 +136,9 @@ WaitRegistry 现在把源级 RPC 意图单独跟踪为
 
 ## 有界 Host 效果执行桥（仅源码，2026-11-04）
 
-`ucell-nested-vm::async_effect_executor::try_submit_source_effect`
+`cel-nested-vm::async_effect_executor::try_submit_source_effect`
 把一个已领取的 `PendingEffect` 接到
-`ucell-effects-executor::EffectHandle`，而不是在调度器 worker 上
+`cel-effects-executor::EffectHandle`，而不是在调度器 worker 上
 直接调用提供方回调。
 
 有界 worker 在提供方回调**之前**立即调用 `PendingEffect::begin_submission`。
@@ -182,7 +182,7 @@ Host 必须在丢弃之前把已完成结果持久化/对账。
 
 ## 有界的进程内结果托管与重试（仅源码，2026-11-05）
 
-`ucell-nested-vm::retained_reply_queue::RetainedReplyQueue` 是一个线程安全的、
+`cel-nested-vm::retained_reply_queue::RetainedReplyQueue` 是一个线程安全的、
 **易失的**存放区，用于已执行的 RPC 回复。
 它强制独立的回复条数上限与聚合字节预算；
 `try_store` **永不**丢弃或驱逐被拒回执，并在满/超大准入时返回原始的

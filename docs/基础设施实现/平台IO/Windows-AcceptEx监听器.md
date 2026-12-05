@@ -5,7 +5,7 @@
 
 ## 原生监听器
 
-`ucell_io::windows_acceptex::IocpAcceptor` 独占一个完成端口和一个监听用 `TcpListener`。
+`cel_io::windows_acceptex::IocpAcceptor` 独占一个完成端口和一个监听用 `TcpListener`。
 它通过 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_ACCEPTEX)` 取得提供方的
 AcceptEx 函数指针，而不是假定 AcceptEx 是一个静态导出的普通 WinSock 调用。
 
@@ -32,7 +32,7 @@ IOCP 引擎的独立端口。`IocpWriter::register_owned` 在遇到 stopped/容�
 `CreateIoCompletionPort` 错误时返回**原始** `TcpStream`，以便 Host 能重试，
 而不用重新 accept、也不会丢掉这条 TCP 连接。
 
-`ucell_net::iocp_accept::try_forward_accepted` 可选地完成这次交接，
+`cel_net::iocp_accept::try_forward_accepted` 可选地完成这次交接，
 并用一个 `RetainReason::Callback` 的 `ImagePin` 把通知转成 Actor 消息。
 映射器以及任何 panic 负载都会在原始 CodeImage 仍然存活时被销毁。
 映射成功时产出 `PinnedResource<Message>`，它就是实际进入有界 Actor 邮箱的条目；
@@ -43,7 +43,7 @@ IOCP 引擎的独立端口。`IocpWriter::register_owned` 在遇到 stopped/容�
 
 ## 有界原生服务端准入泵
 
-`ucell_net::iocp_server::IocpServerPump` 现在把 `IocpAcceptor` 与 `IocpWriter`
+`cel_net::iocp_server::IocpServerPump` 现在把 `IocpAcceptor` 与 `IocpWriter`
 组合在一个 Host 侧 API 之下，同时保持各自独立的原生 IOCP 端口：
 
 - `bind(address,max_pending_accepts,max_connections,max_operations,

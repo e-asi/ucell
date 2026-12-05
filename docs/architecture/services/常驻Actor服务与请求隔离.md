@@ -2,13 +2,13 @@
 
 后续源码：[Actor 生命周期、监视与监督](../runtime/Actor生命周期监视与监督.md)新增 monitor/down/demonitor、link/unlink、exit、单子监督及本地名字；ready/:info 新增 lifecycle 计数，根异常关闭返回 actor_failed。下文记录首批 serve 接口，相关待办以新文档为准；仍未运行服务验收。
 
-在[本地 Actor 与消息调用](../../language/语言内本地Actor与消息调用.md)上增加 `ucell/ucellc serve`、可嵌入的常驻会话，以及语言内 `self/stop`。源码编译一次，入口 Actor 和子 Actor 的已提交状态在后续请求间保留，每次请求重新分配预算。当前只通过 Cargo 编译和源码静态检查，尚未启动服务或运行示例。
+在[本地 Actor 与消息调用](../../language/语言内本地Actor与消息调用.md)上增加 `cel/celc serve`、可嵌入的常驻会话，以及语言内 `self/stop`。源码编译一次，入口 Actor 和子 Actor 的已提交状态在后续请求间保留，每次请求重新分配预算。当前只通过 Cargo 编译和源码静态检查，尚未启动服务或运行示例。
 
 ## 命令与输入协议
 
 ```text
-ucell serve examples/resident-service/main.cer --actor Counter
-ucell serve examples/resident-service/children.cer --actor Gateway --timeout-ms 30000
+cel serve examples/resident-service/main.cer --actor Counter
+cel serve examples/resident-service/children.cer --actor Gateway --timeout-ms 30000
 ```
 
 入口必须是单源码中已声明的 Actor，无需 main。命令启动后从 stdin 顺序接收 UTF-8 行，每行只允许一个 Handler 调用：
@@ -88,16 +88,16 @@ self/stop 与 spawn/send/call 一样必须 await，是 managed 本地 Actor prof
 
 ## 嵌入接口与静态模式
 
-`ucell_eval::resident::Plan::compile(source, actor, Config)` 编译源码与可达 Handler/async/I/O 图；`check_request` 只验证一条请求并返回结果类型。`Plan::start` 创建 VM、Service 和默认状态入口；`Session::request(&mut self, source)` 串行执行并返回原有 Execution，`shutdown` 或 Drop 关闭。
+`cel_eval::resident::Plan::compile(source, actor, Config)` 编译源码与可达 Handler/async/I/O 图；`check_request` 只验证一条请求并返回结果类型。`Plan::start` 创建 VM、Service 和默认状态入口；`Session::request(&mut self, source)` 串行执行并返回原有 Execution，`shutdown` 或 Drop 关闭。
 
-Config.options 沿用 fuel/内存/输出/深度/取消设置；绝对 options.deadline 在常驻模式拒绝，改用 Config.request_timeout。Config.runtime.io 显式授权文件/TCP，可达子 Handler 同样检查授权；CLI 使用 --allow-io [--io-root DIR]。check_only 计划禁止 start。嵌入源码见 `src/ucell-eval/examples/resident_service.rs`。
+Config.options 沿用 fuel/内存/输出/深度/取消设置；绝对 options.deadline 在常驻模式拒绝，改用 Config.request_timeout。Config.runtime.io 显式授权文件/TCP，可达子 Handler 同样检查授权；CLI 使用 --allow-io [--io-root DIR]。check_only 计划禁止 start。嵌入源码见 `src/cel-eval/examples/resident_service.rs`。
 
 低级 Service 新增 take_local_report_when_idle 和按共享 ledger 的 cancel_request。前者要求宿主独占消息准入并确保旧工作已静止，不能当作并发请求之间的原子事务接口；上层 Session 通过私有 Service 和 &mut self 保证顺序。
 
 ```text
-ucellc serve examples/resident-service/main.cer --actor Counter --check --request 'Add(5)' --request 'Get()' --request 'Identity()' --request 'Quit()'
-ucellc serve examples/resident-service/children.cer --actor Gateway --check --request 'Create()' --request 'Add(0,5)' --request 'Remove(0)'
-cargo check -p ucell-eval --example resident_service --locked
+celc serve examples/resident-service/main.cer --actor Counter --check --request 'Add(5)' --request 'Get()' --request 'Identity()' --request 'Quit()'
+celc serve examples/resident-service/children.cer --actor Gateway --check --request 'Create()' --request 'Add(0,5)' --request 'Remove(0)'
+cargo check -p cel-eval --example resident_service --locked
 ```
 
 serve --check 输出 event=checked、Handler 目录和 requestTypes，然后退出；不创建 VM、驱动线程或读取请求 stdin，也不执行 Handler、定时器或业务 I/O。常量检查并不会证明 Remove(0) 的运行时索引存在。

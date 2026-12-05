@@ -1,7 +1,7 @@
 // Finite functional calls to the real .cer server; no throughput sampling.
 const fs=require('fs'),path=require('path'),net=require('net'),assert=require('assert'),{spawn}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target','cer-service-'+Date.now()));fs.mkdirSync(work,{recursive:true});
-const binary=path.join(root,'target/debug/ucell.exe'),children=[],sockets=[];
+const binary=path.join(root,'target/debug/cel.exe'),children=[],sockets=[];
 function start(name,args){const child=spawn(binary,args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});const item={child,name,stdout:'',stderr:'',closed:false};children.push(item);child.stdout.on('data',bytes=>item.stdout+=bytes.toString());child.stderr.on('data',bytes=>item.stderr+=bytes.toString());item.exit=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>{item.closed=true;item.code=code;fs.writeFileSync(path.join(work,name+'.stdout.log'),item.stdout);fs.writeFileSync(path.join(work,name+'.stderr.log'),item.stderr);resolve(code);});});return item;}
 async function finish(item){const timer=setTimeout(()=>item.child.kill(),12000);try{assert.equal(await item.exit,0,item.stdout+item.stderr);return JSON.parse(item.stdout.trim());}finally{clearTimeout(timer);}}
 async function port(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}

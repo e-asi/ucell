@@ -26,13 +26,15 @@ push<T>(queue: Queue<T>, value: T): Queue<T> ->
 
 /// 弹出队首元素，返回 `{更新后的队列, Option<T>}`。
 pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
-    if len(queue.outgoing) == 0 ->
-        queue.outgoing = clone(queue.incoming),
-        queue.incoming = vec:new(),
-        vec_reverse(queue.outgoing)
+    incoming = clone(queue.incoming),
+    outgoing = queue.outgoing,
+    if len(outgoing) == 0 ->
+        outgoing = incoming,
+        incoming = vec:new(),
+        vec_reverse(outgoing)
      end,
-    value = vec:pop(queue.outgoing),
-    {queue, value}.
+    value = vec:pop(outgoing),
+    {Queue { incoming: incoming, outgoing: outgoing }, value}.
 
 /// 将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。
 in_back<T>(item: T, q: Queue<T>): Queue<T> ->
@@ -53,14 +55,15 @@ out<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
 
 /// 弹出队尾元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out_r/1`）。
 out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
-    next = clone(q),
-    if len(next.incoming) == 0 ->
-        next.incoming = clone(next.outgoing),
-        next.outgoing = vec:new(),
-        vec_reverse(next.incoming)
+    outgoing = clone(q.outgoing),
+    incoming = q.incoming,
+    if len(incoming) == 0 ->
+        incoming = outgoing,
+        outgoing = vec:new(),
+        vec_reverse(incoming)
      end,
-    value = vec:pop(next.incoming),
-    {value, next}.
+    value = vec:pop(incoming),
+    {value, Queue { incoming: incoming, outgoing: outgoing }}.
 
 /// 查看队首元素但不弹出，对应 Erlang `queue:peek/1`。
 peek<T>(q: Queue<T>): Option<T> ->
@@ -82,14 +85,10 @@ reverse<T>(q: Queue<T>): Queue<T> ->
 
 /// 按队首到队尾顺序转为列表，对应 Erlang `queue:to_list/1`。
 to_list<T>(q: Queue<T>): Vec<T> ->
+    if len(q.outgoing) == 0 -> return q.incoming; end,
     out = clone(q.outgoing),
     vec_reverse(out),
-    n = len(q.incoming),
-    i: u64 = 0,
-    while i < n {
-        vec:push(out, clone(q.incoming[i]));
-        i += 1;
-    },
+    vec_extend(out, clone(q.incoming)),
     out.
 
 /// 从列表构造队列（表头在队首），对应 Erlang `queue:from_list/1`。

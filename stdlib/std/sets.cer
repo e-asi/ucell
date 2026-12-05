@@ -20,15 +20,13 @@ is_element<T>(elem: T, s: Set<T>): bool -> map:has(s.entries, elem).
 
 /// 添加元素并返回新集合，对应 Erlang `sets:add_element/2`。
 add_element<T>(elem: T, s: Set<T>): Set<T> ->
-    out = clone(s),
-    map:put(out.entries, elem, true),
-    out.
+    map:put(s.entries, elem, true),
+    s.
 
 /// 删除元素并返回新集合，对应 Erlang `sets:del_element/2`。
 del_element<T>(elem: T, s: Set<T>): Set<T> ->
-    out = clone(s),
-    map:remove(out.entries, elem),
-    out.
+    map:remove(s.entries, elem),
+    s.
 
 /// 转为列表，对应 Erlang `sets:to_list/1`。
 to_list<T>(s: Set<T>): Vec<T> ->

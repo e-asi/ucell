@@ -1,7 +1,7 @@
 // Finite state/budget checks for local resident Actors, with no timing claims.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/select-resident-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),source=path.join(__dirname,'resident.cer');
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),source=path.join(__dirname,'resident.cer');
 function run(name,args,input){const result=spawnSync(binary,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(work,name+'.stdout.log'),result.stdout||'');fs.writeFileSync(path.join(work,name+'.stderr.log'),result.stderr||'');assert.ifError(result.error);assert.equal(result.status,0,result.stdout+result.stderr);return result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));}
 const checkDirectory=path.join(work,'check-only');const checked=run('check',['serve',source,'--actor','Store','--native-segments',checkDirectory,'--check','--request','Add("null")']);assert.equal(checked[0].event,'checked');assert(!fs.existsSync(checkDirectory));
 const requests=['Add("{\\"text\\":\\"你好\\"}")','Add("7")','Snapshot()','Log("123456789")','Snapshot()','Log("ok")',':quit'].join('\n')+'\n';

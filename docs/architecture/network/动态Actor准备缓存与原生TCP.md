@@ -1,6 +1,6 @@
 # 动态 Actor 准备缓存与原生 TCP
 
-2026-11-13 增量。节点默认数据面改为 `ucell-actor-tcp-v6`，握手为 `UCELPHL3`。本机定向性能结果见[优化记录](../../工程记录/动态Actor与原生TCP优化-2026-11-13.md)。旧 v5 的逐帧 HMAC 描述以本增量为准。
+2026-11-13 增量。节点默认数据面改为 `cel-actor-tcp-v6`，握手为 `CELPHL03`。本机定向性能结果见[优化记录](../../工程记录/动态Actor与原生TCP优化-2026-11-13.md)。旧 v5 的逐帧 HMAC 描述以本增量为准。
 
 ## 动态调用
 
@@ -20,7 +20,7 @@ Cookie 只在建立连接时使用：
 
 1. 发起方发送带 Cookie HMAC 的身份与 nonce，尚不知道对端 nonce 的位置填零。
 2. 接收方检查身份、Cookie、版本与配置，返回绑定发起方 nonce 的自己的 hello。
-3. 发起方验证后，以独立确认域 `ucell-hello-confirm-v3` 对双方身份、实例代际、nonce 签名确认。接收方验证确认后才发布连接。
+3. 发起方验证后，以独立确认域 `cel-hello-confirm-v3` 对双方身份、实例代际、nonce 签名确认。接收方验证确认后才发布连接。
 
 第三步避免只重放录制的发起方 hello 就被接收方当作已认证连接。确认仍使用同一个绝对握手期限，错误 Cookie、错误确认或缺失确认会终止连接。nonce 的用途是当前实例内唯一；实例更替必须更新 incarnation。
 
@@ -28,7 +28,7 @@ Cookie 只在建立连接时使用：
 
 ## 原生 Actor 帧
 
-线上格式为 `length(4) + session envelope(44) + UCELACT6 Actor packet`。session envelope 的 profile 为 1，包含双方 nonce 与实例代际；Actor packet 包含消息种类、完整 Ref、类型/版本/目录、handler、目标 Actor 地址、期限和 payload。移除了之前重复的 `UCELLNET Message` 头（含 32 字节 tag，共 140 字节），连同其重复编码与逐帧认证一起退出 Actor 热路径。
+线上格式为 `length(4) + session envelope(44) + CELACT06 Actor packet`。session envelope 的 profile 为 1，包含双方 nonce 与实例代际；Actor packet 包含消息种类、完整 Ref、类型/版本/目录、handler、目标 Actor 地址、期限和 payload。移除了之前重复的 `CELNET01 Message` 头（含 32 字节 tag，共 140 字节），连同其重复编码与逐帧认证一起退出 Actor 热路径。
 
 消息、回执、lookup、心跳、credit、monitor/link、签名创建、停止和进程组控制继续走这个 TCP 会话。按 Ref 收取 reply 是 Actor 请求模式；没有 HTTP/gRPC 等外部 RPC 框架。Rust 提供 `actor_tcp`、`actor_node` 名称，历史 `rpc`、`rpc_node` 名称保留为兼容入口，源码 `remote_request` 等接口继续可用。
 

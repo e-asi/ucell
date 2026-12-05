@@ -68,3 +68,42 @@ test_queue_erlang_api(): bool ->
         andalso (tail_v ?? -1) == 2
         andalso (queue:peek(clone(q4)) ?? -1) == 1
         andalso queue:member(1, q4).
+
+test_queue_drains_both_ends_without_changing_snapshot(): bool ->
+    items: Vec<String> = vec:new(),
+    vec:push(items, "a"),
+    vec:push(items, "b"),
+    vec:push(items, "c"),
+    vec:push(items, "d"),
+    snapshot = queue:from_list(items),
+    {q1, first} = queue:pop(clone(snapshot)),
+    {last, q2} = queue:out_r(q1),
+    q3 = queue:push(q2, "e"),
+    {q4, second} = queue:pop(q3),
+    {tail, q5} = queue:out_r(q4),
+    {q6, third} = queue:pop(q5),
+    {q7, empty_head} = queue:pop(q6),
+    {empty_tail, q8} = queue:out_r(q7),
+    original = queue:to_list(snapshot),
+    (first ?? "") == "a" andalso (last ?? "") == "d"
+        andalso (second ?? "") == "b" andalso (tail ?? "") == "e"
+        andalso (third ?? "") == "c" andalso queue:is_empty(q8)
+        andalso (empty_head ?? "missing") == "missing"
+        andalso (empty_tail ?? "missing") == "missing"
+        andalso len(original) == 4 andalso original[0] == "a" andalso original[1] == "b"
+        andalso original[2] == "c" andalso original[3] == "d".
+
+test_merge_sort_odd_length_and_duplicates(): bool ->
+    values: Vec<u64> = vec:new(),
+    i: u64 = 0,
+    while i < 65 {
+        vec:push(values, (64 - i) % 7);
+        i += 1;
+    },
+    sorted = lists:sort(clone(values)),
+    i = 1,
+    while i < len(sorted) {
+        if sorted[i - 1] > sorted[i] -> begin return false; end end
+        i += 1;
+    },
+    len(sorted) == 65 andalso len(lists:usort(values)) == 7 andalso sorted[0] == 0 andalso sorted[64] == 6.

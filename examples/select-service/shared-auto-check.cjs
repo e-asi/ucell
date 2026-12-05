@@ -1,7 +1,7 @@
 // Bounded feature verification; no throughput or full-suite measurements.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/shared-auto-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),source=path.join(__dirname,'shared_auto.cer');
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),source=path.join(__dirname,'shared_auto.cer');
 const requests=['Init()','ClearFirst()','ReadSecond()','StopSecond()','Orphan()','Fail()','Orphan()','Sweep(140)',':quit'].join('\n')+'\n';
 fs.writeFileSync(path.join(work,'requests.txt'),requests);const scenarios=[];
 for(const native of [false,true]){

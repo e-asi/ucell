@@ -1,7 +1,7 @@
 // Finite service correctness checks, without performance measurements.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/native-resume-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),source=path.join(__dirname,'resident.cer');
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),source=path.join(__dirname,'resident.cer');
 const scenarios=[];
 for(const native of [false,true]){
  const label=native?'native':'managed',directory=path.join(work,label),args=['serve',source,'--actor','Store','--fuel','2000000','--output-bytes','64'];if(native)args.push('--native-segments',directory);

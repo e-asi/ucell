@@ -1,5 +1,5 @@
 param(
-    [string]$Clang = $env:UCELL_CLANG,
+    [string]$Clang = $env:CEL_CLANG,
     [switch]$SkipNative
 )
 # One-command local gate. Mirrors .github/workflows/runtime-s0.yml so a local
@@ -8,7 +8,7 @@ param(
 #   ./tests/gate-windows.ps1                 # rust + clippy + all native
 #   ./tests/gate-windows.ps1 -SkipNative     # rust + clippy + dynamic execution
 $ErrorActionPreference = 'Stop'
-$previousClang = $env:UCELL_CLANG
+$previousClang = $env:CEL_CLANG
 Push-Location (Split-Path -Parent $PSScriptRoot)
 $results = @()
 function Step([string]$name, [scriptblock]$body) {
@@ -22,7 +22,7 @@ function Step([string]$name, [scriptblock]$body) {
 try {
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
     $resolved = Get-Command $Clang -CommandType Application -ErrorAction SilentlyContinue
-    if ($resolved) { $env:UCELL_CLANG = $resolved.Source }
+    if ($resolved) { $env:CEL_CLANG = $resolved.Source }
     elseif (-not $SkipNative) { throw 'clang not found on PATH; pass -Clang or -SkipNative' }
 
     Step 'cargo test --workspace --all-features' {
@@ -31,8 +31,8 @@ try {
     Step 'cargo clippy -D warnings' {
         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     }
-    Step 'ucell stdlib .cer unit tests' {
-        cargo run -q --bin ucell -- test tests/stdlib
+    Step 'cel stdlib .cer unit tests' {
+        cargo run -q --bin cel -- test tests/stdlib
     }
     Step 'dynamic language and Actor execution' { ./tests/integration/dynamic-checks-windows.ps1 }
     if (-not $SkipNative) {
@@ -53,6 +53,6 @@ try {
     Write-Output 'All gate steps passed.'
 }
 finally {
-    $env:UCELL_CLANG = $previousClang
+    $env:CEL_CLANG = $previousClang
     Pop-Location
 }

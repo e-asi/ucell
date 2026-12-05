@@ -1,12 +1,12 @@
 param(
-    [string]$Clang = $env:UCELL_CLANG,
+    [string]$Clang = $env:CEL_CLANG,
     [ValidateRange(1, 300)][int]$TimeoutSeconds = 10,
     [ValidateRange(1, 600)][int]$BuildTimeoutSeconds = 120
 )
 # Compile first, then compare only the program's raw output streams.
 # This checks every byte, including output order, extra text and newlines.
 $ErrorActionPreference = 'Stop'
-$previousClang = $env:UCELL_CLANG
+$previousClang = $env:CEL_CLANG
 
 function Invoke-CapturedProcess([string]$FilePath, [string]$Arguments, [int]$LimitSeconds) {
     $info = [Diagnostics.ProcessStartInfo]::new($FilePath)
@@ -46,7 +46,7 @@ function Invoke-CapturedProcess([string]$FilePath, [string]$Arguments, [int]$Lim
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
     if ([string]::IsNullOrWhiteSpace($Clang)) { $Clang = 'clang' }
-    $env:UCELL_CLANG = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
+    $env:CEL_CLANG = (Get-Command $Clang -CommandType Application -ErrorAction Stop).Source
     $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source
     $utf8 = [Text.Encoding]::UTF8
     $metadataResult = Invoke-CapturedProcess $cargo 'metadata --locked --no-deps --format-version 1' $BuildTimeoutSeconds
@@ -55,20 +55,20 @@ try {
     }
     # Cargo resolves CARGO_TARGET_DIR (including relative paths) for us.
     $metadata = $utf8.GetString($metadataResult.Stdout) | ConvertFrom-Json
-    $compilerBuild = Invoke-CapturedProcess $cargo 'build -q -p ucellc --locked' $BuildTimeoutSeconds
+    $compilerBuild = Invoke-CapturedProcess $cargo 'build -q -p celc --locked' $BuildTimeoutSeconds
     if ($compilerBuild.ExitCode -ne 0) {
-        throw "ucellc build failed: $($utf8.GetString($compilerBuild.Stderr))"
+        throw "celc build failed: $($utf8.GetString($compilerBuild.Stderr))"
     }
-    $ucellc = Join-Path $metadata.target_directory 'debug/ucellc.exe'
-    if (-not (Test-Path -LiteralPath $ucellc)) { throw "missing $ucellc" }
+    $celc = Join-Path $metadata.target_directory 'debug/celc.exe'
+    if (-not (Test-Path -LiteralPath $celc)) { throw "missing $celc" }
     $output = Join-Path $metadata.target_directory ('stdout-checks/' + [Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $output -Force)
 
     # The Windows C runtime writes stdout in text mode: printf LF becomes CRLF.
     # escapes.cer deliberately prints no newline; all expected text is UTF-8.
     $cases = @(
-        @{ File = 'examples/hello-stdout/main.cer'; Expect = "hello from ucell`r`n" },
-        @{ File = 'examples/hello-stdout/multi.cer'; Expect = "[ucell] multiple strings!`r`n" },
+        @{ File = 'examples/hello-stdout/main.cer'; Expect = "hello from cel`r`n" },
+        @{ File = 'examples/hello-stdout/multi.cer'; Expect = "[cel] multiple strings!`r`n" },
         @{ File = 'examples/hello-stdout/escapes.cer'; Expect = 'q:"x" end' },
         @{ File = 'examples/hello-stdout/numbers.cer'; Expect = "sum(10) = 45`r`nu64 max  = 18446744073709551615`r`nbool     = 1`r`n" },
         @{ File = 'examples/user-types/main.cer'; Expect = '42' },
@@ -83,7 +83,7 @@ try {
         # Windows filenames cannot contain quotes. Quote both paths for PS 5.1
         # as well as PS 7; ProcessStartInfo.ArgumentList is unavailable on 5.1.
         $arguments = 'build "{0}" "{1}"' -f $case.File, $exe
-        $build = Invoke-CapturedProcess $ucellc $arguments $BuildTimeoutSeconds
+        $build = Invoke-CapturedProcess $celc $arguments $BuildTimeoutSeconds
         if ($build.ExitCode -ne 0) {
             throw "Native build failed for $($case.File): $($utf8.GetString($build.Stderr))"
         }
@@ -109,6 +109,6 @@ try {
     Write-Output 'Exact stdout checks passed.'
 }
 finally {
-    $env:UCELL_CLANG = $previousClang
+    $env:CEL_CLANG = $previousClang
     Pop-Location
 }

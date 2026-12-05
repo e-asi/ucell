@@ -85,11 +85,11 @@ replacement=restart_child(spec,Worker);
 
 ## 示例与检查
 
-`examples/actor-lifecycle/groups.cer` 提供 Fleet 的 Configure/Create/Add/Read/Crash/Status/Terminate/Restart/Remove/Info；业务回复用 request 返回的 Ref 和 receive 消费，运行时 Fault 是该回复的 Result::Err，监视退出原因另走 down。Rust 嵌入示例为 `src/ucell-eval/examples/supervision_groups.rs`。
+`examples/actor-lifecycle/groups.cer` 提供 Fleet 的 Configure/Create/Add/Read/Crash/Status/Terminate/Restart/Remove/Info；业务回复用 request 返回的 Ref 和 receive 消费，运行时 Fault 是该回复的 Result::Err，监视退出原因另走 down。Rust 嵌入示例为 `src/cel-eval/examples/supervision_groups.rs`。
 
 ```text
-ucellc serve examples/actor-lifecycle/groups.cer --actor Fleet --check --request 'Configure("rest_for_one",16)' --request 'Create("permanent")' --request 'Add(0,5)' --request 'Crash(0)' --request 'Status(0)' --request 'Terminate(0)' --request 'Restart(0)' --request 'Remove(0)' --request 'Info()'
-cargo check -p ucell-eval --example supervision_groups --locked
+celc serve examples/actor-lifecycle/groups.cer --actor Fleet --check --request 'Configure("rest_for_one",16)' --request 'Create("permanent")' --request 'Add(0,5)' --request 'Crash(0)' --request 'Status(0)' --request 'Terminate(0)' --request 'Restart(0)' --request 'Remove(0)' --request 'Info()'
+cargo check -p cel-eval --example supervision_groups --locked
 ```
 
 这些命令只编译和检查请求形状，不会配置实际组、创建 VM 或执行重启。日志为 `target/supervision-groups-source-check.log`、`target/supervision-groups-build.log`、`target/supervision-groups-workspace-check.log` 与 `target/supervision-groups-embedding-check.log`。运行验证留待集中调试；下一步继续启动回调/退避、远程监督与新类型热更新。

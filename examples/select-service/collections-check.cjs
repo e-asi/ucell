@@ -1,7 +1,7 @@
 // Finite service verification, managed/LLVM native parity; no benchmark.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/suspending-collections-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 for(const native of [false,true]){
  const backend=native?'native':'managed',directory=path.join(work,backend),args=['run-project',__dirname,'batch','--json'];
  if(native)args.push('--native-segments',directory);

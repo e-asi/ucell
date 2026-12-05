@@ -145,7 +145,7 @@ function fileFixture() {
     return { inputs, output };
 }
 
-const echoPayload = 'ucell-bench:loopback\n';
+const echoPayload = 'cel-bench:loopback\n';
 const processCases = [
     { name: 'startup', size: 1, unit: 'processes', expected: 42 },
     { name: 'startup_medium', size: 1, unit: 'processes', expected: 42 },

@@ -1,5 +1,5 @@
 // F6 Windows service matrix. Build the chosen binaries before invoking this file.
-// UCELL_TEST_BINARY / UCELL_TEST_NODED allow the identical cases on release hosts.
+// CEL_TEST_BINARY / CEL_TEST_NODED allow the identical cases on release hosts.
 const fs=require('fs'),path=require('path'),assert=require('assert/strict'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||'target/f6-service-acceptance');
 fs.mkdirSync(work,{recursive:true});
@@ -16,7 +16,7 @@ const cases=[
  ];}),
  ['updates-native-tls','online-update-check.cjs',['--native','--tls','--status','--events','--revisions','4']],
 ];
-const summary={started:new Date().toISOString(),platform:process.platform,architecture:process.arch,binary:process.env.UCELL_TEST_BINARY||'target/debug/ucell.exe',noded:process.env.UCELL_TEST_NODED||'target/debug/ucell-noded.exe',benchmarks:false,crossMachine:false,results:[]};
+const summary={started:new Date().toISOString(),platform:process.platform,architecture:process.arch,binary:process.env.CEL_TEST_BINARY||'target/debug/cel.exe',noded:process.env.CEL_TEST_NODED||'target/debug/cel-noded.exe',benchmarks:false,crossMachine:false,results:[]};
 const hash=file=>require('crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 summary.binarySha256=hash(path.resolve(root,summary.binary));summary.nodedSha256=hash(path.resolve(root,summary.noded));
 summary.sourceHashes=Object.fromEntries(['main.cer',...new Set(cases.map(c=>c[1]))].map(file=>[file,hash(path.join(__dirname,file))]));

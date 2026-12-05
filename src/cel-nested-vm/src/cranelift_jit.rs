@@ -1,0 +1,2129 @@
+//! In-process Tier 1 Cranelift JIT compiler for pure scalar/flat-struct/sum MIR.
+//!
+//! Compiles verified `celc_mir::nested::Function` graphs directly to native
+//! machine code inside the process using Cranelift, with:
+//! - Inlined reduction checks at function entries and charged loop headers.
+//!   The native guest ABI carries the remaining slice between functions and
+//!   synchronizes with `JitContext` at metered imports. `jit_safepoint` enforces
+//!   exact fuel limits, cancellation (`AtomicBool`), and `Instant` deadlines.
+//! - Guest call depth, peak depth and on-demand physical stack growth.
+//! - Checked integer arithmetic (overflow, div-by-zero, shift >= 64) and
+//!   checked sum extraction (`Fault::WrongVariant`) without UB or traps.
+//! - In-process compilation without an external toolchain. Cached entries and
+//!   their module owners live with the prepared program.
+
+use std::collections::HashMap;
+use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use cranelift_codegen::ir::types;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+use celc_mir::nested::{BasicBlock, Binary, Exit, Function, Op, Unary};
+use celc_mir::sum_layout::{FloatKind, FloatValue, SumVariant, Value, ValueShape, WideValue};
+use celc_parser::wide::WideInt;
+
+use crate::eval::{Error, Options, Outcome, Stats};
+use crate::Fault;
+
+mod arena;
+use arena::{Arena, ArenaVec};
+#[path = "cranelift_jit/binary.rs"]
+mod binary;
+#[path = "cranelift_jit/branches.rs"]
+mod branches;
+#[path = "cranelift_jit/codecs.rs"]
+mod codecs;
+#[path = "cranelift_jit/heap_cells.rs"]
+mod heap_cells;
+mod host_heap;
+mod host_call;
+pub(crate) fn is_host_call(name: &str) -> bool {
+    print_builtin_kind(name).is_some()
+        || name == celc_mir::nested::STACKTRACE
+        || host_call::recognizes(name)
+}
+mod slots;
+mod stack;
+#[path = "cranelift_jit/lower.rs"]
+mod lower;
+pub(crate) use lower::inline_scalar_leaf;
+mod fuel_register;
+#[path = "cranelift_jit/map.rs"]
+mod map;
+#[path = "cranelift_jit/ops.rs"]
+mod ops;
+pub(crate) use ops::{lower_int_binary, lower_narrow_binary};
+mod phi;
+#[path = "cranelift_jit/text.rs"]
+mod text;
+#[path = "cranelift_jit/vec.rs"]
+mod vec;
+mod sequence_views;
+mod reverse_scan;
+mod scalar_subtrees;
+#[cfg(test)]
+#[path = "cranelift_jit/tests.rs"]
+mod tests;
+
+/// Fuel granted per safepoint slice (balances loop speed vs cancel latency).
+const FUEL_SLICE: i64 = 16384;
+
+pub(super) const FAULT_NONE: u32 = 0;
+pub(super) const FAULT_ARITHMETIC: u32 = 1;
+pub(super) const FAULT_WRONG_VARIANT: u32 = 2;
+pub(super) const FAULT_TRAP: u32 = 3;
+pub(super) const FAULT_FUEL: u32 = 4;
+pub(super) const FAULT_DEPTH: u32 = 5;
+pub(super) const FAULT_CANCELLED: u32 = 6;
+pub(super) const FAULT_DEADLINE: u32 = 7;
+pub(super) const FAULT_MEMORY: u32 = 8;
+pub(super) const FAULT_INVALID_VALUE: u32 = 9;
+pub(super) const FAULT_OUTPUT: u32 = 10;
+const FAULT_CODEC: u32 = 11;
+const FAULT_HOST_CALL: u32 = 12;
+
+pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
+    match name {
+        "print" => Some(0),
+        "print_i64" => Some(1),
+        "print_u64" => Some(2),
+        "print_bool" => Some(3),
+        _ => None,
+    }
+}
+
+/// Per-invocation runtime state passed to every JIT function as its first arg.
+#[repr(C)]
+pub(super) struct JitContext<'a> {
+    pub slice_fuel: i64,
+    stack_floor: u64,
+    stack_plan: &'a stack::StackPlan,
+    pub max_depth: u64,
+    pub peak_depth: u64,
+    pub fault: u32,
+    _pad: u32,
+    pub fuel_used: u64,
+    pub fuel_limit: u64,
+    pub slice_granted: i64,
+    pub cancel_ptr: *const AtomicBool,
+    pub has_deadline: bool,
+    pub deadline: Instant,
+    arg_slots: slots::Slots<'a>,
+    ret_slots: slots::Slots<'a>,
+    pub wide_tmp: [u64; 2],
+    vec_tmp: slots::Slots<'a>,
+    map_key_tmp: slots::Slots<'a>,
+    pub binaries: Vec<binary::CowBinary>,
+    binary_headers: Vec<vec::VecHeader<u8>>,
+    binary_headers_ptr: *const vec::VecHeader<u8>,
+    pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
+    pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
+    pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
+    pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
+    pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
+    heap_cell_words: ArenaVec<u64>,
+    host_cells: Vec<Value>,
+    host_heap_ops: *const host_heap::Operations,
+    host_calls: *const host_call::Calls,
+    pub const_texts: *const Vec<String>,
+    clone_plans: *const Vec<ClonePlan>,
+    pub texts: Vec<String>,
+    // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
+    map_strings: indexmap::IndexSet<Box<str>>,
+    string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
+    pub output: Vec<u8>,
+    pub max_output_bytes: usize,
+    /// Includes live logical guest frames, invocation arenas and ABI scratch.
+    pub heap_bytes: usize,
+    pub max_memory_bytes: usize,
+    codec_error: Option<String>,
+    peak_heap_bytes: usize,
+    // The currently executing scalar self-recursive tree cannot call out or
+    // allocate. Its next new depth starts exactly one frame below its peak.
+    scalar_next_depth: u64,
+    scalar_peak_bytes: usize,
+    pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
+}
+
+pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
+pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
+pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
+pub(super) const OFF_LIVE_BYTES: i32 = offset_of!(JitContext, heap_bytes) as i32;
+pub(super) const OFF_MEMORY_LIMIT: i32 = offset_of!(JitContext, max_memory_bytes) as i32;
+pub(super) const OFF_MEMORY_PEAK: i32 = offset_of!(JitContext, peak_heap_bytes) as i32;
+pub(super) const OFF_SCALAR_NEXT_DEPTH: i32 = offset_of!(JitContext, scalar_next_depth) as i32;
+pub(super) const OFF_SCALAR_PEAK_BYTES: i32 = offset_of!(JitContext, scalar_peak_bytes) as i32;
+pub(super) const OFF_FAULT: i32 = offset_of!(JitContext, fault) as i32;
+pub(super) const OFF_ARG_SLOTS: i32 = offset_of!(JitContext, arg_slots) as i32;
+pub(super) const OFF_RET_SLOTS: i32 = offset_of!(JitContext, ret_slots) as i32;
+pub(super) const OFF_WIDE_TMP: i32 = offset_of!(JitContext, wide_tmp) as i32;
+pub(super) const OFF_VEC_TMP: i32 = offset_of!(JitContext, vec_tmp) as i32;
+pub(super) const OFF_MAP_KEY_TMP: i32 = offset_of!(JitContext, map_key_tmp) as i32;
+pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_headers_ptr) as i32;
+pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
+
+pub(super) const WIDE_OP_ADD: u32 = 0;
+pub(super) const WIDE_OP_SUB: u32 = 1;
+pub(super) const WIDE_OP_MUL: u32 = 2;
+pub(super) const WIDE_OP_DIV: u32 = 3;
+pub(super) const WIDE_OP_REM: u32 = 4;
+pub(super) const WIDE_OP_SHL: u32 = 5;
+pub(super) const WIDE_OP_SHR: u32 = 6;
+pub(super) const WIDE_OP_NEG: u32 = 7;
+pub(super) const WIDE_OP_LT: u32 = 8;
+pub(super) const WIDE_OP_LE: u32 = 9;
+pub(super) const WIDE_OP_GT: u32 = 10;
+pub(super) const WIDE_OP_GE: u32 = 11;
+pub(super) const WIDE_OP_NE: u32 = 12;
+pub(super) const WIDE_OP_SIGNED_FLAG: u32 = 1 << 8;
+
+/// 128-bit integer runtime helper (result written to `ctx.wide_tmp`).
+pub(super) extern "C" fn jit_wide_op(
+    ctx: *mut JitContext,
+    op_code: u32,
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let signed = (op_code & WIDE_OP_SIGNED_FLAG) != 0;
+    let op = op_code & 0xFF;
+    let a = u128::from(a_lo) | (u128::from(a_hi) << 64);
+    let b = u128::from(b_lo) | (u128::from(b_hi) << 64);
+    let store_u128 = |ctx: &mut JitContext, v: u128| {
+        ctx.wide_tmp[0] = v as u64;
+        ctx.wide_tmp[1] = (v >> 64) as u64;
+    };
+    let store_bool = |ctx: &mut JitContext, v: bool| {
+        ctx.wide_tmp[0] = u64::from(v);
+        ctx.wide_tmp[1] = 0;
+    };
+    if signed {
+        let sa = a as i128;
+        let sb = b as i128;
+        match op {
+            WIDE_OP_ADD => match sa.checked_add(sb) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SUB => match sa.checked_sub(sb) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_MUL => match sa.checked_mul(sb) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_DIV => match sa.checked_div(sb) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_REM => match sa.checked_rem(sb) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SHL => match u32::try_from(sb).ok().and_then(|c| sa.checked_shl(c)) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SHR => match u32::try_from(sb).ok().and_then(|c| sa.checked_shr(c)) { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_NEG => match sa.checked_neg() { Some(r) => store_u128(ctx, r as u128), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_LT => store_bool(ctx, sa < sb),
+            WIDE_OP_LE => store_bool(ctx, sa <= sb),
+            WIDE_OP_GT => store_bool(ctx, sa > sb),
+            WIDE_OP_GE => store_bool(ctx, sa >= sb),
+            WIDE_OP_NE => store_bool(ctx, sa != sb),
+            _ => return FAULT_ARITHMETIC as u8,
+        }
+    } else {
+        match op {
+            WIDE_OP_ADD => match a.checked_add(b) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SUB => match a.checked_sub(b) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_MUL => match a.checked_mul(b) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_DIV => match a.checked_div(b) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_REM => match a.checked_rem(b) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SHL => match u32::try_from(b).ok().and_then(|c| a.checked_shl(c)) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_SHR => match u32::try_from(b).ok().and_then(|c| a.checked_shr(c)) { Some(r) => store_u128(ctx, r), None => return FAULT_ARITHMETIC as u8 },
+            WIDE_OP_LT => store_bool(ctx, a < b),
+            WIDE_OP_LE => store_bool(ctx, a <= b),
+            WIDE_OP_GT => store_bool(ctx, a > b),
+            WIDE_OP_GE => store_bool(ctx, a >= b),
+            WIDE_OP_NE => store_bool(ctx, a != b),
+            _ => return FAULT_ARITHMETIC as u8,
+        }
+    }
+    0
+}
+
+/// Called from JIT code whenever `slice_fuel < 0`.
+pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let consumed = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+    ctx.slice_granted = 0;
+    ctx.slice_fuel = 0;
+
+    if consumed > ctx.fuel_limit - ctx.fuel_used {
+        ctx.fuel_used = ctx.fuel_limit;
+        ctx.fault = FAULT_FUEL;
+        return FAULT_FUEL as u8;
+    }
+    ctx.fuel_used += consumed;
+    if !ctx.cancel_ptr.is_null() {
+        let flag = unsafe { &*ctx.cancel_ptr };
+        if flag.load(Ordering::Acquire) {
+            ctx.fault = FAULT_CANCELLED;
+            return FAULT_CANCELLED as u8;
+        }
+    }
+    if ctx.has_deadline && Instant::now() >= ctx.deadline {
+        ctx.fault = FAULT_DEADLINE;
+        return FAULT_DEADLINE as u8;
+    }
+    let remaining = ctx.fuel_limit - ctx.fuel_used;
+    let next_slice = remaining.min(FUEL_SLICE as u64) as i64;
+    ctx.slice_granted = next_slice;
+    ctx.slice_fuel = next_slice;
+    0
+}
+
+pub(super) extern "C" fn jit_frem_f32(a: f32, b: f32) -> f32 {
+    a % b
+}
+
+pub(super) extern "C" fn jit_frem_f64(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+pub(super) extern "C" fn jit_print(ctx: *mut JitContext, kind: u8, val: u64) {
+    let ctx = unsafe { &mut *ctx };
+    // Borrow a text argument directly while growing the independent output buffer.
+    let mut output = std::mem::take(&mut ctx.output);
+    let previous = output.capacity();
+    let result = (|| {
+        let number;
+        let chunk = match kind {
+            0 => text::resolve_str(ctx, val).ok_or(FAULT_INVALID_VALUE)?,
+            1 => { number = (val as i64).to_string(); &number }
+            2 => { number = val.to_string(); &number }
+            // Match the language print_bool ABI used by MIR, async capture and AOT.
+            3 => if val != 0 { "1" } else { "0" },
+            _ => return Err(FAULT_INVALID_VALUE),
+        };
+        let needed = output.len().checked_add(chunk.len()).ok_or(FAULT_OUTPUT)?;
+        if needed > ctx.max_output_bytes { return Err(FAULT_OUTPUT); }
+        if needed > previous {
+            let room = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes);
+            let maximum = previous.saturating_add(room).min(ctx.max_output_bytes);
+            if needed > maximum { return Err(FAULT_MEMORY); }
+            let target = previous.saturating_mul(2).max(8).max(needed).min(maximum);
+            output.try_reserve_exact(target - output.len()).map_err(|_| FAULT_MEMORY)?;
+            if output.capacity() - previous > room { return Err(FAULT_MEMORY); }
+        }
+        output.extend_from_slice(chunk.as_bytes());
+        Ok(())
+    })();
+    match result {
+        Ok(()) => ctx.heap_bytes += output.capacity() - previous,
+        Err(code) => ctx.fault = code,
+    }
+    ctx.output = output;
+}
+
+/// Flattened Cranelift scalar slot layout for a supported `ValueShape`.
+#[derive(Clone, Debug)]
+pub(super) struct ShapeLayout {
+    pub slots: Vec<types::Type>,
+}
+
+impl ShapeLayout {
+    pub fn of(shape: &ValueShape) -> Option<Self> {
+        let count = slot_count(shape)?;
+        let mut slots = Vec::with_capacity(count);
+        collect_slots(shape, &mut slots)?;
+        Some(Self { slots })
+    }
+
+    pub fn field_range(shape: &ValueShape, field_index: usize) -> Option<(usize, usize)> {
+        let ValueShape::Struct { fields, .. } = shape else {
+            return None;
+        };
+        let mut offset = 0usize;
+        for (i, (_, field_shape)) in fields.iter().enumerate() {
+            let len = slot_count(field_shape)?;
+            if i == field_index {
+                return Some((offset, len));
+            }
+            offset += len;
+        }
+        None
+    }
+
+    pub fn variant_info(
+        shape: &ValueShape,
+        variant: SumVariant,
+    ) -> Option<(u32, Option<&ValueShape>)> {
+        match (shape, variant) {
+            (ValueShape::Option(_), SumVariant::None) => Some((0, None)),
+            (ValueShape::Option(inner), SumVariant::Some) => Some((1, Some(inner))),
+            (ValueShape::Result(ok, _), SumVariant::Ok) => Some((0, Some(ok))),
+            (ValueShape::Result(_, err), SumVariant::Err) => Some((1, Some(err))),
+            (ValueShape::Enum { variants, .. }, SumVariant::Named(tag)) => {
+                let (_, payload) = variants.get(tag as usize)?;
+                Some((tag, payload.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The logical runtime and JIT now use the same registry. No string
+/// lookup or refcount is needed when entering generated machine code.
+pub(super) fn lookup_atom(id:u64)->Option<celc_mir::atom::AtomId>{
+    celc_mir::atom::AtomId::from_raw(id)
+}
+
+fn slot_count(shape: &ValueShape) -> Option<usize> {
+    Some(match shape {
+        ValueShape::I64
+        | ValueShape::U64
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Char
+        | ValueShape::Float(_)
+        | ValueShape::Bool
+        | ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Binary => 1,
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            slot_count(elem)?;
+            1
+        }
+        ValueShape::Map(entry) => {
+            slot_count(entry)?;
+            1
+        }
+        ValueShape::Wide(_) => 2,
+        ValueShape::Struct { fields, .. } => {
+            let mut total = 0usize;
+            for (_, field_shape) in fields {
+                total = total.checked_add(slot_count(field_shape)?)?;
+            }
+            total
+        }
+        ValueShape::Option(inner) => 1usize.checked_add(slot_count(inner)?)?,
+        ValueShape::Result(ok, err) => 1usize.checked_add(slot_count(ok)?.max(slot_count(err)?))?,
+        ValueShape::Enum { variants, .. } => {
+            let mut max_len = 0usize;
+            for (_, payload) in variants {
+                if let Some(p) = payload {
+                    max_len = max_len.max(slot_count(p)?);
+                }
+            }
+            1usize.checked_add(max_len)?
+        }
+    })
+}
+
+fn collect_slots(shape: &ValueShape, out: &mut Vec<types::Type>) -> Option<()> {
+    match shape {
+        ValueShape::I64
+        | ValueShape::U64
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Binary
+        | ValueShape::Text
+        | ValueShape::HeapText => out.push(types::I64),
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            ShapeLayout::of(elem)?;
+            out.push(types::I64);
+        }
+        ValueShape::Map(_) => {
+            let (k, v) = shape.map_parts().ok()?;
+            ShapeLayout::of(k)?;
+            ShapeLayout::of(v)?;
+            out.push(types::I64);
+        }
+        ValueShape::Wide(_) => {
+            out.push(types::I64);
+            out.push(types::I64);
+        }
+        ValueShape::Bool => out.push(types::I8),
+        ValueShape::Char => out.push(types::I32),
+        ValueShape::Float(FloatKind::F32) => out.push(types::F32),
+        ValueShape::Float(FloatKind::F64) => out.push(types::F64),
+        ValueShape::Struct { fields, .. } => {
+            for (_, field) in fields {
+                collect_slots(field, out)?;
+            }
+        }
+        ValueShape::Option(inner) => {
+            let inner_len = slot_count(inner)?;
+            out.push(types::I8);
+            for _ in 0..inner_len {
+                out.push(types::I64);
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let ok_len = slot_count(ok)?;
+            let err_len = slot_count(err)?;
+            out.push(types::I8);
+            for _ in 0..ok_len.max(err_len) {
+                out.push(types::I64);
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            let mut max_len = 0usize;
+            for (_, payload) in variants {
+                if let Some(p) = payload {
+                    max_len = max_len.max(slot_count(p)?);
+                }
+            }
+            out.push(if variants.len() > 256 { types::I32 } else { types::I8 });
+            for _ in 0..max_len {
+                out.push(types::I64);
+            }
+        }
+    }
+    Some(())
+}
+
+// Emit directly into the caller's scratch or into the final packed vector.
+pub(super) trait SlotBuffer: std::ops::Deref<Target = [u64]> {
+    fn push(&mut self, word: u64);
+}
+
+impl SlotBuffer for Vec<u64> {
+    fn push(&mut self, word: u64) { Vec::push(self, word); }
+}
+
+impl SlotBuffer for ArenaVec<u64> {
+    fn push(&mut self, word: u64) { ArenaVec::push(self, word); }
+}
+
+/// Encode a `Value` into flattened `u64` ABI slots (for entry arguments).
+pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut impl SlotBuffer) -> Option<()> {
+    match (shape, value) {
+        (ValueShape::I64, Value::I64(v)) => out.push(*v as u64),
+        (ValueShape::U64, Value::U64(v)) => out.push(*v),
+        (ValueShape::Narrow(k), Value::I64(v)) if k.signed() && k.contains(i128::from(*v)) => {
+            out.push(*v as u64);
+        }
+        (ValueShape::Narrow(k), Value::U64(v)) if !k.signed() && k.contains(i128::from(*v)) => {
+            out.push(*v);
+        }
+        (ValueShape::Wide(WideInt::I128), Value::Wide(WideValue::I128(v))) => {
+            let bits = *v as u128;
+            out.push(bits as u64);
+            out.push((bits >> 64) as u64);
+        }
+        (ValueShape::Wide(WideInt::U128), Value::Wide(WideValue::U128(v))) => {
+            out.push(*v as u64);
+            out.push((*v >> 64) as u64);
+        }
+        (ValueShape::Bool, Value::Bool(v)) => out.push(u64::from(*v)),
+        (ValueShape::Char, Value::Char(v)) => out.push(u64::from(*v as u32)),
+        (ValueShape::Atom, Value::Atom(name)) => out.push(name.raw()),
+        (ValueShape::Float(FloatKind::F32), Value::Float(FloatValue::F32(b))) => {
+            out.push(u64::from(*b))
+        }
+        (ValueShape::Float(FloatKind::F64), Value::Float(FloatValue::F64(b))) => out.push(*b),
+        (ValueShape::Struct { fields, .. }, Value::Record(values))
+            if fields.len() == values.len() =>
+        {
+            for ((_, fs), fv) in fields.iter().zip(values.iter()) {
+                encode_value(fs, fv, out)?;
+            }
+        }
+        (ValueShape::Option(inner), Value::None) => {
+            let total = ShapeLayout::of(inner)?.slots.len();
+            out.push(0);
+            for _ in 0..total {
+                out.push(0);
+            }
+        }
+        (ValueShape::Option(inner), Value::Some(v)) => {
+            out.push(1);
+            encode_value(inner, v, out)?;
+        }
+        (ValueShape::Result(ok, err), Value::Ok(v)) => {
+            let max_p = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(0);
+            let start = out.len();
+            encode_value(ok, v, out)?;
+            while out.len() - start < max_p {
+                out.push(0);
+            }
+        }
+        (ValueShape::Result(ok, err), Value::Err(v)) => {
+            let max_p = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(1);
+            let start = out.len();
+            encode_value(err, v, out)?;
+            while out.len() - start < max_p {
+                out.push(0);
+            }
+        }
+        (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
+            let layout = ShapeLayout::of(shape)?;
+            let max_p = layout.slots.len() - 1;
+            let (_, p_shape) = variants.get(*tag as usize)?;
+            out.push(u64::from(*tag));
+            let start = out.len();
+            match (p_shape, payload) {
+                (Some(ps), Some(pv)) => encode_value(ps, pv, out)?,
+                (None, None) => {}
+                _ => return None,
+            }
+            while out.len() - start < max_p {
+                out.push(0);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Decode flattened `u64` ABI slots back into a `Value` (for entry return).
+pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, usize)> {
+    match shape {
+        ValueShape::I64 => Some((Value::I64(*slots.first()? as i64), 1)),
+        ValueShape::U64 => Some((Value::U64(*slots.first()?), 1)),
+        ValueShape::Narrow(k) if k.signed() => Some((Value::I64(*slots.first()? as i64), 1)),
+        ValueShape::Narrow(_) => Some((Value::U64(*slots.first()?), 1)),
+        ValueShape::Wide(WideInt::I128) => {
+            let bits = u128::from(*slots.first()?) | (u128::from(*slots.get(1)?) << 64);
+            Some((Value::Wide(WideValue::I128(bits as i128)), 2))
+        }
+        ValueShape::Wide(WideInt::U128) => {
+            let bits = u128::from(*slots.first()?) | (u128::from(*slots.get(1)?) << 64);
+            Some((Value::Wide(WideValue::U128(bits)), 2))
+        }
+        ValueShape::Bool => Some((Value::Bool(*slots.first()? != 0), 1)),
+        ValueShape::Char => Some((Value::Char(char::from_u32(*slots.first()? as u32)?), 1)),
+        ValueShape::Atom => Some((Value::Atom(lookup_atom(*slots.first()?)?), 1)),
+        ValueShape::Float(FloatKind::F32) => {
+            Some((Value::Float(FloatValue::F32(*slots.first()? as u32)), 1))
+        }
+        ValueShape::Float(FloatKind::F64) => {
+            Some((Value::Float(FloatValue::F64(*slots.first()?)), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0;
+            let mut vals = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let (v, used) = decode_value(fs, &slots[cursor..])?;
+                vals.push(v);
+                cursor += used;
+            }
+            Some((Value::Record(vals), cursor))
+        }
+        ValueShape::Option(inner) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                Value::None
+            } else {
+                let (inner_v, _) = decode_value(inner, &slots[1..])?;
+                Value::Some(Box::new(inner_v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Result(ok, err) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                let (v, _) = decode_value(ok, &slots[1..])?;
+                Value::Ok(Box::new(v))
+            } else {
+                let (v, _) = decode_value(err, &slots[1..])?;
+                Value::Err(Box::new(v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Enum { variants, .. } => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = u32::try_from(*slots.first()?).ok()?;
+            let (_, p_shape) = variants.get(tag as usize)?;
+            let payload = match p_shape {
+                Some(ps) => {
+                    let (v, _) = decode_value(ps, &slots[1..])?;
+                    Some(Box::new(v))
+                }
+                None => None,
+            };
+            Some((Value::Variant { tag, payload }, layout.slots.len()))
+        }
+        _ => None,
+    }
+}
+
+fn is_heap_carrier(shape: &ValueShape) -> bool {
+    let ValueShape::Struct { name, fields } = shape else { return false };
+    let [(field, ty)] = fields.as_slice() else { return false };
+    field == "__cel_heap_bytes" && match ty {
+        ValueShape::Binary => name.starts_with("__cel_heap_"),
+        ValueShape::U64 => name.starts_with("__cel_owned_"),
+        _ => false,
+    }
+}
+
+pub(super) fn needs_deep_clone(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Binary
+        | ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Vector(_)
+        | ValueShape::Array(_, _)
+        | ValueShape::Slice(_)
+        | ValueShape::Map(_) => true,
+        ValueShape::Struct { fields, .. } => {
+            !is_heap_carrier(shape) && fields.iter().any(|(_, f)| needs_deep_clone(f))
+        }
+        ValueShape::Option(inner) => needs_deep_clone(inner),
+        ValueShape::Result(ok, err) => needs_deep_clone(ok) || needs_deep_clone(err),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(needs_deep_clone)),
+        _ => false,
+    }
+}
+
+pub(super) fn intern_clone_shape(shapes: &mut Vec<ValueShape>, shape: &ValueShape) -> u32 {
+    if let Some(pos) = shapes.iter().position(|s| s == shape) {
+        return pos as u32;
+    }
+    let id = shapes.len() as u32;
+    shapes.push(shape.clone());
+    id
+}
+
+struct ClonePlan {
+    width: usize,
+    action: CloneAction,
+}
+
+enum CloneAction {
+    Copy,
+    Binary,
+    Text,
+    Sequence(Box<ClonePlan>),
+    Map(Box<ClonePlan>),
+    Fields(Vec<(usize, ClonePlan)>),
+    Variants(Vec<Option<ClonePlan>>),
+}
+
+impl ClonePlan {
+    fn new(shape: &ValueShape) -> Option<Self> {
+        let width = ShapeLayout::of(shape)?.slots.len();
+        let action = if !needs_deep_clone(shape) {
+            CloneAction::Copy
+        } else {
+            match shape {
+                ValueShape::Binary => CloneAction::Binary,
+                ValueShape::Text | ValueShape::HeapText => CloneAction::Text,
+                ValueShape::Vector(el) | ValueShape::Array(el, _) | ValueShape::Slice(el) =>
+                    CloneAction::Sequence(Box::new(Self::new(el)?)),
+                ValueShape::Map(_) => CloneAction::Map(Box::new(Self::new(shape.map_parts().ok()?.1)?)),
+                ValueShape::Struct { fields, .. } => {
+                    let mut managed = Vec::new();
+                    let mut offset = 0;
+                    for (_, field) in fields {
+                        let plan = Self::new(field)?;
+                        let next = offset + plan.width;
+                        if !matches!(plan.action, CloneAction::Copy) { managed.push((offset, plan)); }
+                        offset = next;
+                    }
+                    CloneAction::Fields(managed)
+                }
+                ValueShape::Option(inner) => CloneAction::Variants(vec![None, Some(Self::new(inner)?)]),
+                ValueShape::Result(ok, err) => CloneAction::Variants(vec![Some(Self::new(ok)?), Some(Self::new(err)?)]),
+                ValueShape::Enum { variants, .. } => {
+                    let mut plans = Vec::with_capacity(variants.len());
+                    for (_, payload) in variants {
+                        plans.push(match payload { Some(p) => Some(Self::new(p)?), None => None });
+                    }
+                    CloneAction::Variants(plans)
+                }
+                _ => return None,
+            }
+        };
+        Some(Self { width, action })
+    }
+}
+
+fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -> bool {
+    match &plan.action {
+        CloneAction::Copy => true,
+        CloneAction::Binary => {
+            let new_h = binary::jit_binary_clone(ctx as *mut JitContext, slots[0]);
+            if ctx.fault != FAULT_NONE {
+                return false;
+            }
+            slots[0] = new_h;
+            true
+        }
+        CloneAction::Text => {
+            let new_h = text::jit_text_clone(ctx as *mut JitContext, slots[0]);
+            if ctx.fault != FAULT_NONE {
+                return false;
+            }
+            slots[0] = new_h;
+            true
+        }
+        CloneAction::Sequence(elem) => {
+            let new_h = vec::jit_vec_clone(ctx as *mut JitContext, slots[0]);
+            if ctx.fault != FAULT_NONE {
+                return false;
+            }
+            if !matches!(elem.action, CloneAction::Copy) {
+                let idx = new_h as usize;
+                let elem_slots = ctx.vecs[idx].elem_slots;
+                // jit_vec_clone allocated a separate buffer. Move it out while
+                // cloning children, which may append new handles to ctx.vecs.
+                let mut data = std::mem::replace(&mut ctx.vecs[idx].data, ArenaVec::new_in(Arena));
+                let count = data.len() / elem_slots;
+                for i in 0..count {
+                    let start = i * elem_slots;
+                    if !deep_clone_slots(ctx, elem, &mut data[start..start + elem_slots]) {
+                        ctx.vecs[idx].data = data;
+                        vec::sync_vec_header(ctx, idx);
+                        return false;
+                    }
+                }
+                ctx.vecs[idx].data = data;
+                vec::sync_vec_header(ctx, idx);
+            }
+            slots[0] = new_h;
+            true
+        }
+        CloneAction::Map(v_shape) => {
+            // Legal keys are scalars or immutable interned strings.
+            if matches!(v_shape.action, CloneAction::Copy) {
+                let new_h = map::jit_map_clone(ctx as *mut JitContext, slots[0]);
+                if ctx.fault != FAULT_NONE {
+                    return false;
+                }
+                slots[0] = new_h;
+                return true;
+            }
+            let Some(mut rebuilt) = map::budgeted_clone(ctx, slots[0] as usize) else { return false; };
+            // Keys are immutable. Detach only values, preserving the copied index and order.
+            let ok = match &mut rebuilt {
+                map::JitMap::Scalar { entries, .. } => std::rc::Rc::get_mut(entries)
+                    .expect("budgeted_clone returns unique Rc")
+                    .entries.iter_mut().flatten()
+                    .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value))),
+                map::JitMap::Multi { entries, .. } => std::rc::Rc::get_mut(entries)
+                    .expect("budgeted_clone returns unique Rc")
+                    .entries.iter_mut().flatten()
+                    .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
+            };
+            if !ok { return false; }
+            let new_h = ctx.maps.len() as u64;
+            ctx.maps.push(rebuilt);
+            slots[0] = new_h;
+            true
+        }
+        CloneAction::Fields(fields) => fields.iter().all(|(offset, child)| {
+            deep_clone_slots(ctx, child, &mut slots[*offset..*offset + child.width])
+        }),
+        CloneAction::Variants(variants) => {
+            let Some(payload) = variants.get(slots[0] as usize) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return false;
+            };
+            payload.as_ref().is_none_or(|child| deep_clone_slots(ctx, child, &mut slots[1..1 + child.width]))
+        }
+    }
+}
+
+pub(super) extern "C" fn jit_deep_clone(ctx: *mut JitContext, shape_id: u32) {
+    let ctx = unsafe { &mut *ctx };
+    let shapes_ptr = ctx.clone_plans;
+    if shapes_ptr.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return;
+    }
+    let Some(shape) = (unsafe { &*shapes_ptr }).get(shape_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return;
+    };
+    let mut tmp = std::mem::replace(&mut ctx.vec_tmp, slots::Slots::from(&mut [][..]));
+    deep_clone_slots(ctx, shape, &mut tmp[..shape.width]);
+    ctx.vec_tmp = tmp;
+}
+
+pub(crate) fn contains_carrier(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Struct { fields, .. } => {
+            is_heap_carrier(shape) || fields.iter().any(|(_, f)| contains_carrier(f))
+        }
+        ValueShape::Option(inner)
+        | ValueShape::Vector(inner)
+        | ValueShape::Array(inner, _)
+        | ValueShape::Slice(inner) => contains_carrier(inner),
+        ValueShape::Result(ok, err) => contains_carrier(ok) || contains_carrier(err),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(contains_carrier)),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| contains_carrier(k) || contains_carrier(v)),
+        _ => false,
+    }
+}
+
+fn has_carrier_abi(func: &Function) -> bool {
+    func.signature.parameters.iter().any(contains_carrier)
+        || func.signature.result.as_ref().is_some_and(contains_carrier)
+}
+
+fn is_unhandled_intrinsic(name: &str) -> bool {
+    if name.starts_with(crate::nif::NIF_PREFIX) {
+        return true;
+    }
+    if heap_cells::classify_heap_intrinsic(name).is_some() {
+        return false;
+    }
+    celc_mir::heap_codec::is_builtin(name)
+        || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
+}
+
+/// Check whether a single function's own types and instructions are Tier-1
+/// eligible, and return the ordinary callees to visit from this function.
+fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
+    if func.recoverable
+        || !func.captures.is_empty()
+        || func.blocks.is_empty()
+        || celc_mir::heap_codec::is_builtin(&func.name)
+        || celc_parser::value_builtins::ValueBuiltin::from_name(&func.name).is_some()
+    {
+        return None;
+    }
+    for kind in &func.kinds {
+        ShapeLayout::of(kind)?;
+    }
+
+    let mut callees = Vec::new();
+    for block in &func.blocks {
+        check_block(func, block, &mut callees)?;
+    }
+    Some(callees)
+}
+
+fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -> Option<()> {
+    for op in &block.operations {
+        match op {
+            Op::Const { dest, value } => {
+                if !matches!(
+                    (&func.kinds[dest.0], value),
+                    (ValueShape::Text | ValueShape::HeapText, Value::Text(_))
+                ) {
+                    let mut tmp = Vec::new();
+                    encode_value(&func.kinds[dest.0], value, &mut tmp)?;
+                }
+            }
+            Op::Phi { .. }
+            | Op::Clone { .. }
+            | Op::Record { .. }
+            | Op::Field { .. }
+            | Op::WithField { .. }
+            | Op::Make { .. }
+            | Op::Test { .. }
+            | Op::Extract { .. }
+            | Op::BinaryNew { .. }
+            | Op::BinaryConcat { .. } => {}
+            Op::BinaryPush { value, .. } => {
+                if !matches!(func.kinds[value.0], ValueShape::I64 | ValueShape::U64) {
+                    return None;
+                }
+            }
+            Op::Len { source, .. } => {
+                if !matches!(
+                    func.kinds[source.0],
+                    ValueShape::Binary
+                        | ValueShape::Vector(_)
+                        | ValueShape::Array(_, _)
+                        | ValueShape::Slice(_)
+                        | ValueShape::Map(_)
+                        | ValueShape::Text
+                        | ValueShape::HeapText
+                ) {
+                    return None;
+                }
+            }
+            Op::TextConcat { .. } | Op::TextClone { .. } | Op::TextQuery { .. } => {}
+            Op::TextSplice { start, end, .. } => {
+                if !matches!(func.kinds[start.0], ValueShape::I64 | ValueShape::U64)
+                    || !matches!(func.kinds[end.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::TextTruncate { length, .. } => {
+                if !matches!(func.kinds[length.0], ValueShape::I64 | ValueShape::U64) {
+                    return None;
+                }
+            }
+            Op::MapNew { dest } => {
+                if !matches!(func.kinds[dest.0], ValueShape::Map(_)) {
+                    return None;
+                }
+            }
+            Op::MapPut { source, .. } | Op::MapGet { source, .. } | Op::MapRemove { source, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Map(_)) {
+                    return None;
+                }
+            }
+            Op::Capacity { source, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_)) {
+                    return None;
+                }
+            }
+            Op::Index { source, index, .. } => {
+                if !matches!(
+                    func.kinds[source.0],
+                    ValueShape::Binary
+                        | ValueShape::Map(_)
+                        | ValueShape::Vector(_)
+                        | ValueShape::Array(_, _)
+                        | ValueShape::Slice(_)
+                ) || !matches!(func.kinds[index.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::WithIndex { source, index, .. } => {
+                if !matches!(
+                    func.kinds[source.0],
+                    ValueShape::Vector(_) | ValueShape::Array(_, _)
+                ) || !matches!(func.kinds[index.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::Array { dest, .. } => {
+                if !matches!(func.kinds[dest.0], ValueShape::Array(_, _)) {
+                    return None;
+                }
+            }
+            Op::Slice { source, start, end, .. } => {
+                if !matches!(
+                    func.kinds[source.0],
+                    ValueShape::Binary
+                        | ValueShape::Vector(_)
+                        | ValueShape::Array(_, _)
+                        | ValueShape::Slice(_)
+                        | ValueShape::Text
+                        | ValueShape::HeapText
+                ) || !matches!(func.kinds[start.0], ValueShape::I64 | ValueShape::U64)
+                    || !matches!(func.kinds[end.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::VecNew { capacity, .. } => {
+                if !matches!(func.kinds[capacity.0], ValueShape::I64 | ValueShape::U64) {
+                    return None;
+                }
+            }
+            Op::VecFrom { source, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Array(_, _) | ValueShape::Slice(_)) {
+                    return None;
+                }
+            }
+            Op::VecPush { source, .. }
+            | Op::VecClone { source, .. }
+            | Op::VecClear { source, .. }
+            | Op::VecReverse { source, .. }
+            | Op::VecPop { source, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_)) {
+                    return None;
+                }
+            }
+            Op::VecExtend { source, other, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_))
+                    || !matches!(func.kinds[other.0], ValueShape::Vector(_))
+                {
+                    return None;
+                }
+            }
+            Op::VecReserve { source, additional, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_))
+                    || !matches!(func.kinds[additional.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::VecTruncate { source, length, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_))
+                    || !matches!(func.kinds[length.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::VecSwap { source, left, right, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_))
+                    || !matches!(func.kinds[left.0], ValueShape::I64 | ValueShape::U64)
+                    || !matches!(func.kinds[right.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::VecInsert { source, index, .. } | Op::VecRemove { source, index, .. } => {
+                if !matches!(func.kinds[source.0], ValueShape::Vector(_))
+                    || !matches!(func.kinds[index.0], ValueShape::I64 | ValueShape::U64)
+                {
+                    return None;
+                }
+            }
+            Op::Equal { left, .. } => {
+                // Support scalars, flat structs, and sums without nested floats.
+                let shape = &func.kinds[left.0];
+                if !supports_equal(shape) {
+                    return None;
+                }
+            }
+            Op::Binary { op, left, .. } => {
+                let shape = &func.kinds[left.0];
+                match shape {
+                    ValueShape::I64
+                    | ValueShape::U64
+                    | ValueShape::Narrow(_)
+                    | ValueShape::Wide(_) => {}
+                    ValueShape::Float(FloatKind::F32 | FloatKind::F64) => {
+                        if matches!(op, Binary::Bits(_)) {
+                            return None;
+                        }
+                    }
+                    ValueShape::Char => {
+                        if !matches!(
+                            op,
+                            Binary::Less
+                                | Binary::LessEqual
+                                | Binary::Greater
+                                | Binary::GreaterEqual
+                                | Binary::NotEqual
+                        ) {
+                            return None;
+                        }
+                    }
+                    ValueShape::Bool | ValueShape::Atom | ValueShape::Text | ValueShape::HeapText
+                        if *op == Binary::NotEqual => {}
+                    _ => return None,
+                }
+            }
+            Op::Unary { dest, op, value } => {
+                let shape = &func.kinds[value.0];
+                let dst_shape = &func.kinds[dest.0];
+                match (op, shape) {
+                    (
+                        Unary::IntCast,
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_),
+                    ) if matches!(
+                        dst_shape,
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_)
+                    ) => {}
+                    (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => {}
+                    (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => {}
+                    (Unary::Neg, ValueShape::Wide(WideInt::I128)) => {}
+                    (Unary::Not, ValueShape::Bool) => {}
+                    (
+                        Unary::BitNot,
+                        ValueShape::I64
+                        | ValueShape::U64
+                        | ValueShape::Narrow(_)
+                        | ValueShape::Wide(_),
+                    ) => {}
+                    _ => return None,
+                }
+            }
+            Op::Call { name, .. } => {
+                if codecs::operation(name).is_some() || host_call::recognizes(name) {
+                    continue;
+                }
+                if name == celc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
+                    return None;
+                }
+                if heap_cells::classify_heap_intrinsic(name).is_none() {
+                    callees.push(name.clone());
+                }
+            }
+            Op::CallUnit { name, .. } => {
+                if host_call::recognizes(name) { continue; }
+                if name == celc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
+                    return None;
+                }
+                if print_builtin_kind(name).is_none() {
+                    callees.push(name.clone());
+                }
+            }
+        }
+    }
+    match &block.exit {
+        Some(
+            Exit::Return(_)
+            | Exit::ReturnUnit
+            | Exit::Jump(_)
+            | Exit::Branch { .. }
+            | Exit::Trap,
+        ) => Some(()),
+        _ => None,
+    }
+}
+
+/// Cold compile-time diagnostic helper: explains why `function_locally_eligible`
+/// rejected a function from the `native-stack` Cranelift fast path.
+pub(crate) fn explain_ineligible(func: &Function) -> String {
+    if func.recoverable {
+        return "recoverable function".into();
+    }
+    if !func.captures.is_empty() {
+        return format!("has {} captures", func.captures.len());
+    }
+    if func.blocks.is_empty() {
+        return "empty blocks".into();
+    }
+    if celc_mir::heap_codec::is_builtin(&func.name) {
+        return format!("heap_codec builtin {}", func.name);
+    }
+    if celc_parser::value_builtins::ValueBuiltin::from_name(&func.name).is_some() {
+        return format!("value builtin {}", func.name);
+    }
+    for (i, kind) in func.kinds.iter().enumerate() {
+        if ShapeLayout::of(kind).is_none() {
+            return format!("unsupported register shape r{i}: {kind:?}");
+        }
+    }
+    let mut callees = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        if check_block(func, block, &mut callees).is_none() {
+            for (op_idx, op) in block.operations.iter().enumerate() {
+                let probe = BasicBlock {
+                    operations: vec![op.clone()],
+                    exit: Some(Exit::ReturnUnit),
+                };
+                if check_block(func, &probe, &mut Vec::new()).is_none() {
+                    let detail = match op {
+                        Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                            format!("unhandled call `{name}`")
+                        }
+                        _ => format!("{op:?}"),
+                    };
+                    return format!("block {b} op {op_idx}: {detail}");
+                }
+            }
+            return format!("block {b} unsupported exit {:?}", block.exit);
+        }
+    }
+    "unknown reason".into()
+}
+
+fn supports_equal(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::I64
+        | ValueShape::U64
+        | ValueShape::Narrow(_)
+        | ValueShape::Wide(_)
+        | ValueShape::Bool
+        | ValueShape::Char
+        | ValueShape::Atom
+        | ValueShape::Float(_)
+        | ValueShape::Binary
+        | ValueShape::Text
+        | ValueShape::HeapText => true,
+        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_no_float(f)),
+        ValueShape::Option(inner) => supports_equal_no_float(inner),
+        ValueShape::Result(ok, err) => {
+            supports_equal_no_float(ok) && supports_equal_no_float(err)
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .all(|(_, p)| p.as_ref().is_none_or(supports_equal_no_float)),
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            supports_equal_no_float(elem)
+        }
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| supports_equal_no_float(k) && supports_equal_no_float(v)),
+    }
+}
+
+fn supports_equal_no_float(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::I64
+        | ValueShape::U64
+        | ValueShape::Narrow(_)
+        | ValueShape::Wide(_)
+        | ValueShape::Bool
+        | ValueShape::Char
+        | ValueShape::Atom => true,
+        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_no_float(f)),
+        ValueShape::Option(inner) => supports_equal_no_float(inner),
+        ValueShape::Result(ok, err) => {
+            supports_equal_no_float(ok) && supports_equal_no_float(err)
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .all(|(_, p)| p.as_ref().is_none_or(supports_equal_no_float)),
+        _ => false,
+    }
+}
+
+type EntryTrampoline = unsafe extern "C" fn(*mut JitContext, u64) -> i32;
+
+struct EntryInfo {
+    trampoline: EntryTrampoline,
+    param_shapes: Vec<ValueShape>,
+    result_shape: Option<ValueShape>,
+    frame_bytes: usize,
+    native_stack: stack::StackPlan,
+}
+
+// Trampolines never escape their module. Request explicit cleanup even on a
+// partial build.
+pub(crate) struct CodeMemory(pub(crate) Option<JITModule>);
+
+impl Drop for CodeMemory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // Every callable entry requires a live borrow of its owning code.
+            unsafe { module.free_memory() }
+        }
+    }
+}
+
+/// Native code for a reachable group of functions.
+pub(crate) struct CompiledProgram {
+    scratch: slots::ScratchLayout,
+    _module: CodeMemory,
+    entries: HashMap<String, EntryInfo>,
+    const_texts: Vec<String>,
+    clone_plans: Vec<ClonePlan>,
+    host_heap_ops: host_heap::Operations,
+    host_calls: host_call::Calls,
+    carrier_abi: bool,
+}
+
+// Safety: After `finalize_definitions()`, the executable pages in `JITModule`
+// are immutable and read-only; each call uses its own stack-allocated `JitContext`.
+unsafe impl Send for CompiledProgram {}
+unsafe impl Sync for CompiledProgram {}
+
+/// Each published entry shares the module and its constant/clone tables with
+/// its callees. Only a cold cache miss takes the compiler lock.
+pub(crate) struct EntryCache {
+    entries: Vec<OnceLock<Result<Arc<CompiledProgram>, CompileFailure>>>,
+    compiler: Mutex<()>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CompileFailure {
+    NeedsResumable,
+    Invalid(String),
+}
+
+impl From<String> for CompileFailure {
+    fn from(message: String) -> Self { Self::Invalid(message) }
+}
+
+impl EntryCache {
+    pub(crate) fn new(count: usize) -> Self {
+        Self { entries: (0..count).map(|_| OnceLock::new()).collect(), compiler: Mutex::new(()) }
+    }
+
+    pub(crate) fn is_compiled(&self) -> bool {
+        self.entries.iter().any(|slot| slot.get().is_some_and(Result::is_ok))
+    }
+
+    pub(crate) fn require<'a>(
+        &self, entry: &str, lookup: impl Fn(&str) -> Option<(usize, &'a Function)>,
+    ) -> Result<&CompiledProgram, CompileFailure> {
+        let (id, root) = lookup(entry).ok_or_else(|| format!("unknown JIT entry {entry}"))?;
+        let slot = &self.entries[id];
+        if let Some(cached) = slot.get() { return cached.as_deref().map_err(Clone::clone); }
+        let _guard = self.compiler.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.get().is_none() {
+            match CompiledProgram::compile(root, |name| lookup(name).map(|(_, f)| f)) {
+                Ok(compiled) if compiled.supports(entry) => {
+                    let program = Arc::new(compiled);
+                    for name in program.entries.keys() {
+                        let (callee, _) = lookup(name).expect("compiled function in verified program");
+                        let _ = self.entries[callee].set(Ok(Arc::clone(&program)));
+                    }
+                }
+                Ok(_) => { let _ = slot.set(Err(CompileFailure::Invalid(format!("missing compiled trampoline for {entry}")))); }
+                Err(reason) => { let _ = slot.set(Err(reason)); }
+            }
+        }
+        slot.get().expect("initialized under compiler lock").as_deref().map_err(Clone::clone)
+    }
+}
+
+impl CompiledProgram {
+    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, CompileFailure> {
+        let mut by_name = HashMap::new();
+        let mut edges = HashMap::new();
+        let mut pending = vec![root];
+        while let Some(func) = pending.pop() {
+            if by_name.insert(func.name.as_str(), func).is_some() { continue; }
+            let callees = match function_locally_eligible(func) {
+                Some(callees) => callees,
+                None => {
+                    if crate::jit_fuel::diag_enabled() {
+                        eprintln!(
+                            "[cel-jit-diag] native-stack skipped root={} fn={}: {}",
+                            root.name,
+                            func.name,
+                            explain_ineligible(func)
+                        );
+                    }
+                    return Err(CompileFailure::NeedsResumable);
+                }
+            };
+            for name in &callees {
+                pending.push(lookup(name).ok_or_else(|| format!("missing callee {name}"))?);
+            }
+            edges.insert(func.name.as_str(), callees);
+        }
+
+        let mut flag_builder = settings::builder();
+        flag_builder
+            .set("opt_level", "speed")
+            .map_err(|e| format!("cranelift flag error: {e}"))?;
+        if fuel_register::ENABLED {
+            flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
+        }
+        let isa_builder =
+            cranelift_native::builder().map_err(|e| format!("cranelift host ISA error: {e}"))?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| format!("cranelift ISA finish error: {e}"))?;
+
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        builder.symbol("cel_jit_safepoint", jit_safepoint as *const u8);
+        builder.symbol("cel_jit_grow_stack", stack::grow as *const u8);
+        builder.symbol("cel_jit_codec", codecs::jit_codec as *const u8);
+        builder.symbol("cel_jit_value_codec", codecs::jit_value_codec as *const u8);
+        builder.symbol("cel_jit_frem_f32", jit_frem_f32 as *const u8);
+        builder.symbol("cel_jit_frem_f64", jit_frem_f64 as *const u8);
+        builder.symbol("cel_jit_print", jit_print as *const u8);
+        builder.symbol("cel_jit_wide_op", jit_wide_op as *const u8);
+        builder.symbol("cel_jit_binary_new", binary::jit_binary_new as *const u8);
+        builder.symbol("cel_jit_binary_clone", binary::jit_binary_clone as *const u8);
+        builder.symbol("cel_jit_binary_push", binary::jit_binary_push as *const u8);
+        builder.symbol("cel_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
+        builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
+        builder.symbol("cel_jit_binary_eq", binary::jit_binary_eq as *const u8);
+        builder.symbol("cel_jit_binary_slice", binary::jit_binary_slice as *const u8);
+        builder.symbol("cel_jit_vec_new", vec::jit_vec_new as *const u8);
+        builder.symbol("cel_jit_vec_clone", vec::jit_vec_clone as *const u8);
+        builder.symbol("cel_jit_vec_len", vec::jit_vec_len as *const u8);
+        builder.symbol("cel_jit_vec_cap", vec::jit_vec_cap as *const u8);
+        builder.symbol("cel_jit_vec_push1", vec::jit_vec_push1 as *const u8);
+        builder.symbol("cel_jit_vec_push_tmp", vec::jit_vec_push_tmp as *const u8);
+        builder.symbol("cel_jit_vec_push_tmp_len", vec::jit_vec_push_tmp_len as *const u8);
+        builder.symbol("cel_jit_vec_set1", vec::jit_vec_set1 as *const u8);
+        builder.symbol("cel_jit_vec_set_tmp", vec::jit_vec_set_tmp as *const u8);
+        builder.symbol("cel_jit_vec_insert1", vec::jit_vec_insert1 as *const u8);
+        builder.symbol("cel_jit_vec_insert_tmp", vec::jit_vec_insert_tmp as *const u8);
+        builder.symbol("cel_jit_vec_eq", vec::jit_vec_eq as *const u8);
+        builder.symbol("cel_jit_vec_slice", vec::jit_vec_slice as *const u8);
+        builder.symbol("cel_jit_vec_from", vec::jit_vec_from as *const u8);
+        builder.symbol("cel_jit_vec_clear", vec::jit_vec_clear as *const u8);
+        builder.symbol("cel_jit_vec_reserve", vec::jit_vec_reserve as *const u8);
+        builder.symbol("cel_jit_vec_extend", vec::jit_vec_extend as *const u8);
+        builder.symbol("cel_jit_vec_truncate", vec::jit_vec_truncate as *const u8);
+        builder.symbol("cel_jit_vec_reverse", vec::jit_vec_reverse as *const u8);
+        builder.symbol("cel_jit_vec_swap", vec::jit_vec_swap as *const u8);
+        builder.symbol("cel_jit_vec_pop", vec::jit_vec_pop as *const u8);
+        builder.symbol("cel_jit_vec_remove", vec::jit_vec_remove as *const u8);
+        builder.symbol("cel_jit_map_new", map::jit_map_new as *const u8);
+        builder.symbol("cel_jit_map_string_key", map::jit_map_string_key as *const u8);
+        builder.symbol("cel_jit_map_clone", map::jit_map_clone as *const u8);
+        builder.symbol("cel_jit_map_len", map::jit_map_len as *const u8);
+        builder.symbol("cel_jit_map_at", map::jit_map_at as *const u8);
+        builder.symbol("cel_jit_map_put1", map::jit_map_put1 as *const u8);
+        builder.symbol("cel_jit_map_get1", map::jit_map_get1 as *const u8);
+        builder.symbol("cel_jit_map_remove1", map::jit_map_remove1 as *const u8);
+        builder.symbol("cel_jit_map_put_tmp", map::jit_map_put_tmp as *const u8);
+        builder.symbol("cel_jit_map_get_tmp", map::jit_map_get_tmp as *const u8);
+        builder.symbol("cel_jit_map_remove_tmp", map::jit_map_remove_tmp as *const u8);
+        builder.symbol("cel_jit_map_eq", map::jit_map_eq as *const u8);
+        builder.symbol("cel_jit_text_clone", text::jit_text_clone as *const u8);
+        builder.symbol("cel_jit_text_len", text::jit_text_len as *const u8);
+        builder.symbol("cel_jit_text_eq", text::jit_text_eq as *const u8);
+        builder.symbol("cel_jit_text_concat", text::jit_text_concat as *const u8);
+        builder.symbol("cel_jit_text_append_word", text::jit_text_append_word as *const u8);
+        builder.symbol("cel_jit_text_slice", text::jit_text_slice as *const u8);
+        builder.symbol("cel_jit_text_splice", text::jit_text_splice as *const u8);
+        builder.symbol("cel_jit_text_truncate", text::jit_text_truncate as *const u8);
+        builder.symbol("cel_jit_text_query", text::jit_text_query as *const u8);
+        builder.symbol("cel_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
+        builder.symbol("cel_jit_host_heap", host_heap::jit_host_heap as *const u8);
+        builder.symbol("cel_jit_host_call", host_call::invoke as *const u8);
+        builder.symbol("cel_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
+        builder.symbol("cel_jit_deep_clone", jit_deep_clone as *const u8);
+        let mut memory = CodeMemory(Some(JITModule::new(builder)));
+        let module = memory.0.as_mut().unwrap();
+
+        let ptr_ty = module.target_config().pointer_type();
+        let helpers = lower::RuntimeHelperIds::declare(module, ptr_ty)?;
+
+        // Sort eligible function names for deterministic compilation.
+        let mut names: Vec<&str> = by_name.keys().copied().collect();
+        names.sort_unstable();
+
+        // 1. Declare all internal functions first (for recursion & mutual recursion).
+        let mut internal_ids: HashMap<String, FuncId> = HashMap::with_capacity(names.len());
+        for &name in &names {
+            let func = by_name[name];
+            let sig = lower::internal_signature(module, func)?;
+            let id = module
+                .declare_function(&format!("__cel_jit_fn_{name}"), Linkage::Local, &sig)
+                .map_err(|e| format!("declare {name}: {e}"))?;
+            internal_ids.insert(name.to_string(), id);
+        }
+
+        // 2. Define internal functions and C-ABI entry trampolines.
+        let mut trampoline_ids: Vec<(String, FuncId, &Function)> = Vec::with_capacity(names.len());
+        let mut ctx = module.make_context();
+        let mut const_texts = Vec::new();
+        let mut clone_shapes: Vec<ValueShape> = Vec::new();
+        let carrier_abi = has_carrier_abi(root);
+        let use_host_cells = carrier_abi || by_name.values().any(|function| function.blocks.iter()
+            .flat_map(|block| &block.operations).any(|op| match op {
+                Op::Call { name, args, .. } if host_call::recognizes(name) =>
+                    args.iter().any(|arg| contains_carrier(&function.kinds[arg.0])),
+                _ => false,
+            }));
+        let mut frame_sizes = HashMap::new();
+        let mut host_calls = host_call::Calls::default();
+        let mut host_heap_ops = host_heap::Operations::default();
+        for &name in &names {
+            let func = by_name[name];
+            let id = internal_ids[name];
+            let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
+            let frame_bytes = lower::compile_function(
+                module,
+                &mut ctx,
+                func,
+                id,
+                tramp_id,
+                &internal_ids,
+                &by_name,
+                &helpers,
+                &mut const_texts,
+                &mut clone_shapes,
+                use_host_cells.then_some(&mut host_heap_ops),
+                &mut host_calls,
+            )?;
+            frame_sizes.insert(name, frame_bytes);
+            // Both ABIs use one slot per carrier, but only the host ABI retains
+            // VM values. Publish each entry from its matching specialization.
+            if has_carrier_abi(func) != carrier_abi {
+                continue;
+            }
+            trampoline_ids.push((name.to_string(), tramp_id, func));
+        }
+
+        module
+            .finalize_definitions()
+            .map_err(|e| format!("finalize cranelift module: {e}"))?;
+
+        let mut stack_plans = stack::StackPlan::for_entries(&edges, &frame_sizes);
+        let mut entries = HashMap::with_capacity(trampoline_ids.len());
+        for (name, tramp_id, func) in trampoline_ids {
+            let code_ptr = module.get_finalized_function(tramp_id);
+            let trampoline: EntryTrampoline = unsafe { std::mem::transmute(code_ptr) };
+            let frame_bytes = logical_frame_bytes(func);
+            entries.insert(
+                name,
+                EntryInfo {
+                    trampoline,
+                    param_shapes: func.signature.parameters.clone(),
+                    result_shape: func.signature.result.clone(),
+                    frame_bytes,
+                    native_stack: stack_plans.remove(func.name.as_str()).expect("compiled stack plan"),
+                },
+            );
+        }
+
+        Ok(Self {
+            _module: memory,
+            scratch: slots::ScratchLayout::for_functions(by_name.values().copied())?,
+            carrier_abi,
+            host_heap_ops,
+            host_calls,
+            entries,
+            const_texts,
+            clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or_else(|| "unsupported clone layout".to_owned())?,
+        })
+    }
+
+    pub(crate) fn supports(&self, entry: &str) -> bool {
+        self.entries.contains_key(entry)
+    }
+
+    pub(crate) fn run(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: &Options,
+        run_stackless: impl FnOnce() -> Outcome,
+    ) -> Option<Outcome> {
+        self.run_with_host(entry, parameters, options, None, true, run_stackless)
+    }
+
+    pub(crate) fn run_with_host(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: &Options,
+        table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        charge_entry_copy: bool,
+        run_stackless: impl FnOnce() -> Outcome,
+    ) -> Option<Outcome> {
+        let info = self.entries.get(entry)?;
+        // Some embedding platforms cannot report native stack bounds. Choose
+        // the heap-frame JIT there, before importing values or running effects.
+        let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
+        let make_outcome = |reply, stats, error| Outcome {
+            reply,
+            output: Vec::new(),
+            stats,
+            error,
+        };
+        let entry_error = |error| Some(make_outcome(
+            None, Stats { backend: "cranelift-jit", ..Stats::default() }, Some(error),
+        ));
+        if parameters.len() != info.param_shapes.len() {
+            return entry_error(Error::InvalidValue("entry parameter count mismatch".into()));
+        }
+
+        // Pre-entry control checks.
+        if let Some(flag) = &options.cancel {
+            if flag.load(Ordering::Acquire) {
+                return Some(make_outcome(
+                    None,
+                    Stats {
+                        backend: "cranelift-jit",
+                        ..Stats::default()
+                    },
+                    Some(Error::Cancelled),
+                ));
+            }
+        }
+        if let Some(deadline) = options.deadline {
+            if Instant::now() >= deadline {
+                return Some(make_outcome(
+                    None,
+                    Stats {
+                        backend: "cranelift-jit",
+                        ..Stats::default()
+                    },
+                    Some(Error::DeadlineExceeded),
+                ));
+            }
+        }
+        if options.max_depth == 0 {
+            return Some(make_outcome(
+                None,
+                Stats {
+                    backend: "cranelift-jit",
+                    ..Stats::default()
+                },
+                Some(Error::DepthExceeded),
+            ));
+        }
+        if info.frame_bytes > options.max_memory_bytes {
+            return Some(make_outcome(
+                None,
+                Stats {
+                    backend: "cranelift-jit",
+                    ..Stats::default()
+                },
+                Some(Error::MemoryExceeded),
+            ));
+        }
+
+        let words = self.scratch.words();
+        let extra = if words > slots::INLINE_WORDS { words * size_of::<u64>() } else { 0 };
+        if extra > options.max_memory_bytes - info.frame_bytes {
+            return entry_error(Error::MemoryExceeded);
+        }
+        let mut inline = [0; slots::INLINE_WORDS];
+        let mut overflow;
+        let storage = if words <= inline.len() { &mut inline[..words] } else {
+            overflow = Vec::new();
+            if overflow.try_reserve_exact(words).is_err() { return entry_error(Error::MemoryExceeded); }
+            overflow.resize(words, 0);
+            &mut overflow
+        };
+        let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
+        let initial_slice = options.fuel.min(FUEL_SLICE as u64) as i64;
+        let mut ctx = JitContext {
+            slice_fuel: initial_slice,
+            stack_floor: 0,
+            stack_plan: &info.native_stack,
+            max_depth: options.max_depth as u64,
+            // Tracks minimum remaining depth (`max_depth - peak_depth`) during JIT execution.
+            peak_depth: options.max_depth as u64,
+            fault: FAULT_NONE,
+            _pad: 0,
+            fuel_used: 0,
+            fuel_limit: options.fuel,
+            slice_granted: initial_slice,
+            cancel_ptr: options
+                .cancel
+                .as_ref()
+                .map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
+            has_deadline: options.deadline.is_some(),
+            deadline: options.deadline.unwrap_or_else(Instant::now),
+            arg_slots,
+            ret_slots,
+            wide_tmp: [0; 2],
+            vec_tmp,
+            map_key_tmp,
+            binaries: Vec::new(),
+            binary_headers: Vec::new(),
+            binary_headers_ptr: std::ptr::null(),
+            vecs: Vec::new(),
+            vec_headers: Vec::new(),
+            vec_headers_ptr: std::ptr::null(),
+            maps: Vec::new(),
+            heap_cells: heap_cells::Cells::new(),
+            heap_cell_words: ArenaVec::new_in(Arena),
+            host_cells: Vec::new(),
+            host_heap_ops: &self.host_heap_ops,
+            host_calls: &self.host_calls,
+            const_texts: &self.const_texts,
+            clone_plans: &self.clone_plans,
+            texts: Vec::new(),
+            map_strings: indexmap::IndexSet::new(),
+            string_key_cache: [None; map::KEY_CACHE_SIZE],
+            output: Vec::new(),
+            max_output_bytes: options.max_output_bytes,
+            heap_bytes: extra + info.frame_bytes,
+            max_memory_bytes: options.max_memory_bytes,
+            codec_error: None,
+            peak_heap_bytes: 0,
+            scalar_next_depth: 0,
+            scalar_peak_bytes: 0,
+            table_point_host,
+        };
+        let mut encoded = Vec::new();
+        for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
+            // Invalid host values need the same diagnostics as interpreted entry calls.
+            if let Err(error) = shape.validate_value(val) {
+                return entry_error(Error::InvalidValue(error.0));
+            }
+            let (size, work) = match crate::eval::entry_copy_cost(val, shape) {
+                Ok(cost) => cost,
+                Err(error) => return entry_error(error),
+            };
+            if size > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                return entry_error(Error::MemoryExceeded);
+            }
+            if charge_entry_copy {
+                ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+                if ctx.slice_fuel < 0 {
+                    match u32::from(jit_safepoint(&mut ctx)) {
+                        FAULT_NONE => {},
+                        FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
+                        FAULT_CANCELLED => return entry_error(Error::Cancelled),
+                        _ => return Some(make_outcome(None, Stats {
+                            backend: "cranelift-jit", fuel_used: options.fuel, ..Stats::default()
+                        }, Some(Error::FuelExceeded))),
+                    }
+                }
+            }
+            let encoded_arg = encode_entry_value(&mut ctx, shape, val, &mut encoded);
+            if ctx.fault == FAULT_MEMORY || ctx.heap_bytes > ctx.max_memory_bytes {
+                return entry_error(Error::MemoryExceeded);
+            }
+            if encoded_arg.is_none() {
+                return entry_error(Error::InvalidValue("unsupported host argument representation".into()));
+            }
+        }
+        if encoded.len() > ctx.arg_slots.len() {
+            return entry_error(Error::InvalidPlan("JIT argument area is smaller than the encoded call".into()));
+        }
+        ctx.arg_slots[..encoded.len()].copy_from_slice(&encoded);
+
+        // The root is live while importing arguments and exporting its reply.
+        // Guest prologues charge it themselves during machine-code execution.
+        ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+        ctx.heap_bytes -= info.frame_bytes;
+        ctx.scalar_next_depth = ctx.max_depth;
+        ctx.scalar_peak_bytes = ctx.heap_bytes;
+        let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
+        if status == 0 && ctx.fault == FAULT_NONE {
+            ctx.heap_bytes += info.frame_bytes;
+            // The exported Value tree can be much larger than its packed slots.
+            // A scalar reply has no host-side child allocation.
+            if let Some(shape) = info.result_shape.as_ref().filter(|shape| self.carrier_abi ||
+                !matches!(shape, ValueShape::I64 | ValueShape::U64 | ValueShape::Wide(_)
+                    | ValueShape::Narrow(_) | ValueShape::Float(_) | ValueShape::Char
+                    | ValueShape::Bool | ValueShape::Atom)) {
+                if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
+                    ctx.fault = fault;
+                }
+            }
+        }
+
+        let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+        ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
+
+        let actual_peak_depth = ctx.max_depth.saturating_sub(ctx.peak_depth);
+        let peak_memory_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+        let stats = Stats {
+            fuel_used: ctx.fuel_used,
+            steps: ctx.fuel_used,
+            max_depth: actual_peak_depth as usize,
+            peak_memory_bytes,
+            jit_unaccounted: false,
+            backend: "cranelift-jit",
+            jit_frames: "native-stack",
+        };
+        let output = std::mem::take(&mut ctx.output);
+
+        if status != 0 || ctx.fault != FAULT_NONE {
+            let fault_code = if ctx.fault != FAULT_NONE {
+                ctx.fault
+            } else {
+                status as u32
+            };
+            let error = match fault_code {
+                FAULT_ARITHMETIC => Error::Runtime(Fault::Arithmetic),
+                FAULT_WRONG_VARIANT => Error::Runtime(Fault::WrongVariant),
+                FAULT_TRAP => Error::Runtime(Fault::ExplicitTrap),
+                FAULT_FUEL => Error::FuelExceeded,
+                FAULT_DEPTH => Error::DepthExceeded,
+                FAULT_CANCELLED => Error::Cancelled,
+                FAULT_DEADLINE => Error::DeadlineExceeded,
+                FAULT_MEMORY => Error::MemoryExceeded,
+                FAULT_INVALID_VALUE => Error::InvalidValue("invalid value in JIT operation".into()),
+                FAULT_OUTPUT => Error::OutputExceeded,
+                FAULT_CODEC => Error::InvalidValue(ctx.codec_error.take().unwrap_or_default()),
+                FAULT_HOST_CALL => Error::InvalidPlan(ctx.codec_error.take().unwrap_or_default()),
+                _ => Error::Runtime(Fault::ExplicitTrap),
+            };
+            return Some(Outcome {
+                reply: None,
+                output,
+                stats,
+                error: Some(error),
+            });
+        }
+
+        let reply = match &info.result_shape {
+            Some(shape) => {
+                match decode_entry_value(&ctx, shape, &ctx.ret_slots) {
+                    Some((value, _)) => Some(value),
+                    None => return Some(Outcome { reply: None, output, stats,
+                        error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())) }),
+                }
+            }
+            None => None,
+        };
+        Some(Outcome {
+            reply,
+            output,
+            stats,
+            error: None,
+        })
+    }
+}
+
+fn logical_frame_bytes(function: &Function) -> usize {
+    function.kinds.len() * size_of::<Value>()
+}
+
+fn encode_sequence(ctx: &mut JitContext, elem: &ValueShape, elements: &[Value]) -> Option<(usize, ArenaVec<u64>)> {
+    let width = ShapeLayout::of(elem)?.slots.len();
+    let words = elements.len().checked_mul(width).or_else(|| { ctx.fault = FAULT_MEMORY; None })?;
+    let mut data = vec::try_alloc_words(ctx, words)?;
+    match elem {
+        ValueShape::U64 => for item in elements {
+            let Value::U64(v) = item else { return None };
+            data.push(*v);
+        },
+        ValueShape::I64 => for item in elements {
+            let Value::I64(v) = item else { return None };
+            data.push(*v as u64);
+        },
+        ValueShape::Bool => for item in elements {
+            let Value::Bool(v) = item else { return None };
+            data.push(u64::from(*v));
+        },
+        _ => for item in elements { encode_entry_value(ctx, elem, item, &mut data)?; },
+    }
+    Some((width, data))
+}
+
+fn encode_entry_value(
+    ctx: &mut JitContext,
+    shape: &ValueShape,
+    value: &Value,
+    out: &mut impl SlotBuffer,
+) -> Option<()> {
+    match (shape, value) {
+        (ValueShape::Binary, Value::Bytes(bytes)) => {
+            if !map::check_mem(ctx, bytes.len()) { return None; }
+            out.push(binary::push_buffer(ctx, bytes.to_vec())?);
+            Some(())
+        }
+        (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
+            let id = ctx.texts.len() as u64;
+            if !map::check_mem(ctx, s.len()) { return None; }
+            ctx.texts.push(s.clone());
+            out.push(id);
+            Some(())
+        }
+        (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
+            let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
+            let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
+            let logical_cap = (*capacity).max(elements.len());
+            let id = vec::push_vec(
+                ctx,
+                vec::JitVec {
+                    elem_slots,
+                    max_len,
+                    capacity: logical_cap,
+                    data,
+                },
+            );
+            out.push(id);
+            Some(())
+        }
+        (ValueShape::Array(elem, _), Value::Array(elements))
+        | (ValueShape::Slice(elem), Value::Slice(elements)) => {
+            let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
+            let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
+            let id = vec::push_vec(
+                ctx,
+                vec::JitVec {
+                    elem_slots,
+                    max_len,
+                    capacity: elements.len(),
+                    data,
+                },
+            );
+            out.push(id);
+            Some(())
+        }
+        (ValueShape::Map(_), Value::Map(entries)) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let k_slots = ShapeLayout::of(k_shape)?.slots.len();
+            let v_slots = ShapeLayout::of(v_shape)?.slots.len();
+            let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
+            let map = if k_slots == 1 && v_slots == 1 {
+                let mut hm = map::OrderedTable::new();
+                if !hm.reserve_slots(entries.len(), 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return None;
+                }
+                for (k, v) in entries {
+                    let (mut ks, mut vs) = (Vec::with_capacity(1), Vec::with_capacity(1));
+                    encode_map_key(ctx, k_shape, k, &mut ks)?;
+                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
+                    hm.insert(ks[0], vs[0]);
+                }
+                map::JitMap::Scalar { max_len, entries: std::rc::Rc::new(hm) }
+            } else {
+                let mut hm = map::OrderedTable::new();
+                let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
+                if !hm.reserve_slots(entries.len(), owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return None;
+                }
+                for (k, v) in entries {
+                    let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
+                    encode_map_key(ctx, k_shape, k, &mut ks)?;
+                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
+                    hm.insert(ks, vs);
+                }
+                map::JitMap::Multi {
+                    key_slots: k_slots,
+                    val_slots: v_slots,
+                    max_len,
+                    entries: std::rc::Rc::new(hm),
+                }
+            };
+            // Encoding the values may already have appended their nested maps.
+            out.push(ctx.maps.len() as u64);
+            ctx.maps.push(map);
+            Some(())
+        }
+        (ValueShape::Struct { .. }, Value::Record(vals)) if is_heap_carrier(shape) => {
+            let [field] = vals.as_slice() else { return None };
+            out.push(host_heap::import(ctx, field)?);
+            Some(())
+        }
+        (ValueShape::Struct { fields, .. }, Value::Record(vals)) => {
+            if fields.len() != vals.len() {
+                return None;
+            }
+            for ((_, fs), fv) in fields.iter().zip(vals.iter()) {
+                encode_entry_value(ctx, fs, fv, out)?;
+            }
+            Some(())
+        }
+        (ValueShape::Option(inner), Value::None) => {
+            let total_payload = ShapeLayout::of(inner)?.slots.len();
+            out.push(0);
+            for _ in 0..total_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Option(inner), Value::Some(v)) => {
+            out.push(1);
+            encode_entry_value(ctx, inner, v, out)?;
+            Some(())
+        }
+        (ValueShape::Result(ok, err), Value::Ok(v)) => {
+            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(0);
+            let start = out.len();
+            encode_entry_value(ctx, ok, v, out)?;
+            while out.len() - start < max_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Result(ok, err), Value::Err(v)) => {
+            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            out.push(1);
+            let start = out.len();
+            encode_entry_value(ctx, err, v, out)?;
+            while out.len() - start < max_payload { out.push(0); }
+            Some(())
+        }
+        (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
+            let layout = ShapeLayout::of(shape)?;
+            let max_payload = layout.slots.len() - 1;
+            let (_, payload_shape) = variants.get(*tag as usize)?;
+            out.push(u64::from(*tag));
+            let start = out.len();
+            match (payload_shape, payload) {
+                (Some(ps), Some(pv)) => encode_entry_value(ctx, ps, pv, out)?,
+                (None, None) => {}
+                _ => return None,
+            }
+            while out.len() - start < max_payload { out.push(0); }
+            Some(())
+        }
+        _ => encode_value(shape, value, out),
+    }
+}
+
+fn encode_map_key(ctx: &mut JitContext, shape: &ValueShape, key: &Value, out: &mut Vec<u64>) -> Option<()> {
+    if let (ValueShape::HeapText, Value::Text(s)) = (shape, key) {
+        let handle = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+        out.push(handle);
+        Some(())
+    } else {
+        encode_value(shape, key, out)
+    }
+}
+
+fn decode_map_key(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<Value> {
+    if *shape == ValueShape::HeapText {
+        let id = usize::try_from(*slots.first()?).ok()?;
+        return Some(Value::Text(ctx.map_strings.get_index(id)?.to_string()));
+    }
+    decode_entry_value(ctx, shape, slots).map(|(key, _)| key)
+}
+
+fn decode_entry_value(
+    ctx: &JitContext,
+    shape: &ValueShape,
+    slots: &[u64],
+) -> Option<(Value, usize)> {
+    match shape {
+        ValueShape::Struct { .. } if is_heap_carrier(shape) => {
+            let field = ctx.host_cells.get(*slots.first()? as usize)?.clone();
+            Some((Value::Record(vec![field]), 1))
+        }
+        ValueShape::Binary => {
+            let bytes = ctx.binaries.get(*slots.first()? as usize)?.to_vec();
+            Some((Value::Bytes(bytes.into()), 1))
+        }
+        ValueShape::Text | ValueShape::HeapText => {
+            let s = text::resolve_str(ctx, *slots.first()?)?.to_owned();
+            Some((Value::Text(s), 1))
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            let v = ctx.vecs.get(*slots.first()? as usize)?;
+            let elements: Vec<Value> = match elem.as_ref() {
+                ValueShape::U64 => v.data.iter().copied().map(Value::U64).collect(),
+                ValueShape::I64 => v.data.iter().map(|&n| Value::I64(n as i64)).collect(),
+                ValueShape::Bool => v.data.iter().map(|&n| Value::Bool(n != 0)).collect(),
+                _ => {
+                    let mut result = Vec::with_capacity(v.len());
+                    for child in v.data.chunks_exact(v.elem_slots) {
+                        result.push(decode_entry_value(ctx, elem, child)?.0);
+                    }
+                    result
+                }
+            };
+            let value = match shape {
+                ValueShape::Vector(_) => Value::Vector { capacity: v.cap_elems().max(elements.len()), elements: elements.into() },
+                ValueShape::Array(..) => Value::Array(elements),
+                _ => Value::Slice(elements),
+            };
+            Some((value, 1))
+        }
+        ValueShape::Map(_) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let m = ctx.maps.get(*slots.first()? as usize)?;
+            let mut entries = Vec::new();
+            match m {
+                map::JitMap::Scalar { entries: hm, .. } => {
+                    for (k, v) in hm.iter() {
+                        let kv = decode_map_key(ctx, k_shape, &[*k])?;
+                        let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
+                        entries.push((kv, vv));
+                    }
+                }
+                map::JitMap::Multi { entries: hm, .. } => {
+                    for (k, v) in hm.iter() {
+                        let kv = decode_map_key(ctx, k_shape, k)?;
+                        let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
+                        entries.push((kv, vv));
+                    }
+                }
+            }
+            Some((Value::Map(entries.into()), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0;
+            let mut out = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let (v, used) = decode_entry_value(ctx, fs, &slots[cursor..])?;
+                cursor += used;
+                out.push(v);
+            }
+            Some((Value::Record(out), cursor))
+        }
+        ValueShape::Option(inner) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                Value::None
+            } else {
+                let (v, _) = decode_entry_value(ctx, inner, &slots[1..])?;
+                Value::Some(Box::new(v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Result(ok, err) => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = *slots.first()? as u8;
+            let val = if tag == 0 {
+                let (v, _) = decode_entry_value(ctx, ok, &slots[1..])?;
+                Value::Ok(Box::new(v))
+            } else {
+                let (v, _) = decode_entry_value(ctx, err, &slots[1..])?;
+                Value::Err(Box::new(v))
+            };
+            Some((val, layout.slots.len()))
+        }
+        ValueShape::Enum { variants, .. } => {
+            let layout = ShapeLayout::of(shape)?;
+            let tag = u32::try_from(*slots.first()?).ok()?;
+            let (_, pshape) = variants.get(tag as usize)?;
+            let payload = match pshape {
+                Some(ps) => Some(Box::new(decode_entry_value(ctx, ps, &slots[1..])?.0)),
+                None => None,
+            };
+            Some((Value::Variant { tag, payload }, layout.slots.len()))
+        }
+        _ => decode_value(shape, slots),
+    }
+}

@@ -14,12 +14,12 @@ pub struct NifValue {
 }
 
 #[no_mangle]
-pub extern "C" fn ucell_nif_abi_version() -> u32 {
+pub extern "C" fn cel_nif_abi_version() -> u32 {
     1
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ucell_nif_free(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn cel_nif_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         let _ = Vec::from_raw_parts(ptr, len, len);
     }
@@ -36,7 +36,7 @@ fn return_owned_string(s: String, out: *mut NifValue, tag: u32) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ucell_nif_add(args: *const NifValue, argc: usize, out: *mut NifValue) -> i32 {
+pub unsafe extern "C" fn cel_nif_add(args: *const NifValue, argc: usize, out: *mut NifValue) -> i32 {
     if argc != 2 {
         return_owned_string("add expects 2 i64 args".into(), out, TAG_ERROR);
         return 1;
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn ucell_nif_add(args: *const NifValue, argc: usize, out: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ucell_nif_reverse_str(args: *const NifValue, argc: usize, out: *mut NifValue) -> i32 {
+pub unsafe extern "C" fn cel_nif_reverse_str(args: *const NifValue, argc: usize, out: *mut NifValue) -> i32 {
     if argc != 1 {
         return_owned_string("reverse_str expects 1 String arg".into(), out, TAG_ERROR);
         return 1;

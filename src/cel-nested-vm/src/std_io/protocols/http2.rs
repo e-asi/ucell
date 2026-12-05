@@ -1,0 +1,658 @@
+//! HTTP/2 sessions over TLS with ALPN, or cleartext prior knowledge.
+use super::{http_fields, Context, Value};
+use bytes::Bytes;
+use h2::{client, server, Reason, RecvStream, SendStream};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use std::{fmt::Display, future::poll_fn, net::SocketAddr, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, Mutex},
+    task::JoinHandle,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const MAX_STREAMS: u32 = 32;
+const HEAD_LIMIT: u32 = 16 * 1024;
+const MAX_FRAME: usize = 16 * 1024;
+
+fn error(e: impl Display) -> String {
+    e.to_string()
+}
+
+trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+type Wire = Box<dyn Transport>;
+
+struct Listener {
+    tcp: TcpListener,
+    tls: Option<TlsAcceptor>,
+}
+
+impl Listener {
+    async fn bind(addr: &str, cert: &str, key: &str) -> Result<Self, String> {
+        let tls = if cert.is_empty() && key.is_empty() {
+            None
+        } else {
+            let mut cfg = cel_tls::server_config(cert.as_bytes(), key.as_bytes())?;
+            Arc::make_mut(&mut cfg).alpn_protocols = vec![b"h2".to_vec()];
+            Some(TlsAcceptor::from(cfg))
+        };
+        let tcp = TcpListener::bind(addr.parse::<SocketAddr>().map_err(error)?)
+            .await
+            .map_err(error)?;
+        Ok(Self { tcp, tls })
+    }
+
+    async fn accept(&self) -> Result<Server, String> {
+        let (tcp, _) = self.tcp.accept().await.map_err(error)?;
+        tcp.set_nodelay(true).map_err(error)?;
+        let transport: Wire = if let Some(tls) = &self.tls {
+            let stream = tls.accept(tcp).await.map_err(error)?;
+            require_h2(stream.get_ref().1.alpn_protocol())?;
+            Box::new(stream)
+        } else {
+            Box::new(tcp)
+        };
+        let mut connection = server::Builder::new()
+            .max_header_list_size(HEAD_LIMIT)
+            .max_concurrent_streams(MAX_STREAMS)
+            .max_send_buffer_size(MAX_FRAME)
+            .handshake::<_, Bytes>(transport)
+            .await
+            .map_err(error)?;
+        let (sender, receiver) = mpsc::channel(MAX_STREAMS as usize);
+        let driver = Driver(tokio::spawn(async move {
+            // A full application mailbox must still allow the connection to
+            // process DATA and WINDOW_UPDATE on streams already handed out.
+            while let Some(Ok((req, response))) = connection.accept().await {
+                let incoming = Incoming {
+                    method: req.method().clone(),
+                    request: Mutex::new(Some(req)),
+                    response: Mutex::new(Some(response)),
+                };
+                if let Err(rejected) = sender.try_send(incoming) {
+                    let item = rejected.into_inner();
+                    if let Some(mut responder) = item.response.into_inner() {
+                        responder.send_reset(Reason::REFUSED_STREAM);
+                    }
+                }
+            }
+        }));
+        Ok(Server {
+            incoming: Mutex::new(receiver),
+            _driver: driver,
+        })
+    }
+}
+
+fn require_h2(alpn: Option<&[u8]>) -> Result<(), String> {
+    if alpn == Some(b"h2") {
+        Ok(())
+    } else {
+        Err("TLS peer did not negotiate h2".into())
+    }
+}
+
+struct Driver(JoinHandle<()>);
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Client {
+    sender: client::SendRequest<Bytes>,
+    _driver: Driver,
+}
+struct Server {
+    incoming: Mutex<mpsc::Receiver<Incoming>>,
+    _driver: Driver,
+}
+struct Incoming {
+    method: Method,
+    request: Mutex<Option<Request<RecvStream>>>,
+    response: Mutex<Option<server::SendResponse<Bytes>>>,
+}
+
+impl Client {
+    async fn connect(addr: &str, name: &str, ca: &str) -> Result<Self, String> {
+        if name.is_empty() && !ca.is_empty() {
+            return Err("TLS CA requires a server name".into());
+        }
+        let tcp = TcpStream::connect(addr.parse::<SocketAddr>().map_err(error)?)
+            .await
+            .map_err(error)?;
+        tcp.set_nodelay(true).map_err(error)?;
+        let transport: Wire = if name.is_empty() {
+            Box::new(tcp)
+        } else {
+            let mut cfg = if ca.is_empty() {
+                cel_tls::client_config_public()?
+            } else {
+                cel_tls::client_config_with_ca(ca.as_bytes())?
+            };
+            Arc::make_mut(&mut cfg).alpn_protocols = vec![b"h2".to_vec()];
+            let stream = TlsConnector::from(cfg)
+                .connect(cel_tls::server_name(name)?, tcp)
+                .await
+                .map_err(error)?;
+            require_h2(stream.get_ref().1.alpn_protocol())?;
+            Box::new(stream)
+        };
+        let (sender, connection) = client::Builder::new()
+            .max_header_list_size(HEAD_LIMIT)
+            .max_send_buffer_size(MAX_FRAME)
+            .enable_push(false)
+            .handshake::<_, Bytes>(transport)
+            .await
+            .map_err(error)?;
+        let driver = Driver(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        Ok(Self {
+            sender,
+            _driver: driver,
+        })
+    }
+
+    async fn request(
+        &self,
+        request: Request<()>,
+        body: Vec<u8>,
+        limit: usize,
+    ) -> Result<(http::response::Parts, Vec<u8>), String> {
+        if body.len() > limit {
+            return Err("HTTP/2 request body exceeds the byte limit".into());
+        }
+        http_fields::check_body(request.headers(), body.len(), None)?;
+        let method = request.method().clone();
+        let mut sender = self.sender.clone().ready().await.map_err(error)?;
+        let (reply, send) = sender
+            .send_request(request, body.is_empty())
+            .map_err(error)?;
+        // Read and write concurrently. The peer may start responding while
+        // the request still waits for its next window update.
+        let receive = async {
+            let (head, stream) = reply.await.map_err(error)?.into_parts();
+            let body = receive_body(stream, limit).await?;
+            http_fields::check_body(&head.headers, body.len(), Some((&method, head.status)))?;
+            Ok((head, body))
+        };
+        tokio::pin!(receive);
+        // A final response is authoritative even when the peer closes the upload
+        // window or sends RST_STREAM(NO_ERROR) before the request body finishes.
+        tokio::select! {
+            biased;
+            reply = &mut receive => reply,
+            _ = send_body(send, body) => receive.await,
+        }
+    }
+}
+
+async fn send_body(mut stream: SendStream<Bytes>, body: Vec<u8>) -> Result<(), String> {
+    let mut body = Bytes::from(body);
+    while !body.is_empty() {
+        stream.reserve_capacity(MAX_FRAME.min(body.len()));
+        let available = poll_fn(|cx| stream.poll_capacity(cx))
+            .await
+            .ok_or("HTTP/2 stream closed during write")?
+            .map_err(error)?;
+        if available == 0 {
+            continue;
+        }
+        let chunk = body.split_to(available.min(body.len()));
+        stream.send_data(chunk, body.is_empty()).map_err(error)?;
+    }
+    Ok(())
+}
+
+async fn receive_body(mut stream: RecvStream, limit: usize) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.data().await {
+        let chunk = chunk.map_err(error)?;
+        if chunk.len() > limit - data.len() {
+            return Err("HTTP/2 received body exceeds the byte limit".into());
+        }
+        data.extend_from_slice(&chunk);
+        stream
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(error)?;
+    }
+    stream.trailers().await.map_err(error)?;
+    Ok(data)
+}
+
+fn request_head(method: &str, uri: &str, headers: HeaderMap) -> Result<Request<()>, String> {
+    let uri: Uri = uri.parse().map_err(error)?;
+    if uri.scheme().is_none() || uri.authority().is_none() {
+        return Err("HTTP/2 request needs an absolute URI".into());
+    }
+    let mut request = Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).map_err(error)?)
+        .uri(uri)
+        .version(http::Version::HTTP_2)
+        .body(())
+        .map_err(error)?;
+    *request.headers_mut() = headers;
+    Ok(request)
+}
+
+impl Incoming {
+    async fn read(&self, limit: usize) -> Result<Value, String> {
+        let request = self
+            .request
+            .lock()
+            .await
+            .take()
+            .ok_or("HTTP/2 request body already consumed")?;
+        let (head, stream) = request.into_parts();
+        let body = receive_body(stream, limit).await?;
+        http_fields::check_body(&head.headers, body.len(), None)?;
+        Ok(http_fields::request(
+            &head.method,
+            &head.uri,
+            &head.headers,
+            body,
+        ))
+    }
+
+    async fn respond(
+        &self,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<(), String> {
+        let mut reply = Response::builder()
+            .status(status)
+            .version(http::Version::HTTP_2)
+            .body(())
+            .map_err(error)?;
+        *reply.headers_mut() = headers;
+        let mut responder = self
+            .response
+            .lock()
+            .await
+            .take()
+            .ok_or("HTTP/2 request already answered")?;
+        let stream = responder
+            .send_response(reply, body.is_empty())
+            .map_err(error)?;
+        send_body(stream, body).await
+    }
+}
+
+pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<Value, String> {
+    match op {
+        "listen" => {
+            let Ok([Value::Text(addr), Value::Text(cert), Value::Text(key)]) =
+                <[Value; 3]>::try_from(args)
+            else {
+                return Err("invalid HTTP/2 listener arguments".into());
+            };
+            cx.insert(Listener::bind(&addr, &cert, &key).await?)
+        }
+        "local_addr" | "accept" => {
+            let Ok([Value::U64(id)]) = <[Value; 1]>::try_from(args) else {
+                return Err("expected HTTP/2 listener".into());
+            };
+            let listener = cx.get::<Listener>(id)?;
+            if op == "local_addr" {
+                return Ok(Value::Text(
+                    listener.tcp.local_addr().map_err(error)?.to_string(),
+                ));
+            }
+            cx.insert(listener.accept().await?)
+        }
+        "connect" => {
+            let Ok([Value::Text(addr), Value::Text(name), Value::Text(ca)]) =
+                <[Value; 3]>::try_from(args)
+            else {
+                return Err("invalid HTTP/2 connection arguments".into());
+            };
+            cx.insert(Client::connect(&addr, &name, &ca).await?)
+        }
+        "request" => {
+            let Ok(
+                [Value::U64(id), Value::Text(method), Value::Text(uri), headers, Value::Bytes(body)],
+            ) = <[Value; 5]>::try_from(args)
+            else {
+                return Err("invalid HTTP/2 request arguments".into());
+            };
+            let client = cx.get::<Client>(id)?;
+            let head = request_head(&method, &uri, http_fields::headers(headers)?)?;
+            let (head, body) = client.request(head, body.into_vec(), cx.limit()).await?;
+            Ok(http_fields::response(head.status, &head.headers, body))
+        }
+        "accept_request" => {
+            let Ok([Value::U64(id)]) = <[Value; 1]>::try_from(args) else {
+                return Err("expected HTTP/2 server session".into());
+            };
+            let server = cx.get::<Server>(id)?;
+            let incoming = server
+                .incoming
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or("HTTP/2 connection closed")?;
+            cx.insert(incoming)
+        }
+        "read_request" => {
+            let Ok([Value::U64(id)]) = <[Value; 1]>::try_from(args) else {
+                return Err("expected HTTP/2 request".into());
+            };
+            cx.get::<Incoming>(id)?.read(cx.limit()).await
+        }
+        "respond" => {
+            let Ok([Value::U64(id), Value::U64(status), headers, Value::Bytes(body)]) =
+                <[Value; 4]>::try_from(args)
+            else {
+                return Err("invalid HTTP/2 response arguments".into());
+            };
+            if body.len() > cx.limit() {
+                return Err("HTTP/2 response exceeds byte limit".into());
+            }
+            let status =
+                StatusCode::from_u16(u16::try_from(status).map_err(error)?).map_err(error)?;
+            if status.is_informational() {
+                return Err("HTTP/2 response requires a final status".into());
+            }
+            let headers = http_fields::headers(headers)?;
+            let incoming = cx.get::<Incoming>(id)?;
+            http_fields::check_body(&headers, body.len(), Some((&incoming.method, status)))?;
+            let result = incoming.respond(status, headers, body.into_vec()).await;
+            cx.close(id)?;
+            result?;
+            Ok(Value::Bool(true))
+        }
+        _ => Err("unknown HTTP/2 operation".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const CERT: &str = include_str!("../../../../../examples/http-service/tls/cert.pem");
+    const KEY: &str = include_str!("../../../../../examples/http-service/tls/key.pem");
+    const CA: &str = include_str!("../../../../../examples/http-service/tls/ca.pem");
+
+    fn text(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+    fn pairs(parts: &[&[u8]]) -> Value {
+        Value::Vector {
+            capacity: parts.len(),
+            elements: parts.iter().map(|p| Value::Bytes(p.to_vec().into())).collect(),
+        }
+    }
+    fn handle(value: Value) -> u64 {
+        let Value::U64(id) = value else {
+            panic!("missing handle")
+        };
+        id
+    }
+    async fn exchange(tls: bool) {
+        let limit = 160 * 1024;
+        let mut server = Context::test("http2", limit);
+        let mut client = Context::test("http2", limit);
+        let listener = run(
+            &mut server,
+            "listen",
+            vec![
+                text("127.0.0.1:0"),
+                text(if tls { CERT } else { "" }),
+                text(if tls { KEY } else { "" }),
+            ],
+        )
+        .await
+        .unwrap();
+        let addr = run(&mut server, "local_addr", vec![listener.clone()])
+            .await
+            .unwrap();
+        let (s, c) = tokio::join!(
+            run(&mut server, "accept", vec![listener.clone()]),
+            run(
+                &mut client,
+                "connect",
+                vec![
+                    addr,
+                    text(if tls { "localhost" } else { "" }),
+                    text(if tls { CA } else { "" })
+                ]
+            ),
+        );
+        let (s, c) = (s.unwrap(), c.unwrap());
+        let body = vec![7; 128 * 1024];
+        let serving = async {
+            let id = run(&mut server, "accept_request", vec![s.clone()])
+                .await
+                .unwrap();
+            let request = run(&mut server, "read_request", vec![id.clone()])
+                .await
+                .unwrap();
+            assert_eq!(
+                request,
+                pairs(&[
+                    b"POST",
+                    b"https://localhost/large",
+                    &body,
+                    b"x-test",
+                    b"a",
+                    b"x-test",
+                    b"b"
+                ])
+            );
+            assert!(run(&mut server, "read_request", vec![id.clone()])
+                .await
+                .is_err());
+            run(
+                &mut server,
+                "respond",
+                vec![
+                    id.clone(),
+                    Value::U64(201),
+                    pairs(&[b"x-reply", b"yes"]),
+                    Value::Bytes(body.clone().into()),
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(run(&mut server, "read_request", vec![id]).await.is_err());
+        };
+        let requesting = run(
+            &mut client,
+            "request",
+            vec![
+                c.clone(),
+                text("POST"),
+                text("https://localhost/large"),
+                pairs(&[b"x-test", b"a", b"x-test", b"b"]),
+                Value::Bytes(body.clone().into()),
+            ],
+        );
+        let ((), reply) = tokio::join!(serving, requesting);
+        assert_eq!(reply.unwrap(), pairs(&[b"201", &body, b"x-reply", b"yes"]));
+
+        // Both requests must arrive before either gets a response.
+        let session = client.get::<Client>(handle(c.clone())).unwrap();
+        let send = |path: &str| {
+            session.request(
+                request_head("GET", path, HeaderMap::new()).unwrap(),
+                vec![],
+                limit,
+            )
+        };
+        let reply_both = async {
+            let first = run(&mut server, "accept_request", vec![s.clone()])
+                .await
+                .unwrap();
+            let second = run(&mut server, "accept_request", vec![s.clone()])
+                .await
+                .unwrap();
+            for id in [second, first] {
+                run(
+                    &mut server,
+                    "respond",
+                    vec![id, Value::U64(204), pairs(&[]), Value::Bytes(vec![].into())],
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (a, b, ()) = tokio::join!(
+            send("https://localhost/a"),
+            send("https://localhost/b"),
+            reply_both
+        );
+        assert_eq!(a.unwrap().0.status, StatusCode::NO_CONTENT);
+        assert_eq!(b.unwrap().0.status, StatusCode::NO_CONTENT);
+        assert!(run(
+            &mut client,
+            "request",
+            vec![
+                c.clone(),
+                text("POST"),
+                text("http://localhost/"),
+                pairs(&[b"content-length", b"99"]),
+                Value::Bytes(vec![1].into())
+            ]
+        )
+        .await
+        .is_err());
+        for (method, status) in [("HEAD", 200), ("GET", 304), ("GET", 204)] {
+            let request = run(
+                &mut client,
+                "request",
+                vec![
+                    c.clone(),
+                    text(method),
+                    text("http://localhost/"),
+                    pairs(&[]),
+                    Value::Bytes(vec![].into()),
+                ],
+            );
+            let reply = async {
+                let incoming = run(&mut server, "accept_request", vec![s.clone()])
+                    .await
+                    .unwrap();
+                let args = |headers, data| {
+                    vec![
+                        incoming.clone(),
+                        Value::U64(status),
+                        headers,
+                        Value::Bytes(data),
+                    ]
+                };
+                assert!(run(&mut server, "respond", args(pairs(&[]), vec![1].into()))
+                    .await
+                    .is_err());
+                let mut head = pairs(&[b"content-length", b"1234"]);
+                if status == 204 {
+                    assert!(run(&mut server, "respond", args(head, vec![].into()))
+                        .await
+                        .is_err());
+                    head = pairs(&[]);
+                }
+                run(&mut server, "respond", args(head, vec![].into()))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(request, reply);
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert!(client.close(handle(c)).unwrap());
+        assert!(server.close(handle(s)).unwrap());
+        assert!(server.close(handle(listener)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn http2_reuses_and_multiplexes_plain_and_verified_tls_sessions() {
+        for tls in [false, true] {
+            tokio::time::timeout(Duration::from_secs(8), exchange(tls))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_rejection_does_not_wait_for_an_unconsumed_upload() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let listener = Listener::bind("127.0.0.1:0", "", "").await.unwrap();
+            let addr = listener.tcp.local_addr().unwrap().to_string();
+            let (server, client) = tokio::join!(listener.accept(), Client::connect(&addr, "", ""));
+            let (server, client) = (server.unwrap(), client.unwrap());
+            for keep_unread in [false, true] {
+                let uploading = client.request(
+                    request_head("POST", "http://localhost/upload", HeaderMap::new()).unwrap(),
+                    vec![0; 240_000],
+                    240_000,
+                );
+                let (done, done_rx) = tokio::sync::oneshot::channel();
+                let rejecting = async {
+                    let req = server.incoming.lock().await.recv().await.unwrap();
+                    req.respond(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        HeaderMap::new(),
+                        b"limit".into(),
+                    )
+                    .await
+                    .unwrap();
+                    if keep_unread {
+                        let _ = done_rx.await;
+                    }
+                    drop(req);
+                };
+                let receive = async {
+                    let (head, body) = uploading.await.unwrap();
+                    assert_eq!(head.status, StatusCode::PAYLOAD_TOO_LARGE);
+                    assert_eq!(body, b"limit");
+                    let _ = done.send(());
+                };
+                tokio::join!(rejecting, receive);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http2_enforces_body_limit_and_peer_identity() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let listener = Listener::bind("127.0.0.1:0", CERT, KEY).await.unwrap();
+            let addr = listener.tcp.local_addr().unwrap().to_string();
+            let (server, client) = tokio::join!(
+                listener.accept(),
+                Client::connect(&addr, "other.example", CA)
+            );
+            assert!(client.is_err() && server.is_err());
+            let (server, client) =
+                tokio::join!(listener.accept(), Client::connect(&addr, "localhost", CA));
+            let (server, client) = (server.unwrap(), client.unwrap());
+            let send = client.request(
+                request_head("GET", "https://localhost/", HeaderMap::new()).unwrap(),
+                vec![],
+                3,
+            );
+            let answer = async {
+                server
+                    .incoming
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .unwrap()
+                    .respond(StatusCode::OK, HeaderMap::new(), vec![0; 4])
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(send, answer);
+            assert!(result.unwrap_err().contains("byte limit"));
+        })
+        .await
+        .unwrap();
+    }
+}

@@ -287,7 +287,7 @@ static Word process_case(std::string_view name) {
 }
 
 static Word tcp_echo(const char *port) {
-    const std::string_view payload = "ucell-bench:loopback\n";
+    const std::string_view payload = "cel-bench:loopback\n";
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) throw std::runtime_error("Winsock initialization failed");
@@ -337,11 +337,11 @@ static Word owned_recursion(Word n, Word seed) { return list_recursion(n, seed);
     X(indexed_update) X(map_updates) X(text_search) X(records_result) X(binary_roundtrip) \
     X(recursion) X(alloc_churn) X(list_recursion) X(owned_recursion) X(bitmix) X(ok_path) X(error_path)
 
-#ifdef UCELL_AOT_BENCH
-#define DECLARE(name) extern "C" Word ucell_##name(Word, Word);
+#ifdef CEL_AOT_BENCH
+#define DECLARE(name) extern "C" Word cel_##name(Word, Word);
 BENCHMARK_KERNELS(DECLARE)
 #undef DECLARE
-#define KERNEL_ENTRY(name) {#name, ucell_##name},
+#define KERNEL_ENTRY(name) {#name, cel_##name},
 #else
 #define KERNEL_ENTRY(name) {#name, name},
 #endif

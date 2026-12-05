@@ -2,17 +2,17 @@
 
 后续已补普通 async callee 自动执行和 async/Actor print 捕获，见[异步调用链与输出捕获](异步调用链与输出捕获.md)。本文保留直接入口批次的接口及当时限制。
 
-在[标准库异步文件与 TCP](../services/标准库异步文件与TCP.md)上，新增 run/eval 的 async main、async 片段及单次 Actor 调用入口。两种公共 CLI（ucell、ucellc）共享实现，不调用 clang，也不生成临时可执行文件。功能源码通过编译与静态入口检查，实际执行验收仍待集中进行。
+在[标准库异步文件与 TCP](../services/标准库异步文件与TCP.md)上，新增 run/eval 的 async main、async 片段及单次 Actor 调用入口。两种公共 CLI（cel、celc）共享实现，不调用 clang，也不生成临时可执行文件。功能源码通过编译与静态入口检查，实际执行验收仍待集中进行。
 
 ## 使用入口
 
 ```text
-ucell run examples/dynamic-async/main.cer --json
-ucell eval "await std::time::sleep_ms(1); 7" --async --json
-ucell eval --stdin --program --json
-ucell run-project examples/dynamic-async/project app.main --json
-ucell run examples/async-timer/main.cer --actor Clock --handler After --arg '"ready"' --arg 1 --json
-ucell run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
+cel run examples/dynamic-async/main.cer --json
+cel eval "await std::time::sleep_ms(1); 7" --async --json
+cel eval --stdin --program --json
+cel run-project examples/dynamic-async/project app.main --json
+cel run examples/async-timer/main.cer --actor Clock --handler After --arg '"ready"' --arg 1 --json
+cel run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
 ```
 
 上面是调用方式，本批没有执行这些程序。参数的引号需要由所用 shell 正确传入；`--arg` 中的字符串本身须带 .cer 字面量引号。
@@ -44,8 +44,8 @@ JSON 继续保持一个报告对象、十进制字符串整数、Binary hex、�
 ## 只编译模式与当前检查
 
 ```text
-ucell run examples/dynamic-async/main.cer --check --json
-ucell eval "await std::time::sleep_ms(1); 7" --async --check --json
+cel run examples/dynamic-async/main.cer --check --json
+cel eval "await std::time::sleep_ms(1); 7" --async --check --json
 ```
 
 `--check` 可用于同步、async 和 Actor 入口，完成解析、类型/所有权、lowering、闭世界 MIR 验证与入口参数转换；不创建 VM、时钟或 I/O 线程，不读取业务文件，也不发送网络请求。成功报告 `checkedOnly:true`、推导/声明的 resultType，result 和 stats 为 null，避免把未执行的结果或零统计当作运行验收。I/O root 的实际可访问性和运行预算只在执行阶段检查。

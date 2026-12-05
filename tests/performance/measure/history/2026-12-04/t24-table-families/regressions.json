@@ -1,0 +1,168 @@
+{
+  "test_package": "cel-nested-vm --lib",
+  "filter": "concurrent::",
+  "binary_sha256": "30B671ECA3C0412483EF0680356E107456CA775773D1D7458EB701ABD1978FF5",
+  "concurrent_executions": 510,
+  "runs": [
+    {
+      "threads": 1,
+      "trial": 1,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 2,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 3,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.14s"
+    },
+    {
+      "threads": 1,
+      "trial": 4,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 5,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 6,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 7,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 8,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 9,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 10,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.12s"
+    },
+    {
+      "threads": 1,
+      "trial": 11,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 12,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 13,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 14,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 15,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 8,
+      "trial": 1,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.09s"
+    },
+    {
+      "threads": 8,
+      "trial": 2,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 3,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 4,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 5,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 6,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 7,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 8,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.09s"
+    },
+    {
+      "threads": 8,
+      "trial": 9,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 10,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 11,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 12,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 13,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 14,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 15,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    }
+  ],
+  "vm_suite": {
+    "test_threads": 1,
+    "passed": 503,
+    "failed": 0,
+    "ignored": 3
+  },
+  "stdlib_suite": {
+    "command": "cargo run --quiet --offline --locked -j 2 -p cel --bin cel -- test tests/stdlib",
+    "result": "test result: ok. 85 passed; 0 failed; 0 filtered out; finished in 10828 ms"
+  }
+}

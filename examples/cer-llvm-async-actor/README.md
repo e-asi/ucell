@@ -6,7 +6,7 @@
 编译器现在有两种源码生成模式。对于独立的、纯 async 的 GuestAsyncV1 库：
 
 ```shell
-cargo run -p ucellc -- actor-async-llvm-generate examples/cer-llvm-async-actor/main.cer Wallet.Quote 1 ./out/async-wallet
+cargo run -p celc -- actor-async-llvm-generate examples/cer-llvm-async-actor/main.cer Wallet.Quote 1 ./out/async-wallet
 ```
 
 对于**推荐的受限混合模式** —— 用**一个**原生 CodeImage 承载
@@ -14,7 +14,7 @@ cargo run -p ucellc -- actor-async-llvm-generate examples/cer-llvm-async-actor/m
 放进同一个已签名原生库：
 
 ```shell
-cargo run -p ucellc -- actor-hybrid-llvm-generate examples/cer-llvm-async-actor/main.cer Wallet 1 ./out/hybrid-wallet
+cargo run -p celc -- actor-hybrid-llvm-generate examples/cer-llvm-async-actor/main.cer Wallet 1 ./out/hybrid-wallet
 ```
 
 两条命令都只生成源码；对应的 `-build` 命令会在之后一个显式的验证阶段
@@ -35,7 +35,7 @@ cargo run -p ucellc -- actor-hybrid-llvm-generate examples/cer-llvm-async-actor/
 发布打包器会把生成的文件放到签名 ARB 资源路径
 `metadata/actor-async-contract.bin`（kind 2）。
 `ReleaseManager::prepare` 校验它的 Ed25519 签名与精确的 Actor Schema，
-并拒绝一个缺少兼容 `ucell_guest_async_v1` 导出的库。
+并拒绝一个缺少兼容 `cel_guest_async_v1` 导出的库。
 发布管理器自己保留那份已认证字节；它的高层 spawn API
 **不允许**任何松散、由调用方提供的契约。
 

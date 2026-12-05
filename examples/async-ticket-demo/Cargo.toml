@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-app = { path = "../../src/ucell-app" }
-ucell-runtime = { path = "../../src/ucell-runtime" }
-ucell-schema = { path = "../../src/ucell-schema" }
-ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
-ucell-effects-executor = { path = "../../src/ucell-effects-executor" }
+cel-app = { path = "../../src/cel-app" }
+cel-runtime = { path = "../../src/cel-runtime" }
+cel-schema = { path = "../../src/cel-schema" }
+cel-code-lifetime = { path = "../../src/cel-code-lifetime" }
+cel-effects-executor = { path = "../../src/cel-effects-executor" }

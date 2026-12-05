@@ -4,15 +4,15 @@
 use std::sync::Arc;
 use std::time::{Duration,Instant};
 use std::thread;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::async_wake::{AsyncOutcome,AsyncWakeTask,PendingEffect};
-use ucell_nested_vm::wait_registry::{WaitRegistry,Wake};
-use ucell_nested_vm::async_effect_executor::try_submit_source_effect_retained;
-use ucell_effects_executor::EffectExecutor;
-use ucell_scheduler::Scheduler;
-use ucell_schema::{decode,encode,Value};
-use ucellc_parser::{parse,Item};
-use ucellc_continuation::lower;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::async_wake::{AsyncOutcome,AsyncWakeTask,PendingEffect};
+use cel_nested_vm::wait_registry::{WaitRegistry,Wake};
+use cel_nested_vm::async_effect_executor::try_submit_source_effect_retained;
+use cel_effects_executor::EffectExecutor;
+use cel_scheduler::Scheduler;
+use cel_schema::{decode,encode,Value};
+use celc_parser::{parse,Item};
+use celc_continuation::lower;
 
 fn next_request(task:&AsyncWakeTask)->PendingEffect{
  let until=Instant::now()+Duration::from_secs(5);

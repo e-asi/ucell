@@ -1,6 +1,6 @@
 # 有界的 Actor 局部请求幂等窗口
 
-`ucell-app` 现在在每个 Actor 的 `ProgramCell` 中维护一个重放窗口，由与消息执行、状态迁移**相同**的排他锁保护。
+`cel-app` 现在在每个 Actor 的 `ProgramCell` 中维护一个重放窗口，由与消息执行、状态迁移**相同**的排他锁保护。
 
 对于 `request_id` 非零的版本化 `WireEnvelope` 消息：
 

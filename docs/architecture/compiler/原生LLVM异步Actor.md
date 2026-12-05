@@ -33,14 +33,14 @@ ReleaseManager.spawn_native_actor_snapshot(...)
 
 ## 单 CodeImage 的 Hybrid Actor 剖面
 
-`ucellc actor-hybrid-llvm-generate` 后端现在可以把一个或多个同步 LLVM 处理器，与 **1–64** 个不同的异步 LLVM 处理器，组合进同一个生成的 Rust cdylib。它发射两个原生 IR 文件（`actor.ll` 与 `machine.ll`），每个异步处理器各有独立的 machine 函数与规范续延 `FRAME_ID`，然后把两个编译产物与两个 ABI 桥接链接进**一个** CodeImage。
+`celc actor-hybrid-llvm-generate` 后端现在可以把一个或多个同步 LLVM 处理器，与 **1–64** 个不同的异步 LLVM 处理器，组合进同一个生成的 Rust cdylib。它发射两个原生 IR 文件（`actor.ll` 与 `machine.ll`），每个异步处理器各有独立的 machine 函数与规范续延 `FRAME_ID`，然后把两个编译产物与两个 ABI 桥接链接进**一个** CodeImage。
 
 ```shell
-ucellc actor-hybrid-llvm-generate wallet.cer Wallet 1 OUT_DIR
-ucellc actor-hybrid-llvm-build wallet.cer Wallet 1 OUT_DIR
+celc actor-hybrid-llvm-generate wallet.cer Wallet 1 OUT_DIR
+celc actor-hybrid-llvm-build wallet.cer Wallet 1 OUT_DIR
 ```
 
-只有同步的 Rust 桥接导出 `ucell_guest_v1`。异步桥接位于各自嵌套的 Rust 模块中，隐藏其重复的 ABI 入口点，只向父派发器暴露各自生成的 `FRAME_ID` 与 C ABI resume。恰好有**一个**公开的 `ucell_guest_async_v1` 导出负责选择正确的嵌套处理器。
+只有同步的 Rust 桥接导出 `cel_guest_v1`。异步桥接位于各自嵌套的 Rust 模块中，隐藏其重复的 ABI 入口点，只向父派发器暴露各自生成的 `FRAME_ID` 与 C ABI resume。恰好有**一个**公开的 `cel_guest_async_v1` 导出负责选择正确的嵌套处理器。
 
 签名 ARB 携带一个规范的 `metadata/actor-async-contract.bin` 资源，其中包含有界的、类型化处理器契约的 `AsyncActorDirectory`。START 帧多出一个 `Record[3]=U64(method_id)` 选择器。派发器按生成的处理器 ID 表校验它，剥离字段 3，然后把传统的 2 字段 START 帧转发给选中的桥接。
 
@@ -66,11 +66,11 @@ ucellc actor-hybrid-llvm-build wallet.cer Wallet 1 OUT_DIR
 
 生成的 Actor 异步项目有自己的 GuestAsyncV1 原生库与规范 `actor-async-contract.bin` 元数据。清单包含格式标签、完整的 u128 Actor 类型 ID、schema 版本、处理器 ID、限定名、**按声明顺序**的状态 ID/类型，以及**按声明顺序**的参数类型。
 
-该清单是规范的有界 ucell-schema Value 二进制。编译器与宿主复用同一套编解码与严格校验库。必须保留 `Continuation` ImagePin，且 `NativeMachine::new` 会检查 GuestAsyncV1 的类型/schema 身份。
+该清单是规范的有界 cel-schema Value 二进制。编译器与宿主复用同一套编解码与严格校验库。必须保留 `Continuation` ImagePin，且 `NativeMachine::new` 会检查 GuestAsyncV1 的类型/schema 身份。
 
-**签名发布集成现已存在：** 把 `actor-async-contract.bin` 作为资源类型 2、以 ARB 条目路径 `metadata/actor-async-contract.bin` 打包。`ReleaseManager::prepare` 先校验 Ed25519 签名 ARB，然后针对预备好的 Actor Schema 解码并校验该确切条目。若该元数据存在，prepare 还会在发布**之前**要求兼容的 `ucell_guest_async_v1` 原生导出。经过认证的清单字节保存在 Prepared 发布的元数据中。`ReleaseManager::spawn_native_actor_snapshot` 从该条目读取它们，而不是接受随意的旁挂文件。
+**签名发布集成现已存在：** 把 `actor-async-contract.bin` 作为资源类型 2、以 ARB 条目路径 `metadata/actor-async-contract.bin` 打包。`ReleaseManager::prepare` 先校验 Ed25519 签名 ARB，然后针对预备好的 Actor Schema 解码并校验该确切条目。若该元数据存在，prepare 还会在发布**之前**要求兼容的 `cel_guest_async_v1` 原生导出。经过认证的清单字节保存在 Prepared 发布的元数据中。`ReleaseManager::spawn_native_actor_snapshot` 从该条目读取它们，而不是接受随意的旁挂文件。
 
-更低层的 `ucell_async_host::spawn_native_actor_async_snapshot_pinned` 仍接受外部提供的字节，仅供受信任的宿主集成使用。直接使用它的调用方**必须**独立认证这些字节属于**同一个**签名发布；仅做字段/类型检查不是密码学认证。
+更低层的 `cel_async_host::spawn_native_actor_async_snapshot_pinned` 仍接受外部提供的字节，仅供受信任的宿主集成使用。直接使用它的调用方**必须**独立认证这些字节属于**同一个**签名发布；仅做字段/类型检查不是密码学认证。
 
 签名 CodeImage 钉子会跨越挂起、恢复、超时、取消与最终续延析构而存活。
 
@@ -79,8 +79,8 @@ ucellc actor-hybrid-llvm-build wallet.cer Wallet 1 OUT_DIR
 ## 命令行
 
 ```shell
-ucellc actor-async-llvm-generate wallet.cer Wallet.Quote 1 OUT_DIR
-ucellc actor-async-llvm-build    wallet.cer Wallet.Quote 1 OUT_DIR
+celc actor-async-llvm-generate wallet.cer Wallet.Quote 1 OUT_DIR
+celc actor-async-llvm-build    wallet.cer Wallet.Quote 1 OUT_DIR
 ```
 
 生成 `src/lib.rs`、`machine.ll`、`Cargo.toml`、`build.rs`、`async-schema.txt` 与 `actor-async-contract.bin`。参见 `examples/cer-llvm-async-actor/`。

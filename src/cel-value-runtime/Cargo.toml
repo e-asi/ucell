@@ -1,0 +1,15 @@
+[package]
+name = "cel-value-runtime"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+native-memory-audit = []
+
+[dependencies]
+celc-mir = { path = "../celc-mir" }
+celc-parser = { path = "../celc-parser" }

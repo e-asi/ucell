@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use ucell_schema::Value;
+use cel_schema::Value;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const TARGET: &str = "x86_64-pc-windows-msvc";

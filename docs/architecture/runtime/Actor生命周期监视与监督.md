@@ -124,14 +124,14 @@ serve 的 ready/:info 增加 lifecycle 对象，显示 actors、monitors、links
 
 ## 示例与当前检查
 
-`examples/actor-lifecycle/` 提供 monitor/link、跨请求监督重启、本地注册及 trap-exit 四个源码示例；Rust 嵌入位于 `src/ucell-eval/examples/actor_lifecycle.rs`。所有示例保持顶层 await 和显式局部类型限制，没有加入嵌套分支 await。
+`examples/actor-lifecycle/` 提供 monitor/link、跨请求监督重启、本地注册及 trap-exit 四个源码示例；Rust 嵌入位于 `src/cel-eval/examples/actor_lifecycle.rs`。所有示例保持顶层 await 和显式局部类型限制，没有加入嵌套分支 await。
 
 ```text
-ucellc serve examples/actor-lifecycle/monitor.cer --actor Observer --check --request 'Normal()' --request 'Fault()' --request 'Linked()'
-ucellc serve examples/actor-lifecycle/supervisor.cer --actor Gateway --check --request 'Create("transient")' --request 'Crash(0)'
-ucellc serve examples/actor-lifecycle/registry.cer --actor Registry --check --request 'Create("counter")' --request 'Find("counter")'
-ucellc serve examples/actor-lifecycle/trap-exit.cer --actor Observer --check --request 'Abnormal()' --request 'Normal()' --request 'Reason()'
-cargo check -p ucell-eval --examples --locked
+celc serve examples/actor-lifecycle/monitor.cer --actor Observer --check --request 'Normal()' --request 'Fault()' --request 'Linked()'
+celc serve examples/actor-lifecycle/supervisor.cer --actor Gateway --check --request 'Create("transient")' --request 'Crash(0)'
+celc serve examples/actor-lifecycle/registry.cer --actor Registry --check --request 'Create("counter")' --request 'Find("counter")'
+celc serve examples/actor-lifecycle/trap-exit.cer --actor Observer --check --request 'Abnormal()' --request 'Normal()' --request 'Reason()'
+cargo check -p cel-eval --examples --locked
 ```
 
 四类源程序及请求类型静态检查通过。工作区 Cargo 编译日志 `target/actor-lifecycle-workspace-check.log`，示例检查日志 `target/actor-lifecycle-*-source-check.log`，嵌入源码日志 `target/actor-lifecycle-embedding-check.log`。没有执行 Handler、退出传播、重启、定时器/文件/网络程序、测试、Clippy 或 Linux/原生验收；源码行为还需集中调试。

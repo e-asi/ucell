@@ -19,7 +19,7 @@
 
 普通 JIT 与可恢复 JIT 单片之间的差距从 **107.25 µs 缩至 30.08 µs**。首次从同一份已降级 MIR 生成可恢复机器码的耗时从 **8.20 ms 增至 9.83 ms**。
 
-| 满载工作线程 | ucell 长请求/秒，前 → 后 | ucell 邮箱排队 P99，前 → 后 | Erlang 默认，长请求/秒 | Tokio 每 256 次迭代让出，长请求/秒 |
+| 满载工作线程 | cel 长请求/秒，前 → 后 | cel 邮箱排队 P99，前 → 后 | Erlang 默认，长请求/秒 | Tokio 每 256 次迭代让出，长请求/秒 |
 | --- | ---: | ---: | ---: | ---: |
 | 1 | 4,880 → 7,396 | 4.55 → 5.45 µs | 20,982 | 18,132 |
 | 4 | 18,129 → 24,630 | 1.60 → 1.40 µs | 65,093 | 67,004 |
@@ -39,7 +39,7 @@ node tests/performance/handler-jit/analyze.mjs --json
 
 ```powershell
 $bench = 'tests/performance/handler-jit'
-$work = Join-Path 'D:\' ('ucell-handler-' + [guid]::NewGuid())
+$work = Join-Path 'D:\' ('cel-handler-' + [guid]::NewGuid())
 node "$bench/build.mjs" --out "$work/bin"
 
 # 冒烟验证：所有场景各一轮，保留原始请求规模、预热和正确性检查
@@ -67,17 +67,17 @@ node "$bench/analyze.mjs" "$work/full"
 | `layers / rust` | 原生 Rust 只执行同一递推计算，用 `black_box` 传入参数。 |
 | `prepare` | 每轮新进程先解析并降级 Handler，然后只计 `Executable::prepare`。22 次各创建一份新的机器码。第 0 次是进程首次，第 2–21 次用于计算编译器已热时的中位数。 |
 | `mixed` | 1 和 4 个工作线程。每线程 4 个长 Actor，每 Actor 保持 4 个在途请求。独立进程每 2 ms 按计划投递短请求，可在上一请求未返回时继续发送。 |
-| `single` | 仅 ucell、1 个工作线程，同一混合负载重复 16 轮，专门观察独立短 Actor 的排队尾延迟。 |
+| `single` | 仅 cel、1 个工作线程，同一混合负载重复 16 轮，专门观察独立短 Actor 的排队尾延迟。 |
 
-`layers` 每种模式每轮启动新进程，预热 60 次，测 300 次，每轮轮换顺序。计时含该路径的入口、返回处理及路径内断言。预热前的计划构建和机器码准备单独测量。正式 `mixed` 中，每种线程数测 ucell 12 轮、每种 Erlang/Tokio 配置 6 轮。每轮发 850 个短请求，排除前 150 个。长吞吐按 300 ms 预热后的 1.4 s 窗口内完成数计算。
+`layers` 每种模式每轮启动新进程，预热 60 次，测 300 次，每轮轮换顺序。计时含该路径的入口、返回处理及路径内断言。预热前的计划构建和机器码准备单独测量。正式 `mixed` 中，每种线程数测 cel 12 轮、每种 Erlang/Tokio 配置 6 轮。每轮发 850 个短请求，排除前 150 个。长吞吐按 300 ms 预热后的 1.4 s 窗口内完成数计算。
 
 ### 数据列的口径
 
 - **`steps / fuel / polls`** 分别为加权 reductions 步数、逻辑计费和帧 poll 次数。比较同一种子时，四条可恢复路径的总 steps 和 fuel 必须一致。当前 4,096 reductions 场景每次长请求 poll 5 次（与普通 JIT 共享同一套 `jit_fuel::Schedule` reductions 口径，约 16,390–16,402）；历史归档数据对应旧版 256 VM 步口径（989–996 次 poll）。
-- **`q99`** 对 ucell 为真实入队到 Handler 接手的等待。Tokio、Erlang 在这列记录服务端投递到接手的间隔，比较不同运行时请统一取 **`dispatch99`**。ucell 的时间戳带有取时和锁操作的测量开销。
+- **`q99`** 对 cel 为真实入队到 Handler 接手的等待。Tokio、Erlang 在这列记录服务端投递到接手的间隔，比较不同运行时请统一取 **`dispatch99`**。cel 的时间戳带有取时和锁操作的测量开销。
 - **`due99`** 从客户端计划发送到收到响应，包含晚发和回环传输。原始记录另有实际发送到收包的 `rtt_ns`、生产者晚发 `producer_late_ns`、服务端投递至回复的 `reply_ns`。
 - **P99 和吞吐** 每轮独立计算。700 条有效短请求按升序取第 693 条作为 P99，再报告各轮 P99 的中位数。吞吐为每轮所有长 Actor 完成数除以 1.4 秒。各 Actor 的原始完成数另存，能用来检查负载分布。
-- **调度参数** ucell 的 4,096 指加权 reductions（对齐 BEAM 4,000 reductions 模型，按循环头/入口与动态操作加权计费），Tokio 的 8 或 256 指业务循环迭代数。Erlang 分默认 reductions 和每 8 次迭代主动让出两组。ucell 和 Tokio 有宿主生产线程，Erlang 的生产进程也占用 BEAM 调度器。单次切片上限为 16,384（`ucell_nested_vm::MAX_SLICE_BUDGET`），所有入口共用同一次钳制。
+- **调度参数** cel 的 4,096 指加权 reductions（对齐 BEAM 4,000 reductions 模型，按循环头/入口与动态操作加权计费），Tokio 的 8 或 256 指业务循环迭代数。Erlang 分默认 reductions 和每 8 次迭代主动让出两组。cel 和 Tokio 有宿主生产线程，Erlang 的生产进程也占用 BEAM 调度器。单次切片上限为 16,384（`cel_nested_vm::MAX_SLICE_BUDGET`），所有入口共用同一次钳制。
 
 ## 给复核者的文件索引
 
@@ -85,7 +85,7 @@ node "$bench/analyze.mjs" "$work/full"
 | --- | --- |
 | 各执行层是否真跑 JIT、结果和状态是否正确 | [layers.rs](layers.rs)、[worker.cer](../hosted/worker.cer) |
 | 首次编译计时是否包含解析或提前编译 | [prepare.rs](prepare.rs) |
-| 长短 Actor 是否独立、三种运行时是否在做同一份工作 | [ucell/Tokio 服务端](server.rs)、[Erlang 服务端](handler_bench.erl)、[公共开环客户端](client.rs) |
+| 长短 Actor 是否独立、三种运行时是否在做同一份工作 | [cel/Tokio 服务端](server.rs)、[Erlang 服务端](handler_bench.erl)、[公共开环客户端](client.rs) |
 | 诊断探针改在哪里、如何控制预热与采样 | [构建脚本](build.mjs)、[测量驱动](run.mjs) |
 | P99、配对区间和样本完整性如何复核 | [分析脚本](analyze.mjs)、[CSV 与分位数函数](data.mjs) |
 | 如何查到某一条原始请求 | [历史数据目录](history/2026-11-26/) 中的 `layer-samples`、`ablation-samples`、`ref-mixed-samples`、`single-check-samples`，大文件用 gzip 压缩。耗时原始列为 ns，第一行给出字段名。 |
@@ -95,6 +95,6 @@ node "$bench/analyze.mjs" "$work/full"
 暂停、取消、算术错误和 fuel 边界的语义还有逐次让出的正确性测试，可从同一仓库运行。
 
 ```powershell
-cargo test --locked -p ucell-nested-vm --lib scalar_batches_match_the_single_step_jit_at_every_yield
-cargo test --locked -p ucell-nested-vm --lib funded_nested_loops_preserve_each_resume_and_fault_prefix
+cargo test --locked -p cel-nested-vm --lib scalar_batches_match_the_single_step_jit_at_every_yield
+cargo test --locked -p cel-nested-vm --lib funded_nested_loops_preserve_each_resume_and_fault_prefix
 ```

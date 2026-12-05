@@ -5,7 +5,7 @@ enum Outcome { Empty, Loaded(Document), Failed(String) }
 document()->Document {
     tags:Vec<String>=vec_new();
     vec_push(tags,"language");
-    Document{title:"ucell",tags:tags}
+    Document{title:"cel",tags:tags}
 }
 describe(outcome:Outcome) {
     case outcome of

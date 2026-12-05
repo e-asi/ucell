@@ -4,14 +4,14 @@
 //! This is not a crash-recoverable or distributed atomic transaction.
 use std::sync::Arc;
 use std::time::{Duration,Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 fn main(){
     let v1=parse(include_str!("../../program.cer"))

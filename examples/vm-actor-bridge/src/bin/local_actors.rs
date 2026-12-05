@@ -1,12 +1,12 @@
 //! Multi-Actor host lifecycle example. Source only in this development batch.
 use std::sync::Arc;
 use std::time::{Duration,Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{local_actor::Catalog,scheduled_actor::{Service,Config}};
-use ucell_runtime::Vm;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{local_actor::Catalog,scheduled_actor::{Service,Config}};
+use cel_runtime::Vm;
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../local-actors/main.cer")).unwrap();
- let prepared=ucellc_actor::local_actor::prepare(&ast).unwrap();
+ let ast=celc_parser::parse(include_str!("../../../local-actors/main.cer")).unwrap();
+ let prepared=celc_actor::local_actor::prepare(&ast).unwrap();
  let image=Arc::new(CodeImage::new(1,[86;32],1,()));
  let catalog=Arc::new(Catalog::compile(&prepared,Arc::clone(&image)).unwrap());
  let launcher=Arc::clone(&catalog.plans()["Launcher"]);

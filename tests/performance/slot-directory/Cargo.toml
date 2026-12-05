@@ -1,0 +1,20 @@
+[package]
+name = "t22-slot-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "t22-slot-bench"
+path = "bench.rs"
+
+[dependencies]
+arc-swap = "=1.9.2"
+serde_json = "=1.0.150"
+windows-sys = { version = "=0.61.2", features = ["Win32_System_Threading", "Win32_System_SystemInformation"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

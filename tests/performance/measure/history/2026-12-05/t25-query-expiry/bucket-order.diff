@@ -1,0 +1,245 @@
+diff --git a/src/cel-timer/src/wheel.rs b/src/cel-timer/src/wheel.rs
+index c3f6d17e..e7faa7b0 100644
+--- a/src/cel-timer/src/wheel.rs
++++ b/src/cel-timer/src/wheel.rs
+@@ -3,7 +3,7 @@
+ 
+ use std::num::NonZeroU64;
+ use std::ops::{Index, IndexMut};
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+ use std::time::Instant;
+ 
+ const LEVELS: usize = 4;
+@@ -11,6 +11,9 @@ const SLOTS: usize = 64;
+ const NONE: u32 = u32::MAX;
+ const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
+ const NODES_PER_CHUNK: usize = 256;
++const ASCENDING: u8 = 1;
++const DESCENDING: u8 = 2;
++const UNKNOWN_ORDER: u8 = 4;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub struct TimerHandle(NonZeroU64);
+@@ -103,8 +106,9 @@ pub struct HierarchicalWheel<T> {
+     tails: [[u32; SLOTS]; LEVELS],
+     overflow_head: u32,
+     overflow_tail: u32,
+-    /// Bit `s` is set when L0 slot `s` is guaranteed sorted in non-decreasing `(at, order)` order.
+-    l0_ordered: u64,
++    // Classify lazily when a query or cascade needs the bucket's order.
++    // Shared readers can publish the same flags without changing any links.
++    bucket_order: [[AtomicU8; SLOTS]; LEVELS],
+ }
+ 
+ impl<T> Default for HierarchicalWheel<T> {
+@@ -130,7 +134,7 @@ impl<T> HierarchicalWheel<T> {
+             tails: [[NONE; SLOTS]; LEVELS],
+             overflow_head: NONE,
+             overflow_tail: NONE,
+-            l0_ordered: u64::MAX,
++            bucket_order: [const { [const { AtomicU8::new(UNKNOWN_ORDER) }; SLOTS] }; LEVELS],
+         }
+     }
+ 
+@@ -196,11 +200,11 @@ impl<T> HierarchicalWheel<T> {
+         node.bucket = bucket;
+         node.prev = tail;
+         node.next = NONE;
+-        let at = node.at;
+-        self.append_to_bucket(id, bucket, tail, at);
++        let key = (node.at, node.order);
++        self.append_to_bucket(id, bucket, tail, key);
+     }
+ 
+-    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, at: Instant) {
++    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, key: (Instant, u64)) {
+         if bucket == OVERFLOW_BUCKET {
+             if tail == NONE {
+                 self.overflow_head = id;
+@@ -212,22 +216,52 @@ impl<T> HierarchicalWheel<T> {
+         }
+         let level = (bucket as usize) / SLOTS;
+         let slot = (bucket as usize) % SLOTS;
++        let bit = 1u64 << slot;
+         if tail == NONE {
+             self.heads[level][slot] = id;
+-            self.tails[level][slot] = id;
+-            self.bitmaps[level] |= 1u64 << slot;
+-            if level == 0 {
+-                self.l0_ordered |= 1u64 << slot;
+-            }
++            self.bitmaps[level] |= bit;
++            *self.bucket_order[level][slot].get_mut() = UNKNOWN_ORDER;
+         } else {
+-            if level == 0 && at < self.nodes[tail as usize].at {
+-                self.l0_ordered &= !(1u64 << slot);
++            let previous = &mut self.nodes[tail as usize];
++            let flags = self.bucket_order[level][slot].get_mut();
++            if *flags & (ASCENDING | DESCENDING) != 0 {
++                *flags &= Self::pair_order((previous.at, previous.order), key);
+             }
+-            self.nodes[tail as usize].next = id;
+-            self.tails[level][slot] = id;
++            previous.next = id;
++        }
++        self.tails[level][slot] = id;
++    }
++
++    fn pair_order(previous: (Instant, u64), next: (Instant, u64)) -> u8 {
++        match previous.0.cmp(&next.0) {
++            std::cmp::Ordering::Less => ASCENDING,
++            std::cmp::Ordering::Greater => DESCENDING,
++            std::cmp::Ordering::Equal if previous.1 <= next.1 => ASCENDING | DESCENDING,
++            std::cmp::Ordering::Equal => 0,
+         }
+     }
+ 
++    fn order_of_bucket(&self, level: usize, slot: usize) -> u8 {
++        let cached = &self.bucket_order[level][slot];
++        let flags = cached.load(Ordering::Relaxed);
++        if flags != UNKNOWN_ORDER {
++            return flags;
++        }
++        let first = &self.nodes[self.heads[level][slot] as usize];
++        let mut previous = (first.at, first.order);
++        let mut cursor = first.next;
++        let mut order = ASCENDING | DESCENDING;
++        while cursor != NONE && order != 0 {
++            let node = &self.nodes[cursor as usize];
++            let key = (node.at, node.order);
++            order &= Self::pair_order(previous, key);
++            previous = key;
++            cursor = node.next;
++        }
++        cached.store(order, Ordering::Relaxed);
++        order
++    }
++
+     fn unlink_node(&mut self, id: u32) {
+         let (prev, next, bucket) = {
+             let n = &self.nodes[id as usize];
+@@ -259,15 +293,18 @@ impl<T> HierarchicalWheel<T> {
+             }
+             if self.heads[level][slot] == NONE {
+                 self.bitmaps[level] &= !(1u64 << slot);
+-                if level == 0 {
+-                    self.l0_ordered |= 1u64 << slot;
+-                }
+             }
+         }
+     }
+ 
+     fn ensure_l0_sorted(&mut self, slot: usize) {
+-        if (self.l0_ordered & (1u64 << slot)) != 0 {
++        let order = self.order_of_bucket(0, slot);
++        if order & ASCENDING != 0 {
++            return;
++        }
++        if order & DESCENDING != 0 {
++            self.reverse_deadline_groups(slot);
++            *self.bucket_order[0][slot].get_mut() = ASCENDING;
+             return;
+         }
+         let mut ids = Vec::new();
+@@ -290,7 +327,32 @@ impl<T> HierarchicalWheel<T> {
+             self.heads[0][slot] = ids[0];
+             self.tails[0][slot] = *ids.last().unwrap();
+         }
+-        self.l0_ordered |= 1u64 << slot;
++        *self.bucket_order[0][slot].get_mut() = ASCENDING;
++    }
++
++    // Reverse the order of deadline groups while leaving each FIFO group intact.
++    fn reverse_deadline_groups(&mut self, slot: usize) {
++        let mut head = self.heads[0][slot];
++        let mut sorted_head = NONE;
++        while head != NONE {
++            let at = self.nodes[head as usize].at;
++            let mut tail = head;
++            let mut next = self.nodes[tail as usize].next;
++            while next != NONE && self.nodes[next as usize].at == at {
++                tail = next;
++                next = self.nodes[tail as usize].next;
++            }
++            if sorted_head == NONE {
++                self.tails[0][slot] = tail;
++            } else {
++                self.nodes[sorted_head as usize].prev = tail;
++            }
++            self.nodes[tail as usize].next = sorted_head;
++            sorted_head = head;
++            head = next;
++        }
++        self.nodes[sorted_head as usize].prev = NONE;
++        self.heads[0][slot] = sorted_head;
+     }
+ 
+     fn release_slot(&mut self, id: u32) -> T {
+@@ -314,7 +376,6 @@ impl<T> HierarchicalWheel<T> {
+             self.origin = None;
+             self.current_tick = 0;
+             self.bitmaps = [0; LEVELS];
+-            self.l0_ordered = u64::MAX;
+             if self.nodes.capacity() >= 4096 {
+                 if let Some(generation) = self.highest_generation.checked_add(1) {
+                     self.first_generation = generation;
+@@ -360,7 +421,7 @@ impl<T> HierarchicalWheel<T> {
+         } else {
+             self.nodes[id as usize] = node;
+         }
+-        self.append_to_bucket(id, bucket, tail, at);
++        self.append_to_bucket(id, bucket, tail, (at, order));
+         let earliest = self.earliest.get_mut();
+         if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
+             *earliest = id;
+@@ -399,9 +460,13 @@ impl<T> HierarchicalWheel<T> {
+             if bm != 0 {
+                 let slot = bm.trailing_zeros() as usize;
+                 let head = self.heads[level][slot];
+-                if level == 0 && (self.l0_ordered & (1u64 << slot)) != 0 {
++                let order = self.order_of_bucket(level, slot);
++                if order & ASCENDING != 0 {
+                     return head;
+                 }
++                if order & DESCENDING != 0 {
++                    return self.tails[level][slot];
++                }
+                 return self.earliest_in_chain(head);
+             }
+         }
+@@ -422,9 +487,33 @@ impl<T> HierarchicalWheel<T> {
+ 
+     fn cascade_level(&mut self, level: usize, slot: usize) {
+         let mut cur = self.heads[level][slot];
++        let tail = self.tails[level][slot];
++        let bit = 1u64 << slot;
++        let order = self.order_of_bucket(level, slot);
+         self.heads[level][slot] = NONE;
+         self.tails[level][slot] = NONE;
+-        self.bitmaps[level] &= !(1u64 << slot);
++        self.bitmaps[level] &= !bit;
++        // For a monotone chain, equal destinations for both endpoints imply
++        // that every timer goes to that bucket. Keep the existing links.
++        if order != 0 {
++            let bucket = Self::bucket_for(self.current_tick, self.nodes[cur as usize].tick);
++            let end_bucket = Self::bucket_for(self.current_tick, self.nodes[tail as usize].tick);
++            let dest_level = bucket as usize / SLOTS;
++            let dest_slot = bucket as usize % SLOTS;
++            if bucket == end_bucket && dest_level < level && self.heads[dest_level][dest_slot] == NONE {
++                self.heads[dest_level][dest_slot] = cur;
++                self.tails[dest_level][dest_slot] = tail;
++                let dest_bit = 1u64 << dest_slot;
++                self.bitmaps[dest_level] |= dest_bit;
++                *self.bucket_order[dest_level][dest_slot].get_mut() = order;
++                while cur != NONE {
++                    let node = &mut self.nodes[cur as usize];
++                    node.bucket = bucket;
++                    cur = node.next;
++                }
++                return;
++            }
++        }
+         while cur != NONE {
+             let next = self.nodes[cur as usize].next;
+             let tick = self.nodes[cur as usize].tick;

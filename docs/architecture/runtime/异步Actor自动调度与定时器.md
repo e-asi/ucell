@@ -2,7 +2,7 @@
 
 后续已新增可选文件工作池与 TCP Reactor 接线，见[标准库异步文件与 TCP](../services/标准库异步文件与TCP.md)；本文保留定时器批次的接口及当时边界。
 
-在[可暂停调用与异步 Actor](可暂停调用与异步Actor.md)的分段计划、独占回合与候选状态提交上，新增 `ucell_nested_vm::scheduled_actor::Service`。它复用 VM 的 M:N Scheduler 和 WaitRegistry，创建一个专用时钟线程；Actor 等待时退出工作队列，到期或收到结果后重新调度。源码仅做 Cargo 编译衔接，尚未执行示例或运行验收。
+在[可暂停调用与异步 Actor](可暂停调用与异步Actor.md)的分段计划、独占回合与候选状态提交上，新增 `cel_nested_vm::scheduled_actor::Service`。它复用 VM 的 M:N Scheduler 和 WaitRegistry，创建一个专用时钟线程；Actor 等待时退出工作队列，到期或收到结果后重新调度。源码仅做 Cargo 编译衔接，尚未执行示例或运行验收。
 
 ## 源码与接入
 
@@ -50,6 +50,6 @@ WaitRegistry 新增 `register_timer`，把完成时间和可选调用 deadline �
 
 ## 当前边界与编译检查
 
-普通 `ucell run/eval` 继续只执行同步程序，尚未加入 Actor 启动语法与异步服务生命周期。Reactor 的真实文件/socket 操作、监督树绑定、自动 async callee 调度、循环/分支内 await、native Owned ABI 和在途热更新继续开发。回合间 `upgrade_when_idle` 复用上一批的版本/schema 校验，在途等待不升级。
+普通 `cel run/eval` 继续只执行同步程序，尚未加入 Actor 启动语法与异步服务生命周期。Reactor 的真实文件/socket 操作、监督树绑定、自动 async callee 调度、循环/分支内 await、native Owned ABI 和在途热更新继续开发。回合间 `upgrade_when_idle` 复用上一批的版本/schema 校验，在途等待不升级。
 
-本批必要检查为 `cargo check -p ucell-nested-vm --locked`、嵌入示例 bins 编译，以及最终工作区 all-features 编译衔接。未运行测试、Clippy、.cer/Rust 示例、网络服务、原生或 Linux 验收；旧增量缓存锁清理权限提示仍存在。日志在 `target/scheduled-async-actor-development-check.log`、`target/scheduled-async-actor-examples-check.log` 和 `target/scheduled-async-actor-workspace-check.log`。
+本批必要检查为 `cargo check -p cel-nested-vm --locked`、嵌入示例 bins 编译，以及最终工作区 all-features 编译衔接。未运行测试、Clippy、.cer/Rust 示例、网络服务、原生或 Linux 验收；旧增量缓存锁清理权限提示仍存在。日志在 `target/scheduled-async-actor-development-check.log`、`target/scheduled-async-actor-examples-check.log` 和 `target/scheduled-async-actor-workspace-check.log`。

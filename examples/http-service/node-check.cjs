@@ -3,9 +3,9 @@
 const fs=require('fs'),path=require('path'),net=require('net'),http=require('http'),crypto=require('crypto'),assert=require('assert/strict');
 const {spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),native=!process.argv.includes('--managed');
-const work=fs.mkdtempSync(path.join(root,'target',`http-node-${process.pid}-${native?'native':'managed'}-`)),binary=path.resolve(process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const work=fs.mkdtempSync(path.join(root,'target',`http-node-${process.pid}-${native?'native':'managed'}-`)),binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 fs.mkdirSync(path.join(work,'package/src'),{recursive:true});fs.mkdirSync(path.join(work,'package/metadata'),{recursive:true});
-const env={...process.env,UCELL_F4_FIXTURE_COOKIE:'public-f4-integration-cookie'},children=[],sockets=new Set();
+const env={...process.env,CEL_F4_FIXTURE_COOKIE:'public-f4-integration-cookie'},children=[],sockets=new Set();
 const pause=ms=>new Promise(r=>setTimeout(r,ms)),relative=p=>path.relative(root,p).split(path.sep).join('/');
 let blocked=false,proxy,front,back;
 function start(name,exe,args){
@@ -29,17 +29,17 @@ const source=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8'),next=source
  // Only the generated fixture adds a slow operation to exercise expiration.
  .replace('state.requests+=1;','state.requests+=1;if str_eq(target,"/__f4_slow") -> begin std::time::sleep_ms(250);return text_response(200,"slow",close); end end ');assert.notEqual(next,source);
 const initial=path.join(work,'initial.cer'),updated=path.join(work,'updated.cer'),bundle=path.join(work,'next.arb');fs.writeFileSync(initial,source);fs.writeFileSync(updated,next);
-fs.writeFileSync(path.join(work,'package/ucell.toml'),'name = "http-node-fixture"\nversion = "2.0.0"\n');
-fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'UCELL-SOURCE-SPAWN-1\nrecords|src/main.cer|Records|1|Handle|no-io|-\n');
-function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'ucell-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
+fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-node-fixture"\nversion = "2.0.0"\n');
+fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'CEL-SOURCE-SPAWN-1\nrecords|src/main.cer|Records|1|Handle|no-io|-\n');
+function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'cel-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
 async function main(){
  const discovery=await port(),listener=await port(),httpPort=await port();
  proxy=net.createServer(incoming=>{if(blocked){incoming.destroy();return;}const outgoing=net.connect(listener,'127.0.0.1');for(const s of [incoming,outgoing]){sockets.add(s);s.on('error',()=>{});s.on('close',()=>sockets.delete(s));}incoming.on('close',()=>outgoing.destroy());outgoing.on('close',()=>incoming.destroy());incoming.pipe(outgoing).pipe(incoming);});
  await new Promise(r=>proxy.listen(0,'127.0.0.1',r));const advertised=proxy.address().port;
- const daemon=start('discovery',path.resolve(process.env.UCELL_TEST_NODED||path.join(root,'target/debug/ucell-noded.exe')),['--listen',`127.0.0.1:${discovery}`]);await until(()=>daemon.stdout.includes('listening'),'discovery startup');
- const nodeArgs=['--discovery',`127.0.0.1:${discovery}`,'--cookie-env','UCELL_F4_FIXTURE_COOKIE','--node-timeout-ms','30000','--node-reconnect-ms','50','--node-reconnect-max-ms','100','--node-heartbeat-ms','250','--node-dead-ms','1000','--node-credit-frames','2'];
+ const daemon=start('discovery',path.resolve(process.env.CEL_TEST_NODED||path.join(root,'target/debug/cel-noded.exe')),['--listen',`127.0.0.1:${discovery}`]);await until(()=>daemon.stdout.includes('listening'),'discovery startup');
+ const nodeArgs=['--discovery',`127.0.0.1:${discovery}`,'--cookie-env','CEL_F4_FIXTURE_COOKIE','--node-timeout-ms','30000','--node-reconnect-ms','50','--node-reconnect-max-ms','100','--node-heartbeat-ms','250','--node-dead-ms','1000','--node-credit-frames','2'];
  const backArgs=['serve-node',initial,'--actor','Records','--export','records','--export-handler','Handle','--node','beta@127.0.0.1','--accept','alpha@127.0.0.1',...nodeArgs,'--node-listen',`127.0.0.1:${listener}`,'--node-advertise',`127.0.0.1:${advertised}`,'--upgrade-bundle',bundle,'--upgrade-trust','fixture-only='+path.join(work,'fixture.pub'),'--upgrade-entry','records'];
- const checkDir=path.join(work,'check-only');const checkArgs=backArgs.slice(0,backArgs.indexOf('--upgrade-bundle'));checkArgs[checkArgs.indexOf('UCELL_F4_FIXTURE_COOKIE')]='UCELL_F4_CHECK_ONLY_UNSET';checked([...checkArgs,'--check','--native-segments',checkDir]);assert(!fs.existsSync(checkDir));
+ const checkDir=path.join(work,'check-only');const checkArgs=backArgs.slice(0,backArgs.indexOf('--upgrade-bundle'));checkArgs[checkArgs.indexOf('CEL_F4_FIXTURE_COOKIE')]='CEL_F4_CHECK_ONLY_UNSET';checked([...checkArgs,'--check','--native-segments',checkDir]);assert(!fs.existsSync(checkDir));
  if(native)backArgs.push('--native-segments',path.join(work,'backend-native'));back=start('backend',binary,backArgs);
  const config=path.join(work,'service.conf');fs.writeFileSync(config,`[server]\nhost=127.0.0.1\nport=${httpPort}\n[service]\nworkers=2\nrequest_ms=3000\nwrite_ms=1000\n[records]\nnode=beta@127.0.0.1\nexport=records\n`);
  function startFront(file,schema,name){const args=['run',file,'--allow-io','--service','--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','1000','--node','alpha@127.0.0.1','--connect','beta@127.0.0.1',...nodeArgs,'--schema-version',String(schema),'--json'];if(native)args.push('--native-segments',path.join(work,name+'-native'));args.push('--',relative(config));return start(name,binary,args);}

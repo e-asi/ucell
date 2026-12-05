@@ -1,7 +1,7 @@
 // Finite service/type checks only. No benchmarks and no full suite.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/heap-trait-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 function execute(label,args,input,status=0,tool=binary){const r=spawnSync(tool,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,status,r.stdout+r.stderr);return r.stdout;}
 function nativeUsage(directory,label){const u=JSON.parse(fs.readFileSync(path.join(directory,'usage.json')));assert(u.executions>0);assert.equal(u.fallback,false);fs.writeFileSync(path.join(work,label+'.usage.json'),JSON.stringify(u,null,2)+'\n');return u.executions;}
@@ -24,5 +24,5 @@ for(const module of [false,true])for(const check of [false,true]){
  if(!check){for(const [i,want]of module?[[5,'10'],[7,'10']]:[[3,'9'],[5,'9'],[7,'10']])assert.deepEqual(replies[i].result.value,{variant:'Ok',value:want});}
  assert.deepEqual(lines.find(r=>r.event==='bindings').bindings,[]);assert.equal(lines.at(-1).detail,'quit');scenarios.push({case:module?'module-shell':'shell',checkOnly:check,requests:8,traitReloadKeepsHeap:true,liveSchemaGuard:!module});
 }
-const aot=path.join(work,'heap-tree.exe');execute('aot-tree-build',['build',path.join(__dirname,'heap_tree.cer'),aot],undefined,0,path.join(root,'target/debug/ucellc.exe'));execute('aot-tree-run',[],undefined,0,aot);scenarios.push({case:'tree',backend:'llvm-aot',ownedHeapSnapshots:true,recursiveTraitCalls:true,assertionsPassed:true});
+const aot=path.join(work,'heap-tree.exe');execute('aot-tree-build',['build',path.join(__dirname,'heap_tree.cer'),aot],undefined,0,path.join(root,'target/debug/celc.exe'));execute('aot-tree-run',[],undefined,0,aot);scenarios.push({case:'tree',backend:'llvm-aot',ownedHeapSnapshots:true,recursiveTraitCalls:true,assertionsPassed:true});
 const summary={scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

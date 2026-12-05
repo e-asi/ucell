@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
-use ucell_cache::ImageCache;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_release::prepare_signed_stackless;
-use ucell_runtime::Vm;
-use ucellc_mir::sum_layout::Value as TypedValue;
-use ucellc_parser::parse;
+use cel_cache::ImageCache;
+use cel_nested_vm::actor::ActorPlan;
+use cel_release::prepare_signed_stackless;
+use cel_runtime::Vm;
+use celc_mir::sum_layout::Value as TypedValue;
+use celc_parser::parse;
 
 fn main()->Result<(),String>{
     let args=std::env::args_os().collect::<Vec<_>>();

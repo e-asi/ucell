@@ -1,6 +1,6 @@
 # Term 二进制格式 UCT v1
 
-`std_term:term_to_binary(value)` 将一个 `std_term::Term` 序列化为 `Result<Binary, String>`。`std_term:binary_to_term(bytes)` 校验整个输入并返回 `Result<Term, String>`。UCT 是 ucell 自有格式。与其他语言交换数据时，双方需要采用相同的格式版本。
+`std_term:term_to_binary(value)` 将一个 `std_term::Term` 序列化为 `Result<Binary, String>`。`std_term:binary_to_term(bytes)` 校验整个输入并返回 `Result<Term, String>`。UCT 是 cel 自有格式。与其他语言交换数据时，双方需要采用相同的格式版本。
 
 `std_term:binary_to_term_with_atoms(bytes, allowed)` 接受额外的 `Vec<atom>`。默认允许 `'nil'`、`'true'`、`'false'`、`'ok'`、`'error'` 和 `'undefined'`。解码器只从已允许的 atom 中选取，遇到新名称返回 `Err`。这条规则同样适用于 Map 的键。编码时可写出任意已有 atom。
 

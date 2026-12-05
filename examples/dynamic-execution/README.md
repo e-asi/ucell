@@ -2,19 +2,19 @@
 
 后续已加入 async main、eval --async 和单次 Actor 调用，见[动态 async 示例](../dynamic-async/README.md)；本文保留同步入口的行为说明。
 
-本目录配合新 `ucell-eval` / Typed MIR 执行后端，示例未实际运行。
+本目录配合新 `cel-eval` / Typed MIR 执行后端，示例未实际运行。
 
 ```text
-ucell eval "1 + 2" --json
-ucell eval "values=[1,2,3]; [x*2 || x <- values, x>1]" --json
-ucell eval --stdin --json
-ucell run examples/dynamic-execution/main.cer --json
-ucell run-project examples/owned-project app.main --json
+cel eval "1 + 2" --json
+cel eval "values=[1,2,3]; [x*2 || x <- values, x>1]" --json
+cel eval --stdin --json
+cel run examples/dynamic-execution/main.cer --json
+cel run-project examples/owned-project app.main --json
 ```
 
 `eval` 接收同步语句片段，最后一个顶层表达式作为结果（Parser 当前不区分尾表达式是否带分号）；`--program` 改为完整源码、调用无参数 main。复杂的多分支 return 请使用显式返回类型的完整函数。`run -` 从标准输入读取完整程序。
 
-`ucell` 和 `ucellc` 提供同一动态入口，不启动 clang，不生成/执行临时 exe。`ucellc run-native` 保留旧的自动 AOT 构建执行方式，依赖 clang；build/build-project 不变。普通数值返回值作为结果数据展示，成功的命令退出码为 0，诊断/执行失败退出码为 1。
+`cel` 和 `celc` 提供同一动态入口，不启动 clang，不生成/执行临时 exe。`celc run-native` 保留旧的自动 AOT 构建执行方式，依赖 clang；build/build-project 不变。普通数值返回值作为结果数据展示，成功的命令退出码为 0，诊断/执行失败退出码为 1。
 
 JSON 模式的 stdout 只输出一个结果对象：`ok`、`exitCode`、带 `type/value` 的 `result`、捕获的 `stdout`、`diagnostics` 和 `stats`。i64/u64 结果编码为十进制字符串，Binary 为 hex，Map 为键值项数组；不因 JSON number 而丢失整数精度。parse/lex 诊断包含原始输入的字节范围、1 起算行列；现有语义诊断没有准确 span 时保留 null。结构化结果总长上限 8 MiB。
 

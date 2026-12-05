@@ -1,7 +1,7 @@
 // Bounded feature verification. No benchmarks and no full suite.
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/associated-trait-check'));
-fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),scenarios=[];
+fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),scenarios=[];
 function execute(label,args,input,status=0,tool=binary){const r=spawnSync(tool,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,status,r.stdout+r.stderr);return r.stdout;}
 function usage(directory,label){const u=JSON.parse(fs.readFileSync(path.join(directory,'usage.json')));assert(u.executions>0);assert.equal(u.fallback,false);fs.writeFileSync(path.join(work,label+'.usage.json'),JSON.stringify(u,null,2)+'\n');return u.executions;}
@@ -35,5 +35,5 @@ for(const check of [false,true]){
  if(!check)for(const i of [5,7,8])record(replies[i].result.value,'shell',7);
  assert.deepEqual(lines.find(r=>r.event==='bindings').bindings,[]);scenarios.push({case:'shell',checkOnly:check,requests:9,moduleReloadKeepsAssociatedValues:true,capturesSurviveDrop:true});
 }
-const aot=path.join(work,'associated-values.exe');execute('aot-build',['build',path.join(__dirname,'associated_values.cer'),aot],undefined,0,path.join(root,'target/debug/ucellc.exe'));execute('aot-run',[],undefined,0,aot);scenarios.push({case:'associated-values',backend:'llvm-aot',assertionsPassed:true});
+const aot=path.join(work,'associated-values.exe');execute('aot-build',['build',path.join(__dirname,'associated_values.cer'),aot],undefined,0,path.join(root,'target/debug/celc.exe'));execute('aot-run',[],undefined,0,aot);scenarios.push({case:'associated-values',backend:'llvm-aot',assertionsPassed:true});
 const summary={scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

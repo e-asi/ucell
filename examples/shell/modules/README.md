@@ -3,7 +3,7 @@
 本目录是 Shell 的模块源码根。`app.math` 位于 [app/math.cer](app/math.cer)，并导入 [app/model.cer](app/model.cer)。[app/async_math.cer](app/async_math.cer) 提供可挂起的函数。作为库加载的模块可以省略 `main`。
 
 ```powershell
-ucell shell --module-root examples/shell/modules
+cel shell --module-root examples/shell/modules
 ```
 
 进入会话后输入以下命令。

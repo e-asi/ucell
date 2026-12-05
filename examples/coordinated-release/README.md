@@ -3,10 +3,10 @@
 在仓库根目录执行：
 
 ```powershell
-cargo run -p ucell-eval --example coordinated_release --locked --offline
+cargo run -p cel-eval --example coordinated_release --locked --offline
 ```
 
-源码：[coordinated_release.rs](../../src/ucell-eval/examples/coordinated_release.rs)。这是有限的功能执行，不是性能基准。
+源码：[coordinated_release.rs](../../src/cel-eval/examples/coordinated_release.rs)。这是有限的功能执行，不是性能基准。
 
 示例在当前进程内创建三个真实 TCP 回环端点：alpha 协调者，beta 的两台 VM，gamma 的一台 VM。Cookie 与签名密钥仅为示例内存中的固定测试数据。所有候选先通过同一 Ed25519 签名包验证，未授予管理权限的发布请求先被拒绝。
 

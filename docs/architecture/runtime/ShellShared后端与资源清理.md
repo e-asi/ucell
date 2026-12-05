@@ -3,7 +3,7 @@
 2026-11-16。Shell 可以直接调用 `shared_new/get/set/swap/add/close`，保留普通 fn、request/receive 和隐式挂起模型。复用 .cer 服务的私有 cell Actor 与精确类型协议，没有改为源代码重放或宿主中的无类型值表。
 
 ```powershell
-target/debug/ucell.exe shell --module-root examples/select-service --json
+target/debug/cel.exe shell --module-root examples/select-service --json
 ```
 
 逐行输入：

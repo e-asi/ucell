@@ -4,7 +4,7 @@
 
 ## 宿主分配策略
 
-新增 `ucell-allocator::RuntimeAllocator`。不超过 512 字节的分配使用 MiMalloc v2，更大的分配使用 System。CLI 的默认 `fast-alloc` feature 与 ucell/Rust 参考基准使用同一策略；嵌入库不注册全局分配器，CLI `--no-default-features` 继续使用 System。
+新增 `cel-allocator::RuntimeAllocator`。不超过 512 字节的分配使用 MiMalloc v2，更大的分配使用 System。CLI 的默认 `fast-alloc` feature 与 cel/Rust 参考基准使用同一策略；嵌入库不注册全局分配器，CLI `--no-default-features` 继续使用 System。
 
 这个边界来自当前 Windows 基准的取舍：全量 MiMalloc 的串行小对象收益较大，多连接缓冲吞吐却略有回退。分流保留小对象路径，并让较大的接收/编码缓冲使用 System。这是测量驱动的宿主策略，不能据此断言所有平台或跨线程释放都会更快。
 

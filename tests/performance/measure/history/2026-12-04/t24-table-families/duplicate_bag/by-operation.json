@@ -1,0 +1,1250 @@
+[
+  {
+    "key": "1/hot/0",
+    "operation": "contains",
+    "pairs": 8,
+    "strong": {
+      "requests": 107700,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164700,
+        "max": 165400
+      }
+    },
+    "scoped": {
+      "requests": 107500,
+      "p99_ns": {
+        "median": 165150,
+        "min": 164900,
+        "max": 165500
+      }
+    },
+    "p99_ratio": {
+      "median": 0.999697519661222,
+      "min": 0.9987886129618413,
+      "max": 1.0030358227079539
+    }
+  },
+  {
+    "key": "1/hot/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 191160,
+      "p99_ns": {
+        "median": 165200,
+        "min": 164700,
+        "max": 165900
+      }
+    },
+    "scoped": {
+      "requests": 188820,
+      "p99_ns": {
+        "median": 165200,
+        "min": 164900,
+        "max": 165900
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0003030303030302,
+      "min": 0.9945750452079566,
+      "max": 1.0066747572815533
+    }
+  },
+  {
+    "key": "1/hot/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 21240,
+      "p99_ns": {
+        "median": 165300,
+        "min": 164900,
+        "max": 165800
+      }
+    },
+    "scoped": {
+      "requests": 20980,
+      "p99_ns": {
+        "median": 165250,
+        "min": 164900,
+        "max": 166000
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996980676328502,
+      "min": 0.9951749095295537,
+      "max": 1.0048455481526348
+    }
+  },
+  {
+    "key": "1/hot/50",
+    "operation": "contains",
+    "pairs": 8,
+    "strong": {
+      "requests": 53650,
+      "p99_ns": {
+        "median": 165150,
+        "min": 165000,
+        "max": 166000
+      }
+    },
+    "scoped": {
+      "requests": 53750,
+      "p99_ns": {
+        "median": 165400,
+        "min": 164900,
+        "max": 165600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0009074410163339,
+      "min": 0.9963855421686747,
+      "max": 1.0036363636363637
+    }
+  },
+  {
+    "key": "1/hot/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 8,
+    "strong": {
+      "requests": 53650,
+      "p99_ns": {
+        "median": 165200,
+        "min": 165000,
+        "max": 166100
+      }
+    },
+    "scoped": {
+      "requests": 53750,
+      "p99_ns": {
+        "median": 165500,
+        "min": 165100,
+        "max": 165800
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0006042296072506,
+      "min": 0.9963877182420229,
+      "max": 1.0042398546335554
+    }
+  },
+  {
+    "key": "1/hot/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 8,
+    "strong": {
+      "requests": 105700,
+      "p99_ns": {
+        "median": 165350,
+        "min": 164900,
+        "max": 166400
+      }
+    },
+    "scoped": {
+      "requests": 107500,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164800,
+        "max": 165700
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9993944893581916,
+      "min": 0.9945913461538461,
+      "max": 1.001813784764208
+    }
+  },
+  {
+    "key": "1/uniform/0",
+    "operation": "contains",
+    "pairs": 8,
+    "strong": {
+      "requests": 107600,
+      "p99_ns": {
+        "median": 165300,
+        "min": 164800,
+        "max": 165600
+      }
+    },
+    "scoped": {
+      "requests": 107600,
+      "p99_ns": {
+        "median": 165400,
+        "min": 164900,
+        "max": 165600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0006051437770347,
+      "min": 0.9969770253929867,
+      "max": 1.0036407766990292
+    }
+  },
+  {
+    "key": "1/uniform/10",
+    "operation": "contains",
+    "pairs": 8,
+    "strong": {
+      "requests": 96660,
+      "p99_ns": {
+        "median": 165200,
+        "min": 164900,
+        "max": 165500
+      }
+    },
+    "scoped": {
+      "requests": 96660,
+      "p99_ns": {
+        "median": 164900,
+        "min": 164800,
+        "max": 165600
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9987893449145333,
+      "min": 0.9957703927492447,
+      "max": 1.0036385688295937
+    }
+  },
+  {
+    "key": "1/uniform/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 8,
+    "strong": {
+      "requests": 10740,
+      "p99_ns": {
+        "median": 165350,
+        "min": 164900,
+        "max": 165700
+      }
+    },
+    "scoped": {
+      "requests": 10740,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164900,
+        "max": 165600
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9990960296995299,
+      "min": 0.9957729468599034,
+      "max": 1.0042449969678593
+    }
+  },
+  {
+    "key": "1/uniform/50",
+    "operation": "contains",
+    "pairs": 8,
+    "strong": {
+      "requests": 53800,
+      "p99_ns": {
+        "median": 165050,
+        "min": 164400,
+        "max": 165600
+      }
+    },
+    "scoped": {
+      "requests": 53700,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164800,
+        "max": 165600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.001209921797916,
+      "min": 0.9975845410628019,
+      "max": 1.0030413625304135
+    }
+  },
+  {
+    "key": "1/uniform/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 8,
+    "strong": {
+      "requests": 53800,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164700,
+        "max": 165500
+      }
+    },
+    "scoped": {
+      "requests": 53700,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164900,
+        "max": 165700
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0009103786107236,
+      "min": 0.9981873111782478,
+      "max": 1.0030266343825667
+    }
+  },
+  {
+    "key": "1/uniform/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 214500,
+      "p99_ns": {
+        "median": 165250,
+        "min": 165000,
+        "max": 165700
+      }
+    },
+    "scoped": {
+      "requests": 209800,
+      "p99_ns": {
+        "median": 165400,
+        "min": 164900,
+        "max": 168800
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0006055101977962,
+      "min": 0.9969770253929867,
+      "max": 1.0187085093542547
+    }
+  },
+  {
+    "key": "2/hot/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1566200,
+      "p99_ns": {
+        "median": 3350,
+        "min": 2700,
+        "max": 17100
+      }
+    },
+    "scoped": {
+      "requests": 1548900,
+      "p99_ns": {
+        "median": 5750,
+        "min": 2800,
+        "max": 13000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0895522388059702,
+      "min": 0.21052631578947367,
+      "max": 4.814814814814815
+    }
+  },
+  {
+    "key": "2/hot/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1418220,
+      "p99_ns": {
+        "median": 4600,
+        "min": 2700,
+        "max": 9100
+      }
+    },
+    "scoped": {
+      "requests": 1360800,
+      "p99_ns": {
+        "median": 7550,
+        "min": 2700,
+        "max": 13100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.2592592592592593,
+      "min": 0.40298507462686567,
+      "max": 4.851851851851852
+    }
+  },
+  {
+    "key": "2/hot/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 157580,
+      "p99_ns": {
+        "median": 5050,
+        "min": 2900,
+        "max": 10600
+      }
+    },
+    "scoped": {
+      "requests": 151200,
+      "p99_ns": {
+        "median": 7600,
+        "min": 3000,
+        "max": 13300
+      }
+    },
+    "p99_ratio": {
+      "median": 1.1806451612903226,
+      "min": 0.4411764705882353,
+      "max": 4.4
+    }
+  },
+  {
+    "key": "2/hot/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 762800,
+      "p99_ns": {
+        "median": 5250,
+        "min": 2700,
+        "max": 9400
+      }
+    },
+    "scoped": {
+      "requests": 761400,
+      "p99_ns": {
+        "median": 4500,
+        "min": 2700,
+        "max": 12000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0060240963855422,
+      "min": 0.3698630136986301,
+      "max": 1.6785714285714286
+    }
+  },
+  {
+    "key": "2/hot/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 762800,
+      "p99_ns": {
+        "median": 5300,
+        "min": 2800,
+        "max": 9200
+      }
+    },
+    "scoped": {
+      "requests": 761400,
+      "p99_ns": {
+        "median": 4700,
+        "min": 2900,
+        "max": 12200
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.3918918918918919,
+      "max": 1.6428571428571428
+    }
+  },
+  {
+    "key": "2/hot/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 1513300,
+      "p99_ns": {
+        "median": 3400,
+        "min": 2900,
+        "max": 13500
+      }
+    },
+    "scoped": {
+      "requests": 1491000,
+      "p99_ns": {
+        "median": 7300,
+        "min": 3000,
+        "max": 13100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.1831896551724137,
+      "min": 0.4166666666666667,
+      "max": 2.6222222222222222
+    }
+  },
+  {
+    "key": "2/uniform/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1548800,
+      "p99_ns": {
+        "median": 6600,
+        "min": 2700,
+        "max": 13400
+      }
+    },
+    "scoped": {
+      "requests": 1580600,
+      "p99_ns": {
+        "median": 4700,
+        "min": 2700,
+        "max": 13200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.8142324093816631,
+      "min": 0.22137404580152673,
+      "max": 2.5185185185185186
+    }
+  },
+  {
+    "key": "2/uniform/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1406880,
+      "p99_ns": {
+        "median": 4300,
+        "min": 2800,
+        "max": 11500
+      }
+    },
+    "scoped": {
+      "requests": 1348650,
+      "p99_ns": {
+        "median": 6700,
+        "min": 2800,
+        "max": 17600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.2914657666345226,
+      "min": 0.3888888888888889,
+      "max": 4.258064516129032
+    }
+  },
+  {
+    "key": "2/uniform/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 156320,
+      "p99_ns": {
+        "median": 4800,
+        "min": 2900,
+        "max": 11900
+      }
+    },
+    "scoped": {
+      "requests": 149850,
+      "p99_ns": {
+        "median": 6900,
+        "min": 3000,
+        "max": 19000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.207279860505667,
+      "min": 0.4246575342465753,
+      "max": 4
+    }
+  },
+  {
+    "key": "2/uniform/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 752700,
+      "p99_ns": {
+        "median": 3500,
+        "min": 2700,
+        "max": 14600
+      }
+    },
+    "scoped": {
+      "requests": 756050,
+      "p99_ns": {
+        "median": 3500,
+        "min": 2700,
+        "max": 14100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.028782894736842,
+      "min": 0.22137404580152673,
+      "max": 2.903225806451613
+    }
+  },
+  {
+    "key": "2/uniform/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 752700,
+      "p99_ns": {
+        "median": 3650,
+        "min": 3000,
+        "max": 14600
+      }
+    },
+    "scoped": {
+      "requests": 756050,
+      "p99_ns": {
+        "median": 3850,
+        "min": 3000,
+        "max": 14300
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0142857142857142,
+      "min": 0.22900763358778625,
+      "max": 2.696969696969697
+    }
+  },
+  {
+    "key": "2/uniform/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 8,
+    "strong": {
+      "requests": 739200,
+      "p99_ns": {
+        "median": 8200,
+        "min": 3000,
+        "max": 13100
+      }
+    },
+    "scoped": {
+      "requests": 765900,
+      "p99_ns": {
+        "median": 3050,
+        "min": 3000,
+        "max": 7400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.5511329755515801,
+      "min": 0.22900763358778625,
+      "max": 1
+    }
+  },
+  {
+    "key": "4/hot/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 2090400,
+      "p99_ns": {
+        "median": 4700,
+        "min": 3000,
+        "max": 8900
+      }
+    },
+    "scoped": {
+      "requests": 2074200,
+      "p99_ns": {
+        "median": 4050,
+        "min": 3000,
+        "max": 7400
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0262632978723403,
+      "min": 0.4492753623188406,
+      "max": 1.53125
+    }
+  },
+  {
+    "key": "4/hot/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1820340,
+      "p99_ns": {
+        "median": 6000,
+        "min": 3100,
+        "max": 7700
+      }
+    },
+    "scoped": {
+      "requests": 1757250,
+      "p99_ns": {
+        "median": 5450,
+        "min": 3100,
+        "max": 9400
+      }
+    },
+    "p99_ratio": {
+      "median": 1.095494111623144,
+      "min": 0.44285714285714284,
+      "max": 2.9375
+    }
+  },
+  {
+    "key": "4/hot/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 202260,
+      "p99_ns": {
+        "median": 6350,
+        "min": 3200,
+        "max": 8000
+      }
+    },
+    "scoped": {
+      "requests": 195250,
+      "p99_ns": {
+        "median": 5750,
+        "min": 3200,
+        "max": 9400
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0674818840579712,
+      "min": 0.45714285714285713,
+      "max": 2.8484848484848486
+    }
+  },
+  {
+    "key": "4/hot/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1017450,
+      "p99_ns": {
+        "median": 4400,
+        "min": 3100,
+        "max": 7800
+      }
+    },
+    "scoped": {
+      "requests": 998550,
+      "p99_ns": {
+        "median": 5000,
+        "min": 3100,
+        "max": 8100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0625,
+      "min": 0.5925925925925926,
+      "max": 2.6129032258064515
+    }
+  },
+  {
+    "key": "4/hot/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 1017450,
+      "p99_ns": {
+        "median": 4800,
+        "min": 3200,
+        "max": 7800
+      }
+    },
+    "scoped": {
+      "requests": 998550,
+      "p99_ns": {
+        "median": 5150,
+        "min": 3200,
+        "max": 8200
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0072463768115942,
+      "min": 0.6181818181818182,
+      "max": 2.5625
+    }
+  },
+  {
+    "key": "4/hot/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 2021100,
+      "p99_ns": {
+        "median": 3850,
+        "min": 3200,
+        "max": 7800
+      }
+    },
+    "scoped": {
+      "requests": 1966700,
+      "p99_ns": {
+        "median": 5050,
+        "min": 3200,
+        "max": 8400
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0738031914893615,
+      "min": 0.5892857142857143,
+      "max": 2.176470588235294
+    }
+  },
+  {
+    "key": "4/uniform/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 2008900,
+      "p99_ns": {
+        "median": 3550,
+        "min": 3000,
+        "max": 7700
+      }
+    },
+    "scoped": {
+      "requests": 2109500,
+      "p99_ns": {
+        "median": 4250,
+        "min": 3100,
+        "max": 7300
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9427083333333333,
+      "min": 0.6101694915254238,
+      "max": 2.0285714285714285
+    }
+  },
+  {
+    "key": "4/uniform/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1867230,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3100,
+        "max": 8300
+      }
+    },
+    "scoped": {
+      "requests": 1876950,
+      "p99_ns": {
+        "median": 3250,
+        "min": 3000,
+        "max": 9900
+      }
+    },
+    "p99_ratio": {
+      "median": 0.8427393785668992,
+      "min": 0.45714285714285713,
+      "max": 2.911764705882353
+    }
+  },
+  {
+    "key": "4/uniform/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 207470,
+      "p99_ns": {
+        "median": 5400,
+        "min": 3300,
+        "max": 8800
+      }
+    },
+    "scoped": {
+      "requests": 208550,
+      "p99_ns": {
+        "median": 3700,
+        "min": 3200,
+        "max": 10100
+      }
+    },
+    "p99_ratio": {
+      "median": 0.8390591966173362,
+      "min": 0.49230769230769234,
+      "max": 2.8055555555555554
+    }
+  },
+  {
+    "key": "4/uniform/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 985450,
+      "p99_ns": {
+        "median": 5400,
+        "min": 3100,
+        "max": 8900
+      }
+    },
+    "scoped": {
+      "requests": 971900,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3100,
+        "max": 10600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0471698113207548,
+      "min": 0.5230769230769231,
+      "max": 1.7966101694915255
+    }
+  },
+  {
+    "key": "4/uniform/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 985450,
+      "p99_ns": {
+        "median": 5650,
+        "min": 3200,
+        "max": 9300
+      }
+    },
+    "scoped": {
+      "requests": 971900,
+      "p99_ns": {
+        "median": 5050,
+        "min": 3200,
+        "max": 10600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0547409579667644,
+      "min": 0.5441176470588235,
+      "max": 1.625
+    }
+  },
+  {
+    "key": "4/uniform/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 1953600,
+      "p99_ns": {
+        "median": 4750,
+        "min": 3200,
+        "max": 7000
+      }
+    },
+    "scoped": {
+      "requests": 1921500,
+      "p99_ns": {
+        "median": 4550,
+        "min": 3200,
+        "max": 8000
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.6415094339622641,
+      "max": 2.1052631578947367
+    }
+  },
+  {
+    "key": "8/hot/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 3322700,
+      "p99_ns": {
+        "median": 3450,
+        "min": 3300,
+        "max": 5200
+      }
+    },
+    "scoped": {
+      "requests": 3422100,
+      "p99_ns": {
+        "median": 3550,
+        "min": 3300,
+        "max": 5000
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.6538461538461539,
+      "max": 1.411764705882353
+    }
+  },
+  {
+    "key": "8/hot/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 2867310,
+      "p99_ns": {
+        "median": 3400,
+        "min": 3300,
+        "max": 5500
+      }
+    },
+    "scoped": {
+      "requests": 2939850,
+      "p99_ns": {
+        "median": 3300,
+        "min": 3300,
+        "max": 5500
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9852941176470589,
+      "min": 0.66,
+      "max": 1.5294117647058822
+    }
+  },
+  {
+    "key": "8/hot/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 318590,
+      "p99_ns": {
+        "median": 3600,
+        "min": 3300,
+        "max": 5800
+      }
+    },
+    "scoped": {
+      "requests": 326650,
+      "p99_ns": {
+        "median": 3450,
+        "min": 3300,
+        "max": 6000
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9710084033613445,
+      "min": 0.6296296296296297,
+      "max": 1.5833333333333333
+    }
+  },
+  {
+    "key": "8/hot/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1486950,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3300,
+        "max": 10300
+      }
+    },
+    "scoped": {
+      "requests": 1505200,
+      "p99_ns": {
+        "median": 3400,
+        "min": 3300,
+        "max": 9200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9705882352941176,
+      "min": 0.32038834951456313,
+      "max": 1.8775510204081634
+    }
+  },
+  {
+    "key": "8/hot/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 1486950,
+      "p99_ns": {
+        "median": 5100,
+        "min": 3300,
+        "max": 10600
+      }
+    },
+    "scoped": {
+      "requests": 1505200,
+      "p99_ns": {
+        "median": 3500,
+        "min": 3300,
+        "max": 9400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.957516339869281,
+      "min": 0.3113207547169811,
+      "max": 1.88
+    }
+  },
+  {
+    "key": "8/hot/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 2906700,
+      "p99_ns": {
+        "median": 4450,
+        "min": 3300,
+        "max": 10300
+      }
+    },
+    "scoped": {
+      "requests": 2949700,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3300,
+        "max": 8200
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.3300970873786408,
+      "max": 1.5588235294117647
+    }
+  },
+  {
+    "key": "8/uniform/0",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 3301900,
+      "p99_ns": {
+        "median": 4100,
+        "min": 3300,
+        "max": 6300
+      }
+    },
+    "scoped": {
+      "requests": 3235900,
+      "p99_ns": {
+        "median": 4550,
+        "min": 3200,
+        "max": 5600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0151515151515151,
+      "min": 0.6538461538461539,
+      "max": 1.5294117647058822
+    }
+  },
+  {
+    "key": "8/uniform/10",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 2902320,
+      "p99_ns": {
+        "median": 3550,
+        "min": 3300,
+        "max": 5600
+      }
+    },
+    "scoped": {
+      "requests": 2907990,
+      "p99_ns": {
+        "median": 3350,
+        "min": 3300,
+        "max": 8900
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.673469387755102,
+      "max": 1.9777777777777779
+    }
+  },
+  {
+    "key": "8/uniform/10",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 322480,
+      "p99_ns": {
+        "median": 4850,
+        "min": 3400,
+        "max": 6600
+      }
+    },
+    "scoped": {
+      "requests": 323110,
+      "p99_ns": {
+        "median": 3800,
+        "min": 3300,
+        "max": 9400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9705882352941176,
+      "min": 0.68,
+      "max": 1.8529411764705883
+    }
+  },
+  {
+    "key": "8/uniform/50",
+    "operation": "contains",
+    "pairs": 16,
+    "strong": {
+      "requests": 1529150,
+      "p99_ns": {
+        "median": 4650,
+        "min": 3300,
+        "max": 6000
+      }
+    },
+    "scoped": {
+      "requests": 1551200,
+      "p99_ns": {
+        "median": 3500,
+        "min": 3300,
+        "max": 6400
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.6,
+      "max": 1.4285714285714286
+    }
+  },
+  {
+    "key": "8/uniform/50",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 1529150,
+      "p99_ns": {
+        "median": 4950,
+        "min": 3300,
+        "max": 7100
+      }
+    },
+    "scoped": {
+      "requests": 1551200,
+      "p99_ns": {
+        "median": 3800,
+        "min": 3300,
+        "max": 7000
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9903846153846154,
+      "min": 0.5352112676056338,
+      "max": 1.4166666666666667
+    }
+  },
+  {
+    "key": "8/uniform/100",
+    "operation": "insert / repeat insert / delete_object",
+    "pairs": 16,
+    "strong": {
+      "requests": 3107400,
+      "p99_ns": {
+        "median": 3600,
+        "min": 3300,
+        "max": 6300
+      }
+    },
+    "scoped": {
+      "requests": 3110000,
+      "p99_ns": {
+        "median": 3750,
+        "min": 3300,
+        "max": 6400
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.5555555555555556,
+      "max": 1.8823529411764706
+    }
+  }
+]

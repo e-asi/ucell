@@ -4,10 +4,10 @@ const root=path.resolve(__dirname,'../..'),native=process.argv.includes('--nativ
 function option(name,fallback,min,max){const at=process.argv.indexOf(name),value=at<0?fallback:Number(process.argv[at+1]);assert(Number.isFinite(value)&&value>=min&&value<=max,name);return value;}
 const seconds=option('--seconds',1800,30,86400),warmup=option('--warmup-seconds',120,5,3600),interval=option('--sample-seconds',30,5,600),updates=option('--updates',8,0,32);
 const stableSchema=process.argv.includes('--stable-schema'),primeWatch=process.argv.includes('--prime-watch');
-const observeMemory=process.argv.includes('--observe-memory'),signer=path.resolve(process.env.UCELL_TEST_SIGNER||process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const observeMemory=process.argv.includes('--observe-memory'),signer=path.resolve(process.env.CEL_TEST_SIGNER||process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 const auditNative=process.argv.includes('--audit-native');assert(!auditNative||native,'--audit-native requires --native');
 assert(warmup<seconds,'warmup must finish before the soak duration');
-const binary=path.resolve(process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 const work=fs.mkdtempSync(path.join(root,'target',`http-soak-${native?'native':'managed'}-`)),nativeDir=path.join(work,'native'),bundle=path.join(work,'next.arb');
 const pause=ms=>new Promise(r=>setTimeout(r,ms)),relative=file=>path.relative(root,file).split(path.sep).join('/');
 const limits={privateGrowthBytes:32*1024*1024,privateTailGrowthBytes:8*1024*1024,privateTailSlopeBytesPerMinute:512*1024,handleGrowth:8,threadGrowth:2,maxActors:16};
@@ -16,8 +16,8 @@ assert.equal(process.platform,'win32');fs.writeFileSync(path.join(work,'run.json
 fs.mkdirSync(path.join(work,'package/src'),{recursive:true});fs.mkdirSync(path.join(work,'package/metadata'),{recursive:true});
 const seed=Buffer.alloc(32,95),key=crypto.createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]),format:'der',type:'pkcs8'});
 fs.writeFileSync(path.join(work,'fixture.seed'),seed);fs.writeFileSync(path.join(work,'fixture.pub'),crypto.createPublicKey(key).export({format:'der',type:'spki'}).subarray(-32));
-fs.writeFileSync(path.join(work,'package/ucell.toml'),'name = "http-soak-fixture"\nversion = "1.0.0"\n');
-fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'UCELL-SOURCE-SPAWN-1\nhttp|src/main.cer|Server|1|Run|io|-\n');
+fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-soak-fixture"\nversion = "1.0.0"\n');
+fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'CEL-SOURCE-SPAWN-1\nhttp|src/main.cer|Server|1|Run|io|-\n');
 const original=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');
 function source(counter){
  let text=original.replace('@id(2) requests:u64=0;','@id(2) requests:u64=0;@id(3) cache:Option<Shared<String>>=None;'+(counter>=2||stableSchema?`@id(4) published:u64=${Math.max(2,counter)};`:''));
@@ -44,7 +44,7 @@ function request(method,target,body='',expected=200){check();return new Promise(
 async function openPort(){const server=net.createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const value=server.address().port;await new Promise(r=>server.close(r));return value;}
 async function sign(text,counter){
  fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const file=path.join(work,'complete.arb');
- const result=spawnSync(signer,['bundle','sign',path.join(work,'package'),'ucell-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),file],{cwd:root,windowsHide:true,encoding:'utf8',timeout:15000});assert.equal(result.status,0,result.stdout+result.stderr);fs.renameSync(file,bundle);
+ const result=spawnSync(signer,['bundle','sign',path.join(work,'package'),'cel-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),file],{cwd:root,windowsHide:true,encoding:'utf8',timeout:15000});assert.equal(result.status,0,result.stdout+result.stderr);fs.renameSync(file,bundle);
 }
 async function round(){
  const index=++sequence,record={kept:'through-continuous-updates',sequence:index,data:'x'.repeat(index%2?4096:16384)};
@@ -70,8 +70,8 @@ async function checkpoint(label,version){
  }
  const os=processSample(),sample={label,seconds:(Date.now()-started)/1000,rounds:sequence,version,os,runtime:live,allocation};samples.push(sample);fs.appendFileSync(path.join(work,'samples.jsonl'),JSON.stringify(sample)+'\n');
  assert.equal(os.pid,child.pid);assert.equal(live.shared.live,1);assert.equal(live.lifecycle.actors,6);assert.equal(live.lifecycle.children,2);assert.equal(live.waits.pending,4);assert.equal(live.waits.registered,4);assert(live.waits.deadlineEntries<=limits.maxActors*8);assert(live.shared.collected>=sequence*3,'temporary Shared cells remain rooted');
- const cells=live.actors.filter(actor=>actor.actor.startsWith('__ucell_shared_actor_'));assert.equal(cells.length,1);
- const firstCell=samples[0].runtime.actors.find(actor=>actor.actor.startsWith('__ucell_shared_actor_'));assert.equal(cells[0].id,firstCell.id,'persistent Shared identity changed');
+ const cells=live.actors.filter(actor=>actor.actor.startsWith('__cel_shared_actor_'));assert.equal(cells.length,1);
+ const firstCell=samples[0].runtime.actors.find(actor=>actor.actor.startsWith('__cel_shared_actor_'));assert.equal(cells[0].id,firstCell.id,'persistent Shared identity changed');
  if(baseline){assert.equal(os.startedUtc,baseline.os.startedUtc,'process identity changed');assert(os.handles<=baseline.os.handles+limits.handleGrowth,'handle growth');assert(os.threads<=baseline.os.threads+limits.threadGrowth,'thread growth');memoryCheck(os.privateBytes<=baseline.os.privateBytes+limits.privateGrowthBytes,'private memory exceeded warm baseline');assert(os.privateBytes<=512*1024*1024,'diagnostic safety ceiling');assert(live.shared.roots<=baseline.runtime.shared.roots+4,'Shared root leases grew');}
  if(native){assert.equal(os.nativeModules.length,1,'old native module remained loaded');assert(live.actors.every(a=>a.version===String(version)),'Actor retained an old version');}
  console.log(JSON.stringify({directory:relative(work),backend:metadata.backend,label,seconds:Math.round(sample.seconds),rounds:sequence,version,privateMiB:+(os.privateBytes/1048576).toFixed(2),handles:os.handles,threads:os.threads,shared:live.shared,nativeModules:os.nativeModules.length,allocation,memoryViolations:memoryViolations.length}));paused=false;return sample;

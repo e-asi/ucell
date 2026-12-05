@@ -13,7 +13,7 @@
 
 CLI 预期用法（密钥材料必须在仓库之外管理）：
 
-    cargo run -p ucell -- bundle sign ./package x86_64-unknown-linux-gnu private.key release-dev 1 game.arb
-    cargo run -p ucell -- bundle verify game.arb release-dev public.key 1
+    cargo run -p cel -- bundle sign ./package x86_64-unknown-linux-gnu private.key release-dev 1 game.arb
+    cargo run -p cel -- bundle verify game.arb release-dev public.key 1
 
 在当前阶段未执行任何中间构建/测试。
