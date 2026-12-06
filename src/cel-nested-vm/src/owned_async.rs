@@ -408,7 +408,12 @@ impl HelperJit{
   let mut helper_kind=vec![HelperKind::Pure;helpers.len()];
   let mut edges:Vec<Vec<usize>>=vec![Vec::new();helpers.len()];
   for (i,func) in helpers.iter().enumerate(){
-   if func.recoverable || !func.captures.is_empty(){
+   if func.recoverable
+    || !func.captures.is_empty()
+    || celc_async_mir::owned::is_direct_local_op(&func.name)
+    || celc_parser::runtime_primitives::is_local_actor(&func.name)
+    || celc_async_mir::owned::inline_packet4_callee(&func.name).is_some()
+   {
     helper_kind[i]=HelperKind::Ineligible;
     continue;
    }
@@ -479,6 +484,7 @@ impl HelperJit{
        || name==nested::STACKTRACE
        || crate::nif::parse_nif_callee(name).is_some()
        || celc_async_mir::owned::is_direct_local_op(name)
+       || celc_parser::runtime_primitives::is_local_actor(name)
        || celc_async_mir::owned::inline_packet4_callee(name).is_some()
       {
        kind=HelperKind::Ineligible;

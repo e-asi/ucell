@@ -186,10 +186,13 @@ pub(super) fn select_increment(
 /// O(1) open-addressing hash table mapping sparse 64-bit integer keys to
 /// compact dense arm indices `0..targets.len()` (or `default_idx` on miss)
 /// for Cranelift `br_table` lowering of large dynamic `case`/multi-clause BSTs.
+pub(super) const MAX_PARAM_SLOTS: usize = 4;
+
 pub(super) struct DispatchTable {
     mask: u64,
     default_idx: u32,
     slots: Vec<(u64, u32)>,
+    params: Vec<[u64; MAX_PARAM_SLOTS]>,
 }
 
 impl DispatchTable {
@@ -204,7 +207,23 @@ impl DispatchTable {
             }
             slots[pos] = (key, idx);
         }
-        Box::new(Self { mask, default_idx, slots })
+        Box::new(Self { mask, default_idx, slots, params: Vec::new() })
+    }
+
+    pub(super) fn new_param(entries: &[(u64, [u64; MAX_PARAM_SLOTS])]) -> Box<Self> {
+        let cap = (entries.len().saturating_mul(2).max(16)).next_power_of_two();
+        let mask = (cap - 1) as u64;
+        let mut slots = vec![(0u64, u32::MAX); cap];
+        let mut params = Vec::with_capacity(entries.len());
+        for (i, &(key, vals)) in entries.iter().enumerate() {
+            let mut pos = (Self::hash(key) & mask) as usize;
+            while slots[pos].1 != u32::MAX {
+                pos = (pos + 1) & (mask as usize);
+            }
+            slots[pos] = (key, i as u32);
+            params.push(vals);
+        }
+        Box::new(Self { mask, default_idx: entries.len() as u32, slots, params })
     }
 
     #[inline(always)]
@@ -235,13 +254,233 @@ pub(super) extern "C" fn jit_dispatch_lookup(table: *const DispatchTable, key: u
     unsafe { (*table).lookup(key) }
 }
 
+pub(super) extern "C" fn jit_dispatch_lookup_params(
+    table: *const DispatchTable,
+    key: u64,
+    out: *mut u64,
+) -> u8 {
+    let tbl = unsafe { &*table };
+    let idx = tbl.lookup(key) as usize;
+    if idx >= tbl.params.len() {
+        return 0;
+    }
+    let vals = unsafe { *tbl.params.get_unchecked(idx) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(vals.as_ptr(), out, MAX_PARAM_SLOTS);
+    }
+    1
+}
+
+pub(super) struct ParamFoldPlan {
+    pub(super) template_block: MirBlock,
+    /// `(op_idx in template_block, slot_idx in 0..MAX_PARAM_SLOTS)`.
+    pub(super) const_op_slots: Vec<(usize, usize)>,
+    pub(super) param_entries: Vec<(u64, [u64; MAX_PARAM_SLOTS])>,
+}
+
 pub(super) struct IntDispatchPlan {
     /// Number of leading ops in the root block to keep before emitting the dispatch lookup.
     pub(super) keep_ops: usize,
     pub(super) scrutinee: Reg,
     pub(super) entries: Vec<(u64, MirBlock)>,
     pub(super) default_block: MirBlock,
+    pub(super) param_fold: Option<ParamFoldPlan>,
+}
 
+fn scalar_const_bits(v: &Value) -> Option<u64> {
+    match v {
+        Value::I64(n) => Some(*n as u64),
+        Value::U64(n) => Some(*n),
+        Value::Bool(b) => Some(u64::from(*b)),
+        _ => None,
+    }
+}
+
+/// Detect when all arms of an `IntDispatchPlan` are structurally identical
+/// single-block `Exit::Return` bodies differing only in `1..=MAX_PARAM_SLOTS`
+/// scalar `Op::Const` values. Folding them collapses O(N) arm blocks into 1
+/// template block + 1 O(1) hash table lookup.
+fn try_detect_param_fold(
+    func: &Function,
+    entries: &[(u64, MirBlock)],
+    predecessors: &[usize],
+    block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+    costs: &[u64],
+) -> Option<ParamFoldPlan> {
+    if entries.len() < 32 {
+        return None;
+    }
+    let tmpl_blk = entries[0].1;
+    let tmpl = &func.blocks[tmpl_blk.0];
+    let tmpl_ret = match tmpl.exit {
+        Some(Exit::Return(r)) => r,
+        _ => return None,
+    };
+    if tmpl.operations.is_empty() || tmpl.operations.len() > 32 {
+        return None;
+    }
+    if predecessors[tmpl_blk.0] != 1 || !block_phis[tmpl_blk.0].is_empty() {
+        return None;
+    }
+    let tmpl_cost = costs[tmpl_blk.0];
+
+    // Identify scalar Op::Const positions in template block.
+    let mut tmpl_const_ops: Vec<(usize, u64)> = Vec::new();
+    let mut tmpl_local: HashSet<Reg> = HashSet::with_capacity(tmpl.operations.len());
+    for (op_idx, op) in tmpl.operations.iter().enumerate() {
+        if let Op::Const { dest, value } = op {
+            if let Some(bits) = scalar_const_bits(value) {
+                tmpl_const_ops.push((op_idx, bits));
+            }
+            tmpl_local.insert(*dest);
+        } else {
+            for r in defined_register_iter(op) {
+                tmpl_local.insert(r);
+            }
+        }
+    }
+    if tmpl_const_ops.is_empty() {
+        return None;
+    }
+
+    let mut varying = vec![false; tmpl_const_ops.len()];
+    let mut all_const_vals: Vec<Vec<u64>> = Vec::with_capacity(entries.len());
+    all_const_vals.push(tmpl_const_ops.iter().map(|&(_, b)| b).collect());
+
+    let mut seen_blocks = HashSet::with_capacity(entries.len());
+    seen_blocks.insert(tmpl_blk.0);
+
+    let mut reg_map: std::collections::HashMap<Reg, Reg> = std::collections::HashMap::with_capacity(tmpl.operations.len());
+    for &(_, arm_blk) in &entries[1..] {
+        if !seen_blocks.insert(arm_blk.0) {
+            return None;
+        }
+        if predecessors[arm_blk.0] != 1 || !block_phis[arm_blk.0].is_empty() || costs[arm_blk.0] != tmpl_cost {
+            return None;
+        }
+        let arm = &func.blocks[arm_blk.0];
+        let arm_ret = match arm.exit {
+            Some(Exit::Return(r)) => r,
+            _ => return None,
+        };
+        if arm.operations.len() != tmpl.operations.len() {
+            return None;
+        }
+        reg_map.clear();
+        let same_reg = |r_arm: Reg, r_tmpl: Reg, map: &std::collections::HashMap<Reg, Reg>| -> bool {
+            if let Some(&mapped) = map.get(&r_arm) {
+                mapped == r_tmpl
+            } else {
+                !tmpl_local.contains(&r_tmpl) && r_arm == r_tmpl
+            }
+        };
+        let mut arm_consts = Vec::with_capacity(tmpl_const_ops.len());
+        let mut c_cursor = 0usize;
+        for (op_idx, (t_op, a_op)) in tmpl.operations.iter().zip(&arm.operations).enumerate() {
+            match (t_op, a_op) {
+                (Op::Const { dest: dt, value: vt }, Op::Const { dest: da, value: va }) => {
+                    if func.kinds[dt.0] != func.kinds[da.0] { return None; }
+                    if c_cursor < tmpl_const_ops.len() && tmpl_const_ops[c_cursor].0 == op_idx {
+                        let bits = scalar_const_bits(va)?;
+                        if bits != tmpl_const_ops[c_cursor].1 {
+                            varying[c_cursor] = true;
+                        }
+                        arm_consts.push(bits);
+                        c_cursor += 1;
+                    } else if vt != va {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Binary { dest: dt, op: ot, left: lt, right: rt },
+                 Op::Binary { dest: da, op: oa, left: la, right: ra }) => {
+                    if ot != oa || func.kinds[dt.0] != func.kinds[da.0]
+                        || !same_reg(*la, *lt, &reg_map) || !same_reg(*ra, *rt, &reg_map) {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Unary { dest: dt, op: ot, value: xt },
+                 Op::Unary { dest: da, op: oa, value: xa }) => {
+                    if ot != oa || func.kinds[dt.0] != func.kinds[da.0] || !same_reg(*xa, *xt, &reg_map) {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Equal { dest: dt, left: lt, right: rt },
+                 Op::Equal { dest: da, left: la, right: ra }) => {
+                    if !same_reg(*la, *lt, &reg_map) || !same_reg(*ra, *rt, &reg_map) {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Call { dest: dt, name: nt, args: at },
+                 Op::Call { dest: da, name: na, args: aa }) => {
+                    if nt != na || func.kinds[dt.0] != func.kinds[da.0]
+                        || at.len() != aa.len()
+                        || !aa.iter().zip(at).all(|(ra, rt)| same_reg(*ra, *rt, &reg_map)) {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Record { dest: dt, fields: ft }, Op::Record { dest: da, fields: fa }) => {
+                    if func.kinds[dt.0] != func.kinds[da.0]
+                        || ft.len() != fa.len()
+                        || !fa.iter().zip(ft).all(|(ra, rt)| same_reg(*ra, *rt, &reg_map)) {
+                        return None;
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                (Op::Make { dest: dt, variant: vt, payload: pt },
+                 Op::Make { dest: da, variant: va, payload: pa }) => {
+                    if vt != va || func.kinds[dt.0] != func.kinds[da.0] { return None; }
+                    match (pt, pa) {
+                        (None, None) => {}
+                        (Some(rt), Some(ra)) if same_reg(*ra, *rt, &reg_map) => {}
+                        _ => return None,
+                    }
+                    reg_map.insert(*da, *dt);
+                }
+                _ => return None,
+            }
+        }
+        if !same_reg(arm_ret, tmpl_ret, &reg_map) {
+            return None;
+        }
+        all_const_vals.push(arm_consts);
+    }
+
+    // Collect varying scalar Op::Const indices.
+    let mut const_op_slots: Vec<(usize, usize)> = Vec::new();
+    let mut varying_c_indices: Vec<usize> = Vec::new();
+    for (ci, &is_var) in varying.iter().enumerate() {
+        if is_var {
+            if const_op_slots.len() >= MAX_PARAM_SLOTS {
+                return None;
+            }
+            let slot = const_op_slots.len();
+            const_op_slots.push((tmpl_const_ops[ci].0, slot));
+            varying_c_indices.push(ci);
+        }
+    }
+    if const_op_slots.is_empty() {
+        return None;
+    }
+
+    let mut param_entries = Vec::with_capacity(entries.len());
+    for ((k, _), vals) in entries.iter().zip(all_const_vals.iter()) {
+        let mut arr = [0u64; MAX_PARAM_SLOTS];
+        for (slot, &ci) in varying_c_indices.iter().enumerate() {
+            arr[slot] = vals[ci];
+        }
+        param_entries.push((*k, arr));
+    }
+
+    Some(ParamFoldPlan {
+        template_block: tmpl_blk,
+        const_op_slots,
+        param_entries,
+    })
 }
 
 fn const_scalar_u64(op: &Op) -> Option<(Reg, u64)> {
@@ -421,12 +660,18 @@ pub(super) fn detect_int_dispatch_tables(
         for &b in &interior {
             skipped[b] = true;
         }
+        let param_fold = try_detect_param_fold(func, &entries, predecessors, block_phis, costs);
+        if param_fold.is_some() {
+            for &(_, arm_blk) in &entries[1..] {
+                skipped[arm_blk.0] = true;
+            }
+        }
         plans.insert(root_idx, IntDispatchPlan {
             keep_ops,
             scrutinee,
             entries,
             default_block: def,
-
+            param_fold,
         });
     }
 

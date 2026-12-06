@@ -1463,6 +1463,7 @@ impl CompiledProgram {
         builder.symbol("cel_jit_binary_push", binary::jit_binary_push as *const u8);
         builder.symbol("cel_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
         builder.symbol("cel_jit_dispatch_lookup", branches::jit_dispatch_lookup as *const u8);
+        builder.symbol("cel_jit_dispatch_lookup_params", branches::jit_dispatch_lookup_params as *const u8);
         builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
         builder.symbol("cel_jit_binary_eq", binary::jit_binary_eq as *const u8);
         builder.symbol("cel_jit_binary_slice", binary::jit_binary_slice as *const u8);

@@ -41,6 +41,7 @@ pub(super) struct RuntimeHelperIds {
     pub binary_push: FuncId,
     pub binary_push_pair: FuncId,
     pub dispatch_lookup: FuncId,
+    pub dispatch_lookup_params: FuncId,
     pub binary_concat: FuncId,
     pub binary_eq: FuncId,
     pub binary_slice: FuncId,
@@ -120,6 +121,7 @@ pub(super) struct RuntimeHelperRefs {
     pub binary_push: FuncRef,
     pub binary_push_pair: FuncRef,
     pub dispatch_lookup: FuncRef,
+    pub dispatch_lookup_params: FuncRef,
     pub binary_concat: FuncRef,
     pub binary_eq: FuncRef,
     pub binary_slice: FuncRef,
@@ -227,6 +229,8 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64])?,
             dispatch_lookup: decl(module, "cel_jit_dispatch_lookup",
                 &[ptr_ty, types::I64], &[types::I32])?,
+            dispatch_lookup_params: decl(module, "cel_jit_dispatch_lookup_params",
+                &[ptr_ty, types::I64, ptr_ty], &[types::I8])?,
             binary_concat: decl(
                 module,
                 "cel_jit_binary_concat",
@@ -508,6 +512,7 @@ impl RuntimeHelperIds {
             binary_push: module.declare_func_in_func(self.binary_push, func),
             binary_push_pair: module.declare_func_in_func(self.binary_push_pair, func),
             dispatch_lookup: module.declare_func_in_func(self.dispatch_lookup, func),
+            dispatch_lookup_params: module.declare_func_in_func(self.dispatch_lookup_params, func),
             binary_concat: module.declare_func_in_func(self.binary_concat, func),
             binary_eq: module.declare_func_in_func(self.binary_eq, func),
             binary_slice: module.declare_func_in_func(self.binary_slice, func),
@@ -2561,6 +2566,21 @@ pub(super) fn compile_function(
     let (dispatch_plans, dispatch_skipped) = super::branches::detect_int_dispatch_tables(
         func, &predecessors, &block_phis, &copies, &schedule.costs,
     );
+    let mut dispatch_param_slots: HashMap<usize, cranelift_codegen::ir::StackSlot> = HashMap::new();
+    let mut param_fold_const_slots: HashMap<(usize, usize), (cranelift_codegen::ir::StackSlot, usize)> = HashMap::new();
+    for (&root_idx, plan) in &dispatch_plans {
+        if let Some(pf) = &plan.param_fold {
+            let ss = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                (super::branches::MAX_PARAM_SLOTS * 8) as u32,
+                3,
+            ));
+            dispatch_param_slots.insert(root_idx, ss);
+            for &(op_idx, slot_idx) in &pf.const_op_slots {
+                param_fold_const_slots.insert((pf.template_block.0, op_idx), (ss, slot_idx));
+            }
+        }
+    }
     let mut mir_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
     for (b_idx, phis) in block_phis.iter().enumerate() {
         if dispatch_skipped[b_idx] {
@@ -2761,6 +2781,18 @@ pub(super) fn compile_function(
             if let (Some((vector, length)), Op::Len { dest, source }) = (appended_len.take(), op) {
                 if *source == vector {
                     regs[dest.0] = vec![length];
+                    continue;
+                }
+            }
+            if let Some(&(ss, slot_idx)) = param_fold_const_slots.get(&(b_idx, op_idx)) {
+                if let Op::Const { dest, .. } = op {
+                    let raw = builder.ins().stack_load(types::I64, ss, (slot_idx * 8) as i32);
+                    let val = match func.kinds[dest.0] {
+                        ValueShape::Bool => builder.ins().ireduce(types::I8, raw),
+                        _ => raw,
+                    };
+                    regs[dest.0] = vec![val];
+                    const_ints[dest.0] = None;
                     continue;
                 }
             }
@@ -4193,6 +4225,28 @@ pub(super) fn compile_function(
             }
             Some(Exit::Branch { .. }) if dispatch_plan.is_some() => {
                 let plan = dispatch_plan.unwrap();
+                if let Some(pf) = &plan.param_fold {
+                    let table = super::branches::DispatchTable::new_param(&pf.param_entries);
+                    let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
+                    dispatch_tables.push(table);
+                    let ptr_ty = module.target_config().pointer_type();
+                    let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
+                    let ss = dispatch_param_slots[&b_idx];
+                    let out_ptr = builder.ins().stack_addr(ptr_ty, ss, 0);
+                    let call = builder.ins().call(
+                        helpers.dispatch_lookup_params,
+                        &[tbl_ptr, regs[plan.scrutinee.0][0], out_ptr],
+                    );
+                    let hit = builder.inst_results(call)[0];
+                    builder.ins().brif(
+                        hit,
+                        mir_blocks[pf.template_block.0],
+                        &[],
+                        mir_blocks[plan.default_block.0],
+                        &[],
+                    );
+                    continue;
+                }
                 let mut key_to_idx: Vec<(u64, u32)> = Vec::with_capacity(plan.entries.len());
                 let mut target_calls: Vec<BlockCall> = Vec::with_capacity(plan.entries.len());
                 for (i, &(k, tgt)) in plan.entries.iter().enumerate() {
