@@ -1041,7 +1041,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
             Op::WithIndex { source, index, .. } => {
                 if !matches!(
                     func.kinds[source.0],
-                    ValueShape::Vector(_) | ValueShape::Array(_, _)
+                    ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
                 ) || !matches!(func.kinds[index.0], ValueShape::I64 | ValueShape::U64)
                 {
                     return None;
@@ -1302,7 +1302,8 @@ fn supports_equal_no_float(shape: &ValueShape) -> bool {
         | ValueShape::Wide(_)
         | ValueShape::Bool
         | ValueShape::Char
-        | ValueShape::Atom => true,
+        | ValueShape::Atom
+        | ValueShape::Float(_) => true,
         ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_no_float(f)),
         ValueShape::Option(inner) => supports_equal_no_float(inner),
         ValueShape::Result(ok, err) => {

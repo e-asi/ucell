@@ -52,9 +52,29 @@ impl Program {
         parameters: &[Value],
         options: Options,
     ) -> Outcome {
+        self.run_resumable_inner(entry, parameters, options, false)
+    }
+
+    pub(super) fn run_resumable_with_native(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: Options,
+    ) -> Outcome {
+        self.run_resumable_inner(entry, parameters, options, true)
+    }
+
+    fn run_resumable_inner(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: Options,
+        allow_native_callees: bool,
+    ) -> Outcome {
         let mut runner = Runner {
             program: self,
             session: None,
+            allow_native_callees,
             remaining: options.fuel,
             options,
             frames: Vec::new(),
@@ -256,6 +276,133 @@ impl CompiledHost<'_, '_> {
             state: Vec::new(),
         }))
     }
+
+    fn try_call_native(
+        &mut self,
+        index: usize,
+        args: &[Reg],
+        dest: Option<Reg>,
+    ) -> Result<Option<u32>, Fault> {
+        let callee_name = self.runner.program.functions[index].function.name.as_str();
+        let Ok(compiled) = self.runner.program.cranelift_program(callee_name) else {
+            return Ok(None);
+        };
+        self.runner.control().map_err(as_fault)?;
+        self.runner.settle_fuel().map_err(as_fault)?;
+        let base_depth = self.runner.frames.len();
+        if base_depth >= self.runner.options.max_depth {
+            return Err(as_fault(Error::DepthExceeded));
+        }
+        let avail_depth = self.runner.options.max_depth - base_depth;
+        let base_mem = add(
+            add(self.runner.live_bytes, self.runner.retained_bytes).map_err(as_fault)?,
+            self.runner.output.len(),
+        )
+        .map_err(as_fault)?;
+        let Some(avail_mem) = self.runner.options.max_memory_bytes.checked_sub(base_mem) else {
+            return Err(as_fault(Error::MemoryExceeded));
+        };
+        let Some(avail_output) = self
+            .runner
+            .options
+            .max_output_bytes
+            .checked_sub(self.runner.output.len())
+        else {
+            return Err(as_fault(Error::OutputExceeded));
+        };
+        let caller = self.runner.frames.last().unwrap();
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for &arg in args {
+            arg_vals.push(caller.read_value(arg).map_err(as_fault)?);
+        }
+        let callee_options = Options {
+            fuel: self.runner.remaining,
+            max_depth: avail_depth,
+            max_memory_bytes: avail_mem,
+            max_output_bytes: avail_output,
+            cancel: self.runner.options.cancel.clone(),
+            deadline: self.runner.options.deadline,
+        };
+        let mut stackless = false;
+        let Some(outcome) = compiled.run_with_host(
+            callee_name,
+            &arg_vals,
+            &callee_options,
+            None,
+            true,
+            || {
+                stackless = true;
+                Outcome {
+                    reply: None,
+                    output: Vec::new(),
+                    stats: Stats::default(),
+                    error: None,
+                }
+            },
+        ) else {
+            return Ok(None);
+        };
+        if stackless {
+            return Ok(None);
+        }
+        if !outcome.output.is_empty() {
+            let needed = add(self.runner.output.len(), outcome.output.len()).map_err(as_fault)?;
+            if needed > self.runner.options.max_output_bytes {
+                return Err(as_fault(Error::OutputExceeded));
+            }
+            self.runner.memory(outcome.output.len()).map_err(as_fault)?;
+            self.runner
+                .output
+                .try_reserve_exact(outcome.output.len())
+                .map_err(|_| as_fault(Error::MemoryExceeded))?;
+            self.runner.output.extend_from_slice(&outcome.output);
+        }
+        let used = outcome.stats.fuel_used.min(self.runner.remaining);
+        self.runner.remaining -= used;
+        self.runner.stats.fuel_used = self.runner.stats.fuel_used.saturating_add(used);
+        self.runner.stats.steps = self
+            .runner
+            .stats
+            .steps
+            .saturating_add(outcome.stats.steps.max(1));
+        self.runner.stats.max_depth = self
+            .runner
+            .stats
+            .max_depth
+            .max(base_depth.saturating_add(outcome.stats.max_depth));
+        self.runner.stats.peak_memory_bytes = self
+            .runner
+            .stats
+            .peak_memory_bytes
+            .max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+        if self.runner.stats.jit_frames == "resumable" {
+            self.runner.stats.jit_frames = "mixed";
+        }
+        if let Some(error) = outcome.error {
+            return Err(as_fault(error));
+        }
+        match (dest, outcome.reply) {
+            (Some(reg), Some(val)) => {
+                self.runner
+                    .frames
+                    .last_mut()
+                    .unwrap()
+                    .machine
+                    .write(reg, val)?;
+            }
+            (None, None) => {}
+            _ => return Err(Fault::InvalidPlan("JIT callee return mismatch".into())),
+        }
+        self.runner
+            .frames
+            .last_mut()
+            .unwrap()
+            .machine
+            .cursor
+            .next_op += 1;
+        self.runner.refresh(dest).map_err(as_fault)?;
+        Ok(Some(0))
+    }
 }
 
 fn as_fault(error: Error) -> Fault {
@@ -295,6 +442,13 @@ impl Host for CompiledHost<'_, '_> {
         let cursor = frame.machine.cursor;
         let target =
             frame.prepared.calls[cursor.block][cursor.next_op].expect("verified call target");
+        if self.runner.allow_native_callees {
+            if let CallTarget::Function(index) = target {
+                if let Some(result) = self.try_call_native(index, args, dest)? {
+                    return Ok(Some(result));
+                }
+            }
+        }
         self.runner.call(target, args, dest).map_err(as_fault)?;
         Ok(None)
     }
@@ -484,5 +638,120 @@ mod tests {
         };
         let expected = delta("sum", false);
         for heap in [true, false] { assert_eq!(delta("mixed", heap), expected); }
+    }
+
+    #[test]
+    fn slice_with_index_runs_on_native_stack_and_matches_resumable() {
+        let source = r#"
+            main() -> i64 {
+                xs = [1, 2, 3, 4];
+                view = xs[1..3];
+                alias = view;
+                view[0] = 11;
+                return view[0] + alias[0] + xs[1];
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let native = program.run("main", &[], Options::default());
+        let heap = program.run_resumable("main", &[], Options::default());
+        assert_eq!(native.error, None);
+        assert_eq!(native.stats.jit_frames, "native-stack");
+        assert_eq!(native.reply, Some(Value::I64(11 + 2 + 2)));
+        assert_eq!((native.reply, native.error), (heap.reply, heap.error));
+    }
+
+    #[test]
+    fn session_program_dispatches_eligible_helper_to_native_stack() {
+        let source = r#"
+            fn sum(n: u64) -> u64 {
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+                return acc;
+            }
+            fn main() -> u64 {
+                x: u64 = sum(200);
+                return x;
+            }
+        "#;
+        let funcs = nested::lower(&celc_parser::parse(source).unwrap()).unwrap();
+        let main_fn = funcs.iter().find(|f| f.name == "main").unwrap();
+        let ret_reg = main_fn
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| match blk.exit {
+                Some(Exit::Return(reg)) => Some((b, reg)),
+                _ => None,
+            })
+            .unwrap();
+        let plan = nested::session::Plan {
+            functions: funcs,
+            entry: "main".into(),
+            bindings: vec![ValueShape::U64],
+            returns: vec![nested::session::ReturnSite {
+                block: nested::Block(ret_reg.0),
+                values: vec![ret_reg.1],
+            }],
+        };
+        let session = SessionProgram::new(plan).unwrap();
+        let out = session.run(&[], Options::default());
+        assert_eq!(out.outcome.error, None);
+        assert_eq!(out.outcome.reply, Some(Value::U64(19900)));
+        assert_eq!(out.bindings, vec![Value::U64(19900)]);
+        assert_eq!(out.outcome.stats.jit_frames, "mixed");
+    }
+
+    #[test]
+    fn resumable_caller_dispatches_eligible_callee_to_native_stack() {
+        let source = r#"
+            fn work(n: u64) -> u64 {
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+                print_u64(acc);
+                return acc;
+            }
+            fn recurse(n: u64) -> u64 {
+                if n == 0 -> begin return 0; end end
+                return 1 + recurse(n - 1);
+            }
+            fn entry(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                return work(n) + len(trace) - len(trace);
+            }
+            fn entry_depth(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                return recurse(n) + len(trace) - len(trace);
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let mixed = program.run("entry", &[Value::U64(100)], Options::default());
+        let heap = program.run_resumable("entry", &[Value::U64(100)], Options::default());
+        assert_eq!(mixed.error, None);
+        assert_eq!(mixed.stats.jit_frames, "mixed");
+        assert_eq!(heap.stats.jit_frames, "resumable");
+        assert_eq!(mixed.reply, Some(Value::U64(4950)));
+        assert_eq!((mixed.reply, &mixed.output), (heap.reply, &heap.output));
+
+        // Depth limit propagation from resumable caller into native-stack callee.
+        let tight_depth = Options { max_depth: 5, ..Options::default() };
+        let d_mixed = program.run("entry_depth", &[Value::U64(10)], tight_depth.clone());
+        let d_heap = program.run_resumable("entry_depth", &[Value::U64(10)], tight_depth);
+        assert_eq!(d_mixed.error, Some(Error::DepthExceeded));
+        assert_eq!(d_mixed.error, d_heap.error);
+
+        // Fuel limit propagation from resumable caller into native-stack callee.
+        let tight_fuel = Options { fuel: 50, ..Options::default() };
+        let f_mixed = program.run("entry", &[Value::U64(1000)], tight_fuel.clone());
+        let f_heap = program.run_resumable("entry", &[Value::U64(1000)], tight_fuel);
+        assert_eq!(f_mixed.error, Some(Error::FuelExceeded));
+        assert_eq!(f_mixed.error, f_heap.error);
     }
 }

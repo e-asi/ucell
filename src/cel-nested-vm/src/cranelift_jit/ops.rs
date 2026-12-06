@@ -1273,7 +1273,19 @@ fn lower_equal(
         _ => {
             let mut acc = builder.ins().iconst(types::I8, 1);
             for (&a, &b) in lhs.iter().zip(rhs.iter()) {
-                let eq = builder.ins().icmp(IntCC::Equal, a, b);
+                let eq = match builder.func.dfg.value_type(a) {
+                    types::F32 => {
+                        let ab = builder.ins().bitcast(types::I32, MemFlags::new(), a);
+                        let bb = builder.ins().bitcast(types::I32, MemFlags::new(), b);
+                        builder.ins().icmp(IntCC::Equal, ab, bb)
+                    }
+                    types::F64 => {
+                        let ab = builder.ins().bitcast(types::I64, MemFlags::new(), a);
+                        let bb = builder.ins().bitcast(types::I64, MemFlags::new(), b);
+                        builder.ins().icmp(IntCC::Equal, ab, bb)
+                    }
+                    _ => builder.ins().icmp(IntCC::Equal, a, b),
+                };
                 acc = builder.ins().band(acc, eq);
             }
             acc

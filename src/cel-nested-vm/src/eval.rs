@@ -186,7 +186,7 @@ impl SessionProgram{
   let memory_limit=options.max_memory_bytes;
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
-  let mut runner=Runner{program:&self.program,session:Some(self),remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
@@ -405,7 +405,7 @@ impl Program{
   if engine==Engine::CraneliftJit{
    return self.jit_entry(entry).and_then(|compiled|match compiled{
     Some(image)=>image.run(entry,parameters,&options,||self.run_resumable(entry,parameters,options.clone())).ok_or_else(||Error::InvalidPlan(format!("missing prepared JIT entry {entry}"))),
-    None=>Ok(self.run_resumable(entry,parameters,options)),
+    None=>Ok(self.run_resumable_with_native(entry,parameters,options)),
    }).unwrap_or_else(|error|Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:Some(error)});
   }
   if engine==Engine::Tiered{
@@ -436,7 +436,7 @@ impl Program{
     return out;
    }
   }
-  let mut runner=Runner{program:self,session:None,remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:self,session:None,allow_native_callees:false,remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
   let result=match runner.execute(entry,parameters){
    Ok(reply)=>runner.settle_fuel().map(|()|reply),
@@ -838,7 +838,7 @@ const FUEL_GRANULE:u64=256;
 const CONTROL_INTERVAL:u32=1024;
 struct Runner<'a>{
  program:&'a Program,options:Options,remaining:u64,pending:u64,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
- session:Option<&'a SessionProgram>,retained:Vec<Value>,retained_bytes:usize,
+ session:Option<&'a SessionProgram>,allow_native_callees:bool,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
 }
 impl<'a> Runner<'a>{
@@ -1710,7 +1710,7 @@ mod vector_tests{
   frame.machine.cursor.entered=true;
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
-  let mut runner=Runner{program:&program,session:None,remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:&program,session:None,allow_native_callees:false,remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
   runner.push(frame).unwrap();
   runner.control().unwrap();
