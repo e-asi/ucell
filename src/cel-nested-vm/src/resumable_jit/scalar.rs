@@ -375,7 +375,7 @@ pub(crate) struct FrameMachine {
     machine: Machine,
     validated: Option<Validated>,
 }
-struct Validated {
+pub(crate) struct Validated {
     layout: Arc<[Register]>,
     present: ValidSlots,
     literals_match: bool,
@@ -2291,7 +2291,18 @@ impl Kernel {
             .is_some_and(|budget| !budget.is_control() && budget.failure().is_none() && budget.fuel_available() >= *remaining);
         let before = *remaining;
         let result = loop {
-            match self.run_window(frame, options, send_host, local_shared_fuel, ancestor, parent_depth, q, remaining, stats) {
+            match self.run_window(
+                &mut frame.machine,
+                &mut frame.validated,
+                options,
+                send_host,
+                local_shared_fuel,
+                ancestor,
+                parent_depth,
+                q,
+                remaining,
+                stats,
+            ) {
                 Ok(true) => continue,
                 result => break result.map(|_| ()),
             }
@@ -2302,9 +2313,45 @@ impl Kernel {
         result
     }
 
+    /// Execute a synchronous resumable frame through the compiled scalar loop
+    /// kernel in bounded reduction chunks so `low_fuel` stays false on hot loops.
+    pub(crate) fn run_sync(
+        &self,
+        machine: &mut Machine,
+        validated: &mut Option<Validated>,
+        options: &Options,
+        ancestor: usize,
+        parent_depth: usize,
+        remaining: &mut u64,
+        stats: &mut Stats,
+    ) -> Result<(), Error> {
+        const SYNC_CHUNK: u32 = 65_536;
+        loop {
+            let mut q = SYNC_CHUNK;
+            let before_remaining = *remaining;
+            match self.run_window(
+                machine,
+                validated,
+                options,
+                None,
+                false,
+                ancestor,
+                parent_depth,
+                &mut q,
+                remaining,
+                stats,
+            )? {
+                true => continue,
+                false if q == 0 && *remaining > 0 && *remaining < before_remaining => continue,
+                false => return Ok(()),
+            }
+        }
+    }
+
     fn run_window(
         &self,
-        frame: &mut FrameMachine,
+        m: &mut Machine,
+        validated: &mut Option<Validated>,
         options: &Options,
         send_host: Option<&dyn crate::owned_async::DirectSendHost>,
         local_shared_fuel: bool,
@@ -2314,7 +2361,6 @@ impl Kernel {
         remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<bool, Error> {
-        let m = &mut frame.machine;
         let Some(start) = &self.blocks[m.cursor.block] else { return Ok(false) };
         if !start.accepts_cursor(m.cursor, *q) || (m.cursor.entered && start.managed_sites.binary_search(&m.cursor.next_op).is_ok()) {
             return Ok(false);
@@ -2335,9 +2381,9 @@ impl Kernel {
             options.cancel.is_some() || options.deadline.is_some() || (options.shared.is_some() && !local_shared_fuel);
         let max_cost = self.max_reduction.unwrap_or(1);
         let low_fuel = *remaining < u64::from(*q).saturating_add(max_cost);
-        if frame.validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
+        if validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
             let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(false) };
-            frame.validated = Some(Validated {
+            *validated = Some(Validated {
                 layout: self.registers.clone(),
                 present,
                 literals_match,
@@ -2357,7 +2403,7 @@ impl Kernel {
                 views_checked: 0, views_present: 0, sequence_proofs: Vec::new(),
             });
         }
-        let checked = frame.validated.as_ref().unwrap();
+        let checked = validated.as_ref().unwrap();
         let present = checked.present.as_slice();
         let view_cache = cache.as_mut().unwrap();
         #[cfg(test)] test_counters::MAX_VIEWS.set(test_counters::MAX_VIEWS.get().max(self.views.len()));

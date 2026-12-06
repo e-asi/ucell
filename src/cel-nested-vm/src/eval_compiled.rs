@@ -151,8 +151,89 @@ impl Runner<'_> {
                         frame.prepared.function.name
                     ))
                 })?;
+            let use_scalar =
+                host.runner.session.is_none() || host.runner.frames.len() > 1;
+            let has_scalar = use_scalar && body.scalar.is_some();
+            if use_scalar {
+                if let Some(kernel) = body.scalar.as_ref() {
+                    host.runner.settle_fuel()?;
+                    let parent_depth = host.runner.frames.len().saturating_sub(1);
+                    let ancestor = host
+                        .runner
+                        .live_bytes
+                        .saturating_sub(host.runner.frames.last().unwrap().bytes);
+                    let scalar_options = crate::owned_async::Options {
+                        fuel: host.runner.options.fuel,
+                        deadline: host.runner.options.deadline,
+                        cancel: host.runner.options.cancel.clone(),
+                        max_depth: host.runner.options.max_depth,
+                        max_memory_bytes: host.runner.options.max_memory_bytes,
+                        max_output_bytes: host.runner.options.max_output_bytes,
+                        shared: None,
+                        shared_output: None,
+                    };
+                    let mut scalar_stats = Stats::default();
+                    let before_cursor;
+                    let run_result = {
+                        let frame = host.runner.frames.last_mut().unwrap();
+                        before_cursor = frame.machine.cursor;
+                        frame
+                            .machine
+                            .sync_scalar_budget(frame.slots.iter().map(|slot| slot.bytes));
+                        kernel.run_sync(
+                            &mut frame.machine,
+                            &mut frame.scalar_validated,
+                            &scalar_options,
+                            ancestor,
+                            parent_depth,
+                            &mut host.runner.remaining,
+                            &mut scalar_stats,
+                        )
+                    };
+                    host.runner.stats.fuel_used = host
+                        .runner
+                        .stats
+                        .fuel_used
+                        .saturating_add(scalar_stats.fuel_used);
+                    host.runner.stats.steps = host
+                        .runner
+                        .stats
+                        .steps
+                        .saturating_add(scalar_stats.steps);
+                    host.runner.stats.peak_memory_bytes = host
+                        .runner
+                        .stats
+                        .peak_memory_bytes
+                        .max(scalar_stats.peak_memory_bytes);
+                    host.runner.stats.max_depth = host
+                        .runner
+                        .stats
+                        .max_depth
+                        .max(scalar_stats.max_depth);
+                    let progressed = {
+                        let frame = host.runner.frames.last().unwrap();
+                        frame.machine.cursor != before_cursor
+                            || scalar_stats.fuel_used != 0
+                            || scalar_stats.steps != 0
+                    };
+                    if progressed {
+                        sync_frame_after_scalar(host.runner, ancestor)?;
+                    }
+                    if let Err(err) = run_result {
+                        return Err(map_scalar_error(err));
+                    }
+                }
+            }
+            if let Some(frame) = host.runner.frames.last_mut() {
+                frame.scalar_validated = None;
+            }
             let mut budget = u32::MAX;
-            match body.run(&mut host, &mut budget)? {
+            let stop = if has_scalar {
+                body.run_scalar_fallback(&mut host, &mut budget)?
+            } else {
+                body.run(&mut host, &mut budget)?
+            };
+            match stop {
                 Stop::Switched | Stop::Yielded => continue,
                 Stop::Await => return Err(Error::Runtime(Fault::InvalidPlan("inline await outside async frame".into()))),
                 Stop::Complete(result) => {
@@ -417,6 +498,61 @@ impl CompiledHost<'_, '_> {
             .next_op += 1;
         self.runner.refresh(dest).map_err(as_fault)?;
         Ok(Some(0))
+    }
+}
+
+fn sync_frame_after_scalar(runner: &mut Runner<'_>, ancestor: usize) -> Result<(), Error> {
+    let frame = runner.frames.last_mut().unwrap();
+    let base = Frame::storage(&frame.prepared.function)?;
+    let mut bytes = base;
+    let costs_len = frame
+        .machine
+        .scalar_budget_costs()
+        .map_or(0, <[usize]>::len);
+    for idx in 0..frame.slots.len() {
+        let new_cost = if idx < costs_len {
+            frame.machine.scalar_budget_costs().unwrap()[idx]
+        } else {
+            0
+        };
+        if frame.machine.registers[idx].is_none() {
+            frame.slots[idx] = RegisterSlot::default();
+            continue;
+        }
+        let shape = &frame.prepared.function.kinds[idx];
+        let old = frame.slots[idx];
+        if new_cost != 0 && old.bytes == new_cost && matches!(shape, ValueShape::Bool | ValueShape::Char | ValueShape::U64 | ValueShape::I64) {
+            bytes = add(bytes, old.bytes.saturating_sub(size_of::<Value>()))?;
+            continue;
+        }
+        let metric = typed_metric(
+            frame.machine.registers[idx].as_ref().unwrap(),
+            shape,
+        )?;
+        frame.slots[idx] = RegisterSlot {
+            bytes: metric.bytes,
+            word: metric.work,
+        };
+        bytes = add(bytes, metric.bytes.saturating_sub(size_of::<Value>()))?;
+    }
+    frame.bytes = bytes;
+    runner.live_bytes = add(ancestor, bytes)?;
+    runner.stats.peak_memory_bytes = runner.stats.peak_memory_bytes.max(runner.live_bytes);
+    Ok(())
+}
+
+fn map_scalar_error(error: crate::owned_async::Error) -> Error {
+    match error {
+        crate::owned_async::Error::Plan(msg) => Error::InvalidPlan(msg),
+        crate::owned_async::Error::Machine(fault) => Error::from(fault),
+        crate::owned_async::Error::Cancelled => Error::Cancelled,
+        crate::owned_async::Error::DeadlineExceeded => Error::DeadlineExceeded,
+        crate::owned_async::Error::FuelExceeded => Error::FuelExceeded,
+        crate::owned_async::Error::DepthExceeded => Error::DepthExceeded,
+        crate::owned_async::Error::MemoryExceeded => Error::MemoryExceeded,
+        crate::owned_async::Error::OutputExceeded => Error::OutputExceeded,
+        crate::owned_async::Error::ReplyType(msg) => Error::InvalidValue(msg),
+        other => Error::InvalidPlan(format!("unexpected scalar kernel error: {other:?}")),
     }
 }
 
@@ -855,5 +991,76 @@ mod tests {
         assert_eq!(out.reply, Some(Value::U64(9902)));
         assert!(out.stats.max_depth >= 3);
         assert_eq!((out.reply, &out.output), (oracle.reply, &oracle.output));
+    }
+
+    #[test]
+    fn sync_resumable_uses_scalar_kernel_for_hot_loop_and_matches_mir() {
+        let source = r#"
+            fn resumable_hot(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                data: [u64; 4] = [3, 5, 7, 11];
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    acc = acc + data[i % 4] + i;
+                    i = i + 1;
+                }
+                return acc + len(trace) - len(trace);
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let out = program.run("resumable_hot", &[Value::U64(10_000)], Options::default());
+        assert_eq!(out.error, None);
+        assert_eq!(out.stats.jit_frames, "resumable");
+        // Confirm the resumable body actually built and armed its scalar loop kernel.
+        let body = program.functions
+            .iter()
+            .find(|f| f.function.name == "resumable_hot")
+            .unwrap()
+            .compiled
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .expect("compiled resumable body");
+        assert!(body.has_scalar_kernel(), "sync resumable body must build scalar kernel");
+
+        // Compare against pure MIR / bytecode oracle via run_with_engine or analytical value:
+        // sum_{i=0..9999} i = 49_995_000; 2500 * (3+5+7+11) = 65_000 => 50_060_000.
+        assert_eq!(out.reply, Some(Value::U64(50_060_000)));
+        assert!(out.stats.fuel_used > 0);
+        assert!(out.stats.steps > 0);
+
+        // Tight fuel budget must stop cleanly with FuelExceeded.
+        let tight = Options { fuel: 500, ..Options::default() };
+        let fuel_out = program.run_resumable("resumable_hot", &[Value::U64(10_000)], tight);
+        assert_eq!(fuel_out.error, Some(Error::FuelExceeded));
+        assert!(fuel_out.stats.fuel_used <= 500);
+
+        // Cancellation flag must stop cleanly with Cancelled.
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel_opts = Options { cancel: Some(flag), ..Options::default() };
+        let cancel_out = program.run_resumable("resumable_hot", &[Value::U64(10_000)], cancel_opts);
+        assert_eq!(cancel_out.error, Some(Error::Cancelled));
+    }
+
+    #[test]
+    fn sync_resumable_scalar_kernel_preserves_arithmetic_faults() {
+        let source = r#"
+            fn resumable_fault(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    d: u64 = n - 1 - i;
+                    acc = acc + (100 / d);
+                    i = i + 1;
+                }
+                return acc + len(trace) - len(trace);
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let out = program.run("resumable_fault", &[Value::U64(20)], Options::default());
+        assert_eq!(out.error, Some(Error::Runtime(Fault::Arithmetic)));
+        let oracle = program.run_resumable("resumable_fault", &[Value::U64(20)], Options::default());
+        assert_eq!(out.error, oracle.error);
     }
 }

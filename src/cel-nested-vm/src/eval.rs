@@ -638,7 +638,7 @@ pub(super) fn entry_copy_cost(value:&Value,shape:&ValueShape)->Result<(usize,u64
  let input=typed_metric(value,shape)?;
  Ok((input.bytes,input.work.checked_mul(4).ok_or(Error::FuelExceeded)?))
 }
-struct Frame<'a>{machine:Machine,prepared:&'a PreparedFunction,slots:Vec<RegisterSlot>,bytes:usize,return_to:Option<Reg>,inline_scalars:bool}
+struct Frame<'a>{machine:Machine,prepared:&'a PreparedFunction,slots:Vec<RegisterSlot>,bytes:usize,return_to:Option<Reg>,inline_scalars:bool,scalar_validated:Option<crate::resumable_jit::ScalarValidated>}
 #[derive(Default)]
 struct FrameBuffers{
  registers:Vec<Option<Value>>,
@@ -672,7 +672,7 @@ impl<'a> Frame<'a>{
   Ok(Self{machine:Machine{code:pin,function:Arc::clone(function),registers:buffers.registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None,jit:None,active_body:None,
    vectors:if inline_scalars{None}else{prepared.vectors.clone()}},
-   prepared,slots:buffers.slots,bytes,return_to,inline_scalars})
+   prepared,slots:buffers.slots,bytes,return_to,inline_scalars,scalar_validated:None})
  }
  fn store_parameter(&mut self,reg:Reg,shape:&ValueShape,value:Value)->Result<(),Error>{
   shape.validate_value(&value).map_err(|e|Error::InvalidValue(e.0))?;

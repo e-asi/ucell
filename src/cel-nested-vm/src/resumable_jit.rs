@@ -3,7 +3,7 @@
 mod scalar;
 mod budget;
 pub(crate) use budget::PlannedBudget;
-pub(crate) use scalar::{FrameMachine,ViewCache};
+pub(crate) use scalar::{FrameMachine, Validated as ScalarValidated, ViewCache};
 #[cfg(test)]
 pub(crate) use scalar::{explain_scalar_skip, test_counters as scalar_test_counters};
 use super::{Completed, Fault, Machine};
@@ -656,13 +656,9 @@ impl Body {
             }
         }
         let sites = sites.into_boxed_slice();
-        let scalar_plan = if actor {
-            reductions
-                .as_deref()
-                .and_then(|costs| scalar::Plan::prepare(function, costs, helpers, plan))
-        } else {
-            None
-        };
+        let scalar_plan = reductions
+            .as_deref()
+            .and_then(|costs| scalar::Plan::prepare(function, costs, helpers, plan));
         // Share one JITModule (and one executable page finalization) between the
         // generic resumable body and the optimized scalar loop kernel.
         let builder = JITBuilder::with_isa(

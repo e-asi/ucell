@@ -140,6 +140,36 @@ pub struct Machine{
  pub(crate) vectors:Option<Arc<celc_mir::vector_liveness::VectorPlan>>,
 }
 struct RegisterBudget{costs:Vec<usize>,live:usize,views:Option<resumable_jit::ViewCache>}
+impl Machine {
+ pub(crate) fn sync_scalar_budget(&mut self, costs: impl ExactSizeIterator<Item = usize>) {
+  let len = costs.len();
+  match &mut self.memory {
+   Some(budget) if budget.costs.len() == len => {
+    let mut live = 0usize;
+    for (dst, c) in budget.costs.iter_mut().zip(costs) {
+     *dst = c;
+     live = live.saturating_add(c);
+    }
+    budget.live = live;
+    budget.views = None;
+   }
+   slot => {
+    let mut vec = Vec::with_capacity(len);
+    let mut live = 0usize;
+    for c in costs {
+     vec.push(c);
+     live = live.saturating_add(c);
+    }
+    *slot = Some(RegisterBudget { costs: vec, live, views: None });
+   }
+  }
+ }
+
+ pub(crate) fn scalar_budget_costs(&self) -> Option<&[usize]> {
+  self.memory.as_ref().map(|b| b.costs.as_slice())
+ }
+}
+
 impl RegisterBudget{
  #[inline]
  fn replace_cost(&mut self,r:Reg,cost:usize,caller_bytes:usize)->Result<(),Fault>{
