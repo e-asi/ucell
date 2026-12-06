@@ -7,12 +7,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use celc_project::bundle::{compile_with_options, pack_project_checked, CompileOptions};
+use celc_project::bundle::{check_project_incremental, compile_with_options, pack_project_checked, CompileOptions};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::fetch_deps;
 
 pub fn recognizes(command: &str) -> bool {
-    matches!(command, "new" | "get-deps" | "compile" | "pack" | "escriptize" | "build")
+    matches!(command, "new" | "get-deps" | "compile" | "check" | "pack" | "escriptize" | "build")
 }
 
 pub fn run(command: &str, args: &[String]) -> i32 {
@@ -21,6 +21,7 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         "new" => run_new(args, json),
         "get-deps" => run_get_deps(args, json),
         "compile" => run_compile(args, json),
+        "check" => run_check(args, json),
         "pack" => run_pack(args, false, json),
         "escriptize" => run_pack(args, true, json),
         "build" => run_build(args, json),
@@ -238,6 +239,140 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         );
     }
     0
+}
+
+
+fn run_check(args: &[String], json: bool) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "cel check [DIR|FILE] [--force] [--json]\n\
+             Incrementally typecheck all modules in a project or a single .cer file."
+        );
+        return 0;
+    }
+    let mut target: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return fail(&format!("unknown check option: {other}"), json);
+            }
+            other => {
+                if target.is_some() {
+                    return fail(&format!("unexpected argument: {other}"), json);
+                }
+                target = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let path = target.unwrap_or_else(|| PathBuf::from("."));
+    if path.is_file() {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => return fail(&format!("cannot read {}: {e}", path.display()), json),
+        };
+        let rt = crate::Runtime {
+            check_only: true,
+            ..Default::default()
+        };
+        let res = crate::evaluate_source(
+            &source,
+            celc_parser::source_file_name(&path),
+            crate::Mode::Program,
+            crate::Options::default(),
+            rt,
+        );
+        match res {
+            Ok(_) => {
+                if json {
+                    println!(
+                        "{}", r#"{"ok":true,"command":"check","total":1,"checked":1,"cached":0,"diagnostics":[]}"#
+                    );
+                } else {
+                    println!("checked `{}` (ok)", path.display());
+                }
+                return 0;
+            }
+            Err(diags) => {
+                if json {
+                    let items: Vec<serde_json::Value> = diags
+                        .iter()
+                        .map(|d| {
+                            serde_json::json!({
+                                "stage": d.stage,
+                                "code": d.code,
+                                "message": d.message,
+                                "path": path.display().to_string(),
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "command": "check",
+                            "total": 1,
+                            "checked": 1,
+                            "cached": 0,
+                            "diagnostics": items,
+                        })
+                    );
+                } else {
+                    for d in &diags {
+                        eprintln!("{}: {}: {}", path.display(), d.code, d.message);
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+
+    let cfg = match ProjectConfig::load(&path) {
+        Ok(c) => c,
+        Err(e) => return fail(&e, json),
+    };
+    let report = match check_project_incremental(&cfg, force, crate::check_linked_jit) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, json),
+    };
+    let ok = report.diagnostics.is_empty();
+    if json {
+        let items: Vec<serde_json::Value> = report
+            .diagnostics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "module": d.module,
+                    "path": d.path.display().to_string(),
+                    "message": d.message,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": ok,
+                "command": "check",
+                "app": cfg.app,
+                "total": report.total,
+                "checked": report.checked,
+                "cached": report.cached,
+                "diagnostics": items,
+            })
+        );
+    } else if ok {
+        println!(
+            "checked `{}` ({} checked, {} cached, {} total)",
+            cfg.app, report.checked, report.cached, report.total
+        );
+    } else {
+        for d in &report.diagnostics {
+            eprintln!("{} ({}): {}", d.module, d.path.display(), d.message);
+        }
+    }
+    if ok { 0 } else { 1 }
 }
 
 fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {

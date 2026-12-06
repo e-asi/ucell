@@ -838,4 +838,45 @@ async fn main() -> i64 {
         let broken_actor = "module broken_actor; actor Counter { state { n: i64 = 0 } on Bad() -> i64 { return false; } }";
         assert!(crate::evaluate_with_runtime(broken_actor, Mode::Program, Options::default(), check_rt).is_err());
     }
+
+    #[test]
+    fn incremental_project_check_caches_clean_modules_and_invalidates_dependents() {
+        let dir = std::env::temp_dir().join(format!("cel-inc-check-{}", std::process::id()));
+        let src = dir.join("src");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> i64 { return 10; }").unwrap();
+        std::fs::write(src.join("app.cer"), "module app; import math; fn main() -> i64 { return math:val() + 1; }").unwrap();
+        std::fs::write(src.join("util.cer"), "module util; pub fn id(x: i64) -> i64 { return x; }").unwrap();
+
+        let cfg = celc_project::config::ProjectConfig::default_for(&dir);
+        // Run 1: cold cache checks all 3 modules.
+        let r1 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
+        assert_eq!((r1.total, r1.checked, r1.cached), (3, 3, 0));
+        assert!(r1.diagnostics.is_empty(), "{:?}", r1.diagnostics);
+
+        // Run 2: warm cache skips all 3 modules.
+        let r2 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
+        assert_eq!((r2.total, r2.checked, r2.cached), (3, 0, 3));
+        assert!(r2.diagnostics.is_empty());
+
+        // Change math.cer return type to bool -> invalidates math & app, keeps util cached!
+        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> bool { return true; }").unwrap();
+        let r3 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
+        assert_eq!((r3.total, r3.checked, r3.cached), (3, 2, 1));
+        assert_eq!(r3.diagnostics.len(), 1, "{:?}", r3.diagnostics);
+        assert_eq!(r3.diagnostics[0].module, "app");
+
+        // Fix math.cer -> util stays cached, math & app re-check cleanly.
+        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> i64 { return 20; }").unwrap();
+        let r4 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
+        assert_eq!((r4.total, r4.checked, r4.cached), (3, 2, 1));
+        assert!(r4.diagnostics.is_empty(), "{:?}", r4.diagnostics);
+
+        // CLI `cel check` succeeds on both project dir and standalone library file.
+        assert_eq!(crate::cli::build_cli::run("check", &[dir.to_string_lossy().into_owned()]), 0);
+        assert_eq!(crate::cli::build_cli::run("check", &[src.join("util.cer").to_string_lossy().into_owned()]), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

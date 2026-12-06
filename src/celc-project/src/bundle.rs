@@ -205,6 +205,129 @@ pub fn compile_project_checked(cfg: &ProjectConfig, check: impl FnMut(Program) -
     compile_with_options(cfg, &CompileOptions::default(), check)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    pub module: String,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckReport {
+    pub total: usize,
+    pub checked: usize,
+    pub cached: usize,
+    pub diagnostics: Vec<CheckDiagnostic>,
+}
+
+fn transitive_fingerprint(loaded: &[String], sources: &BTreeMap<String, String>) -> String {
+    let mut names: Vec<&str> = loaded.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut total_bytes: u64 = 0;
+    for dep in names {
+        let src = sources.get(dep).map(String::as_str).unwrap_or("");
+        total_bytes = total_bytes.saturating_add(src.len() as u64);
+        for &b in dep.as_bytes().iter().chain(std::iter::once(&0u8)).chain(src.as_bytes()).chain(std::iter::once(&0xffu8)) {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b).wrapping_add(0x9e3779b97f4a7c15);
+        }
+    }
+    format!("{h1:016x}{h2:016x}-{total_bytes:x}")
+}
+
+/// Incrementally typecheck all modules in a project using transitive dependency fingerprints.
+/// Unchanged modules whose transitive dependency closure is clean reuse the cached result;
+/// changed or affected modules are re-checked and all module diagnostics are collected in one pass.
+pub fn check_project_incremental(
+    cfg: &ProjectConfig,
+    force: bool,
+    mut check: impl FnMut(Program) -> Result<(), String>,
+) -> Result<CheckReport, String> {
+    crate::deps::ensure_deps(cfg)?;
+    let discovered = cfg.collect_modules(false)?;
+    if discovered.is_empty() {
+        return Err(format!("no .cer modules found under {}", cfg.root.display()));
+    }
+    let out_dir = cfg.root.join(&cfg.out_dir);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create out_dir {}: {e}", out_dir.display()))?;
+    let cache_path = out_dir.join(".check-cache.json");
+    let prev_cache: BTreeMap<String, String> = if force {
+        BTreeMap::new()
+    } else {
+        read_bounded_file(&cache_path, MAX_UCP_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    };
+
+    let mut sources = BTreeMap::new();
+    for (name, path) in &discovered {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        sources.insert(name.clone(), source);
+    }
+
+    let mut next_cache = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let mut checked = 0usize;
+    let mut cached = 0usize;
+
+    for (name, path) in &discovered {
+        let linked = if name == &cfg.entry {
+            super::load_memory_image(&sources, name, false)
+        } else {
+            super::load_memory_library(&sources, name)
+        };
+        let (program, loaded) = match linked {
+            Ok(pair) => pair,
+            Err(err) => {
+                checked += 1;
+                diagnostics.push(CheckDiagnostic {
+                    module: name.clone(),
+                    path: path.clone(),
+                    message: err.0,
+                });
+                continue;
+            }
+        };
+        let fp = transitive_fingerprint(&loaded, &sources);
+        if !force && prev_cache.get(name) == Some(&fp) {
+            cached += 1;
+            next_cache.insert(name.clone(), fp);
+            continue;
+        }
+        checked += 1;
+        match check(program) {
+            Ok(()) => {
+                next_cache.insert(name.clone(), fp);
+            }
+            Err(message) => {
+                diagnostics.push(CheckDiagnostic {
+                    module: name.clone(),
+                    path: path.clone(),
+                    message,
+                });
+            }
+        }
+    }
+
+    if let Ok(encoded) = serde_json::to_vec(&next_cache) {
+        let _ = atomic_write_file(&cache_path, "checkcache", &encoded);
+    }
+
+    Ok(CheckReport {
+        total: discovered.len(),
+        checked,
+        cached,
+        diagnostics,
+    })
+}
+
 pub fn compile_with_options(cfg: &ProjectConfig, options: &CompileOptions, check: impl FnMut(Program) -> Result<(), String>) -> Result<CompileReport, String> {
     compile_modules(cfg, false, options, check).map(|(report, _)| report)
 }
