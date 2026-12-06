@@ -94,6 +94,77 @@ pub(super) fn checked_midpoint_ops(f: &Function, predecessors: &[usize]) -> Hash
     safe
 }
 
+/// When a single-predecessor block `yes` is entered only on `cl < cr` for `i64`/`u64`,
+/// `cl <= MAX - 1` throughout the region dominated by `yes`, so `cl + 1` cannot overflow.
+pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> HashSet<Reg> {
+    let mut safe = HashSet::new();
+    let has_add = f.blocks.iter().flat_map(|block| &block.operations).any(|op|
+        matches!(op, Op::Binary { op: Binary::Add, .. }));
+    if !has_add {
+        return safe;
+    }
+    let mut definitions = vec![None; f.kinds.len()];
+    for (block, body) in f.blocks.iter().enumerate() {
+        for op in &body.operations {
+            for register in defined_register_iter(op) {
+                definitions[register.0] = Some((block, op));
+            }
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        match blk.exit {
+            Some(Exit::Jump(t)) => preds[t.0].push(bi),
+            Some(Exit::Branch { yes: y, no: n, .. }) => {
+                preds[y.0].push(bi);
+                preds[n.0].push(bi);
+            }
+            _ => {}
+        }
+    }
+    for block in &f.blocks {
+        let Some(Exit::Branch { condition, yes, .. }) = block.exit else { continue; };
+        if yes.0 == 0 || predecessors[yes.0] != 1 {
+            continue;
+        }
+        let Some((_, Op::Binary { op: Binary::Less, left: cl, .. })) = definitions[condition.0] else {
+            continue;
+        };
+        if !matches!(f.kinds[cl.0], ValueShape::I64 | ValueShape::U64) {
+            continue;
+        }
+        let is_one = |r: Reg| match (&f.kinds[cl.0], definitions[r.0]) {
+            (ValueShape::I64, Some((_, Op::Const { value: Value::I64(1), .. }))) => true,
+            (ValueShape::U64, Some((_, Op::Const { value: Value::U64(1), .. }))) => true,
+            _ => false,
+        };
+        let mut dom = vec![false; f.blocks.len()];
+        dom[yes.0] = true;
+        loop {
+            let mut changed = false;
+            for bi in 0..f.blocks.len() {
+                if dom[bi] || preds[bi].is_empty() { continue; }
+                if preds[bi].iter().all(|&p| dom[p]) {
+                    dom[bi] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        for (bi, &in_dom) in dom.iter().enumerate() {
+            if !in_dom { continue; }
+            for op in &f.blocks[bi].operations {
+                if let Op::Binary { dest, op: Binary::Add, left, right } = op {
+                    if (*left == *cl && is_one(*right)) || (*right == *cl && is_one(*left)) {
+                        safe.insert(*dest);
+                    }
+                }
+            }
+        }
+    }
+    safe
+}
+
 // If-convert a pair of scalar Phi updates where just one arm increments
 // a bound. Speculative overflow is a fault only when that arm was taken.
 pub(super) fn select_increment(

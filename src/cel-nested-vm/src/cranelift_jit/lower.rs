@@ -2726,7 +2726,8 @@ pub(super) fn compile_function(
     let mut inline_budget = INLINE_BUDGET;
     let recursive_base = celc_mir::nested::unsigned_identity_base(func)
         .and_then(|(arm, limit)| (!needs_safepoint[arm.0]).then_some(limit));
-    let safe_midpoint_ops = super::branches::checked_midpoint_ops(func, &predecessors);
+    let mut safe_midpoint_ops = super::branches::checked_midpoint_ops(func, &predecessors);
+    safe_midpoint_ops.extend(super::branches::checked_induction_ops(func, &predecessors));
     let reverse_cons_loop = if host_heap_ops.is_none() {
         local_scratch_vec.as_ref().and_then(|sv| {
             find_reverse_cons_loop(func, &block_phis, &predecessors, &costs, &sv.8)
@@ -2736,19 +2737,233 @@ pub(super) fn compile_function(
     };
 
     let mut selected = dispatch_skipped;
+    let mut rpo_pos: Vec<usize> = vec![usize::MAX; func.blocks.len()];
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_pos[b] = pos;
+    }
+    // Identify loop headers with a Jump back-edge so we can hoist the safepoint
+    // call into a dominating outer header (depth 1) and keep the inner loop
+    // (depth 2) completely call-free for register allocation.
+    struct SplitLoopInfo {
+        outer_header: Block,
+        inner_header: Block,
+        max_rpo: usize,
+        invariants: Vec<Reg>,
+    }
+    let mut def_rpo: Vec<usize> = vec![usize::MAX; func.kinds.len()];
+    for &p_reg in &func.parameters {
+        def_rpo[p_reg.0] = 0;
+    }
+    for (pos, &bi) in rpo.iter().enumerate() {
+        for op in &func.blocks[bi].operations {
+            for r in celc_mir::nested::defined_register_iter(op) {
+                if def_rpo[r.0] == usize::MAX {
+                    def_rpo[r.0] = pos;
+                }
+            }
+        }
+    }
+    let mut split_loops: HashMap<usize, SplitLoopInfo> = HashMap::new();
+    // First collect max back-edge RPO per candidate loop header.
+    let mut max_back_rpo: HashMap<usize, usize> = HashMap::new();
+    for (src_idx, blk) in func.blocks.iter().enumerate() {
+        if let Some(Exit::Jump(target)) = blk.exit {
+            let t = target.0;
+            if t > 0
+                && !selected[t]
+                && !selected[src_idx]
+                && needs_safepoint[t]
+                && costs[t] != 0
+                && rpo_pos[src_idx] != usize::MAX
+                && rpo_pos[t] != usize::MAX
+                && rpo_pos[src_idx] >= rpo_pos[t]
+            {
+                let entry = max_back_rpo.entry(t).or_insert(rpo_pos[src_idx]);
+                if rpo_pos[src_idx] > *entry {
+                    *entry = rpo_pos[src_idx];
+                }
+            }
+        }
+    }
+    let mut all_preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        match blk.exit {
+            Some(Exit::Jump(tgt)) => all_preds[tgt.0].push(bi),
+            Some(Exit::Branch { yes, no, .. }) => {
+                all_preds[yes.0].push(bi);
+                all_preds[no.0].push(bi);
+            }
+            _ => {}
+        }
+    }
+    for (&t, &max_rpo) in &max_back_rpo {
+        let t_pos = rpo_pos[t];
+        // Check if [t_pos..=max_rpo] is a clean single-entry, call-free innermost loop
+        // so we can promote loop-invariant scalar regs (I64/U64/Float/Bool) through
+        // outer_header/sp_block/inner_header and eliminate all stack spills in the loop.
+        let mut clean_inner = true;
+        let mut used_invs: Vec<Reg> = Vec::new();
+        let mut seen_inv: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        for pos in t_pos..=max_rpo {
+            let bi = rpo[pos];
+            if bi != t && max_back_rpo.contains_key(&bi) {
+                clean_inner = false;
+                break;
+            }
+            if bi != t {
+                for &pr in &all_preds[bi] {
+                    let pp = rpo_pos[pr];
+                    if pp < t_pos || pp > max_rpo {
+                        clean_inner = false;
+                        break;
+                    }
+                }
+                if !clean_inner { break; }
+            }
+            let blk = &func.blocks[bi];
+            for op in &blk.operations {
+                if matches!(op, Op::Call { .. } | Op::CallUnit { .. }) {
+                    clean_inner = false;
+                    break;
+                }
+                if matches!(op, Op::Phi { .. }) {
+                    continue;
+                }
+                for r in celc_mir::nested::operand_iter(op) {
+                    if def_rpo[r.0] < t_pos
+                        && matches!(func.kinds[r.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Float(_) | ValueShape::Bool)
+                        && seen_inv.insert(r)
+                    {
+                        used_invs.push(r);
+                    }
+                }
+            }
+            if !clean_inner { break; }
+            match &blk.exit {
+                Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                    if def_rpo[r.0] < t_pos
+                        && matches!(func.kinds[r.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Float(_) | ValueShape::Bool)
+                        && seen_inv.insert(*r)
+                    {
+                        used_invs.push(*r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let invariants = if clean_inner && used_invs.len() <= 8 { used_invs } else { Vec::new() };
+        let outer_header = builder.create_block();
+        let inner_header = builder.create_block();
+        for (dest, _) in &block_phis[t] {
+            let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported phi shape")?;
+            for ty in layout.slots {
+                builder.append_block_param(outer_header, ty);
+                builder.append_block_param(inner_header, ty);
+            }
+        }
+        for &inv in &invariants {
+            let layout = ShapeLayout::of(&func.kinds[inv.0]).ok_or("unsupported inv shape")?;
+            for ty in layout.slots {
+                builder.append_block_param(outer_header, ty);
+                builder.append_block_param(inner_header, ty);
+            }
+        }
+        split_loops.insert(t, SplitLoopInfo { outer_header, inner_header, max_rpo, invariants });
+    }
+    let mut saved_inv_regs: Option<(usize, Vec<(Reg, Vec<ClifVal>)>)> = None;
     for b_idx in rpo {
+        if let Some((end_rpo, saved)) = saved_inv_regs.as_ref() {
+            if rpo_pos[b_idx] > *end_rpo {
+                for (r, orig) in saved {
+                    regs[r.0] = orig.clone();
+                }
+                saved_inv_regs = None;
+            }
+        }
         if selected[b_idx] { continue; }
         let mir_block = &func.blocks[b_idx];
         let cb = mir_blocks[b_idx];
-        builder.switch_to_block(cb);
+        let body_block = if let Some(info) = split_loops.get(&b_idx) {
+            let outer_header = info.outer_header;
+            let inner_header = info.inner_header;
+            // Entry edge (mir_blocks[b_idx]) deducts one iteration of fuel and enters outer_header.
+            builder.switch_to_block(cb);
+            let mut entry_params: Vec<ClifVal> = builder.block_params(cb).to_vec();
+            for &inv in &info.invariants {
+                entry_params.extend_from_slice(&regs[inv.0]);
+            }
+            let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
+            builder.ins().jump(outer_header, &entry_params);
+
+            // outer_header (loop depth 1) dominates inner_header (loop depth 2) and holds the
+            // cold safepoint call so the inner loop has zero clobbering calls.
+            builder.switch_to_block(outer_header);
+            let outer_params: Vec<ClifVal> = builder.block_params(outer_header).to_vec();
+            let cur_fuel = helpers.safepoint.counter.get(&mut builder);
+            let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, cur_fuel, 0);
+            let sp_block = builder.create_block();
+            builder.set_cold_block(sp_block);
+            builder.ins().brif(need_sp, sp_block, &[], inner_header, &outer_params);
+
+            builder.switch_to_block(sp_block);
+            let sp_slot = (!outer_params.is_empty()).then(|| {
+                let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (outer_params.len() * 8) as u32,
+                    3,
+                ));
+                for (idx, &val) in outer_params.iter().enumerate() {
+                    builder.ins().stack_store(val, ss, (idx * 8) as i32);
+                }
+                ss
+            });
+            let sp_call = helpers.safepoint.call(&mut builder, &[ctx_ptr]);
+            let sp_status = builder.inst_results(sp_call)[0];
+            let sp_failed = builder.ins().icmp_imm(IntCC::NotEqual, sp_status, 0);
+            let sp_ok = builder.create_block();
+            builder.set_cold_block(sp_ok);
+            builder.ins().brif(sp_failed, fault_block, &[sp_status], sp_ok, &[]);
+            builder.switch_to_block(sp_ok);
+            let reloaded_params: Vec<ClifVal> = if let Some(ss) = sp_slot {
+                outer_params
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &val)| {
+                        let ty = builder.func.dfg.value_type(val);
+                        builder.ins().stack_load(ty, ss, (idx * 8) as i32)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            builder.ins().jump(inner_header, &reloaded_params);
+
+            builder.switch_to_block(inner_header);
+            inner_header
+        } else {
+            builder.switch_to_block(cb);
+            cb
+        };
 
         // Bind Phi results from this block's parameters.
-        let cb_params: Vec<ClifVal> = builder.block_params(cb).to_vec();
+        let cb_params: Vec<ClifVal> = builder.block_params(body_block).to_vec();
         let mut phi_cursor = 0usize;
         for (dest, _) in &block_phis[b_idx] {
             let n = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported phi shape")?.slots.len();
             regs[dest.0] = cb_params[phi_cursor..phi_cursor + n].to_vec();
             phi_cursor += n;
+        }
+        if let Some(info) = split_loops.get(&b_idx) {
+            if !info.invariants.is_empty() {
+                let mut saved = Vec::with_capacity(info.invariants.len());
+                for &inv in &info.invariants {
+                    let n = ShapeLayout::of(&func.kinds[inv.0]).ok_or("unsupported inv shape")?.slots.len();
+                    saved.push((inv, regs[inv.0].clone()));
+                    regs[inv.0] = cb_params[phi_cursor..phi_cursor + n].to_vec();
+                    phi_cursor += n;
+                }
+                saved_inv_regs = Some((info.max_rpo, saved));
+            }
         }
 
         // Inlined BEAM-style reduction counter check at function entry and loop headers.
@@ -2762,7 +2977,7 @@ pub(super) fn compile_function(
                 scan.emit(&mut builder, ctx_ptr, &mut regs, fuel);
             }
         }
-        if costs[b_idx] != 0 {
+        if costs[b_idx] != 0 && !split_loops.contains_key(&b_idx) {
             charge_block(&mut builder, ctx_ptr, costs[b_idx], helpers.safepoint, fault_block);
         }
         let mut pending_byte = None;
@@ -4220,8 +4435,21 @@ pub(super) fn compile_function(
                         continue;
                     }
                 }
-                let args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
-                builder.ins().jump(mir_blocks[target.0], &args);
+                let mut args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
+                if let Some(info) = split_loops.get(&target.0) {
+                    if rpo_pos[b_idx] >= rpo_pos[target.0] {
+                        for &inv in &info.invariants {
+                            args.extend_from_slice(&regs[inv.0]);
+                        }
+                        let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[target.0]);
+                        let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
+                        builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
+                    } else {
+                        builder.ins().jump(mir_blocks[target.0], &args);
+                    }
+                } else {
+                    builder.ins().jump(mir_blocks[target.0], &args);
+                }
             }
             Some(Exit::Branch { .. }) if dispatch_plan.is_some() => {
                 let plan = dispatch_plan.unwrap();

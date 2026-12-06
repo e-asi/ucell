@@ -55,9 +55,14 @@ pub(super) fn trap_if(
     fault_block: Block,
     fault_code: u32,
 ) {
+    let trap_blk = builder.create_block();
+    builder.set_cold_block(trap_blk);
     let cont = builder.create_block();
+    builder.ins().brif(cond, trap_blk, &[], cont, &[]);
+    builder.seal_block(trap_blk);
+    builder.switch_to_block(trap_blk);
     let code = builder.ins().iconst(types::I8, i64::from(fault_code));
-    builder.ins().brif(cond, fault_block, &[code], cont, &[]);
+    builder.ins().jump(fault_block, &[code]);
     builder.seal_block(cont);
     builder.switch_to_block(cont);
 }
