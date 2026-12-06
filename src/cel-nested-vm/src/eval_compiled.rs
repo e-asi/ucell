@@ -1132,4 +1132,125 @@ mod tests {
         let out = program.run("resumable_with_output", &[Value::U64(128)], tight);
         assert_eq!(out.error, Some(Error::MemoryExceeded));
     }
+
+    #[test]
+    fn cross_backend_parity_return_error_output_and_stacktrace() {
+        let engines = [
+            crate::eval::Engine::Mir,
+            crate::eval::Engine::Bytecode,
+            crate::eval::Engine::BytecodeStack,
+            crate::eval::Engine::CraneliftJit,
+            crate::eval::Engine::Tiered,
+        ];
+        let assert_all_match = |source: &str, entry: &str, args: &[Value], opts: Options| {
+            let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+            let baseline = program.run_with_engine(entry, args, opts.clone(), crate::eval::Engine::Mir);
+            for engine in &engines[1..] {
+                let got = program.run_with_engine(entry, args, opts.clone(), *engine);
+                assert_eq!(got.reply, baseline.reply, "reply mismatch on {engine:?} for {entry}");
+                assert_eq!(got.error.as_ref().map(Error::code), baseline.error.as_ref().map(Error::code), "error code mismatch on {engine:?} for {entry}: got={:?} baseline={:?}", got.error, baseline.error);
+                assert_eq!(got.output, baseline.output, "output mismatch on {engine:?} for {entry}");
+            }
+            let resumable = program.run_resumable(entry, args, opts);
+            assert_eq!(resumable.reply, baseline.reply, "reply mismatch on run_resumable for {entry}");
+            assert_eq!(resumable.error.as_ref().map(Error::code), baseline.error.as_ref().map(Error::code), "error code mismatch on run_resumable for {entry}: got={:?} baseline={:?}", resumable.error, baseline.error);
+            assert_eq!(resumable.output, baseline.output, "output mismatch on run_resumable for {entry}");
+            baseline
+        };
+
+        // 1. Return value + stdout output in scalar loop with branches.
+        let loop_src = r#"
+            fn main(n: i64) -> i64 {
+                acc: i64 = 0;
+                i: i64 = 0;
+                while i < n {
+                    if i == 2 -> begin print("two:"); end end
+                    acc = acc + i * 3;
+                    i = i + 1;
+                }
+                print("done");
+                return acc;
+            }
+        "#;
+        let ok = assert_all_match(loop_src, "main", &[Value::I64(6)], Options::default());
+        assert_eq!(ok.reply, Some(Value::I64(45)));
+        assert_eq!(ok.output, b"two:done");
+
+        // 2. Division by zero fault + pre-fault stdout prefix.
+        let div0_src = r#"
+            fn main(d: i64) -> i64 {
+                print("before-div:");
+                return 100 / d;
+            }
+        "#;
+        let div0 = assert_all_match(div0_src, "main", &[Value::I64(0)], Options::default());
+        assert!(matches!(div0.error, Some(Error::Runtime(_))), "got {:?}", div0.error);
+        assert_eq!(div0.output, b"before-div:");
+
+        // 3. Checked overflow fault + pre-fault stdout prefix.
+        let ovf_src = r#"
+            fn main(x: i64) -> i64 {
+                print("before-ovf:");
+                return x + 1;
+            }
+        "#;
+        let ovf = assert_all_match(ovf_src, "main", &[Value::I64(i64::MAX)], Options::default());
+        assert!(matches!(ovf.error, Some(Error::Runtime(_))), "got {:?}", ovf.error);
+        assert_eq!(ovf.output, b"before-ovf:");
+
+        // 4. Vector out-of-bounds fault + pre-fault stdout prefix.
+        let oob_src = r#"
+            fn main() -> i64 {
+                v: Vec<i64> = vec_new();
+                vec_push(v, 7);
+                print("before-oob:");
+                return v[5];
+            }
+        "#;
+        let oob = assert_all_match(oob_src, "main", &[], Options::default());
+        assert_eq!(oob.error.as_ref().map(Error::code), Some("E_INVALID_VALUE"), "got {:?}", oob.error);
+        assert_eq!(oob.output, b"before-oob:");
+
+        // 5. Recursion DepthExceeded parity.
+        let depth_src = r#"
+            fn rec(n: u64) -> u64 {
+                if n == 0 -> begin return 0; end end
+                return 1 + rec(n - 1);
+            }
+            fn main(n: u64) -> u64 { return rec(n); }
+        "#;
+        let dep = assert_all_match(
+            depth_src,
+            "main",
+            &[Value::U64(40)],
+            Options { max_depth: 16, ..Options::default() },
+        );
+        assert_eq!(dep.error, Some(Error::DepthExceeded));
+
+        // 6. FuelExceeded parity.
+        let fuel_src = r#"
+            fn main(n: u64) -> u64 {
+                i: u64 = 0;
+                while i < n { i = i + 1; }
+                return i;
+            }
+        "#;
+        let fuel = assert_all_match(
+            fuel_src,
+            "main",
+            &[Value::U64(10_000)],
+            Options { fuel: 40, ..Options::default() },
+        );
+        assert_eq!(fuel.error, Some(Error::FuelExceeded));
+
+        // 7. Stacktrace parity across call chain.
+        let trace_src = r#"
+            fn leaf() -> String { return std::debug::stacktrace(); }
+            fn mid() -> String { return leaf(); }
+            fn main() -> String { return mid(); }
+        "#;
+        let tr = assert_all_match(trace_src, "main", &[], Options::default());
+        let Some(Value::Text(t)) = tr.reply else { panic!("expected String trace") };
+        assert!(t.contains("main") && t.contains("mid") && t.contains("leaf"), "trace={t}");
+    }
 }

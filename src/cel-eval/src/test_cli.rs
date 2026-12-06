@@ -815,4 +815,27 @@ async fn main() -> i64 {
             "yielded inline call frame must resume once without re-executing handler side effects"
         );
     }
+
+    #[test]
+    fn run_check_validates_standalone_sync_and_managed_libraries() {
+        let check_rt = crate::Runtime {
+            check_only: true,
+            ..Default::default()
+        };
+        let valid_sync = "module math_lib; pub fn add(a: i64, b: i64) -> i64 { return a + b; }";
+        let ok = crate::evaluate_with_runtime(valid_sync, Mode::Program, Options::default(), check_rt.clone()).unwrap();
+        assert!(ok.checked_only);
+        assert_eq!(ok.outcome.error, None);
+
+        let broken_sync = "module broken_lib; pub fn bad() -> i64 { return false; }";
+        let Err(err) = crate::evaluate_with_runtime(broken_sync, Mode::Program, Options::default(), check_rt.clone()) else { panic!("expected typecheck error"); };
+        assert!(!err.is_empty(), "expected typecheck diagnostics for broken library");
+
+        let valid_actor = "module worker_lib; actor Counter { state { n: i64 = 0 } on Inc(d: i64) -> i64 { state.n = state.n + d; return state.n; } }";
+        let ok_actor = crate::evaluate_with_runtime(valid_actor, Mode::Program, Options::default(), check_rt.clone()).unwrap();
+        assert!(ok_actor.checked_only);
+
+        let broken_actor = "module broken_actor; actor Counter { state { n: i64 = 0 } on Bad() -> i64 { return false; } }";
+        assert!(crate::evaluate_with_runtime(broken_actor, Mode::Program, Options::default(), check_rt).is_err());
+    }
 }

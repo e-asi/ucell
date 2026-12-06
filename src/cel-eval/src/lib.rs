@@ -348,11 +348,11 @@ pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runti
  let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
  eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
 }
-pub(crate) fn check_linked_jit(mut ast:Program)->std::result::Result<(),String>{
+fn check_linked_program(mut ast:Program)->Result<()>{
  let has_main=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main"));
- let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.is_async))
+ let managed=ast.items.iter().any(|item|matches!(item,Item::Actor(_))||matches!(item,Item::Function(f) if f.is_async))
   ||celc_actor::local_actor::uses_operations(&ast,false);
- let checked=if managed{
+ if managed{
   if !has_main{
    ast.items.push(Item::Function(celc_parser::Function{
     name:"main".into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
@@ -368,8 +368,10 @@ pub(crate) fn check_linked_jit(mut ast:Program)->std::result::Result<(),String>{
    cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![Diagnostic::new("verify",error.code(),error.to_string())])?;
    Ok(())
   })
- };
- checked.map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
+ }
+}
+pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
+ check_linked_program(ast).map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
 }
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
  let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
@@ -379,6 +381,11 @@ fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runti
  celc_parser::value_limits::validate_all().map_err(|e|vec![Diagnostic::new("arguments","E_LIMIT_CONFIG",e)])?;
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
+ let has_entry=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry));
+ if runtime.check_only&&mode==Mode::Program&&runtime.actor.is_none()&&!has_entry&&ast.module.is_some(){
+  check_linked_program(ast)?;
+  return Ok(Execution{outcome:asynchronous::empty_outcome(),result_type:None,checked_only:true});
+ }
  let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
  let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
  if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}

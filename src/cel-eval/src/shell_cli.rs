@@ -16,6 +16,7 @@ modules(). lists explicit imports and all loaded modules, including dependencies
 node(). displays the local name; nodes(). lists connected visible peers.\n\
 setcookie(\"secret\"). sets the cookie for new connections on a named Shell.\n\
 reset(). clears bindings, definitions, modules, and local Actors.\n\
+:eval <expr>, :exports <mod>, :purge <mod> run sandboxed eval, inspect exports, and soft-purge old module code.\n\
 End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
 Use abort() or :abort to discard pending multiline input.\n\
 Use user_default::help(). to call a session operation shadowed by a user definition.\n\
@@ -278,6 +279,10 @@ fn module_metadata(session: &Session, json: bool) -> bool {
     })();
     result.is_ok() && write_line(&writer.text)
 }
+fn shell_code_expr(op: &str, arg: &str) -> String {
+    let quoted = serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("std::code::{op}({quoted}).")
+}
 fn module_name(name: &str) -> bool {
     name.split('.').all(|part| {
         let mut bytes = part.bytes();
@@ -399,6 +404,9 @@ pub(super) fn run(parsed: Arguments) -> i32 {
                 _ => match trimmed.split_whitespace().next() {
                     Some(":load") => Some(("load", Some(trimmed[5..].trim()))),
                     Some(":drop") if trimmed.starts_with(":drop ") => Some(("drop", Some(trimmed[5..].trim()))),
+                    Some(":eval") => Some(("eval", Some(trimmed[5..].trim()))),
+                    Some(":exports") => Some(("exports", Some(trimmed[8..].trim()))),
+                    Some(":purge") => Some(("purge", Some(trimmed[6..].trim()))),
                     _ => None,
                 },
             }
@@ -486,6 +494,30 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             }
             Some(("setcookie" | "set_cookie", argument)) =>
                 set_cookie(node_config.as_ref(), &mut node, argument, session.check_only()),
+            Some(("eval", Some(expr))) if !expr.is_empty() => {
+                let call = shell_code_expr("eval", expr);
+                session.submit_with_shape(&call).map(|(execution, shape)| {
+                    raw_shape = shape;
+                    execution
+                })
+            }
+            Some(("eval", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: :eval <expression>")]),
+            Some(("exports", Some(name))) if module_name(name) => {
+                let call = shell_code_expr("exports", name);
+                session.submit_with_shape(&call).map(|(execution, shape)| {
+                    raw_shape = shape;
+                    execution
+                })
+            }
+            Some(("exports", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: :exports <module>")]),
+            Some(("purge", Some(name))) if module_name(name) => {
+                let call = shell_code_expr("soft_purge", name);
+                session.submit_with_shape(&call).map(|(execution, shape)| {
+                    raw_shape = shape;
+                    execution
+                })
+            }
+            Some(("purge", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: :purge <module>")]),
             _ if source.trim_start().starts_with(':') => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "unknown Shell command; use help()")]),
             _ => session.submit_with_shape(&source).map(|(execution, shape)| {
                 raw_shape = shape;
@@ -500,6 +532,25 @@ pub(super) fn run(parsed: Arguments) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{needs_more_input, tokenize, write_prompt};
+
+    #[test]
+    fn shell_dynamic_code_shortcuts_work_end_to_end() {
+        let mut session = crate::shell::Session::new(crate::shell::Config::default()).unwrap();
+        let eval_call = super::shell_code_expr("eval", "20 + 22");
+        let eval_res = session.submit(&eval_call).unwrap();
+        assert_eq!(eval_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"42\"".into())))));
+
+        let load_res = session.submit(r#"std::code::load_source("sh_mod", "module sh_mod; export [inc/1]; fn inc(x:i64)->i64{return x+1;}")"#).unwrap();
+        assert_eq!(load_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("sh_mod".into())))));
+
+        let exports_call = super::shell_code_expr("exports", "sh_mod");
+        let exports_res = session.submit(&exports_call).unwrap();
+        assert_eq!(exports_res.outcome.error, None);
+
+        let purge_call = super::shell_code_expr("soft_purge", "sh_mod");
+        let purge_res = session.submit(&purge_call).unwrap();
+        assert_eq!(purge_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Bool(true)))));
+    }
 
     #[test]
     fn prompt_shows_the_sequence_and_optional_node() {

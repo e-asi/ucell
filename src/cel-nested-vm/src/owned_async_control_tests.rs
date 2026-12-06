@@ -3108,3 +3108,89 @@ fn native_and_resumable_actor_paths_enforce_same_max_call_depth() {
     assert_eq!(fast_res, Poll::Failed(Error::DepthExceeded));
     assert_eq!(slow_res, Poll::Failed(Error::DepthExceeded));
 }
+
+
+#[test]
+fn cross_backend_actor_parity_return_error_output_and_yield() {
+    // 1. Yielding loop with output: high-quantum (native+scalar) vs low-quantum (resumable).
+    let loop_src = r#"
+        async fn entry(n: u64) -> u64 {
+            acc: u64 = 0;
+            i: u64 = 0;
+            while i < n {
+                if i == 10 -> begin print("mid:"); end end
+                acc = acc + i;
+                i = i + 1;
+            }
+            print("end");
+            return acc;
+        }
+    "#;
+    let run_actor = |src: &str, args: &[Value], opts: Options, quantum: u32| {
+        let mut f = frame(src, args, opts);
+        let mut yields = 0u64;
+        let res = loop {
+            match f.poll(quantum) {
+                Poll::Yielded => { yields += 1; continue; }
+                other => break other,
+            }
+        };
+        let output = f.take_output();
+        (res, output, yields)
+    };
+    let (fast_res, fast_out, _) = run_actor(loop_src, &[Value::U64(40)], Options::default(), 4096);
+    let (slow_res, slow_out, slow_yields) = run_actor(loop_src, &[Value::U64(40)], Options::default(), 32);
+    assert_eq!(fast_res, Poll::Complete(Some(Value::U64(780))));
+    assert_eq!(slow_res, fast_res);
+    assert_eq!(fast_out, b"mid:end");
+    assert_eq!(slow_out, fast_out);
+    assert!(slow_yields > 0, "expected low quantum to yield");
+
+    // 2. Fault + pre-fault output prefix parity.
+    let fault_src = r#"
+        fn div_it(d: i64) -> i64 {
+            print("pre:");
+            return 10 / d;
+        }
+        async fn entry(d: i64) -> i64 {
+            return div_it(d);
+        }
+    "#;
+    let (f_err, f_err_out, _) = run_actor(fault_src, &[Value::I64(0)], Options::default(), 4096);
+    let (s_err, s_err_out, _) = run_actor(fault_src, &[Value::I64(0)], Options::default(), 1);
+    assert!(matches!(f_err, Poll::Failed(Error::Machine(_))), "got {:?}", f_err);
+    assert_eq!(s_err, f_err);
+    assert_eq!(f_err_out, b"pre:");
+    assert_eq!(s_err_out, f_err_out);
+
+    // 3. Mutual recursion yielding fairness under quantum=64.
+    let mutual_src = r#"
+        fn ping(n: u64) -> u64 {
+            if n == 0 -> begin print("ok"); return 0; end end
+            return 1 + pong(n - 1);
+        }
+        fn pong(n: u64) -> u64 {
+            if n == 0 -> begin print("ok"); return 0; end end
+            return 1 + ping(n - 1);
+        }
+        async fn entry(n: u64) -> u64 {
+            return ping(n);
+        }
+    "#;
+    let mut f = frame(mutual_src, &[Value::U64(80)], Options::default());
+    let first = f.poll(64);
+    assert_eq!(first, Poll::Yielded, "mutual recursion must yield within quantum=64");
+    assert!(f.statistics().fuel_used <= 66, "first slice exceeded quantum bound: {}", f.statistics().fuel_used);
+    let final_res = loop {
+        match f.poll(64) {
+            Poll::Yielded => continue,
+            other => break other,
+        }
+    };
+    let final_out = f.take_output();
+    let (s_res, s_out, _) = run_actor(mutual_src, &[Value::U64(80)], Options::default(), 1);
+    assert_eq!(final_res, Poll::Complete(Some(Value::U64(80))));
+    assert_eq!(s_res, final_res);
+    assert_eq!(final_out, b"ok");
+    assert_eq!(s_out, final_out);
+}
