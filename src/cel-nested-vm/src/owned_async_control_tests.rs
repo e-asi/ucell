@@ -2369,6 +2369,36 @@ fn native_helper_jit_executes_pure_helpers_without_frame_switch() {
 }
 
 #[test]
+fn acyclic_print_async_segment_runs_on_native_stack_with_low_quantum_and_output_limit() {
+    let source = r#"
+        fn emit(x: u64) -> u64 {
+            print("val=");
+            print_u64(x);
+            return x + 1;
+        }
+        async fn entry(n: u64) -> u64 {
+            return emit(n);
+        }
+    "#;
+    let ast = celc_parser::parse(source).unwrap();
+    let program = Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap());
+    let exe = Executable::prepare_with_actor_native_jit(program, true).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+
+    // Acyclic segment with print runs on native-stack even at budget = 128 (< 1024).
+    let mut fast = Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(41)], Options::default()).unwrap();
+    assert_eq!(fast.poll(128), Poll::Complete(Some(Value::U64(42))));
+    assert_eq!(fast.statistics().jit_frames, "native-stack");
+    assert_eq!(fast.output(), b"val=41");
+
+    // Enforces max_output_bytes and preserves already-emitted prefix without replay.
+    let tight = Options { max_output_bytes: 5, ..Options::default() };
+    let mut capped = Frame::with_executable(image, exe, &[Value::U64(41)], tight).unwrap();
+    assert_eq!(capped.poll(128), Poll::Failed(Error::OutputExceeded));
+    assert_eq!(capped.output(), b"val=");
+}
+
+#[test]
 fn collection_aliases_and_failed_updates_match_the_generic_checkpoint() {
     let src = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);total:u64=0;
         while i<n{old=clone(a);a[i%2]=i;total+=old[i%2];i+=1;}return total;}";

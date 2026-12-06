@@ -70,4 +70,17 @@ impl Frame{
   self.output.try_reserve_exact(data.len()).map_err(|_|Error::MemoryExceeded)?;self.output.extend_from_slice(data);
   self.output_used=used;self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);Ok(())
  }
+ pub(super) fn merge_jit_output(&mut self,bytes:&[u8])->Result<(),Error>{
+  if bytes.is_empty(){return Ok(());}
+  let used=self.output_used.checked_add(bytes.len()).ok_or(Error::OutputExceeded)?;
+  if used>self.options.max_output_bytes{
+   self.options.fail_output_exceeded();
+   return Err(Error::OutputExceeded);
+  }
+  self.options.charge_output(bytes.len())?;
+  self.output.try_reserve_exact(bytes.len()).map_err(|_|Error::MemoryExceeded)?;
+  self.output.extend_from_slice(bytes);
+  self.output_used=used;
+  Ok(())
+ }
 }

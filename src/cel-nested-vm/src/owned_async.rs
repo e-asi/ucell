@@ -107,6 +107,16 @@ impl Options{
   if let Some(shared)=&self.shared_output{shared.charge(bytes)?;}
   Ok(())
  }
+ pub(crate) fn available_output(&self,used:usize)->usize{
+  let mut avail=self.max_output_bytes.saturating_sub(used);
+  if let Some(shared)=&self.shared{avail=avail.min(shared.output.load(Ordering::Acquire));}
+  if let Some(shared)=&self.shared_output{avail=avail.min(shared.remaining.load(Ordering::Acquire));}
+  avail
+ }
+ pub(crate) fn fail_output_exceeded(&self){
+  if let Some(shared)=&self.shared{shared.fail(Fault::OutputExceeded);}
+  if let Some(shared)=&self.shared_output{shared.exceeded.store(true,Ordering::Release);}
+ }
 }
 impl Default for Options{
  fn default()->Self{Self{fuel:u64::MAX,deadline:None,cancel:None,max_depth:4096,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
@@ -395,12 +405,18 @@ fn is_small_bounded_table_loop(function:&nested::Function)->bool{
  }
  true
 }
+#[derive(Clone,Copy)]
+struct EntryMeta{
+ kind:HelperKind,
+ acyclic:bool,
+ has_print:bool,
+}
 struct HelperJit{
  plan:Arc<OwnedPlan>,
  seg_count:usize,
  index:HashMap<String,usize>,
- helper_kind:Vec<HelperKind>,
- seg_kind:Vec<HelperKind>,
+ helper_meta:Vec<EntryMeta>,
+ seg_meta:Vec<EntryMeta>,
  cache:crate::cranelift_jit::EntryCache,
 }
 impl HelperJit{
@@ -411,7 +427,11 @@ impl HelperJit{
   for (i,func) in helpers.iter().enumerate(){
    index.insert(func.name.clone(),i);
   }
-  let mut helper_kind=vec![HelperKind::Pure;helpers.len()];
+  let mut helper_meta:Vec<EntryMeta>=helpers.iter().map(|func|EntryMeta{
+   kind:HelperKind::Pure,
+   acyclic:is_acyclic(func),
+   has_print:false,
+  }).collect();
   let mut edges:Vec<Vec<usize>>=vec![Vec::new();helpers.len()];
   for (i,func) in helpers.iter().enumerate(){
    if func.recoverable
@@ -420,7 +440,7 @@ impl HelperJit{
     || celc_parser::runtime_primitives::is_local_actor(&func.name)
     || celc_async_mir::owned::inline_packet4_callee(&func.name).is_some()
    {
-    helper_kind[i]=HelperKind::Ineligible;
+    helper_meta[i].kind=HelperKind::Ineligible;
     continue;
    }
    for block in &func.blocks{
@@ -437,39 +457,52 @@ impl HelperJit{
       }else{
        HelperKind::TablePoint
       };
-      if k>helper_kind[i]{helper_kind[i]=k;}
+      if k>helper_meta[i].kind{helper_meta[i].kind=k;}
+     }else if is_print(name){
+      helper_meta[i].has_print=true;
      }else if func.const_table(name).is_some()
       || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
       || celc_mir::heap_codec::is_builtin(name)
      {
       // Pure local intrinsic
      }else{
-      helper_kind[i]=HelperKind::Ineligible;
+      helper_meta[i].kind=HelperKind::Ineligible;
      }
     }
    }
   }
-  // Propagate helper kinds along call edges (monotone fixed point).
+  // Propagate helper metadata along call edges (monotone fixed point).
   let mut changed=true;
   while changed{
    changed=false;
    for i in 0..helpers.len(){
-    let mut k=helper_kind[i];
+    let mut k=helper_meta[i].kind;
+    let mut p=helper_meta[i].has_print;
+    let mut a=helper_meta[i].acyclic;
     if k==HelperKind::Ineligible{continue;}
     for &callee in &edges[i]{
-     if helper_kind[callee]>k{k=helper_kind[callee];}
+     if helper_meta[callee].kind>k{k=helper_meta[callee].kind;}
+     if helper_meta[callee].has_print{p=true;}
+     if !helper_meta[callee].acyclic || callee==i{a=false;}
     }
-    if k>helper_kind[i]{helper_kind[i]=k;changed=true;}
+    if k>helper_meta[i].kind || p!=helper_meta[i].has_print || a!=helper_meta[i].acyclic{
+     helper_meta[i].kind=k;
+     helper_meta[i].has_print=p;
+     helper_meta[i].acyclic=a;
+     changed=true;
+    }
    }
   }
-  let mut seg_kind=Vec::with_capacity(segments.len());
+  let mut seg_meta=Vec::with_capacity(segments.len());
   for seg in segments{
+   let mut acyclic=is_acyclic(&seg.function);
    let bounded_table=is_small_bounded_table_loop(&seg.function);
-   let mut kind=if is_acyclic(&seg.function)||touches_heap_container(&seg.function)||bounded_table{
+   let mut kind=if acyclic||touches_heap_container(&seg.function)||bounded_table{
     HelperKind::Pure
    }else{
     HelperKind::Ineligible
    };
+   let mut has_print=false;
    if kind!=HelperKind::Ineligible{
     for block in &seg.function.blocks{
      for op in &block.operations{
@@ -486,8 +519,9 @@ impl HelperJit{
         HelperKind::TablePoint
        };
        if k>kind{kind=k;}
-      }else if is_print(name)
-       || name==nested::STACKTRACE
+      }else if is_print(name){
+       has_print=true;
+      }else if name==nested::STACKTRACE
        || crate::nif::parse_nif_callee(name).is_some()
        || celc_async_mir::owned::is_direct_local_op(name)
        || celc_parser::runtime_primitives::is_local_actor(name)
@@ -495,16 +529,18 @@ impl HelperJit{
       {
        kind=HelperKind::Ineligible;
       }else if let Some(&hi)=index.get(name){
-       if helper_kind[hi]>kind{kind=helper_kind[hi];}
+       if helper_meta[hi].kind>kind{kind=helper_meta[hi].kind;}
+       if helper_meta[hi].has_print{has_print=true;}
+       if !helper_meta[hi].acyclic{acyclic=false;}
       }
      }
     }
    }
-   seg_kind.push(kind);
+   seg_meta.push(EntryMeta{kind,acyclic,has_print});
   }
   let seg_count=segments.len();
   let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
-  Self{plan,seg_count,index,helper_kind,seg_kind,cache}
+  Self{plan,seg_count,index,helper_meta,seg_meta,cache}
  }
  fn lookup(&self,callee:&str)->Option<(usize,&nested::Function)>{
   if let Some(&hi)=self.index.get(callee){
@@ -514,17 +550,17 @@ impl HelperJit{
    .find(|(_,s)|s.function.name==callee)
    .map(|(si,s)|(si,&s.function))
  }
- fn compiled(&self,name:&str)->Option<(HelperKind,&crate::cranelift_jit::CompiledProgram)>{
+ fn compiled(&self,name:&str)->Option<(EntryMeta,&crate::cranelift_jit::CompiledProgram)>{
   let &idx=self.index.get(name)?;
-  let kind=self.helper_kind[idx];
-  if kind==HelperKind::Ineligible{return None;}
-  self.cache.require(name,|callee|self.lookup(callee)).ok().map(|compiled|(kind,compiled))
+  let meta=self.helper_meta[idx];
+  if meta.kind==HelperKind::Ineligible{return None;}
+  self.cache.require(name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
- fn compiled_segment(&self,segment:usize)->Option<(HelperKind,&crate::cranelift_jit::CompiledProgram)>{
-  let kind=*self.seg_kind.get(segment)?;
-  if kind==HelperKind::Ineligible{return None;}
+ fn compiled_segment(&self,segment:usize)->Option<(EntryMeta,&crate::cranelift_jit::CompiledProgram)>{
+  let meta=*self.seg_meta.get(segment)?;
+  if meta.kind==HelperKind::Ineligible{return None;}
   let seg_name=self.plan.segments()[segment].function.name.as_str();
-  self.cache.require(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(kind,compiled))
+  self.cache.require(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
 }
 pub struct Executable{
@@ -946,29 +982,30 @@ impl Frame{
   let mut quantum=poll_budget;
   loop{
    #[cfg(test)]
-   let allow_native_seg=!self.strict_audit && !self.generic_jit_only;
+   let allow_native_seg=!self.strict_audit && !self.trace_terminal && !self.generic_jit_only;
    #[cfg(not(test))]
-   let allow_native_seg=!self.strict_audit;
+   let allow_native_seg=!self.strict_audit && !self.trace_terminal;
    if allow_native_seg && self.remaining>0 {
     let at_entry=self.machine.as_ref().is_some_and(|m|
      m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
     );
     if at_entry {
-     if quantum<1024 && quantum<poll_budget {
-      return Poll::Yielded;
-     }
      if quantum>=64 {
      let seg_jit=self.executable.as_ref()
       .and_then(|exe|exe.helper_jits.get(self.plan.name()))
       .cloned();
-      if let Some((seg_kind,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
+      if let Some((meta,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
+      if !meta.acyclic && quantum<1024 && quantum<poll_budget {
+       return Poll::Yielded;
+      }
+      let seg_kind=meta.kind;
       let kind_ok=match seg_kind{
-       HelperKind::Pure=>quantum>=1024,
-       HelperKind::ClockOnly=>quantum>=1024 && send_host.is_some(),
+       HelperKind::Pure=>meta.acyclic || quantum>=1024,
+       HelperKind::ClockOnly=>(meta.acyclic || quantum>=1024) && send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some() && self.options.shared.is_none(),
-       HelperKind::TablePoint=>quantum>=1024 && send_host.is_some() && poll_budget>=4096,
+       HelperKind::TablePoint=>(meta.acyclic || quantum>=1024) && send_host.is_some() && (meta.acyclic || poll_budget>=4096),
        HelperKind::Ineligible=>false,
-      };
+      } && (!meta.has_print || meta.acyclic || poll_budget>=4096);
       if kind_ok {
        if let Err(err)=self.check_control(){return self.fail(err);}
        let machine=self.machine.as_ref().unwrap();
@@ -990,8 +1027,9 @@ impl Frame{
           }
          }
          if params_ok {
+          let non_replayable=meta.has_print || matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded);
           let shared_cap=self.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-          let avail_fuel=if matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded) || poll_budget>=4096{
+          let avail_fuel=if non_replayable || poll_budget>=4096{
            self.remaining.min(shared_cap)
           }else{
            self.remaining.min(shared_cap).min(u64::from(quantum))
@@ -1000,6 +1038,7 @@ impl Frame{
            fuel:avail_fuel,
            max_depth:avail_depth,
            max_memory_bytes:avail_mem,
+           max_output_bytes:self.options.available_output(self.output_used),
            cancel:self.options.cancel.clone(),
            deadline:self.options.deadline,
            ..crate::eval::Options::default()
@@ -1015,6 +1054,7 @@ impl Frame{
           if let Some(outcome)=outcome {
            match outcome.error {
             None => {
+             if let Err(err)=self.merge_jit_output(&outcome.output){return self.fail(err);}
              let fuel_used=outcome.stats.fuel_used;
              if let Err(err)=self.charge(fuel_used){return self.fail(err);}
              self.stats.steps=self.stats.steps.saturating_add(fuel_used);
@@ -1034,7 +1074,11 @@ impl Frame{
               Err(error)=>return self.fail(error),
              }
             }
-            Some(err) if matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded) => {
+            Some(err) if non_replayable => {
+             let _=self.merge_jit_output(&outcome.output);
+             if matches!(err,crate::eval::Error::OutputExceeded){
+              self.options.fail_output_exceeded();
+             }
              let fuel_used=outcome.stats.fuel_used.min(self.remaining);
              let _=self.charge(fuel_used);
              let mapped=match err{
@@ -1059,6 +1103,8 @@ impl Frame{
        }
       }
      }
+     }else if quantum<1024 && quantum<poll_budget {
+      return Poll::Yielded;
      }
     }
    }
@@ -1857,15 +1903,18 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    return Ok(None);
   }
   #[cfg(test)]
-  let allow_native=!self.frame.strict_audit && !self.frame.generic_jit_only;
+  let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal && !self.frame.generic_jit_only;
   #[cfg(not(test))]
-  let allow_native=!self.frame.strict_audit;
+  let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal;
   if allow_native && budget>0 && self.frame.remaining>0 {
    let helper_jit=self.frame.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
     .cloned();
-   if let Some((kind,compiled))=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
-    let host_ok = kind == HelperKind::Pure || self.send_host.is_some();
+   if let Some((meta,compiled))=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
+    let kind=meta.kind;
+    let non_replayable=meta.has_print || kind==HelperKind::TablePoint;
+    let host_ok = (kind == HelperKind::Pure || self.send_host.is_some())
+     && (!meta.has_print || meta.acyclic || self.poll_budget>=4096);
     if host_ok && self.frame.check_control().is_ok() {
      let machine=self.frame.machine.as_ref().expect("active async segment");
      let base_depth=self.frame.parents.len()+machine.call_depth();
@@ -1887,7 +1936,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
        }
        if args_ok {
         let shared_cap=self.frame.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-        let avail_fuel=if kind==HelperKind::TablePoint || self.poll_budget>=4096{
+        let avail_fuel=if non_replayable || self.poll_budget>=4096{
          self.frame.remaining.min(shared_cap)
         }else{
          self.frame.remaining.min(shared_cap).min(u64::from(budget))
@@ -1896,6 +1945,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          fuel:avail_fuel,
          max_depth:avail_depth,
          max_memory_bytes:avail_mem,
+         max_output_bytes:self.frame.options.available_output(self.frame.output_used),
          cancel:self.frame.options.cancel.clone(),
          deadline:self.frame.options.deadline,
          ..crate::eval::Options::default()
@@ -1911,6 +1961,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
           if fuel_used<=self.frame.remaining
            && self.frame.options.shared.as_ref().is_none_or(|s|s.try_charge(fuel_used))
           {
+           let out_res=self.frame.merge_jit_output(&outcome.output);
+           self.budget(out_res)?;
            self.frame.remaining-=fuel_used;
            self.frame.stats.fuel_used=self.frame.stats.fuel_used.saturating_add(fuel_used);
            self.frame.stats.steps=self.frame.stats.steps.saturating_add(fuel_used);
@@ -1928,7 +1980,11 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
            self.after()?;
            return Ok(Some(fuel_used.min(u64::from(u32::MAX)) as u32));
           }
-         }else if kind==HelperKind::TablePoint{
+         }else if non_replayable{
+          let _=self.frame.merge_jit_output(&outcome.output);
+          if matches!(outcome.error,Some(crate::eval::Error::OutputExceeded)){
+           self.frame.options.fail_output_exceeded();
+          }
           // Never replay a side-effectful helper after it started executing.
           let fuel_used=outcome.stats.fuel_used.min(self.frame.remaining);
           let _=self.frame.charge(fuel_used);
