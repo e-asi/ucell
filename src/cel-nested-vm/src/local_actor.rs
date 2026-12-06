@@ -233,6 +233,7 @@ struct DirectRefRoutes{
  uses_select:bool,
  requests:HashMap<String,(u128,u32)>,
  receives:HashMap<String,(u128,u32,bool)>,
+ calls:HashMap<String,(u128,u32)>,
  cancel_request:Option<String>,
 }
 fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
@@ -247,6 +248,7 @@ fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
  });
  let mut requests=HashMap::new();
  let mut receives=HashMap::new();
+ let mut calls=HashMap::new();
  let mut cancel_request=None;
  for (name,resolved) in &catalog.operations{
   match resolved.operation.kind{
@@ -260,11 +262,16 @@ fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
      receives.insert(name.clone(),(plan.contract().actor_type_id,handler,resolved.operation.kind==Kind::ReceiveValue));
     }
    },
+   Kind::Call=>{
+    if let (Some(plan),Some(handler))=(catalog.plans.get(&resolved.operation.actor),resolved.operation.handler){
+     calls.insert(name.clone(),(plan.contract().actor_type_id,handler));
+    }
+   },
    Kind::CancelRequest=>{cancel_request=Some(name.clone());},
    _=>{},
   }
  }
- DirectRefRoutes{uses_select,requests,receives,cancel_request}
+ DirectRefRoutes{uses_select,requests,receives,calls,cancel_request}
 }
 struct Shared{sender:Mutex<Option<SyncSender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
  business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>,direct_refs:std::sync::RwLock<DirectRefRoutes>}
@@ -338,6 +345,10 @@ impl Handle{
   let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
   if routes.uses_select{return None;}
   routes.requests.get(callee).copied()
+ }
+ pub(crate) fn resolve_direct_call(&self,callee:&str)->Option<(u128,u32)>{
+  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  routes.calls.get(callee).copied()
  }
  pub(crate) fn resolve_direct_receive(&self,callee:&str)->Option<(u128,u32,bool)>{
   let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());

@@ -805,9 +805,14 @@ impl<'program> Lower<'program>{
     let length=self.index_expr(&args[1])?;let dest=self.reg(ValueShape::HeapText)?;
     self.op(Op::TextTruncate{dest,source,length})?;(dest,None)
    }
+   "str_push"=>{
+    let replacement=self.expr(&args[1],&ValueShape::HeapText)?;
+    let dest=self.reg(ValueShape::HeapText)?;
+    self.op(Op::TextConcat{dest,left:source,right:replacement})?;
+    (dest,None)
+   }
    _=>{
     let (start,end)=match name{
-     "str_push"=>{let index=self.length(source)?;(index,index)},
      "str_insert"=>{let index=self.index_expr(&args[1])?;(index,index)},
      "str_remove_range"|"str_replace_range"=>(self.index_expr(&args[1])?,self.index_expr(&args[2])?),
      _=>return fail("unknown String mutation"),
@@ -816,7 +821,6 @@ impl<'program> Lower<'program>{
      let dest=self.reg(ValueShape::HeapText)?;self.op(Op::Slice{dest,source,start,end})?;Some(dest)
     }else{None};
     let replacement=match name{
-     "str_push"=>self.expr(&args[1],&ValueShape::HeapText)?,
      "str_insert"=>self.expr(&args[2],&ValueShape::HeapText)?,
      "str_replace_range"=>self.expr(&args[3],&ValueShape::HeapText)?,
      "str_remove_range"=>self.expr(&Expr::String(String::new()),&ValueShape::HeapText)?,

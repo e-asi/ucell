@@ -49,10 +49,306 @@ pub fn parse(text:&str)->Result<Json>{
 }
 struct Bounded(Vec<u8>);
 impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>max_codec_bytes()){return Err(io::Error::other("encoded value exceeds 512KiB"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
-fn encode(value:&Json)->Result<String>{let mut bytes=Bounded(vec![]);serde_json::to_writer(&mut bytes,value).map_err(|error|error.to_string())?;let text=String::from_utf8(bytes.0).map_err(|_|"invalid encoded UTF-8")?;parse(&text)?;Ok(text)}
+fn check_json_limits(value:&Json,depth:usize,nodes:&mut usize)->Result<()>{
+ *nodes+=1;
+ if depth>max_codec_depth()||*nodes>max_codec_nodes(){return Err("JSON exceeds depth 32 or 65536 nodes".into());}
+ match value{
+  Json::Array(items)=>{for item in items{check_json_limits(item,depth+1,nodes)?;}}
+  Json::Object(map)=>{for v in map.values(){check_json_limits(v,depth+1,nodes)?;}}
+  _=>{}
+ }
+ Ok(())
+}
+fn encode(value:&Json)->Result<String>{
+ let mut nodes=0usize;
+ check_json_limits(value,0,&mut nodes)?;
+ let mut bytes=Bounded(Vec::with_capacity(64));
+ serde_json::to_writer(&mut bytes,value).map_err(|error|error.to_string())?;
+ String::from_utf8(bytes.0).map_err(|_|"invalid encoded UTF-8".into())
+}
+fn raw_json(value:&Value)->Result<&str>{
+ let Value::Record(fields)=value else{return Err("invalid Json representation".into())};
+ let [Value::Text(text)]=fields.as_slice() else{return Err("invalid Json representation".into())};
+ if text.len()>max_codec_bytes(){return Err("JSON exceeds 512KiB".into());}
+ Ok(text)
+}
 fn json(value:Json)->Result<Value>{encode(&value).map(|text|Value::Record(vec![Value::Text(text)]))}
-fn document(value:&Value)->Result<Json>{let Value::Record(fields)=value else{return Err("invalid Json representation".into())};let[Value::Text(text)]=fields.as_slice()else{return Err("invalid Json representation".into())};parse(text)}
-pub fn json_text(value:&Value)->Result<String>{encode(&document(value)?) }
+fn document(value:&Value)->Result<Json>{parse(raw_json(value)?)}
+pub fn json_text(value:&Value)->Result<String>{Ok(raw_json(value)?.to_owned())}
+
+fn validate_json_number(bytes:&[u8])->bool{
+ if bytes.is_empty(){return false;}
+ let mut i=0usize;
+ if bytes[i]==b'-'{i+=1;if i==bytes.len(){return false;}}
+ if bytes[i]==b'0'{
+  i+=1;
+ }else if bytes[i].is_ascii_digit(){
+  while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+ }else{
+  return false;
+ }
+ if i<bytes.len()&&bytes[i]==b'.'{
+  i+=1;
+  let frac_start=i;
+  while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+  if i==frac_start{return false;}
+ }
+ if i<bytes.len()&&(bytes[i]==b'e'||bytes[i]==b'E'){
+  i+=1;
+  if i<bytes.len()&&(bytes[i]==b'+'||bytes[i]==b'-'){i+=1;}
+  let exp_start=i;
+  while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+  if i==exp_start{return false;}
+ }
+ i==bytes.len()
+}
+
+struct CanonicalParser<'a>{bytes:&'a[u8],at:usize,nodes:usize,max_bytes:usize,max_depth:usize,max_nodes:usize,out:Vec<u8>}
+impl<'a> CanonicalParser<'a>{
+ #[inline]
+ fn space(&mut self){while self.at<self.bytes.len()&&matches!(self.bytes[self.at],b' '|b'\n'|b'\r'|b'\t'){self.at+=1;}}
+ #[inline]
+ fn push_bytes(&mut self,s:&[u8])->Result<()>{
+  if self.out.len()+s.len()>self.max_bytes{return Err("encoded value exceeds 512KiB".into());}
+  self.out.extend_from_slice(s);
+  Ok(())
+ }
+ fn scan_string(&mut self)->Result<(&'a str,bool)>{
+  let start=self.at;
+  if self.bytes.get(self.at)!=Some(&b'"'){return Err("JSON object key must be a string".into());}
+  self.at+=1;
+  let mut has_escape=false;
+  while self.at<self.bytes.len(){
+   let b=self.bytes[self.at];
+   if b==b'"'{
+    self.at+=1;
+    let raw=unsafe{std::str::from_utf8_unchecked(&self.bytes[start..self.at])};
+    return Ok((raw,has_escape));
+   }
+   if b==b'\\'{
+    has_escape=true;
+    self.at+=2;
+    continue;
+   }
+   if b<0x20{return Err("control character in JSON string".into());}
+   self.at+=1;
+  }
+  Err("unterminated JSON string".into())
+ }
+ fn emit_string(&mut self,raw:&'a str,has_escape:bool)->Result<std::borrow::Cow<'a,str>>{
+  if !has_escape{
+   self.push_bytes(raw.as_bytes())?;
+   return Ok(std::borrow::Cow::Borrowed(&raw[1..raw.len()-1]));
+  }
+  let decoded:String=serde_json::from_str(raw).map_err(|e|e.to_string())?;
+  let mut buf=Bounded(Vec::with_capacity(raw.len()));
+  serde_json::to_writer(&mut buf,&decoded).map_err(|e|e.to_string())?;
+  self.push_bytes(&buf.0)?;
+  Ok(std::borrow::Cow::Owned(decoded))
+ }
+ fn value(&mut self,depth:usize)->Result<()>{
+  self.space();
+  self.nodes+=1;
+  if depth>self.max_depth||self.nodes>self.max_nodes{return Err("JSON exceeds depth 32 or 65536 nodes".into());}
+  match self.bytes.get(self.at){
+   Some(b'{')=>{
+    self.at+=1;
+    self.push_bytes(b"{")?;
+    self.space();
+    if self.bytes.get(self.at)==Some(&b'}'){self.at+=1;self.push_bytes(b"}")?;return Ok(());}
+    let mut keys:Vec<std::borrow::Cow<'a,str>>=Vec::with_capacity(8);
+    let mut key_set:Option<std::collections::HashSet<std::borrow::Cow<'a,str>>>=None;
+    let mut first=true;
+    loop{
+     if !first{self.push_bytes(b",")?;}
+     first=false;
+     self.space();
+     let (raw_k,has_esc)=self.scan_string()?;
+     let key=self.emit_string(raw_k,has_esc)?;
+     if let Some(ref mut set)=key_set{
+      if !set.insert(key){return Err("duplicate JSON object key".into());}
+     }else{
+      if keys.iter().any(|k|k==&key){return Err("duplicate JSON object key".into());}
+      if keys.len()>=8{
+       let mut set:std::collections::HashSet<std::borrow::Cow<'a,str>>=keys.drain(..).collect();
+       set.insert(key);
+       key_set=Some(set);
+      }else{
+       keys.push(key);
+      }
+     }
+     self.space();
+     if self.bytes.get(self.at)!=Some(&b':'){return Err("JSON object needs ':'".into());}
+     self.at+=1;
+     self.push_bytes(b":")?;
+     self.value(depth+1)?;
+     self.space();
+     match self.bytes.get(self.at){
+      Some(b'}')=>{self.at+=1;self.push_bytes(b"}")?;break;}
+      Some(b',')=>{self.at+=1;}
+      _=>return Err("JSON object needs ',' or '}'".into()),
+     }
+    }
+    Ok(())
+   }
+   Some(b'[')=>{
+    self.at+=1;
+    self.push_bytes(b"[")?;
+    self.space();
+    if self.bytes.get(self.at)==Some(&b']'){self.at+=1;self.push_bytes(b"]")?;return Ok(());}
+    let mut first=true;
+    loop{
+     if !first{self.push_bytes(b",")?;}
+     first=false;
+     self.value(depth+1)?;
+     self.space();
+     match self.bytes.get(self.at){
+      Some(b']')=>{self.at+=1;self.push_bytes(b"]")?;break;}
+      Some(b',')=>{self.at+=1;}
+      _=>return Err("JSON array needs ',' or ']'".into()),
+     }
+    }
+    Ok(())
+   }
+   Some(b'"')=>{
+    let (raw,has_esc)=self.scan_string()?;
+    let _=self.emit_string(raw,has_esc)?;
+    Ok(())
+   }
+   Some(_)=>{
+    let start=self.at;
+    while self.at<self.bytes.len()&&!matches!(self.bytes[self.at],b' '|b'\n'|b'\r'|b'\t'|b','|b']'|b'}'){self.at+=1;}
+    if self.at==start{return Err("invalid JSON value".into());}
+    let tok=&self.bytes[start..self.at];
+    match tok{
+     b"null"|b"true"|b"false"=>self.push_bytes(tok),
+     _=>{
+      if !validate_json_number(tok){return Err("invalid JSON number".into());}
+      self.push_bytes(tok)
+     }
+    }
+   }
+   None=>Err("missing JSON value".into()),
+  }
+ }
+}
+
+pub fn parse_canonical(input:&str)->Result<String>{
+ let max_bytes=max_codec_bytes();
+ if input.len()>max_bytes{return Err("JSON exceeds 512KiB".into());}
+ let mut p=CanonicalParser{
+  bytes:input.as_bytes(),at:0,nodes:0,
+  max_bytes,max_depth:max_codec_depth(),max_nodes:max_codec_nodes(),
+  out:Vec::with_capacity(input.len()),
+ };
+ p.value(0)?;
+ p.space();
+ if p.at!=input.len(){return Err("trailing JSON data".into());}
+ Ok(unsafe{String::from_utf8_unchecked(p.out)})
+}
+
+fn skip_json_string(bytes:&[u8],mut i:usize)->Option<(usize,bool)>{
+ if bytes.get(i)!=Some(&b'"'){return None;}
+ i+=1;
+ let mut has_esc=false;
+ while i<bytes.len(){
+  let b=bytes[i];
+  if b==b'"'{return Some((i+1,has_esc));}
+  if b==b'\\'{has_esc=true;i+=2;continue;}
+  i+=1;
+ }
+ None
+}
+
+fn skip_json_value(bytes:&[u8],mut i:usize)->Option<usize>{
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ match *bytes.get(i)?{
+  b'"'=>skip_json_string(bytes,i).map(|(end,_)|end),
+  b'{'|b'['=>{
+   let mut depth=0usize;
+   while i<bytes.len(){
+    match bytes[i]{
+     b'"'=>{i=skip_json_string(bytes,i)?.0;}
+     b'{'|b'['=>{depth+=1;i+=1;}
+     b'}'|b']'=>{depth-=1;i+=1;if depth==0{return Some(i);}}
+     _=>{i+=1;}
+    }
+   }
+   None
+  }
+  _=>{
+   let start=i;
+   while i<bytes.len()&&!matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'|b','|b']'|b'}'){i+=1;}
+   (i>start).then_some(i)
+  }
+ }
+}
+
+pub fn json_get_raw<'a>(raw:&'a str,key:&str)->Option<&'a str>{
+ let bytes=raw.as_bytes();
+ let mut i=0usize;
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ if bytes.get(i)!=Some(&b'{'){return None;}
+ i+=1;
+ loop{
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  if bytes.get(i)==Some(&b'}'){return None;}
+  let k_start=i;
+  let (k_end,has_esc)=skip_json_string(bytes,i)?;
+  i=k_end;
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  if bytes.get(i)!=Some(&b':'){return None;}
+  i+=1;
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  let v_start=i;
+  let v_end=skip_json_value(bytes,i)?;
+  let matched=if !has_esc{
+   &raw[k_start+1..k_end-1]==key
+  }else{
+   serde_json::from_str::<String>(&raw[k_start..k_end]).ok().as_deref()==Some(key)
+  };
+  if matched{return Some(&raw[v_start..v_end]);}
+  i=v_end;
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  match bytes.get(i){
+   Some(b',')=>{i+=1;}
+   _=>return None,
+  }
+ }
+}
+
+#[inline]
+pub fn json_as_u64_raw(raw:&str)->Option<u64>{
+ let b=raw.as_bytes();
+ if !b.is_empty()&&b.iter().all(|c|c.is_ascii_digit()){raw.parse::<u64>().ok()}else{None}
+}
+#[inline]
+pub fn json_as_i64_raw(raw:&str)->Option<i64>{
+ let b=raw.as_bytes();
+ if b.is_empty(){return None;}
+ let digits=if b[0]==b'-'{&b[1..]}else{b};
+ if !digits.is_empty()&&digits.iter().all(|c|c.is_ascii_digit()){raw.parse::<i64>().ok()}else{None}
+}
+#[inline]
+pub fn json_as_bool_raw(raw:&str)->Option<bool>{
+ match raw{"true"=>Some(true),"false"=>Some(false),_=>None}
+}
+#[inline]
+pub fn json_is_null_raw(raw:&str)->bool{raw=="null"}
+#[inline]
+pub fn json_as_str_raw(raw:&str)->Option<std::borrow::Cow<'_,str>>{
+ let b=raw.as_bytes();
+ if b.len()>=2&&b[0]==b'"'&&b[b.len()-1]==b'"'{
+  let inner=&raw[1..raw.len()-1];
+  if !inner.as_bytes().contains(&b'\\'){
+   Some(std::borrow::Cow::Borrowed(inner))
+  }else{
+   serde_json::from_str::<String>(raw).ok().map(std::borrow::Cow::Owned)
+  }
+ }else{
+  None
+ }
+}
 fn text(value:&Value)->Result<&str>{if let Value::Text(text)=value{if text.len()>max_codec_bytes(){return Err("text exceeds 512KiB".into());}Ok(text)}else{Err("expected String".into())}}
 fn bytes(value:&Value)->Result<&[u8]>{if let Value::Bytes(bytes)=value{if bytes.len()>max_codec_bytes(){return Err("binary exceeds 512KiB".into());}Ok(bytes)}else{Err("expected Binary".into())}}
 fn success(value:Result<Value>)->Value{match value{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error)))}}
@@ -191,7 +487,7 @@ pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
         ValueBuiltin::TextTrim => Ok(Value::Text(input.trim().into())),
         ValueBuiltin::TextLowerAscii => Ok(Value::Text(input.to_ascii_lowercase())),
         ValueBuiltin::TextUpperAscii => Ok(Value::Text(input.to_ascii_uppercase())),
-        ValueBuiltin::JsonParse => Ok(success(parse(input).and_then(json))),
+        ValueBuiltin::JsonParse => Ok(success(parse_canonical(input).map(|s| Value::Record(vec![Value::Text(s)])))),
         _ => Err("expected unary text codec".into()),
     }
 }
@@ -470,7 +766,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    let mut out=Vec::with_capacity(size);
    for part in elements{out.extend_from_slice(bytes(part)?);}
    Ok(success(Ok(Value::Bytes(out.into()))))},
-  (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(encode(&document(value)?)?)),
+  (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(raw_json(value)?.to_owned())),
   (ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith,[data,pattern]) =>
    binary_match(builtin,bytes(data)?,bytes(pattern)?),
   (ValueBuiltin::JsonFloat,[Value::Float(FloatValue::F64(bits))]) => {
@@ -494,13 +790,13 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::JsonString,[value])=>json(Json::String(text(value)?.into())),
   (ValueBuiltin::JsonArray,[Value::Vector{elements,..}])=>{if elements.len()>max_codec_nodes(){return Err("JSON node limit".into());}json(Json::Array(elements.iter().map(document).collect::<Result<_>>()?))},
   (ValueBuiltin::JsonObject,[Value::Map(entries)])=>{let mut out=serde_json::Map::new();for(key,value)in entries{let key=text(key)?;if out.insert(key.into(),document(value)?).is_some(){return Err("duplicate JSON object key".into());}}json(Json::Object(out))},
-  (ValueBuiltin::JsonGet,[value,key])=>{let value=document(value)?;Ok(some(value.get(text(key)?).cloned().map(json).transpose()?))},
+  (ValueBuiltin::JsonGet,[value,key])=>{let raw=raw_json(value)?;let k=text(key)?;Ok(some(json_get_raw(raw,k).map(|s|Value::Record(vec![Value::Text(s.to_owned())]))))},
   (ValueBuiltin::JsonAt,[value,Value::U64(index)])=>{let value=document(value)?;let found=usize::try_from(*index).ok().and_then(|index|value.get(index)).cloned();Ok(some(found.map(json).transpose()?))},
-  (ValueBuiltin::JsonAsString,[value])=>Ok(some(document(value)?.as_str().map(|text|Value::Text(text.into())))),
-  (ValueBuiltin::JsonAsI64,[value])=>Ok(some(document(value)?.as_i64().map(Value::I64))),
-  (ValueBuiltin::JsonAsU64,[value])=>Ok(some(document(value)?.as_u64().map(Value::U64))),
-  (ValueBuiltin::JsonAsBool,[value])=>Ok(some(document(value)?.as_bool().map(Value::Bool))),
-  (ValueBuiltin::JsonIsNull,[value])=>Ok(Value::Bool(document(value)?.is_null())),
+  (ValueBuiltin::JsonAsString,[value])=>Ok(some(json_as_str_raw(raw_json(value)?).map(|s|Value::Text(s.into_owned())))),
+  (ValueBuiltin::JsonAsI64,[value])=>Ok(some(json_as_i64_raw(raw_json(value)?).map(Value::I64))),
+  (ValueBuiltin::JsonAsU64,[value])=>Ok(some(json_as_u64_raw(raw_json(value)?).map(Value::U64))),
+  (ValueBuiltin::JsonAsBool,[value])=>Ok(some(json_as_bool_raw(raw_json(value)?).map(Value::Bool))),
+  (ValueBuiltin::JsonIsNull,[value])=>Ok(Value::Bool(json_is_null_raw(raw_json(value)?))),
   (ValueBuiltin::JsonLen,[value])=>{let value=document(value)?;Ok(some(match value{Json::Array(values)=>Some(Value::U64(values.len() as u64)),Json::Object(values)=>Some(Value::U64(values.len() as u64)),_=>None}))},
   (ValueBuiltin::ConfigParse,[value])=>Ok(success(parse_config(text(value)?).and_then(json))),
   (ValueBuiltin::ConfigMerge,[base,overlay])=>{let base=document(base)?;let overlay=document(overlay)?;Ok(success(merge_config(&base,&overlay,0).and_then(json)))},

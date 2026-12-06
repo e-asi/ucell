@@ -1059,16 +1059,22 @@ impl Actor{
   /// turn (no awaits). Reuses `hot_state` and `cached_burst` to avoid per-call
   /// `ActorStore` encode/decode, `Frame` allocation, scheduler enqueue, and
   /// `WaitRegistry` timer registration.
-  pub(crate) fn try_run_local_sync(
+  pub(crate) fn is_sync_local_handler(&self,handler_id:u32)->bool{
+  self.plan.sync_local_handlers.contains(&handler_id)
+   && self.plan.handlers.get(&handler_id).is_some_and(|p|owned_async::Frame::is_single_segment_complete(p))
+ }
+ pub(crate) fn try_run_local_sync(
    &mut self,
    handler_id:u32,
    arguments:&[Value],
    options:&owned_async::Options,
    budget:u32,
   )->Result<SyncLocalOutcome,Fault>{
+   if options.deadline.is_some_and(|d|std::time::Instant::now()>=d){
+    return Err(Fault::DeadlineExceeded);
+   }
    if !self.can_fast_direct()
     ||!self.plan.sync_local_handlers.contains(&handler_id)
-    ||options.deadline.is_some()
     ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
     return Ok(SyncLocalOutcome::Fallback);
    }

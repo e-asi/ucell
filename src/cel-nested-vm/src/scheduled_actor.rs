@@ -1068,6 +1068,49 @@ impl ScheduledActor{
  fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
   Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))
  }
+ fn try_admit_or_run_local_call(
+  &self,
+  handler:u32,
+  mut arguments:LocalRequestPayload<'_>,
+  options:&Options,
+  make_callback:impl FnOnce()->(Options,Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>),
+ )->Result<LocalRequestResult,Fault>{
+  let _gate=self.env.gate.admit(true)?;
+  let mut state=match self.state.try_lock(){
+   Ok(guard)=>guard,
+   Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+   Err(std::sync::TryLockError::WouldBlock)=>return Ok(LocalRequestResult::BusyFallback),
+  };
+  if state.closed||state.stopping||!state.ready{return Ok(LocalRequestResult::BusyFallback);}
+  if !state.core.is_sync_local_handler(handler){return Ok(LocalRequestResult::BusyFallback);}
+  if !self.fold_directs_if_ready(&mut state){return Ok(LocalRequestResult::BusyFallback);}
+  if state.wait.is_none()&&state.direct_receive.is_none(){
+   match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
+    crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     if res.is_err(){self.close_failed_turn(&mut state);}
+     return Ok(LocalRequestResult::Completed(res));
+    }
+    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,mut frame,revision,reservation}=>{
+     let (call_opts,on_done)=make_callback();
+     frame.adopt_options(&call_opts);
+     state.core.install_yielded_callback(handler_id,frame,revision,reservation,on_done);
+     state.core.flush_hot_state();
+     self.schedule(&mut state);
+     return Ok(LocalRequestResult::Queued);
+    }
+    crate::async_actor::SyncLocalOutcome::Fallback=>{}
+   }
+  }
+  let (call_opts,on_done)=make_callback();
+  let args=arguments.take();
+  match state.core.try_call_callback(handler,args,call_opts,on_done){
+   Ok(())=>{
+    if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
+    Ok(LocalRequestResult::Queued)
+   }
+   Err(rejected)=>{arguments.restore(rejected.arguments);Err(rejected.fault)}
+  }
+ }
  fn try_admit_or_run_local_request(
   &self,
   handler:u32,
@@ -1218,6 +1261,63 @@ impl ScheduledActor{
     let cur_opts=state.core.current_options().unwrap_or_else(||self.env.defaults.as_ref().clone());
     let scoped=cur_opts.shared.as_ref().is_some_and(|b|b.is_scoped_work());
     if !scoped&&!state.core.plan_uses_wait_any(){
+     if let Some((target_type,handler))=local_handle.resolve_direct_call(&request.callee){
+      let Some(Value::Record(receiver))=request.arguments.first() else{return Err(invalid("call needs ActorRef"));};
+      let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid call ActorRef"));};
+      if *domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+      if *slot!=self.id{
+       if let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type){
+        let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("call Ref: {e:?}")))?;
+        let mut inserted_ref=false;
+        let mut call_exec_opts=cur_opts.clone();
+        call_exec_opts.cancel=None;
+        let outcome=target.try_admit_or_run_local_call(handler,LocalRequestPayload::Effect(&mut request.arguments),&call_exec_opts,||{
+         let refs=self.direct_refs_box();
+         let cancel=Arc::new(AtomicBool::new(false));
+         lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,reply_bytes:0,waiting:true,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
+         inserted_ref=true;
+         let mut queued_opts=call_exec_opts.clone();
+         queued_opts.cancel=Some(cancel);
+         let caller_weak=self.this.clone();
+         let refs_cb=Arc::clone(&refs);
+         let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
+          let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
+          let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
+          if wake{
+           if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+          }
+         });
+         (queued_opts,cb)
+        });
+        match outcome{
+         Ok(LocalRequestResult::Completed(res))=>{
+          return match res{
+           Ok(val)=>state.core.resume(request.ticket,val).map_err(|e|crate::async_actor::fault(&e)),
+           Err(fault)=>Err(fault),
+          };
+         }
+         Ok(LocalRequestResult::Queued)=>{
+          let now=Instant::now();
+          let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
+          let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
+          let id=fresh()?;
+          let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
+          let image=state.core.code_image();
+          let timer=Some(self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
+          state.direct_receive=Some(Box::new(DirectReceiveWait{reference,actor_type:target_type,handler,unwrap:true,deadline:at,await_ticket:request.ticket,timer}));
+          return Ok(());
+         }
+         Ok(LocalRequestResult::BusyFallback)=>{
+          if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).remove_entry(&reference);}}
+         }
+         Err(fault)=>{
+          if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).remove_entry(&reference);}}
+          return Err(fault);
+         }
+        }
+       }
+      }
+     }
      if let Some((target_type,handler))=local_handle.resolve_direct_request(&request.callee){
       let Some(Value::Record(receiver))=request.arguments.first() else{return Err(invalid("request needs ActorRef"));};
       let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid request ActorRef"));};
@@ -1365,6 +1465,15 @@ impl ScheduledActor{
       }
      }
     }
+   }
+  }
+  if request.callee==celc_async_mir::builtins::SLEEP_MS{
+   let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
+   if request.result_shape.is_some()||*milliseconds>86_400_000{return Err(invalid("sleep_ms requires a void return and duration <= 24h"));}
+   if *milliseconds==0{
+    if state.core.current_deadline().is_some_and(|d|Instant::now()>=d){return Err(Fault::DeadlineExceeded);}
+    state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e))?;
+    return Ok(());
    }
   }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
