@@ -550,6 +550,53 @@ mod tests {
         let purge_call = super::shell_code_expr("soft_purge", "sh_mod");
         let purge_res = session.submit(&purge_call).unwrap();
         assert_eq!(purge_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Bool(true)))));
+
+        // Dynamic Mod:Fun(Args), Mod:FunVar(Args), apply(M, F, [...]), and eval(S).
+        session.submit(r#"m = "sh_mod"."#).unwrap();
+        let dyn_call = session.submit("m:inc(41).").unwrap();
+        assert_eq!(
+            dyn_call.outcome.reply,
+            Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"42\"".into())))),
+            "{:?}",
+            dyn_call.outcome.error
+        );
+        session.submit(r#"f = "inc"."#).unwrap();
+        let dyn_var_call = session.submit("m:f(9).").unwrap();
+        assert_eq!(
+            dyn_var_call.outcome.reply,
+            Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"10\"".into())))),
+            "{:?}",
+            dyn_var_call.outcome.error
+        );
+        let apply_call = session.submit(r#"apply(m, f, ["99"])."#).unwrap();
+        assert_eq!(
+            apply_call.outcome.reply,
+            Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"100\"".into())))),
+            "{:?}",
+            apply_call.outcome.error
+        );
+        let eval_short = session.submit(r#"eval("6 * 7")."#).unwrap();
+        assert_eq!(
+            eval_short.outcome.reply,
+            Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"42\"".into())))),
+            "{:?}",
+            eval_short.outcome.error
+        );
+        // Built-in String methods on String bindings remain untouched.
+        session.submit("x = 41.").unwrap();
+        let dyn_var_arg = session.submit("m:inc(x).").unwrap();
+        assert_eq!(
+            dyn_var_arg.outcome.reply,
+            Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"42\"".into())))),
+            "{:?}",
+            dyn_var_arg.outcome.error
+        );
+        let str_len = session.submit("str:len(m).").unwrap();
+        assert_eq!(str_len.outcome.reply, Some(celc_mir::sum_layout::Value::U64(6)));
+        // User-defined `eval` shadows the built-in shell shortcut.
+        session.submit("fn eval(x: i64) -> i64 { return x + 100; }").unwrap();
+        let shadowed = session.submit("eval(5).").unwrap();
+        assert_eq!(shadowed.outcome.reply, Some(celc_mir::sum_layout::Value::I64(105)));
     }
 
     #[test]

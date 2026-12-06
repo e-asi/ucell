@@ -543,6 +543,38 @@ impl Session {
 
     // The text renderer needs the original nominal identities to read Heap
     // descriptors, alongside the display names returned in Execution.
+    fn rewrite_dynamic_calls(&self, body: &mut [Statement]) {
+        let mut string_bindings: BTreeSet<String> = self
+            .bindings
+            .iter()
+            .filter(|b| b.shape == ValueShape::HeapText)
+            .map(|b| b.parameter.name.clone())
+            .collect();
+        let mut shadowed: BTreeSet<String> = self
+            .bindings
+            .iter()
+            .map(|b| b.parameter.name.clone())
+            .collect();
+        for def in self.definitions.values() {
+            if let Definition::Function(f) = &def.declaration {
+                shadowed.insert(celc_parser::call_lowering::base_name(&f.name).to_owned());
+            }
+        }
+        if let Some(modules) = &self.modules {
+            for name in ["eval", "apply"] {
+                if modules.has_imported_function(name) {
+                    shadowed.insert(name.to_owned());
+                }
+            }
+        }
+        let shapes: BTreeMap<String, ValueShape> = self
+            .bindings
+            .iter()
+            .map(|b| (b.parameter.name.clone(), b.shape.clone()))
+            .collect();
+        let mut seq = 0usize;
+        rewrite_dyn_stmts(body, &mut string_bindings, &shapes, &shadowed, &mut seq);
+    }
     pub(crate) fn submit_with_shape(&mut self, source: &str) -> Result<(Execution, Option<ValueShape>)> {
         let raw_tokens = crate::source_tokens(source)?;
         let tokens = shell_tokens(source, &raw_tokens, &self.macros)?;
@@ -589,6 +621,7 @@ impl Session {
         if celc_parser::block_has_return(&function.body) {
             return error("E_SHELL_RETURN", "use a final expression in Shell snippets; return is allowed inside defined functions");
         }
+        self.rewrite_dynamic_calls(&mut function.body);
         let source_bytes = self.definitions.values().map(|definition| definition.source.len()).sum::<usize>();
         if source_bytes.saturating_add(source.len()).saturating_add(self.macros.source_bytes()) > MAX_SOURCE_BYTES {
             return error("E_SOURCE_LIMIT", "active declarations and submission exceed 64 KiB");
@@ -887,4 +920,276 @@ fn value_bytes(value: &Value) -> Result<usize> {
         _ => {},
     }
     Ok(total)
+}
+
+
+fn is_string_builtin_method(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "is_empty"
+            | "contains"
+            | "starts_with"
+            | "ends_with"
+            | "slice"
+            | "clone"
+            | "find"
+            | "push"
+            | "insert"
+            | "clear"
+            | "truncate"
+            | "concat"
+            | "eq"
+            | "remove_range"
+            | "replace_range"
+    )
+}
+
+fn vec_string_type() -> celc_parser::Type {
+    celc_parser::Type {
+        name: "Vec".into(),
+        arguments: vec![celc_parser::Type {
+            name: "String".into(),
+            arguments: Vec::new(),
+        }],
+    }
+}
+
+fn clone_if_var(expr: Expr) -> Expr {
+    match expr {
+        Expr::Variable(name) => Expr::Call {
+            callee: Box::new(Expr::Variable("str_clone".into())),
+            arguments: vec![Expr::Variable(name)],
+        },
+        other => other,
+    }
+}
+
+fn json_wrap(ctor: &str, arg: Expr) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Variable("std::json::stringify".into())),
+        arguments: vec![Expr::Call {
+            callee: Box::new(Expr::Variable(ctor.into())),
+            arguments: vec![arg],
+        }],
+    }
+}
+
+fn encode_dyn_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
+    match arg {
+        Expr::Integer(n) => Expr::String(n.to_string()),
+        Expr::UnsignedInteger(n) => Expr::String(n.to_string()),
+        Expr::WideInteger(n) => Expr::String(n.to_string()),
+        Expr::Boolean(b) => Expr::String(b.to_string()),
+        Expr::Float(f) => Expr::String(f),
+        Expr::String(s) => Expr::String(serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into())),
+        Expr::Atom(a) => Expr::String(format!("'{a}'")),
+        Expr::Variable(ref name) => match shapes.get(name) {
+            Some(ValueShape::HeapText) => json_wrap("std::json::string", clone_if_var(arg)),
+            Some(ValueShape::U64) => json_wrap("std::json::unsigned", arg),
+            Some(ValueShape::Bool) => json_wrap("std::json::boolean", arg),
+            Some(ValueShape::Float(_)) => json_wrap("std::json::float64", arg),
+            _ => json_wrap("std::json::integer", arg),
+        },
+        other => json_wrap("std::json::integer", other),
+    }
+}
+
+fn build_apply_expr(
+    module_expr: Expr,
+    function_expr: Expr,
+    args: Vec<Expr>,
+    stringify_args: bool,
+    shapes: &BTreeMap<String, ValueShape>,
+    seq: &mut usize,
+) -> Expr {
+    let tmp = format!("__cel_shell_dyn_args_{}", *seq);
+    *seq += 1;
+    let mut body = Vec::with_capacity(args.len() + 2);
+    body.push(Statement::Let {
+        name: tmp.clone(),
+        ty: Some(vec_string_type()),
+        value: Expr::Call {
+            callee: Box::new(Expr::Variable("vec_new".into())),
+            arguments: Vec::new(),
+        },
+    });
+    for arg in args {
+        let encoded = if stringify_args {
+            encode_dyn_arg(arg, shapes)
+        } else {
+            arg
+        };
+        body.push(Statement::Expr(Expr::Call {
+            callee: Box::new(Expr::Variable("vec_push".into())),
+            arguments: vec![Expr::Variable(tmp.clone()), encoded],
+        }));
+    }
+    body.push(Statement::Expr(Expr::Call {
+        callee: Box::new(Expr::Variable("std::code::apply".into())),
+        arguments: vec![clone_if_var(module_expr), clone_if_var(function_expr), Expr::Variable(tmp)],
+    }));
+    Expr::Case {
+        scrutinee: Box::new(Expr::Boolean(true)),
+        arms: vec![celc_parser::MatchArm {
+            pattern: celc_parser::Pattern::Wildcard,
+            body,
+        }],
+    }
+}
+
+fn rewrite_dyn_stmts(
+    stmts: &mut [Statement],
+    string_bindings: &mut BTreeSet<String>,
+    shapes: &BTreeMap<String, ValueShape>,
+    shadowed: &BTreeSet<String>,
+    seq: &mut usize,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::Let { name, ty, value } => {
+                rewrite_dyn_expr(value, string_bindings, shapes, shadowed, seq);
+                let is_str = ty.as_ref().is_some_and(|t| t.name == "String" && t.arguments.is_empty())
+                    || matches!(value, Expr::String(_))
+                    || matches!(value, Expr::Variable(v) if string_bindings.contains(v));
+                if is_str {
+                    string_bindings.insert(name.clone());
+                } else {
+                    string_bindings.remove(name);
+                }
+            }
+            Statement::Return(Some(e)) | Statement::Expr(e) => {
+                rewrite_dyn_expr(e, string_bindings, shapes, shadowed, seq);
+            }
+            Statement::Return(None) | Statement::Break | Statement::Continue => {}
+            Statement::Block(inner) => {
+                let mut local = string_bindings.clone();
+                rewrite_dyn_stmts(inner, &mut local, shapes, shadowed, seq);
+            }
+            Statement::If { condition, then_body, else_body } => {
+                rewrite_dyn_expr(condition, string_bindings, shapes, shadowed, seq);
+                let mut t = string_bindings.clone();
+                rewrite_dyn_stmts(then_body, &mut t, shapes, shadowed, seq);
+                let mut e = string_bindings.clone();
+                rewrite_dyn_stmts(else_body, &mut e, shapes, shadowed, seq);
+            }
+            Statement::While { condition, body } => {
+                rewrite_dyn_expr(condition, string_bindings, shapes, shadowed, seq);
+                let mut b = string_bindings.clone();
+                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq);
+            }
+            Statement::For { name, iterable, body } => {
+                rewrite_dyn_expr(iterable, string_bindings, shapes, shadowed, seq);
+                let mut b = string_bindings.clone();
+                b.remove(name);
+                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq);
+            }
+            Statement::Match { scrutinee, arms } => {
+                rewrite_dyn_expr(scrutinee, string_bindings, shapes, shadowed, seq);
+                for arm in arms {
+                    let mut b = string_bindings.clone();
+                    rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq);
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_dyn_expr(
+    expr: &mut Expr,
+    string_bindings: &BTreeSet<String>,
+    shapes: &BTreeMap<String, ValueShape>,
+    shadowed: &BTreeSet<String>,
+    seq: &mut usize,
+) {
+    match expr {
+        Expr::Call { callee, arguments } => {
+            for arg in arguments.iter_mut() {
+                rewrite_dyn_expr(arg, string_bindings, shapes, shadowed, seq);
+            }
+            if let Expr::Variable(name) = callee.as_ref() {
+                if name == "eval" && arguments.len() == 1 && !shadowed.contains("eval") {
+                    arguments[0] = clone_if_var(std::mem::replace(&mut arguments[0], Expr::Boolean(false)));
+                    *callee = Box::new(Expr::Variable("std::code::eval".into()));
+                    return;
+                }
+                if name == "apply" && arguments.len() == 3 && !shadowed.contains("apply") {
+                    if matches!(arguments[2], Expr::Array(_)) {
+                        let mut drained = std::mem::take(arguments).into_iter();
+                        let m = drained.next().unwrap();
+                        let f = drained.next().unwrap();
+                        let Expr::Array(items) = drained.next().unwrap() else { unreachable!() };
+                        *expr = build_apply_expr(m, f, items, false, shapes, seq);
+                        return;
+                    }
+                    arguments[0] = clone_if_var(std::mem::replace(&mut arguments[0], Expr::Boolean(false)));
+                    arguments[1] = clone_if_var(std::mem::replace(&mut arguments[1], Expr::Boolean(false)));
+                    *callee = Box::new(Expr::Variable("std::code::apply".into()));
+                    return;
+                }
+            }
+            if let Expr::Field { base, name: fun_name } = callee.as_ref() {
+                if let Expr::Variable(mod_var) = base.as_ref() {
+                    if string_bindings.contains(mod_var) && !is_string_builtin_method(fun_name) {
+                        let mod_expr = Expr::Variable(mod_var.clone());
+                        let fun_expr = if string_bindings.contains(fun_name) {
+                            Expr::Variable(fun_name.clone())
+                        } else {
+                            Expr::String(fun_name.clone())
+                        };
+                        let args = std::mem::take(arguments);
+                        *expr = build_apply_expr(mod_expr, fun_expr, args, true, shapes, seq);
+                        return;
+                    }
+                }
+            }
+            rewrite_dyn_expr(callee, string_bindings, shapes, shadowed, seq);
+        }
+        Expr::Case { scrutinee, arms } => {
+            rewrite_dyn_expr(scrutinee, string_bindings, shapes, shadowed, seq);
+            for arm in arms {
+                let mut b = string_bindings.clone();
+                rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq);
+            }
+        }
+        Expr::Typed { expression, .. }
+        | Expr::Unary { operand: expression, .. }
+        | Expr::Field { base: expression, .. }
+        | Expr::Group(expression) => rewrite_dyn_expr(expression, string_bindings, shapes, shadowed, seq),
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            rewrite_dyn_expr(left, string_bindings, shapes, shadowed, seq);
+            rewrite_dyn_expr(right, string_bindings, shapes, shadowed, seq);
+        }
+        Expr::Record { fields, .. } => {
+            for (_, v) in fields {
+                rewrite_dyn_expr(v, string_bindings, shapes, shadowed, seq);
+            }
+        }
+        Expr::Array(items) | Expr::BinaryLiteral(items) => {
+            for item in items {
+                rewrite_dyn_expr(item, string_bindings, shapes, shadowed, seq);
+            }
+        }
+        Expr::MapLiteral(entries) => {
+            for (k, v) in entries {
+                rewrite_dyn_expr(k, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(v, string_bindings, shapes, shadowed, seq);
+            }
+        }
+        Expr::Slice { base, start, end } => {
+            rewrite_dyn_expr(base, string_bindings, shapes, shadowed, seq);
+            if let Some(s) = start { rewrite_dyn_expr(s, string_bindings, shapes, shadowed, seq); }
+            if let Some(e) = end { rewrite_dyn_expr(e, string_bindings, shapes, shadowed, seq); }
+        }
+        Expr::Integer(_)
+        | Expr::UnsignedInteger(_)
+        | Expr::WideInteger(_)
+        | Expr::Float(_)
+        | Expr::Boolean(_)
+        | Expr::String(_)
+        | Expr::Atom(_)
+        | Expr::Char(_)
+        | Expr::Variable(_)
+        | Expr::Comprehension { .. } => {}
+    }
 }
