@@ -186,7 +186,7 @@ impl SessionProgram{
   let memory_limit=options.max_memory_bytes;
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
-  let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
@@ -208,6 +208,18 @@ impl SessionProgram{
 /// A closed set of concrete, synchronous ordinary functions. Construction
 /// verifies each function against the linked definitions and runtime intrinsics,
 /// and resolves calls to ordinary functions, builtins, and declared NIFs.
+impl crate::cranelift_jit::ResumableCalleeHost for Program {
+ fn call_resumable(
+  &self,
+  callee: &str,
+  args: &[Value],
+  options: Options,
+  caller_frame: Option<crate::owned_async::FrameLocation>,
+ ) -> Outcome {
+  self.run_resumable_with_prefix(callee, args, options, caller_frame)
+ }
+}
+
 pub struct Program{
  functions:Vec<PreparedFunction>,
  function_ids:HashMap<String,usize>,
@@ -350,7 +362,7 @@ impl Program{
   let call_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   Ok(Self{functions,function_ids,value_signatures,heap_operations,const_tables,nif_targets,
-   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new(fn_count),
+   pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new_with_bridge(fn_count,true),
    llvm_kernel:std::sync::OnceLock::new(),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
@@ -404,7 +416,7 @@ impl Program{
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
   if engine==Engine::CraneliftJit{
    return self.jit_entry(entry).and_then(|compiled|match compiled{
-    Some(image)=>image.run(entry,parameters,&options,||self.run_resumable(entry,parameters,options.clone())).ok_or_else(||Error::InvalidPlan(format!("missing prepared JIT entry {entry}"))),
+    Some(image)=>image.run_with_resumable_host(entry,parameters,&options,Some(self),||self.run_resumable_with_native(entry,parameters,options.clone())).ok_or_else(||Error::InvalidPlan(format!("missing prepared JIT entry {entry}"))),
     None=>Ok(self.run_resumable_with_native(entry,parameters,options)),
    }).unwrap_or_else(|error|Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:Some(error)});
   }
@@ -416,7 +428,7 @@ impl Program{
      let fuel_acc=self.fuel_counts[id].load(Ordering::Relaxed);
      let fuel_threshold=threshold.saturating_mul(JIT_FUEL_PROMOTION_MULTIPLIER);
      if calls>=threshold||fuel_acc>=fuel_threshold{
-      if let Some(out)=self.cranelift_program(entry).ok().and_then(|prog|prog.run(entry,parameters,&options,||self.run_resumable(entry,parameters,options.clone()))){
+      if let Some(out)=self.cranelift_program(entry).ok().and_then(|prog|prog.run_with_resumable_host(entry,parameters,&options,Some(self),||self.run_resumable_with_native(entry,parameters,options.clone()))){
        return out;
       }
      }
@@ -436,7 +448,7 @@ impl Program{
     return out;
    }
   }
-  let mut runner=Runner{program:self,session:None,allow_native_callees:false,remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:self,session:None,allow_native_callees:false,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
   let result=match runner.execute(entry,parameters){
    Ok(reply)=>runner.settle_fuel().map(|()|reply),
@@ -838,7 +850,7 @@ const FUEL_GRANULE:u64=256;
 const CONTROL_INTERVAL:u32=1024;
 struct Runner<'a>{
  program:&'a Program,options:Options,remaining:u64,pending:u64,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
- session:Option<&'a SessionProgram>,allow_native_callees:bool,retained:Vec<Value>,retained_bytes:usize,
+ session:Option<&'a SessionProgram>,allow_native_callees:bool,caller_prefix:Vec<crate::owned_async::FrameLocation>,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
 }
 impl<'a> Runner<'a>{
@@ -1591,7 +1603,8 @@ impl<'a> Runner<'a>{
    CallTarget::Stacktrace=>{
     if let Some(dest)=dest{
      let count=self.frames.len();
-     let locations:Vec<_>=self.frames.iter().enumerate().skip(count.saturating_sub(64)).map(|(i,frame)|{
+     let mut locations:Vec<_>=self.caller_prefix.clone();
+     locations.extend(self.frames.iter().enumerate().skip(count.saturating_sub(64)).map(|(i,frame)|{
       let m=&frame.machine;
       let op=if i+1<count{m.cursor.next_op.saturating_sub(1)}else{m.cursor.next_op};
       let loc=m.function.location(m.cursor.block,op);
@@ -1601,7 +1614,8 @@ impl<'a> Runner<'a>{
        precision:if i+1<count{"continuation"}else{"interpreter"},
        file:m.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
       }
-     }).collect();
+     }));
+     if locations.len()>64{locations.drain(..locations.len()-64);}
      let trace=crate::owned_async::format_stacktrace(&locations);
      self.frames.last_mut().unwrap().machine.write(dest,Value::Text(trace))?;
     }
@@ -1710,7 +1724,7 @@ mod vector_tests{
   frame.machine.cursor.entered=true;
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
-  let mut runner=Runner{program:&program,session:None,allow_native_callees:false,remaining:options.fuel,options,frames:Vec::new(),
+  let mut runner=Runner{program:&program,session:None,allow_native_callees:false,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
    pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
   runner.push(frame).unwrap();
   runner.control().unwrap();

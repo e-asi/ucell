@@ -46,13 +46,14 @@ impl Program {
             .clone()
     }
 
+    #[cfg(test)]
     pub(super) fn run_resumable(
         &self,
         entry: &str,
         parameters: &[Value],
         options: Options,
     ) -> Outcome {
-        self.run_resumable_inner(entry, parameters, options, false)
+        self.run_resumable_inner(entry, parameters, options, false, Vec::new())
     }
 
     pub(super) fn run_resumable_with_native(
@@ -61,7 +62,18 @@ impl Program {
         parameters: &[Value],
         options: Options,
     ) -> Outcome {
-        self.run_resumable_inner(entry, parameters, options, true)
+        self.run_resumable_inner(entry, parameters, options, true, Vec::new())
+    }
+
+    pub(super) fn run_resumable_with_prefix(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: Options,
+        caller_frame: Option<crate::owned_async::FrameLocation>,
+    ) -> Outcome {
+        let prefix = caller_frame.into_iter().collect();
+        self.run_resumable_inner(entry, parameters, options, true, prefix)
     }
 
     fn run_resumable_inner(
@@ -70,11 +82,13 @@ impl Program {
         parameters: &[Value],
         options: Options,
         allow_native_callees: bool,
+        caller_prefix: Vec<crate::owned_async::FrameLocation>,
     ) -> Outcome {
         let mut runner = Runner {
             program: self,
             session: None,
             allow_native_callees,
+            caller_prefix,
             remaining: options.fuel,
             options,
             frames: Vec::new(),
@@ -324,11 +338,12 @@ impl CompiledHost<'_, '_> {
             deadline: self.runner.options.deadline,
         };
         let mut stackless = false;
-        let Some(outcome) = compiled.run_with_host(
+        let Some(outcome) = compiled.run_with_hosts(
             callee_name,
             &arg_vals,
             &callee_options,
             None,
+            Some(self.runner.program),
             true,
             || {
                 stackless = true;
@@ -753,5 +768,92 @@ mod tests {
         let f_heap = program.run_resumable("entry", &[Value::U64(1000)], tight_fuel);
         assert_eq!(f_mixed.error, Some(Error::FuelExceeded));
         assert_eq!(f_mixed.error, f_heap.error);
+    }
+
+    #[test]
+    fn native_caller_bridges_ineligible_callee_and_keeps_hot_path_native() {
+        let source = r#"
+            fn cold_helper(x: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                print_u64(x);
+                return x + len(trace) - len(trace) + 7;
+            }
+            fn hot_entry(trigger: bool, n: u64) -> u64 {
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+                if trigger -> begin
+                    return cold_helper(acc);
+                end end
+                return acc;
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+
+        // Hot path does not touch the bridged callee: stays pure native-stack.
+        let hot = program.run("hot_entry", &[Value::Bool(false), Value::U64(100)], Options::default());
+        let hot_oracle = program.run_resumable("hot_entry", &[Value::Bool(false), Value::U64(100)], Options::default());
+        assert_eq!(hot.error, None);
+        assert_eq!(hot.stats.jit_frames, "native-stack");
+        assert_eq!(hot.reply, Some(Value::U64(4950)));
+        assert_eq!((hot.reply, &hot.output), (hot_oracle.reply, &hot_oracle.output));
+
+        // Cold branch triggers Native -> Resumable bridge: reports mixed and matches oracle.
+        let cold = program.run("hot_entry", &[Value::Bool(true), Value::U64(100)], Options::default());
+        let cold_oracle = program.run_resumable("hot_entry", &[Value::Bool(true), Value::U64(100)], Options::default());
+        assert_eq!(cold.error, None);
+        assert_eq!(cold.stats.jit_frames, "mixed");
+        assert_eq!(cold.reply, Some(Value::U64(4957)));
+        assert!(cold.stats.max_depth >= 2);
+        assert_eq!((cold.reply, &cold.output), (cold_oracle.reply, &cold_oracle.output));
+
+        // Depth limit propagation across Native -> Resumable bridge.
+        let tight_depth = Options { max_depth: 1, ..Options::default() };
+        let d_out = program.run("hot_entry", &[Value::Bool(true), Value::U64(5)], tight_depth.clone());
+        let d_oracle = program.run_resumable("hot_entry", &[Value::Bool(true), Value::U64(5)], tight_depth);
+        assert_eq!(d_out.error, Some(Error::DepthExceeded));
+        assert_eq!(d_out.error, d_oracle.error);
+
+        // Output limit propagation across Native -> Resumable bridge.
+        let tight_out = Options { max_output_bytes: 2, ..Options::default() };
+        let o_out = program.run("hot_entry", &[Value::Bool(true), Value::U64(100)], tight_out.clone());
+        let o_oracle = program.run_resumable("hot_entry", &[Value::Bool(true), Value::U64(100)], tight_out);
+        assert_eq!(o_out.error, Some(Error::OutputExceeded));
+        assert_eq!(o_out.error, o_oracle.error);
+    }
+
+    #[test]
+    fn native_to_resumable_to_native_roundtrip_matches_oracle() {
+        let source = r#"
+            fn native_leaf(n: u64) -> u64 {
+                i: u64 = 0;
+                acc: u64 = 0;
+                while i < n {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+                return acc;
+            }
+            fn resumable_mid(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                v: u64 = native_leaf(n);
+                print_u64(v);
+                return v + len(trace) - len(trace) + 1;
+            }
+            fn native_root(n: u64) -> u64 {
+                return resumable_mid(n) * 2;
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let out = program.run("native_root", &[Value::U64(100)], Options::default());
+        let oracle = program.run_resumable("native_root", &[Value::U64(100)], Options::default());
+        assert_eq!(out.error, None);
+        assert_eq!(out.stats.jit_frames, "mixed");
+        assert_eq!(out.reply, Some(Value::U64(9902)));
+        assert!(out.stats.max_depth >= 3);
+        assert_eq!((out.reply, &out.output), (oracle.reply, &oracle.output));
     }
 }

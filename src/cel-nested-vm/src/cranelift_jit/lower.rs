@@ -2413,6 +2413,7 @@ pub(super) fn compile_function(
     trampoline_id: FuncId,
     internal_ids: &HashMap<String, FuncId>,
     functions: &HashMap<&str, &Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
     dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
@@ -2446,7 +2447,8 @@ pub(super) fn compile_function(
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
                 if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
-                    || super::codecs::operation(name).is_some() || super::host_call::recognizes(name) {
+                    || super::codecs::operation(name).is_some() || super::host_call::recognizes(name)
+                    || bridged_callees.contains(name.as_str()) {
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
@@ -3476,6 +3478,33 @@ pub(super) fn compile_function(
                         let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
                         regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
                             let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8*i as i32);
+                            unpack_slot_from_i64(&mut builder, raw, ty)
+                        }).collect();
+                    }
+                }
+                Op::Call { name, args, .. } | Op::CallUnit { name, args } if bridged_callees.contains(name.as_str()) => {
+                    let dest = match op { Op::Call { dest, .. } => Some(*dest), _ => None };
+                    let id = super::host_call::intern_resumable_bridge(host_calls, name, func, b_idx, op_idx, args, dest)?;
+                    let mut offset = 0;
+                    for arg in args {
+                        for &value in &regs[arg.0] {
+                            let ty = builder.func.dfg.value_type(value);
+                            let raw = pack_slot_to_i64(&mut builder, value, ty);
+                            store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, offset, raw);
+                            offset += 8;
+                        }
+                    }
+                    builder.ins().store(MemFlags::trusted(), next_rem, ctx_ptr, super::OFF_CALL_REM_DEPTH);
+                    let id = builder.ins().iconst(types::I32, i64::from(id));
+                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id]);
+                    let status = builder.inst_results(call)[0];
+                    let next = builder.create_block();
+                    builder.ins().brif(status, fault_block, &[status], next, &[]);
+                    builder.switch_to_block(next);
+                    if let Some(dest) = dest {
+                        let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported bridge result")?;
+                        regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                            let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8 * i as i32);
                             unpack_slot_from_i64(&mut builder, raw, ty)
                         }).collect();
                     }

@@ -237,6 +237,10 @@ enum Target {
     Pattern(Arc<heap_codec::Prepared>),
     ConstTable(Arc<ConstTable>),
     FlatConstTable(Arc<FlatConstTable>),
+    ResumableBridge {
+        callee: String,
+        caller_frame: crate::owned_async::FrameLocation,
+    },
 }
 
 pub(super) struct Call {
@@ -284,6 +288,45 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     Ok(index)
 }
 
+pub(super) fn intern_resumable_bridge(
+    calls: &mut Calls,
+    name: &str,
+    function: &Function,
+    block_idx: usize,
+    op_idx: usize,
+    args: &[Reg],
+    dest: Option<Reg>,
+) -> Result<u32, String> {
+    let mut offset = 0usize;
+    let arguments = args.iter().map(|arg| {
+        let shape = &function.kinds[arg.0];
+        let width = ShapeLayout::of(shape).ok_or("unsupported bridge argument")?.slots.len();
+        let start = offset;
+        offset = offset.checked_add(width).ok_or("bridge argument width overflow")?;
+        Ok((shape.clone(), start..offset))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let result = dest.map(|r| function.kinds[r.0].clone());
+    let loc = function.location(block_idx, op_idx);
+    let caller_frame = crate::owned_async::FrameLocation {
+        function: crate::service_events::clipped(&function.name, 512),
+        segment: 0,
+        waiting_for: None,
+        block: Some(block_idx),
+        operation: Some(op_idx + 1),
+        precision: "continuation",
+        file: function.file.clone(),
+        line: loc.map(|l| l.line),
+        column: loc.map(|l| l.column),
+    };
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::ResumableBridge { callee: name.to_owned(), caller_frame },
+        arguments,
+        result,
+    });
+    Ok(index)
+}
+
 fn nif_argument<'a>(ctx: &'a JitContext, shape: &ValueShape, range: Range<usize>) -> Result<Argument<'a>, Fault> {
     let invalid = || Fault::InvalidPlan("invalid NIF argument".into());
     let word = *ctx.arg_slots.get(range).and_then(|slots|slots.first()).ok_or_else(invalid)?;
@@ -303,15 +346,17 @@ fn nif_argument<'a>(ctx: &'a JitContext, shape: &ValueShape, range: Range<usize>
 fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
     super::vec::sync_all_vec_lens(ctx);
     let invalid = FAULT_INVALID_VALUE as u8;
-    let mut bytes = 0usize;
-    let mut work = 0u64;
-    for (shape, range) in &call.arguments {
-        let slots = ctx.arg_slots.get(range.clone()).ok_or(invalid)?;
-        let (size, cost) = codecs::measure(ctx, shape, slots).ok_or(invalid)?;
-        bytes = bytes.saturating_add(size);
-        work = work.saturating_add(cost);
+    if !matches!(call.target, Target::ResumableBridge { .. }) {
+        let mut bytes = 0usize;
+        let mut work = 0u64;
+        for (shape, range) in &call.arguments {
+            let slots = ctx.arg_slots.get(range.clone()).ok_or(invalid)?;
+            let (size, cost) = codecs::measure(ctx, shape, slots).ok_or(invalid)?;
+            bytes = bytes.saturating_add(size);
+            work = work.saturating_add(cost);
+        }
+        codecs::preflight(ctx, None, bytes, work)?;
     }
-    codecs::preflight(ctx, None, bytes, work)?;
     let result = match &call.target {
         Target::Nif { module, function } => {
             let args = call.arguments.iter().map(|(shape,range)|nif_argument(ctx,shape,range.clone()));
@@ -387,6 +432,64 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             }
             let refs = args.iter().collect::<Vec<_>>();
             Some(op.execute(&refs).map_err(|msg| { ctx.codec_error = Some(msg); FAULT_CODEC as u8 })?)
+        }
+        Target::ResumableBridge { callee, caller_frame } => {
+            let Some(host) = ctx.resumable_host else {
+                ctx.codec_error = Some(format!("resumable host not attached for {callee}"));
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            ctx.sync_pure_heap_bytes();
+            let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+            ctx.slice_granted = 0;
+            ctx.slice_fuel = 0;
+            if tail > ctx.fuel_limit.saturating_sub(ctx.fuel_used) {
+                ctx.fuel_used = ctx.fuel_limit;
+                return Err(super::FAULT_FUEL as u8);
+            }
+            ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
+            let avail_depth = ctx.call_rem_depth as usize;
+            if avail_depth == 0 {
+                return Err(super::FAULT_DEPTH as u8);
+            }
+            let mut args = Vec::with_capacity(call.arguments.len());
+            for (shape, range) in &call.arguments {
+                let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                args.push(value);
+            }
+            let base_mem = ctx.heap_bytes;
+            let callee_options = crate::eval::Options {
+                fuel: ctx.fuel_limit.saturating_sub(ctx.fuel_used),
+                max_depth: avail_depth,
+                max_memory_bytes: ctx.max_memory_bytes.saturating_sub(base_mem),
+                max_output_bytes: ctx.max_output_bytes.saturating_sub(ctx.output.len()),
+                cancel: ctx.cancel.cloned(),
+                deadline: ctx.has_deadline.then_some(ctx.deadline),
+            };
+            ctx.used_resumable_bridge = true;
+            let outcome = host.call_resumable(callee, &args, callee_options, Some(caller_frame.clone()));
+            if !outcome.output.is_empty() {
+                let needed = ctx.output.len().saturating_add(outcome.output.len());
+                if needed > ctx.max_output_bytes {
+                    return Err(super::FAULT_OUTPUT as u8);
+                }
+                if !super::map::check_mem(ctx, outcome.output.len()) {
+                    return Err(FAULT_MEMORY as u8);
+                }
+                ctx.output.extend_from_slice(&outcome.output);
+            }
+            ctx.fuel_used = ctx.fuel_used.saturating_add(outcome.stats.fuel_used).min(ctx.fuel_limit);
+            let rem_fuel = ctx.fuel_limit.saturating_sub(ctx.fuel_used);
+            let next_slice = rem_fuel.min(super::FUEL_SLICE as u64) as i64;
+            ctx.slice_granted = next_slice;
+            ctx.slice_fuel = next_slice;
+            let reached_rem = ctx.call_rem_depth.saturating_sub(outcome.stats.max_depth as u64);
+            ctx.peak_depth = ctx.peak_depth.min(reached_rem);
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+            if let Some(error) = outcome.error {
+                ctx.bridge_error = Some(error);
+                return Err(super::FAULT_BRIDGE as u8);
+            }
+            outcome.reply
         }
     };
     match (&call.result, result) {
