@@ -67,6 +67,27 @@ skip_pattern_prefix<T>(list: List<T>, count: u64): List<T> ->
     },
     rest.
 
+
+pattern_is_cons<T>(list: List<T>): u64 ->
+    case list of
+        List::Empty -> 0;
+        List::Cons(_) -> 1
+    end.
+
+pattern_head<T>(list: List<T>): T ->
+    case list of
+        List::Cons(link) -> link.head;
+        List::Empty ->
+            assert(false),
+            pattern_head(List::Empty)
+    end.
+
+pattern_tail<T>(list: List<T>): List<T> ->
+    case list of
+        List::Cons(link) -> read_pattern_tail(link.tail);
+        List::Empty -> List::Empty
+    end.
+
 // Private constructor used by list literals, which produce a List<T> directly.
 build_literal_link<T>(head: T, tail: List<T>): List<T> ->
     built: Result<List<T>, String> = cons(head, tail),

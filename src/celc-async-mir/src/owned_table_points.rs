@@ -177,6 +177,61 @@ pub(super) fn is_inline_point(program: &Program, name: &str) -> bool {
     })
 }
 
+fn collect_helper_awaits(
+    expr: &Expr,
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+    ok: &mut bool,
+    found_point: &mut bool,
+    found_non_close: &mut bool,
+) {
+    if !*ok { return; }
+    if let Expr::Unary { operator, operand } = expr {
+        if operator == "await" {
+            let mut call = operand.as_ref();
+            while let Expr::Group(inner) = call { call = inner; }
+            let Expr::Call { callee, arguments } = call else { *ok = false; return; };
+            let Some(name) = ast::runtime_primitives::direct_callee(callee) else { *ok = false; return; };
+            let table_idx = table_point_index(name).or_else(|| table_forwarders.get(name).copied());
+            let p4_ok = packet4_index(name).is_some() || p4_forwarders.contains_key(name);
+            let helper_ok = inline_helpers.contains(name);
+            if table_idx.is_none() && !p4_ok && !helper_ok {
+                *ok = false;
+                return;
+            }
+            *found_point = true;
+            if p4_ok || helper_ok || table_idx.is_some_and(|i| POINTS[i].operation != "close") {
+                *found_non_close = true;
+            }
+            for arg in arguments {
+                collect_helper_awaits(arg, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+            }
+            return;
+        }
+    }
+    let mut clone_expr = expr.clone();
+    ast::ast_walk::children(&mut clone_expr, &mut |child| {
+        collect_helper_awaits(child, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+    });
+}
+
+fn body_only_inline_awaits(
+    body: &[Statement],
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+) -> (bool, bool) {
+    let mut ok = true;
+    let mut found_point = false;
+    let mut found_non_close = false;
+    let mut body_copy = body.to_vec();
+    ast::ast_walk::block(&mut body_copy, &mut |expr| {
+        collect_helper_awaits(expr, table_forwarders, p4_forwarders, inline_helpers, &mut ok, &mut found_point, &mut found_non_close);
+    });
+    (ok && found_point, found_non_close)
+}
+
 pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
     let mut table_forwarders = HashMap::<String, usize>::new();
     let mut p4_forwarders = HashMap::<String, usize>::new();
@@ -189,21 +244,103 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
             }
         }
     }
+    // Greatest fixed point of local async helper functions whose awaits are all
+    // table/packet4 points (or other inlineable helpers).
+    let mut inline_helpers = std::collections::HashSet::<String>::new();
+    let mut helper_defs = HashMap::<String, &Function>::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if f.is_async
+                && f.type_params.is_empty()
+                && !f.body.is_empty()
+                && f.name != source.name
+                && (!f.name.starts_with("__cel_") || f.name.starts_with("__cel_mod_"))
+                && !is_table_point(&f.name)
+                && packet4_index(&f.name).is_none()
+                && !table_forwarders.contains_key(&f.name)
+                && !p4_forwarders.contains_key(&f.name)
+            {
+                inline_helpers.insert(f.name.clone());
+                helper_defs.insert(f.name.clone(), f);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let snapshot = inline_helpers.clone();
+        for name in snapshot {
+            let f = helper_defs[&name];
+            if !body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers).0 {
+                inline_helpers.remove(&name);
+                changed = true;
+            }
+        }
+    }
+    // Keep void close-only cleanup helpers (e.g., `defer { await close_all(...); }`)
+    // as explicit async awaits when called directly from `source`, while still
+    // allowing them to be inlined transitively inside larger inlineable helpers.
+    let source_inline_helpers: std::collections::HashSet<String> = inline_helpers
+        .iter()
+        .filter(|name| {
+            let f = helper_defs[name.as_str()];
+            let is_void = f.output.is_none();
+            let (_, has_non_close) =
+                body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers);
+            !(is_void && !has_non_close && !name.starts_with("__cel_mod_"))
+        })
+        .cloned()
+        .collect();
+
     let mut used_table = [false; POINTS.len()];
     let mut used_p4 = [false; PACKET4_POINTS.len()];
+    let mut used_helpers = std::collections::HashSet::<String>::new();
     let mut source = source.clone();
     ast::ast_walk::block(&mut source.body, &mut |expr| {
-        expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders)
+        expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &source_inline_helpers, &mut used_helpers)
     });
-    if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) { return None; }
+
+    // Transitively rewrite any referenced inline helpers and convert them to sync.
+    let mut rewritten_helpers = HashMap::<String, Function>::new();
+    let mut queue: Vec<String> = used_helpers.iter().cloned().collect();
+    while let Some(hname) = queue.pop() {
+        if rewritten_helpers.contains_key(&hname) { continue; }
+        let mut hfunc = helper_defs[&hname].clone();
+        hfunc.is_async = false;
+        let mut child_helpers = std::collections::HashSet::<String>::new();
+        ast::ast_walk::block(&mut hfunc.body, &mut |expr| {
+            expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &inline_helpers, &mut child_helpers)
+        });
+        for ch in child_helpers {
+            if used_helpers.insert(ch.clone()) {
+                queue.push(ch);
+            }
+        }
+        rewritten_helpers.insert(hname, hfunc);
+    }
+
+    if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) && rewritten_helpers.is_empty() {
+        return None;
+    }
 
     let mut program = program.clone();
-    let dst = program.items.iter_mut().find_map(|item| match item {
-        Item::Function(f) if f.name == source.name => Some(f),
-        _ => None,
-    })?;
     let source_name = source.name.clone();
-    *dst = source;
+    let mut replaced_source = false;
+    for item in &mut program.items {
+        if let Item::Function(f) = item {
+            if f.name == source_name {
+                *f = source.clone();
+                replaced_source = true;
+            } else if let Some(rewritten) = rewritten_helpers.remove(&f.name) {
+                *f = rewritten;
+            }
+        }
+    }
+    if !replaced_source { return None; }
+
+    let mut span_owners = vec![source_name];
+    span_owners.extend(used_helpers.iter().cloned());
+
     for (point, used) in POINTS.iter().zip(used_table) {
         let (callee, stub) = (point.name, point.stub);
         if !used { continue; }
@@ -213,10 +350,12 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         })?;
         signature.name = stub.into();
         signature.is_async = false;
-        if let Some(spans) = program.spans.get_mut(&source_name) {
-            for (name, _) in &mut spans.calls {
-                if name == callee || table_forwarders.get(name.as_str()).is_some_and(|&i| POINTS[i].name == callee) {
-                    *name = stub.into();
+        for owner in &span_owners {
+            if let Some(spans) = program.spans.get_mut(owner) {
+                for (name, _) in &mut spans.calls {
+                    if name == callee || table_forwarders.get(name.as_str()).is_some_and(|&i| POINTS[i].name == callee) {
+                        *name = stub.into();
+                    }
                 }
             }
         }
@@ -230,10 +369,12 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         })?;
         signature.name = stub.into();
         signature.is_async = false;
-        if let Some(spans) = program.spans.get_mut(&source_name) {
-            for (name, _) in &mut spans.calls {
-                if name == callee || p4_forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
-                    *name = stub.into();
+        for owner in &span_owners {
+            if let Some(spans) = program.spans.get_mut(owner) {
+                for (name, _) in &mut spans.calls {
+                    if name == callee || p4_forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
+                        *name = stub.into();
+                    }
                 }
             }
         }
@@ -248,8 +389,12 @@ fn expression(
     used_p4: &mut [bool; PACKET4_POINTS.len()],
     table_forwarders: &HashMap<String, usize>,
     p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+    used_helpers: &mut std::collections::HashSet<String>,
 ) {
-    ast::ast_walk::children(value, &mut |child| expression(child, used_table, used_p4, table_forwarders, p4_forwarders));
+    ast::ast_walk::children(value, &mut |child| {
+        expression(child, used_table, used_p4, table_forwarders, p4_forwarders, inline_helpers, used_helpers)
+    });
     let Expr::Unary { operator, operand } = value else { return };
     if operator != "await" { return; }
     let mut call = operand.as_mut();
@@ -266,6 +411,12 @@ fn expression(
         used_p4[index] = true;
         *value = Expr::Call {
             callee: Box::new(Expr::Variable(PACKET4_POINTS[index].1.into())),
+            arguments: std::mem::take(arguments),
+        };
+    } else if inline_helpers.contains(name) {
+        used_helpers.insert(name.to_owned());
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(name.to_owned())),
             arguments: std::mem::take(arguments),
         };
     }

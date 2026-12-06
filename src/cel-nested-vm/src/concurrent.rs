@@ -32,7 +32,7 @@ fn is_table_module(module: &str) -> bool {
     )
 }
 
-struct TableEntry {
+pub(crate) struct TableEntry {
     table: ManagedTable,
     access: AtomicU8,
 }
@@ -69,7 +69,7 @@ impl TableEntry {
     }
 }
 
-enum Resource {
+pub(crate) enum Resource {
     Table(Box<TableEntry>),
     Atomic(atomic::Atomic),
     Mutex(Arc<mutex::ActorMutex>),
@@ -160,12 +160,42 @@ impl Resources {
         self.by_heir.entry(heir).or_default().insert(id);
     }
 }
-#[derive(Default)]
+#[repr(C)]
+pub(super) struct FastAtomicU64 {
+    pub(super) id: AtomicU64,
+    pub(super) val: AtomicU64,
+}
+const _: () = assert!(std::mem::size_of::<FastAtomicU64>() == 16);
+
+impl Default for FastAtomicU64 {
+    fn default() -> Self {
+        Self {
+            id: AtomicU64::new(0),
+            val: AtomicU64::new(0),
+        }
+    }
+}
+
+pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
+
 pub(crate) struct Registry {
     resources: Arc<RwLock<Resources>>,
     slots: slot_dir::SlotDirectory<Resource>,
+    fast_u64: Arc<[FastAtomicU64]>,
     waiters: mutex::Waiters,
     reclaimer: Arc<reclaim::Reclaimer>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            resources: Arc::default(),
+            slots: slot_dir::SlotDirectory::default(),
+            fast_u64: (0..MAX_RESOURCES).map(|_| FastAtomicU64::default()).collect(),
+            waiters: mutex::Waiters::default(),
+            reclaimer: Arc::default(),
+        }
+    }
 }
 
 pub(crate) enum Action {
@@ -385,6 +415,21 @@ impl Registry {
         };
         let id = slot_dir::encode_handle(slot_idx, gen_tag);
         let is_table = matches!(resource, Resource::Table(_));
+        let resource = match resource {
+            Resource::Atomic(atomic::Atomic::Unsigned(cell)) => {
+                let initial = cell.into_inner();
+                self.fast_u64[slot_idx].val.store(initial, Ordering::Relaxed);
+                self.fast_u64[slot_idx].id.store(id, Ordering::Release);
+                Resource::Atomic(atomic::Atomic::UnsignedSlot {
+                    pool: Arc::clone(&self.fast_u64),
+                    slot: slot_idx,
+                })
+            }
+            other => {
+                self.fast_u64[slot_idx].id.store(0, Ordering::Release);
+                other
+            }
+        };
         self.slots.install(slot_idx, id, owner, resource);
         if is_table {
             state.table_ids.insert(id);
@@ -422,6 +467,7 @@ impl Registry {
             if handles.is_empty() {
                 state.by_owner.remove(&owner);
             }
+            self.fast_u64[slot_idx].id.store(0, Ordering::Release);
             let entry = self.slots.detach_slot(slot_idx, id);
             state.free_slots.push(slot_idx);
             entry
@@ -478,6 +524,7 @@ impl Registry {
                 state.table_ids.remove(&id);
                 debug_assert_eq!(creator, owner);
                 state.unregister_name(id);
+                self.fast_u64[slot_idx].id.store(0, Ordering::Release);
                 detached.push(self.slots.detach_slot(slot_idx, id));
                 state.free_slots.push(slot_idx);
             }
@@ -512,6 +559,9 @@ impl Registry {
         Self::dispose_tables_with(&self.resources, &self.reclaimer, tables);
     }
     pub(crate) fn finish(&self) {
+        for slot in self.fast_u64.iter() {
+            slot.id.store(0, Ordering::Release);
+        }
         self.slots.drain_all();
         self.reclaimer.finish();
     }
@@ -590,7 +640,217 @@ impl Registry {
         }
     }
 
-    pub(crate) fn table_get_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    #[inline]
+    pub(crate) fn clone_table_slot(&self, id: u64) -> Option<TableSlot> {
+        self.slots.clone_arc(id)
+    }
+
+    #[inline]
+    pub(crate) fn table_get_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+        key: &[u8],
+    ) -> Result<Option<cel_table::SmallBytes>, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let out = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.get(key).map(|s| s.bytes),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.get(key).map(|s| s.bytes),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    #[inline]
+    pub(crate) fn table_get_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+        key: &[u8],
+        little: bool,
+    ) -> Result<Option<Option<u64>>, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let out = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.get_u64(key, little),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.get_u64(key, little),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    #[inline]
+    pub(crate) fn table_scan_for_each_on_slot<E>(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        cursor: u64,
+        limit: u64,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<Result<(u64, usize), String>, E> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Ok(Err("closed, foreign or incorrect shared resource handle".into()));
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        if let Err(e) = entry.check_access(owner, creator, false) {
+            return Ok(Err(e));
+        }
+        let reclaim::ManagedTable::Set(t) = &entry.table else {
+            return Ok(Err("closed, foreign or incorrect shared resource handle".into()));
+        };
+        let max_page = limit.min(256) as usize;
+        match t.scan_small_for_each(cursor, max_page, 2 * 1024 * 1024, visit)? {
+            Ok(pair) => Ok(Ok(pair)),
+            Err(e) => Ok(Err(format!("{e:?}"))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn table_put_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+        key: &[u8],
+        val: &[u8],
+        if_absent: bool,
+    ) -> Result<bool, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        if val.len() > 512 * 1024 {
+            return Err("expected Binary up to 524288 bytes".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let cond = if if_absent {
+            cel_table::snapshots::Condition::Absent
+        } else {
+            cel_table::snapshots::Condition::Any
+        };
+        let res = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.put_bytes(std::borrow::Cow::Borrowed(key), val, cond),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.put_bytes(std::borrow::Cow::Borrowed(key), val, cond),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        res.map_err(table::message)
+    }
+
+    #[inline]
+    pub(crate) fn table_remove_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+        key: &[u8],
+    ) -> Result<bool, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let removed = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.remove(key, None),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.remove(key, None),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(removed)
+    }
+
+    #[inline]
+    pub(crate) fn table_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let n = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.len(),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.len(),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(n as u64)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn table_scan_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        cursor: u64,
+        limit: u64,
+    ) -> Result<(u64, Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>), String> {
+        if limit > 1024 {
+            return Err("invalid table scan limit".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::Set(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        t.scan_small(cursor, limit as usize, 512 * 1024).map_err(table::message)
+    }
+
+    #[inline]
+    pub(crate) fn ordered_first_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+    ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.first_small())
+    }
+
+    #[inline]
+    pub(crate) fn ordered_next_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+    ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.next_small(key))
+    }
+
+    pub(crate) fn table_get_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<Option<cel_table::SmallBytes>, String> {
         if key.len() > 4096 {
             return Err("expected Binary up to 4096 bytes".into());
         }
@@ -607,11 +867,77 @@ impl Registry {
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, false)?;
         let out = match &entry.table {
-            reclaim::ManagedTable::Set(t) => t.get(key).map(|s| s.bytes.as_slice().to_vec()),
-            reclaim::ManagedTable::OrderedSet(t) => t.get(key).map(|s| s.bytes.as_slice().to_vec()),
+            reclaim::ManagedTable::Set(t) => t.get(key).map(|s| s.bytes),
+            reclaim::ManagedTable::OrderedSet(t) => t.get(key).map(|s| s.bytes),
             _ => return Err("closed, foreign or incorrect shared resource handle".into()),
         };
         Ok(out)
+    }
+
+    pub(crate) fn table_scan_raw(
+        &self,
+        owner: u64,
+        id: u64,
+        cursor: u64,
+        limit: u64,
+    ) -> Result<(u64, Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>), String> {
+        if limit > 1024 {
+            return Err("invalid table scan limit".into());
+        }
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::Set(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        t.scan_small(cursor, limit as usize, 512 * 1024).map_err(table::message)
+    }
+
+    pub(crate) fn ordered_table_first_raw(
+        &self,
+        owner: u64,
+        id: u64,
+    ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.first_small())
+    }
+
+    pub(crate) fn ordered_table_next_raw(
+        &self,
+        owner: u64,
+        id: u64,
+        key: &[u8],
+    ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
+        if key.len() > 4096 {
+            return Err("expected Binary up to 4096 bytes".into());
+        }
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.next_small(key))
     }
 
     pub(crate) fn table_put_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8], val: &[u8], if_absent: bool) -> Result<bool, String> {
@@ -691,7 +1017,26 @@ impl Registry {
         Ok(out)
     }
 
+    #[inline]
+    pub(crate) fn fast_u64_ptr(&self) -> *const u8 {
+        self.fast_u64.as_ptr() as *const u8
+    }
+
     pub(crate) fn atomic_u64(&self, op: AtomicU64Op, id: u64, arg: u64) -> Result<u64, String> {
+        let fast = &self.fast_u64[slot_dir::slot_index(id)];
+        if id != 0 && fast.id.load(Ordering::Acquire) == id {
+            return match op {
+                AtomicU64Op::Load => Ok(fast.val.load(Ordering::SeqCst)),
+                AtomicU64Op::Store => {
+                    fast.val.store(arg, Ordering::SeqCst);
+                    Ok(1)
+                }
+                AtomicU64Op::FetchAdd => fast
+                    .val
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(arg))
+                    .map_err(|_| "atomic u64 addition overflow".into()),
+            };
+        }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };

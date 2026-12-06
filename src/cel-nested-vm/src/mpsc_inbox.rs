@@ -275,19 +275,33 @@ impl<T> MpscInbox<T> {
     /// Publish a private chain under the same head exchange as a single
     /// direct message. The final node fences the whole chain for prefix reads.
     /// Only the unbounded, pre-admitted scalar path can use this entry.
-    pub(crate) fn push_unbounded_chain(&self, values: impl ExactSizeIterator<Item=T>) -> Result<(), PushError> {
+    pub(crate) fn push_unbounded_chain(&self, values: impl ExactSizeIterator<Item=T>) -> Result<usize, PushError> {
         self.push_unbounded_chain_with(values, || {})
     }
 
     #[cfg(test)]
     pub(crate) fn push_paused_chain_for_test(&self, values: impl ExactSizeIterator<Item=T>, hook:impl FnOnce()) -> Result<(), PushError> {
-        self.push_unbounded_chain_with(values,hook)
+        self.push_unbounded_chain_with(values,hook).map(|_| ())
     }
 
     #[inline]
-    fn push_unbounded_chain_with(&self, values: impl ExactSizeIterator<Item=T>, after_exchange: impl FnOnce()) -> Result<(), PushError> {
+    pub(crate) unsafe fn note_popped_unbounded(&self, popped: usize, empty: bool) {
+        if self.capacity == 0 && self.len.load(Ordering::Relaxed) != 0 {
+            if empty {
+                self.len.store(0, Ordering::Relaxed);
+            } else if popped > 0 {
+                let _ = self.len.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(popped))
+                });
+            }
+        }
+    }
+
+    #[inline]
+    fn push_unbounded_chain_with(&self, values: impl ExactSizeIterator<Item=T>, after_exchange: impl FnOnce()) -> Result<usize, PushError> {
         debug_assert_eq!(self.capacity, 0);
-        debug_assert!((1..=8).contains(&values.len()));
+        let count = values.len();
+        debug_assert!((1..=8).contains(&count));
         if self.closed.load(Ordering::Acquire) { return Err(PushError::Closed); }
         let recycle = self.ensure_initialized();
 
@@ -311,7 +325,7 @@ impl<T> MpscInbox<T> {
             else { unsafe { (*chain.last).next.store(node,Ordering::Relaxed); } }
             chain.last = node;
         }
-        if chain.first.is_null(){return Ok(());}
+        if chain.first.is_null(){return Ok(self.len.load(Ordering::Relaxed));}
         let first = chain.first;
         let last = chain.last;
         chain.first = ptr::null_mut();
@@ -324,7 +338,7 @@ impl<T> MpscInbox<T> {
         let link=Link{prev,first};
         after_exchange();
         drop(link);
-        Ok(())
+        Ok(self.len.fetch_add(count, Ordering::Relaxed).saturating_add(count))
     }
 
     /// Nonblocking single-consumer receive. None may mean a producer has

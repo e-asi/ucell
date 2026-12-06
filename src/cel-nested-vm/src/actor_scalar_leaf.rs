@@ -346,7 +346,7 @@ impl Leaf {
         })
     }
 
-    fn eval(
+    pub(super) fn eval(
         &self,
         image: &Arc<CodeImage>,
         state: &mut [Value],

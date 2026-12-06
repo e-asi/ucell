@@ -122,9 +122,9 @@ impl State{
   }
   Ok(Bytes{global:Arc::clone(&self.bytes),caller:caller_bytes,count})
  }
- fn inbox(&mut self,caller:u64)->&mut Inbox{self.inboxes.entry(caller).or_insert_with(||Inbox{queue:Arc::new(RefMailbox::new(self.capacity)),pending:0,bytes:Arc::new(AtomicUsize::new(0))})}
+ fn inbox(&mut self,caller:u64)->&mut Inbox{let cap=if self.capacity==0{usize::MAX}else{self.capacity};self.inboxes.entry(caller).or_insert_with(||Inbox{queue:Arc::new(RefMailbox::new(cap)),pending:0,bytes:Arc::new(AtomicUsize::new(0))})}
  fn room(&mut self,caller:u64)->Result<(),Fault>{let capacity=self.capacity;let inbox=self.inbox(caller);
-  if inbox.queue.len()+inbox.pending>=capacity{Err(invalid("Ref reply mailbox is full"))}else{Ok(())}
+  if capacity>0&&inbox.queue.len()+inbox.pending>=capacity{Err(invalid("Ref reply mailbox is full"))}else{Ok(())}
  }
  #[allow(clippy::result_large_err)] // Caller retains the one-shot effect when admission fails.
  pub(super) fn route(&mut self,owner:&Owner,catalog:&Catalog,mut job:Job,operation:&Operation,ready:&mut VecDeque<Ready>)->Result<(),(Fault,Effect)>{

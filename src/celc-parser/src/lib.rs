@@ -1415,7 +1415,7 @@ impl Parser<'_>{
   self.expect("if")?;
   let mut tests=Vec::new();
   loop {
-   if tests.len()>=64{return self.fail("if exceeds 64 condition branches");}
+   if tests.len()>=256{return self.fail("if exceeds 256 condition branches");}
    let condition=if self.eat("_"){None}else{Some(self.expression(0)?)};
    self.expect("->")?;
    let (body,control)=self.branch_body(false)?;

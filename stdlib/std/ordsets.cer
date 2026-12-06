@@ -26,37 +26,39 @@ is_element<T>(elem: T, s: Vec<T>): bool ->
 
 /// 有序插入元素（已存在则不重复），对应 Erlang `ordsets:add_element/2`。
 add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(s),
-    inserted = false,
-    i: u64 = 0,
-    while i < n {
-        cur = clone(s[i]);
-        if (not inserted) andalso cur == elem ->
-            vec:push(out, cur),
-            inserted = true
-        ; (not inserted) andalso elem < cur ->
-            vec:push(out, clone(elem)),
-            vec:push(out, cur),
-            inserted = true
-        ; _ ->
-            vec:push(out, cur)
-         end
-        i += 1;
+    if n > 0 andalso s[n - 1] < elem ->
+        vec:push(s, elem),
+        return s;
+    end,
+    lo: u64 = 0,
+    hi: u64 = n,
+    while lo < hi {
+        mid = lo + (hi - lo) / 2;
+        if s[mid] == elem -> return s;
+           s[mid] < elem -> lo = mid + 1;
+           _ -> hi = mid
+        end
     },
-    if not inserted -> vec:push(out, elem) end,
-    out.
+    if lo == n -> vec:push(s, elem);
+       _ -> vec_insert(s, lo, elem)
+    end,
+    s.
 
 /// 删除指定元素，对应 Erlang `ordsets:del_element/2`。
 del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
-    n = len(s),
-    i: u64 = 0,
-    while i < n {
-        if s[i] != elem -> vec:push(out, clone(s[i])) end
-        i += 1;
+    lo: u64 = 0,
+    hi: u64 = len(s),
+    while lo < hi {
+        mid = lo + (hi - lo) / 2;
+        if s[mid] == elem ->
+            _ = vec_remove(s, mid),
+            return s;
+           s[mid] < elem -> lo = mid + 1;
+           _ -> hi = mid
+        end
     },
-    out.
+    s.
 
 /// 从无序列表构造有序集合，对应 Erlang `ordsets:from_list/1`。
 from_list<T>(xs: Vec<T>): Vec<T> ->

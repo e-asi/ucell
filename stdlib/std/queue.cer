@@ -26,15 +26,15 @@ push<T>(queue: Queue<T>, value: T): Queue<T> ->
 
 /// 弹出队首元素，返回 `{更新后的队列, Option<T>}`。
 pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
-    incoming = clone(queue.incoming),
-    outgoing = queue.outgoing,
-    if len(outgoing) == 0 ->
-        outgoing = incoming,
-        incoming = vec:new(),
-        vec_reverse(outgoing)
-     end,
-    value = vec:pop(outgoing),
-    {Queue { incoming: incoming, outgoing: outgoing }, value}.
+    if len(queue.outgoing) == 0 ->
+        outgoing = queue.incoming,
+        vec_reverse(outgoing),
+        value = vec:pop(outgoing),
+        {Queue { incoming: vec:new(), outgoing: outgoing }, value}
+    ; _ ->
+        value = vec:pop(queue.outgoing),
+        {queue, value}
+    end.
 
 /// 将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。
 in_back<T>(item: T, q: Queue<T>): Queue<T> ->

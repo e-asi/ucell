@@ -515,9 +515,9 @@ fn mutual_tail_calls_reuse_the_frame_in_vm_and_shell(){
         second(n: u64): u64 -> if n == 0 -> 0; _ -> 1 + first(n - 1) end.
         main(): u64 -> first(1024).
     "#;
-    let result=evaluate(ordinary,Mode::Program,options).unwrap().outcome;
+    let result=evaluate(ordinary,Mode::Program,options.clone()).unwrap().outcome;
     assert_eq!(result.error,Some(Error::DepthExceeded));
-    let mut shell=Session::new(Config::default()).unwrap();
+    let mut shell=Session::new(Config{options,..Config::default()}).unwrap();
     shell.submit(ordinary).unwrap();
     assert_eq!(shell.submit("first(1024)").unwrap().outcome.error,Some(Error::DepthExceeded));
 }

@@ -1,85 +1,106 @@
 //! Invocation-local `Heap<T>` / `Owned<T>` cell arena for Tier 1 Cranelift JIT.
 //!
-//! Cells and their wide payloads belong to the invocation's JitContext and
-//! are dropped when it returns. Entries that exchange cells with the host
-//! use the typed VM cells in `host_heap` for their entire compiled call graph.
+//! Inline cells (<= 4 u64 slots) live in flat contiguous `inline_data` + `meta`
+//! arrays whose pointers/len/cap are mirrored into `JitContext`, allowing
+//! Cranelift IR to inline both `HeapPack` and `HeapUnpack` in a few instructions.
 
-use super::arena::{Arena, ArenaVec};
+use std::cell::RefCell;
+
 use super::{JitContext, FAULT_MEMORY};
 
-// A tag and two fields fit inline. Larger layouts share one invocation-local
-// buffer, so handles remain stable when either allocation grows.
-const INLINE_WORDS: usize = 3;
+pub(super) const INLINE_WORDS: usize = 4;
+pub(super) const META_INLINE_HEAP: u8 = 0;
+pub(super) const META_INLINE_OWNED: u8 = 1;
+const META_WIDE_HEAP: u8 = 2;
+const META_WIDE_OWNED: u8 = 3;
+const MAX_POOLED_CELLS: usize = 65_536;
 
-enum Payload {
-    Inline([u64; INLINE_WORDS]),
-    Wide { start: usize, len: usize },
+thread_local! {
+    static CELL_POOL: RefCell<Option<(Vec<[u64; INLINE_WORDS]>, Vec<u8>)>> = const { RefCell::new(None) };
 }
-
-pub(super) struct HeapCell {
-    payload: Payload,
-    owned: bool,
-}
-
-// A growing flat array copies all previous nodes even though their handles
-// and contents are immutable. Keep full pages in place. Small invocations
-// only grow the first page as needed.
-const CELLS_PER_PAGE: usize = 256;
 
 pub(super) struct Cells {
-    full: Vec<ArenaVec<HeapCell>>,
-    tail: ArenaVec<HeapCell>,
+    pub(super) inline_data: Vec<[u64; INLINE_WORDS]>,
+    pub(super) meta: Vec<u8>,
+}
+
+impl Drop for Cells {
+    fn drop(&mut self) {
+        let cap = self.inline_data.capacity();
+        if cap == 0 || cap > MAX_POOLED_CELLS {
+            return;
+        }
+        self.inline_data.clear();
+        self.meta.clear();
+        let data = std::mem::take(&mut self.inline_data);
+        let meta = std::mem::take(&mut self.meta);
+        let _ = CELL_POOL.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if guard.as_ref().is_none_or(|(d, _)| d.capacity() < cap) {
+                    *guard = Some((data, meta));
+                }
+            }
+        });
+    }
 }
 
 impl Cells {
     pub(super) fn new() -> Self {
-        Self { full: Vec::new(), tail: ArenaVec::new_in(Arena) }
-    }
-
-    fn push(&mut self, cell: HeapCell) -> u64 {
-        if self.tail.len() == CELLS_PER_PAGE {
-            let next = ArenaVec::with_capacity_in(CELLS_PER_PAGE, Arena);
-            self.full.push(std::mem::replace(&mut self.tail, next));
-        }
-        let handle = self.full.len() * CELLS_PER_PAGE + self.tail.len();
-        self.tail.push(cell);
-        handle as u64
-    }
-
-    fn get(&self, index: usize) -> Option<&HeapCell> {
-        let page = index / CELLS_PER_PAGE;
-        let slot = index % CELLS_PER_PAGE;
-        if page == self.full.len() {
-            self.tail.get(slot)
-        } else {
-            self.full.get(page)?.get(slot)
+        let pooled = CELL_POOL
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
+            .ok()
+            .flatten();
+        match pooled {
+            Some((inline_data, meta)) => Self { inline_data, meta },
+            None => Self {
+                inline_data: Vec::new(),
+                meta: Vec::new(),
+            },
         }
     }
-}
 
-#[cfg(test)]
-#[test]
-fn full_pages_and_partial_tail_preserve_cell_ids() {
-    let mut cells = Cells::new();
-    let count = 2 * CELLS_PER_PAGE + 1;
-    for i in 0..count {
-        let owned = i % 2 == 0;
-        let payload = if owned {
-            Payload::Inline([i as u64, 2, 3])
-        } else {
-            Payload::Wide { start: i, len: 4 }
-        };
-        assert_eq!(cells.push(HeapCell { payload, owned }), i as u64);
-        assert!(cells.get(i + 1).is_none());
-    }
-    for i in 0..count {
-        let cell = cells.get(i).unwrap();
-        match cell.payload {
-            Payload::Inline(words) => assert_eq!((cell.owned, words), (true, [i as u64, 2, 3])),
-            Payload::Wide { start, len } => assert_eq!((cell.owned, start, len), (false, i, 4)),
+    /// Sync Vec lengths after JIT inline fast-path appends.
+    #[inline]
+    pub(super) fn sync_len(&mut self, len: usize) {
+        debug_assert!(len <= self.inline_data.capacity());
+        debug_assert!(len <= self.meta.capacity());
+        if len > self.inline_data.len() {
+            // SAFETY: Cranelift IR only increments `ctx.heap_cells_len` after
+            // initializing `inline_data[idx]` within capacity. Pure-inline appends
+            // omit per-cell meta stores and rely on lazy zero-fill here.
+            unsafe {
+                self.inline_data.set_len(len);
+            }
+        }
+        if len > self.meta.len() {
+            self.meta.resize(len, META_INLINE_HEAP);
         }
     }
-    assert!(cells.get(usize::MAX).is_none());
+
+    fn ensure_cap(&mut self) {
+        let len = self.inline_data.len();
+        let cap = self.inline_data.capacity().min(self.meta.capacity());
+        if len < cap {
+            return;
+        }
+        let next_cap = if cap == 0 { 64 } else { cap.saturating_mul(2) };
+        let add_data = next_cap.saturating_sub(self.inline_data.len());
+        if self.inline_data.capacity() < next_cap {
+            self.inline_data.reserve(add_data);
+        }
+        let add_meta = next_cap.saturating_sub(self.meta.len());
+        if self.meta.capacity() < next_cap {
+            self.meta.reserve(add_meta);
+        }
+    }
+
+    fn push_raw(&mut self, words: [u64; INLINE_WORDS], meta: u8) -> u64 {
+        self.ensure_cap();
+        let handle = self.inline_data.len() as u64;
+        self.inline_data.push(words);
+        self.meta.push(meta);
+        handle
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,32 +133,55 @@ pub(super) extern "C" fn jit_heap_pack(
     owned: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    ctx.sync_pure_heap_bytes();
+    let was_pure = ctx.heap_pure_prefix == ctx.heap_cells_len;
+    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize);
     let len = n_slots as usize;
     let wide = len > INLINE_WORDS;
-    let extra = std::mem::size_of::<HeapCell>() + if wide { len * size_of::<u64>() } else { 0 };
+    let extra = 33usize + if wide { len * size_of::<u64>() } else { 0 };
     let next = ctx.heap_bytes.saturating_add(extra);
     if next > ctx.max_memory_bytes {
         ctx.fault = FAULT_MEMORY;
         return 0;
     }
     ctx.heap_bytes = next;
-    let payload = if wide {
+    let (words, meta) = if wide {
         let start = ctx.heap_cell_words.len();
         ctx.heap_cell_words.extend_from_slice(&ctx.vec_tmp[..len]);
-        Payload::Wide { start, len }
+        (
+            [start as u64, len as u64, 0, 0],
+            if owned != 0 { META_WIDE_OWNED } else { META_WIDE_HEAP },
+        )
     } else {
-        Payload::Inline(ctx.vec_tmp[..INLINE_WORDS].try_into().unwrap())
+        let mut w = [0u64; INLINE_WORDS];
+        w[..len].copy_from_slice(&ctx.vec_tmp[..len]);
+        (w, if owned != 0 { META_INLINE_OWNED } else { META_INLINE_HEAP })
     };
-    ctx.heap_cells.push(HeapCell {
-        payload,
-        owned: owned != 0,
-    })
+    let handle = ctx.heap_cells.push_raw(words, meta);
+    ctx.heap_inline_ptr = ctx.heap_cells.inline_data.as_mut_ptr();
+    ctx.heap_meta_ptr = ctx.heap_cells.meta.as_mut_ptr();
+    let new_len = ctx.heap_cells.inline_data.len() as u64;
+    let new_cap = ctx
+        .heap_cells
+        .inline_data
+        .capacity()
+        .min(ctx.heap_cells.meta.capacity()) as u64;
+    ctx.heap_cells_len = new_len;
+    ctx.heap_cells_cap = new_cap;
+    ctx.heap_pure_base_len = new_len;
+    if was_pure && !wide && owned == 0 {
+        ctx.heap_pure_prefix = new_len;
+        let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) / 33) as u64;
+        ctx.heap_pure_cap = new_cap.min(new_len.saturating_add(mem_room));
+    } else {
+        ctx.heap_pure_cap = 0;
+    }
+    handle
 }
 
 /// Unpack cell `handle` into `ctx.vec_tmp[..len]`.
 /// Returns `0` (`Ok`) on success, or `1` (`Err`) with an error text handle in
 /// `ctx.vec_tmp[0]` if the handle is invalid or has the wrong carrier kind.
-/// With `clone_shape_id == u32::MAX` the tag is the only error channel.
 pub(super) extern "C" fn jit_heap_unpack(
     ctx: *mut JitContext,
     handle: u64,
@@ -145,28 +189,72 @@ pub(super) extern "C" fn jit_heap_unpack(
     clone_shape_id: u32,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cell) = ctx.heap_cells.get(handle as usize) else {
+    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize);
+    let idx = handle as usize;
+    let Some(&meta) = ctx.heap_cells.meta.get(idx) else {
         let err_id = ctx.texts.len() as u64;
         ctx.texts.push("invalid heap handle".into());
         ctx.vec_tmp[0] = err_id;
         return 1;
     };
-    if cell.owned != (expect_owned != 0) {
+    let is_owned = (meta & 1) != 0;
+    if is_owned != (expect_owned != 0) {
         let err_id = ctx.texts.len() as u64;
         ctx.texts.push("wrong heap handle kind".into());
         ctx.vec_tmp[0] = err_id;
         return 1;
     }
-    match &cell.payload {
-        Payload::Inline(words) => ctx.vec_tmp[..INLINE_WORDS].copy_from_slice(words),
-        Payload::Wide { start, len } => {
-            ctx.vec_tmp[..*len].copy_from_slice(&ctx.heap_cell_words[*start..*start + *len]);
+    let words = ctx.heap_cells.inline_data[idx];
+    let len = if meta >= META_WIDE_HEAP {
+        let start = words[0] as usize;
+        let n = words[1] as usize;
+        ctx.vec_tmp[..n].copy_from_slice(&ctx.heap_cell_words[start..start + n]);
+        n
+    } else {
+        let n = ctx.vec_tmp.len().min(INLINE_WORDS);
+        ctx.vec_tmp[..n].copy_from_slice(&words[..n]);
+        n
+    };
+    if clone_shape_id != u32::MAX {
+        let plan = unsafe { &(&*ctx.clone_plans)[clone_shape_id as usize] };
+        let mut copy = [0u64; INLINE_WORDS];
+        if len <= INLINE_WORDS {
+            copy[..len].copy_from_slice(&ctx.vec_tmp[..len]);
+            if !super::deep_clone_slots(ctx, plan, &mut copy[..len]) {
+                return 0;
+            }
+            ctx.vec_tmp[..len].copy_from_slice(&copy[..len]);
+        } else {
+            let mut wide = ctx.vec_tmp[..len].to_vec();
+            if !super::deep_clone_slots(ctx, plan, &mut wide) {
+                return 0;
+            }
+            ctx.vec_tmp[..len].copy_from_slice(&wide);
         }
     }
-    // The type checker enforces a single use per Owned binding. An explicit
-    // clone may still refer to this immutable snapshot from another binding.
-    if clone_shape_id != u32::MAX {
-        super::jit_deep_clone(ctx as *mut JitContext, clone_shape_id);
-    }
     0
+}
+
+/// Rewind pure-inline `heap_cells` back to `saved_len` on exit of a function
+/// proven not to escape any `Heap` handles through its parameters or return value.
+pub(super) extern "C" fn jit_heap_rewind(ctx: *mut JitContext, saved_len: u64) {
+    let ctx = unsafe { &mut *ctx };
+    ctx.sync_pure_heap_bytes();
+    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+    if ctx.heap_pure_cap != 0 && saved_len <= ctx.heap_cells_len {
+        let freed = (ctx.heap_cells_len - saved_len) as usize;
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed.saturating_mul(33));
+        ctx.heap_cells_len = saved_len;
+        ctx.heap_pure_prefix = saved_len;
+        ctx.heap_pure_base_len = saved_len;
+        if (saved_len as usize) < ctx.heap_cells.inline_data.len() {
+            ctx.heap_cells.inline_data.truncate(saved_len as usize);
+        }
+        if (saved_len as usize) < ctx.heap_cells.meta.len() {
+            ctx.heap_cells.meta.truncate(saved_len as usize);
+        }
+        let phys = ctx.heap_cells.inline_data.capacity().min(ctx.heap_cells.meta.capacity()) as u64;
+        let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) / 33) as u64;
+        ctx.heap_pure_cap = phys.min(saved_len.saturating_add(mem_room));
+    }
 }

@@ -13,7 +13,7 @@ use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
 use super::text::CONST_TEXT_TAG;
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_FAULT, OFF_MAP_KEY_TMP, OFF_VEC_HEADERS_PTR,
+    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_FAULT, OFF_MAP_KEY_TMP, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -241,6 +241,7 @@ pub(super) fn lower_clone_value(
 pub(super) struct IndexRead {
     pub view: Option<(ClifVal, ClifVal)>,
     pub guarded: bool,
+    pub same_elem_base: Option<Reg>,
 }
 
 /// Lower a non-Call, non-Phi MIR operation, writing its defined register(s) into `regs`.
@@ -264,6 +265,59 @@ pub(super) fn lower_op(
                 return Err("VecPop source is not Vector".into());
             };
             let elem_layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
+            let nslots = elem_layout.slots.len();
+            if moved && nslots >= 1 {
+                let h = regs[source.0][0];
+                let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(h, 4);
+                let hdr_addr = builder.ins().iadd(hdrs, h_off);
+                let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 8);
+                let some_blk = builder.create_block();
+                let none_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                builder.append_block_param(done_blk, types::I8);
+                for _ in 0..nslots {
+                    builder.append_block_param(done_blk, types::I64);
+                }
+                builder.ins().brif(cur_len, some_blk, &[], none_blk, &[]);
+
+                builder.switch_to_block(some_blk);
+                builder.seal_block(some_blk);
+                let new_len = builder.ins().iadd_imm(cur_len, -1);
+                builder.ins().store(MemFlags::trusted(), new_len, hdr_addr, 8);
+                let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 0);
+                let base_idx = if nslots == 1 {
+                    new_len
+                } else {
+                    builder.ins().imul_imm(new_len, nslots as i64)
+                };
+                let byte_off = builder.ins().ishl_imm(base_idx, 3);
+                let elem_addr = builder.ins().iadd(data_ptr, byte_off);
+                let one = builder.ins().iconst(types::I8, 1);
+                let mut some_args = Vec::with_capacity(1 + nslots);
+                some_args.push(one);
+                for i in 0..nslots {
+                    some_args.push(builder.ins().load(types::I64, MemFlags::trusted(), elem_addr, (i as i32) * 8));
+                }
+                builder.ins().jump(done_blk, &some_args);
+
+                builder.switch_to_block(none_blk);
+                builder.seal_block(none_blk);
+                let zero_i8 = builder.ins().iconst(types::I8, 0);
+                let zero_i64 = builder.ins().iconst(types::I64, 0);
+                let mut none_args = Vec::with_capacity(1 + nslots);
+                none_args.push(zero_i8);
+                for _ in 0..nslots {
+                    none_args.push(zero_i64);
+                }
+                builder.ins().jump(done_blk, &none_args);
+
+                builder.switch_to_block(done_blk);
+                builder.seal_block(done_blk);
+                regs[updated.0] = vec![h];
+                regs[dest.0] = builder.block_params(done_blk).to_vec();
+                return Ok(());
+            }
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = builder.ins().call(helpers.vec_pop, &[ctx_ptr, regs[source.0][0], m_flag]);
             let new_h = builder.inst_results(call)[0];
@@ -532,8 +586,56 @@ fn lower_single_op(
         }
         Op::VecPush { dest, source, value } => {
             let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            let n_slots = elem_layout.slots.len();
+            if moved && n_slots >= 1 {
+                let h = regs[source.0][0];
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(h, 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                let cap_off = builder.ins().ishl_imm(h, 3);
+                let cap_addr = builder.ins().iadd(caps, cap_off);
+                let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+                builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(fast_blk);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let byte_stride = (n_slots as i64) * 8;
+                let elem_off = if (byte_stride as u64).is_power_of_two() {
+                    builder.ins().ishl_imm(len, (byte_stride as u64).trailing_zeros() as i64)
+                } else {
+                    builder.ins().imul_imm(len, byte_stride)
+                };
+                let dst = builder.ins().iadd(data_ptr, elem_off);
+                for (i, (&val, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                    let packed = pack_slot_to_i64(builder, val, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, dst, (i as i32) * 8);
+                }
+                let next_len = builder.ins().iadd_imm(len, 1);
+                builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                builder.ins().jump(done_blk, &[]);
+                builder.switch_to_block(slow_blk);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                if n_slots == 1 {
+                    let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                    builder.ins().call(helpers.vec_push1, &[ctx_ptr, h, packed, m_flag]);
+                } else {
+                    store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
+                    builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, h, m_flag]);
+                }
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[]);
+                builder.switch_to_block(done_blk);
+                return Ok(Some((*dest, vec![h])));
+            }
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = if elem_layout.slots.len() == 1 {
+            let call = if n_slots == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
                 builder.ins().call(helpers.vec_push1, &[ctx_ptr, regs[source.0][0], packed, m_flag])
             } else {
@@ -568,21 +670,36 @@ fn lower_single_op(
         }
         Op::WithIndex { dest, source, index, value } => {
             let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
-            if elem_layout.slots.len() == 1 && moved {
-                // Inline fast path for exclusive 1-slot Vec/Array element store: zero FFI call.
+            let nslots = elem_layout.slots.len();
+            if nslots >= 1 && moved {
+                // Inline fast path for exclusive Vec/Array element store (including multi-slot structs).
+                // When updating the same `(source, index)` just loaded, skip storing unchanged fields.
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
                 let hdr_off = builder.ins().ishl_imm(regs[source.0][0], 4);
                 let hdr = builder.ins().iadd(hdrs, hdr_off);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
                 let idx = regs[index.0][0];
-                let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                if !index_read.guarded {
+                    let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                    let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                    trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                }
                 let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
-                let elem_off = builder.ins().ishl_imm(idx, 3);
+                let byte_stride = (nslots as i64) * 8;
+                let elem_off = if (byte_stride as u64).is_power_of_two() {
+                    builder.ins().ishl_imm(idx, (byte_stride as u64).trailing_zeros() as i64)
+                } else {
+                    builder.ins().imul_imm(idx, byte_stride)
+                };
                 let elem_addr = builder.ins().iadd(data_ptr, elem_off);
-                let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
-                builder.ins().store(MemFlags::trusted(), packed, elem_addr, 0);
+                let src_vals = &regs[value.0];
+                for (i, (&val, &ty)) in src_vals.iter().zip(elem_layout.slots.iter()).enumerate() {
+                    if index_read.same_elem_base.is_some_and(|br| regs[br.0].get(i) == Some(&val)) {
+                        continue;
+                    }
+                    let packed = pack_slot_to_i64(builder, val, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, elem_addr, (i as i32) * 8);
+                }
                 return Ok(Some((*dest, vec![regs[source.0][0]])));
             }
             let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
@@ -745,13 +862,55 @@ fn lower_single_op(
         }
         Op::BinaryPush { dest, source, value } => {
             let is_signed = i64::from(matches!(func.kinds[value.0], ValueShape::I64));
+            if moved {
+                let h = regs[source.0][0];
+                let val = regs[value.0][0];
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let byte_ok = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, val, 255);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_BINARY_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(h, 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_BINARY_CAPS_PTR);
+                let cap_off = builder.ins().ishl_imm(h, 3);
+                let cap_addr = builder.ins().iadd(caps, cap_off);
+                let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                let can_fast = builder.ins().band(byte_ok, has_cap);
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+                builder.append_block_param(done_blk, types::I64);
+                builder.ins().brif(can_fast, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let dst = builder.ins().iadd(data_ptr, len);
+                builder.ins().istore8(MemFlags::trusted(), val, dst, 0);
+                let next_len = builder.ins().iadd_imm(len, 1);
+                builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                builder.ins().jump(done_blk, &[h]);
+
+                builder.switch_to_block(slow_blk);
+                let s_flag = builder.ins().iconst(types::I8, is_signed);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                let call = builder.ins().call(helpers.binary_push, &[ctx_ptr, h, val, s_flag, m_flag]);
+                let slow_h = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[slow_h]);
+
+                builder.switch_to_block(done_blk);
+                let out_h = builder.block_params(done_blk)[0];
+                return Ok(Some((*dest, vec![out_h])));
+            }
             let s_flag = builder.ins().iconst(types::I8, is_signed);
-            let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            let m_flag = builder.ins().iconst(types::I8, 0);
             let call = builder.ins().call(
                 helpers.binary_push,
                 &[ctx_ptr, regs[source.0][0], regs[value.0][0], s_flag, m_flag],
             );
-            let h = if moved { regs[source.0][0] } else { builder.inst_results(call)[0] };
+            let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
         }
@@ -900,7 +1059,12 @@ fn lower_single_op(
                 }
                 ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
                     let layout = ShapeLayout::of(elem).ok_or("unsupported vec elem")?;
-                    let offset = builder.ins().imul_imm(idx, 8 * layout.slots.len() as i64);
+                    let byte_stride = (layout.slots.len() as i64) * 8;
+                    let offset = if (byte_stride as u64).is_power_of_two() {
+                        builder.ins().ishl_imm(idx, (byte_stride as u64).trailing_zeros() as i64)
+                    } else {
+                        builder.ins().imul_imm(idx, byte_stride)
+                    };
                     let address = builder.ins().iadd(data, offset);
                     let mut out = Vec::with_capacity(layout.slots.len());
                     for (i, ty) in layout.slots.into_iter().enumerate() {

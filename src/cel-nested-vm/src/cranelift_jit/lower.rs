@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature, Value as ClifVal,
+    types, AbiParam, Block, BlockCall, FuncRef, InstBuilder, JumpTableData, MemFlags, StackSlotData, StackSlotKind, Signature, Value as ClifVal,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
@@ -20,8 +20,11 @@ use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
 use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
     intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
-    FAULT_TRAP, OFF_ARG_SLOTS, OFF_FAULT, OFF_STACK_FLOOR, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
-    OFF_VEC_TMP,
+    FAULT_TRAP, OFF_ARG_SLOTS, OFF_BINARY_HEADERS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP,
+    OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR, OFF_HEAP_META_PTR, OFF_HEAP_PURE_CAP,
+    OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP, OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS,
+    OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR, OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR,
+    OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_STACK_FLOOR, OFF_VEC_TMP,
 };
 
 pub(super) struct RuntimeHelperIds {
@@ -37,9 +40,11 @@ pub(super) struct RuntimeHelperIds {
     pub binary_clone: FuncId,
     pub binary_push: FuncId,
     pub binary_push_pair: FuncId,
+    pub dispatch_lookup: FuncId,
     pub binary_concat: FuncId,
     pub binary_eq: FuncId,
     pub binary_slice: FuncId,
+    pub binary_pack_u64: FuncId,
     pub vec_new: FuncId,
     pub vec_clone: FuncId,
     pub vec_len: FuncId,
@@ -84,8 +89,19 @@ pub(super) struct RuntimeHelperIds {
     pub text_truncate: FuncId,
     pub text_query: FuncId,
     pub heap_pack: FuncId,
+    pub heap_rewind: FuncId,
     pub host_heap: FuncId,
     pub host_call: FuncId,
+    pub pdict_get_bytes: FuncId,
+    pub pdict_put_bytes: FuncId,
+    pub pdict_erase_bytes: FuncId,
+    pub table_get_bytes: FuncId,
+    pub table_put_bytes: FuncId,
+    pub table_remove_bytes: FuncId,
+    pub ordered_next_bytes: FuncId,
+    pub atomic_u64: FuncId,
+    pub pdict_get_u64_bytes: FuncId,
+    pub table_get_u64_bytes: FuncId,
     pub heap_unpack: FuncId,
     pub deep_clone: FuncId,
 }
@@ -103,9 +119,11 @@ pub(super) struct RuntimeHelperRefs {
     pub binary_clone: FuncRef,
     pub binary_push: FuncRef,
     pub binary_push_pair: FuncRef,
+    pub dispatch_lookup: FuncRef,
     pub binary_concat: FuncRef,
     pub binary_eq: FuncRef,
     pub binary_slice: FuncRef,
+    pub binary_pack_u64: FuncRef,
     pub vec_new: FuncRef,
     pub vec_clone: FuncRef,
     pub vec_len: FuncRef,
@@ -150,8 +168,19 @@ pub(super) struct RuntimeHelperRefs {
     pub text_truncate: FuncRef,
     pub text_query: FuncRef,
     pub heap_pack: FuncRef,
+    pub heap_rewind: FuncRef,
     pub host_heap: MeteredImport,
     pub host_call: MeteredImport,
+    pub pdict_get_bytes: FuncRef,
+    pub pdict_put_bytes: FuncRef,
+    pub pdict_erase_bytes: FuncRef,
+    pub table_get_bytes: FuncRef,
+    pub table_put_bytes: FuncRef,
+    pub table_remove_bytes: FuncRef,
+    pub ordered_next_bytes: FuncRef,
+    pub atomic_u64: FuncRef,
+    pub pdict_get_u64_bytes: FuncRef,
+    pub table_get_u64_bytes: FuncRef,
     pub heap_unpack: FuncRef,
     pub deep_clone: FuncRef,
 }
@@ -195,7 +224,9 @@ impl RuntimeHelperIds {
                 &[types::I64],
             )?,
             binary_push_pair: decl(module, "cel_jit_binary_push_pair",
-                &[ptr_ty, types::I64, types::I64, types::I64], &[])?,
+                &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64])?,
+            dispatch_lookup: decl(module, "cel_jit_dispatch_lookup",
+                &[ptr_ty, types::I64], &[types::I32])?,
             binary_concat: decl(
                 module,
                 "cel_jit_binary_concat",
@@ -212,6 +243,12 @@ impl RuntimeHelperIds {
                 module,
                 "cel_jit_binary_slice",
                 &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
+                &[types::I64],
+            )?,
+            binary_pack_u64: decl(
+                module,
+                "cel_jit_binary_pack_u64",
+                &[ptr_ty, types::I64, types::I8],
                 &[types::I64],
             )?,
             vec_new: decl(
@@ -424,8 +461,24 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I32, types::I8],
                 &[types::I64],
             )?,
+            heap_rewind: decl(
+                module,
+                "cel_jit_heap_rewind",
+                &[ptr_ty, types::I64],
+                &[],
+            )?,
             host_heap: decl(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8])?,
             host_call: decl(module, "cel_jit_host_call", &[ptr_ty, types::I32], &[types::I8])?,
+            pdict_get_bytes: decl(module, "cel_jit_pdict_get_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8])?,
+            pdict_put_bytes: decl(module, "cel_jit_pdict_put_bytes", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            pdict_erase_bytes: decl(module, "cel_jit_pdict_erase_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            table_get_bytes: decl(module, "cel_jit_table_get_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            table_put_bytes: decl(module, "cel_jit_table_put_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            table_remove_bytes: decl(module, "cel_jit_table_remove_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            ordered_next_bytes: decl(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8])?,
+            atomic_u64: decl(module, "cel_jit_atomic_u64", &[ptr_ty, types::I8, types::I64, types::I64], &[types::I8])?,
+            pdict_get_u64_bytes: decl(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
+            table_get_u64_bytes: decl(module, "cel_jit_table_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
             heap_unpack: decl(
                 module,
                 "cel_jit_heap_unpack",
@@ -454,9 +507,11 @@ impl RuntimeHelperIds {
             binary_clone: module.declare_func_in_func(self.binary_clone, func),
             binary_push: module.declare_func_in_func(self.binary_push, func),
             binary_push_pair: module.declare_func_in_func(self.binary_push_pair, func),
+            dispatch_lookup: module.declare_func_in_func(self.dispatch_lookup, func),
             binary_concat: module.declare_func_in_func(self.binary_concat, func),
             binary_eq: module.declare_func_in_func(self.binary_eq, func),
             binary_slice: module.declare_func_in_func(self.binary_slice, func),
+            binary_pack_u64: module.declare_func_in_func(self.binary_pack_u64, func),
             vec_new: module.declare_func_in_func(self.vec_new, func),
             vec_clone: module.declare_func_in_func(self.vec_clone, func),
             vec_len: module.declare_func_in_func(self.vec_len, func),
@@ -501,8 +556,19 @@ impl RuntimeHelperIds {
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
             text_query: module.declare_func_in_func(self.text_query, func),
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
+            heap_rewind: module.declare_func_in_func(self.heap_rewind, func),
             host_heap: MeteredImport::new(module.declare_func_in_func(self.host_heap, func), fuel),
             host_call: MeteredImport::new(module.declare_func_in_func(self.host_call, func), fuel),
+            pdict_get_bytes: module.declare_func_in_func(self.pdict_get_bytes, func),
+            pdict_put_bytes: module.declare_func_in_func(self.pdict_put_bytes, func),
+            pdict_erase_bytes: module.declare_func_in_func(self.pdict_erase_bytes, func),
+            table_get_bytes: module.declare_func_in_func(self.table_get_bytes, func),
+            table_put_bytes: module.declare_func_in_func(self.table_put_bytes, func),
+            table_remove_bytes: module.declare_func_in_func(self.table_remove_bytes, func),
+            ordered_next_bytes: module.declare_func_in_func(self.ordered_next_bytes, func),
+            atomic_u64: module.declare_func_in_func(self.atomic_u64, func),
+            pdict_get_u64_bytes: module.declare_func_in_func(self.pdict_get_u64_bytes, func),
+            table_get_u64_bytes: module.declare_func_in_func(self.table_get_u64_bytes, func),
             heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
             deep_clone: module.declare_func_in_func(self.deep_clone, func),
             codec: MeteredImport::new(module.declare_func_in_func(self.codec, func), fuel),
@@ -994,6 +1060,1346 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
     Ok(builder.block_params(done).to_vec())
 }
 
+
+/// Detect a single non-escaping, non-recursive function-local `Op::VecNew`
+/// in the entry block (capacity 0) that can safely reuse `ctx.scratch_vec_handle`.
+fn find_local_scratch_vec(func: &Function) -> Option<(usize, usize, u32, i64, std::collections::HashSet<Reg>)> {
+    if func.blocks.is_empty() {
+        return None;
+    }
+    for block in &func.blocks {
+        match block.exit {
+            Some(Exit::Jump(t)) if t.0 == 0 => return None,
+            Some(Exit::Branch { yes, no, .. }) if yes.0 == 0 || no.0 == 0 => return None,
+            _ => {}
+        }
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Call { name, .. } | Op::CallUnit { name, .. } if name == &func.name => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut const_zero = std::collections::HashSet::new();
+    let mut candidate = None;
+    for (op_idx, op) in func.blocks[0].operations.iter().enumerate() {
+        match op {
+            Op::Const { dest, value: celc_mir::sum_layout::Value::U64(0) | celc_mir::sum_layout::Value::I64(0) } => {
+                const_zero.insert(*dest);
+            }
+            Op::VecNew { dest, capacity } if const_zero.contains(capacity) => {
+                let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
+                    continue;
+                };
+                let elem_slots = ShapeLayout::of(elem)?.slots.len() as u32;
+                let max_len = func.kinds[dest.0].sequence_capacity().ok()? as i64;
+                candidate = Some((0usize, op_idx, *dest, elem_slots, max_len));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (b0, op0, root_reg, elem_slots, max_len) = candidate?;
+    let mut aliases = std::collections::HashSet::new();
+    aliases.insert(root_reg);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for op in &block.operations {
+                match op {
+                    Op::Phi { dest, sources } => {
+                        if sources.iter().any(|(_, r)| aliases.contains(r)) {
+                            if aliases.insert(*dest) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::VecPush { dest, source, .. } if aliases.contains(source) => {
+                        if aliases.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Phi { dest, sources } if aliases.contains(dest) => {
+                    if !sources.iter().all(|(_, r)| aliases.contains(r)) {
+                        return None;
+                    }
+                }
+                Op::VecPush { dest, source, value } if aliases.contains(source) => {
+                    if aliases.contains(value) || !aliases.contains(dest) {
+                        return None;
+                    }
+                }
+                Op::Len { source, .. } if aliases.contains(source) => {}
+                Op::Index { source, index, .. } if aliases.contains(source) => {
+                    if aliases.contains(index) {
+                        return None;
+                    }
+                }
+                Op::VecNew { dest, .. } if *dest == root_reg => {}
+                other => {
+                    if celc_mir::nested::operand_iter(other).any(|r| aliases.contains(&r)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) if aliases.contains(r) => return None,
+            Some(Exit::Branch { condition, .. }) if aliases.contains(condition) => return None,
+            Some(Exit::ReturnCaptured { reply, values })
+                if reply.iter().chain(values).any(|r| aliases.contains(r)) => return None,
+            _ => {}
+        }
+    }
+    Some((b0, op0, elem_slots, max_len, aliases))
+}
+
+/// Thread jumps/branches across pure zero-cost constant-folding blocks (e.g.
+/// pattern_is_cons -> == 0 -> == 0 chains) when the target has no Phis.
+fn shape_contains_binary(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Binary => true,
+        ValueShape::Vector(e)
+        | ValueShape::Map(e)
+        | ValueShape::Array(e, _)
+        | ValueShape::Slice(e)
+        | ValueShape::Option(e) => shape_contains_binary(e),
+        ValueShape::Result(ok, err) => shape_contains_binary(ok) || shape_contains_binary(err),
+        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, f)| shape_contains_binary(f)),
+        ValueShape::Enum { variants, .. } => {
+            variants.iter().any(|(_, v)| v.as_ref().is_some_and(shape_contains_binary))
+        }
+        _ => false,
+    }
+}
+
+fn list_fn_name(name: &str) -> Option<&str> {
+    let base_name = name.strip_prefix("__cel_mono_").unwrap_or(name);
+    base_name
+        .strip_prefix("std_list__")
+        .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"))
+}
+
+fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
+    let Some(&param_reg) = func.parameters.get(param_idx) else {
+        return false;
+    };
+    let param_shape = &func.kinds[param_reg.0];
+    if param_shape.is_copy_value() {
+        return true;
+    }
+    let mut tainted = std::collections::HashSet::new();
+    tainted.insert(param_reg);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for op in &block.operations {
+                match op {
+                    Op::Field { dest, source, .. }
+                    | Op::Clone { dest, source }
+                        if tainted.contains(source) && !func.kinds[dest.0].is_copy_value() =>
+                    {
+                        if tainted.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    Op::Phi { dest, sources }
+                        if !func.kinds[dest.0].is_copy_value()
+                            && sources.iter().any(|(_, s)| tainted.contains(s)) =>
+                    {
+                        if tainted.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => {}
+                Op::Len { .. } | Op::Equal { .. } | Op::Test { .. } => {}
+                Op::Index { dest, index, .. } => {
+                    if tainted.contains(index) || !func.kinds[dest.0].is_copy_value() {
+                        if celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
+                            return false;
+                        }
+                    }
+                }
+                Op::Extract { dest, .. } => {
+                    if !func.kinds[dest.0].is_copy_value()
+                        && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r))
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    if celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) if tainted.contains(r) => return false,
+            Some(Exit::ReturnCaptured { reply, values })
+                if reply.iter().chain(values).any(|r| tainted.contains(r)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn find_elided_clones(
+    func: &Function,
+    functions: &HashMap<&str, &Function>,
+) -> std::collections::HashSet<Reg> {
+    let n_blocks = func.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        match block.exit {
+            Some(Exit::Jump(t)) => {
+                succs[bi].push(t.0);
+                preds[t.0].push(bi);
+            }
+            Some(Exit::Branch { yes, no, .. }) => {
+                succs[bi].push(yes.0);
+                preds[yes.0].push(bi);
+                if no.0 != yes.0 {
+                    succs[bi].push(no.0);
+                    preds[no.0].push(bi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let op_is_readonly_on = |op: &Op, set: &std::collections::HashSet<Reg>| -> bool {
+        match op {
+            Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => true,
+            Op::Len { .. } | Op::Equal { .. } | Op::Test { .. } => true,
+            Op::Index { dest, index, .. } => {
+                !set.contains(index) && func.kinds[dest.0].is_copy_value()
+            }
+            Op::Extract { dest, .. } => func.kinds[dest.0].is_copy_value(),
+            Op::Call { name, args, .. } => {
+                if let Some(callee) = functions.get(name.as_str()) {
+                    args.iter().enumerate().all(|(idx, a)| {
+                        !set.contains(a) || is_readonly_param(callee, idx)
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    let mut elided = std::collections::HashSet::new();
+    for (def_b, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            let Op::Clone { dest, source } = op else { continue; };
+            if func.kinds[source.0].is_copy_value() {
+                continue;
+            }
+            // 1. Collect all non-copy registers derived from `dest`.
+            let mut tainted = std::collections::HashSet::new();
+            tainted.insert(*dest);
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for blk in &func.blocks {
+                    for o in &blk.operations {
+                        match o {
+                            Op::Field { dest: d, source: s, .. }
+                            | Op::Clone { dest: d, source: s }
+                                if tainted.contains(s) && !func.kinds[d.0].is_copy_value() =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
+                            Op::Phi { dest: d, sources }
+                                if !func.kinds[d.0].is_copy_value()
+                                    && sources.iter().any(|(_, s)| tainted.contains(s)) =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // 2. Verify every use of `tainted` is strictly read-only and record use blocks.
+            let mut ro_ok = true;
+            let mut use_blocks = std::collections::HashSet::new();
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                for o in &blk.operations {
+                    let touches = match o {
+                        Op::Phi { sources, .. } => sources.iter().any(|(_, r)| tainted.contains(r)),
+                        _ => celc_mir::nested::operand_iter(o).any(|r| tainted.contains(&r)),
+                    };
+                    if touches {
+                        use_blocks.insert(bi);
+                        if !op_is_readonly_on(o, &tainted) {
+                            ro_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ro_ok {
+                    break;
+                }
+                match &blk.exit {
+                    Some(Exit::Return(r)) if tainted.contains(r) => {
+                        ro_ok = false;
+                        break;
+                    }
+                    Some(Exit::ReturnCaptured { reply, values })
+                        if reply.iter().chain(values).any(|r| tainted.contains(r)) =>
+                    {
+                        ro_ok = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !ro_ok || use_blocks.is_empty() {
+                continue;
+            }
+
+            // 3. Find all blocks on CFG paths from `def_b` to `use_blocks`.
+            let mut fwd = vec![false; n_blocks];
+            let mut stack = vec![def_b];
+            fwd[def_b] = true;
+            while let Some(b) = stack.pop() {
+                for &nxt in &succs[b] {
+                    if !fwd[nxt] {
+                        fwd[nxt] = true;
+                        stack.push(nxt);
+                    }
+                }
+            }
+            let mut live = vec![false; n_blocks];
+            let mut bstack: Vec<usize> = use_blocks.into_iter().filter(|&b| fwd[b]).collect();
+            for &b in &bstack {
+                live[b] = true;
+            }
+            while let Some(b) = bstack.pop() {
+                if b == def_b {
+                    continue;
+                }
+                for &pr in &preds[b] {
+                    if fwd[pr] && !live[pr] {
+                        live[pr] = true;
+                        bstack.push(pr);
+                    }
+                }
+            }
+
+            // 4. Collect non-copy aliases of `source` (excluding `tainted`) and ensure
+            //    none of them is mutated in any block in `live`.
+            let mut src_aliases = std::collections::HashSet::new();
+            src_aliases.insert(*source);
+            let mut schanged = true;
+            while schanged {
+                schanged = false;
+                for blk in &func.blocks {
+                    for o in &blk.operations {
+                        match o {
+                            Op::Field { dest: d, source: s, .. }
+                                if src_aliases.contains(s)
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value() =>
+                            {
+                                if src_aliases.insert(*d) {
+                                    schanged = true;
+                                }
+                            }
+                            Op::Phi { dest: d, sources }
+                                if !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && sources.iter().any(|(_, s)| src_aliases.contains(s)) =>
+                            {
+                                if src_aliases.insert(*d) {
+                                    schanged = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let mut src_safe = true;
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                if !live[bi] {
+                    continue;
+                }
+                for o in &blk.operations {
+                    if matches!(o, Op::Phi { .. }) {
+                        continue;
+                    }
+                    if celc_mir::nested::operand_iter(o).any(|r| src_aliases.contains(&r))
+                        && !op_is_readonly_on(o, &src_aliases)
+                    {
+                        src_safe = false;
+                        break;
+                    }
+                }
+                if !src_safe {
+                    break;
+                }
+            }
+            if src_safe {
+                elided.insert(*dest);
+            }
+        }
+    }
+    elided
+}
+
+fn is_readonly_list_scan(func: &Function) -> bool {
+    let mut has_pattern_tail = false;
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+                if let Some(lf) = list_fn_name(name) {
+                    if lf == "pattern_tail"
+                        || lf.starts_with("pattern_tail<")
+                        || lf.starts_with("pattern_tail__")
+                    {
+                        has_pattern_tail = true;
+                        continue;
+                    }
+                    if lf.starts_with("pattern_is_cons") || lf == "pattern_head"
+                        || lf.starts_with("pattern_head<")
+                        || lf.starts_with("pattern_head__")
+                        || lf == "read_pattern_tail"
+                        || lf.starts_with("read_pattern_tail<")
+                        || lf.starts_with("read_pattern_tail__")
+                    {
+                        continue;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    has_pattern_tail
+}
+
+struct ReverseConsLoop {
+    pre_block: usize,
+    hdr_block: usize,
+    hdr_cost: u64,
+    i_phi: Reg,
+    list_phi: Reg,
+    elem_slots: usize,
+    list_slots: Vec<types::Type>,
+}
+
+fn find_reverse_cons_loop(
+    func: &Function,
+    block_phis: &[Vec<(Reg, Vec<(celc_mir::nested::Block, Reg)>)>],
+    predecessors: &[usize],
+    costs: &[u64],
+    sv_aliases: &std::collections::HashSet<Reg>,
+) -> Option<ReverseConsLoop> {
+    for (hdr_idx, hdr) in func.blocks.iter().enumerate() {
+        if predecessors[hdr_idx] != 2 || block_phis[hdr_idx].is_empty() {
+            continue;
+        }
+        let Some(Exit::Branch { condition, yes: body_id, .. }) = hdr.exit else {
+            continue;
+        };
+        let body_idx = body_id.0;
+        if body_idx == hdr_idx || costs[body_idx] != 0 {
+            continue;
+        }
+        let mut const_zeros = std::collections::HashSet::new();
+        let mut i_phi = None;
+        for op in &hdr.operations {
+            match op {
+                Op::Const { dest, value: celc_mir::sum_layout::Value::U64(0) } => {
+                    const_zeros.insert(*dest);
+                }
+                Op::Binary { dest, op: celc_mir::nested::Binary::Greater, left, right }
+                    if *dest == condition && const_zeros.contains(right) =>
+                {
+                    i_phi = Some(*left);
+                }
+                Op::Binary { dest, op: celc_mir::nested::Binary::Less, left, right }
+                    if *dest == condition && const_zeros.contains(left) =>
+                {
+                    i_phi = Some(*right);
+                }
+                _ => {}
+            }
+        }
+        let Some(i_phi) = i_phi else { continue; };
+
+        let body = &func.blocks[body_idx];
+        let mut const_ones = std::collections::HashSet::new();
+        let mut i_next = None;
+        let mut elem_reg = None;
+        let mut cons_res = None;
+        let mut list_phi = None;
+        let mut ok_cond: Option<(Reg, bool)> = None; // (cond_reg, true_means_ok)
+        let mut body_ok = true;
+        for op in &body.operations {
+            match op {
+                Op::Const { dest, value: celc_mir::sum_layout::Value::U64(1) } => {
+                    const_ones.insert(*dest);
+                }
+                Op::Const { .. } => {}
+                Op::Binary { dest, op: celc_mir::nested::Binary::Subtract, left, right }
+                    if *left == i_phi && const_ones.contains(right) =>
+                {
+                    i_next = Some(*dest);
+                }
+                Op::Index { dest, source, index }
+                    if sv_aliases.contains(source) && Some(*index) == i_next =>
+                {
+                    elem_reg = Some(*dest);
+                }
+                Op::Call { dest, name, args }
+                    if args.len() == 2
+                        && Some(args[0]) == elem_reg
+                        && list_fn_name(name).is_some_and(|lf| {
+                            lf == "cons" || lf.starts_with("cons<") || lf.starts_with("cons__")
+                        }) =>
+                {
+                    cons_res = Some(*dest);
+                    list_phi = Some(args[1]);
+                }
+                Op::Test { dest, source, variant } if Some(*source) == cons_res => {
+                    if let Some((tag, _)) = ShapeLayout::variant_info(&func.kinds[source.0], *variant) {
+                        if tag == 0 {
+                            ok_cond = Some((*dest, true));
+                        } else if tag == 1 {
+                            ok_cond = Some((*dest, false));
+                        } else {
+                            body_ok = false;
+                            break;
+                        }
+                    } else {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                Op::Clone { dest, source } if ok_cond.is_some_and(|(r, _)| r == *source) => {
+                    ok_cond = Some((*dest, ok_cond.unwrap().1));
+                }
+                _ => {
+                    body_ok = false;
+                    break;
+                }
+            }
+        }
+        if !body_ok {
+            continue;
+        }
+        let (Some(i_next), Some(elem_reg), Some(cons_res), Some(list_phi), Some((ok_cond, true_is_ok))) =
+            (i_next, elem_reg, cons_res, list_phi, ok_cond)
+        else {
+            continue;
+        };
+        let Some(Exit::Branch { condition: bcond, yes, no }) = body.exit else {
+            continue;
+        };
+        let ok_id = if true_is_ok { yes } else { no };
+        if bcond != ok_cond || costs[ok_id.0] != 0 {
+            continue;
+        }
+        let ok_blk = &func.blocks[ok_id.0];
+        if ok_blk.exit != Some(Exit::Jump(celc_mir::nested::Block(hdr_idx))) {
+            continue;
+        }
+        let mut new_list = None;
+        let mut ok_valid = true;
+        for op in &ok_blk.operations {
+            match op {
+                Op::Extract { dest, source, variant } if *source == cons_res && ShapeLayout::variant_info(&func.kinds[source.0], *variant).is_some_and(|(t, _)| t == 0) => {
+                    new_list = Some(*dest);
+                }
+                Op::Clone { dest, source } if Some(*source) == new_list => {
+                    new_list = Some(*dest);
+                }
+                Op::Const { .. } => {}
+                _ => {
+                    ok_valid = false;
+                    break;
+                }
+            }
+        }
+        if !ok_valid {
+            continue;
+        }
+        let Some(new_list) = new_list else { continue; };
+
+        let Some(elem_layout) = ShapeLayout::of(&func.kinds[elem_reg.0]) else { continue; };
+        let Some(list_layout) = ShapeLayout::of(&func.kinds[list_phi.0]) else { continue; };
+        if elem_layout.slots.is_empty()
+            || elem_layout.slots.len() > 2
+            || !elem_layout.slots.iter().all(|&t| t == types::I64)
+            || list_layout.slots.len() != 2 + elem_layout.slots.len()
+            || list_layout.slots[0] != types::I8
+            || !list_layout.slots[1..].iter().all(|&t| t == types::I64)
+        {
+            continue;
+        }
+
+        let mut pre_block = None;
+        let mut saw_i = false;
+        let mut saw_list = false;
+        let mut phis_ok = true;
+        for (dest, sources) in &block_phis[hdr_idx] {
+            if sources.len() != 2 {
+                phis_ok = false;
+                break;
+            }
+            let Some((_, back_src)) = sources.iter().find(|(b, _)| b.0 == ok_id.0) else {
+                phis_ok = false;
+                break;
+            };
+            let Some((pre_id, _)) = sources.iter().find(|(b, _)| b.0 != ok_id.0) else {
+                phis_ok = false;
+                break;
+            };
+            if let Some(prev) = pre_block {
+                if prev != pre_id.0 {
+                    phis_ok = false;
+                    break;
+                }
+            } else {
+                pre_block = Some(pre_id.0);
+            }
+            if *dest == i_phi {
+                if *back_src != i_next {
+                    phis_ok = false;
+                    break;
+                }
+                saw_i = true;
+            } else if *dest == list_phi {
+                if *back_src != new_list {
+                    phis_ok = false;
+                    break;
+                }
+                saw_list = true;
+            } else if *back_src != *dest {
+                phis_ok = false;
+                break;
+            }
+        }
+        if phis_ok && saw_i && saw_list {
+            if let Some(pre_block) = pre_block {
+                return Some(ReverseConsLoop {
+                    pre_block,
+                    hdr_block: hdr_idx,
+                    hdr_cost: costs[hdr_idx],
+                    i_phi,
+                    list_phi,
+                    elem_slots: elem_layout.slots.len(),
+                    list_slots: list_layout.slots,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) -> bool {
+    if !func.captures.is_empty()
+        || func.signature.result.as_ref().is_some_and(shape_contains_binary)
+    {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![func];
+    let mut uses_heap_pack = false;
+    while let Some(f) = stack.pop() {
+        if !visited.insert(f.name.as_str()) {
+            continue;
+        }
+        for block in &f.blocks {
+            match &block.exit {
+                Some(
+                    Exit::Return(_)
+                    | Exit::ReturnUnit
+                    | Exit::Jump(_)
+                    | Exit::Branch { .. }
+                    | Exit::Trap,
+                ) => {}
+                _ => return false,
+            }
+            for op in &block.operations {
+                if let Op::Call { name, args, .. } | Op::CallUnit { name, args } = op {
+                    match classify_heap_intrinsic(name) {
+                        Some(HeapIntrinsic::HeapPack) => {
+                            uses_heap_pack = true;
+                        }
+                        Some(HeapIntrinsic::OwnedPack) => return false,
+                        Some(HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack) => {}
+                        None => {
+                            if print_builtin_kind(name).is_some()
+                                || super::codecs::operation(name).is_some()
+                                || super::host_call::recognizes(name)
+                            {
+                                if args.iter().any(|a| shape_contains_binary(&f.kinds[a.0])) {
+                                    return false;
+                                }
+                            } else if let Some(&callee) = functions.get(name.as_str()) {
+                                stack.push(callee);
+                            } else {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    uses_heap_pack
+}
+
+/// Detects `PdictGet` / `TableGet` calls whose `Result<Option<Binary>, String>` flows
+/// exclusively through `Ok -> opt -> Some -> bin -> BinaryUnpackU64(bin, little_const)`.
+/// Returns `(get_dest_reg -> (bin_reg, little_u8), unpack_dest_reg -> bin_reg)`.
+fn find_fused_get_unpack_u64(
+    func: &Function,
+) -> (
+    std::collections::HashMap<usize, (usize, u8)>,
+    std::collections::HashMap<usize, usize>,
+) {
+    use super::host_call::DirectTableOp;
+    let n = func.kinds.len();
+    // Collect integer constants (for `little` argument of BinaryUnpackU64).
+    let mut c_int: Vec<Option<u64>> = vec![None; n];
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Const { dest, value } = op {
+                match value {
+                    super::Value::I64(v) => c_int[dest.0] = Some(*v as u64),
+                    super::Value::U64(v) => c_int[dest.0] = Some(*v),
+                    super::Value::Bool(b) => c_int[dest.0] = Some(u64::from(*b)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Count all uses of each reg + track specific extract/unpack chains.
+    let mut use_count: Vec<u32> = vec![0; n];
+    let mut ok_extract: Vec<Option<usize>> = vec![None; n];
+    let mut ok_extract_bad: Vec<bool> = vec![false; n];
+    let mut some_extract: Vec<Option<usize>> = vec![None; n];
+    let mut some_extract_bad: Vec<bool> = vec![false; n];
+    let mut bin_unpack: Vec<Option<(usize, u8)>> = vec![None; n]; // bin_reg -> (unpack_dest, little)
+    let mut bin_bad: Vec<bool> = vec![false; n];
+    let mut get_sites: Vec<usize> = Vec::new();
+
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Call { dest, name, .. } = op {
+                if matches!(
+                    super::host_call::direct_table_op(name),
+                    Some(DirectTableOp::PdictGet | DirectTableOp::TableGet { .. })
+                ) {
+                    get_sites.push(dest.0);
+                }
+            }
+            for r in celc_mir::nested::operand_iter(op) {
+                use_count[r.0] = use_count[r.0].saturating_add(1);
+            }
+            match op {
+                Op::Test { .. } => {}
+                Op::Extract { dest, source, variant } => {
+                    let is_ok = matches!(variant, celc_mir::sum_layout::SumVariant::Ok);
+                    let is_err = matches!(variant, celc_mir::sum_layout::SumVariant::Err);
+                    let is_some = matches!(variant, celc_mir::sum_layout::SumVariant::Some);
+                    if is_ok {
+                        if ok_extract[source.0].is_some() {
+                            ok_extract_bad[source.0] = true;
+                        } else {
+                            ok_extract[source.0] = Some(dest.0);
+                        }
+                    } else if !is_err {
+                        ok_extract_bad[source.0] = true;
+                    }
+                    if is_some {
+                        if some_extract[source.0].is_some() {
+                            some_extract_bad[source.0] = true;
+                        } else {
+                            some_extract[source.0] = Some(dest.0);
+                        }
+                    } else {
+                        some_extract_bad[source.0] = true;
+                    }
+                    bin_bad[source.0] = true;
+                }
+                Op::Call { dest, name, args }
+                    if args.len() == 2
+                        && matches!(
+                            super::codecs::operation(name),
+                            Some(super::codecs::Codec::Value(
+                                celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64
+                            ))
+                        ) =>
+                {
+                    let bin_r = args[0].0;
+                    if let Some(lv) = c_int[args[1].0] {
+                        if bin_unpack[bin_r].is_some() {
+                            bin_bad[bin_r] = true;
+                        } else {
+                            bin_unpack[bin_r] = Some((dest.0, u8::from(lv != 0)));
+                        }
+                    } else {
+                        bin_bad[bin_r] = true;
+                    }
+                    ok_extract_bad[bin_r] = true;
+                    some_extract_bad[bin_r] = true;
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        ok_extract_bad[r.0] = true;
+                        some_extract_bad[r.0] = true;
+                        bin_bad[r.0] = true;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                ok_extract_bad[r.0] = true;
+                some_extract_bad[r.0] = true;
+                bin_bad[r.0] = true;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    ok_extract_bad[r.0] = true;
+                    some_extract_bad[r.0] = true;
+                    bin_bad[r.0] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut get_map = std::collections::HashMap::new();
+    let mut unpack_map = std::collections::HashMap::new();
+    for res_r in get_sites {
+        if ok_extract_bad[res_r] {
+            continue;
+        }
+        let Some(opt_r) = ok_extract[res_r] else { continue };
+        if some_extract_bad[opt_r] {
+            continue;
+        }
+        let Some(bin_r) = some_extract[opt_r] else { continue };
+        if bin_bad[bin_r] || use_count[bin_r] != 1 {
+            continue;
+        }
+        let Some((unpack_dest, little)) = bin_unpack[bin_r] else { continue };
+        get_map.insert(res_r, (bin_r, little));
+        unpack_map.insert(unpack_dest, bin_r);
+    }
+    (get_map, unpack_map)
+}
+
+fn find_dead_ok_results(func: &Function, live_regs: &[bool]) -> Vec<bool> {
+    let mut dead_ok = vec![true; func.kinds.len()];
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Test { .. } => {}
+                Op::Extract { dest, source, variant } => {
+                    if live_regs[dest.0]
+                        && (matches!(variant, celc_mir::sum_layout::SumVariant::Ok)
+                            || ShapeLayout::variant_info(&func.kinds[source.0], *variant)
+                                .is_none_or(|(t, _)| t == 0))
+                    {
+                        dead_ok[source.0] = false;
+                    }
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        dead_ok[r.0] = false;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                dead_ok[r.0] = false;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    dead_ok[r.0] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    dead_ok
+}
+
+fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, (Reg, Reg)> {
+    use super::host_call::DirectTableOp;
+    let mut cand: Vec<Option<(usize, Reg, Reg)>> = vec![None; func.kinds.len()];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            if let Op::Call { dest, name, args } = op {
+                if args.len() == 2
+                    && matches!(
+                        super::codecs::operation(name),
+                        Some(super::codecs::Codec::Value(
+                            celc_parser::value_builtins::ValueBuiltin::BinaryPackU64
+                                | celc_parser::value_builtins::ValueBuiltin::BinaryPackI64
+                        ))
+                    )
+                {
+                    cand[dest.0] = Some((bi, args[0], args[1]));
+                }
+            }
+        }
+    }
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            match op {
+                Op::Call { name, args, .. } | Op::CallUnit { name, args }
+                    if super::host_call::direct_table_op(name).is_some() =>
+                {
+                    let dop = super::host_call::direct_table_op(name).unwrap();
+                    let bin_indices: &[usize] = match dop {
+                        DirectTableOp::PdictGet | DirectTableOp::PdictErase => &[0],
+                        DirectTableOp::PdictPut => &[0, 1],
+                        DirectTableOp::TableGet { .. }
+                        | DirectTableOp::TableRemove { .. }
+                        | DirectTableOp::OrderedNext => &[1],
+                        DirectTableOp::TablePut { .. } => &[1, 2],
+                        DirectTableOp::AtomicLoadU64
+                        | DirectTableOp::AtomicStoreU64
+                        | DirectTableOp::AtomicFetchAddU64 => &[],
+                    };
+                    for (idx, r) in args.iter().enumerate() {
+                        if bin_indices.contains(&idx) {
+                            if cand[r.0].is_some_and(|(def_bi, _, _)| def_bi != bi) {
+                                cand[r.0] = None;
+                            }
+                        } else {
+                            cand[r.0] = None;
+                        }
+                    }
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        cand[r.0] = None;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                cand[r.0] = None;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    cand[r.0] = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (idx, entry) in cand.into_iter().enumerate() {
+        if let Some((_, w, l)) = entry {
+            out.insert(idx, (w, l));
+        }
+    }
+    out
+}
+
+fn emit_binary_slice_args(
+    builder: &mut FunctionBuilder,
+    reg: Reg,
+    slot: Option<cranelift_codegen::ir::StackSlot>,
+    regs: &[Vec<ClifVal>],
+    const_ints: &[Option<u64>],
+    ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+    ctx_ptr: ClifVal,
+    ptr_ty: cranelift_codegen::ir::Type,
+) -> (ClifVal, ClifVal) {
+    if let (Some(&(word_reg, little_reg)), Some(ss)) = (ephemeral_pack_u64.get(&reg.0), slot) {
+        let word = regs[word_reg.0][0];
+        let bytes_word = match const_ints[little_reg.0] {
+            Some(0) => {
+                if cfg!(target_endian = "little") {
+                    builder.ins().bswap(word)
+                } else {
+                    word
+                }
+            }
+            Some(_) => {
+                if cfg!(target_endian = "little") {
+                    word
+                } else {
+                    builder.ins().bswap(word)
+                }
+            }
+            None => {
+                let sw = builder.ins().bswap(word);
+                let l = regs[little_reg.0][0];
+                if cfg!(target_endian = "little") {
+                    builder.ins().select(l, word, sw)
+                } else {
+                    builder.ins().select(l, sw, word)
+                }
+            }
+        };
+        builder.ins().stack_store(bytes_word, ss, 0);
+        let ptr = builder.ins().stack_addr(ptr_ty, ss, 0);
+        let len = builder.ins().iconst(ptr_ty, 8);
+        return (ptr, len);
+    }
+    let h = regs[reg.0][0];
+    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_BINARY_HEADERS_PTR);
+    let off = builder.ins().ishl_imm(h, 4);
+    let addr = builder.ins().iadd(hdrs, off);
+    let ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), addr, 0);
+    let len = builder.ins().load(ptr_ty, MemFlags::trusted(), addr, 8);
+    (ptr, len)
+}
+
+fn collect_cross_block_uses(func: &Function) -> std::collections::HashSet<Reg> {
+    let mut def_block: Vec<Option<usize>> = vec![None; func.kinds.len()];
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            for r in celc_mir::nested::defined_register_iter(op) {
+                def_block[r.0] = Some(b_idx);
+            }
+        }
+    }
+    let mut cross = std::collections::HashSet::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                if def_block[r.0].is_some_and(|d| d != b_idx) {
+                    cross.insert(r);
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if def_block[r.0].is_some_and(|d| d != b_idx) {
+                    cross.insert(*r);
+                }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if def_block[r.0].is_some_and(|d| d != b_idx) {
+                        cross.insert(*r);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    cross
+}
+
+fn resolve_const_jump(
+    func: &Function,
+    costs: &[u64],
+    block_phis: &[Vec<(Reg, Vec<(celc_mir::nested::Block, Reg)>)>],
+    cross_block_uses: &std::collections::HashSet<Reg>,
+    from_block: usize,
+    start_target: usize,
+    known_consts: &[Option<u64>],
+    proven_tag: Option<(Reg, u32)>,
+) -> Option<usize> {
+    let mut cur = start_target;
+    let mut env: std::collections::HashMap<Reg, u64> = std::collections::HashMap::new();
+    for (dest, sources) in &block_phis[cur] {
+        let (_, src) = sources.iter().find(|(b, _)| b.0 == from_block)?;
+        let val = known_consts.get(src.0).and_then(|v| *v)?;
+        env.insert(*dest, val);
+    }
+    let mut steps = 0usize;
+    loop {
+        if steps >= 12 || costs[cur] != 0 {
+            break;
+        }
+        let block = &func.blocks[cur];
+        let mut pure = true;
+        for op in &block.operations {
+            match op {
+                Op::Phi { dest, .. } => {
+                    if cross_block_uses.contains(dest) {
+                        pure = false;
+                        break;
+                    }
+                }
+                Op::Const { dest, value } => {
+                    if cross_block_uses.contains(dest) {
+                        pure = false;
+                        break;
+                    }
+                    let v = match value {
+                        celc_mir::sum_layout::Value::U64(n) => Some(*n),
+                        celc_mir::sum_layout::Value::I64(n) => Some(*n as u64),
+                        celc_mir::sum_layout::Value::Bool(b) => Some(u64::from(*b)),
+                        _ => None,
+                    };
+                    if let Some(n) = v {
+                        env.insert(*dest, n);
+                    } else {
+                        pure = false;
+                        break;
+                    }
+                }
+                Op::Clone { dest, source } => {
+                    if cross_block_uses.contains(dest) {
+                        pure = false;
+                        break;
+                    }
+                    let v = env.get(source).copied().or_else(|| known_consts.get(source.0).and_then(|x| *x));
+                    if let Some(n) = v {
+                        env.insert(*dest, n);
+                    } else {
+                        pure = false;
+                        break;
+                    }
+                }
+                Op::Test { dest, source, variant } => {
+                    if cross_block_uses.contains(dest) {
+                        pure = false;
+                        break;
+                    }
+                    if let (Some((psrc, ptag)), Some((vtag, _))) = (
+                        proven_tag,
+                        ShapeLayout::variant_info(&func.kinds[source.0], *variant),
+                    ) {
+                        if *source == psrc {
+                            env.insert(*dest, u64::from(ptag == vtag));
+                        } else {
+                            pure = false;
+                            break;
+                        }
+                    } else {
+                        pure = false;
+                        break;
+                    }
+                }
+                Op::Equal { dest, left, right } => {
+                    if cross_block_uses.contains(dest) {
+                        pure = false;
+                        break;
+                    }
+                    let l = env.get(left).copied().or_else(|| known_consts.get(left.0).and_then(|x| *x));
+                    let r = env.get(right).copied().or_else(|| known_consts.get(right.0).and_then(|x| *x));
+                    if let (Some(a), Some(b)) = (l, r) {
+                        env.insert(*dest, u64::from(a == b));
+                    } else {
+                        pure = false;
+                        break;
+                    }
+                }
+                _ => {
+                    pure = false;
+                    break;
+                }
+            }
+        }
+        if !pure {
+            break;
+        }
+        let next = match &block.exit {
+            Some(Exit::Jump(t)) => t.0,
+            Some(Exit::Branch { condition, yes, no }) => {
+                let c = env.get(condition).copied().or_else(|| known_consts.get(condition.0).and_then(|x| *x));
+                match c {
+                    Some(v) => if v != 0 { yes.0 } else { no.0 },
+                    None => break,
+                }
+            }
+            _ => break,
+        };
+        let mut next_env = std::collections::HashMap::new();
+        let mut phis_ok = true;
+        for (dest, sources) in &block_phis[next] {
+            if let Some((_, src)) = sources.iter().find(|(b, _)| b.0 == cur) {
+                if let Some(val) = env.get(src).copied().or_else(|| known_consts.get(src.0).and_then(|x| *x)) {
+                    next_env.insert(*dest, val);
+                } else {
+                    phis_ok = false;
+                    break;
+                }
+            } else {
+                phis_ok = false;
+                break;
+            }
+        }
+        if !phis_ok {
+            break;
+        }
+        cur = next;
+        env = next_env;
+        steps += 1;
+    }
+    if cur != start_target && block_phis[cur].is_empty() {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct JitLowerStats {
+    scratch_vec: bool,
+    idx_total: u32,
+    idx_guarded: u32,
+    idx_hoisted: u32,
+    with_idx_total: u32,
+    with_idx_inlined: u32,
+    with_idx_guarded: u32,
+    with_idx_fallback: u32,
+    sparse_skipped: u32,
+    sparse_total: u32,
+    push_total: u32,
+    push_inlined: u32,
+    push_fallback: u32,
+    pop_total: u32,
+    pop_inlined: u32,
+    pop_fallback: u32,
+    vec_insert_c: u32,
+    vec_remove_c: u32,
+    map_ops_c: u32,
+    atomic_inlined: u32,
+    host_direct: u32,
+    host_fused_u64: u32,
+    host_ephemeral_pack: u32,
+    host_discard_ok: u32,
+    host_generic: u32,
+    generic_host_names: Vec<String>,
+}
+
+fn jit_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("CEL_JIT_STATS")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+impl JitLowerStats {
+    fn has_activity(&self) -> bool {
+        self.idx_total > 0
+            || self.with_idx_total > 0
+            || self.push_total > 0
+            || self.pop_total > 0
+            || self.vec_insert_c > 0
+            || self.vec_remove_c > 0
+            || self.map_ops_c > 0
+            || self.atomic_inlined > 0
+            || self.host_direct > 0
+            || self.host_generic > 0
+    }
+
+    fn emit(&self, func_name: &str, code_bytes: usize) {
+        if !self.has_activity() {
+            return;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.scratch_vec {
+            parts.push("scratch_vec=1".into());
+        }
+        if self.idx_total > 0 {
+            parts.push(format!(
+                "idx={}(guard={},hoist={})",
+                self.idx_total, self.idx_guarded, self.idx_hoisted
+            ));
+        }
+        if self.with_idx_total > 0 {
+            let sparse = if self.sparse_total > 0 {
+                format!(",sparse_skip={}/{}", self.sparse_skipped, self.sparse_total)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "with_idx={}/{}(guard={},fb={}{})",
+                self.with_idx_inlined, self.with_idx_total, self.with_idx_guarded, self.with_idx_fallback, sparse
+            ));
+        }
+        if self.push_total > 0 {
+            parts.push(format!(
+                "push={}/{}(fb={})",
+                self.push_inlined, self.push_total, self.push_fallback
+            ));
+        }
+        if self.pop_total > 0 {
+            parts.push(format!(
+                "pop={}/{}(fb={})",
+                self.pop_inlined, self.pop_total, self.pop_fallback
+            ));
+        }
+        if self.atomic_inlined > 0 || self.host_direct > 0 || self.host_generic > 0 {
+            let mut hp = Vec::new();
+            if self.atomic_inlined > 0 {
+                hp.push(format!("atomic_inl={}", self.atomic_inlined));
+            }
+            if self.host_direct > 0 {
+                hp.push(format!(
+                    "direct={}(fuse={},pack={},disc={})",
+                    self.host_direct, self.host_fused_u64, self.host_ephemeral_pack, self.host_discard_ok
+                ));
+            }
+            if self.host_generic > 0 {
+                hp.push(format!(
+                    "generic={}[{}]",
+                    self.host_generic,
+                    self.generic_host_names.join(",")
+                ));
+            }
+            parts.push(format!("host:{{{}}}", hp.join(" ")));
+        }
+        if self.map_ops_c > 0 || self.vec_insert_c > 0 || self.vec_remove_c > 0 {
+            parts.push(format!(
+                "c_ops:{{map={},ins={},rem={}}}",
+                self.map_ops_c, self.vec_insert_c, self.vec_remove_c
+            ));
+        }
+        eprintln!(
+            "[CEL_JIT_STATS] fn={} code={}B | {}",
+            func_name,
+            code_bytes,
+            parts.join(" | ")
+        );
+    }
+}
+
 pub(super) fn compile_function(
     module: &mut JITModule,
     ctx: &mut Context,
@@ -1004,6 +2410,7 @@ pub(super) fn compile_function(
     functions: &HashMap<&str, &Function>,
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
+    dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
     clone_shapes: &mut Vec<ValueShape>,
     mut host_heap_ops: Option<&mut super::host_heap::Operations>,
     host_calls: &mut super::host_call::Calls,
@@ -1063,25 +2470,132 @@ pub(super) fn compile_function(
     builder.set_cold_block(fault_block);
     builder.append_block_param(fault_block, types::I8);
 
-    // Create Cranelift blocks for each MIR block and attach Phi block parameters.
-    let mut mir_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
+    let scratch_vec_info = find_local_scratch_vec(func);
+    let mut jit_stats = jit_stats_enabled().then(|| JitLowerStats { scratch_vec: scratch_vec_info.is_some(), ..Default::default() });
+
+    // Compute live registers (fixed-point backwards through Phis) to prune dead Phis
+    // that would otherwise consume registers and cause spills in tight loops.
+    let mut live_regs = vec![false; func.kinds.len()];
+    for &src in resets.values() {
+        live_regs[src.0] = true;
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            if !matches!(op, Op::Phi { .. }) {
+                if let Some((_, _, _, _, aliases)) = &scratch_vec_info {
+                    match op {
+                        Op::VecPush { source, value, .. } if aliases.contains(source) => {
+                            live_regs[value.0] = true;
+                            continue;
+                        }
+                        Op::Len { source, .. } if aliases.contains(source) => {
+                            continue;
+                        }
+                        Op::Index { source, index, .. } if aliases.contains(source) => {
+                            live_regs[index.0] = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                for r in celc_mir::nested::operand_iter(op) {
+                    live_regs[r.0] = true;
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                live_regs[r.0] = true;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    live_regs[r.0] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut phi_changed = true;
+    while phi_changed {
+        phi_changed = false;
+        for block in &func.blocks {
+            for op in &block.operations {
+                if let Op::Phi { dest, sources } = op {
+                    if live_regs[dest.0] {
+                        for &(_, src) in sources {
+                            if !live_regs[src.0] {
+                                live_regs[src.0] = true;
+                                phi_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect live Phi metadata and detect large integer BSTs BEFORE creating Cranelift blocks,
+    // so skipped BST interior blocks are never allocated in Cranelift's CFG.
     type BlockPhis = Vec<(Reg, Vec<(MirBlock, Reg)>)>;
     let mut block_phis: Vec<BlockPhis> = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
-        let cb = builder.create_block();
         let mut phis = Vec::new();
         for op in &block.operations {
             if let Op::Phi { dest, sources } = op {
-                let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported phi shape")?;
-                for ty in layout.slots {
-                    builder.append_block_param(cb, ty);
+                if live_regs[dest.0] {
+                    phis.push((*dest, sources.clone()));
                 }
-                phis.push((*dest, sources.clone()));
+            }
+        }
+        block_phis.push(phis);
+    }
+    let mut predecessors = vec![0; func.blocks.len()];
+    for body in &func.blocks {
+        match body.exit {
+            Some(Exit::Jump(b)) => predecessors[b.0] += 1,
+            Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
+            _ => {}
+        }
+    }
+    let copies = vector_plan.as_ref().map(|plan| super::phi::copy_edges(func, plan, &resets)).unwrap_or_default();
+    let (dispatch_plans, dispatch_skipped) = super::branches::detect_int_dispatch_tables(
+        func, &predecessors, &block_phis, &copies, &schedule.costs,
+    );
+    let mut mir_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
+    for (b_idx, phis) in block_phis.iter().enumerate() {
+        if dispatch_skipped[b_idx] {
+            mir_blocks.push(prologue);
+            continue;
+        }
+        let cb = builder.create_block();
+        for (dest, _) in phis {
+            let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported phi shape")?;
+            for ty in layout.slots {
+                builder.append_block_param(cb, ty);
             }
         }
         mir_blocks.push(cb);
-        block_phis.push(phis);
     }
+
+    let dead_ok_results = find_dead_ok_results(func, &live_regs);
+    let (fused_get_map, fused_unpack_map) = find_fused_get_unpack_u64(func);
+    let mut fused_get_is8: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
+    let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
+    let (ephemeral_bin_slot0, ephemeral_bin_slot1) = if !ephemeral_pack_u64.is_empty() {
+        let s0 = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        let s1 = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        (Some(s0), Some(s1))
+    } else {
+        (None, None)
+    };
 
     // Bind function parameters into `regs`.
     let mut regs: Vec<Vec<ClifVal>> = vec![Vec::new(); func.kinds.len()];
@@ -1127,6 +2641,40 @@ pub(super) fn compile_function(
         builder.def_var(frame, empty);
         frame
     });
+    let local_scratch_vec = scratch_vec_info.map(|(b0, op0, slots, max_len, aliases)| {
+        let ptr_ty = module.target_config().pointer_type();
+        let sv_handle_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        let v_ptr = Variable::from_u32(3);
+        let v_len = Variable::from_u32(4);
+        let v_cap = Variable::from_u32(5);
+        builder.declare_var(v_ptr, ptr_ty);
+        builder.declare_var(v_len, types::I64);
+        builder.declare_var(v_cap, types::I64);
+        let none = builder.ins().iconst(types::I64, -1);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let zero_ptr = builder.ins().iconst(ptr_ty, 0);
+        builder.ins().stack_store(none, sv_handle_slot, 0);
+        builder.def_var(v_ptr, zero_ptr);
+        builder.def_var(v_len, zero);
+        builder.def_var(v_cap, zero);
+        (b0, op0, slots, max_len, sv_handle_slot, v_ptr, v_len, v_cap, aliases)
+    });
+    let hoisted_heap_view = (host_heap_ops.is_none() && is_readonly_list_scan(func)).then(|| {
+        let pure_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
+        let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+        (pure_len, data_ptr)
+    });
+    let heap_rewind_var = can_rewind_heap_cells(func, functions).then(|| {
+        let v = Variable::from_u32(6);
+        builder.declare_var(v, types::I64);
+        let saved = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+        builder.def_var(v, saved);
+        v
+    });
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -1151,22 +2699,23 @@ pub(super) fn compile_function(
 
     // Track known 64-bit integer constants for fast division/remainder/shift lowering.
     let mut const_ints: Vec<Option<u64>> = vec![None; func.kinds.len()];
+    let mut const_tags: Vec<Option<u64>> = vec![None; func.kinds.len()];
+    let cross_block_uses = collect_cross_block_uses(func);
+    let elided_clones = find_elided_clones(func, functions);
 
     let mut inline_budget = INLINE_BUDGET;
     let recursive_base = celc_mir::nested::unsigned_identity_base(func)
         .and_then(|(arm, limit)| (!needs_safepoint[arm.0]).then_some(limit));
-    let mut predecessors = vec![0; func.blocks.len()];
-    for body in &func.blocks {
-        match body.exit {
-            Some(Exit::Jump(b)) => predecessors[b.0] += 1,
-            Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
-            _ => {}
-        }
-    }
     let safe_midpoint_ops = super::branches::checked_midpoint_ops(func, &predecessors);
-    let copies = vector_plan.as_ref().map(|plan| super::phi::copy_edges(func, plan, &resets)).unwrap_or_default();
+    let reverse_cons_loop = if host_heap_ops.is_none() {
+        local_scratch_vec.as_ref().and_then(|sv| {
+            find_reverse_cons_loop(func, &block_phis, &predecessors, &costs, &sv.8)
+        })
+    } else {
+        None
+    };
 
-    let mut selected = vec![false; func.blocks.len()];
+    let mut selected = dispatch_skipped;
     for b_idx in rpo {
         if selected[b_idx] { continue; }
         let mir_block = &func.blocks[b_idx];
@@ -1199,7 +2748,13 @@ pub(super) fn compile_function(
         let mut pending_byte = None;
         let mut appended_len = None;
         let mut admitted_leaf_bytes = None;
-        for (op_idx, op) in mir_block.operations.iter().enumerate() {
+        let mut loaded_elem: HashMap<(Reg, Reg), Reg> = HashMap::new();
+        let dispatch_plan = dispatch_plans.get(&b_idx);
+        let op_limit = dispatch_plan.map_or(mir_block.operations.len(), |p| p.keep_ops);
+        for (op_idx, op) in mir_block.operations[..op_limit].iter().enumerate() {
+            if matches!(op, Op::Call { .. } | Op::CallUnit { .. }) {
+                loaded_elem.clear();
+            }
             // Only consecutive inlined allocation-free calls share admission.
             // Any other instruction or block boundary forgets the credit.
             let previous_leaf = admitted_leaf_bytes.take();
@@ -1211,6 +2766,29 @@ pub(super) fn compile_function(
             }
             match op {
                 Op::Phi { .. } => {}
+                Op::Test { dest, source, variant } if const_tags[source.0].is_some() => {
+                    if let Some((tag, _)) = ShapeLayout::variant_info(&func.kinds[source.0], *variant) {
+                        let matched = u64::from(const_tags[source.0] == Some(u64::from(tag)));
+                        regs[dest.0] = vec![builder.ins().iconst(types::I8, matched as i64)];
+                        const_ints[dest.0] = Some(matched);
+                        continue;
+                    }
+                }
+                Op::Extract { dest, source, variant } if const_tags[source.0].is_some() => {
+                    if let Some((tag, Some(p_shape))) = ShapeLayout::variant_info(&func.kinds[source.0], *variant) {
+                        if const_tags[source.0] == Some(u64::from(tag)) {
+                            if let Some(p_layout) = ShapeLayout::of(p_shape) {
+                                let vals = regs[source.0][1..1 + p_layout.slots.len()]
+                                    .iter()
+                                    .zip(p_layout.slots.iter().copied())
+                                    .map(|(&raw, ty)| super::ops::unpack_slot_from_i64(&mut builder, raw, ty))
+                                    .collect();
+                                regs[dest.0] = vals;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 Op::Binary { dest, op, left, right } if safe_midpoint_ops.contains(dest) => {
                     let a = regs[left.0][0];
                     let b = regs[right.0][0];
@@ -1221,38 +2799,416 @@ pub(super) fn compile_function(
                     };
                     regs[dest.0] = vec![value];
                 }
+                Op::VecPush { dest, source, value } if local_scratch_vec.as_ref().is_some_and(|sv| sv.8.contains(source)) => {
+                    if let Some(st) = jit_stats.as_mut() { st.push_total += 1; st.push_inlined += 1; }
+                    let (_, _, _, _, sv_handle, sv_ptr, sv_len, sv_cap, _) = local_scratch_vec.as_ref().unwrap();
+                    let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
+                    let n_slots = layout.slots.len();
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let len = builder.use_var(*sv_len);
+                    let cap = builder.use_var(*sv_cap);
+                    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                    let fast_blk = builder.create_block();
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    let done_blk = builder.create_block();
+                    builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(fast_blk);
+                    let data_ptr = builder.use_var(*sv_ptr);
+                    let byte_stride = (n_slots as i64) * 8;
+                    let elem_off = if (byte_stride as u64).is_power_of_two() {
+                        builder.ins().ishl_imm(len, (byte_stride as u64).trailing_zeros() as i64)
+                    } else {
+                        builder.ins().imul_imm(len, byte_stride)
+                    };
+                    let dst = builder.ins().iadd(data_ptr, elem_off);
+                    for (i, (&val, &ty)) in regs[value.0].iter().zip(layout.slots.iter()).enumerate() {
+                        let packed = pack_slot_to_i64(&mut builder, val, ty);
+                        builder.ins().store(MemFlags::trusted(), packed, dst, (i as i32) * 8);
+                    }
+                    let next_len = builder.ins().iadd_imm(len, 1);
+                    builder.def_var(*sv_len, next_len);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(slow_blk);
+                    let h = builder.ins().stack_load(types::I64, *sv_handle, 0);
+                    let hdrs0 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let hdr_off0 = builder.ins().ishl_imm(h, 4);
+                    let hdr0 = builder.ins().iadd(hdrs0, hdr_off0);
+                    builder.ins().store(MemFlags::trusted(), len, hdr0, 8);
+                    store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
+                    let call = builder.ins().call(helpers.vec_push_tmp_len, &[ctx_ptr, h]);
+                    let slow_len = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    let hdrs1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let hdr1 = builder.ins().iadd(hdrs1, hdr_off0);
+                    let new_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr1, 0);
+                    let caps1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                    let cap_off1 = builder.ins().ishl_imm(h, 3);
+                    let cap_addr1 = builder.ins().iadd(caps1, cap_off1);
+                    let new_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr1, 0);
+                    builder.def_var(*sv_ptr, new_ptr);
+                    builder.def_var(*sv_len, slow_len);
+                    builder.def_var(*sv_cap, new_cap);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(done_blk);
+                    appended_len = Some((*dest, builder.use_var(*sv_len)));
+                    regs[dest.0] = vec![builder.ins().iconst(types::I64, 0)];
+                }
+                Op::Len { dest, source } if local_scratch_vec.as_ref().is_some_and(|sv| sv.8.contains(source)) => {
+                    let (_, _, _, _, _, _, sv_len, _, _) = local_scratch_vec.as_ref().unwrap();
+                    regs[dest.0] = vec![builder.use_var(*sv_len)];
+                }
                 Op::VecPush { dest, source, value } if regs[value.0].len() > 1 &&
                     vector_plan.as_ref().is_some_and(|plan| plan.moves_update_source(b_idx, op_idx)) => {
+                    if let Some(st) = jit_stats.as_mut() { st.push_total += 1; st.push_inlined += 1; }
                     let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
+                    let n_slots = layout.slots.len();
                     let handle = regs[source.0][0];
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let hdr_off = builder.ins().ishl_imm(handle, 4);
+                    let hdr = builder.ins().iadd(hdrs, hdr_off);
+                    let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                    let cap_off = builder.ins().ishl_imm(handle, 3);
+                    let cap_addr = builder.ins().iadd(caps, cap_off);
+                    let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                    let fast_blk = builder.create_block();
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    let done_blk = builder.create_block();
+                    builder.append_block_param(done_blk, types::I64);
+                    builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(fast_blk);
+                    let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                    let byte_stride = (n_slots as i64) * 8;
+                    let elem_off = if (byte_stride as u64).is_power_of_two() {
+                        builder.ins().ishl_imm(len, (byte_stride as u64).trailing_zeros() as i64)
+                    } else {
+                        builder.ins().imul_imm(len, byte_stride)
+                    };
+                    let dst = builder.ins().iadd(data_ptr, elem_off);
+                    for (i, (&val, &ty)) in regs[value.0].iter().zip(layout.slots.iter()).enumerate() {
+                        let packed = pack_slot_to_i64(&mut builder, val, ty);
+                        builder.ins().store(MemFlags::trusted(), packed, dst, (i as i32) * 8);
+                    }
+                    let next_len = builder.ins().iadd_imm(len, 1);
+                    builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                    builder.ins().jump(done_blk, &[next_len]);
+                    builder.switch_to_block(slow_blk);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
                     let call = builder.ins().call(helpers.vec_push_tmp_len, &[ctx_ptr, handle]);
-                    appended_len = Some((*dest, builder.inst_results(call)[0]));
+                    let slow_len = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    builder.ins().jump(done_blk, &[slow_len]);
+                    builder.switch_to_block(done_blk);
+                    appended_len = Some((*dest, builder.block_params(done_blk)[0]));
                     regs[dest.0] = vec![handle];
                 }
                 Op::BinaryPush { dest, source, value } if pending_byte.is_some() => {
                     let first = pending_byte.take().unwrap();
                     let handle = regs[source.0][0];
-                    builder.ins().call(helpers.binary_push_pair, &[ctx_ptr, handle, first, regs[value.0][0]]);
+                    let call = builder.ins().call(helpers.binary_push_pair, &[ctx_ptr, handle, first, regs[value.0][0]]);
+                    let new_handle = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
-                    regs[dest.0] = vec![handle];
+                    regs[dest.0] = vec![new_handle];
                 }
-                Op::BinaryPush { dest, source, value } if vector_plan.as_ref().is_some_and(|plan|
-                    plan.moves_update_source(b_idx, op_idx) &&
-                    super::binary::pair_follows(func, &mir_block.operations, b_idx, op_idx, *dest, plan)) => {
-                    pending_byte = Some(regs[value.0][0]);
-                    regs[dest.0] = regs[source.0].clone();
-                }
-                Op::VecNew { dest, .. } if resets.contains_key(dest) => {
+
+                Op::VecNew { dest, .. } if resets.get(dest).is_some_and(|src| !regs[src.0].is_empty()) => {
                     let old = regs[resets[dest].0][0];
                     let yes = builder.ins().iconst(types::I8, 1);
                     builder.ins().call(helpers.vec_clear, &[ctx_ptr, old, yes, yes]);
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     regs[dest.0] = vec![old];
                 }
+                Op::VecNew { dest, capacity } if local_scratch_vec.as_ref().is_some_and(|sv| sv.0 == b_idx && sv.1 == op_idx) => {
+                    let (_, _, elem_slots, max_len, sv_handle, sv_ptr, sv_len, sv_cap, _) = local_scratch_vec.as_ref().unwrap();
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let cached_h = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
+                    let cached_s = builder.ins().uload32(MemFlags::trusted(), ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                    let has_h = builder.ins().icmp_imm(IntCC::NotEqual, cached_h, -1);
+                    let match_s = builder.ins().icmp_imm(IntCC::Equal, cached_s, i64::from(*elem_slots));
+                    let can_reuse = builder.ins().band(has_h, match_s);
+                    let reuse_blk = builder.create_block();
+                    let alloc_blk = builder.create_block();
+                    builder.set_cold_block(alloc_blk);
+                    let done_blk = builder.create_block();
+                    builder.append_block_param(done_blk, types::I64);
+                    builder.ins().brif(can_reuse, reuse_blk, &[], alloc_blk, &[]);
+                    builder.switch_to_block(reuse_blk);
+                    let sentinel = builder.ins().iconst(types::I64, -1);
+                    builder.ins().store(MemFlags::trusted(), sentinel, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
+                    builder.ins().jump(done_blk, &[cached_h]);
+                    builder.switch_to_block(alloc_blk);
+                    let is_signed = i64::from(matches!(func.kinds[capacity.0], ValueShape::I64));
+                    let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    let max_val = builder.ins().iconst(types::I64, *max_len);
+                    let s_flag = builder.ins().iconst(types::I8, is_signed);
+                    let call = builder.ins().call(
+                        helpers.vec_new,
+                        &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                    );
+                    let new_h = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    builder.ins().jump(done_blk, &[new_h]);
+                    builder.switch_to_block(done_blk);
+                    let h = builder.block_params(done_blk)[0];
+                    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let hdr_off = builder.ins().ishl_imm(h, 4);
+                    let hdr = builder.ins().iadd(hdrs, hdr_off);
+                    let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().store(MemFlags::trusted(), zero, hdr, 8);
+                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                    let cap_off = builder.ins().ishl_imm(h, 3);
+                    let cap_addr = builder.ins().iadd(caps, cap_off);
+                    let cap_v = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    builder.ins().stack_store(h, *sv_handle, 0);
+                    builder.def_var(*sv_ptr, data_p);
+                    builder.def_var(*sv_len, zero);
+                    builder.def_var(*sv_cap, cap_v);
+                    regs[dest.0] = vec![h];
+                }
                 Op::Call { name, args, .. } | Op::CallUnit { name, args } if super::host_call::recognizes(name) => {
                     let dest = match op { Op::Call { dest, .. } => Some(*dest), _ => None };
+                    if let Some(dop) = super::host_call::direct_table_op(name) {
+                        use super::host_call::DirectTableOp;
+                        let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                        if matches!(dop, DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64) {
+                            if let Some(st) = jit_stats.as_mut() { st.atomic_inlined += 1; }
+                            let id = regs[args[0].0][0];
+                            let arg_val = match dop {
+                                DirectTableOp::AtomicLoadU64 => builder.ins().iconst(types::I64, 0),
+                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64 => regs[args[1].0][0],
+                                _ => unreachable!(),
+                            };
+                            let op_code: i64 = match dop {
+                                DirectTableOp::AtomicLoadU64 => 0,
+                                DirectTableOp::AtomicStoreU64 => 1,
+                                DirectTableOp::AtomicFetchAddU64 => 2,
+                                _ => unreachable!(),
+                            };
+                            let base = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_FAST_U64_PTR);
+                            let has_base = builder.ins().icmp_imm(IntCC::NotEqual, base, 0);
+                            let has_id = builder.ins().icmp_imm(IntCC::NotEqual, id, 0);
+                            let fast_ok = builder.ins().band(has_base, has_id);
+                            let check_slot_blk = builder.create_block();
+                            let fast_op_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            let slow_ok_blk = builder.create_block();
+                            let done_blk = builder.create_block();
+                            builder.append_block_param(done_blk, types::I8);
+                            builder.append_block_param(done_blk, types::I64);
+                            builder.ins().brif(fast_ok, check_slot_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(check_slot_blk);
+                            let idx = builder.ins().band_imm(id, 4095);
+                            let off = builder.ins().ishl_imm(idx, 4);
+                            let slot_addr = builder.ins().iadd(base, off);
+                            let slot_id = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                            if !cfg!(target_arch = "x86_64") {
+                                builder.ins().fence();
+                            }
+                            let id_eq = builder.ins().icmp(IntCC::Equal, slot_id, id);
+                            builder.ins().brif(id_eq, fast_op_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(fast_op_blk);
+                            let val_addr = builder.ins().iadd_imm(slot_addr, 8);
+                            let zero_tag = builder.ins().iconst(types::I8, 0);
+                            match dop {
+                                DirectTableOp::AtomicLoadU64 => {
+                                    let loaded = builder.ins().load(types::I64, MemFlags::trusted(), val_addr, 0);
+                                    if !cfg!(target_arch = "x86_64") {
+                                        builder.ins().fence();
+                                    }
+                                    builder.ins().jump(done_blk, &[zero_tag, loaded]);
+                                }
+                                DirectTableOp::AtomicStoreU64 => {
+                                    let _ = builder.ins().atomic_rmw(
+                                        types::I64,
+                                        MemFlags::trusted(),
+                                        cranelift_codegen::ir::AtomicRmwOp::Xchg,
+                                        val_addr,
+                                        arg_val,
+                                    );
+                                    let one = builder.ins().iconst(types::I64, 1);
+                                    builder.ins().jump(done_blk, &[zero_tag, one]);
+                                }
+                                DirectTableOp::AtomicFetchAddU64 => {
+                                    let cas_loop = builder.create_block();
+                                    let cas_try = builder.create_block();
+                                    builder.append_block_param(cas_loop, types::I64);
+                                    let init_old = builder.ins().load(types::I64, MemFlags::trusted(), val_addr, 0);
+                                    builder.ins().jump(cas_loop, &[init_old]);
+
+                                    builder.switch_to_block(cas_loop);
+                                    let old = builder.block_params(cas_loop)[0];
+                                    let (sum, ovf) = builder.ins().uadd_overflow(old, arg_val);
+                                    builder.ins().brif(ovf, slow_blk, &[], cas_try, &[]);
+
+                                    builder.switch_to_block(cas_try);
+                                    let got = builder.ins().atomic_cas(MemFlags::trusted(), val_addr, old, sum);
+                                    let ok = builder.ins().icmp(IntCC::Equal, got, old);
+                                    builder.ins().brif(ok, done_blk, &[zero_tag, old], cas_loop, &[got]);
+                                }
+                                _ => unreachable!(),
+                            }
+
+                            builder.switch_to_block(slow_blk);
+                            let op_c = builder.ins().iconst(types::I8, op_code);
+                            let call = builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, arg_val]);
+                            let status = builder.inst_results(call)[0];
+                            builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
+
+                            builder.switch_to_block(slow_ok_blk);
+                            let raw_tag = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
+                            let slow_tag = builder.ins().ireduce(types::I8, raw_tag);
+                            let slow_val = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8);
+                            builder.ins().jump(done_blk, &[slow_tag, slow_val]);
+
+                            builder.switch_to_block(done_blk);
+                            let cur_f = fuel.get(&mut builder);
+                            let next_f = builder.ins().iadd_imm(cur_f, -1);
+                            fuel.set(&mut builder, next_f);
+                            if let Some(dest) = dest {
+                                let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
+                                let d_tag = builder.block_params(done_blk)[0];
+                                let d_val = builder.block_params(done_blk)[1];
+                                regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                                    if i == 0 {
+                                        if ty == types::I8 { d_tag } else { builder.ins().uextend(ty, d_tag) }
+                                    } else if i == 1 {
+                                        unpack_slot_from_i64(&mut builder, d_val, ty)
+                                    } else {
+                                        builder.ins().iconst(ty, 0)
+                                    }
+                                }).collect();
+                            }
+                            continue;
+                        }
+                        if let Some(st) = jit_stats.as_mut() {
+                            st.host_direct += 1;
+                            if dest.and_then(|d| fused_get_map.get(&d.0)).is_some() {
+                                st.host_fused_u64 += 1;
+                            }
+                            if args.iter().any(|a| ephemeral_pack_u64.contains_key(&a.0)) {
+                                st.host_ephemeral_pack += 1;
+                            }
+                            if matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
+                                && dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0])
+                            {
+                                st.host_discard_ok += 1;
+                            }
+                        }
+                        let (call, fuel_cost) = match dop {
+                            DirectTableOp::PdictGet => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
+                                    let lflag = builder.ins().iconst(types::I8, i64::from(little));
+                                    (builder.ins().call(helpers.pdict_get_u64_bytes, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                } else {
+                                    (builder.ins().call(helpers.pdict_get_bytes, &[ctx_ptr, kp, kl]), 2i64)
+                                }
+                            }
+                            DirectTableOp::PdictPut => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
+                                let dflag = builder.ins().iconst(types::I8, i64::from(discard));
+                                (builder.ins().call(helpers.pdict_put_bytes, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
+                            }
+                            DirectTableOp::PdictErase => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
+                                let dflag = builder.ins().iconst(types::I8, i64::from(discard));
+                                (builder.ins().call(helpers.pdict_erase_bytes, &[ctx_ptr, kp, kl, dflag]), 2i64)
+                            }
+                            DirectTableOp::TableGet { ordered } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
+                                    let flags = u8::from(ordered) | (little << 1);
+                                    let fval = builder.ins().iconst(types::I8, i64::from(flags));
+                                    (builder.ins().call(helpers.table_get_u64_bytes, &[ctx_ptr, id, kp, kl, fval]), 2i64)
+                                } else {
+                                    let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
+                                    (builder.ins().call(helpers.table_get_bytes, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
+                                }
+                            }
+                            DirectTableOp::TablePut { ordered, if_absent } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let flags = (u8::from(ordered)) | (u8::from(if_absent) << 1);
+                                let fval = builder.ins().iconst(types::I8, i64::from(flags));
+                                (builder.ins().call(helpers.table_put_bytes, &[ctx_ptr, id, kp, kl, vp, vl, fval]), 2i64)
+                            }
+                            DirectTableOp::TableRemove { ordered } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
+                                (builder.ins().call(helpers.table_remove_bytes, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
+                            }
+                            DirectTableOp::OrderedNext => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                (builder.ins().call(helpers.ordered_next_bytes, &[ctx_ptr, id, kp, kl]), 2i64)
+                            }
+                            DirectTableOp::AtomicLoadU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 0);
+                                let id = regs[args[0].0][0];
+                                let zero = builder.ins().iconst(types::I64, 0);
+                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, zero]), 1i64)
+                            }
+                            DirectTableOp::AtomicStoreU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 1);
+                                let id = regs[args[0].0][0];
+                                let val = regs[args[1].0][0];
+                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, val]), 1i64)
+                            }
+                            DirectTableOp::AtomicFetchAddU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 2);
+                                let id = regs[args[0].0][0];
+                                let val = regs[args[1].0][0];
+                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, val]), 1i64)
+                            }
+                        };
+                        let cur_f = fuel.get(&mut builder);
+                        let next_f = builder.ins().iadd_imm(cur_f, -fuel_cost);
+                        fuel.set(&mut builder, next_f);
+                        let status = builder.inst_results(call)[0];
+                        let next = builder.create_block();
+                        builder.ins().brif(status, fault_block, &[status], next, &[]);
+                        builder.switch_to_block(next);
+                        if let Some(dest) = dest {
+                            if let Some(&(bin_r, _)) = fused_get_map.get(&dest.0) {
+                                let raw_is8 = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 24);
+                                let is8 = builder.ins().ireduce(types::I8, raw_is8);
+                                fused_get_is8.insert(bin_r, is8);
+                            }
+                            let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
+                            let discard = matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
+                                && matches!(func.kinds[dest.0], ValueShape::Result(..))
+                                && dead_ok_results[dest.0];
+                            regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                                if discard && i >= 2 {
+                                    // Slot 2+ is dead Ok payload (slot 0 = Result tag, slot 1 = Err text handle).
+                                    builder.ins().iconst(ty, 0)
+                                } else {
+                                    let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8 * i as i32);
+                                    unpack_slot_from_i64(&mut builder, raw, ty)
+                                }
+                            }).collect();
+                        }
+                        continue;
+                    }
+                    if let Some(st) = jit_stats.as_mut() {
+                        st.host_generic += 1;
+                        if !st.generic_host_names.iter().any(|n| n == name) {
+                            st.generic_host_names.push(name.clone());
+                        }
+                    }
                     let id = super::host_call::intern(host_calls, name, func, args, dest)?;
                     let mut offset = 0;
                     for arg in args {
@@ -1304,6 +3260,282 @@ pub(super) fn compile_function(
                         regs[dest.0] = vec![builder.block_params(done)[0]];
                         continue;
                     }
+                    // Inline std_list fast-path helpers for both heap_cells and host_heap modes.
+                    {
+                        let base_name = name.strip_prefix("__cel_mono_").unwrap_or(name);
+                        let list_fn = base_name
+                            .strip_prefix("std_list::")
+                            .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"));
+                        if let Some(lf) = list_fn {
+                            if lf.starts_with("pattern_is_cons") && args.len() == 1 {
+                                let tag = regs[args[0].0][0];
+                                let is_cons = if builder.func.dfg.value_type(tag) == types::I64 {
+                                    tag
+                                } else {
+                                    builder.ins().uextend(types::I64, tag)
+                                };
+                                regs[dest.0] = vec![is_cons];
+                                continue;
+                            }
+                            if lf.starts_with("pattern_head") && args.len() == 1 {
+                                let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                    .ok_or("unsupported list pattern_head dest shape")?;
+                                let n = dest_layout.slots.len();
+                                if regs[args[0].0].len() >= 1 + n {
+                                    let mut vals = Vec::with_capacity(n);
+                                    for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                        vals.push(unpack_slot_from_i64(&mut builder, regs[args[0].0][1 + i], ty));
+                                    }
+                                    regs[dest.0] = vals;
+                                    continue;
+                                }
+                            }
+                            if lf.starts_with("pattern_tail")
+                                && args.len() == 1
+                                && !needs_deep_clone(&func.kinds[dest.0])
+                            {
+                                let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                    .ok_or("unsupported list pattern_tail dest shape")?;
+                                let n_slots = dest_layout.slots.len();
+                                if n_slots <= 4 && regs[args[0].0].len() >= 2 {
+                                    let tag = regs[args[0].0][0];
+                                    let handle = *regs[args[0].0].last().unwrap();
+                                    let is_cons = builder.ins().icmp_imm(IntCC::NotEqual, tag, 0);
+                                    let fast_blk = builder.create_block();
+                                    let slow_blk = builder.create_block();
+                                    builder.set_cold_block(slow_blk);
+                                    let done_blk = builder.create_block();
+                                    for &ty in &dest_layout.slots {
+                                        builder.append_block_param(done_blk, ty);
+                                    }
+                                    if let Some(ops) = host_heap_ops.as_deref_mut() {
+                                        let check_meta = builder.create_block();
+                                        let compact_tag = super::host_heap::is_compact_tag_shape(&func.kinds[dest.0]);
+                                        let shape_id = super::host_heap::intern_shape_id(ops, &func.kinds[dest.0]);
+                                        let expected_low = super::host_heap::expected_meta_low(shape_id, false, compact_tag) as i64;
+                                        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
+                                        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
+                                        let ok = builder.ins().band(is_cons, in_bounds);
+                                        builder.ins().brif(ok, check_meta, &[], slow_blk, &[]);
+                                        builder.switch_to_block(check_meta);
+                                        let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
+                                        let byte_off = builder.ins().ishl_imm(handle, 5);
+                                        let cell_ptr = builder.ins().iadd(cells_ptr, byte_off);
+                                        let low = builder.ins().uload32(MemFlags::trusted(), cell_ptr, 0);
+                                        let meta_key = if compact_tag {
+                                            builder.ins().band_imm(low, 0x00FF_FFFF)
+                                        } else {
+                                            low
+                                        };
+                                        let is_fast = builder.ins().icmp_imm(IntCC::Equal, meta_key, expected_low);
+                                        builder.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+                                        builder.switch_to_block(fast_blk);
+                                        let mut fast_vals = Vec::with_capacity(n_slots);
+                                        if compact_tag {
+                                            let tag_raw = builder.ins().ushr_imm(low, 24);
+                                            fast_vals.push(unpack_slot_from_i64(&mut builder, tag_raw, dest_layout.slots[0]));
+                                            for (i, &ty) in dest_layout.slots[1..].iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        } else {
+                                            for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        }
+                                        builder.ins().jump(done_blk, &fast_vals);
+                                    } else {
+                                        let (pure_len, data_ptr_hoisted) = match hoisted_heap_view {
+                                            Some((p, d)) => (p, Some(d)),
+                                            None => (
+                                                builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX),
+                                                None,
+                                            ),
+                                        };
+                                        let in_pure = builder.ins().icmp(IntCC::UnsignedLessThan, handle, pure_len);
+                                        let ok = builder.ins().band(is_cons, in_pure);
+                                        builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+                                        builder.switch_to_block(fast_blk);
+                                        let data_ptr = data_ptr_hoisted.unwrap_or_else(|| {
+                                            builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR)
+                                        });
+                                        let byte_off = builder.ins().ishl_imm(handle, 5);
+                                        let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
+                                        let mut fast_vals = Vec::with_capacity(n_slots);
+                                        for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                            let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, (i as i32) * 8);
+                                            fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                        }
+                                        builder.ins().jump(done_blk, &fast_vals);
+                                    }
+                                    builder.switch_to_block(slow_blk);
+                                    let call = call_function(&mut builder, fuel, ctx_ptr, next_rem, callee_refs[name], args, &regs);
+                                    let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
+                                    let st = call_fault(&mut builder, res[0]);
+                                    let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                                    let slow_ok = builder.create_block();
+                                    builder.set_cold_block(slow_ok);
+                                    builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                    builder.switch_to_block(slow_ok);
+                                    let mut slow_vals = Vec::with_capacity(n_slots);
+                                    for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                        let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8);
+                                        slow_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                    }
+                                    builder.ins().jump(done_blk, &slow_vals);
+                                    builder.switch_to_block(done_blk);
+                                    regs[dest.0] = builder.block_params(done_blk).to_vec();
+                                    continue;
+                                }
+                            }
+                            if (lf == "cons"
+                                || lf.starts_with("cons<")
+                                || lf.starts_with("cons__"))
+                                && args.len() == 2
+                            {
+                                let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                    .ok_or("unsupported list cons dest shape")?;
+                                let tail_layout = ShapeLayout::of(&func.kinds[args[1].0])
+                                    .ok_or("unsupported list cons tail shape")?;
+                                let head_layout = ShapeLayout::of(&func.kinds[args[0].0])
+                                    .ok_or("unsupported list cons head shape")?;
+                                let head_vals = &regs[args[0].0];
+                                if tail_layout.slots.len() <= 4
+                                    && dest_layout.slots.len() == 2 + head_vals.len() + 1
+                                    && dest_layout.slots[0] == types::I8
+                                    && dest_layout.slots[1] == types::I64
+                                {
+                                    if let Some(ops) = host_heap_ops.as_deref_mut() {
+                                        let pack_info = functions.get(name.as_str()).and_then(|callee_fn| {
+                                            callee_fn.blocks.iter().flat_map(|b| &b.operations).find_map(|op| {
+                                                if let Op::Call { name: cname, .. } = op {
+                                                    if classify_heap_intrinsic(cname.as_str()) == Some(HeapIntrinsic::HeapPack) {
+                                                        return super::host_heap::intern_fast_pack(ops, cname.as_str());
+                                                    }
+                                                }
+                                                None
+                                            })
+                                        });
+                                        if let Some((op_id, shape_id, fast_len, compact_tag)) = pack_info {
+                                            let meta_base_const = super::host_heap::encode_meta(op_id, shape_id, false, compact_tag, 0) as i64;
+                                            let cell_bytes = (fast_len as i64) * 8 + 16;
+                                            let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
+                                            let cur_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_CAP);
+                                            let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_len, cur_cap);
+                                            let live = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+                                            let next_live = builder.ins().iadd_imm(live, cell_bytes);
+                                            let limit = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MEMORY_LIMIT);
+                                            let has_mem = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, next_live, limit);
+                                            let fast_ok = builder.ins().band(has_cap, has_mem);
+                                            let fast_blk = builder.create_block();
+                                            let slow_blk = builder.create_block();
+                                            builder.set_cold_block(slow_blk);
+                                            let done_blk = builder.create_block();
+                                            for &ty in &dest_layout.slots {
+                                                builder.append_block_param(done_blk, ty);
+                                            }
+                                            builder.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                                            builder.switch_to_block(fast_blk);
+                                            let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
+                                            let byte_off = builder.ins().ishl_imm(cur_len, 5);
+                                            let cell_ptr = builder.ins().iadd(cells_ptr, byte_off);
+                                            let meta_base = builder.ins().iconst(types::I64, meta_base_const);
+                                            if compact_tag {
+                                                let tag_packed = pack_slot_to_i64(&mut builder, regs[args[1].0][0], tail_layout.slots[0]);
+                                                let tag_shifted = builder.ins().ishl_imm(tag_packed, 24);
+                                                let meta_val = builder.ins().bor(meta_base, tag_shifted);
+                                                builder.ins().store(MemFlags::trusted(), meta_val, cell_ptr, 0);
+                                                for (i, (&val, &ty)) in regs[args[1].0][1..].iter().zip(tail_layout.slots[1..].iter()).enumerate() {
+                                                    let packed = pack_slot_to_i64(&mut builder, val, ty);
+                                                    builder.ins().store(MemFlags::trusted(), packed, cell_ptr, 8 + (i as i32) * 8);
+                                                }
+                                            } else {
+                                                builder.ins().store(MemFlags::trusted(), meta_base, cell_ptr, 0);
+                                                for (i, (&val, &ty)) in regs[args[1].0].iter().zip(tail_layout.slots.iter()).enumerate() {
+                                                    let packed = pack_slot_to_i64(&mut builder, val, ty);
+                                                    builder.ins().store(MemFlags::trusted(), packed, cell_ptr, 8 + (i as i32) * 8);
+                                                }
+                                            }
+                                            let next_len = builder.ins().iadd_imm(cur_len, 1);
+                                            builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HOST_CELLS_LEN);
+                                            builder.ins().store(MemFlags::trusted(), next_live, ctx_ptr, OFF_LIVE_BYTES);
+                                            let mut fast_res = Vec::with_capacity(dest_layout.slots.len());
+                                            fast_res.push(builder.ins().iconst(types::I8, 0));
+                                            fast_res.push(builder.ins().iconst(types::I64, 1));
+                                            for (&hv, &hty) in head_vals.iter().zip(head_layout.slots.iter()) {
+                                                fast_res.push(pack_slot_to_i64(&mut builder, hv, hty));
+                                            }
+                                            fast_res.push(cur_len);
+                                            builder.ins().jump(done_blk, &fast_res);
+                                            builder.switch_to_block(slow_blk);
+                                            let call = call_function(&mut builder, fuel, ctx_ptr, next_rem, callee_refs[name], args, &regs);
+                                            let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
+                                            let st = call_fault(&mut builder, res[0]);
+                                            let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                                            let slow_ok = builder.create_block();
+                                            builder.set_cold_block(slow_ok);
+                                            builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                            builder.switch_to_block(slow_ok);
+                                            let mut slow_vals = Vec::with_capacity(dest_layout.slots.len());
+                                            for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                                let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8);
+                                                slow_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                            builder.ins().jump(done_blk, &slow_vals);
+                                            builder.switch_to_block(done_blk);
+                                            regs[dest.0] = builder.block_params(done_blk).to_vec();
+                                            continue;
+                                        }
+                                    } else {
+                                        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                        let pure_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_CAP);
+                                        let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_len, pure_cap);
+                                        let fast_blk = builder.create_block();
+                                        let slow_blk = builder.create_block();
+                                        builder.set_cold_block(slow_blk);
+                                        let done_blk = builder.create_block();
+                                        builder.append_block_param(done_blk, types::I64);
+                                        builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                                        builder.switch_to_block(fast_blk);
+                                        let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+                                        let byte_off = builder.ins().ishl_imm(cur_len, 5);
+                                        let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
+                                        for (i, (&val, &ty)) in regs[args[1].0].iter().zip(tail_layout.slots.iter()).enumerate() {
+                                            let packed = pack_slot_to_i64(&mut builder, val, ty);
+                                            builder.ins().store(MemFlags::trusted(), packed, cell_ptr, (i as i32) * 8);
+                                        }
+                                        let next_len = builder.ins().iadd_imm(cur_len, 1);
+                                        builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                        builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                                        builder.ins().jump(done_blk, &[cur_len]);
+                                        builder.switch_to_block(slow_blk);
+                                        store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[args[1].0], &tail_layout.slots);
+                                        let n_slots = builder.ins().iconst(types::I32, tail_layout.slots.len() as i64);
+                                        let owned_flag = builder.ins().iconst(types::I8, 0);
+                                        let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                        let slow_handle = builder.inst_results(call)[0];
+                                        let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                        let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                        let fcode = builder.ins().ireduce(types::I8, fault);
+                                        builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
+                                        builder.switch_to_block(done_blk);
+                                        let handle = builder.block_params(done_blk)[0];
+                                        let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                        res_vals.push(builder.ins().iconst(types::I8, 0));
+                                        res_vals.push(builder.ins().iconst(types::I64, 1));
+                                        for (&hv, &hty) in head_vals.iter().zip(head_layout.slots.iter()) {
+                                            res_vals.push(pack_slot_to_i64(&mut builder, hv, hty));
+                                        }
+                                        res_vals.push(handle);
+                                        regs[dest.0] = res_vals;
+                                        const_tags[dest.0] = Some(0);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(leaf) = functions.get(name.as_str()) {
                         if let Some(cost) = inline_leaf_cost(leaf).filter(|&cost| cost <= inline_budget) {
                             inline_budget -= cost;
@@ -1325,26 +3557,73 @@ pub(super) fn compile_function(
                                 let arg_reg = args[0];
                                 let arg_layout = ShapeLayout::of(&func.kinds[arg_reg.0])
                                     .ok_or("unsupported heap pack arg shape")?;
-                                store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
-                                let n_slots = builder
-                                    .ins()
-                                    .iconst(types::I32, arg_layout.slots.len() as i64);
-                                let owned_flag = builder.ins().iconst(
-                                    types::I8,
-                                    i64::from(kind == HeapIntrinsic::OwnedPack),
-                                );
-                                let call = builder
-                                    .ins()
-                                    .call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
-                                let handle = builder.inst_results(call)[0];
-                                let fault = builder
-                                    .ins()
-                                    .load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
-                                let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
-                                let cont = builder.create_block();
-                                let fcode = builder.ins().ireduce(types::I8, fault);
-                                builder.ins().brif(has_fault, fault_block, &[fcode], cont, &[]);
-                                builder.switch_to_block(cont);
+                                let is_owned_imm = i64::from(kind == HeapIntrinsic::OwnedPack);
+                                let handle = if arg_layout.slots.len() <= 4 {
+                                    let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                    let cur_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_CAP);
+                                    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_len, cur_cap);
+                                    let live = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+                                    let next_live = builder.ins().iadd_imm(live, 33);
+                                    let limit = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MEMORY_LIMIT);
+                                    let has_mem = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, next_live, limit);
+                                    let fast_ok = builder.ins().band(has_cap, has_mem);
+                                    let fast_blk = builder.create_block();
+                                    let slow_blk = builder.create_block();
+                                    builder.set_cold_block(slow_blk);
+                                    let done_blk = builder.create_block();
+                                    builder.append_block_param(done_blk, types::I64);
+                                    builder.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                                    builder.switch_to_block(fast_blk);
+                                    let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+                                    let byte_off = builder.ins().ishl_imm(cur_len, 5);
+                                    let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
+                                    for (i, (&val, &ty)) in regs[arg_reg.0].iter().zip(arg_layout.slots.iter()).enumerate() {
+                                        let packed = pack_slot_to_i64(&mut builder, val, ty);
+                                        builder.ins().store(MemFlags::trusted(), packed, cell_ptr, (i as i32) * 8);
+                                    }
+                                    let meta_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_META_PTR);
+                                    let meta_addr = builder.ins().iadd(meta_ptr, cur_len);
+                                    let meta_val = builder.ins().iconst(types::I8, is_owned_imm);
+                                    builder.ins().store(MemFlags::trusted(), meta_val, meta_addr, 0);
+                                    let next_len = builder.ins().iadd_imm(cur_len, 1);
+                                    builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                    if is_owned_imm != 0 {
+                                        let zero_u64 = builder.ins().iconst(types::I64, 0);
+                                        builder.ins().store(MemFlags::trusted(), zero_u64, ctx_ptr, OFF_HEAP_PURE_CAP);
+                                    } else {
+                                        let pure_p = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                                        let was_p = builder.ins().icmp(IntCC::Equal, pure_p, cur_len);
+                                        let next_p = builder.ins().select(was_p, next_len, pure_p);
+                                        builder.ins().store(MemFlags::trusted(), next_p, ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                                    }
+                                    builder.ins().store(MemFlags::trusted(), next_live, ctx_ptr, OFF_LIVE_BYTES);
+                                    builder.ins().jump(done_blk, &[cur_len]);
+                                    builder.switch_to_block(slow_blk);
+                                    store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
+                                    let n_slots = builder.ins().iconst(types::I32, arg_layout.slots.len() as i64);
+                                    let owned_flag = builder.ins().iconst(types::I8, is_owned_imm);
+                                    let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                    let slow_h = builder.inst_results(call)[0];
+                                    let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                    let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                    let fcode = builder.ins().ireduce(types::I8, fault);
+                                    builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_h]);
+                                    builder.switch_to_block(done_blk);
+                                    builder.block_params(done_blk)[0]
+                                } else {
+                                    store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
+                                    let n_slots = builder.ins().iconst(types::I32, arg_layout.slots.len() as i64);
+                                    let owned_flag = builder.ins().iconst(types::I8, is_owned_imm);
+                                    let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                    let h = builder.inst_results(call)[0];
+                                    let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                    let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                    let cont = builder.create_block();
+                                    let fcode = builder.ins().ireduce(types::I8, fault);
+                                    builder.ins().brif(has_fault, fault_block, &[fcode], cont, &[]);
+                                    builder.switch_to_block(cont);
+                                    h
+                                };
                                 let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                 res_vals.push(builder.ins().iconst(types::I8, 0));
                                 res_vals.push(handle);
@@ -1355,36 +3634,75 @@ pub(super) fn compile_function(
                             }
                             HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack => {
                                 let handle = regs[args[0].0][0];
-                                let owned_flag = builder.ins().iconst(
-                                    types::I8,
-                                    i64::from(kind == HeapIntrinsic::OwnedUnpack),
-                                );
+                                let expect_owned_imm = i64::from(kind == HeapIntrinsic::OwnedUnpack);
                                 let clone_id = match &func.kinds[dest.0] {
                                     ValueShape::Result(ok, _) if needs_deep_clone(ok) => {
                                         intern_clone_shape(clone_shapes, ok)
                                     }
                                     _ => u32::MAX,
                                 };
-                                let clone_id_val =
-                                    builder.ins().iconst(types::I32, i64::from(clone_id));
-                                let call = builder.ins().call(
-                                    helpers.heap_unpack,
-                                    &[ctx_ptr, handle, owned_flag, clone_id_val],
-                                );
-                                let tag = builder.inst_results(call)[0];
-                                // Invalid local handles are guest Err values. Only cloning a
-                                // managed payload can additionally raise a VM fault here.
-                                if clone_id != u32::MAX {
-                                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
-                                }
                                 let payload_slots = dest_layout.slots.len().saturating_sub(1);
-                                let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
-                                res_vals.push(tag);
-                                for i in 0..payload_slots {
-                                    let raw = load_slot(&mut builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
-                                    res_vals.push(raw);
+                                if clone_id == u32::MAX && payload_slots <= 4 {
+                                    let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
+                                    let check_meta = builder.create_block();
+                                    let fast_blk = builder.create_block();
+                                    let slow_blk = builder.create_block();
+                                    builder.set_cold_block(slow_blk);
+                                    let done_blk = builder.create_block();
+                                    builder.append_block_param(done_blk, types::I8);
+                                    for _ in 0..payload_slots {
+                                        builder.append_block_param(done_blk, types::I64);
+                                    }
+                                    builder.ins().brif(in_bounds, check_meta, &[], slow_blk, &[]);
+                                    builder.switch_to_block(check_meta);
+                                    let meta_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_META_PTR);
+                                    let meta_addr = builder.ins().iadd(meta_ptr, handle);
+                                    let meta = builder.ins().load(types::I8, MemFlags::trusted(), meta_addr, 0);
+                                    let meta_ok = builder.ins().icmp_imm(IntCC::Equal, meta, expect_owned_imm);
+                                    builder.ins().brif(meta_ok, fast_blk, &[], slow_blk, &[]);
+                                    builder.switch_to_block(fast_blk);
+                                    let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+                                    let byte_off = builder.ins().ishl_imm(handle, 5);
+                                    let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
+                                    let mut fast_vals = Vec::with_capacity(1 + payload_slots);
+                                    fast_vals.push(builder.ins().iconst(types::I8, 0));
+                                    for i in 0..payload_slots {
+                                        fast_vals.push(builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, (i as i32) * 8));
+                                    }
+                                    builder.ins().jump(done_blk, &fast_vals);
+                                    builder.switch_to_block(slow_blk);
+                                    let owned_flag = builder.ins().iconst(types::I8, expect_owned_imm);
+                                    let clone_id_val = builder.ins().iconst(types::I32, i64::from(clone_id));
+                                    let call = builder.ins().call(helpers.heap_unpack, &[ctx_ptr, handle, owned_flag, clone_id_val]);
+                                    let tag = builder.inst_results(call)[0];
+                                    let mut slow_vals = Vec::with_capacity(1 + payload_slots);
+                                    slow_vals.push(tag);
+                                    for i in 0..payload_slots {
+                                        slow_vals.push(load_slot(&mut builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8));
+                                    }
+                                    builder.ins().jump(done_blk, &slow_vals);
+                                    builder.switch_to_block(done_blk);
+                                    regs[dest.0] = builder.block_params(done_blk).to_vec();
+                                } else {
+                                    let owned_flag = builder.ins().iconst(types::I8, expect_owned_imm);
+                                    let clone_id_val = builder.ins().iconst(types::I32, i64::from(clone_id));
+                                    let call = builder.ins().call(
+                                        helpers.heap_unpack,
+                                        &[ctx_ptr, handle, owned_flag, clone_id_val],
+                                    );
+                                    let tag = builder.inst_results(call)[0];
+                                    if clone_id != u32::MAX {
+                                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                    }
+                                    let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                    res_vals.push(tag);
+                                    for i in 0..payload_slots {
+                                        let raw = load_slot(&mut builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                                        res_vals.push(raw);
+                                    }
+                                    regs[dest.0] = res_vals;
                                 }
-                                regs[dest.0] = res_vals;
                             }
                         }
                         continue;
@@ -1410,6 +3728,84 @@ pub(super) fn compile_function(
                             let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
                             let op = builder.ins().iconst(types::I32, i64::from(id));
                             helpers.codec.call(&mut builder, &[ctx_ptr, op, regs[arg.0][0]])
+                        }
+                        Some(super::codecs::Codec::Value(
+                            celc_parser::value_builtins::ValueBuiltin::BinaryPackU64
+                            | celc_parser::value_builtins::ValueBuiltin::BinaryPackI64,
+                        )) => {
+                            if ephemeral_pack_u64.contains_key(&dest.0) {
+                                let zero = builder.ins().iconst(types::I64, 0);
+                                regs[dest.0] = vec![zero];
+                                continue;
+                            }
+                            let word = regs[args[0].0][0];
+                            let little_raw = regs[args[1].0][0];
+                            let little = if builder.func.dfg.value_type(little_raw) == types::I8 {
+                                little_raw
+                            } else {
+                                builder.ins().ireduce(types::I8, little_raw)
+                            };
+                            let call = builder.ins().call(helpers.binary_pack_u64, &[ctx_ptr, word, little]);
+                            let handle = builder.inst_results(call)[0];
+                            regs[dest.0] = vec![handle];
+                            continue;
+                        }
+                        Some(super::codecs::Codec::Value(
+                            celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64,
+                        )) => {
+                            if let Some(&bin_r) = fused_unpack_map.get(&dest.0) {
+                                if let Some(&is8) = fused_get_is8.get(&bin_r) {
+                                    let val = regs[args[0].0][0];
+                                    regs[dest.0] = vec![is8, val];
+                                    continue;
+                                }
+                            }
+                            let handle = regs[args[0].0][0];
+                            let little_raw = regs[args[1].0][0];
+                            let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_BINARY_HEADERS_PTR);
+                            let off = builder.ins().ishl_imm(handle, 4);
+                            let hdr = builder.ins().iadd(hdrs, off);
+                            let ptr = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 0);
+                            let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                            let is_8 = builder.ins().icmp_imm(IntCC::Equal, len, 8);
+                            let fast_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            builder.set_cold_block(slow_blk);
+                            let done_blk = builder.create_block();
+                            builder.append_block_param(done_blk, types::I64);
+                            builder.ins().brif(is_8, fast_blk, &[], slow_blk, &[]);
+                            builder.switch_to_block(fast_blk);
+                            let raw = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
+                            let swapped = builder.ins().bswap(raw);
+                            let is_le = builder.ins().icmp_imm(IntCC::NotEqual, little_raw, 0);
+                            let val = builder.ins().select(is_le, raw, swapped);
+                            builder.ins().jump(done_blk, &[val]);
+                            builder.switch_to_block(slow_blk);
+                            for (index, arg) in args.iter().enumerate() {
+                                let [value] = regs[arg.0].as_slice() else {
+                                    return Err("unsupported value codec operand layout".into());
+                                };
+                                let ty = builder.func.dfg.value_type(*value);
+                                let raw = pack_slot_to_i64(&mut builder, *value, ty);
+                                store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
+                            }
+                            let op_val = builder.ins().iconst(
+                                types::I32,
+                                i64::from(celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64 as u32),
+                            );
+                            let call = helpers.value_codec.call(&mut builder, &[ctx_ptr, op_val]);
+                            let st_raw = builder.inst_results(call)[0];
+                            let st = call_fault(&mut builder, st_raw);
+                            let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                            let slow_ok = builder.create_block();
+                            builder.set_cold_block(slow_ok);
+                            builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                            builder.switch_to_block(slow_ok);
+                            let slow_val = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
+                            builder.ins().jump(done_blk, &[slow_val]);
+                            builder.switch_to_block(done_blk);
+                            regs[dest.0] = vec![builder.block_params(done_blk)[0]];
+                            continue;
                         }
                         Some(super::codecs::Codec::Value(op)) => {
                             for (index, arg) in args.iter().enumerate() {
@@ -1480,11 +3876,16 @@ pub(super) fn compile_function(
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                 }
+                Op::Clone { dest, source } if elided_clones.contains(dest) => {
+                    const_ints[dest.0] = const_ints[source.0];
+                    regs[dest.0] = regs[source.0].clone();
+                }
                 other => {
                     if let Op::Const { dest, value } = other {
                         match value {
                             celc_mir::sum_layout::Value::U64(v) => const_ints[dest.0] = Some(*v),
                             celc_mir::sum_layout::Value::I64(v) => const_ints[dest.0] = Some(*v as u64),
+                            celc_mir::sum_layout::Value::Bool(b) => const_ints[dest.0] = Some(u64::from(*b)),
                             _ => {}
                         }
                     } else if let Op::Clone { dest, source } = other {
@@ -1509,12 +3910,66 @@ pub(super) fn compile_function(
                         }
                     }
                     let index_read = match other {
-                        Op::Index { dest, .. } => super::ops::IndexRead {
-                            view: views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0]))),
+                        Op::Index { dest, source, .. } => {
+                            let sv_view = local_scratch_vec.as_ref().and_then(|sv| {
+                                sv.8.contains(source).then(|| (builder.use_var(sv.5), builder.use_var(sv.6)))
+                            });
+                            super::ops::IndexRead {
+                                view: sv_view.or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0])))),
+                                guarded: guarded_indices.contains_key(dest),
+                                same_elem_base: None,
+                            }
+                        }
+                        Op::WithIndex { dest, source, index, .. } => super::ops::IndexRead {
+                            view: None,
                             guarded: guarded_indices.contains_key(dest),
+                            same_elem_base: loaded_elem.get(&(*source, *index)).copied(),
                         },
                         _ => Default::default(),
                     };
+                    if let Some(st) = jit_stats.as_mut() {
+                        match other {
+                            Op::Index { source, .. } => {
+                                if matches!(func.kinds[source.0], ValueShape::Map(_)) {
+                                    st.map_ops_c += 1;
+                                } else {
+                                    st.idx_total += 1;
+                                    if index_read.guarded { st.idx_guarded += 1; }
+                                    if index_read.view.is_some() { st.idx_hoisted += 1; }
+                                }
+                            }
+                            Op::WithIndex { value, .. } => {
+                                st.with_idx_total += 1;
+                                if moved {
+                                    st.with_idx_inlined += 1;
+                                    if index_read.guarded { st.with_idx_guarded += 1; }
+                                    if let Some(br) = index_read.same_elem_base {
+                                        let src_vals = &regs[value.0];
+                                        st.sparse_total += src_vals.len() as u32;
+                                        for (i, val) in src_vals.iter().enumerate() {
+                                            if regs[br.0].get(i) == Some(val) {
+                                                st.sparse_skipped += 1;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    st.with_idx_fallback += 1;
+                                }
+                            }
+                            Op::VecPush { .. } => {
+                                st.push_total += 1;
+                                if moved { st.push_inlined += 1; } else { st.push_fallback += 1; }
+                            }
+                            Op::VecPop { .. } => {
+                                st.pop_total += 1;
+                                if moved { st.pop_inlined += 1; } else { st.pop_fallback += 1; }
+                            }
+                            Op::VecInsert { .. } => st.vec_insert_c += 1,
+                            Op::VecRemove { .. } => st.vec_remove_c += 1,
+                            Op::MapGet { .. } | Op::MapPut { .. } | Op::MapRemove { .. } => st.map_ops_c += 1,
+                            _ => {}
+                        }
+                    }
                     lower_op(
                         &mut builder,
                         func,
@@ -1529,6 +3984,18 @@ pub(super) fn compile_function(
                         clone_shapes,
                         index_read,
                     )?;
+                    match other {
+                        Op::Index { dest, source, index }
+                            if matches!(func.kinds[source.0], ValueShape::Vector(_) | ValueShape::Array(_, _)) =>
+                        {
+                            loaded_elem.insert((*source, *index), *dest);
+                        }
+                        _ => {
+                            if let Some(mutated) = celc_mir::vector_liveness::updated_source(other) {
+                                loaded_elem.retain(|(v, _), _| *v != mutated);
+                            }
+                        }
+                    }
                     if let Op::Len { dest, source } = other {
                         if view_lengths.contains(dest) {
                             let offset = if func.kinds[source.0] == ValueShape::Binary {
@@ -1577,10 +4044,191 @@ pub(super) fn compile_function(
 
         match &mir_block.exit {
             Some(Exit::Jump(target)) => {
+                if !copies.contains_key(&(b_idx, target.0)) {
+                    if let Some(rcl) = reverse_cons_loop.as_ref().filter(|r| r.pre_block == b_idx && r.hdr_block == target.0) {
+                        let (_, _, _, _, _, sv_ptr_var, sv_len_var, _, _) = local_scratch_vec.as_ref().unwrap();
+                        let orig_args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
+                        let mut i_off = None;
+                        let mut list_off = None;
+                        let mut off = 0usize;
+                        for (dest, _) in &block_phis[target.0] {
+                            let w = ShapeLayout::of(&func.kinds[dest.0]).unwrap().slots.len();
+                            if *dest == rcl.i_phi {
+                                i_off = Some(off);
+                            } else if *dest == rcl.list_phi {
+                                list_off = Some(off);
+                            }
+                            off += w;
+                        }
+                        if let (Some(i_off), Some(list_off)) = (i_off, list_off) {
+                            let i_init = orig_args[i_off];
+                            let list_len = rcl.list_slots.len();
+                            let sv_len = builder.use_var(*sv_len_var);
+                            let i_pos = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, i_init, 0);
+                            let in_vec = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, i_init, sv_len);
+                            let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+                            let pure_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_CAP);
+                            let cap_ok = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, cur_len, pure_cap);
+                            let avail = builder.ins().isub(pure_cap, cur_len);
+                            let room_ok = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, i_init, avail);
+                            let cur_fuel = fuel.get(&mut builder);
+                            let i_plus_1 = builder.ins().iadd_imm(i_init, 1);
+                            let needed_fuel = if rcl.hdr_cost <= 1 {
+                                i_plus_1
+                            } else {
+                                builder.ins().imul_imm(i_plus_1, rcl.hdr_cost as i64)
+                            };
+                            let fuel_ok = builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, cur_fuel, needed_fuel);
+                            let g1 = builder.ins().band(i_pos, in_vec);
+                            let g2 = builder.ins().band(cap_ok, room_ok);
+                            let g3 = builder.ins().band(g2, fuel_ok);
+                            let all_ok = builder.ins().band(g1, g3);
+
+                            let bulk_entry = builder.create_block();
+                            let bulk_loop = builder.create_block();
+                            let bulk_done = builder.create_block();
+                            let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                            builder.append_block_param(bulk_loop, types::I64); // rem
+                            builder.append_block_param(bulk_loop, ptr_ty);     // src_ptr
+                            builder.append_block_param(bulk_loop, ptr_ty);     // cell_ptr
+                            builder.append_block_param(bulk_loop, types::I64); // next_h
+                            for &ty in &rcl.list_slots {
+                                builder.append_block_param(bulk_loop, ty);
+                            }
+                            builder.append_block_param(bulk_done, types::I64); // final_len
+                            for &ty in &rcl.list_slots {
+                                builder.append_block_param(bulk_done, ty);
+                            }
+
+                            builder.ins().brif(all_ok, bulk_entry, &[], mir_blocks[target.0], &orig_args);
+
+                            builder.switch_to_block(bulk_entry);
+                            let spent = if rcl.hdr_cost == 0 {
+                                builder.ins().iconst(types::I64, 0)
+                            } else if rcl.hdr_cost == 1 {
+                                i_init
+                            } else {
+                                builder.ins().imul_imm(i_init, rcl.hdr_cost as i64)
+                            };
+                            let new_fuel = builder.ins().isub(cur_fuel, spent);
+                            fuel.set(&mut builder, new_fuel);
+                            let inline_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+                            let cell_off0 = builder.ins().ishl_imm(cur_len, 5);
+                            let cell_ptr0 = builder.ins().iadd(inline_ptr, cell_off0);
+                            let sv_ptr = builder.use_var(*sv_ptr_var);
+                            let src_off0 = if rcl.elem_slots == 1 {
+                                builder.ins().ishl_imm(i_init, 3)
+                            } else {
+                                builder.ins().ishl_imm(i_init, 4)
+                            };
+                            let src_ptr0 = builder.ins().iadd(sv_ptr, src_off0);
+                            let mut init_loop_args = Vec::with_capacity(4 + list_len);
+                            init_loop_args.push(i_init);
+                            init_loop_args.push(src_ptr0);
+                            init_loop_args.push(cell_ptr0);
+                            init_loop_args.push(cur_len);
+                            init_loop_args.extend_from_slice(&orig_args[list_off..list_off + list_len]);
+                            builder.ins().jump(bulk_loop, &init_loop_args);
+
+                            builder.switch_to_block(bulk_loop);
+                            let lp = builder.block_params(bulk_loop).to_vec();
+                            let rem = lp[0];
+                            let src_ptr = lp[1];
+                            let cell_ptr = lp[2];
+                            let next_h = lp[3];
+                            let stride = (rcl.elem_slots as i64) * 8;
+                            let src_next = builder.ins().iadd_imm(src_ptr, -stride);
+                            let l0_ext = builder.ins().uextend(types::I64, lp[4]);
+                            builder.ins().store(MemFlags::trusted(), l0_ext, cell_ptr, 0);
+                            for k in 1..list_len {
+                                builder.ins().store(MemFlags::trusted(), lp[4 + k], cell_ptr, (k as i32) * 8);
+                            }
+                            let one_i8 = builder.ins().iconst(types::I8, 1);
+                            let e0 = builder.ins().load(types::I64, MemFlags::trusted(), src_next, 0);
+                            let cell_next = builder.ins().iadd_imm(cell_ptr, 32);
+                            let h_next = builder.ins().iadd_imm(next_h, 1);
+                            let rem_next = builder.ins().iadd_imm(rem, -1);
+                            let cont = builder.ins().icmp_imm(IntCC::NotEqual, rem_next, 0);
+                            let mut next_loop_args = Vec::with_capacity(4 + list_len);
+                            next_loop_args.push(rem_next);
+                            next_loop_args.push(src_next);
+                            next_loop_args.push(cell_next);
+                            next_loop_args.push(h_next);
+                            next_loop_args.push(one_i8);
+                            next_loop_args.push(e0);
+                            let mut done_jump_args = Vec::with_capacity(1 + list_len);
+                            done_jump_args.push(h_next);
+                            done_jump_args.push(one_i8);
+                            done_jump_args.push(e0);
+                            if rcl.elem_slots == 2 {
+                                let e1 = builder.ins().load(types::I64, MemFlags::trusted(), src_next, 8);
+                                next_loop_args.push(e1);
+                                done_jump_args.push(e1);
+                            }
+                            next_loop_args.push(next_h);
+                            done_jump_args.push(next_h);
+                            builder.ins().brif(cont, bulk_loop, &next_loop_args, bulk_done, &done_jump_args);
+
+                            builder.switch_to_block(bulk_done);
+                            let dp = builder.block_params(bulk_done).to_vec();
+                            let final_len = dp[0];
+                            builder.ins().store(MemFlags::trusted(), final_len, ctx_ptr, OFF_HEAP_CELLS_LEN);
+                            builder.ins().store(MemFlags::trusted(), final_len, ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                            let mut final_args = orig_args;
+                            final_args[i_off] = builder.ins().iconst(types::I64, 0);
+                            for k in 0..list_len {
+                                final_args[list_off + k] = dp[1 + k];
+                            }
+                            builder.ins().jump(mir_blocks[target.0], &final_args);
+                            continue;
+                        }
+                    }
+                    if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, target.0, &const_ints, None) {
+                        builder.ins().jump(mir_blocks[threaded], &[]);
+                        continue;
+                    }
+                }
                 let args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
                 builder.ins().jump(mir_blocks[target.0], &args);
             }
+            Some(Exit::Branch { .. }) if dispatch_plan.is_some() => {
+                let plan = dispatch_plan.unwrap();
+                let mut key_to_idx: Vec<(u64, u32)> = Vec::with_capacity(plan.entries.len());
+                let mut target_calls: Vec<BlockCall> = Vec::with_capacity(plan.entries.len());
+                for (i, &(k, tgt)) in plan.entries.iter().enumerate() {
+                    key_to_idx.push((k, i as u32));
+                    target_calls.push(BlockCall::new(mir_blocks[tgt.0], &[], &mut builder.func.dfg.value_lists));
+                }
+                let default_idx = plan.entries.len() as u32;
+                let table = super::branches::DispatchTable::new(&key_to_idx, default_idx);
+                let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
+                dispatch_tables.push(table);
+                let ptr_ty = module.target_config().pointer_type();
+                let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
+                let call = builder.ins().call(helpers.dispatch_lookup, &[tbl_ptr, regs[plan.scrutinee.0][0]]);
+                let idx = builder.inst_results(call)[0];
+                let default_call = BlockCall::new(
+                    mir_blocks[plan.default_block.0],
+                    &[],
+                    &mut builder.func.dfg.value_lists,
+                );
+                let jt = builder.create_jump_table(JumpTableData::new(default_call, &target_calls));
+                builder.ins().br_table(idx, jt);
+                continue;
+            }
             Some(Exit::Branch { condition, yes, no }) => {
+                if let Some(c) = const_ints[condition.0] {
+                    let chosen = if c != 0 { *yes } else { *no };
+                    if !copies.contains_key(&(b_idx, chosen.0)) {
+                        if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, chosen.0, &const_ints, None) {
+                            builder.ins().jump(mir_blocks[threaded], &[]);
+                            continue;
+                        }
+                    }
+                    let args = emit_phi_args(&mut builder, chosen.0, &regs, clone_shapes)?;
+                    builder.ins().jump(mir_blocks[chosen.0], &args);
+                    continue;
+                }
                 let cond = regs[condition.0][0];
                 let join_needs_copy = match (&func.blocks[yes.0].exit, &func.blocks[no.0].exit) {
                     (Some(Exit::Jump(j1)), Some(Exit::Jump(j2))) if j1 == j2 => {
@@ -1601,13 +4249,73 @@ pub(super) fn compile_function(
                 let no_copy = copies.contains_key(&(b_idx, no.0));
                 let yes_edge = yes_copy.then(|| builder.create_block());
                 let no_edge = no_copy.then(|| builder.create_block());
+                // Check if `condition` is `Equal(bool_reg, Bool(true/false))` or `Test(sum_reg, variant)` in this block.
+                let mut bool_alias: Option<(Reg, bool)> = None;
+                let mut test_tags: (Option<(Reg, u32)>, Option<(Reg, u32)>) = (None, None);
+                for op in &mir_block.operations {
+                    match op {
+                        Op::Equal { dest, left, right } if dest == condition => {
+                            if func.kinds[left.0] == ValueShape::Bool && const_ints[right.0].is_some() {
+                                bool_alias = Some((*left, const_ints[right.0].unwrap() != 0));
+                            } else if func.kinds[right.0] == ValueShape::Bool && const_ints[left.0].is_some() {
+                                bool_alias = Some((*right, const_ints[left.0].unwrap() != 0));
+                            }
+                        }
+                        Op::Test { dest, source, variant } if dest == condition => {
+                            if let Some((tag, _)) = ShapeLayout::variant_info(&func.kinds[source.0], *variant) {
+                                let is_two_variant = match &func.kinds[source.0] {
+                                    ValueShape::Option(_) | ValueShape::Result(_, _) => true,
+                                    ValueShape::Enum { variants, .. } => variants.len() == 2,
+                                    _ => false,
+                                };
+                                test_tags.0 = Some((*source, tag));
+                                if is_two_variant {
+                                    test_tags.1 = Some((*source, 1 - tag));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let prev_cond_const = const_ints[condition.0];
+                let prev_alias_const = bool_alias.map(|(r, _)| const_ints[r.0]);
                 let (yes_block, yes_args) = match yes_edge {
                     Some(edge) => (edge, Vec::new()),
-                    None => (mir_blocks[yes.0], emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?),
+                    None => {
+                        const_ints[condition.0] = Some(1);
+                        if let Some((r, eq_true)) = bool_alias {
+                            const_ints[r.0] = Some(u64::from(eq_true));
+                        }
+                        let res = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, yes.0, &const_ints, test_tags.0);
+                        const_ints[condition.0] = prev_cond_const;
+                        if let Some((r, _)) = bool_alias {
+                            const_ints[r.0] = prev_alias_const.unwrap();
+                        }
+                        if let Some(threaded) = res {
+                            (mir_blocks[threaded], Vec::new())
+                        } else {
+                            (mir_blocks[yes.0], emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?)
+                        }
+                    }
                 };
                 let (no_block, no_args) = match no_edge {
                     Some(edge) => (edge, Vec::new()),
-                    None => (mir_blocks[no.0], emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?),
+                    None => {
+                        const_ints[condition.0] = Some(0);
+                        if let Some((r, eq_true)) = bool_alias {
+                            const_ints[r.0] = Some(u64::from(!eq_true));
+                        }
+                        let res = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, no.0, &const_ints, test_tags.1);
+                        const_ints[condition.0] = prev_cond_const;
+                        if let Some((r, _)) = bool_alias {
+                            const_ints[r.0] = prev_alias_const.unwrap();
+                        }
+                        if let Some(threaded) = res {
+                            (mir_blocks[threaded], Vec::new())
+                        } else {
+                            (mir_blocks[no.0], emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?)
+                        }
+                    }
                 };
                 builder.ins().brif(cond, yes_block, &yes_args, no_block, &no_args);
                 if let Some(edge) = yes_edge {
@@ -1622,6 +4330,16 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::Return(reg)) => {
+                if let Some(saved_var) = heap_rewind_var {
+                    let saved = builder.use_var(saved_var);
+                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved]);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
@@ -1638,6 +4356,16 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::ReturnUnit) => {
+                if let Some(saved_var) = heap_rewind_var {
+                    let saved = builder.use_var(saved_var);
+                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved]);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
@@ -1666,6 +4394,9 @@ pub(super) fn compile_function(
     let linkage = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) { 64 } else { 256 };
     let frame_bytes = code.frame_size as usize + max_params * 8 + linkage;
     let alignment = code.buffer.alignment.max(module.isa().function_alignment().preferred);
+    if let Some(st) = jit_stats.as_ref() {
+        st.emit(&func.name, code.code_buffer().len());
+    }
     module.define_function_bytes(func_id, &ctx.func, alignment.into(), code.code_buffer(), code.buffer.relocs())
         .map_err(|e| format!("define {}: {e}", func.name))?;
     module.clear_context(ctx);

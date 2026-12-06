@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::hash::BuildHasher;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    RwLock,
+    Mutex, OnceLock, RwLock,
 };
 
 /// One owned key paired with its immutable row snapshot.
@@ -110,6 +110,20 @@ impl SnapshotTable {
     /// Allocate the shard headers. Storage for rows is allocated on demand.
     pub fn new(shards: usize, entries: usize, max_bytes: usize) -> Self {
         assert!(shards > 0);
+        if shards == POOLED_SHARDS {
+            if let Some(pooled) = shard_pool().try_lock().ok().and_then(|mut g| g.pop()) {
+                return Self {
+                    shards: pooled.shards,
+                    shard_hash: pooled.shard_hash,
+                    shard_live: pooled.shard_live,
+                    row_quota: ChunkedQuota::new(entries, shards, ROW_LEASE_CHUNK),
+                    byte_quota: ChunkedQuota::new(max_bytes, shards, BYTE_LEASE_CHUNK),
+                    max_entries: entries,
+                    max_bytes,
+                    revisions: pooled.revisions,
+                };
+            }
+        }
         let shard_hash = FastBuildHasher::new();
         Self {
             shards: (0..shards)
@@ -176,6 +190,27 @@ impl SnapshotTable {
             .raw_entry_v1()
             .from_key_hashed_nocheck(hash, key)
             .map(|(_, row)| row.clone())
+    }
+
+    /// Zero-clone point lookup decoding an 8-byte integer value directly under the shard read lock.
+    /// Returns `None` if key is missing, `Some(None)` if value length != 8, `Some(Some(v))` otherwise.
+    #[inline]
+    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<Option<u64>> {
+        let hash = self.shard_hash.hash_one(key);
+        let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
+        read(&self.shards[shard].0)
+            .entries
+            .raw_entry_v1()
+            .from_key_hashed_nocheck(hash, key)
+            .map(|(_, row)| {
+                let bytes = row.bytes.as_slice();
+                if bytes.len() == 8 {
+                    let arr: [u8; 8] = bytes.try_into().unwrap();
+                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                } else {
+                    None
+                }
+            })
     }
 
     // Caller holds this shard's write lock.
@@ -427,6 +462,10 @@ impl SnapshotTable {
         let mut out = Vec::with_capacity(limit.min(256));
         let mut remaining = max_bytes;
         while shard_idx < self.shards.len() && out.len() < limit {
+            if offset == 0 && self.shard_live[shard_idx].rows.load(Ordering::Acquire) == 0 {
+                shard_idx += 1;
+                continue;
+            }
             let shard = read(&self.shards[shard_idx].0);
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
@@ -458,6 +497,124 @@ impl SnapshotTable {
             0
         };
         Ok((next_cursor, out))
+    }
+
+    pub fn scan_small(
+        &self,
+        cursor: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(u64, Vec<(SmallBytes, SmallBytes)>), Error> {
+        if limit == 0 {
+            return Ok((cursor, Vec::new()));
+        }
+        let shards = self.shards.len() as u64;
+        let mut shard_idx = (cursor % shards) as usize;
+        let mut offset = usize::try_from(cursor / shards).unwrap_or(usize::MAX);
+        let encode = |shard: usize, offset: usize| {
+            (offset as u64)
+                .checked_mul(shards)
+                .and_then(|n| n.checked_add(shard as u64))
+                .ok_or(Error::Overflow)
+        };
+        let mut out = Vec::with_capacity(limit.min(256));
+        let mut remaining = max_bytes;
+        while shard_idx < self.shards.len() && out.len() < limit {
+            if offset == 0 && self.shard_live[shard_idx].rows.load(Ordering::Acquire) == 0 {
+                shard_idx += 1;
+                continue;
+            }
+            let shard = read(&self.shards[shard_idx].0);
+            let total_in_shard = shard.entries.len();
+            let mut consumed = 0usize;
+            if let Some(page) = shard.entries.get_range(offset..) {
+                for (key, row) in page.iter().take(limit - out.len()) {
+                    let entry_bytes = key.len() + row.bytes.len();
+                    if entry_bytes > remaining {
+                        if out.is_empty() {
+                            return Err(Error::ByteLimit);
+                        }
+                        let next = encode(shard_idx, offset + consumed)?;
+                        return Ok((next, out));
+                    }
+                    remaining -= entry_bytes;
+                    out.push((key.clone(), row.bytes.clone()));
+                    consumed += 1;
+                }
+            }
+            if offset + consumed < total_in_shard {
+                let next_cursor = encode(shard_idx, offset + consumed)?;
+                return Ok((next_cursor, out));
+            }
+            shard_idx += 1;
+            offset = 0;
+        }
+        let next_cursor = if shard_idx < self.shards.len() {
+            shard_idx as u64
+        } else {
+            0
+        };
+        Ok((next_cursor, out))
+    }
+
+    pub fn scan_small_for_each<E>(
+        &self,
+        cursor: u64,
+        limit: usize,
+        max_bytes: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<Result<(u64, usize), Error>, E> {
+        if limit == 0 {
+            return Ok(Ok((cursor, 0)));
+        }
+        let shards = self.shards.len() as u64;
+        let mut shard_idx = (cursor % shards) as usize;
+        let mut offset = usize::try_from(cursor / shards).unwrap_or(usize::MAX);
+        let encode = |shard: usize, offset: usize| {
+            (offset as u64)
+                .checked_mul(shards)
+                .and_then(|n| n.checked_add(shard as u64))
+                .ok_or(Error::Overflow)
+        };
+        let mut count = 0usize;
+        let mut remaining = max_bytes;
+        while shard_idx < self.shards.len() && count < limit {
+            if offset == 0 && self.shard_live[shard_idx].rows.load(Ordering::Acquire) == 0 {
+                shard_idx += 1;
+                continue;
+            }
+            let shard = read(&self.shards[shard_idx].0);
+            let total_in_shard = shard.entries.len();
+            let mut consumed = 0usize;
+            if let Some(page) = shard.entries.get_range(offset..) {
+                for (key, row) in page.iter().take(limit - count) {
+                    let ks = key.as_slice();
+                    let vs = row.bytes.as_slice();
+                    let entry_bytes = ks.len() + vs.len();
+                    if entry_bytes > remaining {
+                        if count == 0 {
+                            return Ok(Err(Error::ByteLimit));
+                        }
+                        return Ok(encode(shard_idx, offset + consumed).map(|n| (n, count)));
+                    }
+                    remaining -= entry_bytes;
+                    visit(ks, vs)?;
+                    count += 1;
+                    consumed += 1;
+                }
+            }
+            if offset + consumed < total_in_shard {
+                return Ok(encode(shard_idx, offset + consumed).map(|n| (n, count)));
+            }
+            shard_idx += 1;
+            offset = 0;
+        }
+        let next_cursor = if shard_idx < self.shards.len() {
+            shard_idx as u64
+        } else {
+            0
+        };
+        Ok(Ok((next_cursor, count)))
     }
 
     /// A weakly consistent, nonblocking page. Offsets index the current shard
@@ -655,5 +812,61 @@ mod tests {
             cursor = next;
         }
         assert_eq!(seen.len(), 8_000);
+    }
+}
+
+const POOLED_SHARDS: usize = 32;
+const MAX_POOLED_TABLES: usize = 256;
+const MAX_RETAINED_SHARD_CAP: usize = 4096;
+
+struct PooledShards {
+    shards: Vec<AlignedShard<SnapshotShard>>,
+    shard_hash: FastBuildHasher,
+    shard_live: Vec<ShardLive>,
+    revisions: Vec<Revision>,
+}
+
+fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+impl Drop for SnapshotTable {
+    fn drop(&mut self) {
+        if self.shards.len() != POOLED_SHARDS {
+            return;
+        }
+        // Only recycle if pool has room; avoid contending on drop.
+        let Ok(pool) = shard_pool().try_lock() else {
+            return;
+        };
+        if pool.len() >= MAX_POOLED_TABLES {
+            return;
+        }
+        drop(pool);
+        for (i, shard) in self.shards.iter_mut().enumerate() {
+            let guard = shard.0.get_mut().unwrap_or_else(|e| e.into_inner());
+            guard.entries.clear();
+            if guard.entries.capacity() > MAX_RETAINED_SHARD_CAP {
+                guard.entries.shrink_to(0);
+            }
+            guard.payload_bytes = 0;
+            guard.row_lease = ShardLease::default();
+            guard.byte_lease = ShardLease::default();
+            *self.shard_live[i].rows.get_mut() = 0;
+            *self.shard_live[i].bytes.get_mut() = 0;
+            *self.revisions[i].0.get_mut() = 0;
+        }
+        let pooled = PooledShards {
+            shards: std::mem::take(&mut self.shards),
+            shard_hash: self.shard_hash,
+            shard_live: std::mem::take(&mut self.shard_live),
+            revisions: std::mem::take(&mut self.revisions),
+        };
+        if let Ok(mut pool) = shard_pool().try_lock() {
+            if pool.len() < MAX_POOLED_TABLES {
+                pool.push(pooled);
+            }
+        }
     }
 }

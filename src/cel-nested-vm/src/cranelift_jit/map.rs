@@ -249,6 +249,11 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
 }
 
 pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+    if ctx.max_memory_bytes == usize::MAX {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(extra_bytes);
+        return true;
+    }
+    ctx.sync_pure_heap_bytes();
     let Some(next) = ctx.heap_bytes.checked_add(extra_bytes).filter(|&n| n <= ctx.max_memory_bytes) else {
         ctx.fault = FAULT_MEMORY;
         return false;

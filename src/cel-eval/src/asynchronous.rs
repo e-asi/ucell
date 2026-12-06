@@ -37,8 +37,8 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
  if ast.items.iter().any(|item|match item{Item::Function(function)=>function.name.starts_with(ENTRY_ACTOR),Item::Actor(actor)=>actor.name.starts_with(ENTRY_ACTOR)}){
   return Err(error("entry","E_ENTRY","reserved dynamic entry name"));
  }
- if runtime.max_actors==0||runtime.mailbox_capacity==0{
-  return Err(error("arguments","E_ARGUMENTS","Actor capacity and mailbox capacity must be >= 1"));
+ if runtime.max_actors==0{
+  return Err(error("arguments","E_ARGUMENTS","Actor capacity must be >= 1"));
  }
  if runtime.shutdown_grace.is_zero()||runtime.shutdown_grace>Duration::from_secs(600){return Err(error("arguments","E_ARGUMENTS","shutdown grace must be 1ms..600s"));}
  let selected_actor=if let Some(selected)=&runtime.actor{let(program,actor)=celc_mir::monomorphize::nominal::actor_entry(&ast,&selected.actor).map_err(|e|error("entry","E_ACTOR",e.0))?;ast=program;Some(actor)}else{None};

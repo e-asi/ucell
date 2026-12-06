@@ -3,7 +3,7 @@
 
 use arc_swap::{ArcSwapOption, Guard};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(super) const MAX_SLOTS: usize = super::MAX_RESOURCES;
@@ -25,17 +25,24 @@ pub(super) fn slot_index(id: u64) -> usize {
 
 type Cleanup<T> = Box<dyn FnOnce(T) + Send + Sync>;
 
-pub(super) struct SlotEntry<T> {
-    pub(super) id: u64,
-    pub(super) owner: AtomicU64,
+pub(crate) struct SlotEntry<T> {
+    pub(crate) id: u64,
+    pub(crate) owner: AtomicU64,
+    closed: AtomicBool,
     // Taken only with exclusive ownership, either by try_unwrap or in Drop.
     value: Option<T>,
     cleanup: OnceLock<Cleanup<T>>,
 }
 
 impl<T> SlotEntry<T> {
-    pub(super) fn value(&self) -> &T {
+    #[inline]
+    pub(crate) fn value(&self) -> &T {
         self.value.as_ref().expect("live slot has a value")
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -114,10 +121,22 @@ impl<T> SlotDirectory<T> {
         }
     }
 
+    #[inline]
+    pub(super) fn clone_arc(&self, id: u64) -> Option<Arc<SlotEntry<T>>> {
+        let guard = self.slots[slot_index(id)].load();
+        let entry = guard.as_ref()?;
+        if entry.id == id && !entry.is_closed() {
+            Some(Arc::clone(entry))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn install(&self, slot: usize, id: u64, owner: u64, value: T) {
         let entry = Arc::new(SlotEntry {
             id,
             owner: AtomicU64::new(owner),
+            closed: AtomicBool::new(false),
             value: Some(value),
             cleanup: OnceLock::new(),
         });
@@ -136,6 +155,7 @@ impl<T> SlotDirectory<T> {
     pub(super) fn detach_slot(&self, slot: usize, id: u64) -> Arc<SlotEntry<T>> {
         let entry = self.slots[slot].swap(None).expect("retiring empty slot");
         assert_eq!(entry.id, id);
+        entry.closed.store(true, Ordering::Release);
         entry
     }
 

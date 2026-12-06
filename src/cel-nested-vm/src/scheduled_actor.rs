@@ -79,7 +79,7 @@ enum Ingress{Send(DirectMessage),Host(u64)}
 // admission ticket. Each node is handled individually after publication.
 struct BoundSend<'a>{
  target:Arc<ScheduledActor>,ticket:release::GateTicket<'a>,handler:u32,
- pending:u8,value:u64,first:bool,chain:bool,
+ pending:u8,value:u64,first:bool,chain:bool,congested:bool,
 }
 impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
  fn send(&mut self,value:u64)->Result<(),Fault>{
@@ -100,13 +100,17 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   let _ticket=&self.ticket;
   let value=self.value;
   let handler=self.handler;
-  self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
+  let approx=self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
    handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
   }))).map_err(|_|Fault::Cancelled)?;
+  if approx>=2048{
+   self.congested=true;
+  }
   for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}
   self.target.schedule_inbox();
   Ok(())
  }
+ fn congested(&self)->bool{self.congested}
 }
 // An earlier successful prefix must publish even when a later fuel or
 // cancellation check returns early. The earlier error remains authoritative.
@@ -264,8 +268,15 @@ impl Owner{
   self.env.trace.record(actor.id,"create",None);
  }
  pub(crate) fn build_actor(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
+  self.build_actor_with_memory_limit(plan,image,capacity,fail_stop,isolated,None)
+ }
+ pub(crate) fn build_actor_with_memory_limit(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool,max_memory_bytes:Option<usize>)->Result<Arc<ScheduledActor>,Error>{
   let actor_type=plan.contract().actor_type_id;
-  let mut core=Actor::new_shared(plan,image,capacity,Arc::clone(&self.defaults)).map_err(Error::Actor)?;
+  let defaults=match max_memory_bytes{
+   Some(limit)=>{let mut opts=(*self.defaults).clone();opts.max_memory_bytes=limit;Arc::new(opts)}
+   None=>Arc::clone(&self.defaults),
+  };
+  let mut core=Actor::new_shared(plan,image,capacity,defaults).map_err(Error::Actor)?;
   let id=fresh().map_err(Error::Actor)?;
   core.track_events(id,Arc::clone(&self.events));
   let mailbox_quota=core.mailbox_quota();
@@ -394,6 +405,18 @@ impl Service{
  pub fn spawn(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   let _gate=self.owner.gate.admit(false).map_err(Error::Actor)?;
   self.owner.spawn(plan,image,capacity)
+ }
+ /// Spawn an Actor with an optional per-Actor memory limit (Erlang-style `max_heap_size`).
+ /// `None` leaves memory unrestricted (zero hot-path accounting overhead).
+ pub fn spawn_with_memory_limit(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,max_memory_bytes:Option<usize>)->Result<Arc<ScheduledActor>,Error>{
+  let _gate=self.owner.gate.admit(false).map_err(Error::Actor)?;
+  let actor=self.owner.build_actor_with_memory_limit(plan,image,capacity,false,false,max_memory_bytes)?;
+  let mut state=lock(&self.owner.state);
+  if state.closed||self.owner.scheduler.is_stopped(){return Err(Error::Closed);}
+  if state.actors.len()>=self.owner.config.max_actors{return Err(Error::Full);}
+  state.actors.insert(actor.id,Arc::clone(&actor));
+  self.owner.publish_actor(&actor);
+  Ok(actor)
  }
  pub fn remove(&self,id:u64)->bool{
   if self.owner.closed_atomic.load(Ordering::Acquire){return false;}
@@ -1615,19 +1638,22 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    _=>return None,
   })
  }
- fn pdict_get_raw(&self,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+ fn pdict_get_raw(&self,key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{
   Some(crate::process_dict::get_raw(&self.process_dict.borrow(),key))
  }
- fn pdict_put_raw(&self,key:&[u8],val:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+ fn pdict_put_raw(&self,key:&[u8],val:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{
   Some(crate::process_dict::put_raw(&mut self.process_dict.borrow_mut(),key,val))
  }
- fn pdict_erase_raw(&self,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+ fn pdict_erase_raw(&self,key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{
   Some(crate::process_dict::erase_raw(&mut self.process_dict.borrow_mut(),key))
+ }
+ fn pdict_entries_raw(&self)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(Ok(crate::process_dict::entries_raw(&self.process_dict.borrow())))
  }
  fn pdict_size_raw(&self)->Option<Result<u64,String>>{
   Some(Ok(crate::process_dict::size_raw(&self.process_dict.borrow())))
  }
- fn table_get_raw(&self,ordered:bool,id:u64,key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{
+ fn table_get_raw(&self,ordered:bool,id:u64,key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{
   Some(self.actor.env.concurrent.table_get_raw(self.actor.id,ordered,id,key))
  }
  fn table_put_raw(&self,ordered:bool,id:u64,key:&[u8],val:&[u8],if_absent:bool)->Option<Result<bool,String>>{
@@ -1639,8 +1665,23 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn table_len_raw(&self,ordered:bool,id:u64)->Option<Result<u64,String>>{
   Some(self.actor.env.concurrent.table_len_raw(self.actor.id,ordered,id))
  }
+ fn table_scan_raw(&self,id:u64,cursor:u64,limit:u64)->Option<Result<(u64,Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>),String>>{
+  Some(self.actor.env.concurrent.table_scan_raw(self.actor.id,id,cursor,limit))
+ }
+ fn ordered_table_first_raw(&self,id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(self.actor.env.concurrent.ordered_table_first_raw(self.actor.id,id))
+ }
+ fn ordered_table_next_raw(&self,id:u64,key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(self.actor.env.concurrent.ordered_table_next_raw(self.actor.id,id,key))
+ }
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{
   Some(&self.actor.env.concurrent)
+ }
+ fn pdict_cell(&self)->Option<&std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>{
+  Some(&self.process_dict)
+ }
+ fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{
+  Some((self.actor.id,&self.actor.env.concurrent))
  }
  // Hold one resolved local route only for this bounded, nonblocking
  // source slice. Every element still checks closure, quota and admission.
@@ -1658,7 +1699,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   // ordinary continuation admission path instead.
   let Some(ticket)=self.actor.env.gate.try_fast_ticket() else{return Ok(None);};
   let chain=target.mailbox_quota.is_none();
-  Ok(Some(Box::new(BoundSend{target,ticket,handler,pending:0,value:0,first:true,chain})))
+  Ok(Some(Box::new(BoundSend{target,ticket,handler,pending:0,value:0,first:true,chain,congested:false})))
  }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
@@ -1935,10 +1976,13 @@ impl ScheduledActor{
  }
  fn drain_direct_inbox(&self,state:&mut State){
   // Never wait for a preempted publisher on the scheduler path.
+  let mut popped=0usize;
   for _ in 0..512{
    let Some(msg)=(unsafe{self.direct_inbox.pop_ready()}) else{break;};
+   popped+=1;
    Self::enqueue_ingress(state,msg);
   }
+  if popped>0{unsafe{self.direct_inbox.note_popped_unbounded(popped,self.direct_inbox.is_empty_consumer());}}
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
   self.drive_with_turn_limit(state,budget,512)
@@ -1975,6 +2019,7 @@ impl ScheduledActor{
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=None;
   let mut notify_local=false;
+  let mut popped_direct=0usize;
   // Bound the aggregate work of a burst, not just each individual Handler.
   // A bulk primitive remains cooperative; this is not native preemption.
   // Amortize short handlers even with other jobs ready. A handler that
@@ -1999,7 +2044,7 @@ impl ScheduledActor{
    let fuel_before=if at_boundary{0}else{state.core.statistics().fuel_used};
    let polled=if state.core.can_fast_direct(){
     match unsafe{self.direct_inbox.pop_ready()}{
-     Some(Ingress::Send(msg))=>match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
+     Some(Ingress::Send(msg))=>{popped_direct+=1;match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
       Ok(polled)=>{
        if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(msg.reservation);}
        polled
@@ -2008,8 +2053,9 @@ impl ScheduledActor{
        let _=state.core.admit_direct_send(msg.handler,arguments,msg.options.map(|options|*options),msg.reservation);
        state.core.poll_with_send_burst(slice,send_host,&mut burst)
       }
-     },
+     }},
      Some(host@Ingress::Host(_))=>{
+      popped_direct+=1;
       Self::enqueue_ingress(state,host);
       if state.core.pending()==0{continue;}
       state.core.poll_with_send_burst(slice,send_host,&mut burst)
@@ -2087,7 +2133,9 @@ impl ScheduledActor{
    if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
   }
   drop(burst);
-  let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!unsafe{self.direct_inbox.is_empty_consumer()});
+  let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
+  if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
+  let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!inbox_empty);
   state.core.finish_hot_state(again);
   if self.close_failed_turn(state){return (false,true);}
   if !again{

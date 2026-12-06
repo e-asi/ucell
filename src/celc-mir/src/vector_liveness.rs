@@ -18,15 +18,74 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     let mut definitions = vec![None; f.kinds.len()];
     let mut predecessors = vec![0usize; f.blocks.len()];
     let mut parent=vec![0usize;f.blocks.len()];
+    let mut alias: Vec<Reg> = (0..f.kinds.len()).map(Reg).collect();
     for (from,block) in f.blocks.iter().enumerate() {
         for op in &block.operations {
             for r in nested::defined_register_iter(op) { definitions[r.0] = Some(op); }
+            if let Op::WithIndex { dest, source, .. } = op {
+                // In-place/copy element update preserves vector length.
+                alias[dest.0] = *source;
+            }
+            if let Op::Phi { dest, sources } = op {
+                let mut other = sources.iter().map(|(_, r)| *r).filter(|r| r != dest);
+                if let Some(first) = other.next() {
+                    if other.all(|r| r == first) {
+                        alias[dest.0] = first;
+                    }
+                }
+            }
         }
         let mut edge=|to:nested::Block|{predecessors[to.0]+=1;parent[to.0]=from;};
         match block.exit {
             Some(Exit::Jump(to))=>edge(to),
             Some(Exit::Branch{yes,no,..})=>{edge(yes);edge(no);}
             _=>{}
+        }
+    }
+    // Fixed-point propagation for length-preserving Phi loops:
+    // e.g. `v_phi = Phi(v_init, WithIndex(v_phi, ...))` => `alias[v_phi] = v_init`.
+    let resolve_root = |alias: &[Reg], mut r: Reg| -> Reg {
+        for _ in 0..16 {
+            if alias[r.0] == r {
+                break;
+            }
+            r = alias[r.0];
+        }
+        r
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &f.blocks {
+            for op in &block.operations {
+                if let Op::Phi { dest, sources } = op {
+                    if alias[dest.0] != *dest {
+                        continue;
+                    }
+                    let mut init_root: Option<Reg> = None;
+                    let mut ok = true;
+                    for &(_, src) in sources {
+                        let root = resolve_root(&alias, src);
+                        if root == *dest {
+                            continue;
+                        }
+                        if let Some(prev) = init_root {
+                            if prev != root {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            init_root = Some(root);
+                        }
+                    }
+                    if ok {
+                        if let Some(root) = init_root {
+                            alias[dest.0] = root;
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
     }
     type Fact=((Reg,Reg),Reg);
@@ -39,36 +98,124 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
         children[from].push(block);
         let Some(Exit::Branch{condition,yes,..})=f.blocks[from].exit else{continue;};
         if yes.0!=block{continue;}
-        let Some(Op::Binary{op:nested::Binary::Less,left,right,..})=definitions[condition.0]else{continue;};
-        let Some(Op::Len{source:vector,..})=definitions[right.0]else{continue;};
-        if f.kinds[left.0]!=ValueShape::U64||
-            !matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary){continue;}
-        facts[block]=Some(((*vector,*left),*right));
+        match definitions[condition.0] {
+            Some(Op::Binary{op:nested::Binary::Less,left,right,..}) => {
+                if let Some(Op::Len{source:vector,..}) = definitions[right.0] {
+                    if f.kinds[left.0]==ValueShape::U64
+                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
+                    {
+                        let vroot = resolve_root(&alias, *vector);
+                        facts[block]=Some(((vroot,*left),*right));
+                    }
+                }
+            }
+            Some(Op::Binary{op:nested::Binary::Greater,left,right,..})
+                if matches!(definitions[left.0], Some(Op::Len{..})) =>
+            {
+                if let Some(Op::Len{source:vector,..}) = definitions[left.0] {
+                    if f.kinds[right.0]==ValueShape::U64
+                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
+                    {
+                        let vroot = resolve_root(&alias, *vector);
+                        facts[block]=Some(((vroot,*right),*left));
+                    }
+                }
+            }
+            Some(Op::Binary{op:nested::Binary::Greater,left:idx_reg,right:zero_reg,..})
+                if f.kinds[idx_reg.0]==ValueShape::U64
+                    && matches!(definitions[zero_reg.0], Some(Op::Const{value:crate::sum_layout::Value::U64(0),..})) =>
+            {
+                // Find `sub_dest = idx_reg - 1` inside `block`.
+                let sub_dest = f.blocks[block].operations.iter().find_map(|op| match op {
+                    Op::Binary{dest,op:nested::Binary::Subtract,left,right}
+                        if left == idx_reg && matches!(definitions[right.0], Some(Op::Const{value:crate::sum_layout::Value::U64(1),..})) => Some(*dest),
+                    _ => None,
+                });
+                if let Some(sub_dest) = sub_dest {
+                    // Case A: `no = len(v); if no > 0 { v[no - 1] }`
+                    if let Some(Op::Len{dest:len_reg,source:vector}) = definitions[idx_reg.0] {
+                        if matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary) {
+                            facts[block]=Some(((*vector,sub_dest),*len_reg));
+                        }
+                    } else if let Some(Op::Phi{sources,..}) = definitions[idx_reg.0] {
+                        // Case B: `i = len(v); while i > 0 { i -= 1; v[i] }`
+                        if sources.len() == 2 {
+                            let (mut init_len, mut has_back_sub) = (None, false);
+                            for &(_, src) in sources {
+                                if src == sub_dest {
+                                    has_back_sub = true;
+                                } else if let Some(Op::Len{dest:len_reg,source:vector}) = definitions[src.0] {
+                                    if matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary) {
+                                        init_len = Some((*vector, *len_reg));
+                                    }
+                                }
+                            }
+                            if has_back_sub {
+                                if let Some((vector, len_reg)) = init_len {
+                                    // Ensure `vector` is not mutated anywhere in `block`.
+                                    let mutated = f.blocks[block].operations.iter().any(|op| {
+                                        updated_source(op) == Some(vector)
+                                    });
+                                    if !mutated {
+                                        facts[block] = Some(((vector, sub_dest), len_reg));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    let has_rem_len = f.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(op, Op::Binary { op: nested::Binary::Remainder, right, .. }
+            if matches!(definitions[right.0], Some(Op::Len { .. })))
+    });
     // Avoid a second graph walk for the common case with no eligible guards.
-    if facts.iter().all(Option::is_none){return HashMap::new();}
-    enum Visit{Enter(usize),Leave(Option<((Reg,Reg),Option<Reg>)>)}
+    if !has_rem_len && facts.iter().all(Option::is_none){return HashMap::new();}
+    enum Visit{Enter(usize),Leave(Vec<((Reg,Reg),Option<Reg>)>)}
     let mut work:Vec<_>=roots.into_iter().rev().map(Visit::Enter).collect();
     let mut active=HashMap::new();
     let mut guards=HashMap::new();
     while let Some(visit)=work.pop(){
         match visit{
             Visit::Enter(block)=>{
-                let undo=facts[block].map(|(key,length)|(key,active.insert(key,length)));
+                let mut undos = Vec::new();
+                if let Some((key, length)) = facts[block] {
+                    undos.push((key, active.insert(key, length)));
+                }
                 for op in &f.blocks[block].operations{
-                    if let Op::Index{dest,source,index}=op{
-                        if let Some(length)=active.get(&(*source,*index)){
-                            guards.insert(*dest,*length);
+                    if let Op::Binary { dest, op: nested::Binary::Remainder, right, .. } = op {
+                        if f.kinds[dest.0] == ValueShape::U64 {
+                            if let Some(Op::Len { source: vector, .. }) = definitions[right.0] {
+                                if matches!(f.kinds[vector.0], ValueShape::Vector(_) | ValueShape::Binary) {
+                                    let key = (resolve_root(&alias, *vector), *dest);
+                                    undos.push((key, active.insert(key, *right)));
+                                }
+                            }
+                        }
+                    }
+                    let idx_access = match op {
+                        Op::Index { dest, source, index } => Some((*dest, *source, *index)),
+                        Op::WithIndex { dest, source, index, .. } => Some((*dest, *source, *index)),
+                        _ => None,
+                    };
+                    if let Some((dest, source, index)) = idx_access {
+                        let root = resolve_root(&alias, source);
+                        if let Some(length)=active.get(&(source,index)).or_else(|| active.get(&(root,index))){
+                            guards.insert(dest,*length);
                         }
                     }
                 }
-                work.push(Visit::Leave(undo));
+                work.push(Visit::Leave(undos));
                 work.extend(children[block].iter().rev().copied().map(Visit::Enter));
             }
-            Visit::Leave(Some((key,previous)))=>{
-                if let Some(length)=previous{active.insert(key,length);}else{active.remove(&key);}
+            Visit::Leave(undos)=>{
+                for (key, previous) in undos.into_iter().rev() {
+                    if let Some(length)=previous{active.insert(key,length);}else{active.remove(&key);}
+                }
             }
-            Visit::Leave(None)=>{}
         }
     }
     guards

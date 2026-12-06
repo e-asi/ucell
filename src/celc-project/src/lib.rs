@@ -1017,7 +1017,7 @@ fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports
  }
  // 2. Keep compiler list-pattern helpers if std.list was linked.
  if let Some(list_fns)=functions.get(LIST_MODULE){
-  for helper in [LIST_TAIL_HELPER,"scan_pattern_prefix","skip_pattern_prefix","build_literal_link"]{
+  for helper in [LIST_TAIL_HELPER,"scan_pattern_prefix","skip_pattern_prefix","build_literal_link","pattern_is_cons","pattern_head","pattern_tail"]{
    if let Some(exp)=list_fns.get(helper){
     if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
    }

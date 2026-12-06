@@ -5,16 +5,17 @@ use super::{
 };
 use crate::small_bytes::SmallBytes;
 use crate::snapshots::{Condition, Error, KeyedRow, Row};
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, RwLock,
 };
 
 type Tree = BTreeMap<SmallBytes, Row>;
 // A split is structural, and infrequent. Small tables keep a single tree.
-const SPLIT_ROWS: usize = 2048;
+const SPLIT_ROWS: usize = 65536;
 
 struct PartitionTree {
     tree: Tree,
@@ -54,11 +55,7 @@ impl Partition {
     }
 }
 
-fn empty_index() -> Vec<Partition> {
-    vec![Partition::new(SmallBytes::new(), Tree::new(), 0)]
-}
-
-fn partition(index: &[Partition], key: &[u8]) -> usize {
+fn partition(index: &[Arc<Partition>], key: &[u8]) -> usize {
     if index.len() == 1 {
         return 0;
     }
@@ -83,7 +80,9 @@ fn partition(index: &[Partition], key: &[u8]) -> usize {
 /// Point operations hold the directory read lock and one partition lock.
 /// Structural changes take the directory write lock, then adjust accounting.
 pub struct OrderedSetTable {
-    index: AlignedShard<Vec<Partition>>,
+    root: Arc<Partition>,
+    has_split: AtomicBool,
+    index: AlignedShard<Vec<Arc<Partition>>>,
     row_quota: ChunkedQuota,
     byte_quota: ChunkedQuota,
     max_entries: usize,
@@ -93,8 +92,11 @@ pub struct OrderedSetTable {
 
 impl OrderedSetTable {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let root = Arc::new(Partition::new(SmallBytes::new(), Tree::new(), 0));
         Self {
-            index: AlignedShard(RwLock::new(empty_index())),
+            index: AlignedShard(RwLock::new(vec![Arc::clone(&root)])),
+            root,
+            has_split: AtomicBool::new(false),
             row_quota: ChunkedQuota::new(max_entries, 16, ROW_LEASE_CHUNK),
             byte_quota: ChunkedQuota::new(max_bytes, 16, BYTE_LEASE_CHUNK),
             max_entries,
@@ -106,6 +108,9 @@ impl OrderedSetTable {
         (self.max_entries, self.max_bytes)
     }
     pub fn len(&self) -> usize {
+        if !self.has_split.load(Ordering::Acquire) {
+            return self.root.live.rows.load(Ordering::Acquire);
+        }
         read(&self.index.0)
             .iter()
             .map(|p| p.live.rows.load(Ordering::Acquire))
@@ -141,6 +146,9 @@ impl OrderedSetTable {
         self.len() == 0
     }
     pub fn used_bytes(&self) -> usize {
+        if !self.has_split.load(Ordering::Acquire) {
+            return self.root.live.bytes.load(Ordering::Acquire);
+        }
         read(&self.index.0)
             .iter()
             .map(|p| p.live.bytes.load(Ordering::Acquire))
@@ -148,16 +156,19 @@ impl OrderedSetTable {
     }
     pub fn reclamation_size(&mut self) -> (usize, usize) {
         let idx = self.index.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        let rows = idx.iter_mut().map(|p| *p.live.rows.get_mut()).sum();
-        let bytes = idx.iter_mut().map(|p| *p.live.bytes.get_mut()).sum();
+        let rows = idx.iter().map(|p| p.live.rows.load(Ordering::Relaxed)).sum();
+        let bytes = idx.iter().map(|p| p.live.bytes.load(Ordering::Relaxed)).sum();
         (rows, bytes)
     }
 
+    #[inline(always)]
     fn next_version(&self) -> Result<u64, Error> {
-        self.revision
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map(|n| n + 1)
-            .map_err(|_| Error::VersionExhausted)
+        let prev = self.revision.fetch_add(1, Ordering::Relaxed);
+        if prev == u64::MAX {
+            self.revision.store(u64::MAX, Ordering::Relaxed);
+            return Err(Error::VersionExhausted);
+        }
+        Ok(prev + 1)
     }
 
     fn reclaim_leases(&self) {
@@ -170,9 +181,37 @@ impl OrderedSetTable {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Row> {
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                return pt.tree.get(key).cloned();
+            }
+        }
         let idx = read(&self.index.0);
         let pt = read(&idx[partition(&idx, key)].state.0);
         pt.tree.get(key).cloned()
+    }
+
+    #[inline]
+    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<Option<u64>> {
+        let decode = |row: &Row| -> Option<u64> {
+            let bytes = row.bytes.as_slice();
+            if bytes.len() == 8 {
+                let arr: [u8; 8] = bytes.try_into().unwrap();
+                Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+            } else {
+                None
+            }
+        };
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                return pt.tree.get(key).map(decode);
+            }
+        }
+        let idx = read(&self.index.0);
+        let pt = read(&idx[partition(&idx, key)].state.0);
+        pt.tree.get(key).map(decode)
     }
     pub fn put(
         &self,
@@ -195,105 +234,136 @@ impl OrderedSetTable {
         let mut owned_key = Some(key);
         for attempt in 0..3 {
             let greedy = attempt == 0;
-            let idx = read(&self.index.0);
-            let page = &idx[partition(&idx, owned_key.as_deref().unwrap())];
-            let mut pt_guard = write(&page.state.0);
+            let idx_guard;
+            let page: &Partition;
+            let mut pt_guard;
+            if !self.has_split.load(Ordering::Acquire) {
+                let g = write(&self.root.state.0);
+                if !self.has_split.load(Ordering::Acquire) {
+                    idx_guard = None;
+                    page = &self.root;
+                    pt_guard = g;
+                } else {
+                    drop(g);
+                    idx_guard = Some(read(&self.index.0));
+                    let idx_ref = idx_guard.as_ref().unwrap();
+                    page = &idx_ref[partition(idx_ref, owned_key.as_deref().unwrap())];
+                    pt_guard = write(&page.state.0);
+                }
+            } else {
+                idx_guard = Some(read(&self.index.0));
+                let idx_ref = idx_guard.as_ref().unwrap();
+                page = &idx_ref[partition(idx_ref, owned_key.as_deref().unwrap())];
+                pt_guard = write(&page.state.0);
+            }
             let PartitionTree {
                 tree,
                 payload_bytes,
                 row_lease,
                 byte_lease,
             } = &mut *pt_guard;
-            let key_ref = owned_key.as_deref().unwrap();
-            if let Some(row) = tree.get_mut(key_ref) {
-                match condition {
-                    Condition::Absent => return Ok(false),
-                    Condition::Version(v) if row.version != v => return Ok(false),
-                    _ => {}
+            let key_sb = SmallBytes::from_cow(owned_key.take().unwrap());
+            let key_len = key_sb.len();
+            match tree.entry(key_sb) {
+                Entry::Occupied(mut occ) => {
+                    let row = occ.get_mut();
+                    match condition {
+                        Condition::Absent => return Ok(false),
+                        Condition::Version(v) if row.version != v => return Ok(false),
+                        _ => {}
+                    }
+                    let old_len = row.bytes.len();
+                    let new_len = bytes.len();
+                    if new_len > old_len {
+                        let delta = new_len - old_len;
+                        if delta > self.max_bytes {
+                            return Err(Error::ByteLimit);
+                        }
+                        let version = self.next_version()?;
+                        if self.byte_quota.try_take(byte_lease, delta, greedy).is_err() {
+                            let k = occ.key().as_slice().to_vec();
+                            drop(pt_guard);
+                            drop(idx_guard);
+                            owned_key = Some(std::borrow::Cow::Owned(k));
+                            if attempt < 2 {
+                                self.reclaim_leases();
+                                continue;
+                            }
+                            return Err(Error::ByteLimit);
+                        }
+                        row.version = version;
+                        let retired = Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)));
+                        *payload_bytes += delta;
+                        page.live.bytes.store(*payload_bytes, Ordering::Release);
+                        drop(pt_guard);
+                        drop(idx_guard);
+                        drop(retired);
+                        return Ok(true);
+                    } else {
+                        let version = self.next_version()?;
+                        self.byte_quota.release(byte_lease, old_len - new_len);
+                        row.version = version;
+                        let retired = if old_len == new_len && row.bytes.try_overwrite_in_place(bytes) {
+                            None
+                        } else {
+                            Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)))
+                        };
+                        *payload_bytes -= old_len - new_len;
+                        page.live.bytes.store(*payload_bytes, Ordering::Release);
+                        drop(pt_guard);
+                        drop(idx_guard);
+                        drop(retired);
+                        return Ok(true);
+                    }
                 }
-                let old_len = row.bytes.len();
-                let new_len = bytes.len();
-                if new_len > old_len {
-                    let delta = new_len - old_len;
-                    if delta > self.max_bytes {
+                Entry::Vacant(vac) => {
+                    if matches!(condition, Condition::Version(_)) {
+                        return Ok(false);
+                    }
+                    let added = bytes
+                        .len()
+                        .checked_add(key_len)
+                        .ok_or(Error::ByteLimit)?;
+                    if added > self.max_bytes {
                         return Err(Error::ByteLimit);
                     }
                     let version = self.next_version()?;
-                    if self.byte_quota.try_take(byte_lease, delta, greedy).is_err() {
+                    if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
+                        let k = vac.into_key().as_slice().to_vec();
                         drop(pt_guard);
-                        drop(idx);
+                        drop(idx_guard);
+                        owned_key = Some(std::borrow::Cow::Owned(k));
+                        if attempt < 2 {
+                            self.reclaim_leases();
+                            continue;
+                        }
+                        return Err(Error::Full);
+                    }
+                    if self.byte_quota.try_take(byte_lease, added, greedy).is_err() {
+                        self.row_quota.release(row_lease, 1);
+                        let k = vac.into_key().as_slice().to_vec();
+                        drop(pt_guard);
+                        drop(idx_guard);
+                        owned_key = Some(std::borrow::Cow::Owned(k));
                         if attempt < 2 {
                             self.reclaim_leases();
                             continue;
                         }
                         return Err(Error::ByteLimit);
                     }
-                    row.version = version;
-                    let retired = Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)));
-                    *payload_bytes += delta;
-                    page.live.bytes.store(*payload_bytes, Ordering::Release);
-                    drop(pt_guard);
-                    drop(idx);
-                    drop(retired);
-                    return Ok(true);
-                } else {
-                    let version = self.next_version()?;
-                    self.byte_quota.release(byte_lease, old_len - new_len);
-                    row.version = version;
-                    let retired = if old_len == new_len && row.bytes.try_overwrite_in_place(bytes) {
-                        None
-                    } else {
-                        Some(std::mem::replace(&mut row.bytes, SmallBytes::from_slice(bytes)))
+                    let row = Row {
+                        version,
+                        bytes: SmallBytes::from_slice(bytes),
                     };
-                    *payload_bytes -= old_len - new_len;
+                    vac.insert(row);
+                    *payload_bytes += added;
+                    page.live.rows.store(tree.len(), Ordering::Release);
                     page.live.bytes.store(*payload_bytes, Ordering::Release);
-                    drop(pt_guard);
-                    drop(idx);
-                    drop(retired);
-                    return Ok(true);
                 }
             }
-            if matches!(condition, Condition::Version(_)) {
-                return Ok(false);
-            }
-            let added = bytes
-                .len()
-                .checked_add(key_ref.len())
-                .ok_or(Error::ByteLimit)?;
-            if added > self.max_bytes {
-                return Err(Error::ByteLimit);
-            }
-            let version = self.next_version()?;
-            if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
-                drop(pt_guard);
-                drop(idx);
-                if attempt < 2 {
-                    self.reclaim_leases();
-                    continue;
-                }
-                return Err(Error::Full);
-            }
-            if self.byte_quota.try_take(byte_lease, added, greedy).is_err() {
-                self.row_quota.release(row_lease, 1);
-                drop(pt_guard);
-                drop(idx);
-                if attempt < 2 {
-                    self.reclaim_leases();
-                    continue;
-                }
-                return Err(Error::ByteLimit);
-            }
-            let row = Row {
-                version,
-                bytes: SmallBytes::from_slice(bytes),
-            };
-            tree.insert(SmallBytes::from_cow(owned_key.take().unwrap()), row);
-            *payload_bytes += added;
-            page.live.rows.store(tree.len(), Ordering::Release);
-            page.live.bytes.store(*payload_bytes, Ordering::Release);
             let split = (tree.len() > SPLIT_ROWS).then(|| page.lower.clone());
             drop(pt_guard);
-            drop(idx);
+            drop(idx_guard);
             if let Some(lower) = split {
                 self.split(&lower);
             }
@@ -304,7 +374,8 @@ impl OrderedSetTable {
     fn split(&self, lower: &[u8]) {
         let mut idx = write(&self.index.0);
         let i = partition(&idx, lower);
-        let pt = idx[i].state.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        let page = Arc::clone(&idx[i]);
+        let mut pt = write(&page.state.0);
         if pt.tree.len() <= SPLIT_ROWS {
             return;
         }
@@ -314,16 +385,40 @@ impl OrderedSetTable {
         pt.payload_bytes -= right_bytes;
         let left_rows = pt.tree.len();
         let left_bytes = pt.payload_bytes;
-        idx[i].live.rows.store(left_rows, Ordering::Release);
-        idx[i].live.bytes.store(left_bytes, Ordering::Release);
-        idx.insert(i + 1, Partition::new(pivot, right, right_bytes));
+        page.live.rows.store(left_rows, Ordering::Release);
+        page.live.bytes.store(left_bytes, Ordering::Release);
+        idx.insert(i + 1, Arc::new(Partition::new(pivot, right, right_bytes)));
+        self.has_split.store(true, Ordering::Release);
+        drop(pt);
     }
 
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
-        let idx = read(&self.index.0);
-        let i = partition(&idx, key);
-        let page = &idx[i];
-        let mut pt = write(&page.state.0);
+        let idx_guard;
+        let i: usize;
+        let page: &Partition;
+        let mut pt;
+        if !self.has_split.load(Ordering::Acquire) {
+            let g = write(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                idx_guard = None;
+                i = 0;
+                page = &self.root;
+                pt = g;
+            } else {
+                drop(g);
+                idx_guard = Some(read(&self.index.0));
+                let idx_ref = idx_guard.as_ref().unwrap();
+                i = partition(idx_ref, key);
+                page = &idx_ref[i];
+                pt = write(&page.state.0);
+            }
+        } else {
+            idx_guard = Some(read(&self.index.0));
+            let idx_ref = idx_guard.as_ref().unwrap();
+            i = partition(idx_ref, key);
+            page = &idx_ref[i];
+            pt = write(&page.state.0);
+        }
         if version.is_some_and(|v| pt.tree.get(key).is_none_or(|r| r.version != v)) {
             return false;
         }
@@ -340,22 +435,14 @@ impl OrderedSetTable {
         page.live.bytes.store(live_bytes, Ordering::Release);
         let prune = i != 0 && pt.tree.is_empty();
         drop(pt);
-        drop(idx);
+        drop(idx_guard);
         drop(removed);
         if prune {
             let mut idx = write(&self.index.0);
             let i = partition(&idx, key);
-            if i != 0
-                && idx[i]
-                    .state
-                    .0
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .tree
-                    .is_empty()
-            {
-                let mut dead = idx.remove(i);
-                let pt = dead.state.0.get_mut().unwrap_or_else(|e| e.into_inner());
+            if i != 0 && read(&idx[i].state.0).tree.is_empty() {
+                let dead = idx.remove(i);
+                let mut pt = write(&dead.state.0);
                 self.row_quota.flush(&mut pt.row_lease);
                 self.byte_quota.flush(&mut pt.byte_lease);
                 if idx.len() <= 256 && idx.capacity() > 1024 {
@@ -382,22 +469,91 @@ impl OrderedSetTable {
     }
     pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let mut idx = write(&self.index.0);
-        let mut old = std::mem::replace(&mut *idx, empty_index());
-        let mut rows = 0usize;
-        for p in &mut old {
-            let pt = p.state.0.get_mut().unwrap_or_else(|e| e.into_inner());
-            rows += pt.tree.len();
+        let mut root_pt = write(&self.root.state.0);
+        let old_root_tree = std::mem::take(&mut root_pt.tree);
+        let mut rows = old_root_tree.len();
+        root_pt.payload_bytes = 0;
+        root_pt.row_lease = ShardLease::default();
+        root_pt.byte_lease = ShardLease::default();
+        self.root.live.rows.store(0, Ordering::Release);
+        self.root.live.bytes.store(0, Ordering::Release);
+        drop(root_pt);
+        let mut detached_extra: Vec<Arc<Partition>> = Vec::new();
+        if idx.len() > 1 {
+            detached_extra = idx.split_off(1);
+            for p in &detached_extra {
+                rows += read(&p.state.0).tree.len();
+            }
         }
+        self.has_split.store(false, Ordering::Release);
         self.row_quota.reset();
         self.byte_quota.reset();
         if rows == 0 {
             return (0, Vec::new());
         }
-        (rows, vec![Box::new(old)])
+        (rows, vec![Box::new((old_root_tree, detached_extra))])
     }
 
     pub fn first(&self) -> Option<KeyedRow> {
         self.neighbor(None, false)
+    }
+    pub fn first_small(&self) -> Option<(SmallBytes, SmallBytes)> {
+        self.neighbor_small(None, false)
+    }
+    pub fn next_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
+        self.neighbor_small(Some(key), false)
+    }
+    fn neighbor_small(&self, key: Option<&[u8]>, reverse: bool) -> Option<(SmallBytes, SmallBytes)> {
+        fn candidate(tree: &Tree, key: Option<&[u8]>, reverse: bool) -> Option<(SmallBytes, SmallBytes)> {
+            let pair = match (key, reverse) {
+                (Some(k), false) => tree
+                    .range::<[u8], _>((Bound::Excluded(k), Bound::Unbounded))
+                    .next(),
+                (Some(k), true) => tree
+                    .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(k)))
+                    .next_back(),
+                (None, false) => tree.first_key_value(),
+                (None, true) => tree.last_key_value(),
+            };
+            pair.map(|(k, v)| (k.clone(), v.bytes.clone()))
+        }
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                return candidate(&pt.tree, key, reverse);
+            }
+        }
+        let start = |idx: &[Arc<Partition>]| {
+            key.map_or(if reverse { idx.len() - 1 } else { 0 }, |k| {
+                partition(idx, k)
+            })
+        };
+        {
+            let idx = read(&self.index.0);
+            let i = start(&idx);
+            let found = candidate(&read(&idx[i].state.0).tree, key, reverse);
+            if found.is_some() || (reverse && i == 0) || (!reverse && i + 1 == idx.len()) {
+                return found;
+            }
+        }
+        let idx = write(&self.index.0);
+        let mut i = start(&idx);
+        let mut bound = key;
+        loop {
+            let pt = read(&idx[i].state.0);
+            if let Some(row) = candidate(&pt.tree, bound, reverse) {
+                return Some(row);
+            }
+            if reverse {
+                i = i.checked_sub(1)?;
+            } else {
+                i += 1;
+                if i == idx.len() {
+                    return None;
+                }
+            }
+            bound = None;
+        }
     }
     pub fn last(&self) -> Option<KeyedRow> {
         self.neighbor(None, true)
@@ -423,7 +579,13 @@ impl OrderedSetTable {
             };
             pair.map(|(k, v)| (k.to_boxed(), v.clone()))
         }
-        let start = |idx: &[Partition]| {
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                return candidate(&pt.tree, key, reverse);
+            }
+        }
+        let start = |idx: &[Arc<Partition>]| {
             key.map_or(if reverse { idx.len() - 1 } else { 0 }, |k| {
                 partition(idx, k)
             })
@@ -438,12 +600,12 @@ impl OrderedSetTable {
         }
         // Recheck both sides of a boundary under one directory guard. Never take
         // a second partition lock in reverse order while an ascending scan holds one.
-        let mut idx = write(&self.index.0);
+        let idx = write(&self.index.0);
         let mut i = start(&idx);
         let mut bound = key;
         loop {
-            let tree = &idx[i].state.0.get_mut().unwrap_or_else(|e| e.into_inner()).tree;
-            if let Some(row) = candidate(tree, bound, reverse) {
+            let pt = read(&idx[i].state.0);
+            if let Some(row) = candidate(&pt.tree, bound, reverse) {
                 return Some(row);
             }
             if reverse {
@@ -527,8 +689,8 @@ impl OrderedSetTable {
         let begin = partition(&idx, start);
         let last = partition(&idx, end);
         let mut removed = Vec::new();
-        for p in &mut idx[begin..=last] {
-            let pt = p.state.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        for p in &idx[begin..=last] {
+            let mut pt = write(&p.state.0);
             let prev_len = pt.tree.len();
             let mut p_bytes = 0usize;
             removed.extend(pt.tree.extract_if(
@@ -549,15 +711,10 @@ impl OrderedSetTable {
         }
         let n = removed.len();
         if n != 0 {
-            for mut dead in idx.extract_if(begin.max(1)..last + 1, |p| {
-                p.state
-                    .0
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .tree
-                    .is_empty()
+            for dead in idx.extract_if(begin.max(1)..last + 1, |p| {
+                read(&p.state.0).tree.is_empty()
             }) {
-                let pt = dead.state.0.get_mut().unwrap_or_else(|e| e.into_inner());
+                let mut pt = write(&dead.state.0);
                 self.row_quota.flush(&mut pt.row_lease);
                 self.byte_quota.flush(&mut pt.byte_lease);
             }

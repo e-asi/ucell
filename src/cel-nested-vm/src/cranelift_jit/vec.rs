@@ -23,15 +23,64 @@ pub(super) struct JitVec {
     pub data: ArenaVec<u64>,
 }
 
+#[inline]
+fn fast_cap(v: &JitVec) -> u64 {
+    v.max_len.min(v.data.capacity() / v.elem_slots) as u64
+}
+
+#[inline]
+fn sync_logical_cap(mut cap: usize, len: usize, max_len: usize) -> usize {
+    while cap < len {
+        cap = cap.saturating_mul(2).max(4).min(max_len);
+        if cap == max_len {
+            break;
+        }
+    }
+    cap
+}
+
+#[inline]
+pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
+    if let (Some(v), Some(h)) = (ctx.vecs.get_mut(idx), ctx.vec_headers.get(idx)) {
+        let len = h.len as usize;
+        let target = len * v.elem_slots;
+        if v.data.len() != target {
+            debug_assert!(target <= v.data.capacity());
+            unsafe { v.data.set_len(target); }
+        }
+        if len > v.capacity {
+            v.capacity = sync_logical_cap(v.capacity, len, v.max_len);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn sync_all_vec_lens(ctx: &mut JitContext) {
+    for (v, h) in ctx.vecs.iter_mut().zip(ctx.vec_headers.iter()) {
+        let len = h.len as usize;
+        let target = len * v.elem_slots;
+        if v.data.len() != target {
+            debug_assert!(target <= v.data.capacity());
+            unsafe { v.data.set_len(target); }
+        }
+        if len > v.capacity {
+            v.capacity = sync_logical_cap(v.capacity, len, v.max_len);
+        }
+    }
+}
+
 pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
     let hdr = VecHeader {
         ptr: v.data.as_ptr(),
         len: v.len() as u64,
     };
+    let cap = fast_cap(&v);
     let id = ctx.vecs.len() as u64;
     ctx.vecs.push(v);
     ctx.vec_headers.push(hdr);
+    ctx.vec_caps.push(cap);
     ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+    ctx.vec_caps_ptr = ctx.vec_caps.as_ptr();
     id
 }
 
@@ -41,6 +90,7 @@ pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
         ptr: v.data.as_ptr(),
         len: v.len() as u64,
     };
+    ctx.vec_caps[idx] = fast_cap(v);
 }
 
 impl JitVec {
@@ -89,6 +139,11 @@ fn grown_capacity(capacity: usize, needed: usize, max_len: usize) -> Option<usiz
 }
 
 fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+    if ctx.max_memory_bytes == usize::MAX {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(extra_bytes);
+        return true;
+    }
+    ctx.sync_pure_heap_bytes();
     let Some(next) = ctx.heap_bytes.checked_add(extra_bytes).filter(|&n| n <= ctx.max_memory_bytes) else {
         ctx.fault = FAULT_MEMORY;
         return false;
@@ -140,12 +195,13 @@ fn try_reserve_extra(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bo
     if target_len <= old_cap {
         return true;
     }
+    ctx.sync_pure_heap_bytes();
     let available = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) / 8;
     if target_len - old_cap > available {
         ctx.fault = FAULT_MEMORY;
         return false;
     }
-    let preferred = old_cap.saturating_mul(2).max(4).max(target_len);
+    let preferred = old_cap.saturating_mul(2).max(128).max(target_len);
     let capacity = if preferred - old_cap <= available { preferred } else { target_len };
     if ctx.vecs[idx].data.try_reserve_exact(capacity - cur_len).is_err() {
         ctx.fault = FAULT_MEMORY;
@@ -185,27 +241,45 @@ pub(super) extern "C" fn jit_vec_new(
 
 pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some((words, elem_slots, max_len, capacity)) =
         ctx.vecs.get(handle as usize).map(|v| (v.data.len(), v.elem_slots, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(mut data) = try_alloc_words(ctx, words) else {
-        return 0;
+    let data = if words == 0 {
+        ArenaVec::new_in(Arena)
+    } else {
+        let Some(mut buf) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ctx.vecs[handle as usize].data.as_ptr(),
+                buf.as_mut_ptr(),
+                words,
+            );
+            buf.set_len(words);
+        }
+        buf
     };
-    data.extend_from_slice(&ctx.vecs[handle as usize].data);
     push_vec(ctx, JitVec { elem_slots, max_len, capacity, data })
 }
 
 pub(super) extern "C" fn jit_vec_len(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &*ctx };
-    ctx.vecs.get(handle as usize).map_or(0, |v| v.len() as u64)
+    ctx.vec_headers.get(handle as usize).map_or(0, |h| h.len)
 }
 
 pub(super) extern "C" fn jit_vec_cap(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &*ctx };
-    ctx.vecs.get(handle as usize).map_or(0, |v| v.cap_elems() as u64)
+    let idx = handle as usize;
+    match (ctx.vecs.get(idx), ctx.vec_headers.get(idx)) {
+        (Some(v), Some(h)) => sync_logical_cap(v.capacity, h.len as usize, v.max_len) as u64,
+        (Some(v), None) => v.cap_elems() as u64,
+        _ => 0,
+    }
 }
 
 /// Fast path for 1-slot element `Vec<u64>` / `Vec<i64>` / `Vec<f64>` push.
@@ -216,6 +290,7 @@ pub(super) extern "C" fn jit_vec_push1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some(vector) = ctx.vecs.get_mut(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
@@ -242,6 +317,7 @@ pub(super) extern "C" fn jit_vec_push1(
         vector.data.push(val);
         vector.capacity = new_logical_cap;
         ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: (len + 1) as u64 };
+        ctx.vec_caps[idx] = fast_cap(vector);
         handle
     } else {
         let Some(mut data) = try_alloc_words(ctx, len + 1) else {
@@ -290,6 +366,7 @@ fn packed_appends_preserve_the_prefix_across_reallocation() {
 /// following Len. Zero is reserved for failure (a successful append is nonempty).
 pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some(vector) = ctx.vecs.get_mut(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
@@ -322,6 +399,7 @@ pub(super) extern "C" fn jit_vec_push_tmp(ctx: *mut JitContext, handle: u64, mov
         return if jit_vec_push_tmp_len(ctx, handle) != 0 { handle } else { 0 };
     }
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some(vector) = ctx.vecs.get(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
@@ -356,6 +434,7 @@ pub(super) extern "C" fn jit_vec_set1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
     };
@@ -388,6 +467,7 @@ pub(super) extern "C" fn jit_vec_set_tmp(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
     };
@@ -425,6 +505,7 @@ pub(super) extern "C" fn jit_vec_insert1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
     };
@@ -465,6 +546,7 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
     };
@@ -502,7 +584,9 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
 }
 
 pub(super) extern "C" fn jit_vec_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
-    let ctx = unsafe { &*ctx };
+    let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, left as usize);
+    sync_vec_len(ctx, right as usize);
     match (ctx.vecs.get(left as usize), ctx.vecs.get(right as usize)) {
         (Some(a), Some(b)) => u8::from(a.elem_slots == b.elem_slots && a.data == b.data),
         _ => 0,
@@ -519,6 +603,7 @@ pub(super) extern "C" fn jit_vec_slice(
     shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let (Some(start), Some(end)) = (
         parse_index(ctx, start_raw, start_signed),
         parse_index(ctx, end_raw, end_signed),
@@ -548,6 +633,7 @@ pub(super) extern "C" fn jit_vec_from(
     shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(src) = ctx.vecs.get(handle as usize) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -566,6 +652,7 @@ pub(super) extern "C" fn jit_vec_from(
 
 pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved: u8, reset_capacity: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some((elem_slots, max_len, cap)) =
         ctx.vecs.get(idx).map(|v| (v.elem_slots, v.max_len, v.capacity))
@@ -591,6 +678,7 @@ pub(super) extern "C" fn jit_vec_reserve(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(additional) = parse_index(ctx, add_raw, is_signed) else {
         return 0;
     };
@@ -642,6 +730,8 @@ pub(super) extern "C" fn jit_vec_extend(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let (idx, oidx) = (handle as usize, other as usize);
+    sync_vec_len(ctx, idx);
+    sync_vec_len(ctx, oidx);
     let (Some((len, max_len, slots, cap)), Some(olen)) = (
         ctx.vecs.get(idx).map(|v| (v.len(), v.max_len, v.elem_slots, v.capacity)),
         ctx.vecs.get(oidx).map(JitVec::len),
@@ -707,6 +797,7 @@ pub(super) extern "C" fn jit_vec_truncate(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(new_len) = parse_index(ctx, len_raw, is_signed) else {
         return 0;
     };
@@ -731,6 +822,7 @@ pub(super) extern "C" fn jit_vec_truncate(
 
 pub(super) extern "C" fn jit_vec_reverse(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some((slots, max_len, cap)) =
         ctx.vecs.get(idx).map(|v| (v.elem_slots, v.max_len, v.capacity))
@@ -773,6 +865,7 @@ pub(super) extern "C" fn jit_vec_swap(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let (Some(l), Some(r)) = (parse_index(ctx, l_raw, l_signed), parse_index(ctx, r_raw, r_signed)) else {
         return 0;
     };
@@ -809,7 +902,22 @@ pub(super) extern "C" fn jit_vec_swap(
 /// (Some) or `0` (None), and returns the updated vector handle.
 pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
+    if moved != 0 {
+        if let Some(vector) = ctx.vecs.get_mut(idx) {
+            if vector.elem_slots == 1 {
+                if let Some(val) = vector.data.pop() {
+                    ctx.vec_tmp[0] = val;
+                    ctx.wide_tmp[0] = 1;
+                    ctx.vec_headers[idx].len = vector.data.len() as u64;
+                } else {
+                    ctx.wide_tmp[0] = 0;
+                }
+                return handle;
+            }
+        }
+    }
     let Some((len, slots, max_len, cap)) =
         ctx.vecs.get(idx).map(|v| (v.len(), v.elem_slots, v.max_len, v.capacity))
     else {
@@ -845,6 +953,7 @@ pub(super) extern "C" fn jit_vec_remove(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
     };
@@ -871,4 +980,46 @@ pub(super) extern "C" fn jit_vec_remove(
         data.extend_from_slice(&ctx.vecs[idx].data[start + slots..]);
         push_vec(ctx, JitVec { elem_slots: slots, max_len, capacity: cap, data })
     }
+}
+
+const MAX_POOLED_VECS: usize = 4096;
+
+thread_local! {
+    static VEC_POOL: std::cell::RefCell<Option<(Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn take_pooled_vecs() -> (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>) {
+    VEC_POOL.with(|cell| {
+        if let Some(mut bufs) = cell.borrow_mut().take() {
+            bufs.0.clear();
+            bufs.1.clear();
+            bufs.2.clear();
+            bufs
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        }
+    })
+}
+
+pub(super) fn recycle_vecs(
+    vecs: &mut Vec<JitVec>,
+    headers: &mut Vec<VecHeader<u64>>,
+    caps: &mut Vec<u64>,
+) {
+    vecs.clear();
+    headers.clear();
+    caps.clear();
+    if vecs.capacity() == 0 || vecs.capacity() > MAX_POOLED_VECS {
+        return;
+    }
+    let taken_v = std::mem::take(vecs);
+    let taken_h = std::mem::take(headers);
+    let taken_c = std::mem::take(caps);
+    VEC_POOL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity()) {
+            *slot = Some((taken_v, taken_h, taken_c));
+        }
+    });
 }

@@ -8,7 +8,47 @@
 //! capacity and lost-wakeup invariants remain consistent.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap,HashMap,HashSet};
-use std::hash::Hash;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher,Hash,Hasher};
+
+#[derive(Clone,Copy,Default)]
+struct FastBuildHasher;
+struct FastHasher(u64);
+impl Hasher for FastHasher{
+ #[inline(always)]
+ fn finish(&self)->u64{self.0}
+ #[inline(always)]
+ fn write(&mut self,bytes:&[u8]){
+  let mut h=self.0;
+  let mut chunks=bytes.chunks_exact(8);
+  for chunk in &mut chunks{
+   let v=u64::from_ne_bytes(chunk.try_into().unwrap());
+   h=(h.rotate_left(5)^v).wrapping_mul(0x517cc1b727220a95);
+  }
+  for &b in chunks.remainder(){
+   h=(h.rotate_left(5)^u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+  }
+  self.0=h;
+ }
+ #[inline(always)]
+ fn write_u64(&mut self,i:u64){
+  self.0=(self.0.rotate_left(5)^i).wrapping_mul(0x517cc1b727220a95);
+ }
+ #[inline(always)]
+ fn write_u128(&mut self,i:u128){
+  self.write_u64(i as u64);
+  self.write_u64((i>>64) as u64);
+ }
+ #[inline(always)]
+ fn write_usize(&mut self,i:usize){
+  self.write_u64(i as u64);
+ }
+}
+impl BuildHasher for FastBuildHasher{
+ type Hasher=FastHasher;
+ #[inline(always)]
+ fn build_hasher(&self)->FastHasher{FastHasher(0)}
+}
 use std::sync::Arc;
 pub mod reference;
 pub use reference::{Reference,RefError};
@@ -68,8 +108,8 @@ struct TagList{
  first:Option<u64>,last:Option<u64>,len:usize,
 }
 struct Queue<M,K>{
- nodes:HashMap<u64,Node<M,K>>,
- by_tag:HashMap<K,TagList>,
+ nodes:HashMap<u64,Node<M,K>,FastBuildHasher>,
+ by_tag:HashMap<K,TagList,FastBuildHasher>,
  first:Option<u64>,last:Option<u64>,
  next_sequence:u64,closed:bool,capacity:usize,claimed:usize,waiters:usize,
 }
@@ -175,11 +215,16 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
    self.nodes.get_mut(&next).expect("next tag node")
     .tag_previous=node.tag_previous;
   }
-  let list=self.by_tag.get_mut(&node.tag).expect("tag list exists");
-  if list.first==Some(seq){list.first=node.tag_next;}
-  if list.last==Some(seq){list.last=node.tag_previous;}
-  list.len-=1;
-  if list.len==0{self.by_tag.remove(&node.tag);}
+  if let Entry::Occupied(mut occ)=self.by_tag.entry(node.tag){
+   let list=occ.get_mut();
+   if list.len<=1{
+    occ.remove();
+   }else{
+    if list.first==Some(seq){list.first=node.tag_next;}
+    if list.last==Some(seq){list.last=node.tag_previous;}
+    list.len-=1;
+   }
+  }
   Some(node)
  }
  fn pop_tag(&mut self,tag:K)->Option<M>{
@@ -245,7 +290,7 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  pub fn new(capacity:usize)->Self{
   Self{
    state:Mutex::new(Queue{
-    nodes:HashMap::new(),by_tag:HashMap::new(),
+    nodes:HashMap::with_hasher(FastBuildHasher),by_tag:HashMap::with_hasher(FastBuildHasher),
     first:None,last:None,next_sequence:1,
     closed:false,capacity,claimed:0,waiters:0,
    }),wake:Condvar::new(),
@@ -258,7 +303,16 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  /// O(1) exact-key claim. An earlier in-flight receive for the same key
  /// blocks that key's next value until commit/release, preserving key FIFO.
  pub fn try_claim(self:&Arc<Self>,key:K)->Result<Option<ReceiveClaim<M,K>>,RecvError>{
-  self.try_claim_select(std::slice::from_ref(&key))
+  let mut state=lock(&self.state);
+  if let Some(sequence)=state.by_tag.get(&key).and_then(|list|list.first){
+   if let Some(node)=state.nodes.get_mut(&sequence){
+    if let Some(value)=node.value.take(){
+     state.claimed+=1;
+     return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),sequence,key,value:Some(value)}));
+    }
+   }
+  }
+  if state.closed&&state.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
  }
  /// O(number of selected keys), independent of unmatched mailbox length.
  /// Selection always chooses the minimum global insertion sequence.

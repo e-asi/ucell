@@ -510,6 +510,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
     let id=next;let Some(after)=next.checked_add(1)else{job.effect.cancel_wait();continue};next=after;
     let result=socket_request(&mut job.effect).and_then(|request|if job.unbounded_accept{match request{sockets::Request::Accept(listener)=>sockets.accept_unbounded(id,listener),_=>Err(input("unbounded service operation must be accept"))}}else{sockets.submit(id,request,job.deadline)});
     match result{Ok(())=>{persistent.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
+    shared.sockets.store(sockets.resources()+protocols.len(),Ordering::Release);
    }else if job.effect.request().callee==builtins::TCP_EXCHANGE{
     if !job.effect.begin_submission(){continue;}
     let arguments=job.effect.take_arguments();

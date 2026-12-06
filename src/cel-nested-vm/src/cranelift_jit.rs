@@ -120,13 +120,30 @@ pub(super) struct JitContext<'a> {
     pub binaries: Vec<binary::CowBinary>,
     binary_headers: Vec<vec::VecHeader<u8>>,
     binary_headers_ptr: *const vec::VecHeader<u8>,
+    binary_caps: Vec<u64>,
+    binary_caps_ptr: *const u64,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
     pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
     pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
+    pub(in crate::cranelift_jit) vec_caps: Vec<u64>,
+    pub(in crate::cranelift_jit) vec_caps_ptr: *const u64,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
+    pub(in crate::cranelift_jit) heap_inline_ptr: *mut [u64; 4],
+    pub(in crate::cranelift_jit) heap_meta_ptr: *mut u8,
+    pub(in crate::cranelift_jit) heap_cells_len: u64,
+    pub(in crate::cranelift_jit) heap_cells_cap: u64,
+    pub(in crate::cranelift_jit) heap_pure_prefix: u64,
+    pub(in crate::cranelift_jit) heap_pure_cap: u64,
+    pub(in crate::cranelift_jit) heap_pure_base_len: u64,
+    pub(in crate::cranelift_jit) scratch_vec_handle: u64,
+    pub(in crate::cranelift_jit) scratch_vec_slots: u32,
     heap_cell_words: ArenaVec<u64>,
-    host_cells: Vec<Value>,
+    pub(in crate::cranelift_jit) host_cells: Vec<host_heap::FastHostCell>,
+    pub(in crate::cranelift_jit) host_vm_cells: std::collections::HashMap<usize, Value>,
+    pub(in crate::cranelift_jit) host_cells_ptr: *mut host_heap::FastHostCell,
+    pub(in crate::cranelift_jit) host_cells_len: usize,
+    pub(in crate::cranelift_jit) host_cells_cap: usize,
     host_heap_ops: *const host_heap::Operations,
     host_calls: *const host_call::Calls,
     pub const_texts: *const Vec<String>,
@@ -147,11 +164,39 @@ pub(super) struct JitContext<'a> {
     scalar_next_depth: u64,
     scalar_peak_bytes: usize,
     pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
+    pub(in crate::cranelift_jit) cached_table: Option<crate::concurrent::TableSlot>,
+    pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
+    pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
+    pub(in crate::cranelift_jit) atomic_fast_u64_ptr: *const u8, 
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
+pub(super) const OFF_ATOMIC_FAST_U64_PTR: i32 = offset_of!(JitContext, atomic_fast_u64_ptr) as i32;
+impl Drop for JitContext<'_> {
+    fn drop(&mut self) {
+        binary::recycle_buffers(&mut self.binaries, &mut self.binary_headers, &mut self.binary_caps);
+        vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps);
+    }
+}
+
+impl JitContext<'_> {
+    #[inline]
+    pub(super) fn sync_pure_heap_bytes(&mut self) {
+        let delta = self.heap_cells_len.saturating_sub(self.heap_pure_base_len);
+        if delta != 0 {
+            self.heap_bytes = self.heap_bytes.saturating_add((delta as usize).saturating_mul(33));
+            self.heap_pure_base_len = self.heap_cells_len;
+            if self.heap_pure_cap != 0 {
+                let phys = self.heap_cells.inline_data.capacity().min(self.heap_cells.meta.capacity()) as u64;
+                let mem_room = (self.max_memory_bytes.saturating_sub(self.heap_bytes).saturating_sub(65536) / 33) as u64;
+                self.heap_pure_cap = phys.min(self.heap_cells_len.saturating_add(mem_room));
+            }
+        }
+    }
+}
+
 pub(super) const OFF_LIVE_BYTES: i32 = offset_of!(JitContext, heap_bytes) as i32;
 pub(super) const OFF_MEMORY_LIMIT: i32 = offset_of!(JitContext, max_memory_bytes) as i32;
 pub(super) const OFF_MEMORY_PEAK: i32 = offset_of!(JitContext, peak_heap_bytes) as i32;
@@ -164,7 +209,20 @@ pub(super) const OFF_WIDE_TMP: i32 = offset_of!(JitContext, wide_tmp) as i32;
 pub(super) const OFF_VEC_TMP: i32 = offset_of!(JitContext, vec_tmp) as i32;
 pub(super) const OFF_MAP_KEY_TMP: i32 = offset_of!(JitContext, map_key_tmp) as i32;
 pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_headers_ptr) as i32;
+pub(super) const OFF_BINARY_CAPS_PTR: i32 = offset_of!(JitContext, binary_caps_ptr) as i32;
 pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
+pub(super) const OFF_VEC_CAPS_PTR: i32 = offset_of!(JitContext, vec_caps_ptr) as i32;
+pub(super) const OFF_HEAP_INLINE_PTR: i32 = offset_of!(JitContext, heap_inline_ptr) as i32;
+pub(super) const OFF_HEAP_META_PTR: i32 = offset_of!(JitContext, heap_meta_ptr) as i32;
+pub(super) const OFF_HEAP_CELLS_LEN: i32 = offset_of!(JitContext, heap_cells_len) as i32;
+pub(super) const OFF_HEAP_CELLS_CAP: i32 = offset_of!(JitContext, heap_cells_cap) as i32;
+pub(super) const OFF_HEAP_PURE_PREFIX: i32 = offset_of!(JitContext, heap_pure_prefix) as i32;
+pub(super) const OFF_HEAP_PURE_CAP: i32 = offset_of!(JitContext, heap_pure_cap) as i32;
+pub(super) const OFF_SCRATCH_VEC_HANDLE: i32 = offset_of!(JitContext, scratch_vec_handle) as i32;
+pub(super) const OFF_SCRATCH_VEC_SLOTS: i32 = offset_of!(JitContext, scratch_vec_slots) as i32;
+pub(super) const OFF_HOST_CELLS_PTR: i32 = offset_of!(JitContext, host_cells_ptr) as i32;
+pub(super) const OFF_HOST_CELLS_LEN: i32 = offset_of!(JitContext, host_cells_len) as i32;
+pub(super) const OFF_HOST_CELLS_CAP: i32 = offset_of!(JitContext, host_cells_cap) as i32;
 
 pub(super) const WIDE_OP_ADD: u32 = 0;
 pub(super) const WIDE_OP_SUB: u32 = 1;
@@ -656,8 +714,7 @@ fn is_heap_carrier(shape: &ValueShape) -> bool {
 
 pub(super) fn needs_deep_clone(shape: &ValueShape) -> bool {
     match shape {
-        ValueShape::Binary
-        | ValueShape::Text
+        ValueShape::Text
         | ValueShape::HeapText
         | ValueShape::Vector(_)
         | ValueShape::Array(_, _)
@@ -764,6 +821,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             }
             if !matches!(elem.action, CloneAction::Copy) {
                 let idx = new_h as usize;
+                vec::sync_vec_len(ctx, idx);
                 let elem_slots = ctx.vecs[idx].elem_slots;
                 // jit_vec_clone allocated a separate buffer. Move it out while
                 // cloning children, which may append new handles to ctx.vecs.
@@ -1286,6 +1344,7 @@ pub(crate) struct CompiledProgram {
     _module: CodeMemory,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
+    _dispatch_tables: Vec<Box<branches::DispatchTable>>,
     clone_plans: Vec<ClonePlan>,
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
@@ -1378,6 +1437,9 @@ impl CompiledProgram {
         flag_builder
             .set("opt_level", "speed")
             .map_err(|e| format!("cranelift flag error: {e}"))?;
+        flag_builder
+            .set("use_colocated_libcalls", "false")
+            .map_err(|e| format!("cranelift flag error: {e}"))?;
         if fuel_register::ENABLED {
             flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
         }
@@ -1400,9 +1462,11 @@ impl CompiledProgram {
         builder.symbol("cel_jit_binary_clone", binary::jit_binary_clone as *const u8);
         builder.symbol("cel_jit_binary_push", binary::jit_binary_push as *const u8);
         builder.symbol("cel_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
+        builder.symbol("cel_jit_dispatch_lookup", branches::jit_dispatch_lookup as *const u8);
         builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
         builder.symbol("cel_jit_binary_eq", binary::jit_binary_eq as *const u8);
         builder.symbol("cel_jit_binary_slice", binary::jit_binary_slice as *const u8);
+        builder.symbol("cel_jit_binary_pack_u64", binary::jit_binary_pack_u64 as *const u8);
         builder.symbol("cel_jit_vec_new", vec::jit_vec_new as *const u8);
         builder.symbol("cel_jit_vec_clone", vec::jit_vec_clone as *const u8);
         builder.symbol("cel_jit_vec_len", vec::jit_vec_len as *const u8);
@@ -1447,8 +1511,19 @@ impl CompiledProgram {
         builder.symbol("cel_jit_text_truncate", text::jit_text_truncate as *const u8);
         builder.symbol("cel_jit_text_query", text::jit_text_query as *const u8);
         builder.symbol("cel_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
+        builder.symbol("cel_jit_heap_rewind", heap_cells::jit_heap_rewind as *const u8);
         builder.symbol("cel_jit_host_heap", host_heap::jit_host_heap as *const u8);
         builder.symbol("cel_jit_host_call", host_call::invoke as *const u8);
+        builder.symbol("cel_jit_pdict_get_bytes", host_call::jit_pdict_get_bytes as *const u8);
+        builder.symbol("cel_jit_pdict_put_bytes", host_call::jit_pdict_put_bytes as *const u8);
+        builder.symbol("cel_jit_pdict_erase_bytes", host_call::jit_pdict_erase_bytes as *const u8);
+        builder.symbol("cel_jit_table_get_bytes", host_call::jit_table_get_bytes as *const u8);
+        builder.symbol("cel_jit_table_put_bytes", host_call::jit_table_put_bytes as *const u8);
+        builder.symbol("cel_jit_table_remove_bytes", host_call::jit_table_remove_bytes as *const u8);
+        builder.symbol("cel_jit_ordered_next_bytes", host_call::jit_ordered_next_bytes as *const u8);
+        builder.symbol("cel_jit_atomic_u64", host_call::jit_atomic_u64 as *const u8);
+        builder.symbol("cel_jit_pdict_get_u64_bytes", host_call::jit_pdict_get_u64_bytes as *const u8);
+        builder.symbol("cel_jit_table_get_u64_bytes", host_call::jit_table_get_u64_bytes as *const u8);
         builder.symbol("cel_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
         builder.symbol("cel_jit_deep_clone", jit_deep_clone as *const u8);
         let mut memory = CodeMemory(Some(JITModule::new(builder)));
@@ -1476,6 +1551,7 @@ impl CompiledProgram {
         let mut trampoline_ids: Vec<(String, FuncId, &Function)> = Vec::with_capacity(names.len());
         let mut ctx = module.make_context();
         let mut const_texts = Vec::new();
+        let mut dispatch_tables = Vec::new();
         let mut clone_shapes: Vec<ValueShape> = Vec::new();
         let carrier_abi = has_carrier_abi(root);
         let use_host_cells = carrier_abi || by_name.values().any(|function| function.blocks.iter()
@@ -1501,6 +1577,7 @@ impl CompiledProgram {
                 &by_name,
                 &helpers,
                 &mut const_texts,
+                &mut dispatch_tables,
                 &mut clone_shapes,
                 use_host_cells.then_some(&mut host_heap_ops),
                 &mut host_calls,
@@ -1544,6 +1621,7 @@ impl CompiledProgram {
             host_calls,
             entries,
             const_texts,
+            _dispatch_tables: dispatch_tables,
             clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or_else(|| "unsupported clone layout".to_owned())?,
         })
     }
@@ -1649,6 +1727,42 @@ impl CompiledProgram {
         };
         let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
         let initial_slice = options.fuel.min(FUEL_SLICE as u64) as i64;
+        let (init_binaries, init_binary_headers, init_binary_caps) = binary::take_pooled_buffers();
+        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps) = vec::take_pooled_vecs();
+        let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
+        let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
+        let table_reg_owner = table_point_host.and_then(|h| h.table_registry_owner());
+        let atomic_fast_ptr = table_reg_owner
+            .map(|(_, r)| r.fast_u64_ptr())
+            .or_else(|| table_point_host.and_then(|h| h.atomic_registry()).map(|r| r.fast_u64_ptr()))
+            .unwrap_or(std::ptr::null());
+        let init_binary_headers_ptr = if init_binary_headers.capacity() > 0 {
+            init_binary_headers.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let init_binary_caps_ptr = if init_binary_caps.capacity() > 0 {
+            init_binary_caps.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let mut init_heap_cells = heap_cells::Cells::new();
+        let init_heap_cap = init_heap_cells
+            .inline_data
+            .capacity()
+            .min(init_heap_cells.meta.capacity()) as u64;
+        let init_heap_inline_ptr = if init_heap_cap > 0 {
+            init_heap_cells.inline_data.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let init_heap_meta_ptr = if init_heap_cap > 0 {
+            init_heap_cells.meta.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let init_mem_room = (options.max_memory_bytes.saturating_sub(65536) / 33) as u64;
+        let init_heap_pure_cap = init_heap_cap.min(init_mem_room);
         let mut ctx = JitContext {
             slice_fuel: initial_slice,
             stack_floor: 0,
@@ -1672,16 +1786,33 @@ impl CompiledProgram {
             wide_tmp: [0; 2],
             vec_tmp,
             map_key_tmp,
-            binaries: Vec::new(),
-            binary_headers: Vec::new(),
-            binary_headers_ptr: std::ptr::null(),
-            vecs: Vec::new(),
-            vec_headers: Vec::new(),
-            vec_headers_ptr: std::ptr::null(),
+            binaries: init_binaries,
+            binary_headers: init_binary_headers,
+            binary_headers_ptr: init_binary_headers_ptr,
+            binary_caps: init_binary_caps,
+            binary_caps_ptr: init_binary_caps_ptr,
+            vecs: pooled_vecs,
+            vec_headers: pooled_vec_hdrs,
+            vec_headers_ptr: init_vec_hdrs_ptr,
+            vec_caps: pooled_vec_caps,
+            vec_caps_ptr: init_vec_caps_ptr,
             maps: Vec::new(),
-            heap_cells: heap_cells::Cells::new(),
+            heap_cells: init_heap_cells,
+            heap_inline_ptr: init_heap_inline_ptr,
+            heap_meta_ptr: init_heap_meta_ptr,
+            heap_cells_len: 0,
+            heap_cells_cap: init_heap_cap,
+            heap_pure_prefix: 0,
+            heap_pure_cap: init_heap_pure_cap,
+            heap_pure_base_len: 0,
+            scratch_vec_handle: u64::MAX,
+            scratch_vec_slots: 0,
             heap_cell_words: ArenaVec::new_in(Arena),
             host_cells: Vec::new(),
+            host_vm_cells: std::collections::HashMap::new(),
+            host_cells_ptr: std::ptr::null_mut(),
+            host_cells_len: 0,
+            host_cells_cap: 0,
             host_heap_ops: &self.host_heap_ops,
             host_calls: &self.host_calls,
             const_texts: &self.const_texts,
@@ -1698,6 +1829,10 @@ impl CompiledProgram {
             scalar_next_depth: 0,
             scalar_peak_bytes: 0,
             table_point_host,
+            cached_table: None,
+            pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
+            table_registry: table_reg_owner,
+            atomic_fast_u64_ptr: atomic_fast_ptr,
         };
         let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
@@ -1745,6 +1880,7 @@ impl CompiledProgram {
         ctx.scalar_next_depth = ctx.max_depth;
         ctx.scalar_peak_bytes = ctx.heap_bytes;
         let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
+        ctx.sync_pure_heap_bytes();
         if status == 0 && ctx.fault == FAULT_NONE {
             ctx.heap_bytes += info.frame_bytes;
             // The exported Value tree can be much larger than its packed slots.
@@ -1753,7 +1889,8 @@ impl CompiledProgram {
                 !matches!(shape, ValueShape::I64 | ValueShape::U64 | ValueShape::Wide(_)
                     | ValueShape::Narrow(_) | ValueShape::Float(_) | ValueShape::Char
                     | ValueShape::Bool | ValueShape::Atom)) {
-                if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
+                vec::sync_all_vec_lens(&mut ctx);
+            if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
                     ctx.fault = fault;
                 }
             }
@@ -2027,11 +2164,11 @@ fn decode_entry_value(
 ) -> Option<(Value, usize)> {
     match shape {
         ValueShape::Struct { .. } if is_heap_carrier(shape) => {
-            let field = ctx.host_cells.get(*slots.first()? as usize)?.clone();
+            let field = host_heap::export(ctx, *slots.first()?)?;
             Some((Value::Record(vec![field]), 1))
         }
         ValueShape::Binary => {
-            let bytes = ctx.binaries.get(*slots.first()? as usize)?.to_vec();
+            let bytes = binary::binary_slice(ctx, *slots.first()? as usize)?.to_vec();
             Some((Value::Bytes(bytes.into()), 1))
         }
         ValueShape::Text | ValueShape::HeapText => {
@@ -2039,14 +2176,17 @@ fn decode_entry_value(
             Some((Value::Text(s), 1))
         }
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
-            let v = ctx.vecs.get(*slots.first()? as usize)?;
+            let idx = *slots.first()? as usize;
+            let v = ctx.vecs.get(idx)?;
+            let vlen = ctx.vec_headers.get(idx).map_or(v.len(), |h| h.len as usize);
+            let words = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen * v.elem_slots) };
             let elements: Vec<Value> = match elem.as_ref() {
-                ValueShape::U64 => v.data.iter().copied().map(Value::U64).collect(),
-                ValueShape::I64 => v.data.iter().map(|&n| Value::I64(n as i64)).collect(),
-                ValueShape::Bool => v.data.iter().map(|&n| Value::Bool(n != 0)).collect(),
+                ValueShape::U64 => words.iter().copied().map(Value::U64).collect(),
+                ValueShape::I64 => words.iter().map(|&n| Value::I64(n as i64)).collect(),
+                ValueShape::Bool => words.iter().map(|&n| Value::Bool(n != 0)).collect(),
                 _ => {
-                    let mut result = Vec::with_capacity(v.len());
-                    for child in v.data.chunks_exact(v.elem_slots) {
+                    let mut result = Vec::with_capacity(vlen);
+                    for child in words.chunks_exact(v.elem_slots) {
                         result.push(decode_entry_value(ctx, elem, child)?.0);
                     }
                     result

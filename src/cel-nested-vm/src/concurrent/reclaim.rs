@@ -10,11 +10,11 @@ use cel_table::zset::ZSetTable;
 use cel_table::ordered_set::OrderedSetTable;
 use cel_table::snapshots::SnapshotTable;
 
-const INLINE_BUCKETS: usize = 1024;
-const INLINE_BYTES: usize = 1024 * 1024;
+const INLINE_BUCKETS: usize = 16;
+const INLINE_BYTES: usize = 4 * 1024;
 // Even an empty table owns shard and revision arrays. Bound the number of
 // these allocations an Actor worker destroys during a single owner exit.
-const INLINE_TABLES: usize = 64;
+const INLINE_TABLES: usize = 4;
 
 pub(super) enum ManagedTable {
     Set(SnapshotTable),
@@ -89,7 +89,7 @@ impl ManagedTable {
 
 pub(super) fn prepare_for(table: &ManagedTable) -> bool {
     let (rows, bytes) = table.limits();
-    rows > 128 || bytes > INLINE_BYTES
+    rows > 8 || bytes > INLINE_BYTES
 }
 
 pub(super) enum Tables {

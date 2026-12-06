@@ -949,6 +949,51 @@ impl Actor{
      Err(args)=>queued.call.arguments=args.into_vec(),
     }
    }
+   if self.can_reuse_direct_frame()
+    &&!queued.options.shared.as_ref().is_some_and(|b|b.is_scoped_work())
+    &&queued.options.deadline.is_none_or(|at|std::time::Instant::now()<at)
+    &&!queued.options.cancel.as_ref().is_some_and(|c|c.load(Ordering::Acquire))
+   {
+    if let Some(leaf)=self.plan.leaves.get(&queued.call.handler_id){
+     let handler_id=queued.call.handler_id;
+     let args=queued.direct_args.as_ref().map_or(queued.call.arguments.as_slice(),|a|a.as_slice());
+     let outcome=if let Some(hot)=self.hot_state.as_mut(){
+      leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).map(|res|{hot.dirty=true;res})
+     }else{
+      self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|
+       leaf.eval(&self.image,state,args,budget,&queued.options))
+     };
+     if let Some((reply_opt,stats))=outcome{
+      self.last_stats=stats;
+      if let Some(report)=&queued.report{
+       *crate::lock(report)=CallReport{stats,..CallReport::default()};
+      }else{
+       self.record_unreported_stats();
+      }
+      if let Some((id,j))=&self.events{
+       j.trace.record(*id,"receive",Some(handler_id));
+       j.trace.record(*id,"complete",Some(handler_id));
+      }
+      let has_waiter=if queued.call.reply.is_local(){
+       let hw=!queued.call.reply.is_callback();
+       queued.call.reply.send_local(Ok(reply_opt));
+       hw
+      }else{
+       let wire=match reply_opt{
+        None=>WireValue::Null,
+        Some(Value::U64(v))=>WireValue::U64(v),
+        Some(Value::I64(v))=>WireValue::I64(v),
+        Some(Value::Bool(b))=>WireValue::Bool(b),
+        Some(_)=>unreachable!("actor-scalar-leaf only returns scalar or unit"),
+       };
+       let hw=!queued.call.reply.is_discard();
+       let _=queued.call.reply.send(Ok(wire));
+       hw
+      };
+      return Poll::Finished{handler_id,committed:true,has_waiter};
+     }
+    }
+   }
    if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(queued.call.handler_id));}
    if let Some(args)=queued.direct_args.take(){queued.call.arguments=args.into_vec();}
    match self.start(queued.call,queued.options,queued.report){

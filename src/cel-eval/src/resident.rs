@@ -70,7 +70,7 @@ impl Plan{
   if config.attached_node&&config.runtime.node.is_some(){return Err(error("arguments","E_NODE_CONFIG","select owned or attached node context"));}
   if config.options.deadline.is_some(){return Err(error("arguments","E_ARGUMENTS","resident requests use request_timeout instead of an absolute options deadline"));}
   if config.runtime.async_snippet||config.runtime.actor.is_some()||config.runtime.service.is_some()||config.runtime.service_update.is_some()||config.runtime.max_actors==0||
-   config.runtime.mailbox_capacity==0||config.runtime.mailbox_capacity>4096||config.request_timeout<Duration::from_millis(1)||config.request_timeout>Duration::from_secs(86400)||config.runtime.shutdown_grace.is_zero()||config.runtime.shutdown_grace>Duration::from_secs(600){
+   config.request_timeout<Duration::from_millis(1)||config.request_timeout>Duration::from_secs(86400)||config.runtime.shutdown_grace.is_zero()||config.runtime.shutdown_grace>Duration::from_secs(600){
    return Err(error("arguments","E_ARGUMENTS","invalid resident Actor configuration"));
   }
   let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};

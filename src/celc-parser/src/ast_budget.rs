@@ -4,12 +4,12 @@
 use super::*;
 
 // Keep large generated constant configuration modules (100k clauses) valid.
-pub const MAX_AST_NODES:usize=4_000_000;
-pub const MAX_AST_DEPTH:usize=384;
+pub const MAX_AST_NODES:usize=32_000_000;
+pub const MAX_AST_DEPTH:usize=1024;
 pub const MAX_DEFER_CLONED_NODES:usize=250_000;
 pub const MAX_PATTERN_CLONED_NODES:usize=250_000;
 pub const MAX_SOURCE_TOKENS:usize=celc_lexer::MAX_SOURCE_TOKENS;
-pub const MAX_AST_BYTES:usize=512*1024*1024;
+pub const MAX_AST_BYTES:usize=2*1024*1024*1024;
 
 #[derive(Clone,Copy)]
 enum Node<'a>{

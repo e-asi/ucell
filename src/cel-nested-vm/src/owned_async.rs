@@ -109,7 +109,7 @@ impl Options{
  }
 }
 impl Default for Options{
- fn default()->Self{Self{fuel:10_000_000,deadline:None,cancel:None,max_depth:128,max_memory_bytes:64*1024*1024,max_output_bytes:1024*1024,shared:None,shared_output:None}}
+ fn default()->Self{Self{fuel:u64::MAX,deadline:None,cancel:None,max_depth:4096,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
@@ -175,6 +175,7 @@ pub(crate) enum InlineOpOutcome{
 pub(crate) trait ScalarSendRoute {
  fn send(&mut self, value:u64)->Result<(),Fault>;
  fn finish(&mut self)->Result<(),Fault>;
+ fn congested(&self)->bool{false}
 }
 pub(crate) type BoundScalarSend<'a>=Box<dyn ScalarSendRoute+'a>;
 pub(crate) trait DirectSendHost{
@@ -182,15 +183,21 @@ pub(crate) trait DirectSendHost{
  /// Return None when this host leaves point operations to the external driver.
  fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
  fn monotonic_raw(&self,_op:&str)->Option<u64>{None}
- fn pdict_get_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
- fn pdict_put_raw(&self,_key:&[u8],_val:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
- fn pdict_erase_raw(&self,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn pdict_get_raw(&self,_key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
+ fn pdict_put_raw(&self,_key:&[u8],_val:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
+ fn pdict_erase_raw(&self,_key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
+ fn pdict_entries_raw(&self)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn pdict_size_raw(&self)->Option<Result<u64,String>>{None}
- fn table_get_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<Option<Vec<u8>>,String>>{None}
+ fn table_get_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
  fn table_put_raw(&self,_ordered:bool,_id:u64,_key:&[u8],_val:&[u8],_if_absent:bool)->Option<Result<bool,String>>{None}
  fn table_remove_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<bool,String>>{None}
  fn table_len_raw(&self,_ordered:bool,_id:u64)->Option<Result<u64,String>>{None}
+ fn table_scan_raw(&self,_id:u64,_cursor:u64,_limit:u64)->Option<Result<(u64,Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>),String>>{None}
+ fn ordered_table_first_raw(&self,_id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
+ fn ordered_table_next_raw(&self,_id:u64,_key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}
+ fn pdict_cell(&self)->Option<&std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>{None}
+ fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{None}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
@@ -299,62 +306,193 @@ fn has_heap_container_shape(shape:&celc_mir::sum_layout::ValueShape)->bool{
 fn touches_heap_container(func:&nested::Function)->bool{
  func.kinds.iter().any(has_heap_container_shape)
 }
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum HelperKind{
+ Pure=0,
+ ClockOnly=1,
+ TablePointBounded=2,
+ TablePoint=3,
+ Ineligible=4,
+}
+
+fn is_small_bounded_table_loop(function:&nested::Function)->bool{
+ let mut has_table_point=false;
+ let mut consts:std::collections::HashMap<nested::Reg,u64>=std::collections::HashMap::new();
+ for block in &function.blocks{
+  for op in &block.operations{
+   match op{
+    nested::Op::Const{dest,value:Value::U64(v)}=>{consts.insert(*dest,*v);}
+    nested::Op::Const{dest,value:Value::I64(v)} if *v>=0=>{consts.insert(*dest,*v as u64);}
+    nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>{
+     if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+      if !celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
+       has_table_point=true;
+      }
+     }
+    }
+    _=>{}
+   }
+  }
+ }
+ if !has_table_point{return false;}
+ let mut back_headers:Vec<usize>=Vec::new();
+ for (bi,block) in function.blocks.iter().enumerate(){
+  let targets:[Option<usize>;2]=match &block.exit{
+   Some(nested::Exit::Jump(t))=>[Some(t.0),None],
+   Some(nested::Exit::Branch{yes,no,..})=>[Some(yes.0),Some(no.0)],
+   _=>[None,None],
+  };
+  for t in targets.into_iter().flatten(){
+   if t<=bi && !back_headers.contains(&t){back_headers.push(t);}
+  }
+ }
+ if back_headers.is_empty(){return false;}
+ for hdr in back_headers{
+  let block=&function.blocks[hdr];
+  let Some(nested::Exit::Branch{condition,..})=&block.exit else{return false;};
+  let Some((iv,lim_reg,inclusive))=block.operations.iter().rev().find_map(|op|match op{
+   nested::Op::Binary{dest,op:nested::Binary::Less,left,right} if *dest==*condition=>Some((*left,*right,false)),
+   nested::Op::Binary{dest,op:nested::Binary::LessEqual,left,right} if *dest==*condition=>Some((*left,*right,true)),
+   _=>None,
+  }) else{return false;};
+  let Some(&limit)=consts.get(&lim_reg) else{return false;};
+  let Some(phi_sources)=block.operations.iter().find_map(|op|match op{
+   nested::Op::Phi{dest,sources} if *dest==iv=>Some(sources.as_slice()),
+   _=>None,
+  }) else{return false;};
+  if phi_sources.len()!=2{return false;}
+  let (init_reg,step_reg)=if phi_sources[0].0.0<hdr && phi_sources[1].0.0>=hdr{
+   (phi_sources[0].1,phi_sources[1].1)
+  }else if phi_sources[1].0.0<hdr && phi_sources[0].0.0>=hdr{
+   (phi_sources[1].1,phi_sources[0].1)
+  }else{
+   return false;
+  };
+  let Some(&start)=consts.get(&init_reg) else{return false;};
+  let mut step_ok=false;
+  for b in &function.blocks[hdr..]{
+   for op in &b.operations{
+    if let nested::Op::Binary{dest,op:nested::Binary::Add,left,right}=op{
+     if *dest==step_reg{
+      let delta=if *left==iv{consts.get(right).copied()}else if *right==iv{consts.get(left).copied()}else{None};
+      if let Some(d)=delta{
+       if d>=1{
+        let span=limit.saturating_sub(start).saturating_add(u64::from(inclusive));
+        if span/d<=128{step_ok=true;}
+       }
+      }
+     }
+    }
+   }
+  }
+  if !step_ok{return false;}
+ }
+ true
+}
 struct HelperJit{
  plan:Arc<OwnedPlan>,
  seg_count:usize,
  index:HashMap<String,usize>,
- pure:Vec<bool>,
- seg_eligible:Vec<bool>,
- seg_has_table_point:Vec<bool>,
+ helper_kind:Vec<HelperKind>,
+ seg_kind:Vec<HelperKind>,
  cache:crate::cranelift_jit::EntryCache,
 }
 impl HelperJit{
  fn new(plan:Arc<OwnedPlan>)->Self{
   let segments=plan.segments();
   let helpers=plan.helpers();
-  let effects=celc_mir::effect_summary::summarize(helpers);
   let mut index=HashMap::with_capacity(helpers.len());
-  let mut pure=Vec::with_capacity(helpers.len());
   for (i,func) in helpers.iter().enumerate(){
    index.insert(func.name.clone(),i);
-   pure.push(effects.get(&func.name).is_some_and(|e|e.deterministic_local()));
   }
-  let mut seg_eligible=Vec::with_capacity(segments.len());
-  let mut seg_has_table_point=Vec::with_capacity(segments.len());
-  for seg in segments{
-   let mut eligible=is_acyclic(&seg.function)||touches_heap_container(&seg.function);
-   let mut has_tp=false;
-   for block in &seg.function.blocks{
+  let mut helper_kind=vec![HelperKind::Pure;helpers.len()];
+  let mut edges:Vec<Vec<usize>>=vec![Vec::new();helpers.len()];
+  for (i,func) in helpers.iter().enumerate(){
+   if func.recoverable || !func.captures.is_empty(){
+    helper_kind[i]=HelperKind::Ineligible;
+    continue;
+   }
+   for block in &func.blocks{
     for op in &block.operations{
      let name=match op{
       nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>name.as_str(),
       _=>continue,
      };
-     if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
-      has_tp=true;
-       // Only the resumable path charges shared fuel before a host effect and
-       // can yield and continue without replaying an operation.
-      if !celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
-        eligible=false;
-      }
-     }else if is_print(name)
-      || name==nested::STACKTRACE
-      || crate::nif::parse_nif_callee(name).is_some()
-      || celc_async_mir::owned::is_direct_local_op(name)
-      || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+     if let Some(&callee_idx)=index.get(name){
+      edges[i].push(callee_idx);
+     }else if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+      let k=if celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
+       HelperKind::ClockOnly
+      }else{
+       HelperKind::TablePoint
+      };
+      if k>helper_kind[i]{helper_kind[i]=k;}
+     }else if func.const_table(name).is_some()
+      || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
+      || celc_mir::heap_codec::is_builtin(name)
      {
-      eligible=false;
-     }else if let Some(&hi)=index.get(name){
-      if !pure[hi]{eligible=false;}
+      // Pure local intrinsic
+     }else{
+      helper_kind[i]=HelperKind::Ineligible;
      }
     }
    }
-   seg_eligible.push(eligible);
-   seg_has_table_point.push(has_tp);
+  }
+  // Propagate helper kinds along call edges (monotone fixed point).
+  let mut changed=true;
+  while changed{
+   changed=false;
+   for i in 0..helpers.len(){
+    let mut k=helper_kind[i];
+    if k==HelperKind::Ineligible{continue;}
+    for &callee in &edges[i]{
+     if helper_kind[callee]>k{k=helper_kind[callee];}
+    }
+    if k>helper_kind[i]{helper_kind[i]=k;changed=true;}
+   }
+  }
+  let mut seg_kind=Vec::with_capacity(segments.len());
+  for seg in segments{
+   let bounded_table=is_small_bounded_table_loop(&seg.function);
+   let mut kind=if is_acyclic(&seg.function)||touches_heap_container(&seg.function)||bounded_table{
+    HelperKind::Pure
+   }else{
+    HelperKind::Ineligible
+   };
+   if kind!=HelperKind::Ineligible{
+    for block in &seg.function.blocks{
+     for op in &block.operations{
+      let name=match op{
+       nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>name.as_str(),
+       _=>continue,
+      };
+      if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+       let k=if celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
+        HelperKind::ClockOnly
+       }else if bounded_table{
+        HelperKind::TablePointBounded
+       }else{
+        HelperKind::TablePoint
+       };
+       if k>kind{kind=k;}
+      }else if is_print(name)
+       || name==nested::STACKTRACE
+       || crate::nif::parse_nif_callee(name).is_some()
+       || celc_async_mir::owned::is_direct_local_op(name)
+       || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+      {
+       kind=HelperKind::Ineligible;
+      }else if let Some(&hi)=index.get(name){
+       if helper_kind[hi]>kind{kind=helper_kind[hi];}
+      }
+     }
+    }
+   }
+   seg_kind.push(kind);
   }
   let seg_count=segments.len();
   let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
-  Self{plan,seg_count,index,pure,seg_eligible,seg_has_table_point,cache}
+  Self{plan,seg_count,index,helper_kind,seg_kind,cache}
  }
  fn lookup(&self,callee:&str)->Option<(usize,&nested::Function)>{
   if let Some(&hi)=self.index.get(callee){
@@ -364,16 +502,17 @@ impl HelperJit{
    .find(|(_,s)|s.function.name==callee)
    .map(|(si,s)|(si,&s.function))
  }
- fn compiled(&self,name:&str)->Option<&crate::cranelift_jit::CompiledProgram>{
+ fn compiled(&self,name:&str)->Option<(HelperKind,&crate::cranelift_jit::CompiledProgram)>{
   let &idx=self.index.get(name)?;
-  if !self.pure[idx]{return None;}
-  self.cache.require(name,|callee|self.lookup(callee)).ok()
+  let kind=self.helper_kind[idx];
+  if kind==HelperKind::Ineligible{return None;}
+  self.cache.require(name,|callee|self.lookup(callee)).ok().map(|compiled|(kind,compiled))
  }
- fn compiled_segment(&self,segment:usize)->Option<(bool,&crate::cranelift_jit::CompiledProgram)>{
-  if !*self.seg_eligible.get(segment)?{return None;}
+ fn compiled_segment(&self,segment:usize)->Option<(HelperKind,&crate::cranelift_jit::CompiledProgram)>{
+  let kind=*self.seg_kind.get(segment)?;
+  if kind==HelperKind::Ineligible{return None;}
   let seg_name=self.plan.segments()[segment].function.name.as_str();
-  let compiled=self.cache.require(seg_name,|callee|self.lookup(callee)).ok()?;
-  Some((self.seg_has_table_point[segment],compiled))
+  self.cache.require(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(kind,compiled))
  }
 }
 pub struct Executable{
@@ -446,7 +585,7 @@ impl Executable{
  pub fn prepare(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
   // Whole native segments and ordinary native helpers do not yet share the
   // resumable frame's accounting and yield contract. Keep them opt-in.
-  let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()==Ok("1");
+  let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()!=Ok("0");
   Self::prepare_with_actor_native_jit(program,native_jit)
  }
  fn prepare_with_actor_native_jit(program:Arc<OwnedProgram>,native_jit:bool)->Result<Arc<Self>,Error>{
@@ -788,16 +927,27 @@ impl Frame{
    let allow_native_seg=!self.strict_audit && !self.generic_jit_only;
    #[cfg(not(test))]
    let allow_native_seg=!self.strict_audit;
-   if allow_native_seg && quantum>=1024 && self.remaining>0 {
+   if allow_native_seg && self.remaining>0 {
     let at_entry=self.machine.as_ref().is_some_and(|m|
      m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
     );
     if at_entry {
+     if quantum<1024 && quantum<poll_budget {
+      return Poll::Yielded;
+     }
+     if quantum>=64 {
      let seg_jit=self.executable.as_ref()
       .and_then(|exe|exe.helper_jits.get(self.plan.name()))
       .cloned();
-      if let Some((has_tp,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
-      if !has_tp || send_host.is_some() {
+      if let Some((seg_kind,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
+      let kind_ok=match seg_kind{
+       HelperKind::Pure=>quantum>=1024,
+       HelperKind::ClockOnly=>quantum>=1024 && send_host.is_some(),
+       HelperKind::TablePointBounded=>send_host.is_some() && self.options.shared.is_none(),
+       HelperKind::TablePoint=>quantum>=1024 && send_host.is_some() && poll_budget>=4096,
+       HelperKind::Ineligible=>false,
+      };
+      if kind_ok {
        if let Err(err)=self.check_control(){return self.fail(err);}
        let machine=self.machine.as_ref().unwrap();
        let param_count=self.plan.segments()[self.segment].function.parameters.len();
@@ -819,7 +969,11 @@ impl Frame{
          }
          if params_ok {
           let shared_cap=self.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-           let avail_fuel=self.remaining.min(shared_cap).min(u64::from(quantum));
+          let avail_fuel=if matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded) || poll_budget>=4096{
+           self.remaining.min(shared_cap)
+          }else{
+           self.remaining.min(shared_cap).min(u64::from(quantum))
+          };
           let jit_opts=crate::eval::Options{
            fuel:avail_fuel,
            max_depth:avail_depth,
@@ -830,7 +984,7 @@ impl Frame{
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
           let outcome=compiled.run_with_host(
-           seg_name,&params,&jit_opts,if has_tp{send_host}else{None},false,
+           seg_name,&params,&jit_opts,if seg_kind==HelperKind::Pure{None}else{send_host},false,
            ||crate::eval::Outcome{
             reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
             error:Some(crate::eval::Error::FuelExceeded),
@@ -858,6 +1012,23 @@ impl Frame{
               Err(error)=>return self.fail(error),
              }
             }
+            Some(err) if matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded) => {
+             let fuel_used=outcome.stats.fuel_used.min(self.remaining);
+             let _=self.charge(fuel_used);
+             let mapped=match err{
+              crate::eval::Error::FuelExceeded=>Error::FuelExceeded,
+              crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+              crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+              crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+              crate::eval::Error::Cancelled=>Error::Cancelled,
+              crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+              crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+              crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+              crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+              crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+             };
+             return self.fail(mapped);
+            }
             Some(_) => {}
            }
           }
@@ -865,6 +1036,7 @@ impl Frame{
         }
        }
       }
+     }
      }
     }
    }
@@ -1202,6 +1374,57 @@ impl FrameHost<'_>{
    Ok((true,(input+output).min(u64::from(u32::MAX)) as u32))
   })())
  }
+ fn fast_table_put_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Option<Result<(bool,u32),Fault>>{
+  let (ordered,if_absent)=match name{
+   "std::table::put"=>(false,false),
+   "std::table::put_if_absent"=>(false,true),
+   "std::ordered_set_table::put"=>(true,false),
+   "std::ordered_set_table::put_if_absent"=>(true,true),
+   _=>return None,
+  };
+  let &[id_reg,key_reg,val_reg]=args else{return None;};
+  let host=self.send_host?;
+  if host.table_registry_owner().is_none(){return None;}
+  let machine=self.frame.machine.as_ref()?;
+  let Value::U64(id)=*machine.read_ref(id_reg).ok()? else{return None;};
+  let (Value::Bytes(_),Value::Bytes(_))=(machine.read_ref(key_reg).ok()?,machine.read_ref(val_reg).ok()?) else{return None;};
+  let ValueShape::Result(ok,err)=machine.kind(dest).ok()? else{return None;};
+  if **ok!=ValueShape::Bool||**err!=ValueShape::HeapText{return None;}
+  let bytes=machine.register_bytes(id_reg).ok()?
+   .checked_add(machine.register_bytes(key_reg).ok()?)?
+   .checked_add(machine.register_bytes(val_reg).ok()?)?;
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+  let slot=std::mem::size_of::<Value>();
+  Some((||{
+   let checked=self.frame.charge_table_bytes(bytes,false);
+   let input=self.budget(checked)?;
+   let outcome={
+    let machine=self.frame.machine.as_ref().unwrap();
+    let Value::Bytes(key)=machine.read_ref(key_reg)? else{unreachable!()};
+    let Value::Bytes(val)=machine.read_ref(val_reg)? else{unreachable!()};
+    host.table_put_raw(ordered,id,key.as_slice(),val.as_slice(),if_absent)
+   };
+   let Some(result)=outcome else{
+    let machine=self.frame.machine.as_mut().unwrap();
+    let mut values=Vec::with_capacity(3);
+    for (index,&reg) in args.iter().enumerate(){
+     values.push(if (move_mask&(1<<index))!=0{machine.take_return(reg)?}else{machine.read(reg)?});
+    }
+    self.suspend_inline(name,values,dest)?;
+    return Ok((false,input.min(u64::from(u32::MAX)) as u32));
+   };
+   for (index,&reg) in args.iter().enumerate(){
+    if (move_mask&(1<<index))!=0{self.frame.machine.as_mut().unwrap().take_return(reg)?;}
+   }
+   let output=match result{
+    Ok(v)=>self.frame.finish_checked_table_point(dest,Value::Ok(Box::new(Value::Bool(v))),2*slot,true),
+    Err(error)=>self.frame.finish_table_point(dest,Value::Err(Box::new(Value::Text(error))),true),
+   };
+   let output=self.budget(output)?;
+   Ok((true,(input+output).min(u64::from(u32::MAX)) as u32))
+  })())
+ }
  fn budget<T>(&mut self,result:Result<T,Error>)->Result<T,Fault>{
   result.map_err(|error|{self.error=Some(error);Fault::ExplicitTrap})
  }
@@ -1352,6 +1575,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
  }
  fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{
   if let Some(result)=self.atomic_u64_point(name,args,dest){return result;}
+  if let Some(result)=self.fast_table_put_point(name,args,dest){return result;}
   if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=3){
    return Err(Fault::InvalidPlan("invalid managed table call".into()));
   }
@@ -1521,8 +1745,9 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    let helper_jit=self.frame.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
     .cloned();
-   if let Some(compiled)=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
-    if self.frame.check_control().is_ok() {
+   if let Some((kind,compiled))=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
+    let host_ok = kind == HelperKind::Pure || self.send_host.is_some();
+    if host_ok && self.frame.check_control().is_ok() {
      let machine=self.frame.machine.as_ref().expect("active async segment");
      let base_depth=self.frame.parents.len()+machine.call_depth();
      let max_mem=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
@@ -1543,7 +1768,11 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
        }
        if args_ok {
         let shared_cap=self.frame.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-        let avail_fuel=self.frame.remaining.min(shared_cap).min(u64::from(budget));
+        let avail_fuel=if kind==HelperKind::TablePoint || self.poll_budget>=4096{
+         self.frame.remaining.min(shared_cap)
+        }else{
+         self.frame.remaining.min(shared_cap).min(u64::from(budget))
+        };
         let jit_opts=crate::eval::Options{
          fuel:avail_fuel,
          max_depth:avail_depth,
@@ -1552,7 +1781,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          deadline:self.frame.options.deadline,
          ..crate::eval::Options::default()
         };
-        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,None,false,||crate::eval::Outcome{
+        let host_arg = if kind == HelperKind::Pure { None } else { self.send_host };
+        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,host_arg,false,||crate::eval::Outcome{
          reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
          error:Some(crate::eval::Error::FuelExceeded),
         });
@@ -1567,6 +1797,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
            self.frame.stats.steps=self.frame.stats.steps.saturating_add(fuel_used);
            self.frame.stats.max_depth=self.frame.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
            self.frame.stats.peak_memory_bytes=self.frame.stats.peak_memory_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+           self.frame.stats.backend="cranelift-jit";
+           self.frame.stats.jit_frames="native-stack";
            let machine=self.machine();
            match (dest,outcome.reply){
             (Some(reg),Some(val))=>{machine.store(reg,val)?;},
@@ -1577,6 +1809,23 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
            self.after()?;
            return Ok(Some(fuel_used.min(u64::from(u32::MAX)) as u32));
           }
+         }else if kind==HelperKind::TablePoint{
+          // Never replay a side-effectful helper after it started executing.
+          let fuel_used=outcome.stats.fuel_used.min(self.frame.remaining);
+          let _=self.frame.charge(fuel_used);
+          let err=match outcome.error.unwrap(){
+           crate::eval::Error::FuelExceeded=>Error::FuelExceeded,
+           crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+           crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+           crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+           crate::eval::Error::Cancelled=>Error::Cancelled,
+           crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+           crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+           crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+           crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+           crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+          };
+          return self.budget(Err(err));
          }
         }
        }

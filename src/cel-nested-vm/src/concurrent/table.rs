@@ -59,15 +59,16 @@ pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTa
         ),
         _ => return Err("invalid table constructor or non-positive capacity".into()),
     };
+    let shards = (rows / 256).clamp(1, 32);
     Ok(match module {
-        "table" => ManagedTable::Set(SnapshotTable::new(32.min(rows), rows, bytes)),
+        "table" => ManagedTable::Set(SnapshotTable::new(shards, rows, bytes)),
         "ordered_set_table" => ManagedTable::OrderedSet(OrderedSetTable::new(rows, bytes)),
-        "bag_table" => ManagedTable::Bag(BagTable::new_bag(32.min(rows), rows, bytes)),
+        "bag_table" => ManagedTable::Bag(BagTable::new_bag(shards, rows, bytes)),
         "duplicate_bag_table" => {
-            ManagedTable::DuplicateBag(BagTable::new_duplicate_bag(32.min(rows), rows, bytes))
+            ManagedTable::DuplicateBag(BagTable::new_duplicate_bag(shards, rows, bytes))
         }
         "zset_table" => ManagedTable::ZSet(ZSetTable::new(rows, bytes)),
-        "cache_table" => ManagedTable::Cache(CacheTable::new(32.min(rows), rows, bytes)),
+        "cache_table" => ManagedTable::Cache(CacheTable::new(shards, rows, bytes)),
         _ => return Err("unknown table module".into()),
     })
 }

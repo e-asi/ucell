@@ -17,9 +17,26 @@ pub(crate) struct Dictionary {
 impl Default for Dictionary {
     fn default() -> Self {
         Self {
-            entries: HashMap::with_hasher(FastBuildHasher::new()),
+            entries: HashMap::with_capacity_and_hasher(16, FastBuildHasher::new()),
             bytes: 0,
         }
+    }
+}
+
+impl Dictionary {
+    #[inline]
+    pub(crate) fn get_ref(&self, key: &[u8]) -> Option<&SmallBytes> {
+        self.entries.get(key)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, SmallBytes, SmallBytes> {
+        self.entries.iter()
     }
 }
 
@@ -111,21 +128,21 @@ impl Dictionary {
 pub(crate) fn get_raw(
     dictionary: &Option<Box<Dictionary>>,
     key: &[u8],
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<SmallBytes>, String> {
     if key.len() > MAX_KEY {
         return Err(format!("expected Binary up to {MAX_KEY} bytes"));
     }
     Ok(dictionary
         .as_deref()
         .and_then(|d| d.entries.get(key))
-        .map(|b| b.as_slice().to_vec()))
+        .cloned())
 }
 
 pub(crate) fn put_raw(
     dictionary: &mut Option<Box<Dictionary>>,
     key: &[u8],
     value: &[u8],
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<SmallBytes>, String> {
     if key.len() > MAX_KEY {
         return Err(format!("expected Binary up to {MAX_KEY} bytes"));
     }
@@ -134,6 +151,35 @@ pub(crate) fn put_raw(
     }
     let dict = dictionary.get_or_insert_with(|| Box::new(Dictionary::default()));
     let len = value.len();
+    if key.len() <= INLINE_CAP {
+        use std::collections::hash_map::Entry;
+        let cur_len = dict.entries.len();
+        match dict.entries.entry(SmallBytes::from_slice(key)) {
+            Entry::Occupied(mut occ) => {
+                let slot = occ.get_mut();
+                let without_old = dict.bytes - slot.len();
+                if without_old + len > MAX_BYTES {
+                    return Err("process dictionary byte limit reached".into());
+                }
+                let bytes = SmallBytes::from_slice(value);
+                let old = std::mem::replace(slot, bytes);
+                dict.bytes = without_old + len;
+                return Ok(Some(old));
+            }
+            Entry::Vacant(vac) => {
+                if cur_len >= MAX_ENTRIES {
+                    return Err("process dictionary entry limit reached".into());
+                }
+                let without_old = dict.bytes + key.len();
+                if without_old + len > MAX_BYTES {
+                    return Err("process dictionary byte limit reached".into());
+                }
+                vac.insert(SmallBytes::from_slice(value));
+                dict.bytes = without_old + len;
+                return Ok(None);
+            }
+        }
+    }
     if let Some(slot) = dict.entries.get_mut(key) {
         let without_old = dict.bytes - slot.len();
         if without_old + len > MAX_BYTES {
@@ -142,7 +188,7 @@ pub(crate) fn put_raw(
         let bytes = SmallBytes::from_slice(value);
         let old = std::mem::replace(slot, bytes);
         dict.bytes = without_old + len;
-        return Ok(Some(old.as_slice().to_vec()));
+        return Ok(Some(old));
     }
     if dict.entries.len() >= MAX_ENTRIES {
         return Err("process dictionary entry limit reached".into());
@@ -160,18 +206,98 @@ pub(crate) fn put_raw(
 pub(crate) fn erase_raw(
     dictionary: &mut Option<Box<Dictionary>>,
     key: &[u8],
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<SmallBytes>, String> {
     if key.len() > MAX_KEY {
         return Err(format!("expected Binary up to {MAX_KEY} bytes"));
     }
     let old = dictionary
         .as_deref_mut()
-        .and_then(|d| d.erase(key))
-        .map(|b| b.as_slice().to_vec());
-    if dictionary.as_deref().is_some_and(|d| d.entries.is_empty()) {
-        *dictionary = None;
-    }
+        .and_then(|d| d.erase(key));
     Ok(old)
+}
+
+pub(crate) fn put_raw_discard(
+    dictionary: &mut Option<Box<Dictionary>>,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), String> {
+    if key.len() > MAX_KEY {
+        return Err(format!("expected Binary up to {MAX_KEY} bytes"));
+    }
+    if value.len() > MAX_VALUE {
+        return Err(format!("expected Binary up to {MAX_VALUE} bytes"));
+    }
+    let dict = dictionary.get_or_insert_with(|| Box::new(Dictionary::default()));
+    let len = value.len();
+    if key.len() <= INLINE_CAP {
+        use std::collections::hash_map::Entry;
+        let cur_len = dict.entries.len();
+        match dict.entries.entry(SmallBytes::from_slice(key)) {
+            Entry::Occupied(mut occ) => {
+                let slot = occ.get_mut();
+                let without_old = dict.bytes - slot.len();
+                if without_old + len > MAX_BYTES {
+                    return Err("process dictionary byte limit reached".into());
+                }
+                *slot = SmallBytes::from_slice(value);
+                dict.bytes = without_old + len;
+                return Ok(());
+            }
+            Entry::Vacant(vac) => {
+                if cur_len >= MAX_ENTRIES {
+                    return Err("process dictionary entry limit reached".into());
+                }
+                let without_old = dict.bytes + key.len();
+                if without_old + len > MAX_BYTES {
+                    return Err("process dictionary byte limit reached".into());
+                }
+                vac.insert(SmallBytes::from_slice(value));
+                dict.bytes = without_old + len;
+                return Ok(());
+            }
+        }
+    }
+    if let Some(slot) = dict.entries.get_mut(key) {
+        let without_old = dict.bytes - slot.len();
+        if without_old + len > MAX_BYTES {
+            return Err("process dictionary byte limit reached".into());
+        }
+        *slot = SmallBytes::from_slice(value);
+        dict.bytes = without_old + len;
+        return Ok(());
+    }
+    if dict.entries.len() >= MAX_ENTRIES {
+        return Err("process dictionary entry limit reached".into());
+    }
+    let without_old = dict.bytes + key.len();
+    if without_old + len > MAX_BYTES {
+        return Err("process dictionary byte limit reached".into());
+    }
+    dict.entries
+        .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(value));
+    dict.bytes = without_old + len;
+    Ok(())
+}
+
+pub(crate) fn erase_raw_discard(
+    dictionary: &mut Option<Box<Dictionary>>,
+    key: &[u8],
+) -> Result<(), String> {
+    if key.len() > MAX_KEY {
+        return Err(format!("expected Binary up to {MAX_KEY} bytes"));
+    }
+    if let Some(d) = dictionary.as_deref_mut() {
+        let _ = d.erase(key);
+    }
+    Ok(())
+}
+
+pub(crate) fn entries_raw(
+    dictionary: &Option<Box<Dictionary>>,
+) -> Vec<(SmallBytes, SmallBytes)> {
+    dictionary.as_deref().map_or_else(Vec::new, |d| {
+        d.entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    })
 }
 
 pub(crate) fn size_raw(dictionary: &Option<Box<Dictionary>>) -> u64 {

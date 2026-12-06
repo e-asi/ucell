@@ -40,6 +40,9 @@ pub const LINKED_LIST: &str = "__cel_type_3_std_4_list_4_List";
 pub const LINKED_BUILD: &str = "__cel_mod_3_std_4_list__build_literal_link";
 pub const LINKED_SKIP: &str = "__cel_mod_3_std_4_list__skip_pattern_prefix";
 pub const LINKED_SCAN: &str = "__cel_mod_3_std_4_list__scan_pattern_prefix";
+pub const LINKED_IS_CONS: &str = "__cel_mod_3_std_4_list__pattern_is_cons";
+pub const LINKED_HEAD: &str = "__cel_mod_3_std_4_list__pattern_head";
+pub const LINKED_TAIL: &str = "__cel_mod_3_std_4_list__pattern_tail";
 const MAX_PREFIX_ELEMENTS: usize = 32;
 const MAX_PATTERN_DEPTH: usize = 32;
 // The final bit also represents lengths above the maximum fixed prefix.

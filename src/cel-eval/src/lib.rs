@@ -71,8 +71,8 @@ use celc_parser::{Item,Program};
 use celc_mir::sum_layout::ValueShape;
 pub use cel_nested_vm::eval::{Options,Outcome};
 
-pub const MAX_SOURCE_BYTES:usize=64*1024;
-const MAX_SOURCE_TOKENS:usize=4096;
+pub const MAX_SOURCE_BYTES:usize=1024*1024*1024;
+const MAX_SOURCE_TOKENS:usize=celc_lexer::MAX_SOURCE_TOKENS;
 const MAX_SOURCE_NESTING:usize=64;
 const SNIPPET_ENTRY:&str=celc_project::EVAL_SNIPPET_ENTRY;
 const SNIPPET_PREFIX:&str="fn __cel_eval_entry(){\n";
@@ -130,7 +130,7 @@ pub struct Runtime{
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
  pub native:Option<cel_nested_vm::native_segments::Config>,
 }
-impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,shared_actor_budget:false,async_snippet:false,actor:None,io:None,check_only:false,max_actors:64,mailbox_capacity:64,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,shared_actor_budget:false,async_snippet:false,actor:None,io:None,check_only:false,max_actors:262_144,mailbox_capacity:0,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}

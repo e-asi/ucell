@@ -50,7 +50,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
             [--node NAME [--connect PEER | --accept PEER]]
 Options: --memory-bytes N --output-bytes N --max-depth N
   --max-atoms N              process-wide Atom name limit (default 1048576)
-  --max-actors N --mailbox-capacity N   local Actor group limits (64/64)
+  --max-actors N --mailbox-capacity N   local Actor group limits (262144/unbounded)
   -pa DIR / -pz DIR        prepend / append a module search directory (repeatable)
   --observer IP:PORT       serve the live VM Observer over HTTP and WebSocket
   --service                trusted long-running run/run-project entry

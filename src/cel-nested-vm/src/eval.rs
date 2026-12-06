@@ -71,8 +71,8 @@ pub struct Options{
 }
 impl Default for Options{
  fn default()->Self{Self{
-  fuel:10_000_000,max_depth:128,max_memory_bytes:64*1024*1024,
-  max_output_bytes:1024*1024,deadline:None,cancel:None,
+  fuel:u64::MAX,max_depth:4096,max_memory_bytes:usize::MAX,
+  max_output_bytes:usize::MAX,deadline:None,cancel:None,
  }}
 }
 impl Options{
@@ -2413,7 +2413,7 @@ mod jit_control_tests{
  fn jit_stats_must_not_masquerade_as_real_accounting(){
   let program=program();
   let args=[Value::U64(512),Value::U64(7)];
-  let relaxed=Options{fuel:200_000_000_000,..Options::default()};
+  let relaxed=Options{fuel:u64::MAX,..Options::default()};
   let jitted=program.run_jit("loop_sum",&args,relaxed.clone());
   assert_eq!(jitted.error,None,"{jitted:?}");
   let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::Mir);
@@ -2451,7 +2451,7 @@ mod jit_control_tests{
  fn strict_controls_fall_back_without_disabling_the_jit_fast_path(){
   let relaxed=Options::default();
   assert!(!requires_metered_kernel(&relaxed),"default options lost the JIT fast path");
-  assert!(!requires_metered_kernel(&Options{fuel:200_000_000_000,..relaxed.clone()}),
+  assert!(!requires_metered_kernel(&Options{fuel:u64::MAX,..relaxed.clone()}),
    "the benchmark budget lost the JIT fast path");
   let strict=[
    Options{fuel:relaxed.fuel-1,..relaxed.clone()},

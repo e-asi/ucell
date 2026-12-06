@@ -28,6 +28,11 @@ pub(super) fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option
 }
 
 fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+    if ctx.max_memory_bytes == usize::MAX {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(extra_bytes);
+        return true;
+    }
+    ctx.sync_pure_heap_bytes();
     let next = ctx.heap_bytes.saturating_add(extra_bytes);
     if next > ctx.max_memory_bytes {
         ctx.fault = FAULT_MEMORY;

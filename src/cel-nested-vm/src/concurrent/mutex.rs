@@ -151,7 +151,7 @@ impl State {
 }
 
 #[derive(Default)]
-pub(super) struct ActorMutex(Mutex<State>);
+pub(crate) struct ActorMutex(Mutex<State>);
 
 impl ActorMutex {
     pub(super) fn try_lock(&self, scope: &Scope, owner: u64) -> Result<bool, String> {

@@ -306,6 +306,10 @@ pub(super) fn poll(f: &mut Frame, budget: u32, host: Option<&dyn DirectSendHost>
         }
         r.index += 1;
         q -= 1;
+        if bound.as_ref().is_some_and(|route| route.congested()) {
+            q = 0;
+            break;
+        }
     }
     if let Some(route) = &mut bound {
         if let Err(error) = route.finish() {

@@ -83,7 +83,7 @@ const MAX_FRAME_REGISTERS:usize=2_048;
 const MAX_FRAME_LOGICAL_BYTES:usize=128*1024;
 /// Logical live register values only; operation scratch and allocator/RSS
 /// are separate. Large individual operations still obey their own quotas.
-pub(crate) const MAX_MANAGED_FRAME_BYTES:usize=64*1024*1024;
+pub(crate) const MAX_MANAGED_FRAME_BYTES:usize=usize::MAX;
 /// Enforce a per-suspension register/layout budget BEFORE allocating
 /// the frame. High Actor concurrency must not turn a valid 16K-register
 /// compiler function into hundreds of megabytes of parked register

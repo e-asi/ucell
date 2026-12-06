@@ -4,7 +4,7 @@ use std::ops::Range;
 pub const MAX_ATOM_BYTES: usize = 255;
 /// Reject oversized inputs before allocating their token buffers.
 pub const MAX_SOURCE_BYTES:usize=128*1024*1024;
-pub const MAX_SOURCE_TOKENS:usize=8_000_000;
+pub const MAX_SOURCE_TOKENS:usize=64_000_000;
 const MAX_LEX_ERRORS:usize=64;
 
 #[derive(Clone,Debug,PartialEq,Eq)]

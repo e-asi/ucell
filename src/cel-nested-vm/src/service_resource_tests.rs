@@ -134,6 +134,7 @@ fn reference_http_recovers_workers(native:bool){
   let mut reply=String::new();socket.read_to_string(&mut reply).unwrap();assert!(reply.starts_with("HTTP/1.1 200"),"{reply}");reply
  }
  assert!(request(&address,"PUT","/record",r#"{"value":"survives-worker-exit"}"#).contains("survives-worker-exit"));
+ wait(&service,||service.io_stats().unwrap().sockets==1);
  let mut partial=std::net::TcpStream::connect(&address).unwrap();partial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();partial.write_all(b"POST /echo HTTP/1.1\r\nHost: recovery\r\nContent-Length: 100\r\n\r\nx").unwrap();
  wait(&service,||service.io_stats().unwrap().sockets==2);
  let old={let state=lock(&service.owner.state);state.actors.values().filter(|actor|actor.actor_type==kind&&actor.is_ready()).map(|actor|actor.id()).collect::<Vec<_>>()};assert_eq!(old.len(),2);
@@ -546,7 +547,7 @@ fn fused_send_final_wake_drains_after_the_receiver_goes_idle() {
  let service=Service::attach_local(&vm,Config::default(),Arc::clone(&catalog),0,None).unwrap();
  let plan=catalog.plans()["Accum"].clone();
  let target=service.spawn(plan.clone(),image,0).unwrap();
- let mut route=BoundSend{target:Arc::clone(&target),ticket:target.env.gate.try_fast_ticket().unwrap(),handler:1,pending:0,value:0,first:true,chain:true};
+ let mut route=BoundSend{target:Arc::clone(&target),ticket:target.env.gate.try_fast_ticket().unwrap(),handler:1,pending:0,value:0,first:true,chain:true,congested:false};
  use crate::owned_async::ScalarSendRoute;
  let idle=||{
   let until=Instant::now()+Duration::from_secs(5);

@@ -89,11 +89,15 @@ pub(super) fn index_views(f: &Function, functions: &HashMap<&str, &Function>) ->
                         | Op::Binary { .. }
                         | Op::Unary { .. }
                         | Op::Field { .. }
-                        | Op::Test { .. } => {}
+                        | Op::Test { .. }
+                        | Op::Extract { .. }
+                        | Op::Equal { .. } => {}
+                        Op::Clone { dest, .. } if f.kinds[dest.0].is_copy_value() => {}
                         Op::Call { name, .. }
-                            if functions
-                                .get(name.as_str())
-                                .is_some_and(|leaf| super::lower::inline_scalar_leaf(leaf)) => {}
+                            if name.contains("std_list__cons")
+                                || functions
+                                    .get(name.as_str())
+                                    .is_some_and(|leaf| super::lower::inline_scalar_leaf(leaf)) => {}
                         _ => continue 'index,
                     }
                 }

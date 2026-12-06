@@ -56,9 +56,11 @@ pub(super) fn preflight(ctx: &mut JitContext, op: Option<ValueBuiltin>, bytes: u
     ctx.slice_fuel = ctx
         .slice_fuel
         .saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
-    let status = jit_safepoint(ctx);
-    if status != 0 {
-        return Err(status);
+    if ctx.slice_fuel <= 0 {
+        let status = jit_safepoint(ctx);
+        if status != 0 {
+            return Err(status);
+        }
     }
     let expanded = if op == Some(ValueBuiltin::TermDecodeTokens) {
         celc_mir::codecs::expanded_token_scratch(bytes)
@@ -85,10 +87,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     let signature = &signatures[id as usize];
     let input_shape = &signature.parameters[0];
     let sizes = match input_shape {
-        ValueShape::Binary => ctx
-            .binaries
-            .get(handle as usize)
-            .map(|b| (b.len(), b.len())),
+        ValueShape::Binary => super::binary::binary_slice(ctx, handle as usize).map(|b| (b.len(), b.len())),
         ValueShape::Text | ValueShape::HeapText => {
             text::resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
         }
@@ -104,7 +103,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     let result_shape = signature.result.as_ref().expect("codec result");
     let value = match input_shape {
         ValueShape::Binary => {
-            celc_mir::codecs::execute_binary_codec(op, &ctx.binaries[handle as usize])
+            celc_mir::codecs::execute_binary_codec(op, super::binary::binary_slice(ctx, handle as usize).unwrap())
         }
         _ => celc_mir::codecs::execute_text_codec(op, text::resolve_str(ctx, handle).unwrap()),
     }
@@ -168,7 +167,7 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
     };
     match shape {
         ValueShape::Binary => {
-            let buffer = ctx.binaries.get(slot as usize)?;
+            let buffer = super::binary::binary_slice(ctx, slot as usize)?;
             add(buffer.len(), buffer.len() as u64);
         }
         ValueShape::Text | ValueShape::HeapText => {
@@ -176,8 +175,7 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             add(buffer.capacity(), buffer.len() as u64);
         }
         ValueShape::Struct { .. } if super::is_heap_carrier(shape) => {
-            let value = ctx.host_cells.get(slot as usize)?;
-            let size = crate::eval::logical_value_bytes(value).ok()?;
+            let size = super::host_heap::cell_bytes(ctx, slot)?;
             add(size, size as u64);
         }
         ValueShape::Struct { fields, .. } => {
@@ -196,18 +194,21 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             }
         }
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
-            let vector = ctx.vecs.get(slot as usize)?;
+            let idx = slot as usize;
+            let vector = ctx.vecs.get(idx)?;
+            let vlen = ctx.vec_headers.get(idx).map_or(vector.len(), |h| h.len as usize);
             add(
                 vector
                     .capacity
-                    .saturating_sub(vector.len())
+                    .saturating_sub(vlen)
                     .saturating_mul(size_of::<Value>()),
                 0,
             );
             if crate::eval::fixed_scalar(elem) {
-                add(vector.len().saturating_mul(size_of::<Value>()), vector.len() as u64);
+                add(vlen.saturating_mul(size_of::<Value>()), vlen as u64);
             } else {
-                for child in vector.data.chunks_exact(vector.elem_slots) {
+                let words = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), vlen * vector.elem_slots) };
+                for child in words.chunks_exact(vector.elem_slots) {
                     let (size, cost) = measure(ctx, elem, child)?;
                     add(size, cost);
                 }
@@ -287,27 +288,37 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     // CowBinary view directly and charge only the bytes actually read (<= 8 bytes)
     // instead of billing 44x the entire parent buffer and materializing a Vec<u8>.
     match *op {
+        ValueBuiltin::BinaryPackU64 | ValueBuiltin::BinaryPackI64 => {
+            let word = ctx.arg_slots[0];
+            let bytes = if ctx.arg_slots[1] != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+            let Some(handle) = super::binary::push_slice(ctx, &bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = handle;
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
         ValueBuiltin::BinaryUnpackU64 => {
-            if let Err(status) = preflight(ctx, Some(*op), 8, 8) { return status; }
-            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else { return FAULT_INVALID_VALUE as u8; };
-            let Ok(word) = <[u8; 8]>::try_from(bin.as_slice()) else {
+            let Some(bin) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else { return FAULT_INVALID_VALUE as u8; };
+            let Ok(word) = <[u8; 8]>::try_from(bin) else {
                 ctx.codec_error = Some("unpack_u64 requires exactly eight bytes".into());
                 return FAULT_CODEC as u8;
             };
             ctx.ret_slots[0] = if ctx.arg_slots[1] != 0 { u64::from_le_bytes(word) } else { u64::from_be_bytes(word) };
-            return jit_safepoint(ctx);
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::BinaryReadI64 => {
             if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
                 return status;
             }
-            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+            let Some(bin) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             let offset = ctx.arg_slots[1];
             let bits = ctx.arg_slots[2];
             let little = ctx.arg_slots[3] != 0;
-            let rest = usize::try_from(offset).ok().and_then(|off| bin.as_slice().get(off..));
+            let rest = usize::try_from(offset).ok().and_then(|off| bin.get(off..));
             let val = match bits {
                 8 => rest.and_then(|s| s.first()).map(|&x| (x as i8) as i64),
                 16 => rest.and_then(|s| s.get(..2)).map(|s| {
@@ -335,13 +346,13 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
                 return status;
             }
-            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+            let Some(bin) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             let offset = ctx.arg_slots[1];
             let bits = ctx.arg_slots[2];
             let little = ctx.arg_slots[3] != 0;
-            let rest = usize::try_from(offset).ok().and_then(|off| bin.as_slice().get(off..));
+            let rest = usize::try_from(offset).ok().and_then(|off| bin.get(off..));
             let val = match bits {
                 32 => rest.and_then(|s| s.get(..4)).map(|s| {
                     let arr = [s[0], s[1], s[2], s[3]];
@@ -364,13 +375,13 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
                 return status;
             }
-            let Some(bin) = ctx.binaries.get(ctx.arg_slots[0] as usize) else {
+            let Some(bin) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             let offset = ctx.arg_slots[1];
             let decoded = usize::try_from(offset)
                 .ok()
-                .and_then(|off| bin.as_slice().get(off..))
+                .and_then(|off| bin.get(off..))
                 .and_then(|rest| {
                     let first = *rest.first()?;
                     let width = if first < 0x80 {
@@ -444,8 +455,8 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
 
     if *op == ValueBuiltin::BinaryConcat {
-        let left = &ctx.binaries[ctx.arg_slots[0] as usize];
-        let right = &ctx.binaries[ctx.arg_slots[1] as usize];
+        let left = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize).unwrap();
+        let right = super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize).unwrap();
         return match celc_mir::codecs::concat_binary(left, right) {
             Ok(bytes) => {
                 if !super::map::check_mem(ctx, bytes.capacity()) {
@@ -466,7 +477,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
 
     let computed = if matches!(op, ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith) {
-        celc_mir::codecs::binary_match(*op, &ctx.binaries[ctx.arg_slots[0] as usize], &ctx.binaries[ctx.arg_slots[1] as usize])
+        celc_mir::codecs::binary_match(*op, super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize).unwrap(), super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize).unwrap())
     } else {
         let mut values = Vec::with_capacity(signature.parameters.len());
         for (shape, slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {
