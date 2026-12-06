@@ -214,9 +214,9 @@ impl crate::cranelift_jit::ResumableCalleeHost for Program {
   callee: &str,
   args: &[Value],
   options: Options,
-  caller_frame: Option<crate::owned_async::FrameLocation>,
+  caller_frames: Vec<crate::owned_async::FrameLocation>,
  ) -> Outcome {
-  self.run_resumable_with_prefix(callee, args, options, caller_frame)
+  self.run_resumable_with_prefix(callee, args, options, caller_frames)
  }
 }
 

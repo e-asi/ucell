@@ -2414,6 +2414,7 @@ pub(super) fn compile_function(
     internal_ids: &HashMap<String, FuncId>,
     functions: &HashMap<&str, &Function>,
     bridged_callees: &std::collections::HashSet<&str>,
+    reaches_bridge: &std::collections::HashSet<&str>,
     helper_ids: &RuntimeHelperIds,
     const_texts: &mut Vec<String>,
     dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
@@ -4096,10 +4097,22 @@ pub(super) fn compile_function(
                             helpers.value_codec.call(&mut builder, &[ctx_ptr, op])
                         }
                         None => {
+                            let track_frame = reaches_bridge.contains(name.as_str());
+                            if track_frame {
+                                let push_id = super::host_call::intern_native_frame_push(host_calls, func, b_idx, op_idx)?;
+                                let id_val = builder.ins().iconst(types::I32, i64::from(push_id));
+                                helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                            }
                             if scalar_trees.contains(name.as_str()) {
                                 start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                             }
-                            call_function(&mut builder, fuel, ctx_ptr, next_rem, callee_refs[name], args, &regs)
+                            let inst = call_function(&mut builder, fuel, ctx_ptr, next_rem, callee_refs[name], args, &regs);
+                            if track_frame {
+                                let pop_id = super::host_call::intern_native_frame_pop(host_calls)?;
+                                let id_val = builder.ins().iconst(types::I32, i64::from(pop_id));
+                                helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                            }
+                            inst
                         }
                     };
                     let res: Vec<ClifVal> = builder.inst_results(call).to_vec();
@@ -4141,10 +4154,21 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let callee = callee_refs[name];
+                    let track_frame = reaches_bridge.contains(name.as_str());
+                    if track_frame {
+                        let push_id = super::host_call::intern_native_frame_push(host_calls, func, b_idx, op_idx)?;
+                        let id_val = builder.ins().iconst(types::I32, i64::from(push_id));
+                        helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                    }
                     if scalar_trees.contains(name.as_str()) {
                         start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                     }
                     let call = call_function(&mut builder, fuel, ctx_ptr, next_rem, callee, args, &regs);
+                    if track_frame {
+                        let pop_id = super::host_call::intern_native_frame_pop(host_calls)?;
+                        let id_val = builder.ins().iconst(types::I32, i64::from(pop_id));
+                        helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                    }
                     let control = builder.inst_results(call)[0];
                     let st = call_fault(&mut builder, control);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);

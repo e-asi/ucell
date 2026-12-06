@@ -70,9 +70,9 @@ impl Program {
         entry: &str,
         parameters: &[Value],
         options: Options,
-        caller_frame: Option<crate::owned_async::FrameLocation>,
+        caller_frames: Vec<crate::owned_async::FrameLocation>,
     ) -> Outcome {
-        let prefix = caller_frame.into_iter().collect();
+        let prefix = caller_frames;
         self.run_resumable_inner(entry, parameters, options, true, prefix)
     }
 
@@ -158,10 +158,14 @@ impl Runner<'_> {
                 if let Some(kernel) = body.scalar.as_ref() {
                     host.runner.settle_fuel()?;
                     let parent_depth = host.runner.frames.len().saturating_sub(1);
-                    let ancestor = host
+                    let ancestor_frames = host
                         .runner
                         .live_bytes
                         .saturating_sub(host.runner.frames.last().unwrap().bytes);
+                    let scalar_ancestor = add(
+                        add(ancestor_frames, host.runner.retained_bytes)?,
+                        host.runner.output.len(),
+                    )?;
                     let scalar_options = crate::owned_async::Options {
                         fuel: host.runner.options.fuel,
                         deadline: host.runner.options.deadline,
@@ -184,7 +188,7 @@ impl Runner<'_> {
                             &mut frame.machine,
                             &mut frame.scalar_validated,
                             &scalar_options,
-                            ancestor,
+                            scalar_ancestor,
                             parent_depth,
                             &mut host.runner.remaining,
                             &mut scalar_stats,
@@ -217,7 +221,7 @@ impl Runner<'_> {
                             || scalar_stats.steps != 0
                     };
                     if progressed {
-                        sync_frame_after_scalar(host.runner, ancestor)?;
+                        sync_frame_after_scalar(host.runner, ancestor_frames)?;
                     }
                     if let Err(err) = run_result {
                         return Err(map_scalar_error(err));
@@ -537,7 +541,8 @@ fn sync_frame_after_scalar(runner: &mut Runner<'_>, ancestor: usize) -> Result<(
     }
     frame.bytes = bytes;
     runner.live_bytes = add(ancestor, bytes)?;
-    runner.stats.peak_memory_bytes = runner.stats.peak_memory_bytes.max(runner.live_bytes);
+    let total = add(add(runner.live_bytes, runner.retained_bytes)?, runner.output.len())?;
+    runner.stats.peak_memory_bytes = runner.stats.peak_memory_bytes.max(total);
     Ok(())
 }
 
@@ -1062,5 +1067,69 @@ mod tests {
         assert_eq!(out.error, Some(Error::Runtime(Fault::Arithmetic)));
         let oracle = program.run_resumable("resumable_fault", &[Value::U64(20)], Options::default());
         assert_eq!(out.error, oracle.error);
+    }
+
+    #[test]
+    fn mixed_jit_bridge_preserves_outer_native_stacktrace_frames() {
+        let source = r#"
+            fn cold_leaf(x: u64) -> String {
+                trace: String = std::debug::stacktrace();
+                if x == 0 -> begin
+                    return trace;
+                end end
+                return trace;
+            }
+            fn native_mid(x: u64) -> String {
+                return cold_leaf(x + 1);
+            }
+            fn main(x: u64) -> String {
+                return native_mid(x + 1);
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let out = program.run("main", &[Value::U64(1)], Options::default());
+        let oracle = program.run_resumable("main", &[Value::U64(1)], Options::default());
+        assert_eq!(out.error, None);
+        assert_eq!(oracle.error, None);
+        assert_eq!(out.stats.max_depth, 3);
+        let Some(Value::Text(trace)) = out.reply else { panic!("expected String trace") };
+        let Some(Value::Text(oracle_trace)) = oracle.reply else { panic!("expected oracle String trace") };
+        assert!(trace.contains("main"), "mixed JIT trace missing outer main: {trace}");
+        assert!(trace.contains("native_mid"), "mixed JIT trace missing native_mid: {trace}");
+        assert!(trace.contains("cold_leaf"), "mixed JIT trace missing cold_leaf: {trace}");
+        assert_eq!(trace, oracle_trace);
+    }
+
+    #[test]
+    fn sync_resumable_scalar_kernel_accounts_for_buffered_output_memory() {
+        let source = r#"
+            fn resumable_with_output(n: u64) -> u64 {
+                trace: String = std::debug::stacktrace();
+                i: u64 = 0;
+                while i < 64 {
+                    print("0123456789abcdef");
+                    i = i + 1;
+                }
+                v: Vec<u64> = vec_new();
+                j: u64 = 0;
+                while j < n {
+                    vec_push(v, j);
+                    j = j + 1;
+                }
+                return len(v) + len(trace) - len(trace);
+            }
+        "#;
+        let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
+        let baseline = program.run("resumable_with_output", &[Value::U64(128)], Options::default());
+        assert_eq!(baseline.error, None);
+        assert!(baseline.output.len() >= 1024);
+        assert!(baseline.stats.peak_memory_bytes >= baseline.output.len() + 1024);
+        // Tight memory limit below (live vector + frame + buffered output) must fail with MemoryExceeded.
+        let tight = Options {
+            max_memory_bytes: baseline.output.len() + 512,
+            ..Options::default()
+        };
+        let out = program.run("resumable_with_output", &[Value::U64(128)], tight);
+        assert_eq!(out.error, Some(Error::MemoryExceeded));
     }
 }

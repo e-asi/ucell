@@ -241,6 +241,8 @@ enum Target {
         callee: String,
         caller_frame: crate::owned_async::FrameLocation,
     },
+    NativeFramePush(crate::owned_async::FrameLocation),
+    NativeFramePop,
 }
 
 pub(super) struct Call {
@@ -327,6 +329,46 @@ pub(super) fn intern_resumable_bridge(
     Ok(index)
 }
 
+pub(super) fn intern_native_frame_push(
+    calls: &mut Calls,
+    function: &Function,
+    block_idx: usize,
+    op_idx: usize,
+) -> Result<u32, String> {
+    let loc = function.location(block_idx, op_idx);
+    let caller_frame = crate::owned_async::FrameLocation {
+        function: crate::service_events::clipped(&function.name, 512),
+        segment: 0,
+        waiting_for: None,
+        block: Some(block_idx),
+        operation: Some(op_idx + 1),
+        precision: "continuation",
+        file: function.file.clone(),
+        line: loc.map(|l| l.line),
+        column: loc.map(|l| l.column),
+    };
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::NativeFramePush(caller_frame),
+        arguments: Vec::new(),
+        result: None,
+    });
+    Ok(index)
+}
+
+pub(super) fn intern_native_frame_pop(calls: &mut Calls) -> Result<u32, String> {
+    if let Some(pos) = calls.iter().position(|c| matches!(c.target, Target::NativeFramePop)) {
+        return u32::try_from(pos).map_err(|_| "too many host calls".into());
+    }
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::NativeFramePop,
+        arguments: Vec::new(),
+        result: None,
+    });
+    Ok(index)
+}
+
 fn nif_argument<'a>(ctx: &'a JitContext, shape: &ValueShape, range: Range<usize>) -> Result<Argument<'a>, Fault> {
     let invalid = || Fault::InvalidPlan("invalid NIF argument".into());
     let word = *ctx.arg_slots.get(range).and_then(|slots|slots.first()).ok_or_else(invalid)?;
@@ -344,6 +386,17 @@ fn nif_argument<'a>(ctx: &'a JitContext, shape: &ValueShape, range: Range<usize>
 }
 
 fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
+    match &call.target {
+        Target::NativeFramePush(loc) => {
+            ctx.native_frames.push(loc.clone());
+            return Ok(());
+        }
+        Target::NativeFramePop => {
+            ctx.native_frames.pop();
+            return Ok(());
+        }
+        _ => {}
+    }
     super::vec::sync_all_vec_lens(ctx);
     let invalid = FAULT_INVALID_VALUE as u8;
     if !matches!(call.target, Target::ResumableBridge { .. }) {
@@ -466,7 +519,9 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 deadline: ctx.has_deadline.then_some(ctx.deadline),
             };
             ctx.used_resumable_bridge = true;
-            let outcome = host.call_resumable(callee, &args, callee_options, Some(caller_frame.clone()));
+            let mut caller_frames = ctx.native_frames.clone();
+            caller_frames.push(caller_frame.clone());
+            let outcome = host.call_resumable(callee, &args, callee_options, caller_frames);
             if !outcome.output.is_empty() {
                 let needed = ctx.output.len().saturating_add(outcome.output.len());
                 if needed > ctx.max_output_bytes {
@@ -491,6 +546,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             }
             outcome.reply
         }
+        Target::NativeFramePush(_) | Target::NativeFramePop => unreachable!(),
     };
     match (&call.result, result) {
         (None, None) => {},

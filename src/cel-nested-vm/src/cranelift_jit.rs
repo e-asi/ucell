@@ -93,7 +93,7 @@ pub(crate) trait ResumableCalleeHost {
         callee: &str,
         args: &[Value],
         options: Options,
-        caller_frame: Option<crate::owned_async::FrameLocation>,
+        caller_frames: Vec<crate::owned_async::FrameLocation>,
     ) -> Outcome;
 }
 
@@ -184,6 +184,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cancel: Option<&'a Arc<AtomicBool>>,
     pub(in crate::cranelift_jit) resumable_host: Option<&'a dyn ResumableCalleeHost>,
     pub(in crate::cranelift_jit) bridge_error: Option<Error>,
+    pub(in crate::cranelift_jit) native_frames: Vec<crate::owned_async::FrameLocation>,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
@@ -1495,7 +1496,23 @@ impl CompiledProgram {
             }
             edges.insert(fname, callees);
         }
+        let mut reaches_bridge: std::collections::HashSet<&str> = std::collections::HashSet::new();
         if !bridged_callees.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (&fname, callees) in &edges {
+                    if !reaches_bridge.contains(fname)
+                        && callees.iter().any(|c| {
+                            bridged_callees.contains(c.as_str())
+                                || reaches_bridge.contains(c.as_str())
+                        })
+                    {
+                        reaches_bridge.insert(fname);
+                        changed = true;
+                    }
+                }
+            }
             for callees in edges.values_mut() {
                 callees.retain(|name| !bridged_callees.contains(name.as_str()));
             }
@@ -1648,6 +1665,7 @@ impl CompiledProgram {
                 &internal_ids,
                 &by_name,
                 &bridged_callees,
+                &reaches_bridge,
                 &helpers,
                 &mut const_texts,
                 &mut dispatch_tables,
@@ -1936,6 +1954,7 @@ impl CompiledProgram {
             cancel: options.cancel.as_ref(),
             resumable_host,
             bridge_error: None,
+            native_frames: Vec::new(),
         };
         let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {

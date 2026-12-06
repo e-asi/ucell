@@ -3041,3 +3041,70 @@ fn managed_table_point_checks_large_input_before_publishing_and_large_reply_on_r
     assert!(f.finished);
     assert!(f.take_request().is_none());
 }
+
+#[test]
+fn mutual_recursion_respects_low_quantum_and_matches_resumable() {
+    let source = r#"
+        fn ping(n: u64) -> u64 {
+            if n == 0 -> begin return 0; end end
+            return 1 + pong(n - 1);
+        }
+        fn pong(n: u64) -> u64 {
+            if n == 0 -> begin return 0; end end
+            return 1 + ping(n - 1);
+        }
+        async fn entry(n: u64) -> u64 {
+            return ping(n);
+        }
+    "#;
+    let mut frame = frame(source, &[Value::U64(80)], Options::default());
+    // First poll with quantum=64 MUST yield before consuming > 64 reductions
+    // (mutual recursion must not be misclassified as acyclic).
+    let first = frame.poll(64);
+    assert_eq!(first, Poll::Yielded, "mutual recursion must yield within quantum=64");
+    assert!(
+        frame.stats.fuel_used <= 64 + 16,
+        "mutual recursion overran quantum=64: fuel_used={}",
+        frame.stats.fuel_used
+    );
+    let mut final_poll = first;
+    for _ in 0..100 {
+        if final_poll != Poll::Yielded {
+            break;
+        }
+        final_poll = frame.poll(64);
+    }
+    assert_eq!(final_poll, Poll::Complete(Some(Value::U64(80))));
+}
+
+#[test]
+fn native_and_resumable_actor_paths_enforce_same_max_call_depth() {
+    let source = r#"
+        fn recurse(n: u64) -> u64 {
+            if n == 0 -> begin return 0; end end
+            return 1 + recurse(n - 1);
+        }
+        async fn entry(n: u64) -> u64 {
+            return recurse(n);
+        }
+    "#;
+    // max_depth=512 exceeds MAX_CALL_DEPTH (128). Both native-stack (quantum=4096)
+    // and resumable (quantum=1) must agree on DepthExceeded for depth=240.
+    let opts = Options { max_depth: 512, ..Options::default() };
+    let mut fast = frame(source, &[Value::U64(240)], opts.clone());
+    let fast_res = loop {
+        match fast.poll(4096) {
+            Poll::Yielded => continue,
+            other => break other,
+        }
+    };
+    let mut slow = frame(source, &[Value::U64(240)], opts);
+    let slow_res = loop {
+        match slow.poll(1) {
+            Poll::Yielded => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(fast_res, Poll::Failed(Error::DepthExceeded));
+    assert_eq!(slow_res, Poll::Failed(Error::DepthExceeded));
+}

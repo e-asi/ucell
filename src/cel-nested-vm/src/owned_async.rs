@@ -471,6 +471,34 @@ impl HelperJit{
     }
    }
   }
+  // Detect all call-graph cycles (self and mutual recursion) via 3-color DFS
+  // so cyclic helper groups are never misclassified as acyclic.
+  fn check_call_graph_acyclic(
+   u: usize,
+   edges: &[Vec<usize>],
+   local_acyclic: &[bool],
+   state: &mut [u8],
+  ) -> bool {
+   match state[u] {
+    2 => return true,
+    1 | 3 => return false,
+    _ => {}
+   }
+   state[u] = 1;
+   let mut ok = local_acyclic[u];
+   for &v in &edges[u] {
+    if !check_call_graph_acyclic(v, edges, local_acyclic, state) {
+     ok = false;
+    }
+   }
+   state[u] = if ok { 2 } else { 3 };
+   ok
+  }
+  let local_acyclic: Vec<bool> = helper_meta.iter().map(|m| m.acyclic).collect();
+  let mut dfs_state = vec![0u8; helpers.len()];
+  for i in 0..helpers.len() {
+   helper_meta[i].acyclic = check_call_graph_acyclic(i, &edges, &local_acyclic, &mut dfs_state);
+  }
   // Propagate helper metadata along call edges (monotone fixed point).
   let mut changed=true;
   while changed{
@@ -478,17 +506,14 @@ impl HelperJit{
    for i in 0..helpers.len(){
     let mut k=helper_meta[i].kind;
     let mut p=helper_meta[i].has_print;
-    let mut a=helper_meta[i].acyclic;
     if k==HelperKind::Ineligible{continue;}
     for &callee in &edges[i]{
      if helper_meta[callee].kind>k{k=helper_meta[callee].kind;}
      if helper_meta[callee].has_print{p=true;}
-     if !helper_meta[callee].acyclic || callee==i{a=false;}
     }
-    if k>helper_meta[i].kind || p!=helper_meta[i].has_print || a!=helper_meta[i].acyclic{
+    if k>helper_meta[i].kind || p!=helper_meta[i].has_print{
      helper_meta[i].kind=k;
      helper_meta[i].has_print=p;
-     helper_meta[i].acyclic=a;
      changed=true;
     }
    }
@@ -1014,7 +1039,7 @@ impl Frame{
        let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
        let base_mem=self.ancestor_bytes().ok();
        if let (Some(avail_depth),Some(base_mem))=(
-        self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+        self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH).checked_sub(base_depth).filter(|&d|d>0),
         base_mem,
        ) {
         if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
@@ -1922,7 +1947,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
      let base_mem=machine.managed_memory_bytes().ok()
       .and_then(|m|self.frame.ancestor_bytes().ok().and_then(|a|m.checked_add(a)));
      if let (Some(avail_depth),Some(base_mem))=(
-      self.frame.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
+      self.frame.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH).checked_sub(base_depth).filter(|&d|d>0),
       base_mem,
      ) {
       if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
