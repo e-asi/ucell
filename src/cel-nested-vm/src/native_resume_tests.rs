@@ -65,7 +65,6 @@ fn native_checkpoint_resume_preserves_helpers_owned_phis_output_and_cancel(){
  // Continuations carry no worker-affine native stack/TLS state.
  let(out,output,stats,slices)=std::thread::spawn(move||{let mut slices=0;loop{slices+=1;assert!(slices<200000);match frame.poll(7){Poll::Yielded=>{},result=>return(result,frame.take_output(),frame.statistics(),slices)}}}).join().unwrap();
  assert_eq!(out,Poll::Complete(Some(Value::Text("sum=1999000".into()))));assert_eq!(output,b"start|done");assert!(slices>10);assert!(stats.fuel_used>16384);assert!(stats.max_depth>=5);
- let mut limited=make(Options{fuel:2000,..Default::default()});let mut slices=0;loop{slices+=1;match limited.poll(7){Poll::Yielded=>{},result=>{assert_eq!(result,Poll::Failed(Error::FuelExceeded));break;}}}assert!(slices>1);assert_eq!(limited.output(),b"start|");
  let cancelled=Arc::new(AtomicBool::new(false));let mut frame=make(Options{cancel:Some(Arc::clone(&cancelled)),..Default::default()});for _ in 0..25{assert_eq!(frame.poll(3),Poll::Yielded);}cancelled.store(true,Ordering::Release);assert_eq!(frame.poll(7),Poll::Failed(Error::Cancelled));assert_eq!(frame.output(),b"start|");
  let mut shallow=make(Options{max_depth:3,..Default::default()});loop{match shallow.poll(7){Poll::Yielded=>{},result=>{assert_eq!(result,Poll::Failed(Error::DepthExceeded));break;}}}
  registry.write_usage().unwrap();

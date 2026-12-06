@@ -55,7 +55,7 @@ impl Owner{
   local.publish_shell_catalog(update,||{
    update.check_deadline()?;
    let mut replacements=Vec::with_capacity(states.len());let mut bytes=0usize;
-   let mut budget=crate::eval::Options{fuel:self.config.frame.fuel,max_depth:self.config.frame.max_depth,
+   let mut budget=crate::eval::Options{max_depth:self.config.frame.max_depth,
     max_memory_bytes:self.config.frame.max_memory_bytes,max_output_bytes:0,deadline:Some(update.deadline),cancel:update.cancel.clone()};
    for(state,name,plan)in &states{
     let mut replacement=None;
@@ -115,7 +115,7 @@ impl Service{
   }
   let mut prepared=Vec::with_capacity(actors.len());let mut revisions=Vec::with_capacity(actors.len());let mut bytes=0usize;
   let deadline=Instant::now().checked_add(self.owner.config.await_timeout).ok_or(Fault::DeadlineExceeded)?;
-  let mut budget=crate::eval::Options{fuel:self.owner.config.frame.fuel,max_depth:self.owner.config.frame.max_depth,
+  let mut budget=crate::eval::Options{max_depth:self.owner.config.frame.max_depth,
    max_memory_bytes:self.owner.config.frame.max_memory_bytes,max_output_bytes:0,deadline:Some(deadline),..Default::default()};
   for(actor,state)in actors.iter().zip(&guards){
    if state.closed||state.stopping||!state.ready||state.wait.is_some()||state.effect.is_some(){return Err(invalid("group Actor is not quiescent"));}

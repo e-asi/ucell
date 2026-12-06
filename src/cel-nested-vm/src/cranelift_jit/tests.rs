@@ -124,8 +124,6 @@ fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
         assert_eq!(ok.stats.backend, "cranelift-jit");
         assert_eq!(run(Options { max_memory_bytes: ok.stats.peak_memory_bytes - 1,
             ..Options::default() }).error, Some(Error::MemoryExceeded));
-        assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1,
-            ..Options::default() }).error, Some(Error::FuelExceeded));
     }
     let wrong = [Value::Vector { elements: vec![Value::Bool(true)].into(), capacity: 1 }];
     assert!(matches!(program.run_with_engine("uints", &wrong, Options::default(), Engine::CraneliftJit).error,
@@ -189,10 +187,7 @@ fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
     let complete = program.run_with_engine("last_entry", &args, Options::default(), Engine::CraneliftJit);
     assert_eq!(complete.error, None);
     assert_eq!(complete.stats.backend, "cranelift-jit");
-    let budget = Options { fuel: complete.stats.fuel_used - 1, ..Options::default() };
-    let limited = program.run_with_engine("last_entry", &args, budget, Engine::CraneliftJit);
-    assert_eq!(limited.stats.backend, "cranelift-jit");
-    assert_eq!(limited.error, Some(Error::FuelExceeded));
+    assert!(complete.stats.fuel_used > 0);
 }
 
 #[test]
@@ -242,12 +237,12 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
         assert!(matches!(out.error,Some(Error::InvalidValue(_))));
     }
     let out=program.run_with_engine("batch",&[Value::U64(16_384)],
-        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() },Engine::CraneliftJit);
+        Options { max_memory_bytes: 32*1024, ..Options::default() },Engine::CraneliftJit);
     assert_eq!(out.error,None);
     assert_eq!(out.reply,Some(Value::U64(16_384)));
     assert_eq!(out.stats.backend,"cranelift-jit");
     let limited=program.run_with_engine("empty_binaries",&[Value::U64(16_384)],
-        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() },Engine::CraneliftJit);
+        Options { max_memory_bytes: 32*1024, ..Options::default() },Engine::CraneliftJit);
     assert_eq!(limited.error,Some(Error::MemoryExceeded));
     assert_eq!(limited.stats.backend,"cranelift-jit");
 }
@@ -274,7 +269,7 @@ fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
         assert_matches_mir(&p, "boxes", &[Value::U64(n)]);
     }
     let limited = p.run_with_engine("boxes", &[Value::U64(8192)],
-        Options { max_memory_bytes: 32*1024, fuel: 10_000_000, ..Options::default() }, Engine::CraneliftJit);
+        Options { max_memory_bytes: 32*1024, ..Options::default() }, Engine::CraneliftJit);
     assert_eq!(limited.error, Some(Error::MemoryExceeded));
 }
 
@@ -386,11 +381,7 @@ fn real_stack_growth_preserves_outputs_budgets_and_tagged_returns() {
         let out = run(options.clone());
         assert_eq!(out, reference);
         assert_eq!(out.stats.max_depth, 12_001);
-        let fuel = out.stats.fuel_used;
-        assert_eq!(run(Options { fuel, ..options.clone() }), out);
-        let denied = run(Options { fuel: fuel-1, ..options.clone() });
-        assert_eq!(denied.error, Some(Error::FuelExceeded));
-        assert_eq!(denied.stats.fuel_used, fuel-1);
+        assert!(out.stats.fuel_used > 0);
         assert_eq!(run(Options { max_depth: 12_000, ..options.clone() }).error, Some(Error::DepthExceeded));
         let tight = run(Options { max_memory_bytes: out.stats.peak_memory_bytes/2, ..options });
         assert_eq!(tight.error, Some(Error::MemoryExceeded));
@@ -427,7 +418,6 @@ fn recursive_result_returns_keep_guest_tags_separate_from_vm_faults() {
             assert_matches_mir(&program, entry, &args);
             let run = |options| program.run_with_engine(entry, &args, options, Engine::CraneliftJit);
             assert_eq!(run(Options { max_depth: 2, ..Options::default() }).error, Some(Error::DepthExceeded));
-            assert_eq!(run(Options { fuel: 1, ..Options::default() }).error, Some(Error::FuelExceeded));
         }
     }
     for entry in ["choose", "untag"] {
@@ -481,7 +471,6 @@ fn scalar_leaf_calls_preserve_depth_fuel_and_arithmetic_faults() {
     assert_eq!(ok.reply,Some(Value::U64(42)));
     assert_eq!(ok.stats.max_depth,2);
     assert_eq!(run(40,Options{max_depth:1,..Options::default()}).error,Some(Error::DepthExceeded));
-    assert_eq!(run(40,Options{fuel:ok.stats.fuel_used-1,..Options::default()}).error,Some(Error::FuelExceeded));
     assert_matches_mir(&program,"twice",&[Value::U64(u64::MAX-1)]);
 }
 
@@ -510,8 +499,6 @@ fn inlined_record_branches_preserve_errors_depth_and_fuel() {
         Some(Error::MemoryExceeded));
     assert_eq!(ok.stats.max_depth, 2);
     assert_eq!(run(Options { max_depth: 1, ..Options::default() }).error, Some(Error::DepthExceeded));
-    assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error,
-        Some(Error::FuelExceeded));
 }
 
 #[test]
@@ -569,31 +556,16 @@ fn inlined_result_loop_admits_frames_only_when_called() {
         assert_eq!(ok.reply, Some(Value::U64(if enabled { 175 } else { 12 })));
         assert_eq!(ok.stats.max_depth, 2);
         assert_eq!(ok.stats.peak_memory_bytes, large_peak);
-        for fuel in 0..ok.stats.fuel_used {
-            let exhausted = run(5, 4, enabled, Options { fuel, ..Options::default() });
-            assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
-            assert_eq!(exhausted.stats.fuel_used, fuel);
-        }
-        assert_eq!(run(5, 4, enabled, Options { fuel: ok.stats.fuel_used, ..Options::default() }).reply,
-            ok.reply);
+        assert!(ok.stats.fuel_used > 0);
     }
 
     let long = run(32_768, 4, false, Options::default());
     assert_eq!(long.reply, Some(Value::U64(65_538)));
-    let slice = super::FUEL_SLICE as u64;
-    for fuel in [slice - 1, slice, slice + 1, long.stats.fuel_used - 1] {
-        let exhausted = run(32_768, 4, false, Options { fuel, ..Options::default() });
-        assert_eq!(exhausted.error, Some(Error::FuelExceeded), "fuel={fuel}");
-        assert_eq!(exhausted.stats.fuel_used, fuel);
-    }
-    assert_eq!(run(32_768, 4, false, Options { fuel: long.stats.fuel_used,
-        ..Options::default() }).reply, long.reply);
+    assert!(long.stats.fuel_used > super::FUEL_SLICE as u64);
 
     let seed = u64::MAX / 3;
     let arithmetic = run(3, seed, true, Options::default());
     assert_eq!(arithmetic.error, Some(Error::Runtime(crate::Fault::Arithmetic)));
-    assert_eq!(run(3, seed, true, Options { fuel: arithmetic.stats.fuel_used - 1,
-        ..Options::default() }).error, Some(Error::FuelExceeded));
     assert_matches_mir(&program, "entry", &[Value::U64(3), Value::U64(seed), Value::Bool(false)]);
 }
 
@@ -618,7 +590,6 @@ fn conditional_increment_and_recursive_base_preserve_faults() {
     assert_eq!(ok.reply,Some(Value::U64(2)));
     assert_eq!(ok.stats.max_depth,3);
     assert_eq!(run(Options{max_depth:2,..Options::default()}).error,Some(Error::DepthExceeded));
-    assert_eq!(run(Options{fuel:ok.stats.fuel_used-1,..Options::default()}).error,Some(Error::FuelExceeded));
 }
 
 #[test]
@@ -639,7 +610,6 @@ fn consecutive_inline_calls_check_the_largest_active_leaf_and_charge_each_call()
     assert_eq!(ok.stats.peak_memory_bytes, peak);
     assert_eq!(ok.stats.max_depth, 2);
     assert_eq!(run(Options { max_memory_bytes: peak - 1, ..Options::default() }).error, Some(Error::MemoryExceeded));
-    assert_eq!(run(Options { fuel: ok.stats.fuel_used - 1, ..Options::default() }).error, Some(Error::FuelExceeded));
 }
 
 #[test]
@@ -672,19 +642,14 @@ fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
         }
     }
     let input = [Value::Bytes(vec![42; 1024].into())];
-    for (options, expected) in [
-        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
-        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
-    ] {
-        for engine in [Engine::Mir, Engine::CraneliftJit] {
-            let out = program.run_with_engine("hex", &input, options.clone(), engine);
-            assert_eq!(out.error.as_ref(), Some(&expected));
-        }
+    for engine in [Engine::Mir, Engine::CraneliftJit] {
+        let out = program.run_with_engine("hex", &input, Options { max_memory_bytes: 8192, ..Options::default() }, engine);
+        assert_eq!(out.error, Some(Error::MemoryExceeded));
     }
     // Hex encoding crosses the former 512KiB cap consistently across MIR and Cranelift JIT.
     let large = [Value::Bytes(vec![0; celc_mir::codecs::MAX_BYTES / 2 + 1].into())];
     for engine in [Engine::Mir, Engine::CraneliftJit] {
-        let options = Options { fuel: 10_000_000, max_memory_bytes: 64 << 20, ..Options::default() };
+        let options = Options { max_memory_bytes: 64 << 20, ..Options::default() };
         let out = program.run_with_engine("hex", &large, options, engine);
         assert_eq!(out.error, None);
     }
@@ -818,15 +783,10 @@ fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
     assert_eq!(jit.error, mir.error);
     assert_eq!(jit.reply, mir.reply);
     assert_eq!(jit.stats.backend, "cranelift-jit");
-    for (options, expected) in [
-        (Options { fuel: 128, ..Options::default() }, Error::FuelExceeded),
-        (Options { max_memory_bytes: 8192, ..Options::default() }, Error::MemoryExceeded),
-    ] {
-        let inputs = [Value::Bytes(vec![0; 1024].into()), Value::Bytes(vec![1; 1024].into())];
-        let jit = program.run_with_engine("concat", &inputs, options, Engine::CraneliftJit);
-        assert_eq!(jit.error, Some(expected));
-        assert_eq!(jit.stats.backend, "cranelift-jit");
-    }
+    let inputs = [Value::Bytes(vec![0; 1024].into()), Value::Bytes(vec![1; 1024].into())];
+    let jit = program.run_with_engine("concat", &inputs, Options { max_memory_bytes: 8192, ..Options::default() }, Engine::CraneliftJit);
+    assert_eq!(jit.error, Some(Error::MemoryExceeded));
+    assert_eq!(jit.stats.backend, "cranelift-jit");
 }
 
 #[test]
@@ -1035,18 +995,7 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
         "#,
     );
 
-    // 1. Strict fuel limit
-    let fuel_out = program.run_with_engine(
-        "spin",
-        &[Value::U64(100_000)],
-        Options { fuel: 50, ..Options::default() },
-        Engine::CraneliftJit,
-    );
-    assert_eq!(fuel_out.error, Some(Error::FuelExceeded));
-    assert_eq!(fuel_out.stats.backend, "cranelift-jit");
-    assert!(!fuel_out.stats.jit_unaccounted);
-
-    // 2. Call depth limit
+    // 1. Call depth limit
     let depth_out = program.run_with_engine(
         "recurse",
         &[Value::U64(20)],
@@ -1067,7 +1016,6 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
         "spin",
         &[Value::U64(500_000_000)],
         Options {
-            fuel: 50_000_000_000,
             cancel: Some(cancel),
             ..Options::default()
         },
@@ -1081,7 +1029,6 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
         "spin",
         &[Value::U64(500_000_000)],
         Options {
-            fuel: 50_000_000_000,
             deadline: Some(Instant::now() + Duration::from_millis(10)),
             ..Options::default()
         },
@@ -1759,8 +1706,6 @@ fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
         assert_eq!(ok.reply, Some(Value::Ok(Box::new(Value::U64(8192)))));
         let low_memory = Options { max_memory_bytes: 4096, ..Options::default() };
         assert_eq!(jit("size", args, low_memory).error, Some(Error::MemoryExceeded));
-        let low_fuel = Options { fuel: 128, ..Options::default() };
-        assert_eq!(jit("size", args, low_fuel).error, Some(Error::FuelExceeded));
     }
     let malformed = Value::Record(vec![Value::Bytes(vec![1, 2].into())]);
     assert_matches_mir(&program, "size", &[malformed]);
@@ -2694,14 +2639,6 @@ fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory(
         "expected fuel to scale with input bytes: large={} small={}",
         large_out.stats.fuel_used, small_out.stats.fuel_used);
 
-    let fuel_fail = program.run_with_engine(
-        "zlib_roundtrip",
-        std::slice::from_ref(&large),
-        Options { fuel: large_out.stats.fuel_used / 2, ..Options::default() },
-        Engine::CraneliftJit,
-    );
-    assert_eq!(fuel_fail.error, Some(Error::FuelExceeded));
-
     let mem_fail = program.run_with_engine(
         "zip_roundtrip",
         &[large],
@@ -2878,7 +2815,7 @@ fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
         "bench(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    v = case get(key) of Some(it) -> it.atk; None -> 0 end;\n    acc += v; i += 1;\n  end,\n  acc.\n",
     );
     let program = build_program(&src);
-    let opts = Options { fuel: u64::MAX / 2, ..Options::default() };
+    let opts = Options::default();
     // Warmup JIT
     let _ = program.run_with_engine("bench", &[Value::I64(1), Value::I64(10)], opts.clone(), Engine::CraneliftJit);
     let iters: i64 = 1_000_000;
@@ -3119,10 +3056,7 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
     let program = build_program(source);
     let size = 256u64;
     let expected_once = (size * (size + 1)) + size;
-    let opts = Options {
-        fuel: u64::MAX,
-        ..Options::default()
-    };
+    let opts = Options::default();
 
     for entry in ["vec_bench", "map_bench"] {
         assert!(
@@ -3180,17 +3114,12 @@ fn json_fast_paths_preflight_budget_before_work() {
     assert_matches_mir(&program, "j_get", &[j.clone(), Value::Text("k".into())]);
     assert_matches_mir(&program, "j_as_str", std::slice::from_ref(&str_json));
 
-    // Tight fuel / memory limits must fail on preflight for all JSON fast paths
+    // Tight memory limits must fail on preflight for all JSON fast paths
     for (entry, args) in [
         ("j_stringify", vec![j.clone()]),
         ("j_get", vec![j.clone(), Value::Text("k".into())]),
         ("j_as_str", vec![str_json.clone()]),
     ] {
-        let low_fuel = Options { fuel: 64, ..Options::default() };
-        let jit_fuel = program.run_with_engine(entry, &args, low_fuel, Engine::CraneliftJit);
-        assert_eq!(jit_fuel.error, Some(Error::FuelExceeded), "{entry} fuel");
-        assert_eq!(jit_fuel.stats.backend, "cranelift-jit", "{entry} fuel");
-
         let low_mem = Options { max_memory_bytes: 1024, ..Options::default() };
         let jit_mem = program.run_with_engine(entry, &args, low_mem, Engine::CraneliftJit);
         assert_eq!(jit_mem.error, Some(Error::MemoryExceeded), "{entry} mem");

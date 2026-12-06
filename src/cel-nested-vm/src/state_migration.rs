@@ -167,7 +167,6 @@ impl Migration {
         };
         let current = decode(old, state)?;
         let outcome = program.run(ENTRY, &[Value::Record(current)], options.clone());
-        options.fuel = options.fuel.saturating_sub(outcome.stats.fuel_used);
         if let Some(error) = outcome.error { return Err(invalid(format!("Actor state migration failed: {error}"))); }
         let values = match outcome.reply {
             Some(Value::Ok(value)) => match *value {

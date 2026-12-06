@@ -19,7 +19,7 @@ pub(super) fn context_error(options:&Options)->Option<Fault>{
 }
 pub(super) fn inherit_context(mut options:Options,previous:Option<&Options>)->Options{
  options.cancel=None;
- if options.shared.is_none(){options.shared=previous.and_then(|previous|previous.shared.clone()).or_else(||Some(Arc::new(crate::owned_async::SharedBudget::new(options.fuel,options.max_output_bytes))));}
+ if options.shared.is_none(){options.shared=previous.and_then(|previous|previous.shared.clone()).or_else(||Some(Arc::new(crate::owned_async::SharedBudget::new(options.max_output_bytes))));}
  options
 }
 /// A service-owned child restarts under its supervisor, not the failed
@@ -121,7 +121,7 @@ pub(super) fn poll_starts(state:&mut ServiceState,reports:&mut Vec<crate::async_
    Ok(Value::Err(error))=>Err((format!("startup rejected: {error:?}"),false)),
    Ok(_)=>Err(("startup must return Ok(true)".into(),false)),
    Err(fault)=>{
-    let controlled=context_error(&run.context).is_some()||matches!(fault,Fault::Cancelled|Fault::FuelExceeded|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded);
+    let controlled=context_error(&run.context).is_some()||matches!(fault,Fault::Cancelled|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded);
     Err((format!("startup failed: {fault:?}"),controlled))
    },
   };

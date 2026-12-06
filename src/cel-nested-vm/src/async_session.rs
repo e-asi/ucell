@@ -80,7 +80,7 @@ impl Program {
         self.run_with_effects(parameters,options,None)
     }
     pub fn run_with_effects<'a>(&'a self,parameters:&[Value],options:Options,effects:Option<&'a mut dyn Effects>)->SessionOutcome{
-        let mut runner = Runner { program: self, remaining: options.fuel, options,
+        let mut runner = Runner { program: self, options,
             parents: Vec::new(), output: Vec::new(), stats: Stats::default(),effects };
         let (reply, bindings, error) = match runner.execute(parameters) {
             Ok((reply, bindings)) => (reply, bindings, None),
@@ -100,7 +100,7 @@ impl Inputs<'_> {
 }
 struct Parent<'a> { function: &'a Function, next: usize, carry: Vec<Value>, bind_result: bool }
 struct Runner<'a> {
-    program: &'a Program, options: Options, remaining: u64,
+    program: &'a Program, options: Options,
     parents: Vec<Parent<'a>>, output: Vec<u8>, stats: Stats,
     effects:Option<&'a mut dyn Effects>,
 }
@@ -123,8 +123,7 @@ impl<'a> Runner<'a> {
     }
     fn charge(&mut self, work: u64) -> Result<(), Error> {
         self.control()?;
-        if work > self.remaining { return Err(Error::FuelExceeded); }
-        self.remaining -= work; self.stats.fuel_used += work; Ok(())
+        self.stats.fuel_used = self.stats.fuel_used.saturating_add(work); Ok(())
     }
     fn memory(&mut self, bytes: usize) -> Result<(), Error> {
         if bytes > self.options.max_memory_bytes { return Err(Error::MemoryExceeded); }
@@ -198,7 +197,6 @@ impl<'a> Runner<'a> {
             self.memory(add(held, self.output.capacity())?)?;
             if self.parents.len() >= self.options.max_depth { return Err(Error::DepthExceeded); }
             let mut options = self.options.clone();
-            options.fuel = self.remaining;
             options.max_memory_bytes -= held;
             options.max_depth -= self.parents.len();
             let returned = segment.program.run_with_output(inputs.as_slice(), options, std::mem::take(&mut self.output));
@@ -208,10 +206,6 @@ impl<'a> Runner<'a> {
             self.output = returned.outcome.output;
             self.stats.backend = returned.outcome.stats.backend;
             self.stats.jit_frames = returned.outcome.stats.jit_frames;
-            if returned.outcome.stats.fuel_used > self.remaining {
-                return Err(Error::InvalidPlan("async segment exceeded its fuel ledger".into()));
-            }
-            self.remaining -= returned.outcome.stats.fuel_used;
             self.stats.fuel_used += returned.outcome.stats.fuel_used;
             self.stats.steps = self.stats.steps.saturating_add(returned.outcome.stats.steps);
             self.stats.max_depth = self.stats.max_depth.max(self.parents.len().saturating_add(returned.outcome.stats.max_depth));
@@ -252,13 +246,12 @@ impl<'a> Runner<'a> {
                         for (shape,value) in signature.arguments.iter().zip(&arguments){shape.validate_value(value).map_err(|e|Error::InvalidValue(e.0))?;}
                         let held=add(add(self.parent_bytes()?,self.output.capacity())?,values_bytes(&carry)?)?;
                         self.memory(held)?;
-                        let mut options=self.options.clone();options.fuel=self.remaining;
+                        let mut options=self.options.clone();
                         options.max_memory_bytes=options.max_memory_bytes.saturating_sub(held);
                         options.max_depth=options.max_depth.saturating_sub(self.parents.len()+1);
                         if options.max_depth==0{return Err(Error::DepthExceeded);}
                         let result=self.effects.as_deref_mut().ok_or_else(||Error::InvalidPlan("Shared backend is not attached".into()))?.invoke(callee,arguments,options)?;
-                        if result.stats.fuel_used>self.remaining{return Err(Error::InvalidPlan("Shared effect exceeded its fuel ledger".into()));}
-                        self.remaining-=result.stats.fuel_used;self.stats.fuel_used+=result.stats.fuel_used;
+                        self.stats.fuel_used=self.stats.fuel_used.saturating_add(result.stats.fuel_used);
                         self.stats.steps=self.stats.steps.saturating_add(result.stats.steps);
                         self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+1+result.stats.max_depth);
                         self.memory(held.saturating_add(result.stats.peak_memory_bytes))?;
@@ -354,10 +347,7 @@ mod tests {
         assert_eq!(returned.bindings, vec![Value::I64(4)]);
         assert_eq!(returned.outcome.output, b"beforeinnerafter");
         assert!(returned.outcome.stats.max_depth >= 2);
-        let failure = program.run(&[Value::I64(4)], Options { fuel: returned.outcome.stats.fuel_used - 1, ..Options::default() });
-        assert_eq!(failure.outcome.error, Some(Error::FuelExceeded));
-        assert!(failure.bindings.is_empty());
-        assert!(failure.outcome.reply.is_none());
+        assert!(returned.outcome.stats.fuel_used > 0);
     }
 
     #[test]
@@ -436,9 +426,7 @@ mod tests {
         assert_eq!(returned.outcome.reply, Some(Value::I64(11)));
         assert_eq!(returned.bindings, vec![Value::I64(4)]);
         assert_eq!(returned.outcome.stats.max_depth, 2);
-        let failed = graph.run(&[Value::I64(0)], Options { fuel: returned.outcome.stats.fuel_used - 1, ..Options::default() });
-        assert_eq!(failed.outcome.error, Some(Error::FuelExceeded));
-        assert!(failed.bindings.is_empty() && failed.outcome.reply.is_none());
+        assert!(returned.outcome.stats.fuel_used > 0);
     }
     #[test]
     fn for_await_reads_snapshot_and_early_return_skips_unselected_output() {
@@ -450,10 +438,14 @@ mod tests {
         assert!(returned.outcome.output.is_empty());
     }
     #[test]
-    fn infinite_async_loop_is_bounded_by_one_submission_fuel() {
+    fn infinite_async_loop_is_bounded_by_cancellation() {
         let graph = program("async fn entry(value:i64){while true{await std::time::sleep_ms(0);value+=1;}}", &["value"]);
-        let failed = graph.run(&[Value::I64(0)], Options { fuel: 300, ..Options::default() });
-        assert_eq!(failed.outcome.error, Some(Error::FuelExceeded));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let thread = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(20)); trigger.store(true, Ordering::Release); });
+        let failed = graph.run(&[Value::I64(0)], Options { cancel: Some(cancel), ..Options::default() });
+        thread.join().unwrap();
+        assert_eq!(failed.outcome.error, Some(Error::Cancelled));
         assert!(failed.bindings.is_empty() && failed.outcome.reply.is_none());
         assert_eq!(failed.outcome.stats.max_depth, 1);
     }

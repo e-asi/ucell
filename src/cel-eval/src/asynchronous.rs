@@ -218,14 +218,14 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  let node_diagnostics=runtime.service_status_interval.and_then(|_|node.as_ref().zip(runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
  let mut vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
  let shared=if prepared.service.is_some(){
-  Some(Arc::new(owned_async::SharedBudget::service_control(options.fuel,options.max_output_bytes)))
+  Some(Arc::new(owned_async::SharedBudget::service_control(options.max_output_bytes)))
  }else{
-  (prepared.catalog.is_some()&&(runtime.shared_actor_budget||runtime.node.is_some()))
-   .then(||Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes)))
+  (prepared.catalog.is_some()&&runtime.node.is_some())
+   .then(||Arc::new(owned_async::SharedBudget::new(options.max_output_bytes)))
  };
  let shared_output=(shared.is_none()&&prepared.catalog.is_some())
   .then(||Arc::new(owned_async::OutputBudget::new(options.max_output_bytes)));
- let config=Config{service:prepared.service.clone(),process:runtime.process.clone(),max_actors:if prepared.catalog.is_some(){runtime.max_actors}else{1},frame:owned_async::Options{fuel:options.fuel,deadline:options.deadline,cancel:None,
+ let config=Config{service:prepared.service.clone(),process:runtime.process.clone(),max_actors:if prepared.catalog.is_some(){runtime.max_actors}else{1},frame:owned_async::Options{deadline:options.deadline,cancel:None,
   max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:shared.clone(),shared_output:shared_output.clone()},..Default::default()};
  let service=if let Some(catalog)=&prepared.catalog{Service::attach_local_with_node(&vm,config,Arc::clone(catalog),runtime.mailbox_capacity,runtime.io,node)}else{match runtime.io{
   Some(io)=>Service::attach_with_io(&vm,config,io),None=>Service::attach(&vm,config),
@@ -283,8 +283,7 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
    outcome.stats=report.stats;outcome.output=report.output;
    if outcome.error.is_none(){outcome.error=stats.first_failure.map(Into::into);}
   }
-  if let Some(shared)=shared{if prepared.service.is_none(){outcome.stats.fuel_used=shared.fuel_used();}
-if outcome.error.is_none(){outcome.error=shared.failure().map(Into::into);}}
+  if let Some(shared)=shared{if outcome.error.is_none(){outcome.error=shared.failure().map(Into::into);}}
   if outcome.error.is_none()&&shared_output.as_ref().is_some_and(|budget|budget.exceeded()){
    outcome.error=Some(cel_nested_vm::eval::Error::OutputExceeded);
   }

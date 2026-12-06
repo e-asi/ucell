@@ -82,17 +82,17 @@ impl PlannedBudget {
         let dynamic = match self.inputs {
             Inputs::Constant => 0,
             Inputs::One(reg) => m.register_bytes(reg)?,
-            Inputs::Two(a,b) => m.register_bytes(a)?.checked_add(m.register_bytes(b)?).ok_or(Error::FuelExceeded)?,
+            Inputs::Two(a,b) => m.register_bytes(a)?.checked_add(m.register_bytes(b)?).ok_or(Error::MemoryExceeded)?,
             Inputs::Live => m.live_register_bytes()?,
         };
-        let bytes = self.fixed_bytes.checked_add(dynamic).ok_or(Error::FuelExceeded)?;
+        let bytes = self.fixed_bytes.checked_add(dynamic).ok_or(Error::MemoryExceeded)?;
         let scratch = bytes.checked_mul(4).and_then(|bytes| bytes.checked_add(self.scratch)).ok_or(Error::MemoryExceeded)?;
         let extra = match self.fuel {
             Fuel::Fixed => 0,
             Fuel::InPlaceIndex { source, dest } if m.can_replace_scalar_index(source, dest) => 1,
             _ => 1 + bytes as u64 / 64,
         };
-        let fuel = self.fixed_fuel.checked_add(extra).ok_or(Error::FuelExceeded)?;
+        let fuel = self.fixed_fuel.saturating_add(extra);
         Ok((fuel, scratch))
     }
 }

@@ -18,7 +18,7 @@ impl PublicationGroup{
   let(handler,request,args)=contract.decode_message(&incoming.payload).map_err(|detail|error("publish","E_SCHEMA",detail.0))?;
   if handler!=incoming.handler||request!=u128::from(incoming.reference.parts()[2]){return Err(error("publish","E_SCHEMA","request correlation differs"));}
   let config=&session.plan.config;let root=self.root(owner).ok_or_else(||error("publish","E_ROUTE","Actor is gone"))?;
-  let options=owned_async::Options{fuel:config.options.fuel,deadline:Some(incoming.deadline.min(Instant::now()+config.request_timeout)),max_depth:config.options.max_depth,max_memory_bytes:config.options.max_memory_bytes,max_output_bytes:config.options.max_output_bytes,shared:Some(Arc::new(owned_async::SharedBudget::new(config.options.fuel,config.options.max_output_bytes))),..Default::default()};
+  let options=owned_async::Options{deadline:Some(incoming.deadline.min(Instant::now()+config.request_timeout)),max_depth:config.options.max_depth,max_memory_bytes:config.options.max_memory_bytes,max_output_bytes:config.options.max_output_bytes,shared:Some(Arc::new(owned_async::SharedBudget::new(config.options.max_output_bytes))),..Default::default()};
   let call=if incoming.is_continuation(){root.try_call_continuation_with_options(handler,args,options)}else{root.try_call_with_options(handler,args,options)}.map_err(|rejected|error("publish","E_ADMISSION",format!("{:?}",rejected.fault)))?;
   Ok(RemoteContinuation{call,plan,handler,request})
  }
@@ -56,7 +56,7 @@ impl PublicationCohort{
   if handler!=incoming.handler||request!=u128::from(incoming.reference.parts()[2]){return Err(error("publish","E_CAUSAL_SCHEMA","causal request correlation mismatch"));}
   let options=&session.plan.config.options;
   let call=group.root(update.owner).ok_or_else(||error("publish","E_CAUSAL_ROUTE","causal Actor is gone"))?.try_call_continuation_with_options(handler,args,owned_async::Options{
-   fuel:options.fuel,deadline:Some(incoming.deadline),max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:Some(Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes))),..Default::default()
+   deadline:Some(incoming.deadline),max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:Some(Arc::new(owned_async::SharedBudget::new(options.max_output_bytes))),..Default::default()
   }).map_err(|rejected|error("publish","E_CAUSAL_ADMISSION",format!("{:?}",rejected.fault)))?;
   Ok(RemoteContinuation{call,plan,handler,request})
  }

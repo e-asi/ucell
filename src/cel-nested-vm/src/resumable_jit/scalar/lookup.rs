@@ -17,7 +17,7 @@ pub(super) enum Write {
 }
 
 impl Write {
-    pub(super) fn apply(&self, w: &mut Window, regs: &mut [Option<Value>], costs: &mut [usize], source: Reg, dest: Reg, fuel: u64) -> u64 {
+    pub(super) fn apply(&self, w: &mut Window, regs: &mut [Option<Value>], costs: &mut [usize], source: Reg, dest: Reg, _fuel: u64) -> u64 {
         let (key_reg, value_reg) = match *self {
             Self::Put { key, value, .. } => (key, Some(value)),
             Self::Remove { key, .. } => (key, None),
@@ -33,7 +33,7 @@ impl Write {
         };
         let bytes = costs[source.0] + costs[key_reg.0] + value_reg.map_or(0, |r| costs[r.0]);
         let cost = 1 + bytes as u64 / 64;
-        if cost > fuel || bytes > w.live_bytes { return u64::MAX; }
+        if bytes > w.live_bytes { return u64::MAX; }
         let Some(Value::Map(map)) = &mut regs[source.0] else { return u64::MAX };
         let key = Value::U64(key);
         let work = map.update_work(&key, new_value.is_some());
@@ -143,7 +143,7 @@ extern "C" fn lookup<const IS_BOOL: bool>(
     dest: u32,
     view: u32,
     quantum: u32,
-    fuel: u64,
+    _fuel: u64,
 ) -> u64 {
     if quantum == 0
         || w.options
@@ -161,9 +161,6 @@ extern "C" fn lookup<const IS_BOOL: bool>(
     let costs = unsafe { std::slice::from_raw_parts_mut(w.costs, w.slots) };
     let bytes = costs[source as usize] + size_of::<Value>();
     let cost = 1 + bytes as u64 / 64;
-    if cost > fuel {
-        return u64::MAX;
-    }
     let (tag, bits) = match map.get(&Value::U64(key)) {
         Some(Value::U64(bits)) if !IS_BOOL => (1, *bits),
         Some(Value::Bool(flag)) if IS_BOOL => (1, u64::from(*flag)),

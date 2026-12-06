@@ -287,7 +287,7 @@ impl Session {
             Instant::now().checked_add(config.request_timeout).is_none() {
             return error("E_ARGUMENTS", "Shell requires a positive per-submission timeout, not an absolute deadline");
         }
-        if config.options.fuel == 0 || config.options.max_depth == 0 || config.options.max_memory_bytes == 0 || config.options.max_output_bytes == 0 {
+        if config.options.max_depth == 0 || config.options.max_memory_bytes == 0 || config.options.max_output_bytes == 0 {
             return error("E_ARGUMENTS", "Shell budgets must be positive");
         }
         Ok(Self { code_names:Default::default(), config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })

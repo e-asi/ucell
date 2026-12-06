@@ -20,7 +20,7 @@ fn runtime_error(message: impl Into<String>) -> Vec<Diagnostic> {
 
 fn frame_options(options: &Options, deadline: Option<Instant>) -> owned_async::Options {
     owned_async::Options {
-        fuel: options.fuel, deadline, cancel: None, max_depth: options.max_depth,
+        deadline, cancel: None, max_depth: options.max_depth,
         max_memory_bytes: options.max_memory_bytes, max_output_bytes: options.max_output_bytes,
         ..Default::default()
     }
@@ -75,7 +75,7 @@ impl Runtime {
         };
         if let Some(stopped)=control(){outcome.error=Some(stopped);return Ok(outcome);}
         let mut frame = frame_options(&options, options.deadline);
-        frame.shared = Some(Arc::new(owned_async::SharedBudget::new(options.fuel, options.max_output_bytes)));
+        frame.shared = Some(Arc::new(owned_async::SharedBudget::new(options.max_output_bytes)));
         let call = runtime.entry.try_call_with_options(prepared.handler, parameters, frame)
             .map_err(|rejected| runtime_error(format!("{:?}", rejected.fault)))?;
         loop {

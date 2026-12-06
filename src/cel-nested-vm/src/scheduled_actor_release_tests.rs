@@ -144,11 +144,11 @@ fn eager_request_state_is_committed_before_coordinated_upgrade(){
  service.shutdown();vm.shutdown();
 }
 #[test]
-fn eager_request_respects_caller_fuel_instead_of_target_default(){
+fn eager_request_respects_caller_memory_limit_instead_of_target_default(){
  let old=catalog(1);let(mut vm,service,root)=group(&old);
  {
   let mut state=lock(&root.state);
-  let outcome=state.core.try_run_local_sync(1,&[Value::I64(7)],&Options{fuel:0,..Default::default()},256).unwrap();
+  let outcome=state.core.try_run_local_sync(1,&[Value::I64(7)],&Options{max_memory_bytes:0,..Default::default()},256).unwrap();
   assert!(!matches!(outcome,crate::async_actor::SyncLocalOutcome::Completed(Ok(_))));
  }
  assert_eq!(reply(root.try_call(1,vec![Value::I64(1)]).unwrap()),1);

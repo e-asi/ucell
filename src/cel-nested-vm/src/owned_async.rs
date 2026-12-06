@@ -29,11 +29,11 @@ mod control_tests;
 
 #[derive(Clone,Debug)]
 pub struct Options{
- pub fuel:u64,pub deadline:Option<Instant>,pub cancel:Option<Arc<AtomicBool>>,
+ pub deadline:Option<Instant>,pub cancel:Option<Arc<AtomicBool>>,
  pub max_depth:usize,pub max_memory_bytes:usize,
  pub max_output_bytes:usize,
  pub shared:Option<Arc<SharedBudget>>,
- /// Optional invocation-wide output limit for independently fueled Actors.
+ /// Optional invocation-wide output limit for Actors.
  pub shared_output:Option<Arc<OutputBudget>>,
 }
 #[derive(Debug)]
@@ -52,38 +52,19 @@ impl OutputBudget{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum BudgetKind{Finite,Control,Request,Startup}
 #[derive(Debug)]
-pub struct SharedBudget{initial:u64,fuel:AtomicU64,used:AtomicU64,output:Arc<AtomicUsize>,kind:BudgetKind,failed:AtomicBool,failure:std::sync::Mutex<Option<Fault>>}
+pub struct SharedBudget{output:Arc<AtomicUsize>,kind:BudgetKind,failed:AtomicBool,failure:std::sync::Mutex<Option<Fault>>}
 impl SharedBudget{
- pub fn new(fuel:u64,output:usize)->Self{Self{initial:fuel,fuel:AtomicU64::new(fuel),used:AtomicU64::new(0),output:Arc::new(AtomicUsize::new(output)),kind:BudgetKind::Finite,failed:AtomicBool::new(false),failure:std::sync::Mutex::new(None)}}
- /// Trusted service control replenishes fuel only after a validated external
- /// completion. CPU-only loops still exhaust a finite slice of work.
- pub fn service_control(fuel:u64,output:usize)->Self{Self{kind:BudgetKind::Control,..Self::new(fuel,output)}}
- pub(crate) fn fork_service(&self,control:bool)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:if control{BudgetKind::Control}else{BudgetKind::Request},..Self::new(self.initial,0)})}
- pub(crate) fn fork_startup(&self)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:BudgetKind::Startup,..Self::new(self.initial,0)})}
+ pub fn new(output:usize)->Self{Self{output:Arc::new(AtomicUsize::new(output)),kind:BudgetKind::Finite,failed:AtomicBool::new(false),failure:std::sync::Mutex::new(None)}}
+ pub fn service_control(output:usize)->Self{Self{kind:BudgetKind::Control,..Self::new(output)}}
+ pub(crate) fn fork_service(&self,control:bool)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:if control{BudgetKind::Control}else{BudgetKind::Request},..Self::new(0)})}
+ pub(crate) fn fork_startup(&self)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:BudgetKind::Startup,..Self::new(0)})}
  pub(crate) fn is_control(&self)->bool{self.kind==BudgetKind::Control}
  pub(crate) fn is_request(&self)->bool{self.kind==BudgetKind::Request}
  pub(crate) fn is_startup(&self)->bool{self.kind==BudgetKind::Startup}
  pub(crate) fn is_scoped_work(&self)->bool{matches!(self.kind,BudgetKind::Request|BudgetKind::Startup)}
- fn replenish_control(&self){if self.is_control(){self.fuel.store(self.initial,Ordering::Release);}}
- pub fn fuel_available(&self)->u64{self.fuel.load(Ordering::Acquire)}
- pub fn fuel_used(&self)->u64{if self.is_control(){self.used.load(Ordering::Acquire)}else{self.initial-self.fuel.load(Ordering::Acquire)}}
- /// A finite ledger has no refill or separate rolling usage counter.
- pub(crate) fn scalar_fuel(&self)->Option<(&AtomicU64,&AtomicBool)>{
-  (!self.is_control()).then_some((&self.fuel,&self.failed))
- }
+ pub(crate) fn failed_flag(&self)->&AtomicBool{&self.failed}
  pub fn failure(&self)->Option<Fault>{if self.failed.load(Ordering::Acquire){crate::lock(&self.failure).clone()}else{None}}
  pub(crate) fn fail(&self,fault:Fault){let mut failure=crate::lock(&self.failure);if failure.is_none(){*failure=Some(fault);self.failed.store(true,Ordering::Release);}}
- pub fn charge(&self,work:u64)->Result<(),Error>{
-  if self.try_charge(work){Ok(())}else{self.fail(Fault::FuelExceeded);Err(Error::FuelExceeded)}
- }
- // A speculative inlined call must leave insufficient credit untouched.
- // Its ordinary frame then charges the call and callee at their original sites.
- pub(crate) fn try_charge(&self,work:u64)->bool{
-  if work==0{return true;}
-  if self.fuel.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(work)).is_err(){return false;}
-  if self.is_control(){let _=self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|Some(used.saturating_add(work)));}
-  true
- }
  pub(crate) fn charge_output(&self,bytes:usize)->Result<(),Error>{
   self.output.try_update(Ordering::AcqRel,Ordering::Acquire,|remaining|remaining.checked_sub(bytes))
    .map(|_|()).map_err(|_|{self.fail(Fault::OutputExceeded);Error::OutputExceeded})
@@ -93,7 +74,7 @@ impl Options{
  /// Fire-and-forget sends detach the caller's cancellation token, but
  /// must inherit every other execution limit, not just the shared ledger.
  pub(crate) fn same_detached_limits(&self,defaults:&Self)->bool{
-  self.fuel==defaults.fuel&&self.deadline==defaults.deadline&&
+  self.deadline==defaults.deadline&&
   self.max_depth==defaults.max_depth&&self.max_memory_bytes==defaults.max_memory_bytes&&
   self.max_output_bytes==defaults.max_output_bytes&&
   match (&self.shared,&defaults.shared){
@@ -119,11 +100,11 @@ impl Options{
  }
 }
 impl Default for Options{
- fn default()->Self{Self{fuel:u64::MAX,deadline:None,cancel:None,max_depth:4096,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
+ fn default()->Self{Self{deadline:None,cancel:None,max_depth:4096,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
- Plan(String),Machine(Fault),Cancelled,DeadlineExceeded,FuelExceeded,
+ Plan(String),Machine(Fault),Cancelled,DeadlineExceeded,
  AlreadyFinished,NotWaiting,StaleTicket,RequestNotTaken,ReplyType(String),TicketExhausted,
  DepthExceeded,MemoryExceeded,OutputExceeded,
 }
@@ -270,7 +251,7 @@ pub struct Frame{
  trace_terminal:bool,terminal_stack:Vec<FrameLocation>,
  lifetime:std::sync::OnceLock<Arc<AtomicBool>>,
  plan:Arc<OwnedPlan>,code:Arc<CodeImage>,machine:Option<crate::resumable_jit::FrameMachine>,segment:usize,
- invocation:u64,ordinal:u64,remaining:u64,options:Options,
+ invocation:u64,ordinal:u64,options:Options,
  waiting:Option<Waiting>,request:Option<AwaitRequest>,finished:bool,terminal_error:Option<Error>,
  stats:crate::eval::Stats,
  program:Option<Arc<OwnedProgram>>,parents:Vec<Parent>,parent_bytes:usize,output:Vec<u8>,output_used:usize,
@@ -752,17 +733,15 @@ impl Frame{
    };
   }
   let loading=1+(initial as u64)/64;
-  let Some(remaining)=options.fuel.checked_sub(loading) else{return Err((Error::FuelExceeded,parameters.into_rejected()));};
   let Some(initial)=initial.checked_mul(2).and_then(|bytes|bytes.checked_add(plan.segments()[0].function.kinds.len()*
    (std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))) else{return Err((Error::MemoryExceeded,parameters.into_rejected()));};
   if initial>options.max_memory_bytes.min(max_frame){return Err((Error::MemoryExceeded,parameters.into_rejected()));}
-  if let Some(shared)=&options.shared{if let Err(e)=shared.charge(loading){return Err((e,parameters.into_rejected()));}}
   let machine=match make_machine(Arc::clone(&code),&plan,0,parameters.into_vec(),executable.as_deref(),buffers){Ok(m)=>m,Err(e)=>return Err((e,Vec::new()))};
   if let Err(e)=control(&options){return Err((e,Vec::new()));}
   let invocation=if executable.is_some()&&plan.segments().len()==1&&matches!(plan.segments()[0].exit,SegmentExit::Complete){0}else{match fresh_invocation(){Ok(id)=>id,Err(e)=>return Err((e,Vec::new()))}};
   let prepared_segments=executable.as_ref().and_then(|exe|exe.machines.get(plan.name()).cloned());
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
-   remaining,options,waiting:None,request:None,finished:false,terminal_error:None,
+   options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
    program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
@@ -793,14 +772,6 @@ impl Frame{
  /// A reused frame runs the next message under that message's own options
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
  pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
- // A shared hard budget is also a progress counter observable by other
- // Actors. Reserve only the work actually executed: speculative leases
- // could falsely exhaust a sibling's quota and make fuel_used fall after
- // a cancellation. Scalar and generic paths use the same exact ledger.
- fn charge_shared(&self,work:u64)->Result<(),Error>{
-  if let Some(shared)=&self.options.shared{shared.charge(work)?;}
-  Ok(())
- }
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
   self.local_loop=None;
   control(options)?;
@@ -808,12 +779,10 @@ impl Frame{
   let live=machine.for_jit().reset_single_segment(state,args)?;
   let loading=1+(live as u64)/64;
   // Reuse must charge the same logical reload cost as a fresh frame.
-  let remaining=options.fuel.checked_sub(loading).ok_or(Error::FuelExceeded)?;
   let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let initial=live.saturating_mul(2).saturating_add(storage);
   if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
-  self.charge_shared(loading)?;
-  self.segment=0;self.remaining=remaining;self.finished=false;self.terminal_error=None;
+  self.segment=0;self.finished=false;self.terminal_error=None;
   self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
@@ -831,7 +800,6 @@ impl Frame{
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}
  pub(crate) fn code_image_is(&self,image:&Arc<CodeImage>)->bool{Arc::ptr_eq(&self.code,image)}
  pub fn is_finished(&self)->bool{self.finished}
- pub fn fuel_remaining(&self)->u64{self.remaining}
  pub fn statistics(&self)->crate::eval::Stats{self.stats}
  pub fn output(&self)->&[u8]{&self.output}
  pub fn take_output(&mut self)->Vec<u8>{std::mem::take(&mut self.output)}
@@ -869,9 +837,8 @@ impl Frame{
  fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
  fn charge(&mut self,work:u64)->Result<(),Error>{
   self.check_control()?;
-  if work>self.remaining{if let Some(shared)=&self.options.shared{shared.fail(Fault::FuelExceeded);}return Err(Error::FuelExceeded);}
-  self.charge_shared(work)?;
-  self.remaining-=work;self.stats.fuel_used+=work;Ok(())
+  self.stats.fuel_used=self.stats.fuel_used.saturating_add(work);
+  Ok(())
  }
  fn instruction_budget(&self,operation:Option<&nested::Op>)->Result<(u64,usize),Error>{
   let machine=self.machine.as_ref().ok_or_else(||Error::Plan("missing Owned async machine".into()))?;
@@ -884,7 +851,7 @@ impl Frame{
    if let Some(width)=width{bytes=width;}else{
     if let nested::Op::Const{value,..}=operation{bytes=crate::eval::logical_value_bytes(value)?;}
     for reg in crate::eval::operand_iter(operation){
-     bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Error::FuelExceeded)?;
+     bytes=bytes.checked_add(machine.register_bytes(reg)?).ok_or(Error::MemoryExceeded)?;
     }
    }
   }else{
@@ -942,7 +909,7 @@ impl Frame{
    let result=(||{
     let mut quantum=engine.quantum(budget);
     while quantum>0{
-     self.check_control()?;let before=self.remaining;
+     self.check_control()?;let before=self.stats.fuel_used;
      let machine=self.machine.as_ref().ok_or_else(||Error::Plan("native segment machine missing".into()))?;
      let function=Arc::clone(&machine.function);let cursor=machine.cursor;
      let operation=if cursor.entered{function.blocks[cursor.block].operations.get(cursor.next_op)}else{None};
@@ -992,13 +959,13 @@ impl Frame{
      }else{
       let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
       let depth=self.parents.len()+machine.call_depth()-1;
-      engine.execute(self.plan.name(),self.segment,self.machine.as_mut().unwrap(),&self.options,&mut self.remaining,&mut self.stats,memory,depth,&mut self.output,&mut self.output_used)?;
+      engine.execute(self.plan.name(),self.segment,self.machine.as_mut().unwrap(),&self.options,&mut self.stats,memory,depth,&mut self.output,&mut self.output_used)?;
      }
      let machine=self.machine.as_ref().unwrap();self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+machine.call_depth());
      let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
      if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
      self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
-     quantum=quantum.saturating_sub(before.saturating_sub(self.remaining).max(1));
+     quantum=quantum.saturating_sub(self.stats.fuel_used.saturating_sub(before).max(1));
     }
     engine.yielded();Ok(Poll::Yielded)
    })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
@@ -1010,7 +977,7 @@ impl Frame{
    let allow_native_seg=!self.strict_audit && !self.trace_terminal && !self.generic_jit_only;
    #[cfg(not(test))]
    let allow_native_seg=!self.strict_audit && !self.trace_terminal;
-   if allow_native_seg && self.remaining>0 {
+   if allow_native_seg {
     let at_entry=self.machine.as_ref().is_some_and(|m|
      m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
     );
@@ -1053,14 +1020,8 @@ impl Frame{
          }
          if params_ok {
           let non_replayable=meta.has_print || matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded);
-          let shared_cap=self.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-          let avail_fuel=if non_replayable || poll_budget>=4096{
-           self.remaining.min(shared_cap)
-          }else{
-           self.remaining.min(shared_cap).min(u64::from(quantum))
-          };
+          let quantum_limit=(!non_replayable && poll_budget<4096).then_some(u64::from(quantum));
           let jit_opts=crate::eval::Options{
-           fuel:avail_fuel,
            max_depth:avail_depth,
            max_memory_bytes:avail_mem,
            max_output_bytes:self.options.available_output(self.output_used),
@@ -1070,10 +1031,10 @@ impl Frame{
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
           let outcome=compiled.run_with_host(
-           seg_name,&params,&jit_opts,if seg_kind==HelperKind::Pure{None}else{send_host},false,
+           seg_name,&params,&jit_opts,if seg_kind==HelperKind::Pure{None}else{send_host},false,quantum_limit,
            ||crate::eval::Outcome{
             reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
-            error:Some(crate::eval::Error::FuelExceeded),
+            error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
            },
           );
           if let Some(outcome)=outcome {
@@ -1104,10 +1065,9 @@ impl Frame{
              if matches!(err,crate::eval::Error::OutputExceeded){
               self.options.fail_output_exceeded();
              }
-             let fuel_used=outcome.stats.fuel_used.min(self.remaining);
+             let fuel_used=outcome.stats.fuel_used;
              let _=self.charge(fuel_used);
              let mapped=match err{
-              crate::eval::Error::FuelExceeded=>Error::FuelExceeded,
               crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
               crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
               crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
@@ -1143,7 +1103,7 @@ impl Frame{
    if let Some(kernel)=kernel{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
-    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.remaining,&mut self.stats){return self.fail(error);}
+    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.stats){return self.fail(error);}
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
     if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
      let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
@@ -1320,10 +1280,8 @@ impl Frame{
   let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?)
    .and_then(|live|live.checked_add(bytes)).ok_or(Error::MemoryExceeded)?;
   if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
-  if let Some(shared)=self.options.shared.as_ref().filter(|b|external_reply&&b.is_control()){
+  if self.options.shared.as_ref().is_some_and(|b|external_reply&&b.is_control()){
    self.check_control()?;
-   shared.replenish_control();
-   self.remaining=self.options.fuel;
   }
   let work=1+bytes as u64/64;
   self.charge(work)?;
@@ -1365,11 +1323,6 @@ impl Frame{
   }
   if waiting.inline_dest.is_some()||waiting.inline_unit{
    let dest=waiting.inline_dest;
-   if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
-    
-    self.options.shared.as_ref().unwrap().replenish_control();
-    self.remaining=self.options.fuel;
-   }
    let _waiting=self.waiting.take().unwrap();
    let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
    if let (Some(dest),Some(val))=(dest,reply){
@@ -1387,11 +1340,6 @@ impl Frame{
    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
   }
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
-  if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
-   
-   self.options.shared.as_ref().unwrap().replenish_control();
-   self.remaining=self.options.fuel;
-  }
   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
   let mut waiting=self.waiting.take().unwrap();
   if waiting.bind_result{waiting.carry.push(reply.unwrap());}
@@ -1578,7 +1526,7 @@ fn phi_operand_cost(machine: &Machine, frame_work: u64) -> Result<u64, Error> {
         }
         has_copy = true;
         has_result |= matches!(machine.function.kinds[dest.0], ValueShape::Result(..));
-        bytes = bytes.checked_add(machine.register_bytes(*source)?).ok_or(Error::FuelExceeded)?;
+        bytes = bytes.checked_add(machine.register_bytes(*source)?).ok_or(Error::MemoryExceeded)?;
     }
     Ok(if !has_copy { 0 } else if has_result { 1 + bytes as u64 / 64 } else { frame_work })
 }
@@ -1616,14 +1564,14 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         for &reg in args{
          let shape=&machine.function.kinds[reg.0];
          let work=crate::eval::typed_value_work(machine.read_ref(reg)?,shape)?;
-         total=total.checked_add(work).ok_or(Error::FuelExceeded)?;
+         total=total.saturating_add(work);
         }
         total
       };
-      crate::eval::value_call_budget(0,input).map_err(|_|Error::FuelExceeded)?.0
+      crate::eval::value_call_budget(0,input).map_err(|_|Error::MemoryExceeded)?.0
      }
     };
-    r.base.checked_add(extra).ok_or(Error::FuelExceeded)?
+    r.base.saturating_add(extra)
    }else{work};
    if fuel!=0{
     frame.charge(fuel)?;
@@ -1931,7 +1879,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal && !self.frame.generic_jit_only;
   #[cfg(not(test))]
   let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal;
-  if allow_native && budget>0 && self.frame.remaining>0 {
+  if allow_native && budget>0 {
    let helper_jit=self.frame.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
     .cloned();
@@ -1960,14 +1908,8 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         }
        }
        if args_ok {
-        let shared_cap=self.frame.options.shared.as_ref().map_or(u64::MAX,|s|s.fuel.load(Ordering::Acquire));
-        let avail_fuel=if non_replayable || self.poll_budget>=4096{
-         self.frame.remaining.min(shared_cap)
-        }else{
-         self.frame.remaining.min(shared_cap).min(u64::from(budget))
-        };
+        let quantum_limit=(!non_replayable && self.poll_budget<4096).then_some(u64::from(budget));
         let jit_opts=crate::eval::Options{
-         fuel:avail_fuel,
          max_depth:avail_depth,
          max_memory_bytes:avail_mem,
          max_output_bytes:self.frame.options.available_output(self.frame.output_used),
@@ -1976,19 +1918,16 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          ..crate::eval::Options::default()
         };
         let host_arg = if kind == HelperKind::Pure { None } else { self.send_host };
-        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,host_arg,false,||crate::eval::Outcome{
+        let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,host_arg,false,quantum_limit,||crate::eval::Outcome{
          reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
-         error:Some(crate::eval::Error::FuelExceeded),
+         error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
         });
         if let Some(outcome)=outcome{
          if outcome.error.is_none(){
           let fuel_used=outcome.stats.fuel_used;
-          if fuel_used<=self.frame.remaining
-           && self.frame.options.shared.as_ref().is_none_or(|s|s.try_charge(fuel_used))
           {
            let out_res=self.frame.merge_jit_output(&outcome.output);
            self.budget(out_res)?;
-           self.frame.remaining-=fuel_used;
            self.frame.stats.fuel_used=self.frame.stats.fuel_used.saturating_add(fuel_used);
            self.frame.stats.steps=self.frame.stats.steps.saturating_add(fuel_used);
            self.frame.stats.max_depth=self.frame.stats.max_depth.max(base_depth.saturating_add(outcome.stats.max_depth));
@@ -2011,10 +1950,9 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
            self.frame.options.fail_output_exceeded();
           }
           // Never replay a side-effectful helper after it started executing.
-          let fuel_used=outcome.stats.fuel_used.min(self.frame.remaining);
+          let fuel_used=outcome.stats.fuel_used;
           let _=self.frame.charge(fuel_used);
           let err=match outcome.error.unwrap(){
-           crate::eval::Error::FuelExceeded=>Error::FuelExceeded,
            crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
            crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
            crate::eval::Error::OutputExceeded=>Error::OutputExceeded,

@@ -60,7 +60,7 @@ type OwnedOps=std::collections::HashSet<(usize,usize)>;
 pub struct Engine{module:Arc<Module>,entries:HashMap<(String,usize),Body>,helpers:HashMap<String,Body>,entry_owned:HashMap<(String,usize),OwnedOps>,helper_owned:HashMap<String,OwnedOps>}
 pub struct Registry{engines:HashMap<usize,Arc<Engine>>,module:Option<Arc<Module>>,ir_bytes:usize,entries:usize,symbols:Vec<(String,String,usize,usize)>}
 fn key(program:&Arc<OwnedProgram>)->usize{Arc::as_ptr(program) as usize}
-struct Call<'a>{options:&'a Options,remaining:&'a mut u64,stats:&'a mut crate::eval::Stats,error:Option<Error>,output:&'a mut Vec<u8>,output_used:&'a mut usize}
+struct Call<'a>{options:&'a Options,stats:&'a mut crate::eval::Stats,error:Option<Error>,output:&'a mut Vec<u8>,output_used:&'a mut usize}
 unsafe extern "C" fn emit(context:*mut c_void,data:*const u8,length:u64)->u32{
  let context=&mut *context.cast::<Call<'_>>();
  let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
@@ -78,9 +78,7 @@ unsafe extern "C" fn charge(context:*mut c_void,amount:u64)->u32{
  let context=&mut *context.cast::<Call<'_>>();
  let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
   crate::owned_async::control(context.options)?;
-  if amount>*context.remaining{if let Some(shared)=&context.options.shared{shared.fail(crate::Fault::FuelExceeded);}return Err(Error::FuelExceeded);}
-  if let Some(shared)=&context.options.shared{shared.charge(amount)?;}
-  *context.remaining-=amount;context.stats.fuel_used+=amount;context.stats.steps+=amount;Ok(())
+  context.stats.fuel_used=context.stats.fuel_used.saturating_add(amount);context.stats.steps=context.stats.steps.saturating_add(amount);Ok(())
  }));
  match result{Ok(Ok(()))=>0,Ok(Err(error))=>{context.error=Some(error);1},Err(_)=>{context.error=Some(Error::Plan("native quota callback panicked".into()));1}}
 }
@@ -92,7 +90,7 @@ impl Engine{
   let set=if machine.call_depth()==1{self.entry_owned.get(&(name.to_owned(),segment))}else{self.helper_owned.get(&machine.function.name)};
   set.is_some_and(|ops|ops.contains(&(machine.cursor.block,machine.cursor.next_op)))
  }
- pub(crate) fn execute(&self,name:&str,segment:usize,machine:&mut crate::Machine,options:&Options,remaining:&mut u64,stats:&mut crate::eval::Stats,memory:usize,depth:usize,captured:&mut Vec<u8>,output_used:&mut usize)->Result<(),Error>{
+ pub(crate) fn execute(&self,name:&str,segment:usize,machine:&mut crate::Machine,options:&Options,stats:&mut crate::eval::Stats,memory:usize,depth:usize,captured:&mut Vec<u8>,output_used:&mut usize)->Result<(),Error>{
   let body=if machine.call_depth()==1{self.entries.get(&(name.to_owned(),segment))}else{self.helpers.get(&machine.function.name)}
    .ok_or_else(||Error::Plan("native function missing; fallback is disabled".into()))?;
   let compiled=body.get(&(machine.cursor.block,machine.cursor.next_op)).ok_or_else(||Error::Plan("native checkpoint missing; fallback is disabled".into()))?;
@@ -132,7 +130,7 @@ impl Engine{
    out_heap.extend(outputs.iter_mut().map(BorrowedBuffer::as_mut_ptr));
    out_heap.as_mut_ptr()
   };
-  let mut context=Call{options,remaining,stats,error:None,output:captured,output_used};
+  let mut context=Call{options,stats,error:None,output:captured,output_used};
   let begin=unsafe{(self.module.begin)(charge,emit,(&mut context as *mut Call<'_>).cast(),limit as u64,initial as u64,(options.max_depth-depth) as u64)};
   if begin!=0{return Err(Error::MemoryExceeded);}
   let mut fuel=0;let status=unsafe{(compiled.entry)(in_ptr,out_ptr,&mut fuel)};let mut peak=0;

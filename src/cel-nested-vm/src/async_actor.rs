@@ -247,7 +247,7 @@ pub(crate) fn fault(error:&owned_async::Error)->Fault{
  match error{
   owned_async::Error::Cancelled=>Fault::Cancelled,owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
   owned_async::Error::Machine(fault)=>fault.clone(),
-  owned_async::Error::FuelExceeded=>Fault::FuelExceeded,owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+  owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
   owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
   owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
   other=>invalid(format!("async execution: {other:?}")),
@@ -1329,10 +1329,10 @@ mod prepared_tests{
   let mut actor=Actor::new(plan(0,1),Arc::new(CodeImage::new(1,[1;32],1,())),8,owned_async::Options::default()).unwrap();
   let (sender,_receiver)=mpsc::channel();
   let request=VmActorCall::new(1,vec![Value::U64(3)],sender);
-  let options=owned_async::Options{fuel:0,..Default::default()};
+  let options=owned_async::Options{max_memory_bytes:0,..Default::default()};
   match actor.start(request,options,Some(Arc::new(Mutex::new(CallReport::default())))){
-   Err((call,Fault::FuelExceeded))=>assert_eq!(call.arguments,vec![Value::U64(3)]),
-   _=>panic!("expected frame admission to reject the fuel budget"),
+   Err((call,Fault::MemoryExceeded))=>assert_eq!(call.arguments,vec![Value::U64(3)]),
+   _=>panic!("expected frame admission to reject the memory budget"),
   }
   assert_eq!(call(&mut actor),encode_typed(&celc_mir::sum_layout::ValueShape::U64,&Value::U64(1)).unwrap());
  }

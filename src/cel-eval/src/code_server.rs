@@ -336,10 +336,6 @@ impl Server {
             crate::SNIPPET_ENTRY,
             &[],
             crate::Options {
-                fuel: options
-                    .shared
-                    .as_ref()
-                    .map_or(options.fuel, |b| options.fuel.min(b.fuel_available())),
                 max_depth: options.max_depth,
                 max_memory_bytes: options.max_memory_bytes,
                 max_output_bytes: options.max_output_bytes.min(MAX_APPLY_OUTPUT_BYTES),
@@ -347,10 +343,6 @@ impl Server {
                 deadline: options.deadline,
             },
         );
-        if let Some(b) = options.shared {
-            b.charge(outcome.stats.fuel_used)
-                .map_err(|e| format!("{e:?}"))?;
-        }
         if let Some(error) = outcome.error {
             return Err(error.to_string());
         }
@@ -520,10 +512,6 @@ impl Server {
             symbol,
             &args,
             crate::Options {
-                fuel: options
-                    .shared
-                    .as_ref()
-                    .map_or(options.fuel, |b| options.fuel.min(b.fuel_available())),
                 max_depth: options.max_depth,
                 max_memory_bytes: options.max_memory_bytes,
                 max_output_bytes: options
@@ -534,10 +522,6 @@ impl Server {
                 deadline: options.deadline,
             },
         );
-        if let Some(b) = options.shared {
-            b.charge(outcome.stats.fuel_used)
-                .map_err(|e| format!("{e:?}"))?;
-        }
         if let Some(error) = outcome.error {
             return Err(error.to_string());
         }

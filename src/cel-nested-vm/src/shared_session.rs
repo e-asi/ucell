@@ -112,7 +112,7 @@ impl Backend {
         if retained>=options.max_memory_bytes{return Err(Error::MemoryExceeded);}
         let private_deadline=Instant::now()+Duration::from_millis(1000);
         let call=match cell.actor.try_call_with_options(handler,arguments,crate::owned_async::Options{
-            fuel:options.fuel,deadline:Some(options.deadline.map_or(private_deadline,|d|d.min(private_deadline))),cancel:None,max_depth:options.max_depth,
+            deadline:Some(options.deadline.map_or(private_deadline,|d|d.min(private_deadline))),cancel:None,max_depth:options.max_depth,
             max_memory_bytes:options.max_memory_bytes-retained,max_output_bytes:options.max_output_bytes,..Default::default()
         }){Ok(call)=>call,Err(rejected)=>return Ok(effect(err(format!("{:?}",rejected.fault))))};
         let mut interrupted=None;

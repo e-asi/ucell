@@ -22,7 +22,6 @@ struct TestArgs {
     filter: Option<String>,
     json: bool,
     allow_io: bool,
-    fuel: Option<u64>,
     timeout_ms: Option<u64>,
     memory_bytes: Option<usize>,
 }
@@ -59,7 +58,6 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
     let mut filter: Option<String> = None;
     let mut json = false;
     let mut allow_io = false;
-    let mut fuel = None;
     let mut timeout_ms = None;
     let mut memory_bytes = None;
     let mut i = 0usize;
@@ -77,16 +75,6 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
                 i += 1;
                 let pat = args.get(i).ok_or("--filter requires a pattern")?;
                 filter = Some(pat.clone());
-                i += 1;
-            }
-            "--fuel" => {
-                i += 1;
-                let n = args
-                    .get(i)
-                    .ok_or("--fuel requires an integer")?
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --fuel value")?;
-                fuel = Some(n);
                 i += 1;
             }
             "--timeout-ms" => {
@@ -111,7 +99,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--fuel N] [--timeout-ms N] [--memory-bytes N] [--json]"
+                    "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--timeout-ms N] [--memory-bytes N] [--json]"
                         .into(),
                 );
             }
@@ -130,7 +118,6 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
         filter,
         json,
         allow_io,
-        fuel,
         timeout_ms,
         memory_bytes,
     })
@@ -308,9 +295,6 @@ fn run_suite(args: TestArgs) -> i32 {
         .unwrap_or_default();
 
     let mut base_options = Options::default();
-    if let Some(f) = args.fuel {
-        base_options.fuel = f;
-    }
     if let Some(m) = args.memory_bytes {
         base_options.max_memory_bytes = m;
     }

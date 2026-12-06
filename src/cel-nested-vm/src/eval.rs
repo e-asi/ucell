@@ -62,7 +62,6 @@ pub(crate) fn initial_jit_promotion_threshold()->u64{
 
 #[derive(Clone,Debug)]
 pub struct Options{
- pub fuel:u64,
  pub max_depth:usize,
  pub max_memory_bytes:usize,
  pub max_output_bytes:usize,
@@ -71,7 +70,7 @@ pub struct Options{
 }
 impl Default for Options{
  fn default()->Self{Self{
-  fuel:u64::MAX,max_depth:4096,max_memory_bytes:usize::MAX,
+  max_depth:4096,max_memory_bytes:usize::MAX,
   max_output_bytes:usize::MAX,deadline:None,cancel:None,
  }}
 }
@@ -84,13 +83,13 @@ impl Options{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
- InvalidPlan(String),InvalidValue(String),FuelExceeded,DepthExceeded,
+ InvalidPlan(String),InvalidValue(String),DepthExceeded,
  MemoryExceeded,OutputExceeded,Cancelled,DeadlineExceeded,ShutdownTimeout,Runtime(Fault),
 }
 impl Error{
  pub fn code(&self)->&'static str{match self{
   Self::InvalidPlan(_)=>"E_INVALID_PLAN",Self::InvalidValue(_)=>"E_INVALID_VALUE",
-  Self::FuelExceeded=>"E_FUEL",Self::DepthExceeded=>"E_DEPTH",
+  Self::DepthExceeded=>"E_DEPTH",
   Self::MemoryExceeded=>"E_MEMORY",Self::OutputExceeded=>"E_OUTPUT",
   Self::Cancelled=>"E_CANCELLED",Self::DeadlineExceeded=>"E_DEADLINE",
   Self::ShutdownTimeout=>"E_SHUTDOWN_TIMEOUT",
@@ -110,7 +109,7 @@ impl std::error::Error for Error{}
 impl From<Fault> for Error{
  fn from(error:Fault)->Self{match error{
   Fault::Cancelled=>Self::Cancelled,Fault::DeadlineExceeded=>Self::DeadlineExceeded,
-  Fault::FuelExceeded=>Self::FuelExceeded,Fault::DepthExceeded=>Self::DepthExceeded,Fault::MemoryExceeded=>Self::MemoryExceeded,
+  Fault::DepthExceeded=>Self::DepthExceeded,Fault::MemoryExceeded=>Self::MemoryExceeded,
   Fault::OutputExceeded=>Self::OutputExceeded,
   Fault::InvalidPlan(message)=>Self::InvalidPlan(message),
   Fault::InvalidValue(message)=>Self::InvalidValue(message),
@@ -186,16 +185,12 @@ impl SessionProgram{
   let memory_limit=options.max_memory_bytes;
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
-  let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
+  let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,caller_prefix:Vec::new(),options,frames:Vec::new(),
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
    else{
-    let executed=runner.memory(0).and_then(|()|runner.execute_compiled(&self.entry,parameters));
-    match executed{
-     Ok(reply)=>runner.settle_fuel().map(|()|reply),
-     Err(error)=>{let _=runner.settle_fuel();Err(error)}
-    }
+    runner.memory(0).and_then(|()|runner.execute_compiled(&self.entry,parameters))
    };
   runner.stats.peak_memory_bytes=runner.stats.peak_memory_bytes.saturating_add(output_spare).max(runner.output.capacity());
   let (reply,error,bindings)=match result{
@@ -448,14 +443,9 @@ impl Program{
     return out;
    }
   }
-  let mut runner=Runner{program:self,session:None,allow_native_callees:false,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
-  let result=match runner.execute(entry,parameters){
-   Ok(reply)=>runner.settle_fuel().map(|()|reply),
-   // A failing run still reports the fuel it actually spent. The original
-   // fault wins; an exhausted remainder is only a consequence of it.
-   Err(error)=>{let _=runner.settle_fuel();Err(error)}
-  };
+  let mut runner=Runner{program:self,session:None,allow_native_callees:false,caller_prefix:Vec::new(),options,frames:Vec::new(),
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
+  let result=runner.execute(entry,parameters);
   let (reply,error)=match result{Ok(reply)=>(reply,None),Err(error)=>(None,Some(error))};
   if engine==Engine::Tiered{
    if let Some(&id)=self.function_ids.get(entry){
@@ -471,7 +461,6 @@ impl Program{
 fn requires_metered_kernel(options:&Options)->bool{
  let relaxed=Options::default();
  options.cancel.is_some()||options.deadline.is_some()
-  ||options.fuel<relaxed.fuel
   ||options.max_depth<relaxed.max_depth
   ||options.max_memory_bytes<relaxed.max_memory_bytes
   ||options.max_output_bytes<relaxed.max_output_bytes
@@ -520,7 +509,7 @@ pub(super) fn binary_reader_width(op:celc_parser::value_builtins::ValueBuiltin)-
 }
 // Bounds shared by interpreted value calls and the JIT codec helper.
 pub(super) fn value_call_budget(input_bytes:usize,input_work:u64)->Result<(u64,usize),Error>{
- let work=work_add(input_work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?;
+ let work=input_work.saturating_mul(4).saturating_add(1);
  let bytes=add(mul(input_bytes,44)?,1024)?;
  Ok((work,bytes))
 }
@@ -534,7 +523,7 @@ fn unavailable_register(reg:Reg)->Error{
 }
 fn add(a:usize,b:usize)->Result<usize,Error>{a.checked_add(b).ok_or(Error::MemoryExceeded)}
 fn mul(a:usize,b:usize)->Result<usize,Error>{a.checked_mul(b).ok_or(Error::MemoryExceeded)}
-fn work_add(a:u64,b:u64)->Result<u64,Error>{a.checked_add(b).ok_or(Error::FuelExceeded)}
+fn work_add(a:u64,b:u64)->Result<u64,Error>{Ok(a.saturating_add(b))}
 fn children_metric(result:&mut Metric,values:&[Value],capacity:usize)->Result<(),Error>{
  result.bytes=add(result.bytes,mul(capacity,size_of::<Value>())?)?;
  for value in values{
@@ -623,7 +612,7 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
   (ValueShape::Map(_),Value::Map(entries))
    if shape.map_parts().is_ok_and(|(key,value)|fixed_scalar(key)&&fixed_scalar(value))=>Ok(Metric{
     bytes:add(slot,entries.storage_bytes())?,
-    work:work_add(1,(entries.len() as u64).checked_mul(2).ok_or(Error::FuelExceeded)?)?,
+    work:1u64.saturating_add((entries.len() as u64).saturating_mul(2)),
    }),
   _=>metric(value),
  }
@@ -632,11 +621,11 @@ pub(super) fn typed_logical_bytes(value:&Value,shape:&ValueShape)->Result<usize,
  typed_metric(value,shape).map(|metric|metric.bytes).map_err(|error|Fault::InvalidValue(error.to_string()))
 }
 pub(super) fn typed_value_work(value:&Value,shape:&ValueShape)->Result<u64,Fault>{
- typed_metric(value,shape).map(|metric|metric.work).map_err(|_|Fault::FuelExceeded)
+ typed_metric(value,shape).map(|metric|metric.work).map_err(|_|Fault::MemoryExceeded)
 }
 pub(super) fn entry_copy_cost(value:&Value,shape:&ValueShape)->Result<(usize,u64),Error>{
  let input=typed_metric(value,shape)?;
- Ok((input.bytes,input.work.checked_mul(4).ok_or(Error::FuelExceeded)?))
+ Ok((input.bytes,input.work.saturating_mul(4)))
 }
 struct Frame<'a>{machine:Machine,prepared:&'a PreparedFunction,slots:Vec<RegisterSlot>,bytes:usize,return_to:Option<Reg>,inline_scalars:bool,scalar_validated:Option<crate::resumable_jit::ScalarValidated>}
 #[derive(Default)]
@@ -841,15 +830,12 @@ impl<'a> Frame<'a>{
   Ok(())
  }
 }
-/// Settle accumulated work in batches. Check before executing a charge that
-/// reaches the remaining quota, even if the current batch is small.
-const FUEL_GRANULE:u64=256;
 /// Cancellation and deadlines are sampled at this stride rather than polled on
 /// every dispatched operation. BEAM never reads a clock in its inner loop; it
 /// counts reductions and lets the scheduler decide when to look.
 const CONTROL_INTERVAL:u32=1024;
 struct Runner<'a>{
- program:&'a Program,options:Options,remaining:u64,pending:u64,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
+ program:&'a Program,options:Options,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
  session:Option<&'a SessionProgram>,allow_native_callees:bool,caller_prefix:Vec<crate::owned_async::FrameLocation>,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
 }
@@ -858,25 +844,7 @@ impl<'a> Runner<'a>{
   self.options.check_control()
  }
  fn charge(&mut self,work:u64)->Result<(),Error>{
-  self.pending=self.pending.saturating_add(work);
-  if self.pending>=FUEL_GRANULE{return self.settle_fuel();}
-  // A quota smaller than one granule must still stop inside its own size,
-  // so exhaustion is also detected when the pending work reaches the budget.
-  if self.pending>=self.remaining{return self.settle_fuel();}
-  Ok(())
- }
- /// Bill the pending work in one step, including the final partial batch.
- fn settle_fuel(&mut self)->Result<(),Error>{
-  let work=std::mem::take(&mut self.pending);
-  if work>self.remaining{
-   // Report only what the budget could cover; the fault itself carries the
-   // fact that the program tried to spend more.
-   self.stats.fuel_used+=self.remaining;
-   self.remaining=0;
-   return Err(Error::FuelExceeded);
-  }
-  self.remaining-=work;
-  self.stats.fuel_used+=work;
+  self.stats.fuel_used=self.stats.fuel_used.saturating_add(work);
   Ok(())
  }
  /// Sample cancellation and deadline once per control interval.
@@ -894,7 +862,7 @@ impl<'a> Runner<'a>{
  fn preflight(&mut self,inputs:Metric,growth:usize)->Result<(),Error>{
   // Shared Machine operations may clone inputs, validate an output and build
   // a temporary result/hash index. Reserve a deliberately conservative bound.
-  if !self.prepaid { self.charge(work_add(inputs.work.checked_mul(4).ok_or(Error::FuelExceeded)?,1)?)?; }
+  if !self.prepaid { self.charge(inputs.work.saturating_mul(4).saturating_add(1))?; }
   self.memory(add(mul(inputs.bytes,4)?,growth)?)
  }
  fn input(&self,registers:impl IntoIterator<Item=Reg>)->Result<Metric,Error>{
@@ -936,7 +904,7 @@ impl<'a> Runner<'a>{
   // Host input copies precede the first guest reduction.
   if self.session.is_none() && self.stats.backend=="cranelift-jit"
    && function.compiled.get().and_then(|r|r.as_ref().ok()).is_some_and(|body|body.ordinary){
-   self.charge(input.work.checked_mul(4).ok_or(Error::FuelExceeded)?)?;
+   self.charge(input.work.saturating_mul(4))?;
    self.memory(add(mul(input.bytes,4)?,Frame::storage(&function.function)?)?)?;
   }else{self.preflight(input,Frame::storage(&function.function)?)?;}
   let frame=Frame::new(function,parameters.iter().cloned().map(Ok),None,
@@ -954,7 +922,7 @@ impl<'a> Runner<'a>{
    if !interruptible&&!cursor.entered{
     if let Some(jumps)=prepared.flow.empty_jumps(cursor.block){
      let base=add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?;
-     if self.remaining>=jumps.fuel&&base<=self.options.max_memory_bytes{
+     if base<=self.options.max_memory_bytes{
       self.charge(jumps.fuel)?;
       self.memory(0)?;
       self.stats.steps=self.stats.steps.saturating_add(jumps.fuel);
@@ -1094,23 +1062,16 @@ impl<'a> Runner<'a>{
   let Some(mut bundle)=plan.get(block,operation)else{return Ok(false);};
   let base=add(add(self.live_bytes,self.retained_bytes)?,self.output.len())?;
   let Some(room)=self.options.max_memory_bytes.checked_sub(base)else{return Ok(false);};
-  // Bundles bill against what is left of the current granule, so they can
-  // never spend fuel the slow path has not settled yet.
-  let available=self.remaining.saturating_sub(self.pending);
-  if available<bundle.fuel||bundle.scratch>room{
+  if bundle.scratch>room{
    return Ok(false);
   }
-  // Scalar-only edges leave heap ownership and the live-memory base
-  // unchanged. Execute a bounded span and publish the exact accounting
-  // once. If the next entry or bundle cannot fit, leave it for the
-  // ordinary runner so that any limit failure occurs at the same step.
-  let mut remaining=available;
+  let mut spent:u64=0;
   let mut steps=0;
   let mut scratch=0;
   let mut followed=0;
   let result=loop{
    let completed=bundle.execute(&mut frame.machine,&mut frame.slots);
-   remaining-=completed.fuel;
+   spent=spent.saturating_add(completed.fuel);
    steps+=completed.steps;
    scratch=scratch.max(completed.scratch);
    if completed.result.is_err(){break completed.result;}
@@ -1124,7 +1085,7 @@ impl<'a> Runner<'a>{
    }else{None};
    let (op,entry_fuel,entry_scratch)=phi.map_or((0,1,0),|phi|(phi.count,phi.fuel,phi.scratch));
    let Some(next)=plan.get(cursor.block,op)else{break Ok(());};
-   if remaining<entry_fuel+next.fuel||entry_scratch.max(next.scratch)>room{break Ok(());}
+   if entry_scratch.max(next.scratch)>room{break Ok(());}
    if interruptible{
     // The dispatch loop polls before the first bundle. Poll again at every
     // chained edge, before committing the next entry and its accounting.
@@ -1133,17 +1094,16 @@ impl<'a> Runner<'a>{
    if let Some(phi)=phi{phi.apply(&mut frame.slots);}
    frame.machine.cursor.entered=true;
    frame.machine.cursor.next_op=op;
-   remaining-=entry_fuel;
+   spent=spent.saturating_add(entry_fuel);
    steps+=1;
    scratch=scratch.max(entry_scratch);
    bundle=next;
    followed+=1;
   };
-  self.pending=self.pending.saturating_add(available-remaining);
+  self.stats.fuel_used=self.stats.fuel_used.saturating_add(spent);
   self.stats.steps=self.stats.steps.saturating_add(steps);
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(base+scratch);
   result?;
-  if self.pending>=FUEL_GRANULE{self.settle_fuel()?;}
   Ok(true)
  }
  fn preflight_vector_edge(&mut self,edge:&PhiEdge)->Result<(),Error>{
@@ -1184,7 +1144,7 @@ impl<'a> Runner<'a>{
     let key=self.input([*key])?;
     let value=value.map(metric).transpose()?.unwrap_or_default();
     Ok(Metric{bytes:add(key.bytes,value.bytes)?,work:work_add(value.work,
-     key.work.checked_mul(probes.max(1) as u64).ok_or(Error::FuelExceeded)?)?})
+     key.work.saturating_mul(probes.max(1) as u64))?})
    }
    Op::Index{source,index,..} if matches!(machine.function.kinds[source.0],ValueShape::Map(_))=>{
     let Value::Map(entries)=machine.read_ref(*source)? else{unreachable!("checked Map")};
@@ -1230,7 +1190,7 @@ impl<'a> Runner<'a>{
    let removed=if matches!(op,Op::MapRemove{..}){
     work.value.map(metric).transpose()?.unwrap_or_default().bytes
    }else{0};
-   let probe_work=(work.probes as u64).checked_mul(frame.get(*key)?.work).ok_or(Error::FuelExceeded)?;
+   let probe_work=(work.probes as u64).saturating_mul(frame.get(*key)?.work);
    let work=work_add(probe_work,if work.rebuild{held.work}else{0})?;
    self.preflight(inputs,add(self.growth(op)?,add(storage,removed)?)?)?;
    return self.charge(work);
@@ -1320,7 +1280,7 @@ impl<'a> Runner<'a>{
    };
    let inputs=Metric{
     bytes:add(key_cost.bytes,val_metric.bytes)?,
-    work:work_add(val_metric.work,key_cost.work.checked_mul(probes.max(1) as u64).ok_or(Error::FuelExceeded)?)?,
+    work:val_metric.work.saturating_add(key_cost.work.saturating_mul(probes.max(1) as u64)),
    };
    (inputs,out_val.0,out_val.1)
   };
@@ -1346,7 +1306,7 @@ impl<'a> Runner<'a>{
    let work=entries.update_work(frame.machine.read_ref(key)?,true);
    let old_val_metric=work.value.map(metric).transpose()?;
    let storage_growth=if work.allocates{add(mul(entries.storage_bytes(),3)?,2048)?}else{0};
-   let probe_work=(work.probes as u64).checked_mul(frame.get(key)?.work).ok_or(Error::FuelExceeded)?;
+   let probe_work=(work.probes as u64).saturating_mul(frame.get(key)?.work);
    let total_work=work_add(probe_work,if work.rebuild{held.work}else{0})?;
    (work.position,work.slot,entries.storage_bytes(),old_val_metric,storage_growth,total_work,held)
   };
@@ -1399,7 +1359,7 @@ impl<'a> Runner<'a>{
    let old_key_metric=if old_val_metric.is_some(){Some(metric(frame.machine.read_ref(key)?)?)}else{None};
    let storage_growth=if work.allocates{add(mul(entries.storage_bytes(),3)?,2048)?}else{0};
    let removed_bytes=old_val_metric.map_or(0,|m|m.bytes);
-   let probe_work=(work.probes as u64).checked_mul(frame.get(key)?.work).ok_or(Error::FuelExceeded)?;
+   let probe_work=(work.probes as u64).saturating_mul(frame.get(key)?.work);
    let total_work=work_add(probe_work,if work.rebuild{held.work}else{0})?;
    (work.position,work.slot,entries.storage_bytes(),old_key_metric,old_val_metric,add(storage_growth,removed_bytes)?,total_work,held)
   };
@@ -1724,16 +1684,13 @@ mod vector_tests{
   frame.machine.cursor.entered=true;
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
-  let mut runner=Runner{program:&program,session:None,allow_native_callees:false,caller_prefix:Vec::new(),remaining:options.fuel,options,frames:Vec::new(),
-   pending:0,prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+  let mut runner=Runner{program:&program,session:None,allow_native_callees:false,caller_prefix:Vec::new(),options,frames:Vec::new(),
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
   runner.push(frame).unwrap();
   runner.control().unwrap();
   // Simulate a flag set after dispatch has polled and the bundle has started.
   cancel.store(true,Ordering::Release);
   assert_eq!(runner.execute_bundle(0,0,true),Err(Error::Cancelled));
-  // Fuel is billed per granule now, so publish the pending one before reading
-  // the counters that the cancelled prefix already earned.
-  runner.settle_fuel().unwrap();
   let cursor=runner.frames[0].machine.cursor;
   assert_eq!((cursor.block,cursor.entered,cursor.next_op),(1,false,0));
   assert_eq!(runner.stats.fuel_used,bundle.fuel);
@@ -1766,10 +1723,10 @@ mod vector_tests{
   assert_eq!(failed.error,Some(Error::Runtime(Fault::Arithmetic)));
   assert_eq!(failed.output,b"value=18446744073709551615");
 
-  let cases=(0..=success.stats.fuel_used).map(|fuel|Options{fuel,..Default::default()})
-   .chain([Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Default::default()},
+  let cases=[Options::default(),
+    Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Default::default()},
     Options{max_memory_bytes:success.stats.peak_memory_bytes,..Default::default()},
-    Options{max_output_bytes:7,..Default::default()},Options{max_depth:1,..Default::default()}]);
+    Options{max_output_bytes:7,..Default::default()},Options{max_depth:1,..Default::default()}];
   let flag=Arc::new(AtomicBool::new(false));
   let deadline=Instant::now()+Duration::from_secs(30);
   let controlled=[(Some(Arc::clone(&flag)),None),(None,Some(deadline))];
@@ -1913,16 +1870,14 @@ mod vector_tests{
   assert_eq!(success.reply,Some(Value::U64(736)));
   let cases=[
    ("fold",values.as_slice(),Options::default()),
-   ("fold",values.as_slice(),Options{fuel:success.stats.fuel_used-20,..Options::default()}),
    ("fold",values.as_slice(),Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Options::default()}),
    ("fold",overflow.as_slice(),Options::default()),
    ("index",invalid_index.as_slice(),Options::default()),
   ];
   let bundled=cases.iter().map(|(name,args,options)|mir(&program,name,args,options.clone())).collect::<Vec<_>>();
-  assert_eq!(bundled[1].error,Some(Error::FuelExceeded));
-  assert_eq!(bundled[2].error,Some(Error::MemoryExceeded));
-  assert!(matches!(bundled[3].error,Some(Error::Runtime(_))));
-  assert!(matches!(bundled[4].error,Some(Error::InvalidValue(_))));
+  assert_eq!(bundled[1].error,Some(Error::MemoryExceeded));
+  assert!(matches!(bundled[2].error,Some(Error::Runtime(_))));
+  assert!(matches!(bundled[3].error,Some(Error::InvalidValue(_))));
   for function in &mut program.functions{
    assert!(function.bundles.take().is_some());
    function.flow=Flow::default();
@@ -1952,9 +1907,10 @@ mod vector_tests{
   let bad_args=[sequence(6),Value::U64(7),Value::U64(2)];
   let success=mir(&program,"find",&success_args,Options::default());
   assert_eq!(success.reply,Some(Value::U64(3)));
-  let mut limits=(0..=success.stats.fuel_used).step_by(7).map(|fuel|Options{fuel,..Options::default()}).collect::<Vec<_>>();
-  limits.push(Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Options::default()});
-  limits.push(Options::default());
+  let limits=vec![
+   Options{max_memory_bytes:success.stats.peak_memory_bytes-1,..Options::default()},
+   Options::default(),
+  ];
   let measured=limits.iter().map(|options|mir(&program,"find",&success_args,options.clone())).collect::<Vec<_>>();
   let bad=mir(&program,"find",&bad_args,Options::default());
   assert!(matches!(bad.error,Some(Error::InvalidValue(_))));
@@ -2015,11 +1971,8 @@ mod vector_tests{
     7=>assert_eq!(result.error,Some(Error::InvalidValue("sequence index must be nonnegative".into()))),
     _=>assert_eq!(result.error,Some(Error::Runtime(Fault::Arithmetic))),
    }
-   let fuel=result.stats.fuel_used;
-   for allowance in [fuel.saturating_sub(1),fuel,fuel+1]{
-    let options=Options{fuel:allowance,..Options::default()};
-    checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
-   }
+   let options=Options::default();
+   checked.push((name,args.clone(),options,result));
   }
   for function in &mut program.functions{function.bundles=None;function.flow=Flow::default();}
   for (name,args,options,expected) in checked{
@@ -2049,16 +2002,9 @@ mod vector_tests{
    assert_eq!(cold.stats.backend,"cranelift-jit");
    assert_eq!(cold.reply,success.reply);
    assert_eq!(cold.output,success.output);
-   let too_small=program.run("read",&args,Options{fuel:len as u64,..Options::default()});
-   assert_eq!(too_small.error,Some(Error::FuelExceeded));
-   assert!(too_small.output.is_empty());
-   // Entry preflight still bills four fuel units per input byte.
+   // Entry preflight still accounts four fuel units per input byte.
    let work=success.stats.fuel_used-4*len as u64;
    assert_eq!(work,*operation_fuel.get_or_insert(work),"buffer length {len}");
-   assert_eq!(run(&args,Options{fuel:success.stats.fuel_used,..Options::default()}),success);
-   let tight=run(&args,Options{fuel:success.stats.fuel_used-1,..Options::default()});
-   assert_eq!(tight.error,Some(Error::FuelExceeded));
-   assert_eq!(tight.output,b"before");
    for (index,diagnostic) in [(-1,"sequence index must be nonnegative"),(len as i64,"binary index out of bounds")]{
     let mut invalid=args.clone();
     invalid[1]=Value::I64(index);
@@ -2088,11 +2034,8 @@ mod vector_tests{
   let success=run(&args,Options::default());
   assert_eq!(success.error,None);
   assert_eq!(success.reply,Some(Value::Bytes(vec![1,2,3,4,5,6,7,8,255].into())));
-  let exact=Options{fuel:success.stats.fuel_used,max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
+  let exact=Options{max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
   assert_eq!(run(&args,exact.clone()),success);
-  let low_fuel=run(&args,Options{fuel:exact.fuel-1,..exact.clone()});
-  assert_eq!(low_fuel.error,Some(Error::FuelExceeded));
-  assert_eq!(low_fuel.output,b"before");
   let low_memory=run(&args,Options{max_memory_bytes:exact.max_memory_bytes-1,..exact});
   assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
   for (byte,diagnostic) in [(-1,"sequence index must be nonnegative"),(256,"binary byte must be in 0..255")]{
@@ -2103,7 +2046,7 @@ mod vector_tests{
   }
   args[0]=Value::Bytes(vec![0;celc_mir::sum_layout::MAX_HEAP_BYTES].into());
   args[1]=Value::I64(0);
-  let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
+  let options=Options{max_memory_bytes:256*1024*1024,..Options::default()};
   let grown=run(&args,options);
   assert_eq!(grown.error,None);
   assert_eq!(grown.output,b"before");
@@ -2146,17 +2089,14 @@ mod vector_tests{
   let reuse=run("reuse",&args,Options::default());
   assert_eq!(reuse.error,None);
   assert_eq!(reuse.reply,Some(Value::U64(10)));
-  let options=Options{fuel:success.stats.fuel_used,max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
+  let options=Options{max_memory_bytes:success.stats.peak_memory_bytes,..Options::default()};
   assert_eq!(run("join",&args,options.clone()),success);
-  let low_fuel=run("join",&args,Options{fuel:options.fuel-1,..options.clone()});
-  assert_eq!(low_fuel.error,Some(Error::FuelExceeded));
-  assert_eq!(low_fuel.output,b"before");
   let low_memory=run("join",&args,Options{max_memory_bytes:options.max_memory_bytes-1,..options});
   assert_eq!(low_memory.error,Some(Error::MemoryExceeded));
 
   let half=celc_mir::sum_layout::MAX_HEAP_BYTES/2;
   let large=[Value::Bytes(vec![0;half].into()),Value::Bytes(vec![0;half+1].into())];
-  let options=Options{fuel:200_000_000,max_memory_bytes:256*1024*1024,..Options::default()};
+  let options=Options{max_memory_bytes:256*1024*1024,..Options::default()};
   let joined=run("join",&large,options);
   assert_eq!(joined.error,None);
   assert_eq!(joined.output,b"before");
@@ -2213,10 +2153,7 @@ mod vector_tests{
    let result=program.run_with_engine(name,&args,Options::default(),Engine::Mir);
    assert_eq!(result.error,None,"{name}");
    assert_eq!(result.reply,Some(reply),"{name}");
-   for fuel in 0..=result.stats.fuel_used{
-    let options=Options{fuel,..Options::default()};
-    checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
-   }
+   checked.push((name,args.clone(),Options::default(),result.clone()));
    let options=Options{max_memory_bytes:result.stats.peak_memory_bytes-1,..Options::default()};
    checked.push((name,args.clone(),options.clone(),program.run_with_engine(name,&args,options,Engine::Mir)));
    let options=Options{cancel:Some(Arc::new(AtomicBool::new(false))),..Options::default()};
@@ -2224,19 +2161,8 @@ mod vector_tests{
   }
   for function in &mut program.functions{function.bundles=None;function.flow=Flow::default();}
   for (name,args,options,expected) in checked{
-   let fuel=options.fuel;
    let actual=program.run_with_engine(name,&args,options,Engine::Mir);
-   // Fuel is billed per granule, so a bundled span commits before its cost is
-   // published: an exhausted quota can surface one step later on that path.
-   if matches!(expected.error,Some(Error::FuelExceeded)){
-    assert_eq!(actual.reply,expected.reply,"{name}, fuel={fuel}");
-    assert_eq!(actual.output,expected.output,"{name}, fuel={fuel}");
-    assert_eq!(actual.stats.peak_memory_bytes,expected.stats.peak_memory_bytes,"{name}, fuel={fuel}");
-    assert!(actual.stats.steps.abs_diff(expected.stats.steps)<=1,"{name}, fuel={fuel}");
-    assert!(actual.stats.fuel_used<=fuel+1,"{name}, fuel={fuel}");
-   }else{
-    assert_eq!(actual,expected,"{name}, fuel={fuel}");
-   }
+   assert_eq!(actual,expected,"{name}");
   }
  }
 }
@@ -2335,14 +2261,11 @@ mod session_tests{
   let baseline=ordinary.run_resumable("entry",&parameters,Options::default());
   assert_eq!(baseline.error,None);
   let program=SessionProgram::new(plan).unwrap();
-  for options in [Options{fuel:baseline.stats.fuel_used,..Options::default()},
-   Options{max_memory_bytes:baseline.stats.peak_memory_bytes,..Options::default()}]{
-   let result=program.run(&parameters,options);
-   assert!(matches!(result.outcome.error,Some(Error::FuelExceeded|Error::MemoryExceeded)));
-   assert_eq!(result.outcome.output,baseline.output);
-   assert_eq!(result.outcome.reply,None);
-   assert!(result.bindings.is_empty());
-  }
+  let result=program.run(&parameters,Options{max_memory_bytes:baseline.stats.peak_memory_bytes,..Options::default()});
+  assert_eq!(result.outcome.error,Some(Error::MemoryExceeded));
+  assert_eq!(result.outcome.output,baseline.output);
+  assert_eq!(result.outcome.reply,None);
+  assert!(result.bindings.is_empty());
  }
 
  #[test]
@@ -2399,26 +2322,6 @@ mod jit_control_tests{
    assert!(!std::ptr::eq(first,other));
   });
  }
- #[test]
- fn jit_must_honour_a_strict_fuel_budget(){
-  let program=program();
-  let args=[Value::U64(512),Value::U64(7)];
-  let strict=Options{fuel:1,..Options::default()};
-  let interpreted=program.run_with_engine("loop_sum",&args,strict.clone(),Engine::Mir);
-  assert_eq!(interpreted.error,Some(Error::FuelExceeded));
-  let jitted=program.run_jit("loop_sum",&args,strict);
-  assert_eq!(jitted.error,Some(Error::FuelExceeded),
-   "JIT silently ignored a strict fuel budget: {jitted:?}");
-  assert_eq!(jitted.reply,None,"a strict budget must not publish a reply");
-  // A budget just below the default is enough to finish the loop, so an
-  // metered backend must charge the loop on success as well.
-  let tight=Options{fuel:Options::default().fuel-1,..Options::default()};
-  let rerouted=program.run_jit("loop_sum",&args,tight);
-  assert_eq!(rerouted.error,None,"{rerouted:?}");
-  assert_eq!(rerouted.stats.backend,"cranelift-jit");
-  assert!(rerouted.stats.fuel_used>0);
- }
-
  /// A compiled kernel has no accounting. Returning `Stats::default()` on a
  /// successful JIT result publishes "0 fuel, 0 steps, 0 bytes" as if it were a
  /// real measurement; callers cannot distinguish it from a program that
@@ -2427,7 +2330,7 @@ mod jit_control_tests{
  fn jit_stats_must_not_masquerade_as_real_accounting(){
   let program=program();
   let args=[Value::U64(512),Value::U64(7)];
-  let relaxed=Options{fuel:u64::MAX,..Options::default()};
+  let relaxed=Options::default();
   let jitted=program.run_jit("loop_sum",&args,relaxed.clone());
   assert_eq!(jitted.error,None,"{jitted:?}");
   let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::Mir);
@@ -2440,9 +2343,9 @@ mod jit_control_tests{
   assert!(jitted.stats.jit_unaccounted,"a native kernel was reported as accounted");
   assert!(!interpreted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
   // The fail-safe must report real accounting after rerouting, not a marker.
-  let strict=Options{fuel:1,..Options::default()};
+  let strict=Options{cancel:Some(Arc::new(AtomicBool::new(true))),..Options::default()};
   let rerouted=program.run_jit("loop_sum",&args,strict);
-  assert_eq!(rerouted.error,Some(Error::FuelExceeded),"{rerouted:?}");
+  assert_eq!(rerouted.error,Some(Error::Cancelled),"{rerouted:?}");
   assert!(!rerouted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
  }
  #[test]
@@ -2465,10 +2368,7 @@ mod jit_control_tests{
  fn strict_controls_fall_back_without_disabling_the_jit_fast_path(){
   let relaxed=Options::default();
   assert!(!requires_metered_kernel(&relaxed),"default options lost the JIT fast path");
-  assert!(!requires_metered_kernel(&Options{fuel:u64::MAX,..relaxed.clone()}),
-   "the benchmark budget lost the JIT fast path");
   let strict=[
-   Options{fuel:relaxed.fuel-1,..relaxed.clone()},
    Options{cancel:Some(Arc::new(AtomicBool::new(false))),..relaxed.clone()},
    Options{deadline:Some(Instant::now()+std::time::Duration::from_secs(30)),..relaxed.clone()},
    Options{max_memory_bytes:relaxed.max_memory_bytes-1,..relaxed.clone()},
@@ -2480,7 +2380,7 @@ mod jit_control_tests{
   let args=[Value::U64(512),Value::U64(7)];
   // A not-yet-expired deadline is the subtlest case: entry/exit checks pass,
   // but a long loop also needs an in-flight deadline check.
-  let options=strict[2].clone();
+  let options=strict[1].clone();
   let interpreted=program.run_with_engine("loop_sum",&args,options.clone(),Engine::Mir);
   let jitted=program.run_jit("loop_sum",&args,options);
   assert_eq!(jitted.error,interpreted.error);

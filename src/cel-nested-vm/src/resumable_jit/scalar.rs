@@ -132,7 +132,6 @@ struct Window<'a> {
     views: *mut ReadView,
     views_present: u64,
     cancel: *const bool,
-    shared_fuel: *const u64,
     shared_failed: *const bool,
     remaining: u64,
     quantum: u32,
@@ -157,14 +156,9 @@ struct Window<'a> {
     leaf_peak: u64,
     options: &'a Options,
     send_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
-    local_shared_fuel: bool,
     error: Option<Error>,
 }
 impl Window<'_> {
-    fn shared_budget_for_charge(&self) -> Option<&crate::owned_async::SharedBudget> {
-        self.options.shared.as_deref().filter(|_| !self.local_shared_fuel)
-    }
-
     fn fits_live(&self, live: usize) -> bool {
         self.base_bytes - self.live_bytes + 5 * live <= self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
     }
@@ -223,22 +217,9 @@ extern "C" fn deliver_scalar_send(state: &mut Window<'_>, site: &DirectSendSite)
     }
 }
 
-extern "C" fn check_policy(state: &mut Window<'_>, remaining: u64, work: u64) -> u32 {
+extern "C" fn check_policy(state: &mut Window<'_>, _remaining: u64, _work: u64) -> u32 {
     #[cfg(test)] test_counters::POLICY_CALLS.set(test_counters::POLICY_CALLS.get() + 1);
-    let result = (|| {
-        crate::owned_async::control(state.options)?;
-        if work > remaining {
-            if let Some(shared) = &state.options.shared {
-                shared.fail(Fault::FuelExceeded);
-            }
-            return Err(Error::FuelExceeded);
-        }
-        if let Some(shared) = state.shared_budget_for_charge() {
-            shared.charge(work)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
+    if let Err(error) = crate::owned_async::control(state.options) {
         state.error = Some(error);
         1
     } else {
@@ -338,8 +319,8 @@ impl LoopBlock {
 pub(crate) struct Kernel {
     field_checks: Vec<Box<[(usize, Payload)]>>,
     updates: HashMap<(usize, usize), Update>,
+    #[allow(dead_code)]
     send_sites: HashMap<(usize, usize), Box<DirectSendSite>>,
-    max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Arc<[Register]>,
     views: Arc<[ViewSpec]>,
@@ -357,7 +338,6 @@ pub(super) struct Plan {
     updates: HashMap<(usize, usize), Update>,
     leaves: HashMap<String, InlineLeaf>,
     send_sites: HashMap<(usize, usize), Box<DirectSendSite>>,
-    max_reduction: Option<u64>,
     blocks: Vec<Option<LoopBlock>>,
     registers: Vec<Register>,
     indices: Vec<Option<usize>>,
@@ -939,7 +919,6 @@ struct Meter {
     policy: V,
     sig: cranelift_codegen::ir::SigRef,
     cancel: V,
-    shared_fuel: V,
     shared_failed: V,
     fuel: Variable,
     quantum: Variable,
@@ -970,35 +949,16 @@ impl Meter {
         let denied = b.create_block();
         b.ins().brif(check, external, &[], allowed, &[]);
         b.switch_to_block(external);
-        let fuel = b.use_var(self.fuel);
-        let has_ledger = b.ins().icmp_imm(IntCC::NotEqual, self.shared_fuel, 0);
-        let local_credit = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, fuel, work as i64);
-        let native = b.ins().band(has_ledger, local_credit);
+        let native = b.ins().icmp_imm(IntCC::NotEqual, self.shared_failed, 0);
         let test_flags = b.create_block();
         b.ins().brif(native, test_flags, &[], host, &[]);
         b.switch_to_block(test_flags);
         let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), self.cancel);
         let failed = b.ins().atomic_load(types::I8, MemFlags::trusted(), self.shared_failed);
         let interrupted = b.ins().bor(cancelled, failed);
-        if work == 0 {
-            b.ins().brif(interrupted, host, &[], allowed, &[]);
-        } else {
-            let load = b.create_block();
-            let debit = b.create_block();
-            b.ins().brif(interrupted, host, &[], load, &[]);
-            b.switch_to_block(load);
-            let available = b.ins().atomic_load(types::I64, MemFlags::trusted(), self.shared_fuel);
-            let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, available, work as i64);
-            b.ins().brif(enough, debit, &[], host, &[]);
-            b.switch_to_block(debit);
-            let remaining = b.ins().iadd_imm(available, -(work as i64));
-            // Debit only work reached at this policy check. Contention or
-            // insufficient credit uses the ordinary host retry and fault path.
-            let previous = b.ins().atomic_cas(MemFlags::trusted(), self.shared_fuel, available, remaining);
-            let success = b.ins().icmp(IntCC::Equal, previous, available);
-            b.ins().brif(success, allowed, &[], host, &[]);
-        }
+        b.ins().brif(interrupted, host, &[], allowed, &[]);
         b.switch_to_block(host);
+        let fuel = b.use_var(self.fuel);
         let work = b.ins().iconst(types::I64, work as i64);
         let call = b.ins().call_indirect(self.sig, self.policy, &[self.state, fuel, work]);
         let failed = b.inst_results(call)[0];
@@ -1783,7 +1743,6 @@ impl Plan {
             updates,
             leaves,
             send_sites,
-            max_reduction: reductions.iter().max().copied(),
             blocks,
             registers,
             indices,
@@ -1946,7 +1905,6 @@ impl Plan {
             policy,
             sig,
             cancel,
-            shared_fuel: at(&mut b, state, ptr, std::mem::offset_of!(Window, shared_fuel)),
             shared_failed: at(&mut b, state, ptr, std::mem::offset_of!(Window, shared_failed)),
             fuel,
             quantum,
@@ -2260,7 +2218,6 @@ impl Plan {
             updates: self.updates,
             send_sites: self.send_sites,
             masks: masks.into(),
-            max_reduction: self.max_reduction,
             blocks: self.blocks,
             registers: self.registers.into(),
             views: self.views.into(),
@@ -2277,44 +2234,27 @@ impl Kernel {
         ancestor: usize,
         parent_depth: usize,
         q: &mut u32,
-        remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<(), Error> {
-        // Only an exclusive finite ledger can lend a native window its fuel
-        // without hiding credit or progress from another Actor. The frame's
-        // own remaining fuel bounds the loan, including a final oversized op.
-        // A send may pass on a clone of that ledger, so meter such kernels
-        // at their ordinary charge sites.
-        let local_shared_fuel = self.send_sites.is_empty() && options.shared.as_mut()
-            .filter(|budget| Arc::strong_count(budget) == 1)
-            .and_then(Arc::get_mut)
-            .is_some_and(|budget| !budget.is_control() && budget.failure().is_none() && budget.fuel_available() >= *remaining);
-        let before = *remaining;
-        let result = loop {
+        loop {
             match self.run_window(
                 &mut frame.machine,
                 &mut frame.validated,
                 options,
                 send_host,
-                local_shared_fuel,
                 ancestor,
                 parent_depth,
                 q,
-                remaining,
                 stats,
             ) {
                 Ok(true) => continue,
                 result => break result.map(|_| ()),
             }
-        };
-        if local_shared_fuel {
-            options.shared.as_ref().expect("exclusive scalar budget").charge(before - *remaining)?;
         }
-        result
     }
 
     /// Execute a synchronous resumable frame through the compiled scalar loop
-    /// kernel in bounded reduction chunks so `low_fuel` stays false on hot loops.
+    /// kernel in bounded reduction chunks.
     pub(crate) fn run_sync(
         &self,
         machine: &mut Machine,
@@ -2322,27 +2262,24 @@ impl Kernel {
         options: &Options,
         ancestor: usize,
         parent_depth: usize,
-        remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<(), Error> {
         const SYNC_CHUNK: u32 = 65_536;
         loop {
             let mut q = SYNC_CHUNK;
-            let before_remaining = *remaining;
+            let before_fuel = stats.fuel_used;
             match self.run_window(
                 machine,
                 validated,
                 options,
                 None,
-                false,
                 ancestor,
                 parent_depth,
                 &mut q,
-                remaining,
                 stats,
             )? {
                 true => continue,
-                false if q == 0 && *remaining > 0 && *remaining < before_remaining => continue,
+                false if q == 0 && stats.fuel_used > before_fuel => continue,
                 false => return Ok(()),
             }
         }
@@ -2354,11 +2291,9 @@ impl Kernel {
         validated: &mut Option<Validated>,
         options: &Options,
         send_host: Option<&dyn crate::owned_async::DirectSendHost>,
-        local_shared_fuel: bool,
         ancestor: usize,
         parent_depth: usize,
         q: &mut u32,
-        remaining: &mut u64,
         stats: &mut Stats,
     ) -> Result<bool, Error> {
         let Some(start) = &self.blocks[m.cursor.block] else { return Ok(false) };
@@ -2378,9 +2313,7 @@ impl Kernel {
             return Ok(false);
         }
         let external =
-            options.cancel.is_some() || options.deadline.is_some() || (options.shared.is_some() && !local_shared_fuel);
-        let max_cost = self.max_reduction.unwrap_or(1);
-        let low_fuel = *remaining < u64::from(*q).saturating_add(max_cost);
+            options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
         if validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
             let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(false) };
             *validated = Some(Validated {
@@ -2412,12 +2345,11 @@ impl Kernel {
         let mut views_inline = [std::mem::MaybeUninit::<ReadView>::uninit(); 8];
         let mut views_heap = Vec::new();
         static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let (shared_fuel, shared_failed) = options.shared.as_deref()
-            .filter(|_| options.deadline.is_none() && !local_shared_fuel)
-            .and_then(crate::owned_async::SharedBudget::scalar_fuel)
-            .map_or((std::ptr::null(), std::ptr::null()), |(fuel, failed)| {
-                (fuel.as_ptr().cast_const(), failed.as_ptr().cast_const())
-            });
+        let shared_failed = if options.deadline.is_none() {
+            options.shared.as_deref().map_or(&NEVER_CANCELLED, crate::owned_async::SharedBudget::failed_flag).as_ptr()
+        } else {
+            std::ptr::null()
+        };
         loop {
             let start = m.cursor;
             let Some(plan) = &self.blocks[start.block] else {
@@ -2465,23 +2397,21 @@ impl Kernel {
                 (view_cache.views_present & plan.reachable_views) == plan.reachable_views;
             let mut window = Window {
                 cancel: options.cancel.as_deref().unwrap_or(&NEVER_CANCELLED).as_ptr(),
-                shared_fuel,
                 shared_failed,
                 registers: m.registers.as_mut_ptr(),
                 sequence_proofs: &mut view_cache.sequence_proofs,
                 present: present.as_ptr(),
                 views: views_ptr,
                 views_present: active_views,
-                remaining: *remaining,
+                remaining: u64::MAX,
                 quantum: *q,
                 block: start.block as u32,
                 next_op: 0,
                 prev: start.predecessor.map_or(u32::MAX, |i| i as u32),
                 entered: 0,
                 touched: 0,
-                checked: u32::from(external || low_fuel),
-                bulk: u8::from(options.deadline.is_none() && (options.shared.is_none()
-                    || (local_shared_fuel && options.cancel.is_none()))),
+                checked: u32::from(external),
+                bulk: u8::from(!external),
                 stable: u8::from(checked.literals_match && all_reachable_views),
                 base_bytes: base,
                 past_peak: 0,
@@ -2496,7 +2426,6 @@ impl Kernel {
                 leaf_peak: 0,
                 options,
                 send_host,
-                local_shared_fuel,
                 error: None,
             };
             let label = if start.entered {
@@ -2547,10 +2476,9 @@ impl Kernel {
             budget.live = window.live_bytes;
             view_cache.views_checked &= !window.invalidated_views;
             view_cache.views_present &= !window.invalidated_views;
-            let used = *remaining - window.remaining;
-            stats.fuel_used += used;
-            stats.steps += used;
-            *remaining = window.remaining;
+            let used = u64::MAX - window.remaining;
+            stats.fuel_used = stats.fuel_used.saturating_add(used);
+            stats.steps = stats.steps.saturating_add(used);
             *q = window.quantum;
             m.cursor = Cursor {
                 block: window.block as usize,

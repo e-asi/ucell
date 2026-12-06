@@ -60,7 +60,6 @@ fn bench_p1_preemption_p99(workers: usize) {
         Config {
             max_actors: 64,
             frame: Options {
-                fuel: 500_000_000,
                 ..Default::default()
             },
             ..Default::default()
@@ -176,7 +175,6 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
         Config {
             max_actors: 32,
             frame: Options {
-                fuel: 500_000_000,
                 ..Default::default()
             },
             ..Default::default()

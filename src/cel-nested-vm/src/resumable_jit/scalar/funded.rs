@@ -202,19 +202,15 @@ pub(super) fn emit(
         }
         let q = b.use_var(met.quantum);
         let q64 = b.ins().uextend(types::I64, q);
-        let rem = b.use_var(met.fuel);
-        let avail = b.ins().umin(rem, q64);
         let enough = b
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, avail, bound[i]);
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, q64, bound[i]);
         let enter = b.ins().band(funded, enough);
         b.ins().brif(enter, ingress, &[], precise[i], &[]);
     }
     b.switch_to_block(ingress);
     let q = b.use_var(met.quantum);
-    let q64 = b.ins().uextend(types::I64, q);
-    let rem = b.use_var(met.fuel);
-    let granted = b.ins().umin(rem, q64);
+    let granted = b.ins().uextend(types::I64, q);
     b.def_var(slice_fuel, granted);
     for (i, &slot) in file.slots.iter().enumerate() {
         if slot.literal.is_some() || !used_slots[i] {

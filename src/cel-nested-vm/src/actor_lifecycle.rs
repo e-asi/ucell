@@ -20,7 +20,7 @@ impl ExitReason{
  }
 }
 pub(super) fn is_execution_failure(fault:&Fault)->bool{
- !matches!(fault,Fault::Cancelled|Fault::DeadlineExceeded|Fault::FuelExceeded|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded)
+ !matches!(fault,Fault::Cancelled|Fault::DeadlineExceeded|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum RestartPolicy{Permanent,Transient,Temporary}

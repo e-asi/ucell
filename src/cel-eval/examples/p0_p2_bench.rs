@@ -54,7 +54,6 @@ fn bench_p0_internal_send_burst(workers: usize) {
         Config {
             max_actors: 64,
             frame: Options {
-                fuel: 500_000_000,
                 ..Default::default()
             },
             ..Default::default()

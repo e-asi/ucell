@@ -67,7 +67,7 @@ fn main() {
     let (catalog, image) = compile_catalog(SOURCE);
     let mut vm = Vm::new(workers, 256).unwrap();
     let service = Service::attach_local(&vm, Config {
-        max_actors: 64, frame: Options { fuel: 500_000_000, ..Default::default() },
+        max_actors: 64, frame: Options::default(),
         ..Default::default()
     }, Arc::clone(&catalog), 0, None).unwrap();
     let spawn = |name: &str| service.spawn(catalog.plans()[name].clone(), Arc::clone(&image), 0).unwrap();

@@ -219,7 +219,6 @@ enum Code {
 fn fits_limits(stats: &crate::eval::Stats, budget: u32, options: &owned_async::Options) -> bool {
     options.max_depth >= stats.max_depth
         && options.max_memory_bytes >= stats.peak_memory_bytes
-        && options.fuel >= stats.fuel_used
         && u64::from(budget) >= stats.fuel_used
 }
 

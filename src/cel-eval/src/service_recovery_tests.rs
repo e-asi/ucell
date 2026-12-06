@@ -2,10 +2,10 @@ use super::*;
 use std::{net::TcpListener,time::{Duration,Instant}};
 use celc_mir::sum_layout::Value;
 fn address()->String{let socket=TcpListener::bind("127.0.0.1:0").unwrap();socket.local_addr().unwrap().to_string()}
-fn run(source:&str,native:bool,actors:usize,fuel:u64)->Execution{
+fn run(source:&str,native:bool,actors:usize,_fuel:u64)->Execution{
  let mut runtime=Runtime{io:Some(Default::default()),max_actors:actors,service:Some(ServiceConfig{control_handlers:vec!["Manager::Run".into()],..Default::default()}),..Default::default()};
  if native{runtime.native=Some(cel_nested_vm::native_segments::Config::new(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-recovery-native/{}",std::process::id()))));}
- evaluate_with_runtime(source,Mode::Program,Options{fuel,deadline:Some(Instant::now()+Duration::from_secs(20)),..Default::default()},runtime).unwrap()
+ evaluate_with_runtime(source,Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_secs(20)),..Default::default()},runtime).unwrap()
 }
 fn restart_source(address:&str)->String{format!(r#"
 actor Worker{{state{{socket:u64=0}}
@@ -54,7 +54,7 @@ fn frozen_recovery_service_request_expiry_retires_ready_supervision_and_specs(){
  "#);
  let mut runtime=Runtime{io:Some(Default::default()),max_actors:6,service:Some(ServiceConfig{control_handlers:vec!["Manager::Run".into()],request_timeout:Duration::from_millis(300)}),..Default::default()};
  runtime.handle_signals=false;
- let result=evaluate_with_runtime(&source,Mode::Program,Options{fuel:20000,deadline:Some(Instant::now()+Duration::from_secs(12)),..Default::default()},runtime).unwrap();
+ let result=evaluate_with_runtime(&source,Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_secs(12)),..Default::default()},runtime).unwrap();
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));drop(TcpListener::bind(address).unwrap());
 }
 #[test]
@@ -63,7 +63,7 @@ fn frozen_recovery_startup_attempts_have_private_finite_budgets(){
  on Burn()->Result<bool,String>{i:u64=0;while true{i+=1;}return Ok(true);}}
  actor Manager{on Run(counter:u64)->Result<bool,String>{
  good=supervise_start(Worker::Init(counter),"transient",8,10000,1000);case child_ready(good,Worker,3000)? of Some(worker) -> begin end; None -> begin return Err("retry failed"); end end assert(std::atomic::load_u64(counter)?==5);
- bad=supervise_start(Worker::Burn(),"transient",8,10000,1000);case child_ready(bad,Worker,3000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end
+ bad=supervise_start(Worker::Burn(),"temporary",1,10000,100);case child_ready(bad,Worker,3000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
  unsupervise(good,Worker);unsupervise(bad,Worker);return Ok(true);}}
  fn main()->Result<bool,String>{counter:u64=std::atomic::new_u64(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}"#;
  let result=run(source,false,12,8000);assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))),"{:?}",result.outcome);

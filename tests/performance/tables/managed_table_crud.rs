@@ -56,7 +56,6 @@ fn main() {
         Config {
             max_actors: workers + 1,
             frame: cel_nested_vm::owned_async::Options {
-                fuel: (count as u64).saturating_mul(10_000),
                 ..Default::default()
             },
             ..Default::default()

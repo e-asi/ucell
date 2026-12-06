@@ -3,7 +3,7 @@ use std::{sync::{Arc,atomic::AtomicBool},time::{Duration,Instant},net::TcpListen
 use celc_mir::sum_layout::Value;
 
 fn runtime()->Runtime{Runtime{service:Some(ServiceConfig::default()),..Default::default()}}
-fn options()->Options{Options{fuel:4000,deadline:Some(Instant::now()+Duration::from_secs(8)),..Default::default()}}
+fn options()->Options{Options{deadline:Some(Instant::now()+Duration::from_secs(8)),..Default::default()}}
 const REPEATED:&str=r#"
 actor Work{on Count(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}}
 fn main()->u64{
@@ -15,7 +15,7 @@ fn main()->u64{
  stop(worker,Work);return i;
 }"#;
 #[test]
-fn frozen_service_and_ordinary_runs_keep_their_explicit_fuel_policies(){
+fn frozen_service_and_ordinary_runs_complete_repeated_requests_and_report_fuel_used(){
  let service=evaluate_with_runtime(REPEATED,Mode::Program,options(),runtime()).unwrap();
  assert_eq!(service.outcome.error,None,"{:?}",service.outcome);
  assert_eq!(service.outcome.reply,Some(Value::U64(40)));
@@ -23,34 +23,33 @@ fn frozen_service_and_ordinary_runs_keep_their_explicit_fuel_policies(){
  let plain=evaluate(REPEATED,Mode::Program,options()).unwrap();
  assert_eq!(plain.outcome.error,None);
  assert_eq!(plain.outcome.reply,Some(Value::U64(40)));
- let shared=evaluate_with_runtime(REPEATED,Mode::Program,options(),Runtime{shared_actor_budget:true,..Default::default()}).unwrap();
- assert!(shared.outcome.error.is_some(),"explicit shared fuel must still bound the group");
 }
 #[test]
 fn frozen_service_shared_last_use_survives_request_reply_handoff(){
  let source=r#"actor Work{on Read()->Result<String,String>{t=std::table::new(8,1024)?;assert(std::table::put(t,<<"k">>,<<"kept">>) ?);got=std::table::get(t,<<"k">>) ?;assert(std::table::close(t)?);case got of Some(v) -> begin assert(len(v)==4);return Ok("kept"); end; None -> begin return Err("missing"); end end}}
  fn main()->Result<String,String>{work=spawn(Work);pending=request(work,Work::Read());case receive(pending,Work::Read,3000)? of Some(value) -> begin return value; end; None -> begin return Err("missing"); end end}"#;
- let result=evaluate_with_runtime(source,Mode::Program,Options{fuel:20000,deadline:Some(Instant::now()+Duration::from_secs(5)),..Default::default()},runtime()).unwrap();
+ let result=evaluate_with_runtime(source,Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_secs(5)),..Default::default()},runtime()).unwrap();
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);
  assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Text("kept".into())))));
 }
 const ISOLATION:&str=r#"actor Work{
  on Burn()->u64{n:u64=0;while true{n+=1;}return n;}
- on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(0);j:u64=0;while j<25{j+=1;}i+=1;}return i;}
+ on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(5);j:u64=0;while j<25{j+=1;}i+=1;}return i;}
  on Ping()->u64{return 7;}}
  fn main()->bool{work=spawn(Work);
- burn=request(work,Work::Burn());case receive(burn,Work::Burn,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end
- yielding=request(work,Work::Yielding());case receive(yielding,Work::Yielding,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end
+ burn=request(work,Work::Burn());case receive(burn,Work::Burn,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
+ yielding=request(work,Work::Yielding());case receive(yielding,Work::Yielding,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
  ping=request(work,Work::Ping());case receive(ping,Work::Ping,1000) of Ok(value) -> begin case value of Some(n) -> begin assert(n==7); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
  stop(work,Work);return true;}"#;
 #[test]
 fn frozen_service_cpu_exhaustion_and_yielding_request_do_not_poison_next_request(){
- let result=evaluate_with_runtime(ISOLATION,Mode::Program,options(),runtime()).unwrap();
+ let mut config=runtime();config.service.as_mut().unwrap().request_timeout=Duration::from_millis(80);
+ let result=evaluate_with_runtime(ISOLATION,Mode::Program,options(),config).unwrap();
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Bool(true)));
 }
 #[test]
 fn frozen_service_control_cpu_loop_is_still_bounded_and_selectors_checked(){
- let result=evaluate_with_runtime("fn main()->u64{n:u64=0;while true{n+=1;}return n;}",Mode::Program,options(),runtime()).unwrap();
+ let result=evaluate_with_runtime("fn main()->u64{n:u64=0;while true{n+=1;}return n;}",Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_millis(50)),..Default::default()},runtime()).unwrap();
  assert!(result.outcome.error.is_some());
  let mut config=runtime();config.check_only=true;config.service.as_mut().unwrap().control_handlers.push("Typo::Run".into());
  let error=evaluate_with_runtime(REPEATED,Mode::Program,options(),config).err().unwrap();
@@ -81,7 +80,7 @@ fn child_socket_cleanup(mode:u8){
  case receive(ping,Child::Ping,1000) of Ok(value) -> begin case value of Some(n) -> begin assert(n==7); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
  stop(parent,Parent);stop(child,Child);return true;}}"#);
  let mut config=runtime();config.io=Some(Default::default());config.service.as_mut().unwrap().request_timeout=Duration::from_millis(250);
- let result=evaluate_with_runtime(&source,Mode::Program,Options{fuel:20000,..options()},config).unwrap();
+ let result=evaluate_with_runtime(&source,Mode::Program,options(),config).unwrap();
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Bool(true)));
  accepted.recv_timeout(Duration::from_secs(1)).unwrap();peer.join().unwrap();assert!(closed.load(std::sync::atomic::Ordering::Acquire));
 }
@@ -107,11 +106,11 @@ fn frozen_service_failed_request_releases_shared_roots_and_successful_reply_reta
  on Fail()->Result<bool,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"tmp">>,<<"temporary">>) ?);n:u64=0;while true{n+=1;}return Ok(false);}
  on Make()->Result<u64,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"k">>,<<"retained">>) ?);return Ok(t);}}
  fn main()->Result<bool,String>{work=spawn(Work);i:u64=0;
- while i<20{failed=request(work,Work::Fail());case receive(failed,Work::Fail,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"FuelExceeded")); end end i+=1;}
+ while i<5{failed=request(work,Work::Fail());case receive(failed,Work::Fail,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end i+=1;}
  pending=request(work,Work::Make());
  case receive(pending,Work::Make,1000)? of Some(reply) -> begin t:u64=reply?;std::time::sleep_ms(30);case std::table::get(t,<<"k">>) ? of Some(v) -> begin assert(len(v)==8); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
  stop(work,Work);return Ok(true);}"#;
- let mut config=runtime();config.max_actors=8;
+ let mut config=runtime();config.max_actors=8;config.service.as_mut().unwrap().request_timeout=Duration::from_millis(25);
  let result=evaluate_with_runtime(source,Mode::Program,options(),config).unwrap();assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));
 }
 

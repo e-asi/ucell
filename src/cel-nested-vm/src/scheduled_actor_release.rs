@@ -192,7 +192,7 @@ impl CatalogUpgrade{
   let mut prepared=vec![];let mut bytes=0usize;
   for((((target,actors),guards),migrations),children)in self.targets.iter().zip(&actors).zip(&guards).zip(&self.migrations).zip(children){
    let mut states=vec![];let mut revisions=vec![];
-   let mut budget=crate::eval::Options{fuel:target.service.owner.config.frame.fuel,max_depth:target.service.owner.config.frame.max_depth,
+   let mut budget=crate::eval::Options{max_depth:target.service.owner.config.frame.max_depth,
     max_memory_bytes:target.service.owner.config.frame.max_memory_bytes,max_output_bytes:0,deadline:Some(self.deadline),..Default::default()};
    for(actor,state)in actors.iter().zip(guards){
     let plan=target.next.plans().values().find(|plan|plan.contract().actor_type_id==actor.actor_type).ok_or_else(||invalid("queued catalog lacks a member type"))?;

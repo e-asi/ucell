@@ -8,55 +8,8 @@ fn frame(source:&str,parameters:&[Value],options:Options)->Frame{
     Frame::with_program(Arc::new(CodeImage::new(1,[0;32],1,())),program,parameters,options).unwrap()
 }
 #[test]
-fn shared_credit_large_charge_is_exact_and_monotonic_at_every_boundary() {
-    let fuel = 1_000_000;
-    let ledger = Arc::new(SharedBudget::new(fuel, 64));
-    let mut execution = frame(
-        "async fn entry()->u64 { await std::time::sleep_ms(0); return 1; }",
-        &[],
-        Options { fuel, shared: Some(ledger.clone()), ..Default::default() },
-    );
-    for work in [1, 200_000, 1] {
-        let before = ledger.fuel_used();
-        execution.charge(work).unwrap();
-        assert_eq!(ledger.fuel_used(), before + work);
-        assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
-    }
-    assert_eq!(execution.poll(0), Poll::Yielded);
-    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
-    assert!(matches!(execution.poll(256), Poll::Awaiting(_)));
-    assert_eq!(ledger.fuel_used(), execution.statistics().fuel_used);
-}
-
-#[test]
-fn shared_credit_siblings_can_consume_exact_remaining_quota() {
-    let fuel = 100_000;
-    for ledger in [
-        Arc::new(SharedBudget::new(fuel, 64)),
-        Arc::new(SharedBudget::new(fuel, 64)).fork_service(false),
-        Arc::new(SharedBudget::new(fuel, 64)).fork_startup(),
-        Arc::new(SharedBudget::service_control(fuel, 64)),
-    ] {
-        let source = "async fn entry()->u64 { await std::time::sleep_ms(0); return 1; }";
-        let options = Options { fuel, shared: Some(ledger.clone()), ..Default::default() };
-        let mut a = frame(source, &[], options.clone());
-        let mut b = frame(source, &[], options);
-        a.charge(1).unwrap();
-        let used = a.statistics().fuel_used + b.statistics().fuel_used;
-        assert_eq!(ledger.fuel_used(), used);
-        b.charge(fuel - used).unwrap();
-        assert_eq!(ledger.fuel_used(), fuel);
-        assert_eq!(a.charge(1), Err(Error::FuelExceeded));
-        assert_eq!(ledger.failure(), Some(Fault::FuelExceeded));
-        drop(a);
-        drop(b);
-        assert_eq!(ledger.fuel_used(), fuel);
-    }
-}
-
-#[test]
 fn async_binary_readers_fit_a_small_budget_after_await() {
-    let options = Options { fuel: 4096, max_memory_bytes: 64 * 1024, ..Options::default() };
+    let options = Options { max_memory_bytes: 64 * 1024, ..Options::default() };
     let data = Value::Bytes(vec![65; 4096].into());
     for check in [
         "std::binary::read_i64(data, 0, 8, false) == 65",
@@ -270,7 +223,6 @@ fn prepared_program_retains_per_invocation_controls_and_values(){
  let image=Arc::new(CodeImage::new(1,[0;32],1,()));
  let make=|values:&[Value],options|Frame::with_executable(Arc::clone(&image),Arc::clone(&executable),values,options);
  assert!(matches!(make(&[Value::Bool(true)],Options::default()),Err(Error::ReplyType(_))));
- assert!(matches!(make(&[Value::I64(1)],Options{fuel:0,..Options::default()}),Err(Error::FuelExceeded)));
  assert!(matches!(make(&[Value::I64(1)],Options{max_memory_bytes:1,..Options::default()}),Err(Error::MemoryExceeded)));
  assert!(matches!(make(&[Value::I64(1)],Options{deadline:Some(Instant::now()),..Options::default()}),Err(Error::DeadlineExceeded)));
  let flag=Arc::new(AtomicBool::new(false));
@@ -354,10 +306,10 @@ fn an_ordinary_call_after_await_keeps_its_guest_fuel_across_slices() {
  let exe=Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&celc_parser::parse(&src).unwrap(),"entry").unwrap())).unwrap();
  let ordinary=crate::eval::Program::new(celc_mir::nested::lower(&celc_parser::parse(helper).unwrap()).unwrap()).unwrap();
  let native=|n|ordinary.run("sum",&[Value::U64(n)],Default::default()).stats.fuel_used;
- let run=|n,slice,fuel|{
-  let ledger=Arc::new(SharedBudget::new(fuel,64));
+ let run=|n,slice|{
+  let ledger=Arc::new(SharedBudget::new(64));
   let mut f=Frame::with_executable(Arc::new(CodeImage::new(1,[0;32],1,())),exe.clone(),&[Value::U64(n)],
-      Options{fuel,shared:Some(ledger.clone()),..Default::default()}).unwrap();
+      Options{shared:Some(ledger.clone()),..Default::default()}).unwrap();
   f.set_strict_audit(true);
   let mut awaits=0;
   let mut yields=0;
@@ -366,17 +318,15 @@ fn an_ordinary_call_after_await_keeps_its_guest_fuel_across_slices() {
    Poll::Awaiting(ticket)=>{f.take_request().unwrap();f.resume(ticket,None).unwrap();awaits+=1;},
    end=>break end,
   }};
-  assert_eq!(ledger.fuel_used(),f.statistics().fuel_used);
-  (result,ledger.fuel_used(),awaits,yields)
+  (result,f.statistics().fuel_used,awaits,yields)
  };
- let overhead=run(0,1,100_000).1;
+ let overhead=run(0,1).1;
  let expected=overhead+2*(native(64)-native(0));
  for slice in [1,16,64] {
-  let (result,used,awaits,yields)=run(64,slice,expected);
+  let (result,used,awaits,yields)=run(64,slice);
   assert_eq!(result,Poll::Complete(Some(Value::U64(4160))));
   assert_eq!((used,awaits),(expected,1));
   assert!(yields>0);
-  assert_eq!(run(64,slice,expected-1).0,Poll::Failed(Error::FuelExceeded));
  }
 }
 
@@ -386,11 +336,11 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
  let ast=celc_parser::parse(source).unwrap();
  let exe=Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast,"entry").unwrap())).unwrap();
  let image=Arc::new(CodeImage::new(1,[0;32],1,()));
- for (seed,fuel) in [(3,1_000_000),(u64::MAX-6,1_000_000),(3,180)]{
+ for seed in [3,u64::MAX-6]{
   let run=|slice,shared:bool|{
-   let shared=shared.then(||Arc::new(SharedBudget::new(fuel,64)));
+   let shared=shared.then(||Arc::new(SharedBudget::new(64)));
    let mut f=Frame::with_executable(image.clone(),exe.clone(),&[Value::U64(70),Value::U64(seed)],
-    Options{fuel,shared:shared.clone(),..Default::default()}).unwrap();
+    Options{shared:shared.clone(),..Default::default()}).unwrap();
    f.set_strict_audit(true);
    let end=if slice==0{
     // Execute only the general compiled body as the reference. The optimized
@@ -408,11 +358,10 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
     }
    }else{loop{match f.poll(slice){Poll::Yielded=>continue,done=>break done}}};
    let stats=f.statistics();assert_eq!(stats.backend,"cranelift-jit");
-   if let Some(shared)=shared{assert_eq!(shared.fuel_used(),stats.fuel_used);}
    (end,stats.steps,stats.fuel_used,stats.peak_memory_bytes)
   };
   let reference=run(0,false);
-  if seed==3&&fuel>180{assert_eq!(reference.0,Poll::Complete(Some(Value::U64(2418))));}
+  if seed==3{assert_eq!(reference.0,Poll::Complete(Some(Value::U64(2418))));}
   for slice in [1,4,16,256,16384]{for shared in [false,true]{assert_eq!(run(slice,shared),reference);}}
  }
 }
@@ -424,14 +373,13 @@ fn scalar_batches_match_the_single_step_jit_at_every_yield() {
           if i%2==0 -> begin acc+=i; end; _ -> begin acc+=2; end end
           i+=1;
         } return acc; }";
-    check_scalar_yields(source, 25, &[(1, 1_000_000), (u64::MAX-25, 1_000_000), (1, 301)],
+    check_scalar_yields(source, 25, &[1, u64::MAX-25],
         &[1, 2, 3, 7, 16, 31, 256]);
 }
 
 #[test]
 fn funded_nested_loops_preserve_each_resume_and_fault_prefix() {
     // Two headers, unequal branch lengths, and both forward and backward Phis.
-    // The late overflow and the low-fuel case exercise different side exits.
     let source = "async fn entry(n:u64,seed:u64)->u64 {
         i:u64=0; acc:u64=seed; while i<n {
             j:u64=0; while j<4 {
@@ -440,18 +388,18 @@ fn funded_nested_loops_preserve_each_resume_and_fault_prefix() {
             }
             i+=1;
         } return acc; }";
-    check_scalar_yields(source, 40, &[(7, 1_000_000), (u64::MAX-175, 1_000_000), (1, 1800)],
+    check_scalar_yields(source, 40, &[7, u64::MAX-175],
         &[7, 31, 32, 63, 256, 257, 16_384]);
 }
 
-fn check_scalar_yields(source: &str, n: u64, cases: &[(u64,u64)], slices: &[u32]) {
+fn check_scalar_yields(source: &str, n: u64, cases: &[u64], slices: &[u32]) {
     let ast = celc_parser::parse(source).unwrap();
     let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
     let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
-    for &(seed, fuel) in cases {
+    for &seed in cases {
         for &slice in slices {
             let new_frame = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(n), Value::U64(seed)],
-                Options { fuel, cancel: Some(Arc::new(AtomicBool::new(false))), ..Default::default() }).unwrap();
+                Options { cancel: Some(Arc::new(AtomicBool::new(false))), ..Default::default() }).unwrap();
             let mut fast = new_frame();
             fast.set_strict_audit(true);
             let mut reference = new_frame();
@@ -495,15 +443,15 @@ fn scalar_resume_revalidates_the_file_after_mutable_access() {
     let body = machine.take_jit_body().unwrap().1;
     let kernel = body.scalar.as_ref().unwrap();
     let mut quantum = 256;
-    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.stats).unwrap();
     assert_eq!(quantum, 0);
     let n = machine.function.parameters[0];
     machine.registers[n.0] = Some(Value::I64(-1));
-    let before = (machine.cursor, frame.remaining, frame.stats.steps);
+    let before = (machine.cursor, frame.stats.fuel_used, frame.stats.steps);
     quantum = 256;
-    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.remaining, &mut frame.stats).unwrap();
+    kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.stats).unwrap();
     assert_eq!(quantum, 256);
-    assert_eq!((machine.cursor, frame.remaining, frame.stats.steps), before);
+    assert_eq!((machine.cursor, frame.stats.fuel_used, frame.stats.steps), before);
 }
 
 #[test]
@@ -536,7 +484,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
                 }
             }
             assert_eq!(result, expected);
-            assert_eq!((actual.stats.steps, actual.remaining), (reference.stats.steps, reference.remaining));
+            assert_eq!((actual.stats.steps, actual.stats.fuel_used), (reference.stats.steps, reference.stats.fuel_used));
             if result != Poll::Yielded {
                 assert_eq!(result, Poll::Complete(Some(Value::I64(-55))));
                 break;
@@ -563,29 +511,31 @@ fn funded_scalar_block_observes_cancellation_before_charging_entry() {
     let machine = frame.machine.as_mut().unwrap();
     let body = machine.take_jit_body().unwrap().1;
     let kernel = body.scalar.as_ref().unwrap();
-    let before = (machine.cursor, frame.remaining, frame.stats.steps);
+    let before = (machine.cursor, frame.stats.fuel_used, frame.stats.steps);
     cancel.store(true, Ordering::Release);
     let mut quantum = 256;
     // Enter the compiled kernel directly so the outer poll's precheck
     // cannot mask a missing cancellation check in the funded block.
-    let result = kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum,
-                            &mut frame.remaining, &mut frame.stats);
+    let result = kernel.run(machine, &mut frame.options, None, 0, 0, &mut quantum, &mut frame.stats);
     assert_eq!(result, Err(Error::Cancelled));
     assert_eq!(quantum, 256);
-    assert_eq!((machine.cursor, frame.remaining, frame.stats.steps), before);
+    assert_eq!((machine.cursor, frame.stats.fuel_used, frame.stats.steps), before);
 }
 
 #[test]
 fn cooperative_word_loop_observes_shared_cancellation_while_running(){
  let source="async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}";
- let cancel=Arc::new(AtomicBool::new(false));let ledger=Arc::new(SharedBudget::new(u64::MAX,64));
- let mut f=frame(source,&[Value::U64(u64::MAX)],Options{cancel:Some(cancel.clone()),shared:Some(ledger.clone()),fuel:u64::MAX,..Default::default()});
- let worker=std::thread::spawn(move||loop{match f.poll(16384){Poll::Yielded=>continue,done=>return done}});
+ let cancel=Arc::new(AtomicBool::new(false));let ledger=Arc::new(SharedBudget::new(64));
+ let mut f=frame(source,&[Value::U64(u64::MAX)],Options{cancel:Some(cancel.clone()),shared:Some(ledger.clone()),..Default::default()});
+ let polls=Arc::new(std::sync::atomic::AtomicU64::new(0));
+ let seen=Arc::clone(&polls);
+ let worker=std::thread::spawn(move||loop{match f.poll(16384){Poll::Yielded=>{seen.fetch_add(1,Ordering::Release);continue},done=>return (done,f.statistics().fuel_used)}});
  let until=Instant::now()+std::time::Duration::from_secs(3);
- while ledger.fuel_used()<600 && Instant::now()<until{std::thread::yield_now();}
+ while polls.load(Ordering::Acquire)<2 && Instant::now()<until{std::thread::yield_now();}
  cancel.store(true,Ordering::Release);
- assert_eq!(worker.join().unwrap(),Poll::Failed(Error::Cancelled));
- assert!(ledger.fuel_used()>=600);
+ let (done,used)=worker.join().unwrap();
+ assert_eq!(done,Poll::Failed(Error::Cancelled));
+ assert!(used>=600);
 }
 
 #[test]
@@ -1127,7 +1077,7 @@ fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> 
         let a = fast.statistics();
         let b = reference.statistics();
         if let (Some(a), Some(b)) = (&fast.options.shared, &reference.options.shared) {
-            assert_eq!((a.fuel_used(), a.failure()), (b.fuel_used(), b.failure()));
+            assert_eq!(a.failure(), b.failure());
         }
         assert_eq!(
             (a.fuel_used, a.steps, a.peak_memory_bytes, a.max_depth),
@@ -1159,76 +1109,26 @@ fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> 
 }
 
 #[test]
-fn scalar_send_keeps_unused_credit_visible_to_other_work() {
-    struct Sibling;
-    impl DirectSendHost for Sibling {
-        fn send_inline(&self, _: &str, _: u64, _: u64, payload: DirectArgs, options: &Options) -> Result<(), Fault> {
-            assert_eq!(payload.as_slice(), &[Value::U64(9)]);
-            options.shared.as_ref().unwrap().charge(150).map_err(|_| Fault::FuelExceeded)
-        }
-    }
-    let source = r#"actor Receiver { on Push(value:u64) {} }
-        actor Sender { on Blast(target:ActorRef<Receiver>,n:u64,value:u64)->u64 {
-            i:u64=0;
-            while i<n { send(target,Receiver::Push(value+i)); i+=1; }
-            return i;
-        } }"#;
-    let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
-    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
-    let catalog = crate::local_actor::Catalog::compile(&ast, image.clone()).unwrap();
-    let program = catalog.plans()["Sender"].handler_program(1).unwrap().clone();
-    let executable = Executable::prepare(Arc::new(program)).unwrap();
-    let args = [Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::U64(1), Value::U64(9)];
-    let budget = Arc::new(SharedBudget::new(200, 0));
-    let mut frame = Frame::with_executable(image, executable, &args, Options {
-        shared: Some(budget.clone()), ..Options::default()
-    }).unwrap();
-    assert!(matches!(frame.poll_with_send(40, Some(&Sibling)), Poll::Complete(_)));
-    assert_eq!(budget.failure(), None);
-    assert_eq!(budget.fuel_used(), 150 + frame.statistics().fuel_used);
-}
-
-#[test]
-fn scalar_exclusive_fuel_matches_the_published_ledger_on_exit_and_failure() {
-    let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i;i+=1;}return x;}";
-    let program = celc_async_mir::owned::lower_program(&celc_parser::parse(source).unwrap(), "entry").unwrap();
-    let executable = Executable::prepare(Arc::new(program)).unwrap();
-    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
-    let frame = |fuel| Frame::with_executable(
-        image.clone(), executable.clone(), &[Value::U64(64)],
-        Options { fuel, shared: Some(Arc::new(SharedBudget::new(fuel, 0))), ..Options::default() },
-    ).unwrap();
-    for slice in [1, 7, 256] {
-        assert_eq!(compare_frames(frame(1000), frame(1000), slice), Poll::Complete(Some(Value::U64(2019))));
-        assert_eq!(compare_frames(frame(31), frame(31), slice), Poll::Failed(Error::FuelExceeded));
-    }
-}
-
-#[test]
-fn scalar_shared_fuel_charges_exactly_at_native_block_entries() {
+fn scalar_shared_budget_and_deadline_policy_checks_match_reference() {
     use crate::resumable_jit::scalar_test_counters as hits;
 
     let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i;i+=1;}return x;}";
     let program = celc_async_mir::owned::lower_program(&celc_parser::parse(source).unwrap(), "entry").unwrap();
     let executable = Executable::prepare(Arc::new(program)).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
-    let new_frame = |fuel, deadline| Frame::with_executable(
+    let new_frame = |deadline| Frame::with_executable(
         image.clone(), executable.clone(), &[Value::U64(64)],
-        Options { shared: Some(Arc::new(SharedBudget::new(fuel, 0))), deadline, ..Options::default() },
+        Options { shared: Some(Arc::new(SharedBudget::new(0))), deadline, ..Options::default() },
     ).unwrap();
 
     hits::reset();
-    assert_eq!(compare_frames(new_frame(1000, None), new_frame(1000, None), 7),
+    assert_eq!(compare_frames(new_frame(None), new_frame(None), 7),
         Poll::Complete(Some(Value::U64(2019))));
     assert_eq!(hits::POLICY_CALLS.get(), 0);
 
-    assert!(matches!(compare_frames(new_frame(31, None), new_frame(31, None), 7),
-        Poll::Failed(Error::FuelExceeded)));
-    assert!(hits::POLICY_CALLS.get() > 0);
-
     hits::reset();
     let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
-    assert_eq!(compare_frames(new_frame(1000, deadline), new_frame(1000, deadline), 7),
+    assert_eq!(compare_frames(new_frame(deadline), new_frame(deadline), 7),
         Poll::Complete(Some(Value::U64(2019))));
     assert!(hits::POLICY_CALLS.get() > 0);
 }
@@ -1276,7 +1176,7 @@ fn scalar_send_loop_resumes_dynamic_payloads_and_preserves_the_effect_prefix() {
     let label = Value::Text("hello".into());
     let args = [Value::U64(10), Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::U64(6), label.clone()];
     let new_frame = || Frame::with_executable(image.clone(), executable.clone(), &args,
-        Options { shared: Some(Arc::new(SharedBudget::new(1_000, 0))), ..Options::default() }).unwrap();
+        Options { shared: Some(Arc::new(SharedBudget::new(0))), ..Options::default() }).unwrap();
 
     for (slice, fail_at) in [(1, None), (32, None), (32, Some(3))] {
         let mut fast = new_frame();
@@ -1342,24 +1242,24 @@ fn scalar_inline_sends_preserve_metering_payload_order_and_fault_cursor() {
     let executable = Executable::prepare(Arc::new(catalog.plans()["Sender"].handler_program(1).unwrap().clone())).unwrap();
     assert!(executable.local_loop.is_none());
     let args = [Value::Record(vec![Value::U64(9), Value::U64(13)]), Value::I64(6)];
-    let make = |fuel, panic_at| {
-        let shared = Arc::new(SharedBudget::new(fuel, 0));
+    let make = |panic_at| {
+        let shared = Arc::new(SharedBudget::new(0));
         let mut frame = Frame::with_executable(image.clone(), executable.clone(), &args,
             Options { shared: Some(shared.clone()), ..Options::default() }).unwrap();
         frame.trace_terminal = true;
         (frame, Host { messages: RefCell::default(), panic_at, shared })
     };
 
-    for (slice, fuel, panic_at) in [(1, 1000, None), (32, 1000, None), (32, 1000, Some(5)), (32, 9, None)] {
-        let (mut fast, host) = make(fuel, panic_at);
-        let (mut reference, reference_host) = make(fuel, panic_at);
+    for (slice, panic_at) in [(1, None), (32, None), (32, Some(5))] {
+        let (mut fast, host) = make(panic_at);
+        let (mut reference, reference_host) = make(panic_at);
         reference.generic_jit_only = true;
         hits::reset();
         let terminal = loop {
             let result = fast.poll_with_send(slice, Some(&host));
             assert_eq!(result, reference.poll_with_send(slice, Some(&reference_host)));
             assert_eq!(*host.messages.borrow(), *reference_host.messages.borrow());
-            assert_eq!(host.shared.fuel_used(), reference_host.shared.fuel_used());
+            assert_eq!(host.shared.failure(), reference_host.shared.failure());
             let a = fast.statistics();
             let b = reference.statistics();
             assert_eq!((a.fuel_used, a.steps, a.peak_memory_bytes), (b.fuel_used, b.steps, b.peak_memory_bytes));
@@ -1370,16 +1270,12 @@ fn scalar_inline_sends_preserve_metering_payload_order_and_fault_cursor() {
         if let Some(sent) = panic_at {
             assert_eq!(host.messages.borrow().len(), sent);
             assert_eq!(terminal, Poll::Failed(Error::Machine(Fault::InvalidPlan("panic in resumable native primitive".into()))));
-        } else if fuel == 1000 {
+        } else {
             assert!(matches!(terminal, Poll::Complete(_)));
             let expected: Vec<_> = (0..6).flat_map(|i| [vec![Value::I64(i - 7)], Vec::new()]).collect();
             assert_eq!(*host.messages.borrow(), expected);
-        } else {
-            assert_eq!(terminal, Poll::Failed(Error::FuelExceeded));
         }
-        if fuel == 1000 {
-            assert!(hits::INLINE_SENDS.get() > 0, "slice {slice}");
-        }
+        assert!(hits::INLINE_SENDS.get() > 0, "slice {slice}");
     }
 }
 
@@ -1554,10 +1450,6 @@ fn scalar_leaf_slices_faults_and_frame_limits() {
     }
     for opts in [
         Options {
-            fuel: 9,
-            ..Default::default()
-        },
-        Options {
             max_depth: 1,
             ..Default::default()
         },
@@ -1602,8 +1494,6 @@ fn scalar_records_result_enters_both_hot_blocks() {
     for slice in [1, 7, 4096] {
         assert_eq!(compare_kernel(&faulting, &[Value::U64(64)], Options::default(), slice),
                    Poll::Failed(Error::Machine(Fault::Arithmetic)));
-        assert_eq!(compare_kernel(&src, &[Value::U64(64)], Options { fuel: 1000, ..Default::default() }, slice),
-                   Poll::Failed(Error::FuelExceeded));
     }
 }
 
@@ -1642,17 +1532,16 @@ fn scalar_record_append_preserves_budget_at_commit_boundaries() {
     let ast = celc_parser::parse(src).unwrap();
     let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
     let image = Arc::new(CodeImage::new(1,[0;32],1,()));
-    let build = |shared, memory| Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(32)],
-        Options { shared: Some(Arc::new(SharedBudget::new(shared,0))), max_memory_bytes: memory,
+    let build = |memory| Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(32)],
+        Options { shared: Some(Arc::new(SharedBudget::new(0))), max_memory_bytes: memory,
         deadline: Some(Instant::now()+std::time::Duration::from_secs(300)), ..Default::default() }).unwrap();
     let limit = Options::default().max_memory_bytes;
-    let mut reference = build(1_000_000, limit);
+    let mut reference = build(limit);
     reference.generic_jit_only = true;
     while reference.poll(4096) == Poll::Yielded {}
     let peak = reference.statistics().peak_memory_bytes;
-    let fuel = reference.statistics().fuel_used;
     // Observe an actual handoff after the record commit and before VecPush.
-    let mut split = build(fuel, peak);
+    let mut split = build(peak);
     let mut saw_pending_push = false;
     while split.poll(1) == Poll::Yielded {
         let m = split.machine.as_ref().unwrap();
@@ -1667,12 +1556,9 @@ fn scalar_record_append_preserves_budget_at_commit_boundaries() {
     assert!(saw_pending_push);
     for slice in [1, 2, 7, 31, 4096] {
         hits::reset();
-        assert_eq!(compare_frames(build(fuel, peak), build(fuel, peak), slice), Poll::Complete(Some(Value::U64(31))));
+        assert_eq!(compare_frames(build(peak), build(peak), slice), Poll::Complete(Some(Value::U64(31))));
         if slice == 4096 { assert!(hits::RECORD_PUSHES.get() >= 28); }
-        assert_eq!(compare_frames(build(fuel, peak-1), build(fuel, peak-1), slice), Poll::Failed(Error::MemoryExceeded));
-        for credit in [fuel/3, fuel/2, fuel-1] {
-            assert_eq!(compare_frames(build(credit, peak), build(credit, peak), slice), Poll::Failed(Error::FuelExceeded));
-        }
+        assert_eq!(compare_frames(build(peak-1), build(peak-1), slice), Poll::Failed(Error::MemoryExceeded));
     }
 }
 
@@ -1750,7 +1636,7 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
     ))
     .unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
-    let build = |bad: bool, credit: u64, limit: usize| {
+    let build = |bad: bool, limit: usize| {
         let mut map = celc_mir::ordered_map::OrderedMap::default();
         for i in (1..32).step_by(2) {
             map.put(
@@ -1764,19 +1650,18 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
             &[Value::Map(map), Value::U64(32)],
             Options {
                 max_memory_bytes: limit,
-                shared: Some(Arc::new(SharedBudget::new(credit, 0))),
+                shared: Some(Arc::new(SharedBudget::new(0))),
                 deadline: Some(Instant::now() + std::time::Duration::from_secs(300)),
                 ..Default::default()
             },
         )
         .unwrap()
     };
-    let mut oracle = build(false, 1_000_000, 64 << 20);
+    let mut oracle = build(false, 64 << 20);
     oracle.generic_jit_only = true;
     while oracle.poll(1) == Poll::Yielded {}
     let peak = oracle.statistics().peak_memory_bytes;
-    let fuel = oracle.statistics().fuel_used;
-    let mut one = build(false, fuel, peak);
+    let mut one = build(false, peak);
     let mut yielded = [false; 2];
     while one.poll(1) == Poll::Yielded {
         let m = one.machine.as_ref().unwrap();
@@ -1800,7 +1685,7 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
     for slice in [1, 2, 7, 31, 4096] {
         hits::reset();
         assert_eq!(
-            compare_frames(build(false, fuel, peak), build(false, fuel, peak), slice),
+            compare_frames(build(false, peak), build(false, peak), slice),
             Poll::Complete(Some(Value::U64(272)))
         );
         if slice == 4096 {
@@ -1808,30 +1693,20 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
         }
         assert_eq!(
             compare_frames(
-                build(true, 1_000_000, 64 << 20),
-                build(true, 1_000_000, 64 << 20),
+                build(true, 64 << 20),
+                build(true, 64 << 20),
                 slice
             ),
             Poll::Failed(Error::Machine(Fault::Arithmetic))
         );
         assert_eq!(
             compare_frames(
-                build(false, fuel, peak - 1),
-                build(false, fuel, peak - 1),
+                build(false, peak - 1),
+                build(false, peak - 1),
                 slice
             ),
             Poll::Failed(Error::MemoryExceeded)
         );
-        for credit in [fuel / 2, fuel - 1] {
-            assert_eq!(
-                compare_frames(
-                    build(false, credit, peak),
-                    build(false, credit, peak),
-                    slice
-                ),
-                Poll::Failed(Error::FuelExceeded)
-            );
-        }
     }
 }
 
@@ -1947,7 +1822,7 @@ fn scalar_original_records_scan_keeps_reductions_and_continuations() {
     let program = celc_async_mir::owned::lower_program(&ast, "entry").unwrap();
     let exe = Executable::prepare(Arc::new(program)).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
-    let run = |n:u64, slice, shared:Option<u64>, fault_in:Option<&str>| {
+    let run = |n:u64, slice, shared:bool, fault_in:Option<&str>| {
         let elements = (0..n).map(|i| {
             let mut x = (i * 73 + 7 * 29 + (i % 13) * 11) % 257;
             let mut y = i % 19;
@@ -1964,27 +1839,24 @@ fn scalar_original_records_scan_keeps_reductions_and_continuations() {
         let args = [Value::Vector { elements, capacity:n as usize }];
         let deadline = Instant::now() + std::time::Duration::from_secs(300);
         let build = || Frame::with_executable(image.clone(), exe.clone(), &args, Options {
-            shared: shared.map(|limit| Arc::new(SharedBudget::new(limit, 0))),
-            deadline: shared.map(|_| deadline), ..Options::default()
+            shared: shared.then(|| Arc::new(SharedBudget::new(0))),
+            deadline: shared.then_some(deadline), ..Options::default()
         }).unwrap();
         hits::reset();
         compare_frames_metered(build(), build(), slice)
     };
-    let (result, fuel) = run(1024, 4096, None, None);
+    let (result, fuel) = run(1024, 4096, false, None);
     assert_eq!(result, Poll::Complete(Some(Value::U64(918485761))));
     assert_eq!(fuel, 15_369);
     eprintln!("scan n=1024 fuel={fuel} normalize={} outcome={} writebacks={}", hits::RESULT_PRODUCERS.get(), hits::RESULT_CONSUMERS.get(), hits::RESULT_WRITEBACKS.get());
     assert!(hits::RESULT_WRITEBACKS.get() < 10);
     assert!(hits::RESULT_PRODUCERS.get() >= 1020 && hits::RESULT_CONSUMERS.get() >= 1020);
     for slice in [1, 2, 3, 4, 5, 7, 4096] {
-        assert!(matches!(run(32, slice, Some(10_000), None).0, Poll::Complete(_)));
+        assert!(matches!(run(32, slice, true, None).0, Poll::Complete(_)));
         if slice == 4096 { assert!(hits::RESULT_PRODUCERS.get() >= 30 && hits::RESULT_CONSUMERS.get() >= 30); }
         for name in ["normalize", "outcome"] {
-            assert_eq!(run(32, slice, Some(10_000), Some(name)).0, Poll::Failed(Error::Machine(Fault::Arithmetic)));
+            assert_eq!(run(32, slice, true, Some(name)).0, Poll::Failed(Error::Machine(Fault::Arithmetic)));
         }
-    }
-    for limit in 170..184 {
-        assert_eq!(run(32, 4096, Some(limit), None).0, Poll::Failed(Error::FuelExceeded));
     }
 }
 
@@ -2137,22 +2009,19 @@ fn scalar_controlled_leaves_replay_shared_exhaustion_and_arithmetic_faults() {
     let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
     let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
     let deadline = Instant::now() + std::time::Duration::from_secs(300);
-    let run = |stop, shared: Option<u64>, deadline, slice| {
+    let run = |stop, shared: bool, deadline, slice| {
         let build = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(40), Value::U64(stop)],
-            Options { deadline, shared: shared.map(|fuel| Arc::new(SharedBudget::new(fuel, 0))),
+            Options { deadline, shared: shared.then(|| Arc::new(SharedBudget::new(0))),
                 ..Default::default() }).unwrap();
         hits::reset();
         compare_frames(build(), build(), slice)
     };
     for slice in [1, 7, 4096] {
-        for (shared, deadline) in [(None, Some(deadline)), (Some(10_000), None), (Some(10_000), Some(deadline))] {
+        for (shared, deadline) in [(false, Some(deadline)), (true, None), (true, Some(deadline))] {
             assert!(matches!(run(40, shared, deadline, slice), Poll::Complete(_)));
             if slice == 4096 { assert!(hits::LEAVES.get() >= 38); }
             assert_eq!(run(23, shared, deadline, slice), Poll::Failed(Error::Machine(Fault::Arithmetic)));
         }
-    }
-    for limit in 12..38 {
-        assert_eq!(run(40, Some(limit), Some(deadline), 4096), Poll::Failed(Error::FuelExceeded));
     }
     let build = || Frame::with_executable(image.clone(), exe.clone(), &[Value::U64(40), Value::U64(40)],
         Options { deadline: Some(deadline), ..Default::default() }).unwrap();
@@ -2246,18 +2115,16 @@ fn owned_scalar_index_updates_charge_linear_work() {
             image.clone(), executable.clone(), &args,
             options,
         ).unwrap();
-        let options = Options { fuel: 20 * size as u64, ..Options::default() };
+        let options = Options::default();
         let (outcome, fuel) = compare_frames_metered(build(options.clone()), build(options.clone()), 256);
         assert_eq!(outcome, Poll::Complete(Some(Value::U64(size as u64 + 1))));
-        for (limit, expected) in [(fuel, outcome), (fuel - 1, Poll::Failed(Error::FuelExceeded))] {
-            let shared = || Arc::new(SharedBudget::new(limit, 0));
-            let (left, right) = (shared(), shared());
-            let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
-            let controlled = |ledger: &Arc<SharedBudget>| build(Options {
-                deadline, shared: Some(ledger.clone()), ..options.clone()
-            });
-            assert_eq!(compare_frames(controlled(&left), controlled(&right), 256), expected);
-        }
+        let shared = || Arc::new(SharedBudget::new(0));
+        let (left, right) = (shared(), shared());
+        let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+        let controlled = |ledger: &Arc<SharedBudget>| build(Options {
+            deadline, shared: Some(ledger.clone()), ..options.clone()
+        });
+        assert_eq!(compare_frames(controlled(&left), controlled(&right), 256), outcome);
         fuel
     });
     assert!(large <= 4 * small, "{small} fuel for 256 updates, {large} for 1024");
@@ -2567,13 +2434,12 @@ fn word_map_updates_preserve_removed_values_and_control_boundaries() {
     let image=Arc::new(CodeImage::new(1,[0;32],1,()));
     let deadline=Instant::now()+std::time::Duration::from_secs(300);
     for slice in [1,7,4096] {
-        for (fuel,memory) in [(10_000_000,64<<20),(41,64<<20),(10_000_000,10_000)] {
+        for memory in [64<<20,10_000] {
             let build=|| Frame::with_executable(image.clone(),exe.clone(),&[Value::U64(64)],
-                Options{shared:Some(Arc::new(SharedBudget::new(fuel,0))),deadline:Some(deadline),
+                Options{shared:Some(Arc::new(SharedBudget::new(0))),deadline:Some(deadline),
                     max_memory_bytes:memory,..Options::default()}).unwrap();
             let out=compare_frames(build(),build(),slice);
-            if fuel==41 { assert_eq!(out,Poll::Failed(Error::FuelExceeded)); }
-            else if memory==10_000 { assert_eq!(out,Poll::Failed(Error::MemoryExceeded)); }
+            if memory==10_000 { assert_eq!(out,Poll::Failed(Error::MemoryExceeded)); }
             else { assert_eq!(out,Poll::Complete(Some(Value::U64(2784)))); }
         }
     }
@@ -2618,8 +2484,8 @@ fn phi_proofs_and_recycled_calls_on_original_workloads() {
         }
         eprintln!("{name}: scans={} elements={} fresh={} reused={}",
             hits::SEQ_SCANS.get(), hits::seq_elem_checks(), FRESH_FRAMES.get(), REUSED_FRAMES.get());
-        for (slice, fuel, depth) in [(1, 113, 128), (3, 4096, 5), (4096, 10_000_000, 128)] {
-            let options = Options { fuel, max_depth: depth, ..Default::default() };
+        for (slice, depth) in [(1, 128), (3, 5), (4096, 128)] {
+            let options = Options { max_depth: depth, ..Default::default() };
             compare_frames(build(16, options.clone()), build(16, options), slice);
         }
     }
@@ -2644,10 +2510,8 @@ fn map_lengths_and_remove_case_share_native_writes() {
             assert!(hits::MAP_LENGTHS.get() >= 100);
             assert!(hits::REMOVE_OPTIONS.get() >= 100);
         }
-        for (fuel, memory) in [(41, 64 << 20), (10_000_000, 10_000)] {
-            let options = Options { fuel, max_memory_bytes: memory, ..Options::default() };
-            assert!(matches!(compare_kernel(src, &args, options, slice), Poll::Failed(_)));
-        }
+        let options = Options { max_memory_bytes: 10_000, ..Options::default() };
+        assert_eq!(compare_kernel(src, &args, options, slice), Poll::Failed(Error::MemoryExceeded));
         let fault = src.replace("Some(v)->v;None->0", "Some(v)->v/(16-v);None->0");
         assert_eq!(compare_kernel(&fault, &args, Options::default(), slice),
                    Poll::Failed(Error::Machine(Fault::Arithmetic)));
@@ -2780,12 +2644,11 @@ fn detached_send_default_elision_checks_all_execution_limits(){
  custom.cancel=Some(Arc::new(AtomicBool::new(false)));
  assert!(custom.same_detached_limits(&defaults),"send deliberately detaches cancellation");
  for options in [
-  Options{fuel:defaults.fuel-1,..defaults.clone()},
   Options{max_depth:defaults.max_depth-1,..defaults.clone()},
   Options{max_memory_bytes:defaults.max_memory_bytes-1,..defaults.clone()},
   Options{max_output_bytes:defaults.max_output_bytes-1,..defaults.clone()},
   Options{deadline:Some(Instant::now()),..defaults.clone()},
-  Options{shared:Some(Arc::new(SharedBudget::new(defaults.fuel,defaults.max_output_bytes))),..defaults.clone()},
+  Options{shared:Some(Arc::new(SharedBudget::new(defaults.max_output_bytes))),..defaults.clone()},
  ]{assert!(!options.same_detached_limits(&defaults));}
 }
 
@@ -2803,13 +2666,11 @@ fn prepared_binary_word_sites_keep_endianness_faults_and_slice_charges() {
         baseline.set_strict_audit(true);
         assert_eq!(baseline.poll(4096),Poll::Complete(Some(Value::Bool(true))));
         let peak=baseline.statistics().peak_memory_bytes;
-        let fuel=baseline.statistics().fuel_used;
-        for (memory,credit,expected) in [
-            (peak,fuel,Poll::Complete(Some(Value::Bool(true)))),
-            (peak-1,fuel,Poll::Failed(Error::MemoryExceeded)),
-            (peak,fuel-1,Poll::Failed(Error::FuelExceeded)),
+        for (memory,expected) in [
+            (peak,Poll::Complete(Some(Value::Bool(true)))),
+            (peak-1,Poll::Failed(Error::MemoryExceeded)),
         ] {
-            let opts=Options{max_memory_bytes:memory,fuel:credit,..Options::default()};
+            let opts=Options{max_memory_bytes:memory,..Options::default()};
             for slice in [1,4096] {
                 let fast=frame(source,&args,opts.clone());
                 let reference=frame(source,&args,opts.clone());
@@ -2835,27 +2696,21 @@ fn managed_table_point_reply_matches_ticketed_resume_and_fuel() {
     check_table_point_reply(managed_table_frame);
 }
 
-struct TableWrites<'a> {
+struct TableWrites {
     count: std::cell::Cell<u64>,
-    shared: Option<(&'a SharedBudget, u64)>,
 }
 
-impl TableWrites<'_> {
+impl TableWrites {
     fn write(&self, table: u64, key: &[u8], value: &[u8]) {
         let index = self.count.get();
         assert_eq!(table, 47);
         assert_eq!(key, index.to_be_bytes());
         assert_eq!(value, key);
-        if let Some((shared, loaded)) = self.shared {
-            assert!(shared.fuel_used() > loaded, "the host write must enter with fuel charged");
-            // A sibling uses the rest of the quota while this host operation runs.
-            shared.charge(shared.fuel_available()).unwrap();
-        }
         self.count.set(index + 1);
     }
 }
 
-impl DirectSendHost for TableWrites<'_> {
+impl DirectSendHost for TableWrites {
     fn send_inline(&self, _: &str, _: u64, _: u64, _: DirectArgs, _: &Options) -> Result<(), Fault> {
         unreachable!()
     }
@@ -2898,7 +2753,7 @@ fn table_write_loop_with_native_jit(rows: u64, options: Options) -> Frame {
 fn table_write_loop_yields_without_replay_with_native_jit_enabled() {
     let rows = 512;
     let mut frame = table_write_loop_with_native_jit(rows, Options::default());
-    let host = TableWrites { count: Default::default(), shared: None };
+    let host = TableWrites { count: Default::default() };
     assert_eq!(frame.poll_with_send(1024, Some(&host)), Poll::Yielded);
     assert!((1..rows).contains(&host.count.get()));
     for _ in 0..rows {
@@ -2912,16 +2767,6 @@ fn table_write_loop_yields_without_replay_with_native_jit_enabled() {
         }
     }
     panic!("table write loop did not complete");
-}
-
-#[test]
-fn table_write_charges_shared_fuel_before_the_host_effect_with_native_jit_enabled() {
-    let shared = Arc::new(SharedBudget::new(10_000, 0));
-    let mut frame = table_write_loop_with_native_jit(2, Options { shared: Some(shared.clone()), ..Default::default() });
-    let host = TableWrites { count: Default::default(), shared: Some((&shared, shared.fuel_used())) };
-    assert_eq!(frame.poll_with_send(1024, Some(&host)), Poll::Failed(Error::FuelExceeded));
-    assert_eq!(host.count.get(), 1);
-    assert_eq!(shared.fuel_available(), 0);
 }
 
 #[test]

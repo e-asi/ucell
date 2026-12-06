@@ -57,13 +57,13 @@ fn frozen_service_diagnostics_observe_nested_wait_without_consuming_or_replaying
 fn frozen_node_remote_business_budget_is_finite_and_does_not_poison_control(){
  let catalog=catalog(1);let mut vm=Vm::new(1,32).unwrap();
  let service=Service::attach_local(&vm,Config{max_actors:8,service:Some(ServicePolicy{control_handlers:Default::default(),request_timeout:Duration::from_millis(100)}),..Default::default()},catalog,8,None).unwrap();
- let parent=Arc::new(crate::owned_async::SharedBudget::service_control(1000,4096));
+ let parent=Arc::new(crate::owned_async::SharedBudget::service_control(4096));
  let options=Options{shared:Some(parent.clone()),..Default::default()};
  let request=service.owner.remote_options(options);let budget=request.shared.as_ref().unwrap();
  assert!(!budget.is_control());assert!(!Arc::ptr_eq(budget,&parent));
  let deadline=request.deadline.unwrap();assert!(deadline<=Instant::now()+Duration::from_millis(100));
  let nested=service.owner.remote_options(request.clone());assert_eq!(nested.deadline,request.deadline);assert!(Arc::ptr_eq(nested.shared.as_ref().unwrap(),budget));
- budget.fail(Fault::FuelExceeded);assert_eq!(parent.failure(),None);
+ budget.fail(Fault::OutputExceeded);assert_eq!(parent.failure(),None);
  let at=Instant::now()+Duration::from_millis(1);let bounded=service.owner.remote_options(Options{shared:Some(parent),deadline:Some(at),..Default::default()});assert_eq!(bounded.deadline,Some(at));
  service.shutdown();vm.shutdown();
 }
@@ -138,7 +138,7 @@ fn reference_http_recovers_workers(native:bool){
  let mut partial=std::net::TcpStream::connect(&address).unwrap();partial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();partial.write_all(b"POST /echo HTTP/1.1\r\nHost: recovery\r\nContent-Length: 100\r\n\r\nx").unwrap();
  wait(&service,||service.io_stats().unwrap().sockets==2);
  let old={let state=lock(&service.owner.state);state.actors.values().filter(|actor|actor.actor_type==kind&&actor.is_ready()).map(|actor|actor.id()).collect::<Vec<_>>()};assert_eq!(old.len(),2);
- let mut cause=service.owner.config.frame.clone();let budget=cause.shared.as_ref().unwrap().fork_service(false);budget.fail(Fault::FuelExceeded);cause.shared=Some(budget);
+ let mut cause=service.owner.config.frame.clone();let budget=cause.shared.as_ref().unwrap().fork_service(false);budget.fail(Fault::OutputExceeded);cause.shared=Some(budget);
  for id in &old{service.owner.exit_actor(*id,kind,"injected worker execution failure",cause.clone()).unwrap();}
  wait(&service,||{let state=lock(&service.owner.state);state.actors.values().filter(|actor|actor.actor_type==kind&&!old.contains(&actor.id())&&actor.is_ready()).count()==2});
  let mut byte=[0;1];match partial.read(&mut byte){Ok(0)=>{},Err(e)if matches!(e.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted)=>{},other=>panic!("old half-body connection survived exit: {other:?}")}
@@ -166,7 +166,7 @@ fn grouped_restart(strategy:RestartStrategy){
   let spec=service.owner.supervise_start(parent.id(),catalog.plans()["Resource"].clone(),catalog.image(),8,RestartPolicy::Transient,8,10000,1,vec![Value::Text(address.clone())],1000,service.owner.config.frame.clone()).unwrap();
   let actor=ready(&service,parent.id(),spec,kind);assert_eq!(peek(&actor),format!("{address}keptv1"));children.push(spec);addresses.push(address);originals.push(actor);
  }
- let mut fault=service.owner.config.frame.clone();let budget=fault.shared.as_ref().unwrap().fork_service(false);budget.fail(Fault::FuelExceeded);fault.shared=Some(budget);
+ let mut fault=service.owner.config.frame.clone();let budget=fault.shared.as_ref().unwrap().fork_service(false);budget.fail(Fault::OutputExceeded);fault.shared=Some(budget);
  service.owner.exit_actor(originals[1].id(),kind,"group member failed",fault).unwrap();
  let first=if strategy==RestartStrategy::OneForAll{0}else{1};
  wait(&service,||children.iter().enumerate().all(|(index,spec)|service.owner.poll_child_ready(parent.id(),*spec,kind).is_ok_and(|r|r.is_ok_and(|id|id.is_some_and(|id|if index<first{id==originals[index].id()}else{id!=originals[index].id()})))));
@@ -371,7 +371,7 @@ fn mutual_concurrent_direct_requests_never_deadlock_workers(){
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
  let mut vm=Vm::new(2,64).unwrap();
- let service=Service::attach_local(&vm,Config{max_actors:16,frame:Options{fuel:50_000_000,..Default::default()},..Default::default()},Arc::clone(&catalog),1024,None).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},Arc::clone(&catalog),1024,None).unwrap();
  let a=service.spawn(catalog.plans()["Peer"].clone(),Arc::clone(&image),1024).unwrap();
  let b=service.spawn(catalog.plans()["Peer"].clone(),Arc::clone(&image),1024).unwrap();
  let domain=vm.instance_id();
@@ -465,7 +465,7 @@ fn fast_burst_yielding_across_slices_commits_state_without_panic(){
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
  // Small quantum (16 steps) guarantees `Work(2000)` yields across many slices.
  let mut vm=Vm::new(1,16).unwrap();
- let service=Service::attach_local(&vm,Config{max_actors:16,frame:Options{fuel:50_000_000,..Default::default()},..Default::default()},Arc::clone(&catalog),0,None).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},Arc::clone(&catalog),0,None).unwrap();
  let sink=service.spawn(catalog.plans()["HeavySink"].clone(),Arc::clone(&image),0).unwrap();
  // Push a short send (updates hot_state), then a heavy yielding send, then another short send.
  sink.try_send_direct(1,crate::owned_async::DirectArgs::One(Value::U64(5)),None).unwrap();

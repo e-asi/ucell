@@ -239,13 +239,12 @@ fn scalar_kernel_differential_fuzz_matches_generic_jit() {
 
         let n = 16 + (idx as u64 % 17);
         let args = [Value::U64(n), Value::U64(seed % 97)];
-        let run_case = |fuel: u64, memory: usize, with_deadline: bool, with_shared: bool, slice: u32| {
+        let run_case = |memory: usize, with_deadline: bool, with_shared: bool, slice: u32| {
             let build = || {
                 let options = Options {
-                    fuel,
                     max_memory_bytes: memory,
                     deadline: with_deadline.then_some(deadline),
-                    shared: with_shared.then(|| Arc::new(SharedBudget::new(fuel, 0))),
+                    shared: with_shared.then(|| Arc::new(SharedBudget::new(0))),
                     ..Options::default()
                 };
                 Frame::with_executable(image.clone(), exe.clone(), &args, options)
@@ -272,7 +271,7 @@ fn scalar_kernel_differential_fuzz_matches_generic_jit() {
         let mut baseline_outcome = None;
         let mut baseline_fuel = 0;
         for slice in [1, 2, 7, 4096] {
-            let (outcome, fuel) = run_case(10_000_000, 64 << 20, false, false, slice);
+            let (outcome, fuel) = run_case(64 << 20, false, false, slice);
             if let Some(prev) = &baseline_outcome {
                 assert_eq!(
                     &outcome, prev,
@@ -304,15 +303,14 @@ fn scalar_kernel_differential_fuzz_matches_generic_jit() {
             fault_cases += 1;
         }
 
-        // 2. Controlled path (bulk == 0 via SharedBudget + deadline) + tight fuel limit.
-        let tight_fuel = (baseline_fuel / 2).max(17);
-        for (fuel_limit, use_shared) in [(10_000_000, true), (tight_fuel, false), (tight_fuel, true)] {
-            let _ = run_case(fuel_limit, 64 << 20, true, use_shared, 7);
+        // 2. Controlled path (SharedBudget + deadline).
+        for use_shared in [false, true] {
+            let _ = run_case(64 << 20, true, use_shared, 7);
         }
 
         // 3. Tight memory limit on every 4th seed to exercise memory-boundary side exits.
         if idx % 4 == 0 {
-            let _ = run_case(10_000_000, 16_384, false, false, 7);
+            let _ = run_case(16_384, false, false, 7);
         }
     }
 

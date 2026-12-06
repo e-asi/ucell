@@ -32,10 +32,7 @@ fn heap_trait_recursive_generic_list_builds_and_unboxes_beyond_inline_depth() {
     let e = evaluate(
         source,
         Mode::Program,
-        Options {
-            fuel: 100_000_000,
-            ..Options::default()
-        },
+        Options::default(),
     )
     .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(e.outcome.error, None, "{:?}", e.outcome);

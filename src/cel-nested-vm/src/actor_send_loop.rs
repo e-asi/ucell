@@ -377,16 +377,6 @@ fn fused_send_loop_preserves_prefix_across_yield_fuel_and_cancel() {
     assert_eq!(h.seen.get(), 3);
     assert_eq!(f.statistics().fuel_used, init + 4);
     assert_eq!(f.statistics().backend, "actor-send-loop");
-    h.seen.set(0);
-    let mut f = frame(Options {
-        fuel: init + 2,
-        ..Default::default()
-    });
-    assert!(matches!(
-        f.poll_with_send(64, Some(&h)),
-        Poll::Failed(Error::FuelExceeded)
-    ));
-    assert_eq!(h.seen.get(), 1);
     let flag = Arc::new(AtomicBool::new(false));
     h.seen.set(0);
     let mut f = frame(Options {
@@ -456,7 +446,7 @@ fn fused_send_falls_back_for_shared_fuel_and_preserves_host_errors() {
         executable,
         &args,
         Options {
-            shared: Some(Arc::new(SharedBudget::new(5_000, 1024))),
+            shared: Some(Arc::new(SharedBudget::new(1024))),
             ..Default::default()
         },
     )

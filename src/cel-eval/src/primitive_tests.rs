@@ -466,8 +466,6 @@ fn direct_tail_recursion_reuses_the_frame_and_keeps_call_argument_order() {
     assert_eq!(execution.outcome.stats.max_depth, 2);
     let short = evaluate(&source.replace("100001", "11"), Mode::Program, options.clone()).unwrap();
     assert_eq!(execution.outcome.stats.peak_memory_bytes, short.outcome.stats.peak_memory_bytes);
-    let limited = evaluate(source, Mode::Program, Options { fuel: 100, ..options.clone() }).unwrap();
-    assert_eq!(limited.outcome.error, Some(Error::FuelExceeded));
 
     let non_tail = evaluate(r#"
         count(n: u64): u64 -> if n == 0 -> 0; _ -> 1 + count(n - 1) end.
@@ -501,8 +499,6 @@ fn mutual_tail_calls_reuse_the_frame_in_vm_and_shell(){
     let other_entry=evaluate(&source.replace("walk(50001, 7, 42)","rotate(50001, 7, 42, true)"),
         Mode::Program,options.clone()).unwrap().outcome;
     assert_eq!(other_entry.reply,Some(Value::U64(42)),"{:?}",other_entry.error);
-    let limited=evaluate(source,Mode::Program,Options{fuel:100,..options.clone()}).unwrap().outcome;
-    assert_eq!(limited.error,Some(Error::FuelExceeded));
 
     let mut shell=Session::new(Config{options:options.clone(),..Config::default()}).unwrap();
     shell.submit(source).unwrap();
@@ -1133,36 +1129,7 @@ fn atomic_loop_defer_closes_handles_on_success_and_propagated_error() {
 
 #[test]
 fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() {
-    // 1. Tight fuel limit must deterministically fail with FuelExceeded even when native helper JIT is enabled.
-    let tight_source = r#"
-        fn sum_loop(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
-            while i < n { acc += i; i += 1; }
-            return acc;
-        }
-        actor Worker {
-            on Compute(n: u64) -> u64 { return sum_loop(n); }
-        }
-        fn main() -> u64 {
-            w = spawn(Worker);
-            return call(w, Worker::Compute(50000));
-        }
-    "#;
-    let tight = evaluate(
-        tight_source,
-        Mode::Program,
-        Options { fuel: 5_000, ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!(tight.outcome.error, Some(cel_nested_vm::eval::Error::FuelExceeded));
-    assert!(
-        tight.outcome.stats.fuel_used > 0 && tight.outcome.stats.fuel_used <= 10_000,
-        "unexpected fuel_used={}",
-        tight.outcome.stats.fuel_used
-    );
-
-    // 2. Competing fast Actor must make progress alongside a heavy looping Actor (bounded timeslice yield).
+    // Competing fast Actor must make progress alongside a heavy looping Actor (bounded timeslice yield).
     let competing_source = r#"
         fn spin(n: u64) -> u64 {
             i: u64 = 0;
@@ -1191,7 +1158,7 @@ fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() 
     let res = evaluate(
         competing_source,
         Mode::Program,
-        Options { fuel: 5_000_000, ..Default::default() },
+        Options::default(),
     )
     .unwrap();
     assert_eq!(res.outcome.error, None);

@@ -76,7 +76,7 @@ pub(super) const FAULT_NONE: u32 = 0;
 pub(super) const FAULT_ARITHMETIC: u32 = 1;
 pub(super) const FAULT_WRONG_VARIANT: u32 = 2;
 pub(super) const FAULT_TRAP: u32 = 3;
-pub(super) const FAULT_FUEL: u32 = 4;
+pub(super) const FAULT_QUANTUM: u32 = 4;
 pub(super) const FAULT_DEPTH: u32 = 5;
 pub(super) const FAULT_CANCELLED: u32 = 6;
 pub(super) const FAULT_DEADLINE: u32 = 7;
@@ -118,7 +118,7 @@ pub(super) struct JitContext<'a> {
     pub fault: u32,
     _pad: u32,
     pub fuel_used: u64,
-    pub fuel_limit: u64,
+    pub quantum_limit: u64,
     pub slice_granted: i64,
     pub cancel_ptr: *const AtomicBool,
     pub has_deadline: bool,
@@ -325,12 +325,11 @@ pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
     ctx.slice_granted = 0;
     ctx.slice_fuel = 0;
 
-    if consumed > ctx.fuel_limit - ctx.fuel_used {
-        ctx.fuel_used = ctx.fuel_limit;
-        ctx.fault = FAULT_FUEL;
-        return FAULT_FUEL as u8;
+    ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
+    if ctx.quantum_limit != u64::MAX && ctx.fuel_used >= ctx.quantum_limit {
+        ctx.fault = FAULT_QUANTUM;
+        return FAULT_QUANTUM as u8;
     }
-    ctx.fuel_used += consumed;
     if !ctx.cancel_ptr.is_null() {
         let flag = unsafe { &*ctx.cancel_ptr };
         if flag.load(Ordering::Acquire) {
@@ -342,8 +341,11 @@ pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
         ctx.fault = FAULT_DEADLINE;
         return FAULT_DEADLINE as u8;
     }
-    let remaining = ctx.fuel_limit - ctx.fuel_used;
-    let next_slice = remaining.min(FUEL_SLICE as u64) as i64;
+    let next_slice = if ctx.quantum_limit != u64::MAX {
+        ctx.quantum_limit.saturating_sub(ctx.fuel_used).min(FUEL_SLICE as u64) as i64
+    } else {
+        FUEL_SLICE
+    };
     ctx.slice_granted = next_slice;
     ctx.slice_fuel = next_slice;
     0
@@ -1729,7 +1731,7 @@ impl CompiledProgram {
         options: &Options,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
-        self.run_with_hosts(entry, parameters, options, None, None, true, run_stackless)
+        self.run_with_hosts(entry, parameters, options, None, None, true, None, run_stackless)
     }
 
     pub(crate) fn run_with_resumable_host(
@@ -1740,7 +1742,7 @@ impl CompiledProgram {
         resumable_host: Option<&dyn ResumableCalleeHost>,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
-        self.run_with_hosts(entry, parameters, options, None, resumable_host, true, run_stackless)
+        self.run_with_hosts(entry, parameters, options, None, resumable_host, true, None, run_stackless)
     }
 
     pub(crate) fn run_with_host(
@@ -1750,9 +1752,10 @@ impl CompiledProgram {
         options: &Options,
         table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
         charge_entry_copy: bool,
+        quantum_limit: Option<u64>,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
-        self.run_with_hosts(entry, parameters, options, table_point_host, None, charge_entry_copy, run_stackless)
+        self.run_with_hosts(entry, parameters, options, table_point_host, None, charge_entry_copy, quantum_limit, run_stackless)
     }
 
     pub(crate) fn run_with_hosts(
@@ -1763,6 +1766,7 @@ impl CompiledProgram {
         table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
         resumable_host: Option<&dyn ResumableCalleeHost>,
         charge_entry_copy: bool,
+        quantum_limit: Option<u64>,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
         let info = self.entries.get(entry)?;
@@ -1842,7 +1846,8 @@ impl CompiledProgram {
             &mut overflow
         };
         let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
-        let initial_slice = options.fuel.min(FUEL_SLICE as u64) as i64;
+        let q_limit = quantum_limit.unwrap_or(u64::MAX);
+        let initial_slice = q_limit.min(FUEL_SLICE as u64) as i64;
         let (init_binaries, init_binary_headers, init_binary_caps) = binary::take_pooled_buffers();
         let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps) = vec::take_pooled_vecs();
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
@@ -1889,7 +1894,7 @@ impl CompiledProgram {
             fault: FAULT_NONE,
             _pad: 0,
             fuel_used: 0,
-            fuel_limit: options.fuel,
+            quantum_limit: q_limit,
             slice_granted: initial_slice,
             cancel_ptr: options
                 .cancel
@@ -1976,9 +1981,8 @@ impl CompiledProgram {
                         FAULT_NONE => {},
                         FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
                         FAULT_CANCELLED => return entry_error(Error::Cancelled),
-                        _ => return Some(make_outcome(None, Stats {
-                            backend: "cranelift-jit", fuel_used: options.fuel, ..Stats::default()
-                        }, Some(Error::FuelExceeded))),
+                        FAULT_QUANTUM => return None,
+                        _ => return None,
                     }
                 }
             }
@@ -2040,11 +2044,13 @@ impl CompiledProgram {
             } else {
                 status as u32
             };
+            if fault_code == FAULT_QUANTUM {
+                return None;
+            }
             let error = match fault_code {
                 FAULT_ARITHMETIC => Error::Runtime(Fault::Arithmetic),
                 FAULT_WRONG_VARIANT => Error::Runtime(Fault::WrongVariant),
                 FAULT_TRAP => Error::Runtime(Fault::ExplicitTrap),
-                FAULT_FUEL => Error::FuelExceeded,
                 FAULT_DEPTH => Error::DepthExceeded,
                 FAULT_CANCELLED => Error::Cancelled,
                 FAULT_DEADLINE => Error::DeadlineExceeded,

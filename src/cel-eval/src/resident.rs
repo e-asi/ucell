@@ -130,7 +130,7 @@ impl Plan{
   let node_diagnostics=self.config.runtime.service_status_interval.and_then(|_|node.as_ref().zip(self.config.runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
   let vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
   let config=ServiceConfig{process:self.config.runtime.process.clone(),max_actors:self.config.runtime.max_actors,await_timeout:self.config.request_timeout,
-   frame:owned_async::Options{fuel:self.config.options.fuel,max_depth:self.config.options.max_depth,max_memory_bytes:self.config.options.max_memory_bytes,
+   frame:owned_async::Options{max_depth:self.config.options.max_depth,max_memory_bytes:self.config.options.max_memory_bytes,
     max_output_bytes:self.config.options.max_output_bytes,..Default::default()},..Default::default()};
   let service=Service::attach_local_with_node(&vm,config,Arc::clone(&self.catalog),self.config.runtime.mailbox_capacity,self.config.runtime.io.clone(),node)
    .map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
@@ -204,11 +204,11 @@ impl Session{
   // Only the verified leaf may bypass the request ledger: it cannot
   // print, await, or create descendants. Busy/observable paths stay queued.
   if self.status.is_none()&&self.plan.native.is_none()&&!self.pool_mode
-   &&!self.plan.config.runtime.shared_actor_budget&&self.plan.config.runtime.service.is_none()
+   &&self.plan.config.runtime.service.is_none()
    &&!self.exposed_root.load(Ordering::Relaxed)&&!self.plan.config.attached_node&&self.plan.config.runtime.node.is_none()
    &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none(){
    let leaf_options=owned_async::Options{
-    fuel:options.fuel,deadline:Some(deadline),cancel:options.cancel.clone(),max_depth:options.max_depth,
+    deadline:Some(deadline),cancel:options.cancel.clone(),max_depth:options.max_depth,
     max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,..Default::default()
    };
    if let Some((reply,stats))=self.root.try_call_scalar_reply(request.handler,&request.arguments,&leaf_options){
@@ -217,9 +217,9 @@ impl Session{
     return Ok(Execution{outcome,result_type:request.result,checked_only:false});
    }
   }
-  let shared=Arc::new(owned_async::SharedBudget::new(options.fuel,options.max_output_bytes));
+  let shared=Arc::new(owned_async::SharedBudget::new(options.max_output_bytes));
   let call_options=owned_async::Options{
-   fuel:options.fuel,deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,
+   deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,
    max_output_bytes:options.max_output_bytes,shared:Some(Arc::clone(&shared)),..Default::default()
   };
   // These scalar reply shapes have an identity round trip through the wire
@@ -279,7 +279,7 @@ impl Session{
    },
    _=>{outcome.stats=root_report.stats;outcome.output=root_report.output;self.closed_reason=Some("cleanup_failed");self.shutdown();if outcome.error.is_none(){outcome.error=Some(fault("resident request cleanup failed; service closed"));}},
   }
-  outcome.stats.fuel_used=shared.fuel_used();if outcome.error.is_none(){outcome.error=shared.failure().map(Into::into);}
+  if outcome.error.is_none(){outcome.error=shared.failure().map(Into::into);}
   if self.root.is_closed(){
    let reason=self.root.exit_reason();let abnormal=reason.as_ref().is_some_and(|reason|reason.abnormal());
    if abnormal&&(outcome.error.is_none()||matches!(outcome.error,Some(cel_nested_vm::eval::Error::Cancelled))){outcome.error=Some(fault(format!("resident Actor exited: {reason:?}")));}

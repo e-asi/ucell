@@ -404,9 +404,9 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
         .request("std::code::eval", &[text(&huge)], Default::default())
         .is_err());
 
-    // Tight fuel budget is enforced inside eval.
+    // Tight memory budget is enforced inside eval.
     let tight = owned_async::Options {
-        fuel: 50,
+        max_memory_bytes: 1,
         ..Default::default()
     };
     let loop_expr = "i = 0; while i < 10000 { i = i + 1; } i";

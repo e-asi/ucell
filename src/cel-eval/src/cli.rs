@@ -38,9 +38,9 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel doc [DIR] [--out OUT_DIR] [--json]     generate Markdown API docs from //! & /// comments
   cel fmt FILE.cer|- [--check]               lossless whitespace formatting
   cel test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
-  cel run FILE.cer|FILE.cpl|FILE.cps [--json] [--fuel N] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
+  cel run FILE.cer|FILE.cpl|FILE.cps [--json] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   cel run - [--json]
-  cel eval CODE [--json] [--fuel N] [--timeout-ms N]
+  cel eval CODE [--json] [--timeout-ms N]
   cel eval --stdin [--program] [--json]
   cel run-project ROOT_DIR ENTRY_MODULE [--json] [--grace-ms N] [-- APP_ARGS...]
   cel serve FILE.cer --actor NAME [--check] [--request 'Handler(constants)']
@@ -253,13 +253,12 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       _=>unreachable!(),
      }
     },
-    "--fuel"|"--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
+    "--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
      index+=1;
      let number=args.get(index).ok_or_else(||format!("{value} requires a positive integer"))?
       .parse::<u64>().map_err(|_|format!("{value} requires a positive integer"))?;
      if number==0{return Err(format!("{value} requires a positive integer"));}
      match value.as_str(){
-      "--fuel"=>{result.options.fuel=number;result.runtime.shared_actor_budget=true;},
       "--timeout-ms"=>{
        result.timeout_ms=Some(number);
        if !matches!(result.command.as_str(),"serve"|"serve-node"|"shell"){result.options.deadline=Some(Instant::now().checked_add(Duration::from_millis(number)).ok_or("timeout is too large")?);}

@@ -111,7 +111,7 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 pub enum Fault{
  InvalidPlan(String),InvalidValue(String),Arithmetic,WrongVariant,
  ExplicitTrap,Cancelled,DeadlineExceeded,AlreadyFinished,
- FuelExceeded,DepthExceeded,MemoryExceeded,
+ DepthExceeded,MemoryExceeded,
  OutputExceeded,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]

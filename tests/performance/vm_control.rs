@@ -19,10 +19,7 @@ fn prepare(source: &str) -> Program {
 }
 
 fn options() -> Options {
-    Options {
-        fuel: 200_000_000_000,
-        ..Options::default()
-    }
+    Options::default()
 }
 
 fn throughput(program: &Program, entry: &str, args: &[Value]) {

@@ -495,10 +495,6 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
             ctx.slice_granted = 0;
             ctx.slice_fuel = 0;
-            if tail > ctx.fuel_limit.saturating_sub(ctx.fuel_used) {
-                ctx.fuel_used = ctx.fuel_limit;
-                return Err(super::FAULT_FUEL as u8);
-            }
             ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
             let avail_depth = ctx.call_rem_depth as usize;
             if avail_depth == 0 {
@@ -511,7 +507,6 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             }
             let base_mem = ctx.heap_bytes;
             let callee_options = crate::eval::Options {
-                fuel: ctx.fuel_limit.saturating_sub(ctx.fuel_used),
                 max_depth: avail_depth,
                 max_memory_bytes: ctx.max_memory_bytes.saturating_sub(base_mem),
                 max_output_bytes: ctx.max_output_bytes.saturating_sub(ctx.output.len()),
@@ -532,9 +527,12 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 }
                 ctx.output.extend_from_slice(&outcome.output);
             }
-            ctx.fuel_used = ctx.fuel_used.saturating_add(outcome.stats.fuel_used).min(ctx.fuel_limit);
-            let rem_fuel = ctx.fuel_limit.saturating_sub(ctx.fuel_used);
-            let next_slice = rem_fuel.min(super::FUEL_SLICE as u64) as i64;
+            ctx.fuel_used = ctx.fuel_used.saturating_add(outcome.stats.fuel_used);
+            let next_slice = if ctx.quantum_limit != u64::MAX {
+                ctx.quantum_limit.saturating_sub(ctx.fuel_used).min(super::FUEL_SLICE as u64) as i64
+            } else {
+                super::FUEL_SLICE
+            };
             ctx.slice_granted = next_slice;
             ctx.slice_fuel = next_slice;
             let reached_rem = ctx.call_rem_depth.saturating_sub(outcome.stats.max_depth as u64);

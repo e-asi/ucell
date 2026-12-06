@@ -89,10 +89,8 @@ impl Program {
             session: None,
             allow_native_callees,
             caller_prefix,
-            remaining: options.fuel,
             options,
             frames: Vec::new(),
-            pending: 0,
             prepaid: false,
             checks: CONTROL_INTERVAL,
             live_bytes: 0,
@@ -109,8 +107,7 @@ impl Program {
         let result = self
             .prepare_resumable(entry)
             .and_then(|()| runner.execute_compiled(entry, parameters));
-        let settled = runner.settle_fuel();
-        let (reply, error) = match result.and_then(|reply| settled.map(|()| reply)) {
+        let (reply, error) = match result {
             Ok(reply) => (reply, None),
             Err(error) => (None, Some(error)),
         };
@@ -156,7 +153,6 @@ impl Runner<'_> {
             let has_scalar = use_scalar && body.scalar.is_some();
             if use_scalar {
                 if let Some(kernel) = body.scalar.as_ref() {
-                    host.runner.settle_fuel()?;
                     let parent_depth = host.runner.frames.len().saturating_sub(1);
                     let ancestor_frames = host
                         .runner
@@ -167,7 +163,6 @@ impl Runner<'_> {
                         host.runner.output.len(),
                     )?;
                     let scalar_options = crate::owned_async::Options {
-                        fuel: host.runner.options.fuel,
                         deadline: host.runner.options.deadline,
                         cancel: host.runner.options.cancel.clone(),
                         max_depth: host.runner.options.max_depth,
@@ -190,7 +185,6 @@ impl Runner<'_> {
                             &scalar_options,
                             scalar_ancestor,
                             parent_depth,
-                            &mut host.runner.remaining,
                             &mut scalar_stats,
                         )
                     };
@@ -387,7 +381,6 @@ impl CompiledHost<'_, '_> {
             return Ok(None);
         };
         self.runner.control().map_err(as_fault)?;
-        self.runner.settle_fuel().map_err(as_fault)?;
         let base_depth = self.runner.frames.len();
         if base_depth >= self.runner.options.max_depth {
             return Err(as_fault(Error::DepthExceeded));
@@ -415,7 +408,6 @@ impl CompiledHost<'_, '_> {
             arg_vals.push(caller.read_value(arg).map_err(as_fault)?);
         }
         let callee_options = Options {
-            fuel: self.runner.remaining,
             max_depth: avail_depth,
             max_memory_bytes: avail_mem,
             max_output_bytes: avail_output,
@@ -430,6 +422,7 @@ impl CompiledHost<'_, '_> {
             None,
             Some(self.runner.program),
             true,
+            None,
             || {
                 stackless = true;
                 Outcome {
@@ -457,8 +450,7 @@ impl CompiledHost<'_, '_> {
                 .map_err(|_| as_fault(Error::MemoryExceeded))?;
             self.runner.output.extend_from_slice(&outcome.output);
         }
-        let used = outcome.stats.fuel_used.min(self.runner.remaining);
-        self.runner.remaining -= used;
+        let used = outcome.stats.fuel_used;
         self.runner.stats.fuel_used = self.runner.stats.fuel_used.saturating_add(used);
         self.runner.stats.steps = self
             .runner
@@ -552,7 +544,6 @@ fn map_scalar_error(error: crate::owned_async::Error) -> Error {
         crate::owned_async::Error::Machine(fault) => Error::from(fault),
         crate::owned_async::Error::Cancelled => Error::Cancelled,
         crate::owned_async::Error::DeadlineExceeded => Error::DeadlineExceeded,
-        crate::owned_async::Error::FuelExceeded => Error::FuelExceeded,
         crate::owned_async::Error::DepthExceeded => Error::DepthExceeded,
         crate::owned_async::Error::MemoryExceeded => Error::MemoryExceeded,
         crate::owned_async::Error::OutputExceeded => Error::OutputExceeded,
@@ -566,7 +557,6 @@ fn as_fault(error: Error) -> Fault {
         Error::Runtime(fault) => fault,
         Error::InvalidPlan(message) => Fault::InvalidPlan(message),
         Error::InvalidValue(message) => Fault::InvalidValue(message),
-        Error::FuelExceeded => Fault::FuelExceeded,
         Error::DepthExceeded => Fault::DepthExceeded,
         Error::MemoryExceeded => Fault::MemoryExceeded,
         Error::OutputExceeded => Fault::OutputExceeded,
@@ -644,14 +634,12 @@ mod tests {
                     assert_eq!(run.error, error, "n={n}, memory={limit}");
                 }
             }
-            let exact = ok.stats.fuel_used;
-            for (depth, fuel) in [(1, exact), (n.max(1) as usize, exact),
-                                  (30, exact), (30, exact - 1), (30, exact / 2)] {
-                let opts = Options { max_depth: depth, fuel, ..Default::default() };
+            for depth in [1, n.max(1) as usize, 30] {
+                let opts = Options { max_depth: depth, ..Default::default() };
                 let a = program.run("fork", &args, opts.clone());
                 let b = program.run_resumable("fork", &args, opts);
                 assert_eq!((a.reply, a.error, a.stats.fuel_used), (b.reply, b.error, b.stats.fuel_used),
-                           "n={n}, depth={depth}, fuel={fuel}");
+                           "n={n}, depth={depth}");
             }
         }
     }
@@ -671,15 +659,11 @@ mod tests {
             let control = program.run("control", &args, Options::default());
             assert_eq!(control.reply, expected.map(Value::U64));
             assert_eq!(control.error.is_none(), expected.is_some());
-            let exact = control.stats.fuel_used;
-            for fuel in [exact.saturating_sub(1), exact, exact + 4096] {
-                let opts = Options { fuel, ..Default::default() };
-                let a = program.run("scan", &args, opts.clone());
-                let b = program.run("control", &args, opts);
-                assert_eq!(a.stats.jit_frames, "native-stack");
-                assert_eq!((a.reply,a.error,a.stats.fuel_used,a.stats.peak_memory_bytes),
-                           (b.reply,b.error,b.stats.fuel_used,b.stats.peak_memory_bytes), "pos={pos}, fuel={fuel}");
-            }
+            let a = program.run("scan", &args, Options::default());
+            let b = program.run("control", &args, Options::default());
+            assert_eq!(a.stats.jit_frames, "native-stack");
+            assert_eq!((a.reply,a.error,a.stats.fuel_used,a.stats.peak_memory_bytes),
+                       (b.reply,b.error,b.stats.fuel_used,b.stats.peak_memory_bytes), "pos={pos}");
         }
     }
 
@@ -700,13 +684,6 @@ mod tests {
             assert_eq!(native.stats.fuel_used, heap.stats.fuel_used);
             let exact = native.stats.fuel_used;
             if name == "sum" { assert_eq!(exact, 4 + 65); }
-            for fuel in [0, 1, exact-1, exact] {
-                let options = Options { fuel, ..opts.clone() };
-                let a = program.run(name, &args, options.clone());
-                let b = program.run_resumable(name, &args, options);
-                assert_eq!((a.reply, &a.error,a.stats.fuel_used),(b.reply,&b.error,b.stats.fuel_used));
-                assert_eq!(a.error,(fuel<exact).then_some(Error::FuelExceeded));
-            }
         }
     }
 
@@ -724,23 +701,22 @@ mod tests {
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for (entry, flag, reductions) in [("covered", None, 1), ("optional", Some(false), 1),
                                          ("optional", Some(true), 2)] {
-            let run = |n, fuel, resumable| {
+            let run = |n, resumable| {
                 let mut args = vec![Value::U64(n)];
                 args.extend(flag.map(Value::Bool));
-                let options = Options { fuel, ..Options::default() };
+                let options = Options::default();
                 if resumable { program.run_resumable(entry, &args, options) }
                 else { program.run(entry, &args, options) }
             };
             for resumable in [false, true] {
-                let base = run(0, 100, resumable);
+                let base = run(0, resumable);
                 assert_eq!(base.error, None);
                 let n = 37;
                 let exact = base.stats.fuel_used + n * reductions;
-                let ok = run(n, exact, resumable);
+                let ok = run(n, resumable);
                 assert_eq!(ok.reply, Some(Value::U64(n)), "{entry}/{flag:?}: {:?}", ok.error);
                 assert_eq!(ok.stats.fuel_used, exact);
                 assert_eq!(ok.stats.jit_frames, if resumable { "resumable" } else { "native-stack" });
-                assert_eq!(run(n, exact-1, resumable).error, Some(Error::FuelExceeded));
             }
         }
     }
@@ -765,12 +741,9 @@ mod tests {
                     let direct = program.run("echo", &args, Options::default());
                     assert_eq!(exact, direct.stats.fuel_used + 1);
                 }
-                for fuel in [exact, exact-1] {
-                    let options = Options {fuel, ..Default::default()};
-                    let a = program.run(name,&args,options.clone());
-                    let b = program.run_resumable(name,&args,options);
-                    assert_eq!((a.reply,&a.error,a.stats.fuel_used),(b.reply,&b.error,b.stats.fuel_used),"{name}/{n}");
-                }
+                let a = program.run(name,&args,Options::default());
+                let b = program.run_resumable(name,&args,Options::default());
+                assert_eq!((a.reply,&a.error,a.stats.fuel_used),(b.reply,&b.error,b.stats.fuel_used),"{name}/{n}");
             }
         }
     }
@@ -903,12 +876,6 @@ mod tests {
         assert_eq!(d_mixed.error, Some(Error::DepthExceeded));
         assert_eq!(d_mixed.error, d_heap.error);
 
-        // Fuel limit propagation from resumable caller into native-stack callee.
-        let tight_fuel = Options { fuel: 50, ..Options::default() };
-        let f_mixed = program.run("entry", &[Value::U64(1000)], tight_fuel.clone());
-        let f_heap = program.run_resumable("entry", &[Value::U64(1000)], tight_fuel);
-        assert_eq!(f_mixed.error, Some(Error::FuelExceeded));
-        assert_eq!(f_mixed.error, f_heap.error);
     }
 
     #[test]
@@ -1033,12 +1000,6 @@ mod tests {
         assert_eq!(out.reply, Some(Value::U64(50_060_000)));
         assert!(out.stats.fuel_used > 0);
         assert!(out.stats.steps > 0);
-
-        // Tight fuel budget must stop cleanly with FuelExceeded.
-        let tight = Options { fuel: 500, ..Options::default() };
-        let fuel_out = program.run_resumable("resumable_hot", &[Value::U64(10_000)], tight);
-        assert_eq!(fuel_out.error, Some(Error::FuelExceeded));
-        assert!(fuel_out.stats.fuel_used <= 500);
 
         // Cancellation flag must stop cleanly with Cancelled.
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1227,23 +1188,7 @@ mod tests {
         );
         assert_eq!(dep.error, Some(Error::DepthExceeded));
 
-        // 6. FuelExceeded parity.
-        let fuel_src = r#"
-            fn main(n: u64) -> u64 {
-                i: u64 = 0;
-                while i < n { i = i + 1; }
-                return i;
-            }
-        "#;
-        let fuel = assert_all_match(
-            fuel_src,
-            "main",
-            &[Value::U64(10_000)],
-            Options { fuel: 40, ..Options::default() },
-        );
-        assert_eq!(fuel.error, Some(Error::FuelExceeded));
-
-        // 7. Stacktrace parity across call chain.
+        // 6. Stacktrace parity across call chain.
         let trace_src = r#"
             fn leaf() -> String { return std::debug::stacktrace(); }
             fn mid() -> String { return leaf(); }

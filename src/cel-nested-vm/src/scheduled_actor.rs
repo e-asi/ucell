@@ -342,7 +342,7 @@ impl Service{
  pub fn attach_local_with_node(vm:&Vm,mut config:Config,catalog:Arc<crate::local_actor::Catalog>,mailbox:usize,io:Option<crate::std_io::Config>,node:Option<cel_distributed::rpc_node::Node>)->Result<Self,Error>{
   if config.max_actors==0{return Err(Error::InvalidConfig);}
   if config.frame.shared.is_none()&&config.service.is_some(){
-   config.frame.shared=Some(Arc::new(crate::owned_async::SharedBudget::service_control(config.frame.fuel,config.frame.max_output_bytes)));
+   config.frame.shared=Some(Arc::new(crate::owned_async::SharedBudget::service_control(config.frame.max_output_bytes)));
   }
   let service=match io{Some(io)=>Self::attach_with_io(vm,config,io),None=>Self::attach(vm,config)}?;
   let local=crate::local_actor::Driver::start(Arc::downgrade(&service.owner),catalog,mailbox,node)
@@ -1615,7 +1615,6 @@ impl ScheduledActor{
    Ok(reply)=>{if let Err(error)=state.core.resume(slot.await_ticket,reply){
     let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
      crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
-     crate::owned_async::Error::FuelExceeded=>Fault::FuelExceeded,
      crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
      crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
      crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,

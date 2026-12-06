@@ -1,13 +1,7 @@
 use super::*;
 
-pub(super) extern "C" fn commit_controlled(window: &Window<'_>, cost: u64) -> u32 {
-    let options = window.options;
-    u32::from(
-        crate::owned_async::control(options).is_ok()
-            && window
-                .shared_budget_for_charge()
-                .is_none_or(|ledger| ledger.try_charge(cost)),
-    )
+pub(super) extern "C" fn commit_controlled(window: &Window<'_>, _cost: u64) -> u32 {
+    u32::from(crate::owned_async::control(window.options).is_ok())
 }
 
 /// Keep the logical call pending until every check and every speculative SSA
@@ -103,9 +97,6 @@ pub(super) fn guard(
     let q64 = b.ins().uextend(types::I64, q);
     let credit = b.ins().icmp(IntCC::UnsignedGreaterThan, q64, cost);
     let allowed = b.ins().band(fits, credit);
-    let fuel = b.use_var(met.fuel);
-    let funded = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, fuel, cost);
-    let allowed = b.ins().band(allowed, funded);
     let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), cancel);
     let allowed = b.ins().band_not(allowed, cancelled);
     b.ins().brif(allowed, enter, &[], fallback, &[]);

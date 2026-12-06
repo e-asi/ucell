@@ -8,9 +8,9 @@ use celc_parser::value_builtins::{ValueBuiltin, NAMES};
 
 use super::{
     decode_entry_value, encode_entry_value, jit_safepoint, map::JitMap, text, JitContext,
-    FAULT_CODEC, FAULT_FUEL, FAULT_INVALID_VALUE, FAULT_MEMORY,
+    FAULT_CODEC, FAULT_INVALID_VALUE, FAULT_MEMORY,
 };
-use crate::eval::{value_call_budget, Error};
+use crate::eval::{value_call_budget};
 
 const OPS: [ValueBuiltin; 19] = [
     ValueBuiltin::TextEncodeUtf8,
@@ -50,7 +50,6 @@ pub(super) fn operation(name: &str) -> Option<Codec> {
 
 pub(super) fn preflight(ctx: &mut JitContext, op: Option<ValueBuiltin>, bytes: usize, work: u64) -> Result<(), u8> {
     let (work, temporary) = value_call_budget(bytes, work).map_err(|error| match error {
-        Error::FuelExceeded => FAULT_FUEL as u8,
         _ => FAULT_MEMORY as u8,
     })?;
     ctx.slice_fuel = ctx
