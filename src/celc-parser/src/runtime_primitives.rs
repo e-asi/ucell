@@ -120,6 +120,11 @@ pub const CODE_OPERATIONS: &[CodeOperation] = &[
  ("std::code::load_file",&[("module","String")],"String"),
  ("std::code::ensure_loaded",&[("module","String")],"String"),
  ("std::code::apply",&[("module","String"),("function","String"),("arguments","Vec<String>")],"String"),
+ ("std::code::function_exported",&[("module","String"),("function","String"),("arity","u64")],"bool"),
+ ("std::code::exports",&[("module","String")],"Vec<String>"),
+ ("std::code::load_source",&[("module","String"),("source","String")],"String"),
+ ("std::code::soft_purge",&[("module","String")],"bool"),
+ ("std::code::eval",&[("source","String")],"String"),
 ];
 pub fn is_code(name:&str)->bool{name.starts_with("std::code::")&&CODE_OPERATIONS.iter().any(|(op,_,_)|*op==name)}
 pub const OBSERVER_LISTEN:&str="std::observer::listen";

@@ -65,6 +65,7 @@ fn code_path_precedence_reload_and_private_exports() {
         roots: path.directories(None).unwrap(),
         dirs: path.directories(None).unwrap(),
         package: None,
+        dynamic_sources: Default::default(),
         linked: Default::default(),
         images: Default::default(),
     };
@@ -219,4 +220,203 @@ fn code_facade_loads_a_library_from_an_in_memory_package() {
         "{:?}",
         run.outcome.error
     );
+}
+
+#[test]
+fn load_source_exports_hot_reload_and_soft_purge() {
+    let mut s = Server {
+        roots: vec![],
+        dirs: vec![],
+        package: None,
+        dynamic_sources: Default::default(),
+        linked: Default::default(),
+        images: Default::default(),
+    };
+    let v1 = r#"module dyn_calc; export [add/2]; fn add(x:i64, y:i64)->i64{ print("ok"); return x + y; } fn secret()->i64{ return 7; }"#;
+    assert_eq!(
+        s.request(
+            "std::code::load_source",
+            &[text("dyn_calc"), text(v1)],
+            Default::default()
+        )
+        .unwrap(),
+        text("dyn_calc")
+    );
+    assert_eq!(
+        s.request("std::code::is_loaded", &[text("dyn_calc")], Default::default()).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        s.request("std::code::which", &[text("dyn_calc")], Default::default()).unwrap(),
+        text("dynamic:dyn_calc")
+    );
+    // O(1) export registry checks: public arity matches, private & wrong arity do not.
+    assert_eq!(
+        s.request(
+            "std::code::function_exported",
+            &[text("dyn_calc"), text("add"), Value::U64(2)],
+            Default::default()
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        s.request(
+            "std::code::function_exported",
+            &[text("dyn_calc"), text("add"), Value::U64(1)],
+            Default::default()
+        )
+        .unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        s.request(
+            "std::code::function_exported",
+            &[text("dyn_calc"), text("secret"), Value::U64(0)],
+            Default::default()
+        )
+        .unwrap(),
+        Value::Bool(false)
+    );
+    let exports = s
+        .request("std::code::exports", &[text("dyn_calc")], Default::default())
+        .unwrap();
+    let Value::Vector { elements: items, .. } = exports else {
+        panic!("expected exports vector, got {exports:?}");
+    };
+    assert!(items.contains(&text("add/2")), "exports={items:?}");
+    assert!(!items.contains(&text("secret/0")), "exports={items:?}");
+
+    // Apply works even when the target function prints (bounded output allowance).
+    let call_add = |s: &mut Server| {
+        s.request(
+            "std::code::apply",
+            &[
+                text("dyn_calc"),
+                text("add"),
+                strings(["10".into(), "5".into()].into_iter()),
+            ],
+            Default::default(),
+        )
+    };
+    assert_eq!(call_add(&mut s).unwrap(), text(r#""15""#));
+
+    // Before reload there is no old generation, so soft_purge succeeds cleanly.
+    assert_eq!(
+        s.request("std::code::soft_purge", &[text("dyn_calc")], Default::default()).unwrap(),
+        Value::Bool(true)
+    );
+
+    // Broken v2 (return type mismatch) fails closed and leaves v1 active.
+    let broken_v2 = "module dyn_calc; pub fn add(x:i64, y:i64)->i64{ return false; }";
+    assert!(s
+        .request(
+            "std::code::load_source",
+            &[text("dyn_calc"), text(broken_v2)],
+            Default::default()
+        )
+        .is_err());
+    assert_eq!(call_add(&mut s).unwrap(), text(r#""15""#));
+
+    // Valid v2 hot-reloads atomically and keeps v1 in the old slot until soft_purge.
+    let v2 = "module dyn_calc; pub fn add(x:i64, y:i64)->i64{ return (x + y) * 2; }";
+    s.request(
+        "std::code::load_source",
+        &[text("dyn_calc"), text(v2)],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(call_add(&mut s).unwrap(), text(r#""30""#));
+    // While an in-flight handle holds the old generation, soft_purge refuses to evict it.
+    let pinned = s.images.get("dyn_calc").and_then(|slot| slot.old.clone()).expect("old generation present");
+    assert_eq!(
+        s.request("std::code::soft_purge", &[text("dyn_calc")], Default::default()).unwrap(),
+        Value::Bool(false)
+    );
+    drop(pinned);
+    assert_eq!(
+        s.request("std::code::soft_purge", &[text("dyn_calc")], Default::default()).unwrap(),
+        Value::Bool(true)
+    );
+    assert!(s.images.get("dyn_calc").unwrap().old.is_none());
+
+    // Second dynamic module can import the first dynamic module via the merged overlay.
+    let consumer = "module dyn_use; import dyn_calc; pub fn run(n:i64)->i64{ return dyn_calc:add(n, 1); }";
+    s.request(
+        "std::code::load_source",
+        &[text("dyn_use"), text(consumer)],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        s.request(
+            "std::code::apply",
+            &[text("dyn_use"), text("run"), strings(["4".into()].into_iter())],
+            Default::default()
+        )
+        .unwrap(),
+        text(r#""10""#)
+    );
+}
+
+#[test]
+fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
+    let source = r#"
+        import std.code;
+        async fn main() -> Result<String, String> {
+            ra = await std_code:eval("1 + 2 * 3");
+            a = ra?;
+            rb = await std_code:eval("lists:sum(lists:seq(1, 5))");
+            b = rb?;
+            rok = await std_code:load_source("dyn_m", "module dyn_m; pub fn dbl(x:i64)->i64{return x*2;}");
+            ok = rok?;
+            rhas = await std_code:function_exported(ok, "dbl", 1);
+            has = rhas?;
+            args: Vec<String> = vec_new();
+            vec_push(args, "21");
+            rc = await std_code:apply("dyn_m", "dbl", args);
+            c = rc?;
+            if has -> return Ok(a + "|" + b + "|" + c); end
+            return Err("missing export");
+        }
+    "#;
+    let run = evaluate_with_runtime(source, Mode::Program, Options::default(), Runtime::default())
+        .unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(text(r#""7"|"15"|"42""#)))),
+        "{:?}",
+        run.outcome.error
+    );
+
+    // Budget enforcement and sandboxing directly on Server::request.
+    let mut s = Server {
+        roots: vec![],
+        dirs: vec![],
+        package: None,
+        dynamic_sources: Default::default(),
+        linked: Default::default(),
+        images: Default::default(),
+    };
+    // Oversized eval source is rejected before compiling.
+    let huge = "1+".repeat(40_000) + "1";
+    assert!(s
+        .request("std::code::eval", &[text(&huge)], Default::default())
+        .is_err());
+
+    // Tight fuel budget is enforced inside eval.
+    let tight = owned_async::Options {
+        fuel: 50,
+        ..Default::default()
+    };
+    let loop_expr = "i = 0; while i < 10000 { i = i + 1; } i";
+    assert!(s
+        .request("std::code::eval", &[text(loop_expr)], tight)
+        .is_err());
+
+    // Managed actor definitions are rejected in pure sync eval.
+    let actor_src = "actor A { state { x: i64 = 0; } on Get() -> i64 { return state.x; } }";
+    assert!(s
+        .request("std::code::eval", &[text(actor_src)], Default::default())
+        .is_err());
 }
