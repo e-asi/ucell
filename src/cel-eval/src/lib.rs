@@ -283,6 +283,22 @@ pub fn evaluate_in_memory_project_with_runtime(modules:&std::collections::BTreeM
  if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
  eval_package_modules(std::sync::Arc::new(modules.clone()),entry_module,options,runtime)
 }
+pub(crate) fn evaluate_entry_with_runtime(source:&str,entry:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
+ let ast=parse_checked_program(source,"<input>")?;
+ let (ast,names)=runtime.code_path.directories(runtime.code_root.as_deref())
+  .and_then(|paths|celc_project::link_code_image(ast,paths))
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.code_modules=names.into();
+ dispatch_entry(ast,Mode::Program,entry,options,runtime)
+}
+pub(crate) fn evaluate_in_memory_entry_with_runtime(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,entry:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
+ let modules=std::sync::Arc::new(modules.clone());
+ let (ast,names)=celc_project::load_memory_image(&modules,entry_module,false).map_err(|error|vec![
+  Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.package_modules=Some(modules);runtime.code_modules=names.into();
+ dispatch_entry(ast,Mode::Program,entry,options,runtime)
+}
 fn eval_package_modules(modules:std::sync::Arc<std::collections::BTreeMap<String,String>>,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
  let (ast,names)=celc_project::load_memory_image(&modules,entry_module,false).map_err(|error|vec![
   Diagnostic::new("link","E_LINK",error.0)])?;
@@ -332,19 +348,37 @@ pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runti
  let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
  eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
 }
-pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
- let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main" && f.is_async))
+pub(crate) fn check_linked_jit(mut ast:Program)->std::result::Result<(),String>{
+ let has_main=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main"));
+ let managed=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.is_async))
   ||celc_actor::local_actor::uses_operations(&ast,false);
- let checked=if managed{asynchronous::check_linked_project(ast)}else{
+ let checked=if managed{
+  if !has_main{
+   ast.items.push(Item::Function(celc_parser::Function{
+    name:"main".into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
+    is_async:false,public:false,message_id:None,params:Vec::new(),output:None,body:Vec::new(),
+   }));
+  }
+  asynchronous::check_linked_project(ast)
+ }else if has_main{
   prepare(ast,Mode::Program,false).and_then(|ast|execute_ast(&ast,"main",Options::default(),true)).map(|_|())
+ }else{
+  prepare(ast,Mode::Program,false).and_then(|ast|{
+   let functions=celc_mir::nested::lower(&ast).map_err(|error|vec![Diagnostic::new("lower","E_MIR",error.0)])?;
+   cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![Diagnostic::new("verify",error.code(),error.to_string())])?;
+   Ok(())
+  })
  };
  checked.map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
 }
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
+ let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
+ dispatch_entry(ast,mode,entry,options,runtime)
+}
+fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runtime)->Result<Execution>{
  celc_parser::value_limits::validate_all().map_err(|e|vec![Diagnostic::new("arguments","E_LIMIT_CONFIG",e)])?;
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}
- let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
  let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
  let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
  if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}

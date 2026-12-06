@@ -3163,3 +3163,37 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
         );
     }
 }
+
+#[test]
+fn json_fast_paths_preflight_budget_before_work() {
+    let program = build_program(r#"
+        fn j_stringify(j: Json) -> String { return std::json::stringify(j); }
+        fn j_get(j: Json, k: String) -> Option<Json> { return std::json::get(j, k); }
+        fn j_as_str(j: Json) -> Option<String> { return std::json::as_string(j); }
+    "#);
+    let payload = format!(r#"{{"k":"{}"}}"#, "a".repeat(2048));
+    let j = Value::Record(vec![Value::Text(payload)]);
+    let str_json = Value::Record(vec![Value::Text(format!(r#""{}""#, "b".repeat(2048)))]);
+
+    // Normal execution matches MIR
+    assert_matches_mir(&program, "j_stringify", std::slice::from_ref(&j));
+    assert_matches_mir(&program, "j_get", &[j.clone(), Value::Text("k".into())]);
+    assert_matches_mir(&program, "j_as_str", std::slice::from_ref(&str_json));
+
+    // Tight fuel / memory limits must fail on preflight for all JSON fast paths
+    for (entry, args) in [
+        ("j_stringify", vec![j.clone()]),
+        ("j_get", vec![j.clone(), Value::Text("k".into())]),
+        ("j_as_str", vec![str_json.clone()]),
+    ] {
+        let low_fuel = Options { fuel: 64, ..Options::default() };
+        let jit_fuel = program.run_with_engine(entry, &args, low_fuel, Engine::CraneliftJit);
+        assert_eq!(jit_fuel.error, Some(Error::FuelExceeded), "{entry} fuel");
+        assert_eq!(jit_fuel.stats.backend, "cranelift-jit", "{entry} fuel");
+
+        let low_mem = Options { max_memory_bytes: 1024, ..Options::default() };
+        let jit_mem = program.run_with_engine(entry, &args, low_mem, Engine::CraneliftJit);
+        assert_eq!(jit_mem.error, Some(Error::MemoryExceeded), "{entry} mem");
+        assert_eq!(jit_mem.stats.backend, "cranelift-jit", "{entry} mem");
+    }
+}

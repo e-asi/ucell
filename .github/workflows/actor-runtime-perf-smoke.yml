@@ -64,7 +64,7 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib owner_index_retirement_preserves_foreign_handles_and_exact_reservations -- --test-threads=1 |& tee target/actor-perf-smoke/owner-index.log
           cargo test --locked -p cel-nested-vm --lib local_request_payload_transfers_and_restores_without_losing_receiver -- --test-threads=1 |& tee target/actor-perf-smoke/request-payload.log
           cargo test --locked -p cel-nested-vm --lib handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids -- --test-threads=1 |& tee target/actor-perf-smoke/handler-index.log
-          cargo test --locked -p cel-nested-vm --lib owner_exit_starts_a_worker_only_for_collectively_large_batches -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
+          cargo test --locked -p cel-nested-vm --lib owner_retirement_returns_each_quota_after_its_own_last_reader -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
       - name: Compact directory, Worker reuse, lifecycle and native message regressions
         run: |
           set -o pipefail
@@ -73,13 +73,26 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
           cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
           cargo test --locked -p cel-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
-          cargo test --locked -p cel-nested-vm --lib scalar_hot_state_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
+          cargo test --locked -p cel-nested-vm --lib scalar_hot_state_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
           cargo test --locked -p cel-nested-vm --lib hot_burst_never_reuses_old_code_after_upgrade -- --test-threads=1 |& tee target/actor-perf-smoke/burst-upgrade.log
           cargo test --locked -p cel-scheduler --lib -- --test-threads=1 |& tee target/actor-perf-smoke/scheduler.log
       - name: Standard library integration regression
         run: |
           set -o pipefail
           cargo test --locked --no-fail-fast -p cel-eval --test mutex_std --test term_wire -- --test-threads=1 |& tee target/actor-perf-smoke/stdlib-integration.log
+      - name: Verify no regression filter matched zero tests
+        run: |
+          failed=0
+          for log in target/actor-perf-smoke/*.log; do
+            case "$(basename "$log")" in
+              erlc.log) continue ;;
+            esac
+            if ! grep -Eq 'running [1-9][0-9]* test' "$log"; then
+              echo "ERROR: $log matched 0 tests!" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Build Release benchmarks
         run: |
           cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench

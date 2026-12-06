@@ -433,18 +433,17 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return jit_safepoint(ctx);
         }
         ValueBuiltin::JsonStringify => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
             if len > celc_mir::codecs::max_codec_bytes() {
                 ctx.codec_error = Some("JSON exceeds 512KiB".into());
                 return FAULT_CODEC as u8;
             }
-            let out = raw.to_owned();
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + out.capacity(), 1 + len as u64) {
+            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let out = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap().to_owned();
             if !super::map::check_mem(ctx, out.capacity()) {
                 return FAULT_MEMORY as u8;
             }
@@ -454,22 +453,24 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonGet => {
-            let (Some(raw), Some(key)) = (
-                text::resolve_str(ctx, ctx.arg_slots[0]),
-                text::resolve_str(ctx, ctx.arg_slots[1]),
+            let (Some(raw_len), Some(key_len)) = (
+                text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len),
+                text::resolve_str(ctx, ctx.arg_slots[1]).map(str::len),
             ) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             let max_b = celc_mir::codecs::max_codec_bytes();
-            if raw.len() > max_b || key.len() > max_b {
+            if raw_len > max_b || key_len > max_b {
                 ctx.codec_error = Some("JSON exceeds 512KiB".into());
                 return FAULT_CODEC as u8;
             }
-            let work = 1 + raw.len() as u64 + key.len() as u64;
-            let found = celc_mir::codecs::json_get_raw(raw, key).map(str::to_owned);
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + raw.len(), work) {
+            let work = 1 + raw_len as u64 + key_len as u64;
+            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + raw_len, work) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let key = text::resolve_str(ctx, ctx.arg_slots[1]).unwrap();
+            let found = celc_mir::codecs::json_get_raw(raw, key).map(str::to_owned);
             match found {
                 Some(slice) => {
                     if !super::map::check_mem(ctx, slice.capacity()) {
@@ -488,14 +489,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonAsU64 => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
-            let val = celc_mir::codecs::json_as_u64_raw(raw);
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let val = celc_mir::codecs::json_as_u64_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v; }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
@@ -503,14 +504,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonAsI64 => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
-            let val = celc_mir::codecs::json_as_i64_raw(raw);
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let val = celc_mir::codecs::json_as_i64_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v as u64; }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
@@ -518,14 +519,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonAsBool => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
-            let val = celc_mir::codecs::json_as_bool_raw(raw);
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let val = celc_mir::codecs::json_as_bool_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = u64::from(v); }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
@@ -533,26 +534,26 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonIsNull => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
-            let val = celc_mir::codecs::json_is_null_raw(raw);
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let val = celc_mir::codecs::json_is_null_raw(raw);
             ctx.ret_slots[0] = u64::from(val);
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonAsString => {
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let len = raw.len();
-            let val = celc_mir::codecs::json_as_str_raw(raw).map(|c| c.into_owned());
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
+            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let val = celc_mir::codecs::json_as_str_raw(raw).map(|c| c.into_owned());
             match val {
                 Some(s) => {
                     if !super::map::check_mem(ctx, s.capacity()) {

@@ -1206,7 +1206,31 @@ impl ScheduledActor{
   state.core.request_upgrade(plan,image)
  }
  pub fn cancel_upgrade(&self,receipt:&Upgrade)->bool{lock(&self.state).core.cancel_upgrade(receipt)}
- fn register(&self,state:&mut State,mut request:AwaitRequest)->Result<(),Fault>{
+ fn register(&self,state:&mut State,mut request:AwaitRequest,pending_inline_call:Option<(cel_mailbox::Reference,u128,u32)>)->Result<(),Fault>{
+  if let Some((reference,target_type,handler))=pending_inline_call{
+   let now=Instant::now();
+   let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
+   let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
+   let id=match fresh(){
+    Ok(id)=>id,
+    Err(fault)=>{
+     if let Some(refs)=self.direct_refs.get(){if let Some(entry)=lock(refs).remove_entry(&reference){entry.cancel();}}
+     return Err(fault);
+    }
+   };
+   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
+   let image=state.core.code_image();
+   let timer=match self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()){
+    Ok(timer)=>Some(timer),
+    Err(e)=>{
+     if let Some(refs)=self.direct_refs.get(){if let Some(entry)=lock(refs).remove_entry(&reference){entry.cancel();}}
+     return Err(invalid(format!("direct call timer: {e:?}")));
+    }
+   };
+   state.direct_receive=Some(Box::new(DirectReceiveWait{reference,actor_type:target_type,handler,unwrap:true,deadline:at,await_ticket:request.ticket,timer}));
+   let _=self.consume(state);
+   return Ok(());
+  }
   // take_request checked cancellation/deadline under this Actor's execution lock.
   // Immediate host replies can resume the frame directly without a mailbox round trip.
   let mutex_wait=if let Some((module,op,output))=celc_async_mir::builtins::concurrent_operation(&request.callee){
@@ -1674,6 +1698,7 @@ struct InlineSendCtx<'a>{
  req_cache:std::cell::RefCell<InlineSendCache>,
  recv_cache:std::cell::RefCell<InlineRecvCache>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
+ pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
 }
 impl<'a> InlineSendCtx<'a>{
  fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>)->Self{
@@ -1691,6 +1716,7 @@ impl<'a> InlineSendCtx<'a>{
    req_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
    direct_tcp:std::cell::RefCell::new(None),
+   pending_inline_call:std::cell::Cell::new(None),
   }
  }
  fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<cel_net::sockets::DirectTcp>>{
@@ -2063,25 +2089,25 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let (domain,slot)=(*domain,*slot);
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
-  let (handler,target)={
+  let (target_type,handler,target)={
    let mut cache=self.call_cache.borrow_mut();
    if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
     if let Some(target)=cache.target.as_ref(){
      if !target.closed_atomic.load(Ordering::Acquire){
-      (cache.handler,Arc::clone(target))
+      (cache.target_type,cache.handler,Arc::clone(target))
      }else{
       let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
        return Err(invalid("stale ActorRef or Actor type mismatch"));
       };
       cache.target=Some(Arc::clone(&target));
-      (cache.handler,target)
+      (cache.target_type,cache.handler,target)
      }
     }else{
      let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
       return Err(invalid("stale ActorRef or Actor type mismatch"));
      };
      cache.target=Some(Arc::clone(&target));
-     (cache.handler,target)
+     (cache.target_type,cache.handler,target)
     }
    }else{
     let (tt,h)=if cache.target_type!=0&&cache.callee.matches(callee){
@@ -2096,7 +2122,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     };
     cache.slot=slot;
     cache.target=Some(Arc::clone(&target));
-    (h,target)
+    (tt,h,target)
    }
   };
   let _gate=target.env.gate.admit(true)?;
@@ -2124,7 +2150,33 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
       Err(fault)=>Err(fault),
      };
     }
-    crate::async_actor::SyncLocalOutcome::Yielded{..}|crate::async_actor::SyncLocalOutcome::Fallback=>{}
+    crate::async_actor::SyncLocalOutcome::Yielded{handler_id,mut frame,revision,reservation}=>{
+     let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("call Ref: {e:?}")))?;
+     let refs=self.actor.direct_refs_box();
+     let cancel=Arc::new(AtomicBool::new(false));
+     lock(&refs).entries.insert(reference,DirectRefEntry{
+      actor_type:target_type,handler:handler_id,result:None,reply_bytes:0,waiting:true,
+      cancel:Arc::clone(&cancel),target:Arc::downgrade(&target),
+     });
+     let mut queued_opts=call_opts.clone();
+     queued_opts.cancel=Some(cancel);
+     frame.adopt_options(&queued_opts);
+     let caller_weak=self.actor.this.clone();
+     let refs_cb=Arc::clone(&refs);
+     let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
+      let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
+      let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
+      if wake{
+       if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+      }
+     });
+     state.core.install_yielded_callback(handler_id,frame,revision,reservation,cb);
+     state.core.flush_hot_state();
+     target.schedule(&mut state);
+     self.pending_inline_call.set(Some((reference,target_type,handler_id)));
+     return Ok(InlineOpOutcome::Suspend);
+    }
+    crate::async_actor::SyncLocalOutcome::Fallback=>{}
    }
   }
   Ok(InlineOpOutcome::Suspend)
@@ -2290,7 +2342,8 @@ impl ScheduledActor{
        if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
        state.process_dict=ctx.take_process_dict();
       }
-      let registration=self.register(state,request);
+      let pending_call=send_ctx.as_ref().and_then(|ctx|ctx.pending_inline_call.take());
+      let registration=self.register(state,request,pending_call);
       // An immediate reply can also charge for loading its continuation.
       burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
       if let Err(fault)=registration{

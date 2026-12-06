@@ -315,7 +315,13 @@ fn socket_request(effect:&mut Effect)->io::Result<sockets::Request>{
    sockets::Request::ReadFrame2(handle,limit as usize)
   },
   builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN=>{let Some(Value::Bytes(delimiter))=args.next()else{return Err(input("socket read delimiter missing"))};let Some(Value::U64(limit))=args.next()else{return Err(input("socket read limit missing"))};sockets::Request::ReadUntil(handle,limit as usize,delimiter.into_vec())},
-  builtins::TCP_WRITE=>{let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};sockets::Request::Write(handle,bytes.into_vec())},
+  builtins::TCP_WRITE=>{
+   if let Some(partial)=effect.take_partial_write(){
+    return Ok(sockets::Request::WritePartial(handle,partial));
+   }
+   let Some(Value::Bytes(bytes))=args.next()else{return Err(input("socket write bytes missing"))};
+   sockets::Request::Write(handle,bytes.into_vec())
+  },
   builtins::TCP_READ_FRAMES=>{
    let (Some(Value::U64(limit)),Some(Value::U64(count)))=(args.next(),args.next())else{return Err(input("missing Packet4 batch read limits"));};
    sockets::Request::ReadFrames(handle,limit as usize,count as usize)
@@ -754,5 +760,63 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
   }
   if callee==builtins::FS_READ_TEXT{String::from_utf8(bytes).map(Value::Text).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"file is not valid UTF-8"))}
   else{Ok(Value::Bytes(bytes.into()))}
+ }
+}
+
+#[cfg(test)]
+mod tcp_partial_write_tests {
+ use super::*;
+ use std::io::Read;
+ use std::net::TcpListener;
+
+ #[test]
+ fn tcp_write_request_resumes_partial_write_via_write_partial() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let mut reactor = sockets::Reactor::new(16, 16).unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  reactor.submit(1, sockets::Request::Connect(addr), deadline).unwrap();
+  let (mut server, _) = listener.accept().unwrap();
+  let handle = loop {
+   let done = reactor.poll(Duration::from_millis(20)).unwrap();
+   if let Some(c) = done.into_iter().find(|c| c.id == 1) {
+    match c.result.unwrap() {
+     sockets::Value::Handle(h) => break h,
+     other => panic!("unexpected connect result: {other:?}"),
+    }
+   }
+  };
+  let direct = reactor.direct_tcp(handle).expect("direct tcp handle");
+  let chunk = vec![0x5Au8; 64 * 1024];
+  let mut total_complete = 0usize;
+  let mut partial = None;
+  for _ in 0..512 {
+   match direct.try_write_raw_partial(0, &chunk, 128 * 1024) {
+    sockets::DirectWrite::Complete(n) => total_complete += n as usize,
+    sockets::DirectWrite::Partial(p) => {
+     partial = Some(p);
+     break;
+    }
+    sockets::DirectWrite::Retry => break,
+   }
+  }
+  if let Some(p) = partial {
+   let expected_total = total_complete + chunk.len();
+   reactor.submit(2, sockets::Request::WritePartial(handle, p), deadline).unwrap();
+   let reader = std::thread::spawn(move || {
+    let mut received = vec![0u8; expected_total];
+    server.read_exact(&mut received).unwrap();
+    received
+   });
+   let written = loop {
+    let done = reactor.poll(Duration::from_millis(20)).unwrap();
+    if let Some(c) = done.into_iter().find(|c| c.id == 2) {
+     break c.result.expect("WritePartial must succeed");
+    }
+   };
+   assert!(matches!(written, sockets::Value::Count(n) if n == chunk.len() as u64));
+   let received = reader.join().unwrap();
+   assert!(received.iter().all(|&b| b == 0x5A));
+  }
  }
 }

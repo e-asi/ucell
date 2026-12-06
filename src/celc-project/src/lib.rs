@@ -882,6 +882,12 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
  let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
  Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
 }
+pub(crate) fn load_memory_library(modules:&BTreeMap<String,String>,root:&str)->Result<(Program,Vec<String>)>{
+ let mut loader=Loader::from_sources(modules);
+ loader.visit(root)?;
+ let linked=link_modules(&loader.modules,root,false,Some(root))?;
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
+}
 pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
  load_in_memory_profile(modules,entry,false)
 }

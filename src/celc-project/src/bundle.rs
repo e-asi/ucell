@@ -201,15 +201,15 @@ pub fn compile_project(cfg: &ProjectConfig) -> Result<CompileReport, String> {
 
 /// Validate the linked entry before publishing any module cache updates.
 /// Cached sources also need validation against the current backend.
-pub fn compile_project_checked(cfg: &ProjectConfig, check: impl FnOnce(Program) -> Result<(), String>) -> Result<CompileReport, String> {
+pub fn compile_project_checked(cfg: &ProjectConfig, check: impl FnMut(Program) -> Result<(), String>) -> Result<CompileReport, String> {
     compile_with_options(cfg, &CompileOptions::default(), check)
 }
 
-pub fn compile_with_options(cfg: &ProjectConfig, options: &CompileOptions, check: impl FnOnce(Program) -> Result<(), String>) -> Result<CompileReport, String> {
+pub fn compile_with_options(cfg: &ProjectConfig, options: &CompileOptions, check: impl FnMut(Program) -> Result<(), String>) -> Result<CompileReport, String> {
     compile_modules(cfg, false, options, check).map(|(report, _)| report)
 }
 
-fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOptions, check: impl FnOnce(Program) -> Result<(), String>)
+fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOptions, mut check: impl FnMut(Program) -> Result<(), String>)
     -> Result<(CompileReport, BTreeMap<String, String>), String> {
     crate::deps::ensure_deps(cfg)?;
     let discovered = cfg.collect_modules(require_entry)?;
@@ -246,8 +246,21 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
     if require_entry && !sources.contains_key(&cfg.entry) {
         return Err(format!("missing package entry module {}", cfg.entry));
     }
+    let mut checked_modules = std::collections::BTreeSet::new();
     if sources.contains_key(&cfg.entry) {
-        check(load_in_memory_dynamic(&sources, &cfg.entry).map_err(|e| e.0)?)?;
+        let (program, loaded) = super::load_memory_image(&sources, &cfg.entry, false).map_err(|e| e.0)?;
+        check(program)?;
+        checked_modules.extend(loaded);
+    }
+    if !require_entry {
+        for name in sources.keys() {
+            if checked_modules.contains(name) {
+                continue;
+            }
+            let (program, loaded) = super::load_memory_library(&sources, name).map_err(|e| e.0)?;
+            check(program)?;
+            checked_modules.extend(loaded);
+        }
     }
 
     let mut loader = super::Loader::from_sources(&sources);
@@ -302,7 +315,8 @@ pub fn pack_project_checked(
     check: impl FnOnce(Program) -> Result<(), String>,
 ) -> Result<PackReport, String> {
     // Package the same bytes that passed linking and backend validation.
-    let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), check)?;
+    let mut check = Some(check);
+    let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), move |p| check.take().unwrap()(p))?;
     if modules.len()>MAX_UCP_MODULES{return Err("too many modules for .ucp".into());}
     if modules.insert(super::OBSERVER_ASSET_NAME.into(),super::OBSERVER_ASSET_SOURCE.into()).is_some(){
         return Err("std.observer_assets is reserved for the packaged Observer frontend".into());

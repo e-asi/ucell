@@ -512,31 +512,41 @@ fn run_test_file(
         let outcome = if let Some(ref prepared) = shared_sync {
             prepared.run_entry(&fn_name, opts)
         } else {
-            let case_source = if fn_name == "main" {
-                source.clone()
-            } else {
-                let ret_sig = output_ty
-                    .as_ref()
-                    .map(format_type)
-                    .unwrap_or_else(|| "void".into());
-                let call_expr = if is_async {
-                    format!("await {fn_name}()")
-                } else {
-                    format!("{fn_name}()")
-                };
-                let async_kw = if is_async { "async " } else { "" };
-                format!("{source}\n\n{async_kw}main(): {ret_sig} -> {call_expr}.\n")
-            };
             let mut runtime = Runtime::default();
-            if allow_io {
+            if allow_io && (is_async || has_actors) {
                 runtime.io = Some(cel_nested_vm::std_io::Config::default());
             }
-            if let Some(mods) = project_modules {
-                let mut linked = mods.clone();
-                linked.insert(test_module_name.clone(), case_source);
-                evaluate_in_memory_project_with_runtime(&linked, &test_module_name, opts, runtime)
+            if has_main && fn_name != "main" {
+                if let Some(mods) = project_modules {
+                    let mut linked = mods.clone();
+                    linked.insert(test_module_name.clone(), source.clone());
+                    crate::evaluate_in_memory_entry_with_runtime(&linked, &test_module_name, &fn_name, opts, runtime)
+                } else {
+                    crate::evaluate_entry_with_runtime(&source, &fn_name, opts, runtime)
+                }
             } else {
-                evaluate_with_runtime(&case_source, Mode::Program, opts, runtime)
+                let case_source = if fn_name == "main" {
+                    source.clone()
+                } else {
+                    let ret_sig = output_ty
+                        .as_ref()
+                        .map(format_type)
+                        .unwrap_or_else(|| "void".into());
+                    let call_expr = if is_async {
+                        format!("await {fn_name}()")
+                    } else {
+                        format!("{fn_name}()")
+                    };
+                    let async_kw = if is_async { "async " } else { "" };
+                    format!("{source}\n\n{async_kw}main(): {ret_sig} -> {call_expr}.\n")
+                };
+                if let Some(mods) = project_modules {
+                    let mut linked = mods.clone();
+                    linked.insert(test_module_name.clone(), case_source);
+                    evaluate_in_memory_project_with_runtime(&linked, &test_module_name, opts, runtime)
+                } else {
+                    evaluate_with_runtime(&case_source, Mode::Program, opts, runtime)
+                }
             }
         };
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -679,5 +689,130 @@ test_project_and_dep_macros(): bool ->
         let code = run(&[app_root.to_string_lossy().into_owned(), "--json".into()]);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(code, 0, "cel test should pass with project src + local dep + cross-module macros");
+    }
+
+    #[test]
+    fn cel_test_allow_io_handles_file_with_existing_main() {
+        let base = std::env::temp_dir().join(format!("ucell_test_allow_io_main_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sync_file = base.join("sync_with_main_test.cer");
+        fs::write(
+            &sync_file,
+            r#"
+main(): i64 -> 1.
+
+test_sync_alongside_main(): bool ->
+    2 + 2 == 4.
+"#,
+        )
+        .unwrap();
+        let sync_code = run(&["--allow-io".into(), sync_file.to_string_lossy().into_owned()]);
+
+        let async_file = base.join("async_with_main_test.cer");
+        fs::write(
+            &async_file,
+            r#"
+async main(): i64 ->
+    await std::time::sleep_ms(0),
+    1.
+
+async test_async_alongside_main(): bool ->
+    await std::time::sleep_ms(0),
+    true.
+"#,
+        )
+        .unwrap();
+        let async_code = run(&["--allow-io".into(), async_file.to_string_lossy().into_owned()]);
+
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(sync_code, 0, "cel test --allow-io on sync file with main must not generate duplicate main");
+        assert_eq!(async_code, 0, "cel test --allow-io on async file with main must not generate duplicate main");
+    }
+
+    #[test]
+    fn standalone_library_compile_rejects_return_type_error() {
+        let base = std::env::temp_dir().join(format!("ucell_standalone_lib_typeerr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("ucell.config"),
+            r#"{app, badlib}.
+{vsn, "0.1.0"}.
+{entry, main}.
+{src_dirs, ["src"]}.
+{deps, []}.
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("badlib.cer"),
+            r#"module badlib.
+export [broken/0].
+
+broken(): i64 -> "not an integer".
+"#,
+        )
+        .unwrap();
+        let cfg = celc_project::config::ProjectConfig::load(&base).unwrap();
+        let res = celc_project::bundle::compile_with_options(
+            &cfg,
+            &celc_project::bundle::CompileOptions::default(),
+            crate::check_linked_jit,
+        );
+        let _ = fs::remove_dir_all(&base);
+        assert!(res.is_err(), "standalone library with return type error must fail cel compile");
+    }
+
+    #[test]
+    fn inline_local_actor_call_preserves_yielded_frame_without_duplicate_execution() {
+        let source = r#"
+actor Worker {
+    state { count: i64 = 0 }
+
+    on BumpAndSpin(steps: i64) -> i64 {
+        print("once:");
+        state.count = state.count + 1;
+        i: i64 = 0;
+        acc: i64 = 0;
+        while i < steps {
+            acc = acc + 1;
+            i = i + 1;
+        }
+        return state.count * 10000 + acc;
+    }
+
+    on GetCount() -> i64 {
+        return state.count;
+    }
+}
+
+actor Caller {
+    state { total: i64 = 0 }
+
+    async on Run(w: ActorRef<Worker>) -> i64 {
+        r = await call(w, Worker::BumpAndSpin(400));
+        c = await call(w, Worker::GetCount());
+        state.total = r + c;
+        return state.total;
+    }
+}
+
+async fn main() -> i64 {
+    w: ActorRef<Worker> = await spawn(Worker);
+    caller: ActorRef<Caller> = await spawn(Caller);
+    return await call(caller, Caller::Run(w));
+}
+"#;
+        let exec = crate::evaluate(source, Mode::Program, Options::default()).unwrap();
+        assert_eq!(exec.outcome.error, None);
+        assert_eq!(exec.outcome.reply, Some(celc_mir::sum_layout::Value::I64(10401)));
+        assert_eq!(
+            exec.outcome.output,
+            b"once:",
+            "yielded inline call frame must resume once without re-executing handler side effects"
+        );
     }
 }
