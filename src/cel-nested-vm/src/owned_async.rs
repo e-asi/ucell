@@ -195,6 +195,7 @@ pub(crate) trait DirectSendHost{
  fn table_scan_raw(&self,_id:u64,_cursor:u64,_limit:u64)->Option<Result<(u64,Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>),String>>{None}
  fn ordered_table_first_raw(&self,_id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn ordered_table_next_raw(&self,_id:u64,_key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
+ fn ordered_table_range_raw(&self,_id:u64,_start:&[u8],_end:&[u8],_limit:u64)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}
  fn pdict_cell(&self)->Option<&std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>{None}
  fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{None}
@@ -207,6 +208,11 @@ pub(crate) trait DirectSendHost{
  }
  fn packet4_read_inline(&self,_handle:u64,_limit:usize,_max_frames:usize)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{None}
  fn packet4_write_inline(&self,_handle:u64,_frames:&[Value])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
+ fn call_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
+  Ok(InlineOpOutcome::Suspend)
+ }
+ fn tcp_read_inline(&self,_handle:u64,_limit:usize)->Option<Vec<u8>>{None}
+ fn tcp_write_inline(&self,_handle:u64,_bytes:&[u8])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
 }
 pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str,args:&[nested::Reg],options:&Options,read:impl Fn(nested::Reg)->Result<&'a Value,Fault>)->Result<(),Fault>{
  let host=host.ok_or_else(||Fault::InvalidValue("local Actor driver is not attached".into()))?;
@@ -216,7 +222,7 @@ pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str
  let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
  host.send_inline(name,*domain,*slot,payload,options)
 }
-struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,table_point:bool}
+struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
 #[derive(Clone,Debug)]
@@ -574,7 +580,7 @@ impl Frame{
  pub(crate) fn can_rebind(&self,next:&Executable)->bool{
   self.parked()&&self.program.as_deref().is_some_and(|old|old==next.program.as_ref())
  }
- pub(crate) fn parked(&self)->bool{!self.finished&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some())&&self.request.is_none()}
+ pub(crate) fn parked(&self)->bool{!self.finished&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some()||w.inline_unit)&&self.request.is_none()}
  pub(crate) fn rebind(&mut self,next:Arc<Executable>,image:Arc<CodeImage>){
   debug_assert!(self.can_rebind(&next));
   self.plan=Arc::clone(&next.program.functions()[self.plan.name()]);
@@ -890,12 +896,22 @@ impl Frame{
         quantum=quantum.saturating_sub(1);
         continue;
        }
-      }
-      if let Some(nested::Op::Call{dest,name,args})=operation{
-       if celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
+       if celc_async_mir::owned::inline_packet4_callee(name)==Some(celc_async_mir::builtins::SLEEP_MS){
         let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
         use crate::resumable_jit::Host as _;
-        let done=if celc_async_mir::owned::is_direct_request(name){
+        let done=host.direct_sleep_ms(celc_async_mir::builtins::SLEEP_MS,args).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
+        if !done{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
+        quantum=quantum.saturating_sub(1);
+        continue;
+       }
+      }
+      if let Some(nested::Op::Call{dest,name,args})=operation{
+       if celc_async_mir::owned::is_direct_call(name)||celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
+        use crate::resumable_jit::Host as _;
+        let done=if celc_async_mir::owned::is_direct_call(name){
+         host.direct_call(name,args,*dest)
+        }else if celc_async_mir::owned::is_direct_request(name){
          host.direct_request(name,args,*dest)
         }else{
          host.direct_receive(name,args,*dest)
@@ -1144,7 +1160,7 @@ impl Frame{
     if let Some(host)=table_host{
      if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_ref())?{
       values.drain(..argc);
-      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,table_point:false});
+      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false});
       self.resume_inner(ticket,Some(reply),true)?;
       return Ok(Poll::Yielded);
      }
@@ -1153,7 +1169,7 @@ impl Frame{
     let args=values.by_ref().take(argc).collect();
     let carried=values.collect();
     self.request=Some(AwaitRequest{ticket,callee:callee.clone(),arguments:args,result_shape:result.clone()});
-    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,table_point:false});
+    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false});
     let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
     self.recycle_machine();
     if let Some(target)=target{self.enter_async(target)?;Ok(Poll::Yielded)}else{Ok(Poll::Awaiting(ticket))}
@@ -1276,7 +1292,8 @@ impl Frame{
    (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
    _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
   }
-  if let Some(dest)=waiting.inline_dest{
+  if waiting.inline_dest.is_some()||waiting.inline_unit{
+   let dest=waiting.inline_dest;
    if external&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control()){
     
     self.options.shared.as_ref().unwrap().replenish_control();
@@ -1284,7 +1301,7 @@ impl Frame{
    }
    let _waiting=self.waiting.take().unwrap();
    let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
-   if let Some(val)=reply{
+   if let (Some(dest),Some(val))=(dest,reply){
     machine.store(dest,val).map_err(Error::from)?;
    }
    machine.cursor.next_op+=1;
@@ -1443,7 +1460,20 @@ impl FrameHost<'_>{
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned());
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:result_shape.clone()});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),table_point:celc_async_mir::owned::table_point(name).is_some()});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some()});
+   Ok(())
+  })();
+  self.budget(result)
+ }
+ fn suspend_inline_unit(&mut self,name:&str,arguments:Vec<Value>)->Result<(),Fault>{
+  let frame=&mut self.frame;
+  let result=(||{
+   frame.check_control()?;
+   if frame.invocation==0{frame.invocation=fresh_invocation()?;}
+   frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
+   let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
+   frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:None});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:false,next:frame.segment,inline_dest:None,inline_unit:true,table_point:false});
    Ok(())
   })();
   self.budget(result)
@@ -1582,7 +1612,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
  fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{
   if let Some(result)=self.atomic_u64_point(name,args,dest){return result;}
   if let Some(result)=self.fast_table_put_point(name,args,dest){return result;}
-  if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=3){
+  if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=4){
    return Err(Fault::InvalidPlan("invalid managed table call".into()));
   }
   let machine=self.frame.machine.as_ref().expect("active table frame");
@@ -1593,7 +1623,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let machine=self.frame.machine.as_mut().unwrap();
   let move_mask=machine.vectors.as_ref()
    .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
-  let mut values=[Value::None,Value::None,Value::None];
+  let mut values=[Value::None,Value::None,Value::None,Value::None];
   for (i,(slot,&reg)) in values.iter_mut().zip(args).enumerate(){
    *slot=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
   }
@@ -1653,9 +1683,92 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       }
      }
     }
+   }else if name==celc_async_mir::builtins::TCP_READ{
+    if let &[h,l]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::U64(limit)))=(machine.read_ref(h),machine.read_ref(l)){
+      if let Some(bytes)=host.tcp_read_inline(*handle,*limit as usize){
+       let machine=self.machine();
+       machine.store(dest,Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))))?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::TCP_WRITE{
+    if let &[h,b]=args{
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     if let (Ok(Value::U64(handle)),Ok(Value::Bytes(bytes)))=(machine.read_ref(h),machine.read_ref(b)){
+      match host.tcp_write_inline(*handle,bytes.as_slice()){
+       cel_net::sockets::DirectWrite::Complete(written)=>{
+        let machine=self.machine();
+        machine.store(dest,Value::Ok(Box::new(Value::U64(written))))?;
+        machine.cursor.next_op+=1;
+        return Ok(true);
+       }
+       cel_net::sockets::DirectWrite::Partial(partial)=>{
+        self.frame.pending_partial_write=Some(partial);
+       }
+       cel_net::sockets::DirectWrite::Retry=>{}
+      }
+     }
+    }
    }
   }
   let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(name,values,dest)?;
+  Ok(false)
+ }
+ fn direct_sleep_ms(&mut self,name:&str,args:&[nested::Reg])->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  let [ms_reg]=args else{
+   return Err(Fault::InvalidValue("sleep_ms expects u64".into()));
+  };
+  let ms={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let Value::U64(ms)=*machine.read_ref(*ms_reg)? else{
+    return Err(Fault::InvalidValue("sleep_ms expects u64".into()));
+   };
+   ms
+  };
+  if ms>86_400_000{
+   return Err(Fault::InvalidValue("sleep_ms duration exceeds 24h".into()));
+  }
+  if ms==0{
+   let checked=self.frame.check_control();
+   self.budget(checked)?;
+   self.machine().cursor.next_op+=1;
+   return Ok(true);
+  }
+  self.suspend_inline_unit(name,vec![Value::U64(ms)])?;
+  Ok(false)
+ }
+ fn direct_call(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  let values=if let Some(host)=self.send_host{
+   let Some((&receiver_reg,payload_regs))=args.split_first() else{
+    return Err(Fault::InvalidValue("call needs ActorRef".into()));
+   };
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   let receiver=machine.read_ref(receiver_reg)?;
+   let mut payload=DirectArgs::read_from(machine,payload_regs)?;
+   match host.call_inline(name,receiver,&mut payload,&self.frame.options)?{
+    InlineOpOutcome::Done(reply)=>{
+     let machine=self.machine();
+     if let Some(val)=reply{machine.write(dest,val)?;}
+     machine.cursor.next_op+=1;
+     return Ok(true);
+    }
+    InlineOpOutcome::Suspend=>payload.into_request(receiver.clone())
+   }
+  }else{
    let machine=self.frame.machine.as_ref().expect("active async segment");
    args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
   };

@@ -940,6 +940,31 @@ impl Registry {
         Ok(t.next_small(key))
     }
 
+    pub(crate) fn ordered_table_range_raw(
+        &self,
+        owner: u64,
+        id: u64,
+        start: &[u8],
+        end: &[u8],
+        limit: u64,
+    ) -> Result<Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
+        if start.len() > 4096 || end.len() > 4096 || limit > 256 {
+            return Err("invalid ordered_set_table arguments or batch size (maximum 256 keys)".into());
+        }
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        t.range_small(start, end, limit as usize, 512 * 1024).map_err(table::message)
+    }
+
     pub(crate) fn table_put_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8], val: &[u8], if_absent: bool) -> Result<bool, String> {
         if key.len() > 4096 {
             return Err("expected Binary up to 4096 bytes".into());

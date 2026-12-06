@@ -191,6 +191,7 @@ enum FastTableOp {
     TableScan,
     OrderedFirst,
     OrderedNext,
+    OrderedRange,
     AtomicLoadU64,
     AtomicStoreU64,
     AtomicFetchAddU64,
@@ -221,6 +222,7 @@ impl FastTableOp {
             "std::table::scan" => Self::TableScan,
             "std::ordered_set_table::first" => Self::OrderedFirst,
             "std::ordered_set_table::next" => Self::OrderedNext,
+            "std::ordered_set_table::range" => Self::OrderedRange,
             "std::atomic::load_u64" => Self::AtomicLoadU64,
             "std::atomic::store_u64" => Self::AtomicStoreU64,
             "std::atomic::fetch_add_u64" => Self::AtomicFetchAddU64,
@@ -940,6 +942,34 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                 host.ordered_table_next_raw(id, key)?
             };
             Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedRange => {
+            let id = ctx.arg_slots[0];
+            let start = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+            let end = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+            let limit = ctx.arg_slots[3];
+            let res = host.ordered_table_range_raw(id, start, end, limit)?;
+            match res {
+                Ok(pairs) => {
+                    let count = pairs.len() as i64;
+                    let Some(vh) = push_pair_vec(ctx, pairs) else {
+                        return Some(FAULT_MEMORY as u8);
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = vh;
+                    ctx.slice_fuel -= 2 + count;
+                }
+                Err(msg) => {
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
         }
         FastTableOp::AtomicLoadU64 => {
             let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::Load, ctx.arg_slots[0], 0);

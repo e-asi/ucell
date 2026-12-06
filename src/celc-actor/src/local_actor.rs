@@ -392,7 +392,8 @@ impl Rewrite{
         let mut args=vec![self.expr_with_env(receiver,env)?];args.extend(arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<Vec<_>>>()?);
         (actor.to_owned(),Some(id),selected,args)
        };
-       if matches!(kind,Kind::Send|Kind::Request|Kind::Receive){
+       let inline_call=kind==Kind::Call&&handler.is_some_and(|id|self.actors.get(&actor).is_some_and(|d|d.handlers.iter().any(|h|h.message_id==Some(id)&&h.output.is_some())));
+       if matches!(kind,Kind::Send|Kind::Request|Kind::Receive)||inline_call{
         return Ok(Expr::Call{callee:Box::new(Expr::Variable(op_name(&actor,handler,kind))),arguments:args});
        }
        return Ok(Expr::Unary{operator:"await".into(),operand:Box::new(Expr::Call{
@@ -694,7 +695,7 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
     }else{(params,output)};
     let func=if kind==Kind::Send{
      Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:false,public:false,message_id:None,params,output:None,body:Vec::new()}
-    }else if matches!(kind,Kind::Request|Kind::Receive){
+    }else if matches!(kind,Kind::Request|Kind::Receive)||(kind==Kind::Call&&output.is_some()){
      let call=Expr::Call{callee:Box::new(Expr::Variable(name.clone())),
       arguments:params.iter().map(|param|Expr::Variable(param.name.clone())).collect()};
      Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:false,public:false,message_id:None,params,output,body:vec![Statement::Return(Some(call))]}
@@ -733,7 +734,7 @@ pub(crate) fn suspends(statement:&Statement)->bool{
   Expr::Unary{operator,operand}=>operator=="await"||expr(operand),
   Expr::Group(value)|Expr::Field{base:value,..}|Expr::Typed{expression:value,..}=>expr(value),
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>expr(left)||expr(right),
-  Expr::Call{callee,arguments}=>expr(callee)||arguments.iter().any(expr),Expr::Record{fields,..}=>fields.iter().any(|(_,value)|expr(value)),
+  Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(n) if n.starts_with(OP_PREFIX)&&n.contains("_call_"))||expr(callee)||arguments.iter().any(expr),Expr::Record{fields,..}=>fields.iter().any(|(_,value)|expr(value)),
   Expr::Array(values)=>values.iter().any(expr),Expr::Slice{base,start,end}=>expr(base)||start.iter().chain(end).any(|value|expr(value)),
   Expr::MapLiteral(_)|Expr::BinaryLiteral(_)|Expr::Comprehension{..}=>celc_parser::comprehension::children(value).into_iter().any(expr),_=>false,
  }}

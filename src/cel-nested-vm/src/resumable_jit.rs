@@ -32,6 +32,12 @@ pub(crate) trait Host {
     /// Inline local `request`: returns `Ok(true)` if completed synchronously
     /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
     /// `(block, next_op)` for async host/Driver handling.
+    fn direct_sleep_ms(&mut self, _name: &str, _args: &[Reg]) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("sleep_ms driver is not attached".into()))
+    }
+    fn direct_call(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("local Actor driver is not attached".into()))
+    }
     fn direct_request(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
         Err(Fault::InvalidValue("local Actor driver is not attached".into()))
     }
@@ -142,6 +148,18 @@ extern "C" fn invoke_send(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
         exec.budget = exec.budget.saturating_sub(1);
         exec.host.direct_send(&call.name, &call.args)?;
         Ok(0)
+    })
+}
+extern "C" fn invoke_sleep_ms(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.direct_sleep_ms(&call.name, &call.args)? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_call(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.direct_call(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_request(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
@@ -300,10 +318,14 @@ fn binary_word_site(op: &Op) -> Option<Site> {
     }), false))
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
-    let direct: Option<(DirectEntry, Reg)> = if dest.is_none() && celc_async_mir::owned::is_direct_send(name) {
-        Some((invoke_send, Reg(0)))
+    let direct: Option<(DirectEntry, Reg)> = if dest.is_none() {
+        if celc_async_mir::owned::is_direct_send(name) { Some((invoke_send, Reg(0))) }
+        else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::SLEEP_MS) {
+            Some((invoke_sleep_ms, Reg(0)))
+        } else { None }
     } else if let Some(dest) = dest {
-        if celc_async_mir::owned::is_direct_request(name) { Some((invoke_request, dest)) }
+        if celc_async_mir::owned::is_direct_call(name) { Some((invoke_call, dest)) }
+        else if celc_async_mir::owned::is_direct_request(name) { Some((invoke_request, dest)) }
         else if celc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
         else if celc_async_mir::owned::table_point_callee(name).is_some() { Some((invoke_table_point, dest)) }
         else if celc_async_mir::owned::inline_packet4_callee(name).is_some() { Some((invoke_packet4_io, dest)) }

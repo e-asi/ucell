@@ -32,6 +32,9 @@ pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"
 pub fn is_direct_send(name:&str)->bool{
  is_direct_local_suffix(name,b"_send_")
 }
+pub fn is_direct_call(name:&str)->bool{
+ is_direct_local_suffix(name,b"_call_")
+}
 pub fn is_direct_request(name:&str)->bool{
  is_direct_local_suffix(name,b"_request_")
 }
@@ -39,7 +42,7 @@ pub fn is_direct_receive(name:&str)->bool{
  is_direct_local_suffix(name,b"_receive_")
 }
 pub fn is_direct_local_op(name:&str)->bool{
- is_direct_send(name)||is_direct_request(name)||is_direct_receive(name)
+ is_direct_send(name)||is_direct_call(name)||is_direct_request(name)||is_direct_receive(name)
 }
 fn is_direct_local_suffix(name:&str,tag:&[u8])->bool{
  const PREFIX:&str="__cel_local_op_";

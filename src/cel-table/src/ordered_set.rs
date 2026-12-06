@@ -620,7 +620,53 @@ impl OrderedSetTable {
         }
     }
 
-    /// Collect rows in the inclusive interval within both reply limits.
+    /// Collect rows in the inclusive interval as inline `SmallBytes` pairs.
+    pub fn range_small(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        mut remaining: usize,
+    ) -> Result<Vec<(SmallBytes, SmallBytes)>, Error> {
+        let mut out = Vec::with_capacity(limit.min(256));
+        if limit == 0 || start > end {
+            return Ok(out);
+        }
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+                    remaining = remaining
+                        .checked_sub(k.len() + v.bytes.len())
+                        .ok_or(Error::ByteLimit)?;
+                    out.push((k.clone(), v.bytes.clone()));
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        let idx = read(&self.index.0);
+        let begin = partition(&idx, start);
+        let last = partition(&idx, end);
+        let mut held = Vec::new();
+        for p in &idx[begin..=last] {
+            let pt = read(&p.state.0);
+            for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+                remaining = remaining
+                    .checked_sub(k.len() + v.bytes.len())
+                    .ok_or(Error::ByteLimit)?;
+                out.push((k.clone(), v.bytes.clone()));
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+            held.push(pt);
+        }
+        Ok(out)
+    }
+        /// Collect rows in the inclusive interval within both reply limits.
     pub fn range(
         &self,
         start: &[u8],

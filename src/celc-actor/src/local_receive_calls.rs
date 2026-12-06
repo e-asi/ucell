@@ -49,7 +49,7 @@ pub(super) fn prepare(program:&mut Program)->Result<()>{
   let functions:HashSet<String>=program.items.iter().filter_map(|item|match item{Item::Function(function) if function.is_async=>Some(function.name.clone()),_=>None}).collect();
   let mut changed=false;
   for item in &mut program.items{
-   let mut rewrite=|function:&mut Function|{function.body=body(&function.body,&functions);if !function.is_async&&function.body.iter().any(suspends){function.is_async=true;changed=true;}};
+   let mut rewrite=|function:&mut Function|{function.body=body(&function.body,&functions);if !function.is_async&&!function.name.starts_with(OP_PREFIX)&&function.body.iter().any(suspends){function.is_async=true;changed=true;}};
    match item{Item::Function(function)=>rewrite(function),Item::Actor(actor)=>for handler in &mut actor.handlers{rewrite(handler);}}
   }
   if !changed{return Ok(());}

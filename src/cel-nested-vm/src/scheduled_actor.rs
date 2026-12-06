@@ -1478,7 +1478,7 @@ impl ScheduledActor{
   }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
   let operation=celc_async_mir::builtins::timeout_base(&request.callee).unwrap_or(&request.callee);
-  let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES);
+  let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES|celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE);
   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready});
   let (ticket,source,business_io)=if request.callee==celc_async_mir::builtins::SLEEP_MS{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
@@ -1670,6 +1670,7 @@ struct InlineSendCtx<'a>{
  process_dict:std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>,
  created_resources:std::cell::Cell<bool>,
  cache:std::cell::RefCell<InlineSendCache>,
+ call_cache:std::cell::RefCell<InlineSendCache>,
  req_cache:std::cell::RefCell<InlineSendCache>,
  recv_cache:std::cell::RefCell<InlineRecvCache>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
@@ -1686,6 +1687,7 @@ impl<'a> InlineSendCtx<'a>{
    process_dict:std::cell::RefCell::new(process_dict),
    created_resources:std::cell::Cell::new(false),
    cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
+   call_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    req_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
    direct_tcp:std::cell::RefCell::new(None),
@@ -1782,6 +1784,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  }
  fn ordered_table_next_raw(&self,id:u64,key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
   Some(self.actor.env.concurrent.ordered_table_next_raw(self.actor.id,id,key))
+ }
+ fn ordered_table_range_raw(&self,id:u64,start:&[u8],end:&[u8],limit:u64)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(self.actor.env.concurrent.ordered_table_range_raw(self.actor.id,id,start,end,limit))
  }
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{
   Some(&self.actor.env.concurrent)
@@ -2045,6 +2050,96 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    slices[i]=bytes.as_slice();
   }
   direct.try_write_frames_partial(self.actor.id,&slices[..frames.len()],max_bytes)
+ }
+ fn call_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  use crate::owned_async::InlineOpOutcome;
+  let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
+  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
+   return Ok(InlineOpOutcome::Suspend);
+  }
+  let Value::Record(receiver)=receiver else{return Err(invalid("call needs ActorRef"));};
+  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid call ActorRef"));};
+  let (domain,slot)=(*domain,*slot);
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
+  let (handler,target)={
+   let mut cache=self.call_cache.borrow_mut();
+   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
+    if let Some(target)=cache.target.as_ref(){
+     if !target.closed_atomic.load(Ordering::Acquire){
+      (cache.handler,Arc::clone(target))
+     }else{
+      let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+       return Err(invalid("stale ActorRef or Actor type mismatch"));
+      };
+      cache.target=Some(Arc::clone(&target));
+      (cache.handler,target)
+     }
+    }else{
+     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+      return Err(invalid("stale ActorRef or Actor type mismatch"));
+     };
+     cache.target=Some(Arc::clone(&target));
+     (cache.handler,target)
+    }
+   }else{
+    let (tt,h)=if cache.target_type!=0&&cache.callee.matches(callee){
+     (cache.target_type,cache.handler)
+    }else{
+     let Some(resolved)=local.resolve_direct_call(callee) else{return Ok(InlineOpOutcome::Suspend);};
+     cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+     resolved
+    };
+    let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
+     return Err(invalid("stale ActorRef or Actor type mismatch"));
+    };
+    cache.slot=slot;
+    cache.target=Some(Arc::clone(&target));
+    (h,target)
+   }
+  };
+  let _gate=target.env.gate.admit(true)?;
+  let mut state=match target.state.try_lock(){
+   Ok(guard)=>guard,
+   Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+   Err(std::sync::TryLockError::WouldBlock)=>return Ok(InlineOpOutcome::Suspend),
+  };
+  if state.closed||state.stopping||!state.ready{return Ok(InlineOpOutcome::Suspend);}
+  if !state.core.is_sync_local_handler(handler){return Ok(InlineOpOutcome::Suspend);}
+  if !target.fold_directs_if_ready(&mut state){return Ok(InlineOpOutcome::Suspend);}
+  if state.wait.is_none()&&state.direct_receive.is_none(){
+   let owned_opts;
+   let call_opts=if options.cancel.is_some(){
+    owned_opts=Options{cancel:None,..options.clone()};
+    &owned_opts
+   }else{
+    options
+   };
+   match state.core.try_run_local_sync(handler,args.as_slice(),call_opts,256)?{
+    crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     if res.is_err(){target.close_failed_turn(&mut state);}
+     return match res{
+      Ok(val)=>Ok(InlineOpOutcome::Done(val)),
+      Err(fault)=>Err(fault),
+     };
+    }
+    crate::async_actor::SyncLocalOutcome::Yielded{..}|crate::async_actor::SyncLocalOutcome::Fallback=>{}
+   }
+  }
+  Ok(InlineOpOutcome::Suspend)
+ }
+ fn tcp_read_inline(&self,handle:u64,limit:usize)->Option<Vec<u8>>{
+  let io=self.actor.env.io.as_ref()?;
+  if limit==0||limit>io.max_bytes(){return None;}
+  let direct=self.lookup_direct_tcp(handle)?;
+  direct.try_read_raw(self.actor.id,limit,0)
+ }
+ fn tcp_write_inline(&self,handle:u64,bytes:&[u8])->cel_net::sockets::DirectWrite{
+  let Some(io)=self.actor.env.io.as_ref() else{return cel_net::sockets::DirectWrite::Retry;};
+  let max_bytes=io.max_bytes();
+  let Some(direct)=self.lookup_direct_tcp(handle) else{return cel_net::sockets::DirectWrite::Retry;};
+  direct.try_write_raw_partial(self.actor.id,bytes,max_bytes)
  }
 }
 impl ScheduledActor{

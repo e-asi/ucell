@@ -38,6 +38,7 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ordered_set_table::last", stub: "__cel_owned_async_ord_last", module: "ordered_set_table", operation: "last", arguments: 1, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::next", stub: "__cel_owned_async_ord_next", module: "ordered_set_table", operation: "next", arguments: 2, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::prev", stub: "__cel_owned_async_ord_prev", module: "ordered_set_table", operation: "prev", arguments: 2, output: "Option<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::range", stub: "__cel_owned_async_ord_range", module: "ordered_set_table", operation: "range", arguments: 4, output: "Vec<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::init_counter", stub: "__cel_owned_async_ord_init_counter", module: "ordered_set_table", operation: "init_counter", arguments: 3, output: "bool" },
     TablePoint { name: "std::ordered_set_table::get_counter", stub: "__cel_owned_async_ord_get_counter", module: "ordered_set_table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
     TablePoint { name: "std::ordered_set_table::update_counter", stub: "__cel_owned_async_ord_update_counter", module: "ordered_set_table", operation: "update_counter", arguments: 3, output: "i64" },
@@ -98,9 +99,12 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::time::monotonic_ms", stub: "__cel_owned_async_monotonic_ms", module: "process_clock", operation: "monotonic_ms", arguments: 0, output: "u64" },
 ];
 
-const PACKET4_POINTS: [(&str, &str); 2] = [
+const PACKET4_POINTS: [(&str, &str); 5] = [
     ("std::net::tcp_read_frames", "__cel_owned_async_tcp_read_frames"),
     ("std::net::tcp_write_frames", "__cel_owned_async_tcp_write_frames"),
+    ("std::net::tcp_read", "__cel_owned_async_tcp_read"),
+    ("std::net::tcp_write", "__cel_owned_async_tcp_write"),
+    ("std::time::sleep_ms", "__cel_owned_async_sleep_ms"),
 ];
 
 pub fn table_point(name: &str) -> Option<&'static TablePoint> {
@@ -516,12 +520,12 @@ mod tests {
 
     #[test]
     fn managed_points_keep_unrelated_awaits_and_reject_reserved_source_names() {
-        let source = ast::parse("async fn entry(t:u64,k:Binary)->Result<Option<Binary>,String>{await std::time::sleep_ms(0); return await std::table::get(t,k);}").unwrap();
+        let source = ast::parse("async fn entry(t:u64,k:Binary)->Result<Option<Binary>,String>{closed = await std::net::tcp_close(t); return await std::table::get(t,k);}").unwrap();
         let managed = lower_managed_program(&source, "entry").unwrap();
         let waits: Vec<_> = managed.entry().segments().iter().filter_map(|s| match &s.exit {
             SegmentExit::Await { callee, .. } => Some(callee.as_str()), _ => None,
         }).collect();
-        assert_eq!(waits, ["std::time::sleep_ms"]);
+        assert_eq!(waits, ["std::net::tcp_close"]);
         let forged = ast::parse("fn __cel_owned_async_table_get()->bool{true} async fn entry()->bool{return __cel_owned_async_table_get();}").unwrap();
         assert!(lower_managed_program(&forged, "entry").is_err());
     }

@@ -269,7 +269,107 @@ impl DirectTcp{
  pub fn fence(&self){
   let _guard=lock_direct(&self.inner);
  }
- /// Attempt a zero-copy non-blocking Packet4 batch read returning a shared
+ /// Attempt a non-blocking raw TCP read on the controller's worker thread.
+ /// Returns `Some(bytes)` (empty on clean EOF) if completed immediately;
+ /// `None` if it would block, errored, or is not eligible (fall back to Reactor).
+ pub fn try_read_raw(&self,_actor_id:u64,limit:usize,brief_retry_us:u64)->Option<Vec<u8>>{
+  if limit==0||limit>MAX_BYTES{return None;}
+  if self.owner_actor_id.load(Ordering::Acquire)==0
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return None;}
+  let Ok(mut state)=self.inner.try_lock() else{return None;};
+  if self.owner_actor_id.load(Ordering::Acquire)==0
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy{return None;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
+  if !buffer.is_empty(){
+   let count=limit.min(buffer.len()).min(TURN_BYTES);
+   let out=buffer.as_slice()[..count].to_vec();
+   buffer.consume(count);
+   return Some(out);
+  }
+  let read_cap=limit.min(8192);
+  let try_once=|stream:&mut TcpStream,buffer:&mut StreamBuf|->Option<Option<Vec<u8>>>{
+   loop{
+    match buffer.read_from(stream,read_cap){
+     Ok(0)=>return Some(Some(Vec::new())),
+     Ok(_)=>{
+      let count=limit.min(buffer.len()).min(TURN_BYTES);
+      let out=buffer.as_slice()[..count].to_vec();
+      buffer.consume(count);
+      return Some(Some(out));
+     }
+     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Some(None),
+     Err(_)=>return None,
+    }
+   }
+  };
+  match try_once(stream,buffer){
+   Some(Some(out))=>Some(out),
+   Some(None) if brief_retry_us>0=>{
+    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let mut spins=0u32;
+    loop{
+     std::hint::spin_loop();
+     spins=spins.wrapping_add(1);
+     if spins&15==0{
+      if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until{return None;}
+     }
+     match try_once(stream,buffer){
+      Some(Some(out))=>return Some(out),
+      Some(None)=>continue,
+      None=>return None,
+     }
+    }
+   }
+   _=>None,
+  }
+ }
+ /// Attempt a non-blocking raw TCP write on the controller's worker thread,
+ /// returning `DirectWrite::Complete`, `Partial`, or `Retry`.
+ pub fn try_write_raw_partial(self:&Arc<Self>,_actor_id:u64,bytes:&[u8],max_bytes:usize)->DirectWrite{
+  let cap=max_bytes.min(MAX_BYTES);
+  if bytes.len()>cap||bytes.len()>TURN_BYTES{return DirectWrite::Retry;}
+  if bytes.is_empty(){return DirectWrite::Complete(0);}
+  if self.owner_actor_id.load(Ordering::Acquire)==0
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return DirectWrite::Retry;}
+  let Ok(mut state)=self.inner.try_lock() else{return DirectWrite::Retry;};
+  if self.owner_actor_id.load(Ordering::Acquire)==0
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_write_busy
+   ||state.partial_write_pending
+   ||state.write_poisoned{return DirectWrite::Retry;}
+  let DirectTcpState{stream:Some(stream),partial_write_pending,..}=&mut *state else{return DirectWrite::Retry;};
+  let mut written=0usize;
+  for _ in 0..8{
+   if written==bytes.len(){return DirectWrite::Complete(bytes.len() as u64);}
+   match stream.write(&bytes[written..]){
+    Ok(0)=>break,
+    Ok(n)=>written+=n,
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(_)=>break,
+   }
+  }
+  if written==bytes.len(){
+   DirectWrite::Complete(bytes.len() as u64)
+  }else if written==0{
+   DirectWrite::Retry
+  }else{
+   *partial_write_pending=true;
+   DirectWrite::Partial(PartialWrite{
+    direct:Arc::clone(self),
+    bytes:bytes[written..].to_vec(),
+    offset:0,
+    reported:bytes.len(),
+    handed_off:false,
+   })
+  }
+ }
+  /// Attempt a zero-copy non-blocking Packet4 batch read returning a shared
  /// reference to the stream buffer and `(start, len)` payload ranges.
  pub fn try_read_frames_slab(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{
   if limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
