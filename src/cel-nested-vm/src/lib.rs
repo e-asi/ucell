@@ -46,7 +46,7 @@ mod state_migration;
 pub mod guest_actor_migration;
 pub mod owned_async;
 pub mod call_stack;
-pub use call_stack::{DynamicModule, DynamicReturnAdapter};
+pub use call_stack::{DynamicArgs, DynamicModule, DynamicReturnAdapter};
 pub mod async_actor;
 pub mod wait_timer;
 pub mod scheduled_actor;
@@ -458,7 +458,7 @@ impl Machine{
   bytes.push(byte);self.write(dest,Value::Bytes(bytes))
  }
  fn write(&mut self,r:Reg,value:Value)->Result<(),Fault>{
-  self.kind(r)?.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
+  self.kind(r)?.validate_verified_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
   self.store(r,value)
  }
  /// Write the result of a verified update/constructor whose children are
@@ -635,7 +635,7 @@ impl Machine{
   self.store_with_cost(dest,result,cost)
  }
  fn grown_capacity(&self,source:Reg,capacity:usize,needed:usize)->Result<usize,Fault>{
-  let maximum=self.kind(source)?.sequence_capacity().map_err(|e|Fault::InvalidPlan(e.0))?;
+  let maximum=self.kind(source)?.sequence_capacity_verified().map_err(|e|Fault::InvalidPlan(e.0))?;
   if needed>maximum{return Err(Fault::InvalidValue("Vec capacity exceeds its allocation quota".into()));}
   Ok(if needed<=capacity{capacity}else{capacity.saturating_mul(2).max(4).max(needed).min(maximum)})
  }
@@ -661,10 +661,10 @@ impl Machine{
     let state=values.iter().map(|r|self.read(*r))
      .collect::<Result<Vec<_>,Fault>>()?;
     if let (Some(shape),Some(value))=(&self.function.signature.result,&reply){
-     shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
+     shape.validate_verified_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
     }
     for (shape,value) in self.function.captures.iter().zip(&state){
-     shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
+     shape.validate_verified_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
     }
     Ok(Completed{reply,state})
  }

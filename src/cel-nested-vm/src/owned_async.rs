@@ -214,7 +214,7 @@ pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str
  let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
  host.send_inline(name,*domain,*slot,payload,options)
 }
-struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool}
+struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool,retry_after_load:bool}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
 #[derive(Clone,Debug)]
@@ -836,6 +836,26 @@ impl Frame{
   control(&self.options)
  }
  fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
+ fn try_catch_dynamic_error(&mut self,error:&Error)->Option<Result<(),Error>>{
+  if !self.machine.as_ref().is_some_and(|m|m.in_dynamic_module()){return None;}
+  if matches!(
+   error,
+   Error::Cancelled|Error::DeadlineExceeded|Error::OutputExceeded|Error::AlreadyFinished
+    |Error::Machine(Fault::Cancelled)|Error::Machine(Fault::DeadlineExceeded)|Error::Machine(Fault::AlreadyFinished)
+  ){return None;}
+  let message=match error{
+   Error::Machine(fault)=>crate::eval::Error::from(fault.clone()).to_string(),
+   Error::DepthExceeded=>crate::eval::Error::DepthExceeded.to_string(),
+   Error::MemoryExceeded=>crate::eval::Error::MemoryExceeded.to_string(),
+   Error::Plan(m)=>crate::eval::Error::InvalidPlan(m.clone()).to_string(),
+   other=>format!("{other:?}"),
+  };
+  match self.machine.as_mut().unwrap().for_jit().unwind_dynamic_fault(message){
+   Ok(true)=>Some(Ok(())),
+   Ok(false)=>None,
+   Err(e)=>Some(Err(Error::Machine(e))),
+  }
+ }
  fn charge(&mut self,work:u64)->Result<(),Error>{
   self.check_control()?;
   self.stats.fuel_used=self.stats.fuel_used.saturating_add(work);
@@ -1112,14 +1132,21 @@ impl Frame{
    if let Some(kernel)=kernel{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
-    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.stats){return self.fail(error);}
+    if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.stats){
+     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>return self.fail(e),}}
+     return self.fail(error);
+    }
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
     if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
      let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
      match kernel.try_checkpoint(&mut host,&mut quantum) {
       Ok(true)=>{host.frame.machine.as_mut().unwrap().keep_jit_body(pin);continue;}
       Ok(false)=>(),
-      Err(fault)=>{let error=host.error.unwrap_or(Error::Machine(fault));return self.fail(error);}
+      Err(fault)=>{
+       let error=host.error.unwrap_or(Error::Machine(fault));
+       if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>return self.fail(e),}}
+       return self.fail(error);
+      }
      }
     }
    }
@@ -1148,7 +1175,11 @@ impl Frame{
       Err(error)=>return self.fail(error),
      }
     }
-    Err(error)=>{let error=host.error.unwrap_or(Error::Machine(error));return self.fail(error);}
+    Err(error)=>{
+     let error=host.error.unwrap_or(Error::Machine(error));
+     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>continue,Err(e)=>return self.fail(e),}}
+     return self.fail(error);
+    }
    }
   }
  }
@@ -1200,7 +1231,7 @@ impl Frame{
     if let Some(host)=table_host{
      if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_deref())?{
       values.drain(..argc);
-      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false});
+      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false});
       self.resume_inner(ticket,Some(reply),true)?;
       return Ok(Poll::Yielded);
      }
@@ -1209,7 +1240,7 @@ impl Frame{
     let args=values.by_ref().take(argc).collect();
     let carried=values.collect();
     self.request=Some(AwaitRequest{ticket,callee:callee.clone(),arguments:args,result_shape:result.clone()});
-    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false});
+    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false});
     let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
     self.recycle_machine();
     if let Some(target)=target{self.enter_async(target)?;Ok(Poll::Yielded)}else{Ok(Poll::Awaiting(ticket))}
@@ -1329,6 +1360,20 @@ impl Frame{
   match (&waiting.result,reply.as_ref()){
    (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
    _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
+  }
+  if waiting.retry_after_load{
+   let dest=waiting.inline_dest.expect("code load retry destination");
+   let _waiting=self.waiting.take().unwrap();
+   match reply{
+    Some(Value::Ok(_))=>return Ok(()),
+    Some(Value::Err(msg))=>{
+     let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
+     machine.write(dest,Value::Err(msg)).map_err(Error::from)?;
+     machine.cursor.next_op+=1;
+     return Ok(());
+    }
+    _=>return Err(Error::ReplyType("code load reply mismatch".into())),
+   }
   }
   if waiting.inline_dest.is_some()||waiting.inline_unit{
    let dest=waiting.inline_dest;
@@ -1488,7 +1533,21 @@ impl FrameHost<'_>{
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned().map(Arc::new));
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:result_shape.clone()});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some()});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some(),retry_after_load:false});
+   Ok(())
+  })();
+  self.budget(result)
+ }
+ fn suspend_inline_code_load(&mut self,module_atom:Value,dest:nested::Reg)->Result<(),Fault>{
+  let frame=&mut self.frame;
+  let result=(||{
+   frame.check_control()?;
+   if frame.invocation==0{frame.invocation=fresh_invocation()?;}
+   frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
+   let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
+   let result_shape=Some(Arc::new(ValueShape::Result(Box::new(ValueShape::Bool),Box::new(ValueShape::HeapText))));
+   frame.request=Some(AwaitRequest{ticket,callee:nested::CODE_APPLY.to_owned(),arguments:vec![module_atom],result_shape:result_shape.clone()});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:false,retry_after_load:true});
    Ok(())
   })();
   self.budget(result)
@@ -1501,7 +1560,7 @@ impl FrameHost<'_>{
    frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:None});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:false,next:frame.segment,inline_dest:None,inline_unit:true,table_point:false});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:false,next:frame.segment,inline_dest:None,inline_unit:true,table_point:false,retry_after_load:false});
    Ok(())
   })();
   self.budget(result)
@@ -1861,7 +1920,14 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       machine.cursor.next_op+=1;
       return Ok(0);
      }
-     crate::scheduled_actor::code::DynamicApplyPlan::LoadNeeded=>{}
+     crate::scheduled_actor::code::DynamicApplyPlan::LoadNeeded=>{
+      let module_val={
+       let machine=self.frame.machine.as_ref().expect("active async segment");
+       machine.read(args[0])?
+      };
+      self.suspend_inline_code_load(module_val,dest)?;
+      return Ok(2); // AWAIT
+     }
     }
    }
   }
@@ -1928,7 +1994,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal && !self.frame.generic_jit_only;
   #[cfg(not(test))]
   let allow_native=!self.frame.strict_audit && !self.frame.trace_terminal;
-  if allow_native && budget>0 {
+  if allow_native && budget>0 && !self.frame.machine.as_ref().is_some_and(|m|m.in_dynamic_module()) {
    let helper_jit=self.frame.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
     .cloned();

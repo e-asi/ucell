@@ -895,6 +895,56 @@ impl ValueShape{
  }
  /// Logical validation for interpreter values. Heap handles must never be
  /// confused with canonical inline bytes or persisted as native pointers.
+ fn layout_size_align_verified(&self)->(usize,usize){
+  match self{
+   Self::I64|Self::U64|Self::HeapText|Self::Atom|Self::Binary|Self::Vector(_)|Self::Slice(_)|Self::Map(_)=>(8,8),
+   Self::Narrow(kind)=>{let b=(kind.bits()/8) as usize;(b,b)},
+   Self::Float(kind)=>{let b=(kind.bits()/8) as usize;(b,b)},
+   Self::Wide(_)=>(16,8),
+   Self::Char=>(4,4),
+   Self::Bool=>(1,1),
+   Self::Text=>(8+MAX_TEXT_BYTES,8),
+   Self::Array(child,len)=>{let (s,a)=child.layout_size_align_verified();(s.saturating_mul(*len),a)},
+   Self::Option(child)=>{
+    let (ps,pa)=child.layout_size_align_verified();
+    let align=1usize.max(pa);
+    let off=(1+align-1)&!(align-1);
+    let end=off.saturating_add(ps);
+    ((end+align-1)&!(align-1),align)
+   },
+   Self::Result(ok,err)=>{
+    let (s1,a1)=ok.layout_size_align_verified();
+    let (s2,a2)=err.layout_size_align_verified();
+    let align=1usize.max(a1).max(a2);
+    let off=(1+align-1)&!(align-1);
+    let end=off.saturating_add(s1.max(s2));
+    ((end+align-1)&!(align-1),align)
+   },
+   Self::Struct{fields,..}=>{
+    let (mut end,mut align)=(0usize,1usize);
+    for (_,f) in fields{
+     let (fs,fa)=f.layout_size_align_verified();
+     align=align.max(fa);
+     end=((end+fa-1)&!(fa-1)).saturating_add(fs);
+    }
+    ((end+align-1)&!(align-1),align)
+   },
+   Self::Enum{variants,..}=>{
+    let tag_bytes=if variants.len()>256{4}else{1};
+    let (mut align,mut payload)=(tag_bytes,0usize);
+    for (_,p) in variants{
+     if let Some(p)=p{
+      let (ps,pa)=p.layout_size_align_verified();
+      align=align.max(pa);
+      payload=payload.max(ps);
+     }
+    }
+    let off=(tag_bytes+align-1)&!(align-1);
+    let end=off.saturating_add(payload);
+    ((end+align-1)&!(align-1),align)
+   },
+  }
+ }
  pub fn validate_value(&self,value:&Value)->Result<()>{
   // Scalar layouts are intrinsically valid. Validate the logical tag directly
   // instead of allocating canonical bytes at every interpreter register write.
@@ -905,6 +955,13 @@ impl ValueShape{
   }else{
    self.layout()?;
   }
+  self.validate_laid_out_value(value)
+ }
+ /// Fast validation for values whose `ValueShape` was already layout-verified
+ /// at MIR admission (`nested::verify`), avoiding redundant recursive layout
+ /// and member-uniqueness HashSet allocations on every register write.
+ pub fn validate_verified_value(&self,value:&Value)->Result<()>{
+  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))|(Self::Atom,Value::Atom(_))){return Ok(());}
   self.validate_laid_out_value(value)
  }
  // The enclosing layout checked every branch, including inactive payloads.
@@ -923,13 +980,13 @@ impl ValueShape{
    if !self.contains_heap(){return self.validate_inline_value(value,true);}
   match (self,value){
    (Self::Slice(element),Value::Slice(values))=>{
-    if values.len()>self.sequence_capacity()?{return bad("Slice exceeds its item or byte quota");}
+    if values.len()>self.sequence_capacity_verified()?{return bad("Slice exceeds its item or byte quota");}
     for value in values{element.validate_laid_out_value(value)?;}
     Ok(())
    },
    (Self::Vector(element),Value::Vector{elements:values,capacity})=>{
-    if values.len()>*capacity||*capacity>max_container_items()||capacity.checked_mul(element.layout()?.size)
-       .is_none_or(|bytes|bytes>max_heap_bytes()){return bad("Vec exceeds its item or byte quota");}
+    if values.len()>*capacity||*capacity>max_container_items()||(*capacity>0&&capacity.checked_mul(element.layout_size_align_verified().0)
+       .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Vec exceeds its item or byte quota");}
     // A tag check completely validates these scalar shapes. Keep the general
     // validator for other elements and its diagnostics for incorrect inputs.
     let valid=match element.as_ref(){
@@ -943,8 +1000,8 @@ impl ValueShape{
    },
    (Self::Map(entry),Value::Map(entries))=>{
     let (key_shape,value_shape)=self.map_parts()?;
-    if entries.len()>max_container_items()||entries.len().checked_mul(entry.layout()?.size)
-      .is_none_or(|bytes|bytes>max_heap_bytes()){return bad("Map exceeds its item or byte quota");}
+    if entries.len()>max_container_items()||(!entries.is_empty()&&entries.len().checked_mul(entry.layout_size_align_verified().0)
+      .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Map exceeds its item or byte quota");}
     let mut seen=std::collections::HashSet::new();
     for (key,value) in entries{
      key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
@@ -956,9 +1013,9 @@ impl ValueShape{
     for ((_,shape),value) in fields.iter().zip(values){shape.validate_laid_out_value(value)?;}
     Ok(())
    },
-   (Self::Enum{..},Value::Variant{tag,payload})=>{
-    let slot=self.variant_slot(self.variant_for_tag(*tag)?)?;
-    match (slot.payload,payload){
+   (Self::Enum{variants,..},Value::Variant{tag,payload})=>{
+    let Some((_,expected))=variants.get(*tag as usize) else{return bad("enum variant tag out of range");};
+    match (expected,payload){
      (None,None)=>Ok(()),(Some(shape),Some(value))=>shape.validate_laid_out_value(value),
      _=>bad("heap enum payload differs from active variant"),
     }
@@ -974,25 +1031,25 @@ impl ValueShape{
   if !self.contains_heap(){return self.validate_value(value);}
   match (self,value){
    (Self::Slice(_),Value::Slice(values))=>{
-    if values.len()>self.sequence_capacity()?{return bad("Slice exceeds its item or byte quota");}
+    if values.len()>self.sequence_capacity_verified()?{return bad("Slice exceeds its item or byte quota");}
     Ok(())
    },
    (Self::Vector(element),Value::Vector{elements,capacity})=>{
-    if elements.len()>*capacity||*capacity>max_container_items()||capacity.checked_mul(element.layout()?.size)
-       .is_none_or(|bytes|bytes>max_heap_bytes()){return bad("Vec exceeds its item or byte quota");}
+    if elements.len()>*capacity||*capacity>max_container_items()||(*capacity>0&&capacity.checked_mul(element.layout_size_align_verified().0)
+       .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Vec exceeds its item or byte quota");}
     Ok(())
    },
    (Self::Map(entry),Value::Map(entries))=>{
-    if entries.len()>max_container_items()||entries.len().checked_mul(entry.layout()?.size)
-      .is_none_or(|bytes|bytes>max_heap_bytes()){return bad("Map exceeds its item or byte quota");}
+    if entries.len()>max_container_items()||(!entries.is_empty()&&entries.len().checked_mul(entry.layout_size_align_verified().0)
+      .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Map exceeds its item or byte quota");}
     Ok(())
    },
    (Self::Struct{fields,..},Value::Record(values))=>if fields.len()==values.len(){Ok(())}
     else{bad("struct value field count mismatch")},
    (Self::Option(_),Value::None|Value::Some(_))|(Self::Result(..),Value::Ok(_)|Value::Err(_))=>Ok(()),
-   (Self::Enum{..},Value::Variant{tag,payload})=>{
-    let slot=self.variant_slot(self.variant_for_tag(*tag)?)?;
-    if slot.payload.is_some()==payload.is_some(){Ok(())}
+   (Self::Enum{variants,..},Value::Variant{tag,payload})=>{
+    let Some((_,expected))=variants.get(*tag as usize) else{return bad("enum variant tag out of range");};
+    if expected.is_some()==payload.is_some(){Ok(())}
     else{bad("heap enum payload differs from active variant")}
    },
    _=>self.validate_value(value),
@@ -1019,7 +1076,7 @@ impl ValueShape{
      for value in values{child.validate_inline_value(value,allow_handle)?;}Ok(())
    },
    (Self::Slice(child),Value::Slice(values))=>{
-    if values.len()>self.sequence_capacity()?{return bad("slice value exceeds capacity");}
+    if values.len()>self.sequence_capacity_verified()?{return bad("slice value exceeds capacity");}
      for value in values{child.validate_inline_value(value,allow_handle)?;}Ok(())
    },
    (Self::Option(_),Value::None)=>Ok(()),
@@ -1058,14 +1115,18 @@ impl ValueShape{
  }
  pub fn sequence_capacity(&self)->Result<usize>{
   self.layout()?;
+  self.sequence_capacity_verified()
+ }
+ pub fn sequence_capacity_verified(&self)->Result<usize>{
   match self{
    Self::Array(_,length)=>Ok(*length),
-   Self::Slice(element)=>Ok(max_container_items().min(max_heap_bytes()/element.layout()?.size)),
+   Self::Slice(element)|Self::Vector(element)|Self::Map(element)=>{
+    let size=element.layout_size_align_verified().0;
+    if size==0{return bad("sequence elements require nonzero native storage");}
+    Ok(max_container_items().min(max_heap_bytes()/size))
+   },
    Self::Text=>Ok(MAX_TEXT_BYTES),
-   Self::HeapText=>Ok(max_heap_bytes()),
-   Self::Vector(element)=>Ok(max_container_items().min(max_heap_bytes()/element.layout()?.size)),
-   Self::Map(entry)=>Ok(max_container_items().min(max_heap_bytes()/entry.layout()?.size)),
-   Self::Binary=>Ok(max_heap_bytes()),
+   Self::HeapText|Self::Binary=>Ok(max_heap_bytes()),
    _=>bad("sequence capacity requires an array, slice or String"),
   }
  }

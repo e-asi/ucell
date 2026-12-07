@@ -20,7 +20,7 @@ pub enum DynamicApplyPlan {
     Call {
         module: crate::call_stack::DynamicModule,
         target_id: usize,
-        args: Vec<Value>,
+        args: crate::call_stack::DynamicArgs,
         return_adapter: crate::call_stack::DynamicReturnAdapter,
     },
     Immediate(Result<Value, String>),

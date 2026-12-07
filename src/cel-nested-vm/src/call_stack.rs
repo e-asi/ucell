@@ -9,7 +9,39 @@ use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MA
 
 pub const MAX_CALL_DEPTH:usize=128;
 pub(crate) type DiagnosticLocation = (String, usize, usize, Option<String>, Option<nested::SourceLoc>);
-pub type DynamicReturnAdapter = Box<dyn FnOnce(Option<Value>) -> Result<Value, String> + Send>;
+pub enum DynamicReturnAdapter {
+ Tag(u32),
+ Nil,
+ Custom(Box<dyn FnOnce(Option<Value>) -> Result<Value, String> + Send>),
+}
+impl DynamicReturnAdapter {
+ fn adapt(self, value: Option<Value>) -> Result<Value, String> {
+  match self {
+   Self::Tag(tag) => match value {
+    Some(v) => Ok(Value::Variant { tag, payload: Some(Box::new(v)) }),
+    None => Err("invalid return value".into()),
+   },
+   Self::Nil => match value {
+    None => Ok(Value::Variant { tag: 0, payload: None }),
+    Some(_) => Err("invalid return value".into()),
+   },
+   Self::Custom(f) => f(value),
+  }
+ }
+}
+pub enum DynamicArgs {
+ Small([Option<Value>; 4], u8),
+ Heap(Vec<Value>),
+}
+impl DynamicArgs {
+ pub fn len(&self) -> usize {
+  match self {
+   Self::Small(_, n) => *n as usize,
+   Self::Heap(v) => v.len(),
+  }
+ }
+ pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
 struct SavedModule{
  functions:Arc<HashMap<String,Arc<Function>>>,
  targets:Arc<[CallTarget]>,
@@ -72,6 +104,7 @@ pub(crate) struct State{
  targets:Arc<[CallTarget]>,current:usize,
  spare:Vec<RegisterBuffers>,spare_bytes:usize,
  parents:Vec<Parent>,bytes:usize,storage_bytes:usize,
+ dynamic_depth:usize,
 }
 // Validated functions are limited to 1024 per call graph.
 const NO_CALL:u16=u16::MAX;
@@ -115,7 +148,7 @@ impl Prepared{
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
 impl State{
  pub(crate) fn bytes(&self)->usize{self.bytes}
- pub(crate) fn clear(&mut self){self.parents.clear();self.spare.clear();self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;}
+ pub(crate) fn clear(&mut self){self.parents.clear();self.spare.clear();self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;self.dynamic_depth=0;}
  fn callee(&self,pc:Cursor)->Option<usize>{
   let id=*self.targets[self.current].sites.get(pc.block)?.get(pc.next_op)?;
   (id!=NO_CALL).then_some(usize::from(id))
@@ -271,7 +304,7 @@ impl Machine{
   if let Some(body)=prepared.targets[prepared.entry].compiled.get(){
    machine.active_body=Some((Arc::clone(&prepared.function),Arc::clone(body)));
   }
-  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0});}
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0});}
   Ok(machine)
  }
  /// Switch an existing `Machine` in-place to another prepared segment of the
@@ -307,7 +340,7 @@ impl Machine{
   self.active_body=prepared.targets[prepared.entry].compiled.get()
    .map(|body|(Arc::clone(&prepared.function),Arc::clone(body)));
   self.calls=if prepared.needs_calls{
-   Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0})
+   Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0})
   }else{None};
   self.cursor=crate::Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
@@ -345,6 +378,33 @@ impl Machine{
   }
  }
  pub fn call_depth(&self)->usize{1+self.calls.as_ref().map_or(0,|calls|calls.parents.len())}
+ pub(crate) fn in_dynamic_module(&self)->bool{self.calls.as_ref().is_some_and(|calls|calls.dynamic_depth>0)}
+ pub(crate) fn unwind_dynamic_fault(&mut self,message:String)->Result<bool,Fault>{
+  let Some(calls)=self.calls.as_mut() else{return Ok(false);};
+  if calls.dynamic_depth==0{return Ok(false);}
+  while let Some(parent)=calls.parents.pop(){
+   calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);
+   calls.storage_bytes-=register_storage(parent.registers.len());
+   let registers=std::mem::replace(&mut self.registers,parent.registers);
+   let memory=self.memory.take().expect("metered helper frame");
+   calls.current=parent.target;
+   calls.recycle(RegisterBuffers{registers,costs:memory.costs});
+   self.function=parent.function;
+   self.cursor=parent.cursor;
+   self.memory=parent.memory;
+   self.vectors=parent.vectors;
+   if let Some(saved)=parent.saved_module{
+    calls.dynamic_depth=calls.dynamic_depth.saturating_sub(1);
+    calls.functions=saved.functions;
+    calls.targets=saved.targets;
+    self.jit=saved.jit;
+    let destination=parent.destination.ok_or_else(||invalid("dynamic call missing destination"))?;
+    self.write(destination,Value::Err(Box::new(Value::Text(message))))?;
+    return Ok(true);
+   }
+  }
+  Ok(false)
+ }
  pub(crate) fn helper_storage(&self)->Option<usize>{
   let calls=self.calls.as_ref()?;let id=calls.callee(self.cursor)?;
   Some(register_storage(calls.targets[id].function.kinds.len()))
@@ -412,7 +472,7 @@ impl Machine{
   &mut self,
   module:&DynamicModule,
   target_id:usize,
-  args:Vec<Value>,
+  args:DynamicArgs,
   destination:Reg,
   return_adapter:DynamicReturnAdapter,
  )->Result<(),Fault>{
@@ -424,7 +484,10 @@ impl Machine{
   let child_vectors=target.vectors.clone();
   let caller=calls.current;
   let buffers=self.calls.as_mut().unwrap().take_buffers(function.kinds.len());
-  let (registers,memory)=Self::argument_registers(&function,args.into_iter().map(Ok),true,buffers)?;
+  let (registers,memory)=match args{
+   DynamicArgs::Small(slots,n)=>Self::argument_registers(&function,slots.into_iter().take(n as usize).map(|v|Ok(v.unwrap())),true,buffers)?,
+   DynamicArgs::Heap(vec)=>Self::argument_registers(&function,vec.into_iter().map(Ok),true,buffers)?,
+  };
   self.cursor.next_op+=1;
   let calls=self.calls.as_mut().unwrap();
   let prev_functions=std::mem::replace(&mut calls.functions,Arc::clone(&module.functions));
@@ -441,6 +504,7 @@ impl Machine{
    saved_module:Some(SavedModule{functions:prev_functions,targets:prev_targets,jit:prev_jit,return_adapter}),
   };
   calls.current=target_id;
+  calls.dynamic_depth+=1;
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.storage_bytes+=register_storage(parent.registers.len());
   calls.parents.push(parent);
@@ -492,7 +556,7 @@ impl Machine{
  }
  pub(crate) fn return_ordinary(&mut self,value:Option<Value>)->Result<Option<Completed>,Fault>{
   match (&self.function.signature.result,&value){
-   (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|error|invalid(error.0))?,
+   (None,None)=>{},(Some(shape),Some(value))=>shape.validate_verified_value(value).map_err(|error|invalid(error.0))?,
    _=>return Err(invalid("ordinary return does not match its signature")),
   }
   let parent=self.calls.as_mut().and_then(|calls|{
@@ -508,6 +572,7 @@ impl Machine{
   calls.current=parent.target;
   calls.recycle(RegisterBuffers{registers,costs:memory.costs});
   if let Some(saved)=parent.saved_module{
+   calls.dynamic_depth=calls.dynamic_depth.saturating_sub(1);
    calls.functions=saved.functions;
    calls.targets=saved.targets;
    self.jit=saved.jit;
@@ -515,7 +580,7 @@ impl Machine{
    self.cursor=parent.cursor;
    self.memory=parent.memory;self.vectors=parent.vectors;
    let destination=parent.destination.ok_or_else(||invalid("dynamic call missing destination"))?;
-   let wrapped=match (saved.return_adapter)(value){
+   let wrapped=match saved.return_adapter.adapt(value){
     Ok(v)=>Value::Ok(Box::new(v)),
     Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
    };

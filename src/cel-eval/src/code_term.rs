@@ -203,6 +203,35 @@ impl<'a> TermFlavor<'a> {
     }
 }
 
+/// Returns `Some(Some(tag))` for direct scalar `Term` variants, `Some(None)` for void (`Term::Nil`),
+/// or `None` for compound shapes that require full `value_to_term` conversion.
+pub fn scalar_return_tag(shape: Option<&ValueShape>) -> Option<Option<u32>> {
+    let Some(shape) = shape else {
+        return Some(None);
+    };
+    let tag = match shape {
+        ValueShape::Bool => TAG_BOOL,
+        ValueShape::I64 => TAG_INT,
+        ValueShape::U64 => TAG_UINT,
+        ValueShape::Float(FloatKind::F64) => TAG_FLOAT,
+        ValueShape::Float(FloatKind::F32) => TAG_F32,
+        ValueShape::Atom => TAG_ATOM,
+        ValueShape::Text | ValueShape::HeapText => TAG_STR,
+        ValueShape::Binary => TAG_BIN,
+        ValueShape::Char => TAG_CHAR,
+        ValueShape::Narrow(NarrowInt::I8) => TAG_I8,
+        ValueShape::Narrow(NarrowInt::U8) => TAG_U8,
+        ValueShape::Narrow(NarrowInt::I16) => TAG_I16,
+        ValueShape::Narrow(NarrowInt::U16) => TAG_U16,
+        ValueShape::Narrow(NarrowInt::I32) => TAG_I32,
+        ValueShape::Narrow(NarrowInt::U32) => TAG_U32,
+        ValueShape::Wide(WideInt::I128) => TAG_I128,
+        ValueShape::Wide(WideInt::U128) => TAG_U128,
+        _ => return None,
+    };
+    Some(Some(tag))
+}
+
 pub fn needs_codec_for_return(shape: Option<&ValueShape>) -> bool {
     match shape {
         None => false,
@@ -797,6 +826,16 @@ fn value_to_term_inner(
                 },
             ))
         }
+        (ValueShape::Struct { name, fields }, Value::Record(values))
+            if name == "Json" && fields.len() == 1 && fields[0].0 == "__encoded_json" =>
+        {
+            let [Value::Text(raw)] = values.as_slice() else {
+                return Err("invalid Json payload".into());
+            };
+            let parsed: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| format!("invalid Json payload: {e}"))?;
+            json_to_term(&parsed, flavor, depth + 1)
+        }
         (ValueShape::Struct { fields, .. }, Value::Record(values)) => {
             let mut out = OrderedMap::default();
             for ((fname, fshape), v) in fields.iter().zip(values) {
@@ -859,3 +898,55 @@ fn pack_sequence<'a>(
     ))
 }
 
+
+fn json_to_term(
+    j: &serde_json::Value,
+    flavor: &TermFlavor<'_>,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > MAX_TERM_DEPTH {
+        return Err("apply Json return nesting depth exceeded".into());
+    }
+    match j {
+        serde_json::Value::Null => Ok(term_nil()),
+        serde_json::Value::Bool(b) => Ok(variant(TAG_BOOL, Value::Bool(*b))),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(variant(TAG_INT, Value::I64(i)))
+            } else if let Some(u) = n.as_u64() {
+                Ok(variant(TAG_UINT, Value::U64(u)))
+            } else if let Some(f) = n.as_f64() {
+                Ok(variant(TAG_FLOAT, Value::Float(FloatValue::F64(f.to_bits()))))
+            } else {
+                Err("unsupported Json number".into())
+            }
+        }
+        serde_json::Value::String(s) => Ok(variant(TAG_STR, Value::Text(s.clone()))),
+        serde_json::Value::Array(items) => {
+            let mut packed = Vec::with_capacity(items.len());
+            for item in items {
+                let t = json_to_term(item, flavor, depth + 1)?;
+                packed.push(pack_heap_term(&t, flavor)?);
+            }
+            Ok(variant(
+                TAG_LIST,
+                Value::Vector {
+                    capacity: packed.len(),
+                    elements: packed.into(),
+                },
+            ))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = OrderedMap::default();
+            for (k, v) in map {
+                let key = Value::Atom(
+                    AtomId::try_intern(k)
+                        .map_err(|e| format!("cannot intern Json key '{k}' as atom: {e}"))?,
+                );
+                let t = json_to_term(v, flavor, depth + 1)?;
+                out.put(key, pack_heap_term(&t, flavor)?);
+            }
+            Ok(variant(TAG_MAP, Value::Map(out)))
+        }
+    }
+}

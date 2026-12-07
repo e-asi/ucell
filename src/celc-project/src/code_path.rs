@@ -89,6 +89,9 @@ pub fn canonical(name: &str) -> &str {
 pub fn bundled(name: &str) -> bool {
     super::standard_module(name).is_some()
 }
+pub fn aliases(canonical_name: &str) -> &'static [&'static str] {
+    super::standard_aliases(canonical_name)
+}
 
 /// Load and link a library without requiring an application entry point.
 pub fn library(

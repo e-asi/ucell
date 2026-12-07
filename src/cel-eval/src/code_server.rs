@@ -1,4 +1,5 @@
 //! Serialized code management for one VM. An image is published only after verification.
+use cel_nested_vm::{DynamicArgs, DynamicReturnAdapter};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
@@ -26,11 +27,17 @@ const MAX_APPLY_OUTPUT_BYTES: usize = 64 * 1024;
 
 type ModuleSnapshot = Arc<RwLock<HashMap<AtomId, Arc<Image>>>>;
 
+struct AtomExport {
+    symbol: String,
+    sig: Signature,
+    target_id: Option<usize>,
+    scalar_tag: Option<Option<u32>>,
+}
 struct Image {
     executable: Program,
     dynamic: Option<DynamicModule>,
     signatures: HashMap<String, Signature>,
-    atom_exports: HashMap<(AtomId, u8), (String, Signature)>,
+    atom_exports: HashMap<(AtomId, u8), AtomExport>,
     exports: Vec<String>,
     managed: Option<celc_parser::Program>,
     dependencies: Vec<String>,
@@ -46,11 +53,9 @@ impl Image {
             .filter(|(_, sig)| sig.parameters.len() == arity)
             .map(|(key, sig)| (key.as_str(), sig))
     }
-    fn resolve_atom(&self, function: AtomId, arity: usize) -> Option<(&str, &Signature)> {
+    fn resolve_atom(&self, function: AtomId, arity: usize) -> Option<&AtomExport> {
         let arity = u8::try_from(arity).ok()?;
-        self.atom_exports
-            .get(&(function, arity))
-            .map(|(sym, sig)| (sym.as_str(), sig))
+        self.atom_exports.get(&(function, arity))
     }
 }
 
@@ -64,9 +69,10 @@ fn apply_image(
     if image.managed.is_some() && function.as_str() != "module_info" {
         return Err("dynamic apply requires a synchronous module".into());
     }
-    let (symbol, sig) = image
+    let entry = image
         .resolve_atom(function, elements.len())
         .ok_or("function is private, generic, missing or arity differs")?;
+    let (symbol, sig) = (entry.symbol.as_str(), &entry.sig);
     let flavor = term::TermFlavor::from_result_shape(result_shape);
     let mut call_args = Vec::with_capacity(elements.len());
     for (arg_term, shape) in elements.iter().zip(&sig.parameters) {
@@ -179,49 +185,69 @@ pub(crate) fn attach_live(
                 "dynamic apply requires a synchronous module".into(),
             ));
         }
-        let Some((symbol, sig)) = image.resolve_atom(*fn_atom, elements.len()) else {
+        let Some(entry) = image.resolve_atom(*fn_atom, elements.len()) else {
             return DynamicApplyPlan::Immediate(Err(
                 "function is private, generic, missing or arity differs".into(),
             ));
         };
         let Some(dynamic) = image.dynamic.as_ref() else {
-            return DynamicApplyPlan::LoadNeeded;
+            return DynamicApplyPlan::Immediate(Err(
+                "dynamic apply requires a synchronous module".into(),
+            ));
         };
-        let Some(target_id) = dynamic.target_id(symbol) else {
+        let Some(target_id) = entry.target_id else {
             return DynamicApplyPlan::Immediate(Err(
                 "function is private, generic, missing or arity differs".into(),
             ));
         };
         let flavor = term::TermFlavor::from_result_shape(result_shape);
-        let mut call_args = Vec::with_capacity(elements.len());
-        for (arg_term, shape) in elements.iter().zip(&sig.parameters) {
-            match term::term_to_value(arg_term, shape, &flavor) {
-                Ok(val) => call_args.push(val),
-                Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
-            }
-        }
-        let ret_shape = sig.result.clone();
-        let ret_codec = if term::needs_codec_for_return(ret_shape.as_ref()) {
-            match flavor.resolve_codec() {
-                Ok(codec) => Some(codec),
-                Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
-            }
-        } else {
-            flavor.into_cached_codec()
-        };
-        let return_adapter: cel_nested_vm::DynamicReturnAdapter = Box::new(move |reply| {
-            match (ret_shape.as_ref(), reply.as_ref()) {
-                (Some(shape), Some(value)) => {
-                    let flavor = match ret_codec {
-                        Some(codec) => term::TermFlavor::from_codec(codec),
-                        None => term::TermFlavor::from_result_shape(None),
-                    };
-                    term::value_to_term(value, shape, &flavor)
+        let call_args = if elements.len() <= 4 {
+            let mut slots: [Option<Value>; 4] = [None, None, None, None];
+            for (idx, (arg_term, shape)) in elements.iter().zip(&entry.sig.parameters).enumerate() {
+                match term::term_to_value(arg_term, shape, &flavor) {
+                    Ok(val) => slots[idx] = Some(val),
+                    Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
                 }
-                (None, None) => Ok(term::term_nil()),
-                _ => Err("invalid return value".into()),
             }
-        });
+            DynamicArgs::Small(slots, elements.len() as u8)
+        } else {
+            let mut vec = Vec::with_capacity(elements.len());
+            for (arg_term, shape) in elements.iter().zip(&entry.sig.parameters) {
+                match term::term_to_value(arg_term, shape, &flavor) {
+                    Ok(val) => vec.push(val),
+                    Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
+                }
+            }
+            DynamicArgs::Heap(vec)
+        };
+        let return_adapter = match entry.scalar_tag {
+            Some(Some(tag)) => DynamicReturnAdapter::Tag(tag),
+            Some(None) => DynamicReturnAdapter::Nil,
+            None => {
+                let ret_shape = entry.sig.result.clone();
+                let ret_codec = if term::needs_codec_for_return(ret_shape.as_ref()) {
+                    match flavor.resolve_codec() {
+                        Ok(codec) => Some(codec),
+                        Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
+                    }
+                } else {
+                    flavor.into_cached_codec()
+                };
+                DynamicReturnAdapter::Custom(Box::new(move |reply| {
+                    match (ret_shape.as_ref(), reply.as_ref()) {
+                        (Some(shape), Some(value)) => {
+                            let flavor = match ret_codec {
+                                Some(codec) => term::TermFlavor::from_codec(codec),
+                                None => term::TermFlavor::from_result_shape(None),
+                            };
+                            term::value_to_term(value, shape, &flavor)
+                        }
+                        (None, None) => Ok(term::term_nil()),
+                        _ => Err("invalid return value".into()),
+                    }
+                }))
+            }
+        };
         DynamicApplyPlan::Call {
             module: dynamic.clone(),
             target_id,
@@ -354,20 +380,30 @@ impl Server {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut atom_exports = HashMap::with_capacity(signatures.len());
-        for (sym, sig) in &signatures {
-            if let Ok(arity) = u8::try_from(sig.parameters.len()) {
-                let base = celc_parser::call_lowering::base_name(sym);
-                if let Ok(fn_atom) = AtomId::try_intern(base) {
-                    atom_exports.insert((fn_atom, arity), (sym.clone(), sig.clone()));
-                }
-            }
-        }
         let dynamic = if mir.is_empty() {
             None
         } else {
             DynamicModule::compile(mir.clone()).ok()
         };
+        let mut atom_exports = HashMap::with_capacity(signatures.len());
+        for (sym, sig) in &signatures {
+            if let Ok(arity) = u8::try_from(sig.parameters.len()) {
+                let base = celc_parser::call_lowering::base_name(sym);
+                if let Ok(fn_atom) = AtomId::try_intern(base) {
+                    let target_id = dynamic.as_ref().and_then(|d| d.target_id(sym));
+                    let scalar_tag = term::scalar_return_tag(sig.result.as_ref());
+                    atom_exports.insert(
+                        (fn_atom, arity),
+                        AtomExport {
+                            symbol: sym.clone(),
+                            sig: sig.clone(),
+                            target_id,
+                            scalar_tag,
+                        },
+                    );
+                }
+            }
+        }
         let executable = Program::new(mir).map_err(|e| e.to_string())?;
         Ok(Image {
             executable,
@@ -423,11 +459,9 @@ impl Server {
             if let Ok(mod_atom) = AtomId::try_intern(name) {
                 guard.insert(mod_atom, Arc::clone(&next));
             }
-            if code_path::bundled(name) {
-                if let Some(short) = name.strip_prefix("std.") {
-                    if let Ok(alias_atom) = AtomId::try_intern(short) {
-                        guard.insert(alias_atom, Arc::clone(&next));
-                    }
+            for &alias in code_path::aliases(name) {
+                if let Ok(alias_atom) = AtomId::try_intern(alias) {
+                    guard.insert(alias_atom, Arc::clone(&next));
                 }
             }
         }
@@ -530,6 +564,20 @@ impl Server {
         result_shape: Option<&ValueShape>,
     ) -> Result<Value> {
         if op == "std::code::apply" {
+            if let [Value::Atom(module_atom)] = args {
+                let name = code_path::canonical(module_atom.as_str());
+                if !self.images.contains_key(name) {
+                    let image = self.compile(name)?;
+                    if options
+                        .deadline
+                        .is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        return Err("module load expired".into());
+                    }
+                    self.publish_image(name, image);
+                }
+                return Ok(Value::Bool(true));
+            }
             let [Value::Atom(module_atom), Value::Atom(fn_atom), Value::Vector { elements, .. }] =
                 args
             else {

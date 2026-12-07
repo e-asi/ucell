@@ -762,3 +762,112 @@ fn apply_loaded_target_shares_actor_fuel_and_stays_fair_on_single_worker() {
         "expected timer ({timer_ms} ms) to fire well before spin finished ({spin_ms} ms)"
     );
 }
+
+
+#[test]
+fn apply_p1_helper_isolation_fault_boundary_aliases_and_json_compat() {
+    let modules = BTreeMap::from([
+        (
+            "app".into(),
+            r#"
+                module app;
+                import std.code;
+                import std.term;
+
+                // Same helper name as target module, intentionally different result (+1000 vs +1).
+                fn bump(n: i64) -> i64 { return n + 1000; }
+
+                async fn main() -> Result<i64, String> {
+                    // Warm up caller's own bump so caller HelperJit compiles `bump`.
+                    caller_v = bump(4);
+                    if caller_v != 1004 -> return Err("caller bump mismatch"); end
+
+                    // P1-1: Auto-load call AND preloaded call must both invoke target's bump (+1 -> 5, NOT 1004).
+                    r1 = (std_code:apply('target_mod', 'entry', [4]))?;
+                    v1: i64 = case std_term:as_int(r1) of Some(x) -> x; None -> -1 end;
+                    r2 = (std_code:apply('target_mod', 'entry', [4]))?;
+                    v2: i64 = case std_term:as_int(r2) of Some(x) -> x; None -> -1 end;
+                    if v1 != 5 -> return Err("first-load helper wrong"); end
+                    if v2 != 5 -> return Err("preloaded helper wrong"); end
+
+                    // P1-2: Arithmetic fault must be catchable as Err on BOTH first load and preloaded call.
+                    f1 = std_code:apply('fault_mod', 'quot', [0]);
+                    f1_caught: bool = case f1 of Err(_) -> true; Ok(_) -> false end;
+                    f2 = std_code:apply('fault_mod', 'quot', [0]);
+                    f2_caught: bool = case f2 of Err(_) -> true; Ok(_) -> false end;
+                    if not f1_caught -> return Err("first-load fault not caught"); end
+                    if not f2_caught -> return Err("preloaded fault not caught"); end
+
+                    // P1-3: User module `math` must NOT be clobbered by loading `std.math` (either order).
+                    m1 = (std_code:apply('math', 'marker', []))?;
+                    mv1: i64 = case std_term:as_int(m1) of Some(x) -> x; None -> -1 end;
+                    _sm = (std_code:apply('std.math', 'abs_f64', [std_term:float(-9.0)]))?;
+                    m2 = (std_code:apply('math', 'marker', []))?;
+                    mv2: i64 = case std_term:as_int(m2) of Some(x) -> x; None -> -1 end;
+                    if mv1 != 37 -> return Err("user math before std.math wrong"); end
+                    if mv2 != 37 -> return Err("user math clobbered after std.math"); end
+
+                    // P1-3b: `std_filename` alias must work on fast path.
+                    fn_res = (std_code:apply('std_filename', 'basename', [std_term:str("/a/b/c.txt")]))?;
+                    fn_s: String = case std_term:as_str(fn_res) of Some(s) -> s; None -> "" end;
+                    if fn_s != "c.txt" -> return Err("std_filename alias failed"); end
+
+                    // P2-4: Business function returning Json must decode to native Term::Int(42), not __encoded_json Map.
+                    jt = (std_code:apply('json_mod', 'answer', []))?;
+                    jv: i64 = case std_term:as_int(jt) of Some(x) -> x; None -> -1 end;
+                    if jv != 42 -> return Err("Json return did not decode to Term::Int(42)"); end
+
+                    return Ok(v1 + v2 + mv2 + jv);
+                }
+            "#
+            .into(),
+        ),
+        (
+            "target_mod".into(),
+            r#"
+                module target_mod;
+                fn bump(n: i64) -> i64 { return n + 1; }
+                pub fn entry(n: i64) -> i64 { return bump(n); }
+            "#
+            .into(),
+        ),
+        (
+            "fault_mod".into(),
+            r#"
+                module fault_mod;
+                pub fn quot(d: i64) -> i64 { return 10 / d; }
+            "#
+            .into(),
+        ),
+        (
+            "math".into(),
+            r#"
+                module math;
+                pub fn marker() -> i64 { return 37; }
+            "#
+            .into(),
+        ),
+        (
+            "json_mod".into(),
+            r#"
+                module json_mod;
+                import std.json;
+                pub fn answer() -> Json { return std_json:int(42); }
+            "#
+            .into(),
+        ),
+    ]);
+    let run = crate::evaluate_in_memory_project_with_runtime(
+        &modules,
+        "app",
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::I64(5 + 5 + 37 + 42)))),
+        "{:?}",
+        run.outcome.error
+    );
+}
