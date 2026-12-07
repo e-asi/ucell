@@ -262,6 +262,7 @@ pub struct Frame{
  reusable:bool,
  local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
+ deadline_check_countdown:u8,
 }
 fn is_acyclic(func:&nested::Function)->bool{
  let n=func.blocks.len();
@@ -744,7 +745,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -835,6 +836,19 @@ impl Frame{
  fn check_control(&self)->Result<(),Error>{
   control(&self.options)
  }
+ fn check_control_throttled(&mut self)->Result<(),Error>{
+  if self.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Cancelled);}
+  if let Some(deadline)=self.options.deadline{
+   if self.deadline_check_countdown==0{
+    self.deadline_check_countdown=63;
+    if Instant::now()>=deadline{return Err(Error::DeadlineExceeded);}
+   }else{
+    self.deadline_check_countdown-=1;
+   }
+  }
+  if let Some(fault)=self.options.shared.as_ref().and_then(|budget|budget.failure()){return Err(Error::Machine(fault));}
+  Ok(())
+ }
  fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
  fn try_catch_dynamic_error(&mut self,error:&Error)->Option<Result<(),Error>>{
   if !self.machine.as_ref().is_some_and(|m|m.in_dynamic_module()){return None;}
@@ -857,7 +871,7 @@ impl Frame{
   }
  }
  fn charge(&mut self,work:u64)->Result<(),Error>{
-  self.check_control()?;
+  self.check_control_throttled()?;
   self.stats.fuel_used=self.stats.fuel_used.saturating_add(work);
   Ok(())
  }
@@ -918,6 +932,7 @@ impl Frame{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
   if let Err(error)=self.check_control(){return self.fail(error);}
+  self.deadline_check_countdown=63;
   if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
   if budget==0{return Poll::Yielded;}
   #[cfg(test)] let fused_allowed=!self.generic_jit_only;
@@ -1646,7 +1661,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     frame.charge(fuel)?;
     frame.stats.steps=frame.stats.steps.saturating_add(fuel);
    }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
-    frame.check_control()?;
+    frame.check_control_throttled()?;
    }
    // Match the Scalar kernel's reduction accounting. Logical work is the
    // observable scheduling contract, including dynamic collection costs.
@@ -1671,7 +1686,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     frame.charge(fuel)?;
     frame.stats.steps=frame.stats.steps.saturating_add(fuel);
    }else if matches!(op,Some(nested::Op::Call{..}|nested::Op::CallUnit{..})){
-    frame.check_control()?;
+    frame.check_control_throttled()?;
    }
    Ok(fuel.min(u64::from(u32::MAX)) as u32)
   })();

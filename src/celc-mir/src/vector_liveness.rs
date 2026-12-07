@@ -575,6 +575,14 @@ impl VectorPlan {
                                 }
                             }
                         }
+                        Op::Extract { source, .. } => {
+                            if is_tracked(*source)
+                                && owns_heap_container(&function.kinds[source.0])
+                                && !live.contains(source)
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
                         _ => {}
                     }
                     for reg in operand_iter(op) {

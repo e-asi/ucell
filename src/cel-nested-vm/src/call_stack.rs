@@ -443,13 +443,16 @@ impl Machine{
   if args.len()!=function.parameters.len(){return Err(invalid("helper parameter count mismatch"));}
   // The closed call graph verifies argument types at admission. Move dead
   // arguments directly instead of cloning, and copy live ones into the child.
+  // Reuse each caller register's already-tracked logical byte cost instead of
+  // re-traversing every argument with `typed_logical_bytes`.
   let buffers=self.calls.as_mut().unwrap().take_buffers(function.kinds.len());
-  let (registers,memory)=Self::argument_registers(
+  let (registers,memory)=Self::argument_registers_with_costs(
    &function,
    args.iter().enumerate().map(|(i,reg)|{
-    if i<64&&(move_mask&(1u64<<i))!=0{self.take_return(*reg)}else{self.read(*reg)}
+    let cost=self.register_bytes(*reg)?;
+    let val=if i<64&&(move_mask&(1u64<<i))!=0{self.take_return(*reg)?}else{self.read(*reg)?};
+    Ok((val,cost))
    }),
-   true,
    buffers,
   )?;
   self.cursor.next_op+=1;
@@ -591,11 +594,21 @@ impl Machine{
    self.write(destination,wrapped)?;
    return Ok(None);
   }
+  let callee_result=Arc::clone(&self.function);
   self.function=parent.function;
   self.cursor=parent.cursor;
   self.memory=parent.memory;self.vectors=parent.vectors;
   match (parent.destination,value){
-   (Some(destination),Some(value))=>self.write(destination,value)?,
+   (Some(destination),Some(value))=>{
+    // Already validated against callee's `signature.result` above; when the
+    // caller's destination has the same shape, store directly without a second
+    // recursive `validate_verified_value` walk.
+    if self.function.kinds.get(destination.0)==callee_result.signature.result.as_ref(){
+     self.store(destination,value)?;
+    }else{
+     self.write(destination,value)?;
+    }
+   }
    (None,None)=>{},
    _=>return Err(invalid("helper call/return presence mismatch")),
   }

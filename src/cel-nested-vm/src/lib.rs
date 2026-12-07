@@ -312,6 +312,23 @@ impl Machine{
   }
   Ok((registers,memory))
  }
+ fn argument_registers_with_costs(function:&Function,arguments:impl Iterator<Item=Result<(Value,usize),Fault>>,buffers:RegisterBuffers)
+  ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
+  let RegisterBuffers{mut registers,mut costs}=buffers.acquire(function.kinds.len());
+  registers.clear();
+  registers.resize_with(function.kinds.len(),||None);
+  costs.clear();
+  costs.resize(function.kinds.len(),0);
+  let mut memory=RegisterBudget{costs,live:0,views:None};
+  for (&r,argument) in function.parameters.iter().zip(arguments){
+   let (value,cost)=argument?;
+   memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
+    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   memory.costs[r.0]=cost;
+   registers[r.0]=Some(value);
+  }
+  Ok((registers,memory))
+ }
  pub fn cursor(&self)->Cursor{self.cursor}
  pub fn code_version(&self)->u64{self.code.version}
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.code)}

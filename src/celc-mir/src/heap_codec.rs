@@ -553,10 +553,7 @@ fn shared_shape_for(digest: &[u8; 16], shape: &S) -> Arc<S> {
         Err(_) => Arc::new(shape.clone()),
     }
 }
-fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: &V) -> Result<u64, String> {
-    // Clone value OUTSIDE the cell table lock so nested OwnedHandle::clone
-    // can safely acquire the table lock without re-entrancy.
-    let cloned = value.clone();
+fn cell_alloc_owned(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: V) -> Result<u64, String> {
     let shared = Arc::clone(shared);
     let shard = thread_cell_shard();
     let mut table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
@@ -578,7 +575,7 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
         kind,
         shape: shared,
         digest: *digest,
-        value: cloned,
+        value,
         refs: std::sync::atomic::AtomicU64::new(1),
     }));
     match kind {
@@ -594,6 +591,11 @@ fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: 
         }
     }
     Ok(handle)
+}
+fn cell_alloc_shared(kind: CellKind, shared: &Arc<S>, digest: &[u8; 16], value: &V) -> Result<u64, String> {
+    // Clone value OUTSIDE the cell table lock so nested OwnedHandle::clone
+    // can safely acquire the table lock without re-entrancy.
+    cell_alloc_owned(kind, shared, digest, value.clone())
 }
 fn cell_read(handle: u64, expected: CellKind) -> Result<(Arc<S>, [u8; 16], V), String> {
     let (shard, index, generation) = decode_handle(handle)?;
@@ -641,6 +643,70 @@ fn cell_checked(
         Arc::clone(cell)
     };
     Ok(cell)
+}
+/// Consume a moved `OwnedHandle`: when this handle is the sole owner (`refs == 1`),
+/// reclaim the slab slot immediately and move the payload out of `OwnedCell`
+/// without cloning or touching nested `OwnedHandle` refcounts.
+fn cell_take_or_clone(
+    handle: OwnedHandle,
+    expected: CellKind,
+    expected_digest: &[u8; 16],
+    mismatch_message: &str,
+) -> Result<V, String> {
+    use std::sync::atomic::Ordering;
+    let (shard, index, generation) = decode_handle(handle.raw())?;
+    let outcome = {
+        let mut table = owned_cells(shard).lock().map_err(|_| "owned cell table poisoned".to_string())?;
+        let slot = table.slots.get_mut(index)
+            .ok_or_else(|| "owned handle out of range".to_string())?;
+        if slot.generation != generation {
+            return Err("owned handle is stale".into());
+        }
+        let cell = slot.cell.as_ref()
+            .ok_or_else(|| "owned handle is stale".to_string())?;
+        if cell.kind != expected {
+            return Err("owned handle kind mismatch".into());
+        }
+        if &cell.digest != expected_digest {
+            return Err(mismatch_message.into());
+        }
+        if cell.refs.load(Ordering::Acquire) == 1 {
+            let taken = slot.cell.take().unwrap();
+            if let Some(next_gen) = next_generation(slot.generation) {
+                slot.generation = next_gen;
+                table.free.push(index);
+            } else {
+                slot.generation = 0;
+            }
+            match taken.kind {
+                CellKind::Owned => {
+                    table.live -= 1;
+                    table.reclaimed += 1;
+                }
+                CellKind::LazyHeap => {
+                    table.lazy_live -= 1;
+                    table.lazy_reclaimed += 1;
+                }
+            }
+            Ok(taken)
+        } else {
+            Err(Arc::clone(cell))
+        }
+    };
+    match outcome {
+        Ok(taken) => {
+            std::mem::forget(handle);
+            match Arc::try_unwrap(taken) {
+                Ok(owned_cell) => Ok(owned_cell.value),
+                Err(arc) => Ok(arc.value.clone()),
+            }
+        }
+        Err(shared) => {
+            let cloned = shared.value.clone();
+            drop(handle);
+            Ok(cloned)
+        }
+    }
 }
 /// Local execution path (`own_new`): mint a handle for a logical value.
 pub(crate) fn owned_alloc(shape: &S, digest: &[u8; 16], value: &V) -> Result<u64, String> {
@@ -858,6 +924,49 @@ impl Prepared {
                 })
             }
             V::Bytes(_) => self.execute(args),
+            _ => Ok(V::Err(Box::new(V::Text("heap node must contain bytes".into())))),
+        }
+    }
+
+    /// Move-aware variant of `execute_lazy` for last-use operands in the
+    /// resumable VM: moves payloads into newly allocated cells without cloning,
+    /// and unwraps uniquely-owned cells (`refs == 1`) in one slab lock.
+    pub fn execute_lazy_owned(&self, value: V) -> Result<V, String> {
+        if self.operation.owned() {
+            if self.operation.unpack() {
+                if let V::Owned(handle) = value {
+                    return Ok(match cell_take_or_clone(handle, CellKind::Owned, &self.digest, "owned handle shape mismatch") {
+                        Ok(v) => V::Ok(Box::new(v)),
+                        Err(error) => V::Err(Box::new(V::Text(error))),
+                    });
+                }
+                return self.execute(&[&value]);
+            }
+            return Ok(match cell_alloc_owned(CellKind::Owned, &self.shared_shape, &self.digest, value) {
+                Ok(handle) => V::Ok(Box::new(V::Owned(OwnedHandle::from_raw_retained(handle)))),
+                Err(error) => V::Err(Box::new(V::Text(error))),
+            });
+        }
+        if matches!(self.operation, Operation::Match) || self.wire.is_some() {
+            return self.execute(&[&value]);
+        }
+        if matches!(self.operation, Operation::Pack) {
+            let result = cell_alloc_owned(CellKind::LazyHeap, &self.shared_shape, &self.digest, value)
+                .map(|handle| V::Owned(OwnedHandle::from_raw_retained(handle)));
+            return Ok(match result {
+                Ok(v) => V::Ok(Box::new(v)),
+                Err(error) => V::Err(Box::new(V::Text(error))),
+            });
+        }
+        match value {
+            V::Owned(handle) => {
+                let result = cell_take_or_clone(handle, CellKind::LazyHeap, &self.digest, "heap node shape mismatch");
+                Ok(match result {
+                    Ok(v) => V::Ok(Box::new(v)),
+                    Err(error) => V::Err(Box::new(V::Text(error))),
+                })
+            }
+            V::Bytes(_) => self.execute(&[&value]),
             _ => Ok(V::Err(Box::new(V::Text("heap node must contain bytes".into())))),
         }
     }

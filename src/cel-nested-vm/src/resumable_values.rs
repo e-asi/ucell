@@ -14,9 +14,17 @@ impl Machine {
     // Extracting a nested sum preserves the outer register. On a repeated
     // projection, reuse the destination box and clone just its child. Charge
     // the cloned child: cloning a Vec or String can discard spare capacity.
-    fn extract_payload(&mut self, dest: Reg, source: Reg, variant: SumVariant) -> Result<(), Fault> {
+    fn extract_payload(&mut self, dest: Reg, source: Reg, variant: SumVariant, move_src: bool) -> Result<(), Fault> {
         let (matches, payload) = self.variant(source, variant)?;
         if !matches { return Err(Fault::WrongVariant); }
+        if move_src {
+            if payload.is_none() { return Err(Fault::WrongVariant); }
+            let moved = match self.take_return(source)? {
+                Value::Some(v) | Value::Ok(v) | Value::Err(v) | Value::Variant { payload: Some(v), .. } => *v,
+                _ => return Err(Fault::WrongVariant),
+            };
+            return self.write_built(dest, moved);
+        }
         let payload = payload.ok_or(Fault::WrongVariant)?;
         if let Some((tag, Some(child))) = Self::sum_parts(payload) {
             let old = self.registers.get(dest.0).and_then(Option::as_ref).and_then(Self::sum_parts);
@@ -391,7 +399,11 @@ primitives!(machine,moved;
     let (matches,_)=machine.variant(*source,*variant)?;
     machine.write(*dest,Value::Bool(matches))
    },
- Extract{dest,source,variant} => machine.extract_payload(*dest,*source,*variant),
+ Extract{dest,source,variant} => {
+    let move_src=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    machine.extract_payload(*dest,*source,*variant,move_src)
+   },
  Equal{dest,left,right} => {
     let left=machine.read_ref(*left)?;let right=machine.read_ref(*right)?;
     let equal=match (left,right){

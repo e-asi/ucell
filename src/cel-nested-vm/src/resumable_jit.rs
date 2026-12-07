@@ -290,7 +290,9 @@ fn runtime_op(op: &Op, primitive: Primitive, managed: bool) -> Site {
     let preflight_covers_outputs = managed && match op {
         Op::Clone { .. } | Op::VecClone { .. } | Op::Field { .. }
         | Op::Extract { .. } | Op::Len { .. } | Op::Capacity { .. }
-        | Op::VecPop { .. } => true,
+        | Op::VecPop { .. } | Op::Make { .. } | Op::Test { .. }
+        | Op::Equal { .. } | Op::Unary { .. } | Op::Binary { .. }
+        | Op::MapGet { .. } => true,
         Op::Record { fields, .. } => !fields.is_empty(),
         _ => false,
     };
@@ -325,6 +327,340 @@ fn binary_word_site(op: &Op) -> Option<Site> {
             .map_err(Fault::InvalidValue)?;
         m.write(dest, value)
     }), false))
+}
+/// Heap/Owned pack & unpack codecs cannot switch frames. Pre-resolve `Prepared`
+/// and verify register shapes once at compile time so execution stays inside
+/// the compiled body without global cache locks, shape re-validation, or
+/// `SWITCHED` frame-loop bounces.
+fn heap_codec_site(
+    op: &Op,
+    function: &Function,
+    plan: Option<&VectorPlan>,
+    block_id: usize,
+    index: usize,
+) -> Option<Site> {
+    let Op::Call { name, args, dest } = op else { return None };
+    if args.len() != 1 || !celc_mir::heap_codec::is_builtin(name) {
+        return None;
+    }
+    let prepared = celc_mir::heap_codec::prepared(name).ok()?;
+    let sig = prepared.signature();
+    let source = args[0];
+    let dest = *dest;
+    if sig.parameters.len() != 1
+        || sig.result.as_ref() != function.kinds.get(dest.0)
+        || function.kinds.get(source.0) != Some(&sig.parameters[0])
+    {
+        return None;
+    }
+    let moved = plan.is_some_and(|p| (p.call_move_mask(block_id, index) & 1) != 0);
+    Some(runtime_op(op, Box::new(move |m| {
+        let value = if moved {
+            let arg = m.take_return(source)?;
+            prepared.execute_lazy_owned(arg)
+        } else {
+            let arg = m.read_ref(source)?;
+            prepared.execute_lazy(&[arg])
+        }.map_err(Fault::InvalidValue)?;
+        m.store(dest, value)
+    }), false))
+}
+/// Compiler-generated `__cel_heap_new_*` and `__cel_heap_unbox_*` adapters
+/// only wrap/unwrap the single-field carrier struct around the private heap
+/// codec. Inlining them into the caller's compiled body avoids helper frame
+/// push/pop and `SWITCHED` loop bounces while preserving exact `max_depth`,
+/// memory, and move-on-last-use semantics.
+fn heap_adapter_site(
+    op: &Op,
+    function: &Function,
+    plan: Option<&VectorPlan>,
+    helpers: Option<&HashMap<String, Arc<Function>>>,
+    block_id: usize,
+    index: usize,
+) -> Option<Site> {
+    let Op::Call { name, args, dest } = op else { return None };
+    if args.len() != 1 {
+        return None;
+    }
+    let is_new = name.starts_with("__cel_heap_new_");
+    let is_unbox = !is_new && name.starts_with("__cel_heap_unbox_");
+    if !is_new && !is_unbox {
+        return None;
+    }
+    let callee = helpers?.get(name)?;
+    if callee.parameters.len() != 1 || callee.recoverable || !callee.captures.is_empty() {
+        return None;
+    }
+    let mut codec_name: Option<&str> = None;
+    for block in &callee.blocks {
+        for inner in &block.operations {
+            if let Op::Call { name: inner_name, .. } = inner {
+                if celc_mir::heap_codec::is_builtin(inner_name) {
+                    if codec_name.is_some() {
+                        return None;
+                    }
+                    codec_name = Some(inner_name.as_str());
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let prepared = celc_mir::heap_codec::prepared(codec_name?).ok()?;
+    let sig = prepared.signature();
+    if sig.parameters.len() != 1 {
+        return None;
+    }
+    let source = args[0];
+    let dest = *dest;
+    let moved = plan.is_some_and(|p| (p.call_move_mask(block_id, index) & 1) != 0);
+    if is_new {
+        if function.kinds.get(source.0) != Some(&sig.parameters[0]) {
+            return None;
+        }
+        let Some(ValueShape::Result(ok_shape, err_shape)) = function.kinds.get(dest.0) else {
+            return None;
+        };
+        let Some(ValueShape::Result(codec_ok, codec_err)) = sig.result.as_ref() else {
+            return None;
+        };
+        if err_shape != codec_err {
+            return None;
+        }
+        let ValueShape::Struct { fields, .. } = ok_shape.as_ref() else {
+            return None;
+        };
+        if fields.len() != 1 || fields[0].0 != "__cel_heap_bytes" || &fields[0].1 != codec_ok.as_ref() {
+            return None;
+        }
+        Some(runtime_op(op, Box::new(move |m| {
+            let raw = if moved {
+                prepared.execute_lazy_owned(m.take_return(source)?)
+            } else {
+                prepared.execute_lazy(&[m.read_ref(source)?])
+            }.map_err(Fault::InvalidValue)?;
+            let wrapped = match raw {
+                Value::Ok(bytes) => Value::Ok(Box::new(Value::Record(vec![*bytes]))),
+                other => other,
+            };
+            m.store(dest, wrapped)
+        }), false))
+    } else {
+        if sig.result.as_ref() != function.kinds.get(dest.0) {
+            return None;
+        }
+        let Some(ValueShape::Struct { fields, .. }) = function.kinds.get(source.0) else {
+            return None;
+        };
+        if fields.len() != 1 || fields[0].0 != "__cel_heap_bytes" || fields[0].1 != sig.parameters[0] {
+            return None;
+        }
+        Some(runtime_op(op, Box::new(move |m| {
+            let result = if moved {
+                let Value::Record(mut fields) = m.take_return(source)? else {
+                    return Err(Fault::InvalidPlan("heap unbox requires carrier struct".into()));
+                };
+                let bytes = fields.pop()
+                    .ok_or_else(|| Fault::InvalidPlan("heap carrier missing field".into()))?;
+                prepared.execute_lazy_owned(bytes)
+            } else {
+                let Value::Record(fields) = m.read_ref(source)? else {
+                    return Err(Fault::InvalidPlan("heap unbox requires carrier struct".into()));
+                };
+                let bytes = fields.first()
+                    .ok_or_else(|| Fault::InvalidPlan("heap carrier missing field".into()))?;
+                prepared.execute_lazy(&[bytes])
+            }.map_err(Fault::InvalidValue)?;
+            m.store(dest, result)
+        }), false))
+    }
+}
+fn verify_std_list_shape(list_shape: &ValueShape) -> Option<&ValueShape> {
+    let ValueShape::Enum { variants, .. } = list_shape else { return None };
+    if variants.len() != 2 || variants[0].0 != "Empty" || variants[0].1.is_some() || variants[1].0 != "Cons" {
+        return None;
+    }
+    let ValueShape::Struct { fields, .. } = variants[1].1.as_ref()? else { return None };
+    if fields.len() != 2 || fields[0].0 != "head" || fields[1].0 != "tail" {
+        return None;
+    }
+    let ValueShape::Struct { fields: carrier, .. } = &fields[1].1 else { return None };
+    if carrier.len() != 1 || carrier[0].0 != "__cel_heap_bytes" || carrier[0].1 != ValueShape::Binary {
+        return None;
+    }
+    Some(&fields[0].1)
+}
+/// Specialized inline sites for monomorphized `std_list:cons` and `std_list:uncons`.
+/// Verifies the exact stdlib enum/struct layout and underlying `heap_codec`
+/// adapter at compile time, then executes directly inside the caller's compiled
+/// body with move-on-last-use semantics (eliminating 2 nested helper frames,
+/// 4 `SWITCHED` bounces, and the 20-block decision tree in `uncons`).
+fn std_list_site(
+    op: &Op,
+    function: &Function,
+    plan: Option<&VectorPlan>,
+    helpers: Option<&HashMap<String, Arc<Function>>>,
+    block_id: usize,
+    index: usize,
+) -> Option<Site> {
+    let Op::Call { name, args, dest } = op else { return None };
+    let is_cons = name.starts_with("__cel_mono___cel_mod_3_std_4_list__cons__") && args.len() == 2;
+    let is_uncons = !is_cons && name.starts_with("__cel_mono___cel_mod_3_std_4_list__uncons__") && args.len() == 1;
+    if !is_cons && !is_uncons {
+        return None;
+    }
+    let helpers = helpers?;
+    let callee = helpers.get(name)?;
+    if callee.recoverable || !callee.captures.is_empty() {
+        return None;
+    }
+    let expected_adapter = if is_cons { "__cel_heap_new_" } else { "__cel_heap_unbox_" };
+    let mut adapter_name: Option<&str> = None;
+    for block in &callee.blocks {
+        for inner in &block.operations {
+            if let Op::Call { name: inner_name, .. } = inner {
+                if inner_name.starts_with(expected_adapter) {
+                    if adapter_name.is_some() {
+                        return None;
+                    }
+                    adapter_name = Some(inner_name.as_str());
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let adapter = helpers.get(adapter_name?)?;
+    let mut codec_name: Option<&str> = None;
+    for block in &adapter.blocks {
+        for inner in &block.operations {
+            if let Op::Call { name: inner_name, .. } = inner {
+                if celc_mir::heap_codec::is_builtin(inner_name) {
+                    if codec_name.is_some() {
+                        return None;
+                    }
+                    codec_name = Some(inner_name.as_str());
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let prepared = celc_mir::heap_codec::prepared(codec_name?).ok()?;
+    let sig = prepared.signature();
+    if sig.parameters.len() != 1 {
+        return None;
+    }
+    let dest = *dest;
+    let move_mask = plan.map_or(0u64, |p| p.call_move_mask(block_id, index));
+    if is_cons {
+        let head_reg = args[0];
+        let tail_reg = args[1];
+        let list_shape = function.kinds.get(tail_reg.0)?;
+        let elem_shape = verify_std_list_shape(list_shape)?;
+        if function.kinds.get(head_reg.0) != Some(elem_shape)
+            || &sig.parameters[0] != list_shape
+            || sig.result.as_ref() != Some(&ValueShape::Result(Box::new(ValueShape::Binary), Box::new(ValueShape::HeapText)))
+            || function.kinds.get(dest.0) != Some(&ValueShape::Result(Box::new(list_shape.clone()), Box::new(ValueShape::HeapText)))
+        {
+            return None;
+        }
+        let move_head = (move_mask & 1) != 0;
+        let move_tail = (move_mask & 2) != 0;
+        Some(runtime_op(op, Box::new(move |m| {
+            let head = if move_head { m.take_return(head_reg)? } else { m.read(head_reg)? };
+            let raw = if move_tail {
+                prepared.execute_lazy_owned(m.take_return(tail_reg)?)
+            } else {
+                prepared.execute_lazy(&[m.read_ref(tail_reg)?])
+            }.map_err(Fault::InvalidValue)?;
+            let wrapped = match raw {
+                Value::Ok(bytes) => Value::Ok(Box::new(Value::Variant {
+                    tag: 1,
+                    payload: Some(Box::new(Value::Record(vec![head, Value::Record(vec![*bytes])]))),
+                })),
+                other => other,
+            };
+            m.store(dest, wrapped)
+        }), false))
+    } else {
+        let list_reg = args[0];
+        let list_shape = function.kinds.get(list_reg.0)?;
+        let elem_shape = verify_std_list_shape(list_shape)?;
+        if sig.parameters[0] != ValueShape::Binary
+            || sig.result.as_ref() != Some(&ValueShape::Result(Box::new(list_shape.clone()), Box::new(ValueShape::HeapText)))
+        {
+            return None;
+        }
+        let Some(ValueShape::Result(ok_opt, err_shape)) = function.kinds.get(dest.0) else { return None };
+        if err_shape.as_ref() != &ValueShape::HeapText {
+            return None;
+        }
+        let ValueShape::Option(pair_shape) = ok_opt.as_ref() else { return None };
+        let ValueShape::Struct { fields: pair_fields, .. } = pair_shape.as_ref() else { return None };
+        if pair_fields.len() != 2 || &pair_fields[0].1 != elem_shape || &pair_fields[1].1 != list_shape {
+            return None;
+        }
+        let move_list = (move_mask & 1) != 0;
+        Some(runtime_op(op, Box::new(move |m| {
+            if move_list {
+                match m.take_return(list_reg)? {
+                    Value::Variant { tag: 0, payload: None } => {
+                        m.store(dest, Value::Ok(Box::new(Value::None)))
+                    }
+                    Value::Variant { tag: 1, payload: Some(link) } => {
+                        let Value::Record(mut fields) = *link else {
+                            return Err(Fault::InvalidPlan("std_list Cons payload must be Link struct".into()));
+                        };
+                        if fields.len() != 2 {
+                            return Err(Fault::InvalidPlan("std_list Link field count mismatch".into()));
+                        }
+                        let Value::Record(mut carrier) = fields.pop().unwrap() else {
+                            return Err(Fault::InvalidPlan("std_list Link tail must be Heap carrier".into()));
+                        };
+                        let head = fields.pop().unwrap();
+                        let bytes = carrier.pop()
+                            .ok_or_else(|| Fault::InvalidPlan("std_list Heap carrier missing field".into()))?;
+                        let unboxed = prepared.execute_lazy_owned(bytes).map_err(Fault::InvalidValue)?;
+                        let wrapped = match unboxed {
+                            Value::Ok(rest) => Value::Ok(Box::new(Value::Some(Box::new(Value::Record(vec![head, *rest]))))),
+                            other => other,
+                        };
+                        m.store(dest, wrapped)
+                    }
+                    _ => Err(Fault::InvalidPlan("std_list:uncons requires List enum".into())),
+                }
+            } else {
+                let (head, raw) = match m.read_ref(list_reg)? {
+                    Value::Variant { tag: 0, payload: None } => {
+                        return m.store(dest, Value::Ok(Box::new(Value::None)));
+                    }
+                    Value::Variant { tag: 1, payload: Some(link) } => {
+                        let Value::Record(fields) = link.as_ref() else {
+                            return Err(Fault::InvalidPlan("std_list Cons payload must be Link struct".into()));
+                        };
+                        if fields.len() != 2 {
+                            return Err(Fault::InvalidPlan("std_list Link field count mismatch".into()));
+                        }
+                        let Value::Record(carrier) = &fields[1] else {
+                            return Err(Fault::InvalidPlan("std_list Link tail must be Heap carrier".into()));
+                        };
+                        let bytes = carrier.first()
+                            .ok_or_else(|| Fault::InvalidPlan("std_list Heap carrier missing field".into()))?;
+                        let head = fields[0].clone();
+                        let raw = prepared.execute_lazy(&[bytes]).map_err(Fault::InvalidValue)?;
+                        (head, raw)
+                    }
+                    _ => return Err(Fault::InvalidPlan("std_list:uncons requires List enum".into())),
+                };
+                let wrapped = match raw {
+                    Value::Ok(rest) => Value::Ok(Box::new(Value::Some(Box::new(Value::Record(vec![head, *rest]))))),
+                    other => other,
+                };
+                m.store(dest, wrapped)
+            }
+        }), false))
+    }
 }
 fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
     let direct: Option<(DirectEntry, Reg)> = if dest.is_none() {
@@ -586,7 +922,11 @@ impl Body {
                     flows.push(flow);
                     continue;
                 }
-                if let Some(site) = binary_word_site(op) {
+                if let Some(site) = binary_word_site(op)
+                    .or_else(|| heap_codec_site(op, function, plan, block_id, index))
+                    .or_else(|| heap_adapter_site(op, function, plan, helpers, block_id, index))
+                    .or_else(|| std_list_site(op, function, plan, helpers, block_id, index))
+                {
                     flows.push(Flow::Next(sites.len() + 1));
                     sites.push(site);
                     continue;
