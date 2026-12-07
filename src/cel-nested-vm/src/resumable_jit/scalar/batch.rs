@@ -37,11 +37,19 @@ impl RegisterFile<'_> {
     pub(super) fn write(self, b: &mut FunctionBuilder, reg: Reg, value: V, cache: &mut Cache) {
         let index = self.indices[reg.0].unwrap();
         match cache {
-            Cache::Local(values) => values[index] = Some(value),
+            Cache::Local(values) => {
+                values[index] = Some(value);
+                store(b, self.base, self.slots[index], value);
+            }
             Cache::Loop if self.slots[index].literal.is_some() => return,
             Cache::Loop => b.def_var(Self::variable(index), value),
         }
-        store(b, self.base, self.slots[index], value);
+    }
+    pub(super) fn flush_loop(self, b: &mut FunctionBuilder, written_slots: &[usize]) {
+        for &index in written_slots {
+            let value = b.use_var(Self::variable(index));
+            store(b, self.base, self.slots[index], value);
+        }
     }
 }
 
@@ -131,7 +139,7 @@ impl BatchEmitter<'_> {
         i: usize,
         mut cache: Cache,
         carried: Charge,
-        single_fuel: Option<(Variable, V)>,
+        single_fuel: Option<(Variable, V, &[usize])>,
     ) -> Result<Charge, String> {
         let phis = self.plans[i].as_ref().unwrap().phis;
         let ops = &self.f.blocks[i].operations[phis..];
@@ -170,7 +178,8 @@ impl BatchEmitter<'_> {
                 };
                 b.switch_to_block(block);
                 b.set_cold_block(block);
-                if let Some((slice_fuel, granted)) = single_fuel {
+                if let Some((slice_fuel, granted, written_slots)) = single_fuel {
+                    self.file.flush_loop(b, written_slots);
                     prefix.debit_single(b, slice_fuel);
                     sync_slice_fuel(b, met, slice_fuel, granted);
                 } else {

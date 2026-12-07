@@ -1130,7 +1130,38 @@ fn scalar_shared_budget_and_deadline_policy_checks_match_reference() {
     let deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
     assert_eq!(compare_frames(new_frame(deadline), new_frame(deadline), 7),
         Poll::Complete(Some(Value::U64(2019))));
-    assert!(hits::POLICY_CALLS.get() > 0);
+    assert_eq!(hits::POLICY_CALLS.get(), 0);
+
+    // A deadline expiring mid-loop is caught immediately at the next slice entry.
+    let mut fast_d = new_frame(deadline);
+    let mut ref_d = new_frame(deadline);
+    assert_eq!(fast_d.poll(20), Poll::Yielded);
+    assert_eq!(ref_d.poll(20), Poll::Yielded);
+    let expired = Some(Instant::now());
+    fast_d.options.deadline = expired;
+    ref_d.options.deadline = expired;
+    assert_eq!(
+        compare_frames(fast_d, ref_d, 20),
+        Poll::Failed(Error::DeadlineExceeded)
+    );
+
+    // A failed SharedBudget interrupts the funded loop at the next header.
+    let shared = Arc::new(SharedBudget::new(0));
+    let mut fast = Frame::with_executable(
+        image.clone(), executable.clone(), &[Value::U64(64)],
+        Options { shared: Some(shared.clone()), deadline, ..Options::default() },
+    ).unwrap();
+    let mut reference = Frame::with_executable(
+        image.clone(), executable.clone(), &[Value::U64(64)],
+        Options { shared: Some(shared.clone()), deadline, ..Options::default() },
+    ).unwrap();
+    assert_eq!(fast.poll(20), Poll::Yielded);
+    assert_eq!(reference.poll(20), Poll::Yielded);
+    shared.fail(Fault::Cancelled);
+    assert_eq!(
+        compare_frames(fast, reference, 20),
+        Poll::Failed(Error::Machine(Fault::Cancelled))
+    );
 }
 
 #[test]

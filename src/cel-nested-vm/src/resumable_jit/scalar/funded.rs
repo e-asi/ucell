@@ -18,6 +18,7 @@ struct Region {
     bound: Vec<i64>,
     carries: Vec<Charge>,
     used_slots: Vec<bool>,
+    written_slots: Vec<bool>,
 }
 impl Region {
     fn plan(
@@ -118,9 +119,16 @@ impl Region {
             }
         }
         let mut used_slots = vec![false; register_count];
+        let mut written_slots = vec![false; register_count];
         for (_, block) in f.blocks.iter().enumerate().filter(|(i, _)| active[*i]) {
             for op in &block.operations {
-                for reg in defined_register_iter(op).chain(operand_iter(op)) {
+                for reg in defined_register_iter(op) {
+                    if let Some(slot) = indices[reg.0] {
+                        used_slots[slot] = true;
+                        written_slots[slot] = true;
+                    }
+                }
+                for reg in operand_iter(op) {
                     if let Some(slot) = indices[reg.0] {
                         used_slots[slot] = true;
                     }
@@ -138,6 +146,7 @@ impl Region {
             bound,
             carries: carries.into_iter().map(Option::unwrap_or_default).collect(),
             used_slots,
+            written_slots,
         })
     }
 }
@@ -151,6 +160,7 @@ pub(super) fn emit(
     current: Variable,
     stable: V,
     bulk: V,
+    present: &[V],
 ) -> Result<Vec<Block>, String> {
     let f = batches.f;
     let plans = batches.plans;
@@ -163,6 +173,7 @@ pub(super) fn emit(
         bound,
         carries,
         used_slots,
+        written_slots,
     }) = Region::plan(f, plans, file.indices, file.slots.len(), batches.reductions)
     else {
         return Ok(precise);
@@ -187,10 +198,26 @@ pub(super) fn emit(
     let ingress = b.create_block();
     let slice_fuel = Variable::from_u32(5);
     b.declare_var(slice_fuel, types::I64);
+    let mut used_mask = 0u64;
+    for (idx, &used) in used_slots.iter().enumerate() {
+        if used {
+            used_mask |= 1u64 << idx;
+        }
+    }
+    let written_indices: Vec<usize> = written_slots
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &w)| (w && file.slots[idx].literal.is_none()).then_some(idx))
+        .collect();
     for i in (0..plans.len()).filter(|&i| header[i]) {
         precise[i] = b.create_block();
         b.switch_to_block(labels[i]);
-        let mut funded = b.ins().band(stable, bulk);
+        let _ = bulk;
+        let mut funded = stable;
+        if used_mask != 0 {
+            let regs_ready = available(b, present, 0, used_mask);
+            funded = b.ins().band(funded, regs_ready);
+        }
         if let Some(preds) = &plans[i].as_ref().unwrap().view_phi_preds {
             let p = b.use_var(prev);
             let mut pred_ok = b.ins().iconst(types::I8, 0);
@@ -274,9 +301,13 @@ pub(super) fn emit(
             let cancelled = b
                 .ins()
                 .atomic_load(types::I8, MemFlags::trusted(), batches.cancel);
+            let failed = b
+                .ins()
+                .atomic_load(types::I8, MemFlags::trusted(), met.shared_failed);
+            let interrupted = b.ins().bor(cancelled, failed);
             let sf = b.use_var(slice_fuel);
             let short = b.ins().icmp_imm(IntCC::UnsignedLessThan, sf, bound[i]);
-            let leave = b.ins().bor(short, cancelled);
+            let leave = b.ins().bor(short, interrupted);
             let run = b.create_block();
             let interrupted = b.create_block();
             // Entering a funded loop already proved all register variants are
@@ -286,6 +317,7 @@ pub(super) fn emit(
             b.ins().brif(leave, interrupted, &[], run, &[]);
             b.switch_to_block(interrupted);
             b.set_cold_block(interrupted);
+            file.flush_loop(b, &written_indices);
             carried.debit_single(b, slice_fuel);
             batch::sync_slice_fuel(b, met, slice_fuel, granted);
             b.ins().jump(exit_target, &[]);
@@ -302,7 +334,7 @@ pub(super) fn emit(
             };
             file.write(b, *dest, value, &mut Cache::Loop);
         }
-        let total = batches.emit(b, i, Cache::Loop, carried, Some((slice_fuel, granted)))?;
+        let total = batches.emit(b, i, Cache::Loop, carried, Some((slice_fuel, granted, &written_indices)))?;
         let pred = b.ins().iconst(types::I32, i as i64);
         b.def_var(prev, pred);
         let edge = |b: &mut FunctionBuilder, j: usize| -> Result<_, String> {
@@ -325,6 +357,7 @@ pub(super) fn emit(
                 let debit = if stays_hot { total.sub(carries[to.0]) } else { total };
                 debit.debit_single(b, slice_fuel);
                 if !stays_hot {
+                    file.flush_loop(b, &written_indices);
                     batch::sync_slice_fuel(b, met, slice_fuel, granted);
                 }
                 b.ins().jump(label, &args);
@@ -353,6 +386,7 @@ pub(super) fn emit(
                     b.switch_to_block(adjust);
                     pending.debit_single(b, slice_fuel);
                     if !stays_hot {
+                        file.flush_loop(b, &written_indices);
                         batch::sync_slice_fuel(b, met, slice_fuel, granted);
                     }
                     b.ins().jump(target, &args);

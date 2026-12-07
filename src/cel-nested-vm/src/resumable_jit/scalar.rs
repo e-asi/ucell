@@ -358,7 +358,7 @@ pub(crate) struct FrameMachine {
 pub(crate) struct Validated {
     layout: Arc<[Register]>,
     present: ValidSlots,
-    literals_match: bool,
+    literals_ok: bool,
 }
 pub(crate) struct ViewCache {
     layout: Arc<[ViewSpec]>,
@@ -391,7 +391,7 @@ impl ValidSlots {
     fn as_slice(&self) -> &[u64] {
         match self { Self::Inline(bits) => bits, Self::Wide(bits) => bits }
     }
-    fn check(regs: &[Register], values: &[Option<Value>]) -> Option<(Self, bool)> {
+    fn check_detailed(regs: &[Register], values: &[Option<Value>]) -> Option<(Self, bool, bool)> {
         let groups = regs.len().div_ceil(64).max(1);
         let mut slots = if groups == 1 {
             Self::Inline([0])
@@ -403,15 +403,22 @@ impl ValidSlots {
             Self::Wide(bits) => bits,
         };
         let mut stable = true;
+        let mut literals_ok = true;
         for (i, reg) in regs.iter().enumerate() {
             let value = match values.get(reg.id.0)? {
                 Some(v) => reg.kind.matches_value(v)?,
                 None => { stable = false; continue; }
             };
             bits[i / 64] |= 1 << (i % 64);
-            stable &= reg.literal.is_none_or(|bits| bits == value);
+            let lit_ok = reg.literal.is_none_or(|bits| bits == value);
+            stable &= lit_ok;
+            literals_ok &= lit_ok;
         }
-        Some((slots, stable))
+        Some((slots, stable, literals_ok))
+    }
+    #[cfg(test)]
+    fn check(regs: &[Register], values: &[Option<Value>]) -> Option<(Self, bool)> {
+        Self::check_detailed(regs, values).map(|(slots, stable, _)| (slots, stable))
     }
 }
 
@@ -1944,7 +1951,7 @@ impl Plan {
             .collect();
         let file = RegisterFile { base: words, slots, indices };
         let batches = BatchEmitter { f, plans: blocks, file, meter: &met, reductions, cancel, emit_ctx };
-        let precise = funded::emit(&mut b, &batches, &labels, &validated_blocks, predecessor, current, stable, bulk)?;
+        let precise = funded::emit(&mut b, &batches, &labels, &validated_blocks, predecessor, current, stable, bulk, &present)?;
         for (i, (plan, block)) in blocks.iter().zip(&f.blocks).enumerate() {
             let Some(plan) = plan else { continue };
             b.switch_to_block(precise[i]);
@@ -2017,7 +2024,9 @@ impl Plan {
                 let enough = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, avail, entry_work as i64);
                 let enough = if block.operations.len() <= 32 { enough } else { b.ins().band(enough, bulk) };
                 let cancelled = b.ins().atomic_load(types::I8, MemFlags::trusted(), cancel);
-                let fast = b.ins().band_not(enough, cancelled);
+                let failed = b.ins().atomic_load(types::I8, MemFlags::trusted(), met.shared_failed);
+                let interrupted = b.ins().bor(cancelled, failed);
+                let fast = b.ins().band_not(enough, interrupted);
                 let batch = b.create_block();
                 let slow = b.create_block();
                 b.ins().brif(fast, batch, &[], slow, &[]);
@@ -2315,11 +2324,11 @@ impl Kernel {
         let external =
             options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some();
         if validated.as_ref().is_none_or(|checked| !Arc::ptr_eq(&checked.layout, &self.registers)) {
-            let Some((present, literals_match)) = ValidSlots::check(&self.registers, &m.registers) else { return Ok(false) };
+            let Some((present, _stable, literals_ok)) = ValidSlots::check_detailed(&self.registers, &m.registers) else { return Ok(false) };
             *validated = Some(Validated {
                 layout: self.registers.clone(),
                 present,
-                literals_match,
+                literals_ok,
             });
         }
         let depth = parent_depth + m.call_depth();
@@ -2345,12 +2354,18 @@ impl Kernel {
         let mut views_inline = [std::mem::MaybeUninit::<ReadView>::uninit(); 8];
         let mut views_heap = Vec::new();
         static NEVER_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let shared_failed = if options.deadline.is_none() {
-            options.shared.as_deref().map_or(&NEVER_CANCELLED, crate::owned_async::SharedBudget::failed_flag).as_ptr()
-        } else {
-            std::ptr::null()
-        };
+        let shared_failed = options
+            .shared
+            .as_deref()
+            .map_or(&NEVER_CANCELLED, crate::owned_async::SharedBudget::failed_flag)
+            .as_ptr();
         loop {
+            if options
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err(Error::DeadlineExceeded);
+            }
             let start = m.cursor;
             let Some(plan) = &self.blocks[start.block] else {
                 return Ok(false);
@@ -2412,7 +2427,7 @@ impl Kernel {
                 touched: 0,
                 checked: u32::from(external),
                 bulk: u8::from(!external),
-                stable: u8::from(checked.literals_match && all_reachable_views),
+                stable: u8::from(checked.literals_ok && all_reachable_views),
                 base_bytes: base,
                 past_peak: 0,
                 had_leaf: false,
