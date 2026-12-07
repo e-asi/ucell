@@ -15,7 +15,7 @@ pub fn build_program(ast:&celc_parser::Program,output:&Path)->Result<(),String>{
 }
 pub fn build(ir:&str,ll:&Path,output:&Path)->Result<(),String>{
  fs::write(ll,ir).map_err(|e|e.to_string())?;
- let library=if ir.contains("@cel_value_codec_v1(")||ir.contains("@cel_heap_codec_v1("){Some(cel_nested_vm::native_segments::value_runtime_library()?)}else{None};
+ let library=if ir.contains("@cel_value_codec_v1(")||ir.contains("@cel_heap_codec_v1(")||ir.contains("@cel_heap_alloc_site_v1(")||ir.contains("@cel_heap_snapshot_enabled_v1("){Some(cel_nested_vm::native_segments::value_runtime_library()?)}else{None};
  let mut command=clang_command();
  command.args(["-x","ir","-Wno-override-module","-O2"]).arg(ll);
  if let Some(library)=library{

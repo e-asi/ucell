@@ -964,16 +964,25 @@ impl ScheduledActor{
  /// Local fire-and-forget send. Never acquires `self.state` execution lock.
  pub(crate) fn try_send_direct(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  self.try_send_direct_open(handler,arguments,options)
+ }
+ #[inline]
+ fn try_send_direct_open(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   let _gate=self.env.gate.admit(true)?;
-  self.send_admitted(handler,arguments,options)
+  self.send_admitted_unchecked(handler,arguments,options)
  }
  fn send_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
-  self.publish_admitted(handler,arguments,options)?;
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  self.send_admitted_unchecked(handler,arguments,options)
+ }
+ #[inline]
+ fn send_admitted_unchecked(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
+  self.publish_admitted_unchecked(handler,arguments,options)?;
   self.schedule_inbox();
   Ok(())
  }
- fn publish_admitted(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
-  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+ #[inline]
+ fn publish_admitted_unchecked(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
   self.direct_inbox.push(Ingress::Send(DirectMessage{handler,arguments,options:options.map(Box::new),reservation})).map_err(|(err,_)|match err{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
@@ -1858,7 +1867,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
    if let Some(target)=cache.target.as_ref(){
     if !target.closed_atomic.load(Ordering::Acquire){
-     return target.try_send_direct(cache.handler,arguments,opts);
+     return target.try_send_direct_open(cache.handler,arguments,opts);
     }
    }
   }

@@ -883,6 +883,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                     .expect("budgeted_clone returns unique Rc")
                     .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
+                map::JitMap::Host { .. } => unreachable!("budgeted_clone materializes Host maps"),
             };
             if !ok { return false; }
             let new_h = ctx.maps.len() as u64;
@@ -2172,38 +2173,17 @@ fn encode_entry_value(
             let k_slots = ShapeLayout::of(k_shape)?.slots.len();
             let v_slots = ShapeLayout::of(v_shape)?.slots.len();
             let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
-            let map = if k_slots == 1 && v_slots == 1 {
-                let mut hm = map::OrderedTable::new();
-                if !hm.reserve_slots(entries.len(), 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                    ctx.fault = FAULT_MEMORY;
-                    return None;
-                }
-                for (k, v) in entries {
-                    let (mut ks, mut vs) = (Vec::with_capacity(1), Vec::with_capacity(1));
-                    encode_map_key(ctx, k_shape, k, &mut ks)?;
-                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
-                    hm.insert(ks[0], vs[0]);
-                }
-                map::JitMap::Scalar { max_len, entries: std::rc::Rc::new(hm) }
-            } else {
-                let mut hm = map::OrderedTable::new();
-                let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
-                if !hm.reserve_slots(entries.len(), owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                    ctx.fault = FAULT_MEMORY;
-                    return None;
-                }
-                for (k, v) in entries {
-                    let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
-                    encode_map_key(ctx, k_shape, k, &mut ks)?;
-                    encode_entry_value(ctx, v_shape, v, &mut vs)?;
-                    hm.insert(ks, vs);
-                }
-                map::JitMap::Multi {
+            let map = if !entries.is_empty() && k_slots == 1 && *k_shape != ValueShape::HeapText {
+                map::JitMap::Host {
+                    key_shape: k_shape.clone(),
+                    val_shape: v_shape.clone(),
                     key_slots: k_slots,
                     val_slots: v_slots,
                     max_len,
-                    entries: std::rc::Rc::new(hm),
+                    entries: entries.clone(),
                 }
+            } else {
+                materialize_host_map(ctx, k_shape, v_shape, k_slots, v_slots, max_len, entries)?
             };
             // Encoding the values may already have appended their nested maps.
             out.push(ctx.maps.len() as u64);
@@ -2266,6 +2246,97 @@ fn encode_entry_value(
             Some(())
         }
         _ => encode_value(shape, value, out),
+    }
+}
+
+
+fn encode_pure_scalar(shape: &ValueShape, value: &Value) -> Option<u64> {
+    match (shape, value) {
+        (ValueShape::I64, Value::I64(v)) => Some(*v as u64),
+        (ValueShape::U64, Value::U64(v)) => Some(*v),
+        (ValueShape::Narrow(k), Value::I64(v)) if k.signed() && k.contains(i128::from(*v)) => Some(*v as u64),
+        (ValueShape::Narrow(k), Value::U64(v)) if !k.signed() && k.contains(i128::from(*v)) => Some(*v),
+        (ValueShape::Bool, Value::Bool(v)) => Some(u64::from(*v)),
+        (ValueShape::Char, Value::Char(v)) => Some(u64::from(*v as u32)),
+        (ValueShape::Atom, Value::Atom(name)) => Some(name.raw()),
+        (ValueShape::Float(FloatKind::F32), Value::Float(FloatValue::F32(b))) => Some(u64::from(*b)),
+        (ValueShape::Float(FloatKind::F64), Value::Float(FloatValue::F64(b))) => Some(*b),
+        _ => None,
+    }
+}
+
+fn decode_scalar_key(shape: &ValueShape, slot: u64) -> Option<Value> {
+    match shape {
+        ValueShape::I64 => Some(Value::I64(slot as i64)),
+        ValueShape::U64 => Some(Value::U64(slot)),
+        ValueShape::Narrow(k) if k.signed() => {
+            let v = slot as i64;
+            k.contains(i128::from(v)).then_some(Value::I64(v))
+        }
+        ValueShape::Narrow(k) => k.contains(i128::from(slot)).then_some(Value::U64(slot)),
+        ValueShape::Bool => Some(Value::Bool(slot != 0)),
+        ValueShape::Char => char::from_u32(u32::try_from(slot).ok()?).map(Value::Char),
+        ValueShape::Atom => Some(Value::Atom(lookup_atom(slot)?)),
+        ValueShape::Float(FloatKind::F32) => Some(Value::Float(FloatValue::F32(slot as u32))),
+        ValueShape::Float(FloatKind::F64) => Some(Value::Float(FloatValue::F64(slot))),
+        _ => None,
+    }
+}
+
+fn materialize_host_map(
+    ctx: &mut JitContext,
+    k_shape: &ValueShape,
+    v_shape: &ValueShape,
+    k_slots: usize,
+    v_slots: usize,
+    max_len: usize,
+    entries: &celc_mir::ordered_map::OrderedMap,
+) -> Option<map::JitMap> {
+    if k_slots == 1 && v_slots == 1 {
+        let mut hm = map::OrderedTable::new();
+        if !hm.reserve_slots(entries.len(), 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        let mut ks = Vec::with_capacity(1);
+        let mut vs = Vec::with_capacity(1);
+        for (k, v) in entries {
+            let k_slot = if let Some(s) = encode_pure_scalar(k_shape, k) {
+                s
+            } else {
+                ks.clear();
+                encode_map_key(ctx, k_shape, k, &mut ks)?;
+                ks[0]
+            };
+            let v_slot = if let Some(s) = encode_pure_scalar(v_shape, v) {
+                s
+            } else {
+                vs.clear();
+                encode_entry_value(ctx, v_shape, v, &mut vs)?;
+                vs[0]
+            };
+            hm.insert(k_slot, v_slot);
+        }
+        Some(map::JitMap::Scalar { max_len, entries: std::rc::Rc::new(hm) })
+    } else {
+        let mut hm = map::OrderedTable::new();
+        let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
+        if !hm.reserve_slots(entries.len(), owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        for (k, v) in entries {
+            let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
+            encode_map_key(ctx, k_shape, k, &mut ks)?;
+            encode_entry_value(ctx, v_shape, v, &mut vs)?;
+            hm.insert(ks, vs);
+        }
+        Some(map::JitMap::Multi {
+            key_slots: k_slots,
+            val_slots: v_slots,
+            max_len,
+            entries: std::rc::Rc::new(hm),
+        })
     }
 }
 
@@ -2332,24 +2403,27 @@ fn decode_entry_value(
         ValueShape::Map(_) => {
             let (k_shape, v_shape) = shape.map_parts().ok()?;
             let m = ctx.maps.get(*slots.first()? as usize)?;
-            let mut entries = Vec::new();
             match m {
+                map::JitMap::Host { entries, .. } => return Some((Value::Map(entries.clone()), 1)),
                 map::JitMap::Scalar { entries: hm, .. } => {
+                    let mut entries = Vec::with_capacity(hm.len());
                     for (k, v) in hm.iter() {
                         let kv = decode_map_key(ctx, k_shape, &[*k])?;
                         let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
                         entries.push((kv, vv));
                     }
+                    Some((Value::Map(entries.into()), 1))
                 }
                 map::JitMap::Multi { entries: hm, .. } => {
+                    let mut entries = Vec::with_capacity(hm.len());
                     for (k, v) in hm.iter() {
                         let kv = decode_map_key(ctx, k_shape, k)?;
                         let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
                         entries.push((kv, vv));
                     }
+                    Some((Value::Map(entries.into()), 1))
                 }
             }
-            Some((Value::Map(entries.into()), 1))
         }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0;

@@ -679,3 +679,19 @@ fn sharded_receivers_keep_each_peer_order_and_share_endpoint_shutdown(){
  server.shutdown();
  for shard in &shards{assert!(matches!(shard.try_receive(),Err(Error::Closed)));}
 }
+
+#[test]
+fn default_small_requests_scale_past_sixteen_in_flight_and_settle_bytes(){
+ let(a,b)=endpoints(64);let(ah,bh)=(a.handle(),b.handle());let target=binding(&ah,&bh.local().name);
+ let timeout=Duration::from_secs(2);
+ let mut pending=(0u8..32).map(|seq|ah.request(&target,Reference::fresh().unwrap(),1,vec![seq;64],timeout).unwrap()).collect::<Vec<_>>();
+ assert!(ah.shared.request_bytes.load(Ordering::Acquire)<BYTE_BUDGET);
+ for _ in 0..32{
+  let incoming=receive(&b);let body=incoming.payload.clone();
+  incoming.reply(body).map_err(|(error,_,_)|error).unwrap().wait(Duration::from_secs(1)).unwrap();
+ }
+ for(seq,mut item)in pending.drain(..).enumerate(){
+  assert!(matches!(completion(&mut item).into_result(),Ok(Answer::Reply(bytes)) if bytes==vec![seq as u8;64]));
+ }
+ assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
+}

@@ -156,6 +156,14 @@ pub(super) enum JitMap {
         max_len: usize,
         entries: Rc<OrderedTable<Vec<u64>, Vec<u64>>>,
     },
+    Host {
+        key_shape: celc_mir::sum_layout::ValueShape,
+        val_shape: celc_mir::sum_layout::ValueShape,
+        key_slots: usize,
+        val_slots: usize,
+        max_len: usize,
+        entries: celc_mir::ordered_map::OrderedMap,
+    },
 }
 
 impl JitMap {
@@ -163,12 +171,14 @@ impl JitMap {
         match self {
             Self::Scalar { entries, .. } => entries.len(),
             Self::Multi { entries, .. } => entries.len(),
+            Self::Host { entries, .. } => entries.len(),
         }
     }
     pub(super) fn is_unique(&self) -> bool {
         match self {
             Self::Scalar { entries, .. } => Rc::strong_count(entries) == 1,
             Self::Multi { entries, .. } => Rc::strong_count(entries) == 1,
+            Self::Host { .. } => false,
         }
     }
     pub(super) fn shallow_clone(&self) -> Self {
@@ -182,6 +192,14 @@ impl JitMap {
                 val_slots: *val_slots,
                 max_len: *max_len,
                 entries: Rc::clone(entries),
+            },
+            Self::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => Self::Host {
+                key_shape: key_shape.clone(),
+                val_shape: val_shape.clone(),
+                key_slots: *key_slots,
+                val_slots: *val_slots,
+                max_len: *max_len,
+                entries: entries.clone(),
             },
         }
     }
@@ -197,6 +215,7 @@ impl JitMap {
                 max_len: *max_len,
                 entries: Rc::new((**entries).clone()),
             },
+            Self::Host { .. } => unreachable!("Host maps must be materialized via materialize_host"),
         }
     }
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -207,8 +226,32 @@ impl JitMap {
                 let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
                 entries.reserved.saturating_mul(stride)
             }
+            Self::Host { key_slots, val_slots, entries, .. } => {
+                if *key_slots == 1 && *val_slots == 1 {
+                    entries.len().saturating_mul(OrderedTable::<u64, u64>::slot_bytes(0).unwrap())
+                } else {
+                    let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
+                    let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
+                    entries.len().saturating_mul(stride)
+                }
+            }
         }
     }
+}
+
+fn materialize_host(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
+    let (key_shape, val_shape, key_slots, val_slots, max_len, entries) = match ctx.maps.get(idx)? {
+        JitMap::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => (
+            key_shape.clone(),
+            val_shape.clone(),
+            *key_slots,
+            *val_slots,
+            *max_len,
+            entries.clone(),
+        ),
+        _ => return None,
+    };
+    super::materialize_host_map(ctx, &key_shape, &val_shape, key_slots, val_slots, max_len, &entries)
 }
 
 /// Load one insertion-ordered entry for MIR Map ordinal traversal. The key
@@ -216,20 +259,42 @@ impl JitMap {
 pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u64, text_key: u8) {
     let ctx = unsafe { &mut *ctx };
     let mut load = || -> Option<()> {
-        let map = ctx.maps.get_mut(usize::try_from(handle).ok()?)?;
+        let handle_idx = usize::try_from(handle).ok()?;
         let index = usize::try_from(index).ok()?;
-        let cost = match map {
-            JitMap::Scalar { entries, .. } => {
-                let (&(key, value), cost) = entries.at(index)?;
-                ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
-                cost
+        let host_pair = match ctx.maps.get(handle_idx)? {
+            JitMap::Host { key_shape, val_shape, entries, .. } => {
+                let (k, v) = entries.at(index)?;
+                if let (Some(ks), Some(vs)) = (super::encode_pure_scalar(key_shape, k), super::encode_pure_scalar(val_shape, v)) {
+                    ctx.vec_tmp[..2].copy_from_slice(&[ks, vs]);
+                    None
+                } else {
+                    Some((key_shape.clone(), val_shape.clone(), k.clone(), v.clone()))
+                }
             }
-            JitMap::Multi { entries, .. } => {
-                let ((key, value), cost) = entries.at(index)?;
-                let [key] = key.as_slice() else { return None };
-                ctx.vec_tmp[0] = *key;
-                ctx.vec_tmp.get_mut(1..=value.len())?.copy_from_slice(value);
-                cost
+            _ => None,
+        };
+        let cost = if let Some((k_shape, v_shape, k_val, v_val)) = host_pair {
+            let ks = super::encode_pure_scalar(&k_shape, &k_val)?;
+            let mut vs = Vec::with_capacity(4);
+            super::encode_entry_value(ctx, &v_shape, &v_val, &mut vs)?;
+            ctx.vec_tmp[0] = ks;
+            ctx.vec_tmp.get_mut(1..=vs.len())?.copy_from_slice(&vs);
+            1usize
+        } else {
+            match ctx.maps.get(handle_idx)? {
+                JitMap::Host { .. } => 1usize,
+                JitMap::Scalar { entries, .. } => {
+                    let (&(key, value), cost) = entries.at(index)?;
+                    ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
+                    cost
+                }
+                JitMap::Multi { entries, .. } => {
+                    let ((key, value), cost) = entries.at(index)?;
+                    let [key] = key.as_slice() else { return None };
+                    ctx.vec_tmp[0] = *key;
+                    ctx.vec_tmp.get_mut(1..=value.len())?.copy_from_slice(value);
+                    cost
+                }
             }
         };
         ctx.slice_fuel = ctx.slice_fuel.saturating_sub(cost as i64);
@@ -339,6 +404,9 @@ pub(super) extern "C" fn jit_map_new(
 
 pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
     let Some(map) = ctx.maps.get(idx) else { ctx.fault = FAULT_INVALID_VALUE; return None; };
+    if matches!(map, JitMap::Host { .. }) {
+        return materialize_host(ctx, idx);
+    }
     let bytes = map.estimated_bytes();
     if !check_mem(ctx, bytes) { return None; }
     Some(ctx.maps[idx].clone_map())
@@ -407,7 +475,7 @@ pub(super) extern "C" fn jit_map_put1(
             }
             entries.insert(key, val);
         }
-        JitMap::Multi { .. } => {
+        JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -417,22 +485,51 @@ pub(super) extern "C" fn jit_map_put1(
 
 pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    match ctx.maps.get(handle as usize) {
+    let host_fallback = match ctx.maps.get(handle as usize) {
         Some(JitMap::Scalar { entries, .. }) => match entries.get(&key) {
             Some(&v) => {
                 ctx.wide_tmp[0] = v;
-                1
+                return 1;
             }
             None => {
                 ctx.wide_tmp[0] = 0;
-                0
+                return 0;
             }
         },
+        Some(JitMap::Host { key_shape, val_shape, val_slots: 1, entries, .. }) => {
+            let Some(host_key) = super::decode_scalar_key(key_shape, key) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            match entries.get(&host_key) {
+                Some(v) => {
+                    if let Some(slot) = super::encode_pure_scalar(val_shape, v) {
+                        ctx.wide_tmp[0] = slot;
+                        return 1;
+                    }
+                    Some((val_shape.clone(), v.clone()))
+                }
+                None => {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+            }
+        }
         _ => {
             ctx.fault = FAULT_INVALID_VALUE;
-            0
+            return 0;
         }
+    };
+    if let Some((val_shape, val)) = host_fallback {
+        let mut out = Vec::with_capacity(1);
+        if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+            if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+            return 0;
+        }
+        ctx.wide_tmp[0] = out[0];
+        return 1;
     }
+    0
 }
 
 pub(super) extern "C" fn jit_map_remove1(
@@ -445,7 +542,7 @@ pub(super) extern "C" fn jit_map_remove1(
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let removed = match &mut ctx.maps[target_idx] {
         JitMap::Scalar { entries, .. } => Rc::get_mut(entries).expect("unique Rc").remove(&key),
-        JitMap::Multi { .. } => {
+        JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -487,7 +584,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
             }
             entries.insert(key.to_vec(), value.to_vec());
         }
-        JitMap::Scalar { .. } => {
+        JitMap::Scalar { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -498,22 +595,41 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
 /// Multi-slot get: key in `ctx.map_key_tmp[..key_slots]`; value written to `ctx.vec_tmp[..val_slots]`.
 pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    let found = match ctx.maps.get(handle as usize) {
+    let host_found = match ctx.maps.get(handle as usize) {
         Some(JitMap::Multi { key_slots, entries, .. }) => {
-            entries.get(&ctx.map_key_tmp[..*key_slots])
+            return match entries.get(&ctx.map_key_tmp[..*key_slots]) {
+                Some(v) => {
+                    ctx.vec_tmp[..v.len()].copy_from_slice(v);
+                    1
+                }
+                None => 0,
+            };
+        }
+        Some(JitMap::Host { key_shape, val_shape, key_slots: 1, entries, .. }) => {
+            let Some(host_key) = super::decode_scalar_key(key_shape, ctx.map_key_tmp[0]) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            match entries.get(&host_key) {
+                Some(v) => Some((val_shape.clone(), v.clone())),
+                None => return 0,
+            }
         }
         _ => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
     };
-    match found {
-        Some(v) => {
-            ctx.vec_tmp[..v.len()].copy_from_slice(v);
-            1
+    if let Some((val_shape, val)) = host_found {
+        let mut out = Vec::with_capacity(4);
+        if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+            if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+            return 0;
         }
-        None => 0,
+        ctx.vec_tmp[..out.len()].copy_from_slice(&out);
+        return 1;
     }
+    0
 }
 
 /// Multi-slot remove: key in `ctx.map_key_tmp[..key_slots]`; tag in `ctx.wide_tmp[0]`, value in `ctx.vec_tmp`.
@@ -525,7 +641,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
         JitMap::Multi { key_slots, entries, .. } => {
             Rc::get_mut(entries).expect("unique Rc").remove(&key_tmp[..*key_slots])
         }
-        JitMap::Scalar { .. } => {
+        JitMap::Scalar { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -543,8 +659,28 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
 }
 
 pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
-    let ctx = unsafe { &*ctx };
-    match (ctx.maps.get(left as usize), ctx.maps.get(right as usize)) {
+    let ctx = unsafe { &mut *ctx };
+    let (li, ri) = (left as usize, right as usize);
+    if matches!(ctx.maps.get(li), Some(JitMap::Host { .. }))
+        && matches!(ctx.maps.get(ri), Some(JitMap::Host { .. }))
+    {
+        return match (ctx.maps.get(li), ctx.maps.get(ri)) {
+            (Some(JitMap::Host { entries: a, .. }), Some(JitMap::Host { entries: b, .. })) => u8::from(a == b),
+            _ => 0,
+        };
+    }
+    if let (Some(a), Some(b)) = (ctx.maps.get(li), ctx.maps.get(ri)) {
+        if a.len() != b.len() { return 0; }
+    }
+    if matches!(ctx.maps.get(li), Some(JitMap::Host { .. })) {
+        let Some(m) = materialize_host(ctx, li) else { return 0; };
+        ctx.maps[li] = m;
+    }
+    if matches!(ctx.maps.get(ri), Some(JitMap::Host { .. })) {
+        let Some(m) = materialize_host(ctx, ri) else { return 0; };
+        ctx.maps[ri] = m;
+    }
+    match (ctx.maps.get(li), ctx.maps.get(ri)) {
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
             u8::from(a == b)
         }

@@ -248,6 +248,10 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
                     entry(std::slice::from_ref(k), std::slice::from_ref(v))?;
                 },
                 JitMap::Multi { entries, .. } => for (k, v) in entries.iter() { entry(k, v)?; },
+                JitMap::Host { entries, .. } => {
+                    let (size, work) = crate::eval::entry_copy_cost(&Value::Map(entries.clone()), shape).ok()?;
+                    add(size, work / 4);
+                }
             }
         }
         ValueShape::Option(inner) => match slot {

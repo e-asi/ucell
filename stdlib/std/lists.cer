@@ -4,20 +4,13 @@ export_all.
 
 /// 反转序列，对应 Erlang `lists:reverse/1`。
 reverse<T>(xs: Vec<T>): Vec<T> ->
-    out = clone(xs),
-    vec_reverse(out),
-    out.
+    vec_reverse(xs),
+    xs.
 
 /// 拼接两个序列，对应 Erlang `lists:append/2`。
 append<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
-    out = clone(a),
-    n = len(b),
-    i: u64 = 0,
-    while i < n {
-        vec:push(out, clone(b[i]));
-        i += 1;
-    },
-    out.
+    vec_extend(a, b),
+    a.
 
 /// 展平一层嵌套序列，对应 Erlang `lists:concat/1` / `lists:append/1`。
 concat<T>(xss: Vec<Vec<T>>): Vec<T> ->
@@ -83,15 +76,9 @@ last<T>(xs: Vec<T>): Option<T> ->
 
 /// 去掉最后一个元素，对应 Erlang `lists:droplast/1`。
 droplast<T>(xs: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
-    n = len(xs),
-    if n <= 1 -> return out; end,
-    i: u64 = 0,
-    while i + 1 < n {
-        vec:push(out, clone(xs[i]));
-        i += 1;
-    },
-    out.
+    if len(xs) == 0 -> return xs; end,
+    _ = vec:pop(xs),
+    xs.
 
 /// 重复生成 `n` 个相同元素，对应 Erlang `lists:duplicate/2`。
 duplicate<T>(n: u64, elem: T): Vec<T> ->

@@ -41,6 +41,7 @@ impl WriteCompletion {
 /// that lock, so later jobs cannot overtake it. Completions run after unlock.
 #[expect(clippy::result_large_err)] // Return the original write allocation for queue fallback.
 pub(super) fn try_direct(shared:&Arc<Shared>,name:&NodeName,state:&mut PeerState,mut job:Write)->Result<Option<crate::transport::reactor::Immediate>,Write>{
+ if !state.initial_credit_sent{return Err(job);}
  let response=job.reference.is_none();let bytes=job.message.payload.len() as u64;
  let credit=if response{&mut state.responses}else{&mut state.credit};
  if !matches!(credit.take_tx(1,bytes),Ok(true)){return Err(job);}
@@ -88,7 +89,7 @@ pub(super) fn data_progress(written:usize,partial:bool,control_count:usize)->(us
 fn control_ref()->Result<Reference,Error>{Reference::fresh().map_err(|_|Error::Limit)}
 pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>){
  let peer=&shared.peers[&name];let mut jobs:[VecDeque<Write>;2]=[VecDeque::new(),VecDeque::new()];let mut pending_control=None;let mut reply_burst=0usize;
- let mut receipt=crate::transport::receipt::Receipt::new();
+ let mut receipt=crate::transport::receipt::Receipt::new();let mut initial_credit_session=0u64;
  while !shared.closed.load(Ordering::Acquire){
   // An inbound-only peer has no local Pending entries to expire.
   if peer.active.load(Ordering::Acquire)!=0{expire(&shared,&name);}
@@ -176,7 +177,13 @@ pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Wri
     let payload=std::mem::take(&mut job.message.payload);Message{payload,..job.message.clone()}
    })).collect::<Vec<_>>();
    let result=lease.send_batch_reusing(messages,&mut receipt);
-   complete_batch(&shared,&name,&lease,batch,control_count,reserved,result);continue;
+   let ok=result.is_ok();
+   complete_batch(&shared,&name,&lease,batch,control_count,reserved,result);
+   if control_count!=0&&ok&&initial_credit_session!=session{
+    let mut state=lock(&peer.state);
+    if state.lease.connection_id()==session{state.initial_credit_sent=true;initial_credit_session=session;}
+   }
+   continue;
   }
   let next=if peer.active.load(Ordering::Acquire)==0{None}else{
    lock(&shared.waiting).values().filter(|entry|entry.peer==name).map(|entry|entry.at).min()
@@ -270,7 +277,12 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    },
    Kind::Reply=>Answer::Reply(packet.body),Kind::Error=>Answer::Rejected(String::from_utf8(packet.body).map_err(|_|Error::Protocol)?),_=>return Err(Error::Protocol),
   };
-  let expected=entry.remove();drop(waiting);measured.record(crate::perf::Stage::ReplyMatch);
+  let mut expected=entry.remove();drop(waiting);measured.record(crate::perf::Stage::ReplyMatch);
+  let actual_bytes=match &answer{Answer::Reply(body)=>body.len(),Answer::Rejected(msg)=>msg.len(),_=>0};
+  if expected.bytes.settle(actual_bytes).is_err(){
+   drop(answer);drop(credit);
+   finish(expected,Err(Error::Full),None);return Ok(());
+  }
   finish(expected,Ok(answer),Some(credit));return Ok(());
  }
  // Replies have one completion owner. Only incoming work that may share

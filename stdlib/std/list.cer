@@ -22,7 +22,7 @@ uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
     case list of
         List::Empty -> Ok(None);
         List::Cons(link) ->
-            tail: List<T> = heap_unbox(clone(link.tail))?,
+            tail: List<T> = heap_unbox(link.tail)?,
             Ok(Some({link.head, tail}))
     end.
 

@@ -29,6 +29,7 @@ pub use crate::transport::reactor::Stats as ReactorStats;
 use wire::{Packet,Kind};
 pub const MAX_BODY:usize=wire::MAX_BODY;
 const BYTE_BUDGET:usize=8*1024*1024;
+const DEFAULT_CALL_RESERVE:usize=4*1024;
 const CAPACITY:usize=128;
 // Reserve a bounded ingress slot for each advertised request frame.
 // The independent 8MiB payload budget is unchanged.
@@ -40,7 +41,20 @@ impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
 fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=128&&!name.chars().any(char::is_control)}
 struct Bytes{used:Arc<AtomicUsize>,size:usize}
-impl Bytes{fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}}
+impl Bytes{
+ fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}
+ fn settle(&mut self,actual:usize)->Result<(),Error>{
+  if actual>self.size{
+   let delta=actual-self.size;
+   self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(delta).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;
+   self.size=actual;
+  }else if actual<self.size{
+   self.used.fetch_sub(self.size-actual,Ordering::AcqRel);
+   self.size=actual;
+  }
+  Ok(())
+ }
+}
 impl Drop for Bytes{fn drop(&mut self){self.used.fetch_sub(self.size,Ordering::AcqRel);}}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 pub struct Binding{pub peer:NodeName,pub connection_id:u64,pub address:RemoteActor,pub actor_type:u128,pub version:u32,pub directory:[u8;32]}
@@ -59,7 +73,7 @@ struct Waiting{peer:NodeName,session:u64,packet:Packet,at:Instant,alive:Arc<comp
 struct QueueSlot{used:Arc<AtomicUsize>}
 impl Drop for QueueSlot{fn drop(&mut self){self.used.fetch_sub(1,Ordering::AcqRel);}}
 struct Write{session:u64,reference:Option<Reference>,message:Message,alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>,_bytes:Bytes,_slot:Option<QueueSlot>,_order:QueueSlot,_credit:Option<ReceiveCredit>,queued_at:crate::perf::Marker}
-struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>,writer_parked:bool}
+struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>,writer_parked:bool,initial_credit_sent:bool}
 struct Peer{state:Mutex<PeerState>,changed:Condvar,sender:SyncSender<Write>,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize,ingress:usize}
 struct Export{binding:Binding,handlers:BTreeSet<u32>,owner:Option<u64>,wake:Option<CompletionWaker>}
 pub struct ExportSpec{pub name:String,pub actor_type:u128,pub version:u32,pub directory:[u8;32],pub handlers:BTreeSet<u32>}
@@ -244,7 +258,7 @@ impl Endpoint{
    let reactor=index%owners;lease.adopt_reactor(&reactor_handles[reactor]).map_err(|_|Error::Protocol)?;
    journal.push(up_event(&lease));let (sender,writer)=mpsc::sync_channel(CAPACITY+64);let (controls,control_reader)=mpsc::sync_channel(8);
    let ingress=if sharded{reactor}else{0};
-   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None,writer_parked:false}),changed:Condvar::new(),sender,controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor,ingress});
+   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None,writer_parked:false,initial_credit_sent:false}),changed:Condvar::new(),sender,controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor,ingress});
    workers.push((name,writer,control_reader));
   }
   let eligible=peers.len()==1;
@@ -359,7 +373,7 @@ impl Handle{
   if state.health.down.is_none()||!state.down_published||lease.connection_id()==state.lease.connection_id(){return Err(Error::Full);}
   lease.adopt_reactor(&self.shared.reactors[peer.reactor]).map_err(|_|Error::Protocol)?;
   let event=up_event(&lease);state.lease=Arc::new(lease);state.health=health::Health::new(self.shared.liveness.interval);state.credit=credit::Credit::new(&self.shared.credit);state.responses=credit::Credit::new(&self.shared.credit);state.down_published=false;
-  state.reconnects=state.reconnects.saturating_add(1);state.retry_at=None;state.retry_error=None;state.batch_until=None;
+  state.reconnects=state.reconnects.saturating_add(1);state.retry_at=None;state.retry_error=None;state.batch_until=None;state.initial_credit_sent=false;
   lock(&self.shared.events).push(event);peer.changed.notify_all();Ok(())
  }
  pub fn note_retry(&self,name:&NodeName,at:Option<Instant>,error:Option<&'static str>,attempted:bool){
@@ -409,7 +423,10 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
   let began=crate::perf::Marker::new();
   if self.is_closed(){return Err(Error::Closed);}wire::valid(&packet)?;
   if reply_limit>MAX_BODY{return Err(Error::Limit);}
-  let reserved=if matches!(packet.kind,Kind::Call|Kind::CallContinuation){reply_limit.max(wire::MAX_REJECTION)}else if packet.kind==Kind::GroupQuery{64*1024}else{512};
+  let reserved=if matches!(packet.kind,Kind::Call|Kind::CallContinuation){
+   let target=if reply_limit==MAX_BODY{packet.body.len().max(DEFAULT_CALL_RESERVE).min(MAX_BODY)}else{reply_limit};
+   target.max(wire::MAX_REJECTION)
+  }else if packet.kind==Kind::GroupQuery{64*1024}else{512};
   let bytes=Bytes::reserve(&self.shared.request_bytes,reserved)?;
   let reference=packet.reference;let at=Instant::now()+timeout;let(sender,receiver)=completion::channel();let alive=receiver.cell();let wake=self.callback();
   let missing_peer = if matches!(packet.kind, Kind::Call | Kind::CallContinuation | Kind::Stop) {
