@@ -154,6 +154,9 @@ impl Catalog{
  pub(crate) fn source_schema(&self,name:&str)->Option<&ActorSourceSchema>{self.sources.get(name)}
  pub(crate) fn actor_image(&self,name:&str)->Arc<CodeImage>{self.sources.get(name).map_or_else(||self.image(),|schema|Arc::clone(&schema.image))}
  pub fn compile(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
+  Self::compile_profile(source,image,false,Plan::compile_managed)
+ }
+ pub fn compile_unmanaged(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
   Self::compile_profile(source,image,false,Plan::compile)
  }
  pub fn compile_managed(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{

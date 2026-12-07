@@ -550,7 +550,11 @@ impl Machine{
    overflow=args.iter().map(|reg|self.read_ref(*reg)).collect::<Result<Vec<_>,_>>()?;
    &overflow
   };
-  for(value,shape)in values.iter().zip(&signature.parameters){shape.validate_value(value).map_err(|error|invalid(error.0))?;}
+  for((value,&reg),shape)in values.iter().zip(args).zip(&signature.parameters){
+   if self.function.kinds.get(reg.0)!=Some(shape){
+    shape.validate_verified_value(value).map_err(|error|invalid(error.0))?;
+   }
+  }
   let value=execute(values).map_err(Fault::InvalidValue)?;
   self.write(destination,value)?;self.cursor.next_op+=1;Ok(())
  }

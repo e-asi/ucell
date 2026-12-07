@@ -46,7 +46,7 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib direct_cancel_retires_parked_turn_and_queued_call_without_target_lock -- --test-threads=1 |& tee target/actor-perf-smoke/direct-cancel.log
           cargo test --locked -p cel-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
           cargo test --locked -p cel-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
-          cargo test --locked -p cel-nested-vm --lib shared_credit_ -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
+          cargo test --locked -p cel-nested-vm --lib value_builtin_waits_for_slice_credit_and_charges_its_input_once -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
           cargo test --locked -p cel-nested-vm --lib cooperative_word_loop_observes_shared_cancellation_while_running -- --test-threads=1 |& tee target/actor-perf-smoke/shared-cancel.log
           cargo test --locked -p cel-nested-vm --lib aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-differential.log
           cargo test --locked -p cel-nested-vm --lib scalar_kernel_differential_fuzz_matches_generic_jit -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-fuzz.log

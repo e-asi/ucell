@@ -78,7 +78,7 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
  let needs_local=plan.handler_program(handler).unwrap().functions().values().flat_map(|function|function.segments()).any(|segment|
   matches!(&segment.exit,SegmentExit::Await{callee,..} if builtins::is_local_actor(callee)));
  use cel_nested_vm::local_actor::Catalog;
- let compile_catalog=if managed{Catalog::compile_managed}else{Catalog::compile};
+ let compile_catalog=if managed{Catalog::compile_managed}else{Catalog::compile_unmanaged};
  let catalog=if needs_local||runtime.node.is_some()||runtime.service.is_some()||build{Some(Arc::new(compile_catalog(&local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{fault:?}"))))?))}else{None};
  let catalog=if runtime.service.is_some(){Some(Arc::new(catalog.ok_or_else(||error("profile","E_SERVICE_CONFIG","service mode needs a local Actor catalog"))?.with_entry(actor_name.clone(),Arc::clone(&plan))))}else{catalog};

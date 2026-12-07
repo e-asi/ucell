@@ -21,9 +21,9 @@ cons<T>(head: T, tail: List<T>): Result<List<T>, String> ->
 uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
     case list of
         List::Empty -> Ok(None);
-        List::Cons(link) ->
-            tail: List<T> = heap_unbox(link.tail)?,
-            Ok(Some({link.head, tail}))
+        List::Cons(Link { head, tail }) ->
+            unboxed: List<T> = heap_unbox(tail)?,
+            Ok(Some({head, unboxed}))
     end.
 
 // Private linker target for the compiler-generated tail binding.
