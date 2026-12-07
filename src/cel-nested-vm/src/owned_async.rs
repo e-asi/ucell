@@ -995,9 +995,9 @@ impl Frame{
        HelperKind::Pure=>meta.acyclic || quantum>=1024,
        HelperKind::ClockOnly=>(meta.acyclic || quantum>=1024) && send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some() && self.options.shared.is_none(),
-       HelperKind::TablePoint=>(meta.acyclic || quantum>=1024) && send_host.is_some() && (meta.acyclic || poll_budget>=4096),
+       HelperKind::TablePoint=>meta.acyclic && send_host.is_some(),
        HelperKind::Ineligible=>false,
-      } && (!meta.has_print || meta.acyclic || poll_budget>=4096);
+      } && (!meta.has_print || meta.acyclic);
       if kind_ok {
        if let Err(err)=self.check_control(){return self.fail(err);}
        let machine=self.machine.as_ref().unwrap();
@@ -1020,7 +1020,7 @@ impl Frame{
          }
          if params_ok {
           let non_replayable=meta.has_print || matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded);
-          let quantum_limit=(!non_replayable && poll_budget<4096).then_some(u64::from(quantum));
+          let quantum_limit=(!non_replayable).then_some(u64::from(quantum));
           let jit_opts=crate::eval::Options{
            max_depth:avail_depth,
            max_memory_bytes:avail_mem,
@@ -1887,7 +1887,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     let kind=meta.kind;
     let non_replayable=meta.has_print || kind==HelperKind::TablePoint;
     let host_ok = (kind == HelperKind::Pure || self.send_host.is_some())
-     && (!meta.has_print || meta.acyclic || self.poll_budget>=4096);
+     && (!non_replayable || meta.acyclic);
     if host_ok && self.frame.check_control().is_ok() {
      let machine=self.frame.machine.as_ref().expect("active async segment");
      let base_depth=self.frame.parents.len()+machine.call_depth();
@@ -1908,7 +1908,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         }
        }
        if args_ok {
-        let quantum_limit=(!non_replayable && self.poll_budget<4096).then_some(u64::from(budget));
+        let quantum_limit=(!non_replayable).then_some(u64::from(budget));
         let jit_opts=crate::eval::Options{
          max_depth:avail_depth,
          max_memory_bytes:avail_mem,

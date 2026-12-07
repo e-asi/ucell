@@ -11,6 +11,48 @@ pub(super) fn scan_macro_module_refs(source: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        // Skip line comments (`// ...` and `% ...`)
+        if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/')) || bytes[i] == b'%' {
+            i += if bytes[i] == b'/' { 2 } else { 1 };
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments (`/* ... */`, supporting nesting)
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip string and char/atom literals (`"..."` and `'...'`)
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == b'?' {
             let start = i + 1;
             let mut j = start;

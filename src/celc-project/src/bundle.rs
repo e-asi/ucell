@@ -365,25 +365,47 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
         }
         sources.insert(name.clone(), source);
     }
+    // If any macro provider module changed, invalidate consumers whose .ccm hit cache.
+    if !needs_write.is_empty() {
+        let mut dirty: std::collections::HashSet<String> =
+            needs_write.iter().map(|(n, ..)| (*n).clone()).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (name, path) in &discovered {
+                if dirty.contains(name) {
+                    continue;
+                }
+                let refs = super::discovery::scan_macro_module_refs(&sources[name]);
+                if refs.iter().any(|r| r != name && dirty.contains(r)) {
+                    let ucm_path = out_dir.join(format!("{name}.ccm"));
+                    let compile = options.metadata(&cfg.root, path, &sources[name]);
+                    dirty.insert(name.clone());
+                    cached = cached.saturating_sub(1);
+                    compiled += 1;
+                    needs_write.push((name, ucm_path, path, compile));
+                    changed = true;
+                }
+            }
+        }
+    }
 
     if require_entry && !sources.contains_key(&cfg.entry) {
         return Err(format!("missing package entry module {}", cfg.entry));
     }
-    let mut checked_modules = std::collections::BTreeSet::new();
     if sources.contains_key(&cfg.entry) {
-        let (program, loaded) = super::load_memory_image(&sources, &cfg.entry, false).map_err(|e| e.0)?;
+        let (program, _) = super::load_memory_image(&sources, &cfg.entry, false).map_err(|e| e.0)?;
         check(program)?;
-        checked_modules.extend(loaded);
     }
-    if !require_entry {
-        for name in sources.keys() {
-            if checked_modules.contains(name) {
-                continue;
-            }
-            let (program, loaded) = super::load_memory_library(&sources, name).map_err(|e| e.0)?;
-            check(program)?;
-            checked_modules.extend(loaded);
+    // Every published/compiled module must be checked as a library root so
+    // unused public functions pruned during entry linking and macro changes
+    // in external providers are never missed by compile, pack, or escriptize.
+    for name in sources.keys() {
+        if name == &cfg.entry {
+            continue;
         }
+        let (program, _) = super::load_memory_library(&sources, name).map_err(|e| e.0)?;
+        check(program)?;
     }
 
     let mut loader = super::Loader::from_sources(&sources);
@@ -435,11 +457,10 @@ pub fn pack_project(
 /// before updating the module cache or publishing the package or launcher.
 pub fn pack_project_checked(
     cfg: &ProjectConfig, executable: bool, explicit_out: Option<&Path>,
-    check: impl FnOnce(Program) -> Result<(), String>,
+    check: impl FnMut(Program) -> Result<(), String>,
 ) -> Result<PackReport, String> {
     // Package the same bytes that passed linking and backend validation.
-    let mut check = Some(check);
-    let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), move |p| check.take().unwrap()(p))?;
+    let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), check)?;
     if modules.len()>MAX_UCP_MODULES{return Err("too many modules for .ucp".into());}
     if modules.insert(super::OBSERVER_ASSET_NAME.into(),super::OBSERVER_ASSET_SOURCE.into()).is_some(){
         return Err("std.observer_assets is reserved for the packaged Observer frontend".into());
@@ -487,6 +508,13 @@ pub fn pack_project_checked(
         final_bytes.extend_from_slice(b"#!/usr/bin/env cel\n");
     }
     final_bytes.extend_from_slice(&payload);
+    if final_bytes.len() as u64 > MAX_UCP_BYTES {
+        return Err(format!(
+            "package size {} bytes exceeds maximum readable package size ({} bytes)",
+            final_bytes.len(),
+            MAX_UCP_BYTES
+        ));
+    }
 
     atomic_write_file(&output, if executable { "cps" } else { "cpl" }, &final_bytes)?;
 

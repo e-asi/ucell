@@ -3039,3 +3039,47 @@ fn cross_backend_actor_parity_return_error_output_and_yield() {
     assert_eq!(final_out, b"ok");
     assert_eq!(s_out, final_out);
 }
+
+#[test]
+fn default_4096_poll_budget_yields_on_long_loop_instead_of_running_to_completion() {
+    let ast = celc_parser::parse(
+        r#"async fn sum100k() -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < 100000 {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }"#,
+    )
+    .unwrap();
+    let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "sum100k").unwrap())).unwrap();
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let mut frame = Frame::with_executable(image, exe, &[], Options::default()).unwrap();
+    let first = frame.poll(4096);
+    assert!(
+        matches!(first, Poll::Yielded),
+        "poll(4096) must yield on 100k loop instead of running to completion, got {first:?}"
+    );
+    assert!(
+        frame.statistics().fuel_used <= 4160,
+        "first poll(4096) exceeded quantum: {}",
+        frame.statistics().fuel_used
+    );
+    let mut polls = 1usize;
+    loop {
+        match frame.poll(4096) {
+            Poll::Yielded => {
+                polls += 1;
+                assert!(polls < 500, "too many polls");
+            }
+            Poll::Complete(Some(Value::U64(v))) => {
+                assert_eq!(v, 4_999_950_000);
+                break;
+            }
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+    }
+    assert!(polls > 10, "expected multi-poll cooperative execution, got {polls} polls");
+}

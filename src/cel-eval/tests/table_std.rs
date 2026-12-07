@@ -6,7 +6,6 @@ fn run(source: &str) {
         source,
         Mode::Program,
         Options {
-            fuel: 10_000_000,
             ..Options::default()
         },
     )

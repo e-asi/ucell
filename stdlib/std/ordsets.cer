@@ -61,13 +61,72 @@ del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
     s.
 
 /// 从无序列表构造有序集合，对应 Erlang `ordsets:from_list/1`。
+/// 已升序输入走 O(N) 线性去重；乱序/降序输入走 O(N log N) 自底向上归并排序后一次去重。
 from_list<T>(xs: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(xs),
-    i: u64 = 0,
+    if n == 0 -> return vec:new(); end,
+    sorted_already = true,
+    i: u64 = 1,
     while i < n {
-        out = add_element(clone(xs[i]), out);
+        if xs[i] < xs[i - 1] ->
+            sorted_already = false,
+            break;
+        end
         i += 1;
+    },
+    if sorted_already ->
+        out: Vec<T> = vec:new(),
+        j: u64 = 0,
+        while j < n {
+            if j == 0 orelse xs[j] != xs[j - 1] ->
+                vec:push(out, clone(xs[j]))
+            end
+            j += 1;
+        },
+        return out;
+    end,
+    work = clone(xs),
+    if n > 16 ->
+        width: u64 = 1,
+        while width < n {
+            merged: Vec<T> = vec:new();
+            lo: u64 = 0;
+            while lo < n {
+                mid = if width < n - lo -> lo + width; _ -> n end;
+                hi = if width < n - mid -> mid + width; _ -> n end;
+                left = lo;
+                right = mid;
+                while left < mid orelse right < hi {
+                    if right < hi andalso (left == mid orelse work[left] > work[right]) ->
+                        vec:push(merged, clone(work[right])), right += 1;
+                        _ -> vec:push(merged, clone(work[left])), left += 1
+                    end
+                }
+                lo = hi;
+            }
+            work = merged;
+            width = if width < n - width -> width + width; _ -> n end;
+        };
+       _ ->
+        k: u64 = 1,
+        while k < n {
+            key = clone(work[k]);
+            pos: u64 = k;
+            while pos > 0 andalso work[pos - 1] > key {
+                work[pos] = clone(work[pos - 1]);
+                pos -= 1;
+            }
+            work[pos] = key;
+            k += 1;
+        }
+    end,
+    out: Vec<T> = vec:new(),
+    m: u64 = 0,
+    while m < n {
+        if m == 0 orelse work[m] != work[m - 1] ->
+            vec:push(out, clone(work[m]))
+        end
+        m += 1;
     },
     out.
 

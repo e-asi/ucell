@@ -8,7 +8,7 @@ fn extended_term_scalars_roundtrip_in_mir_and_actual_cranelift() {
     let ast = celc_async_mir::callables::prepare_synchronous(&ast).unwrap();
     let program = Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap();
     for engine in [Engine::Mir, Engine::CraneliftJit] {
-        let output = program.run_with_engine("main", &[], Options { fuel: 20_000_000, ..Default::default() }, engine);
+        let output = program.run_with_engine("main", &[], Options::default(), engine);
         assert_eq!(output.error, None, "{engine:?}");
         assert_eq!(output.reply, Some(Value::I64(0)), "{engine:?}");
         if engine == Engine::CraneliftJit {

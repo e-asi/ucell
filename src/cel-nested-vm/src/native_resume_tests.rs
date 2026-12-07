@@ -30,7 +30,7 @@ fn native_checkpoint_resume_late_actor_runs_while_another_actor_never_finishes()
  let registry=Registry::prepare(programs,&Config::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/native-resume-20261115/actor-test")),false).unwrap();
  let busy=Arc::new(busy.with_native(&registry).unwrap());let probe=Arc::new(probe.with_native(&registry).unwrap());
  let image=Arc::new(cel_code_lifetime::CodeImage::new(1,[4;32],1,()));let mut vm=cel_runtime::Vm::new(1,32).unwrap();
- let service=Service::attach(&vm,ServiceConfig{frame:Options{fuel:100_000_000,..Default::default()},..Default::default()}).unwrap();
+ let service=Service::attach(&vm,ServiceConfig{frame:Options::default(),..Default::default()}).unwrap();
  let hot=service.spawn(busy,Arc::clone(&image),4).unwrap();let cold=service.spawn(probe,image,4).unwrap();let work=hot.try_call(1,vec![]).unwrap();
  let until=Instant::now()+Duration::from_secs(2);while registry.module.as_ref().unwrap().yields.load(Ordering::Acquire)==0{assert!(Instant::now()<until);std::thread::yield_now();}
  let short=cold.try_call(1,vec![]).unwrap();let wire=short.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
