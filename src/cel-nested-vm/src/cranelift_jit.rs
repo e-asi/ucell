@@ -185,6 +185,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cached_atomic_id: u64,
     pub(in crate::cranelift_jit) cached_atomic_closed_ptr: *const u8,
     pub(in crate::cranelift_jit) cached_atomic_val_ptr: *const u64,
+    pub(in crate::cranelift_jit) last_atomic_miss_id: u64,
     pub(in crate::cranelift_jit) call_rem_depth: u64,
     pub(in crate::cranelift_jit) used_resumable_bridge: bool,
     pub(in crate::cranelift_jit) cancel: Option<&'a Arc<AtomicBool>>,
@@ -2051,6 +2052,7 @@ impl CompiledProgram {
             cached_atomic_id: 0,
             cached_atomic_closed_ptr: std::ptr::null(),
             cached_atomic_val_ptr: std::ptr::null(),
+            last_atomic_miss_id: 0,
             call_rem_depth: options.max_depth as u64,
             used_resumable_bridge: false,
             cancel: options.cancel.as_ref(),
@@ -2224,7 +2226,7 @@ fn encode_entry_value(
     match (shape, value) {
         (ValueShape::Binary, Value::Bytes(bytes)) => {
             if !map::check_mem(ctx, bytes.len()) { return None; }
-            out.push(binary::push_buffer(ctx, bytes.to_vec())?);
+            out.push(binary::push_view(ctx, binary::CowBinary::from_slice(bytes))?);
             Some(())
         }
         (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
