@@ -866,7 +866,10 @@ fn lower_single_op(
             Ok(Some((*dest, vec![handle])))
         }
         Op::BinaryPush { dest, source, value } => {
-            let is_signed = i64::from(matches!(func.kinds[value.0], ValueShape::I64));
+            let is_signed = i64::from(
+                matches!(func.kinds[value.0], ValueShape::I64)
+                    || matches!(func.kinds[value.0], ValueShape::Narrow(k) if k.signed()),
+            );
             if moved {
                 let h = regs[source.0][0];
                 let val = regs[value.0][0];
@@ -1187,7 +1190,7 @@ fn lower_single_op(
                 );
                 return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
             }
-            let eq = lower_equal(builder, shape, &regs[left.0], &regs[right.0]);
+            let eq = lower_equal(builder, ctx_ptr, helpers, shape, &regs[left.0], &regs[right.0]);
             Ok(Some((*dest, vec![eq])))
         }
         Op::Unary { dest, op, value } => {
@@ -1262,34 +1265,117 @@ fn lower_single_op(
     }
 }
 
+fn shape_has_handle_eq(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Text | ValueShape::HeapText | ValueShape::Binary => true,
+        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, f)| shape_has_handle_eq(f)),
+        ValueShape::Option(inner) => shape_has_handle_eq(inner),
+        ValueShape::Result(ok, err) => shape_has_handle_eq(ok) || shape_has_handle_eq(err),
+        _ => false,
+    }
+}
+
+fn lower_equal_flat(builder: &mut FunctionBuilder, lhs: &[ClifVal], rhs: &[ClifVal]) -> ClifVal {
+    let mut acc = builder.ins().iconst(types::I8, 1);
+    for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+        let eq = match builder.func.dfg.value_type(a) {
+            types::F32 => {
+                let ab = builder.ins().bitcast(types::I32, MemFlags::new(), a);
+                let bb = builder.ins().bitcast(types::I32, MemFlags::new(), b);
+                builder.ins().icmp(IntCC::Equal, ab, bb)
+            }
+            types::F64 => {
+                let ab = builder.ins().bitcast(types::I64, MemFlags::new(), a);
+                let bb = builder.ins().bitcast(types::I64, MemFlags::new(), b);
+                builder.ins().icmp(IntCC::Equal, ab, bb)
+            }
+            _ => builder.ins().icmp(IntCC::Equal, a, b),
+        };
+        acc = builder.ins().band(acc, eq);
+    }
+    acc
+}
+
 fn lower_equal(
     builder: &mut FunctionBuilder,
+    ctx_ptr: ClifVal,
+    helpers: &RuntimeHelperRefs,
     shape: &ValueShape,
     lhs: &[ClifVal],
     rhs: &[ClifVal],
 ) -> ClifVal {
+    if !shape_has_handle_eq(shape) {
+        return match shape {
+            ValueShape::Float(_) => builder.ins().fcmp(FloatCC::Equal, lhs[0], rhs[0]),
+            _ => lower_equal_flat(builder, lhs, rhs),
+        };
+    }
     match shape {
-        ValueShape::Float(_) => builder.ins().fcmp(FloatCC::Equal, lhs[0], rhs[0]),
-        _ => {
+        ValueShape::Text | ValueShape::HeapText => {
+            let call = builder.ins().call(helpers.text_eq, &[ctx_ptr, lhs[0], rhs[0]]);
+            builder.inst_results(call)[0]
+        }
+        ValueShape::Binary => {
+            let call = builder.ins().call(helpers.binary_eq, &[ctx_ptr, lhs[0], rhs[0]]);
+            builder.inst_results(call)[0]
+        }
+        ValueShape::Struct { fields, .. } => {
             let mut acc = builder.ins().iconst(types::I8, 1);
-            for (&a, &b) in lhs.iter().zip(rhs.iter()) {
-                let eq = match builder.func.dfg.value_type(a) {
-                    types::F32 => {
-                        let ab = builder.ins().bitcast(types::I32, MemFlags::new(), a);
-                        let bb = builder.ins().bitcast(types::I32, MemFlags::new(), b);
-                        builder.ins().icmp(IntCC::Equal, ab, bb)
-                    }
-                    types::F64 => {
-                        let ab = builder.ins().bitcast(types::I64, MemFlags::new(), a);
-                        let bb = builder.ins().bitcast(types::I64, MemFlags::new(), b);
-                        builder.ins().icmp(IntCC::Equal, ab, bb)
-                    }
-                    _ => builder.ins().icmp(IntCC::Equal, a, b),
-                };
+            let mut offset = 0usize;
+            for (_, field_shape) in fields {
+                let n = super::slot_count(field_shape).unwrap_or(1);
+                let eq = lower_equal(
+                    builder,
+                    ctx_ptr,
+                    helpers,
+                    field_shape,
+                    &lhs[offset..offset + n],
+                    &rhs[offset..offset + n],
+                );
                 acc = builder.ins().band(acc, eq);
+                offset += n;
             }
             acc
         }
+        ValueShape::Option(inner) => {
+            let tag_eq = builder.ins().icmp(IntCC::Equal, lhs[0], rhs[0]);
+            let is_some = builder.ins().icmp_imm(IntCC::Equal, lhs[0], 1);
+            let check_payload = builder.ins().band(tag_eq, is_some);
+            let payload_blk = builder.create_block();
+            let done_blk = builder.create_block();
+            builder.append_block_param(done_blk, types::I8);
+            builder.ins().brif(check_payload, payload_blk, &[], done_blk, &[tag_eq]);
+            builder.switch_to_block(payload_blk);
+            let n = super::slot_count(inner).unwrap_or(1);
+            let eq = lower_equal(builder, ctx_ptr, helpers, inner, &lhs[1..1 + n], &rhs[1..1 + n]);
+            builder.ins().jump(done_blk, &[eq]);
+            builder.switch_to_block(done_blk);
+            builder.block_params(done_blk)[0]
+        }
+        ValueShape::Result(ok, err) => {
+            let tag_eq = builder.ins().icmp(IntCC::Equal, lhs[0], rhs[0]);
+            let same_tag_blk = builder.create_block();
+            let ok_blk = builder.create_block();
+            let err_blk = builder.create_block();
+            let done_blk = builder.create_block();
+            builder.append_block_param(done_blk, types::I8);
+            let zero = builder.ins().iconst(types::I8, 0);
+            builder.ins().brif(tag_eq, same_tag_blk, &[], done_blk, &[zero]);
+            builder.switch_to_block(same_tag_blk);
+            let is_ok = builder.ins().icmp_imm(IntCC::Equal, lhs[0], 0);
+            builder.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
+            builder.switch_to_block(ok_blk);
+            let n_ok = super::slot_count(ok).unwrap_or(1);
+            let eq_ok = lower_equal(builder, ctx_ptr, helpers, ok, &lhs[1..1 + n_ok], &rhs[1..1 + n_ok]);
+            builder.ins().jump(done_blk, &[eq_ok]);
+            builder.switch_to_block(err_blk);
+            let n_err = super::slot_count(err).unwrap_or(1);
+            let eq_err = lower_equal(builder, ctx_ptr, helpers, err, &lhs[1..1 + n_err], &rhs[1..1 + n_err]);
+            builder.ins().jump(done_blk, &[eq_err]);
+            builder.switch_to_block(done_blk);
+            builder.block_params(done_blk)[0]
+        }
+        _ => lower_equal_flat(builder, lhs, rhs),
     }
 }
 

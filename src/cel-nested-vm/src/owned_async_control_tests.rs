@@ -3204,3 +3204,49 @@ fn native_fiber_cancel_and_drop_unwind_cleanly() {
         }
     }
 }
+
+#[test]
+fn w3_native_stack_binary_push_and_handle_equality() {
+    let src_bp = "async fn entry(n:u64)->u64{
+        b:Binary=<<>>;
+        i:u64=0;
+        while i<n {
+            binary_push(b,i%256);
+            i+=1;
+        }
+        return len(b) + b[n-1];
+    }";
+    let mut f = frame(src_bp, &[Value::U64(100)], Options::default());
+    let out = loop {
+        match f.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out, Poll::Complete(Some(Value::U64(199))));
+    assert_eq!(f.stats.jit_frames, "native-stack");
+
+    let src_eq = r#"
+        async fn entry(a: String, b: String) -> u64 {
+            score: u64 = 0;
+            if a == b -> begin score += 1; end end
+            return score;
+        }
+    "#;
+    let mut f3 = frame(
+        src_eq,
+        &[
+            Value::Text("alice".into()),
+            Value::Text("alice".into()),
+        ],
+        Options::default(),
+    );
+    let out3 = loop {
+        match f3.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out3, Poll::Complete(Some(Value::U64(1))));
+    assert_eq!(f3.stats.jit_frames, "native-stack");
+}

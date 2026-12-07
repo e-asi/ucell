@@ -1014,7 +1014,10 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
             | Op::BinaryNew { .. }
             | Op::BinaryConcat { .. } => {}
             Op::BinaryPush { value, .. } => {
-                if !matches!(func.kinds[value.0], ValueShape::I64 | ValueShape::U64) {
+                if !matches!(
+                    func.kinds[value.0],
+                    ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)
+                ) {
                     return None;
                 }
             }
@@ -1312,11 +1315,9 @@ fn supports_equal(shape: &ValueShape) -> bool {
         | ValueShape::Binary
         | ValueShape::Text
         | ValueShape::HeapText => true,
-        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_no_float(f)),
-        ValueShape::Option(inner) => supports_equal_no_float(inner),
-        ValueShape::Result(ok, err) => {
-            supports_equal_no_float(ok) && supports_equal_no_float(err)
-        }
+        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_field(f)),
+        ValueShape::Option(inner) => supports_equal_field(inner),
+        ValueShape::Result(ok, err) => supports_equal_field(ok) && supports_equal_field(err),
         ValueShape::Enum { variants, .. } => variants
             .iter()
             .all(|(_, p)| p.as_ref().is_none_or(supports_equal_no_float)),
@@ -1326,6 +1327,16 @@ fn supports_equal(shape: &ValueShape) -> bool {
         ValueShape::Map(_) => shape
             .map_parts()
             .is_ok_and(|(k, v)| supports_equal_no_float(k) && supports_equal_no_float(v)),
+    }
+}
+
+pub(super) fn supports_equal_field(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Binary | ValueShape::Text | ValueShape::HeapText => true,
+        ValueShape::Struct { fields, .. } => fields.iter().all(|(_, f)| supports_equal_field(f)),
+        ValueShape::Option(inner) => supports_equal_field(inner),
+        ValueShape::Result(ok, err) => supports_equal_field(ok) && supports_equal_field(err),
+        _ => supports_equal_no_float(shape),
     }
 }
 

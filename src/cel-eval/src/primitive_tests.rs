@@ -1439,3 +1439,46 @@ fn generic_owned_example_preserves_numeric_bool_stdout() {
     assert_eq!(execution.outcome.reply, Some(Value::U64(10)));
     assert_eq!(execution.outcome.output, b"owned generics\n1");
 }
+
+#[test]
+fn w3_stdlib_collections_and_large_list_stay_on_native_stack() {
+    let source = r#"
+import std.queue;
+import std.ordsets;
+
+fn main() -> Result<u64, String> {
+    xs: std_list::List<u64> = std_list:new();
+    i: u64 = 0;
+    while i < 2048 {
+        xs = std_list:cons(i, xs)?;
+        i += 1;
+    }
+    sum: u64 = 0;
+    while true {
+        case xs of
+            [] -> begin break; end;
+            [h | t] -> begin sum += h; xs = t; end
+        end
+    }
+    q: queue::Queue<u64> = queue:new();
+    j: u64 = 0;
+    while j < 512 {
+        q = queue:in_back(j, q);
+        j += 1;
+    }
+    s = ordsets:from_list(vec_from([5, 1, 3, 1, 9, 7]));
+    return Ok(sum + queue:size(q) + ordsets:size(s));
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None);
+    assert_eq!(
+        exec.outcome.stats.jit_frames,
+        "native-stack",
+        "W3.3 regression gate: large std/list + queue + ordsets must stay on native-stack"
+    );
+    assert_eq!(
+        exec.outcome.reply,
+        Some(Value::Ok(Box::new(Value::U64(2048 * 2047 / 2 + 512 + 5))))
+    );
+}
