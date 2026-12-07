@@ -203,9 +203,9 @@ impl Session{
   if deadline<=now{return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
   // Only the verified leaf may bypass the request ledger: it cannot
   // print, await, or create descendants. Busy/observable paths stay queued.
-  if self.status.is_none()&&self.plan.native.is_none()&&!self.pool_mode
+  if self.status.is_none()&&self.plan.native.is_none()
    &&self.plan.config.runtime.service.is_none()
-   &&!self.exposed_root.load(Ordering::Relaxed)&&!self.plan.config.attached_node&&self.plan.config.runtime.node.is_none()
+   &&!self.exposed_root.load(Ordering::Relaxed)
    &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none(){
    let leaf_options=owned_async::Options{
     deadline:Some(deadline),cancel:options.cancel.clone(),max_depth:options.max_depth,

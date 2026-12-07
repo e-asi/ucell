@@ -83,7 +83,6 @@ struct BoundSend<'a>{
 }
 impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
  fn send(&mut self,value:u64)->Result<(),Fault>{
-  if self.target.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   if !self.chain||self.first{
    self.first=false;
    return self.target.send_admitted(self.handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None);
@@ -106,7 +105,7 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   if approx>=2048{
    self.congested=true;
   }
-  for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}
+  if self.target.env.trace.is_enabled(){for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}}
   self.target.schedule_inbox();
   Ok(())
  }
@@ -147,8 +146,11 @@ pub(crate) struct Owner{
 }
 impl Owner{
  fn flush_actor_stats(&self){
-  let actors=lock(&self.state).actors.values().cloned().collect::<Vec<_>>();
-  for actor in actors{lock(&actor.state).core.flush_unreported_stats();}
+  let (first,others)={
+   let state=lock(&self.state);let mut actors=state.actors.values();
+   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>())
+  };
+  for actor in first.into_iter().chain(others){lock(&actor.state).core.flush_unreported_stats();}
  }
  fn close(&self){
   let (actors,starts)={
@@ -459,9 +461,21 @@ impl Service{
  /// Control-plane use: the embedding serializes request admission and waits
  /// for all logical work to settle before taking/resetting request reports.
  pub fn take_local_report_when_idle(&self)->Result<Option<(crate::async_actor::CallReport,crate::local_actor::Stats)>,Fault>{
-  if self.pending()!=0{return Err(invalid("Actor group still has pending work"));}
-  self.owner.flush_actor_stats();
-  lock(&self.owner.local).as_ref().map(|local|local.handle().take_report_when_idle()).transpose()
+  let (first,others,lifecycle)={
+   let state=lock(&self.owner.state);let mut actors=state.actors.values();
+   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>(),state.life.pending())
+  };
+  if lifecycle!=0||self.owner.lifecycle_reports.load(Ordering::Acquire)!=0{
+   return Err(invalid("Actor group still has pending work"));
+  }
+  for actor in first.into_iter().chain(others){
+   if actor.is_closed(){return Err(invalid("Actor group still has pending work"));}
+   let mut st=lock(&actor.state);
+   if actor.pending_locked(&st)!=0{return Err(invalid("Actor group still has pending work"));}
+   st.core.flush_unreported_stats();
+  }
+  if self.owner.closed_atomic.load(Ordering::Acquire){return Ok(None);}
+  self.owner.env.local.get().map(|local|local.take_report_when_idle()).transpose()
  }
  pub fn install_shell_catalog(&self,catalog:Arc<crate::local_actor::Catalog>,output_limit:usize,
   deadline:Instant,cancel:Option<Arc<AtomicBool>>)->Result<(),Fault>{
@@ -2293,25 +2307,40 @@ impl ScheduledActor{
   // exhausts its individual slice still yields immediately below.
   let multiplier=if self.env.scheduler.has_ready_backlog(){4}else{8};
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
+  let mut leaf_reported=false;
+  let mut leaf_streak=0u32;
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
-   let at_boundary=state.core.at_handler_boundary();
-   if !state.stopping&&at_boundary&&
-    (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
-    if let Some(ctx)=&send_ctx{
-     if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
-     state.process_dict=ctx.take_process_dict();
+   if leaf_streak==0{
+    let at_boundary=state.core.at_handler_boundary();
+    if !state.stopping&&at_boundary&&
+     (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
+     if let Some(ctx)=&send_ctx{
+      if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+      state.process_dict=ctx.take_process_dict();
+     }
+     drop(burst);state.core.flush_hot_state();
+     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
     }
-    drop(burst);state.core.flush_hot_state();
-    state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
    }
+   let fast_direct=leaf_streak>0||state.core.can_fast_direct();
    // A synchronous effect can return after only a few reductions. Charge this
    // poll's actual work, including size-dependent fuel, against the shared burst.
-   let fuel_before=if at_boundary{0}else{state.core.statistics().fuel_used};
-   let polled=if state.core.can_fast_direct(){
+   let fuel_before=if fast_direct||state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
+   let polled=if fast_direct{
     match unsafe{self.direct_inbox.pop_ready()}{
-     Some(Ingress::Send(msg))=>{popped_direct+=1;match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
+     Some(Ingress::Send(msg))=>{
+      popped_direct+=1;
+      if !state.stopping&&msg.options.is_none()&&msg.reservation.is_none(){
+       if let Some(used)=state.core.try_run_direct_leaf(msg.handler,&msg.arguments,slice,&mut leaf_reported){
+        burst_remaining=burst_remaining.saturating_sub(used);
+        leaf_streak=(leaf_streak+1)&15;
+        continue;
+       }
+      }
+      leaf_streak=0;
+      match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
       Ok(polled)=>{
        if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(msg.reservation);}
        polled
@@ -2322,6 +2351,7 @@ impl ScheduledActor{
       }
      }},
      Some(host@Ingress::Host(_))=>{
+      leaf_streak=0;
       popped_direct+=1;
       Self::enqueue_ingress(state,host);
       if state.core.pending()==0{continue;}

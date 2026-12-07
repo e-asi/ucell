@@ -42,12 +42,12 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,leaves:BTreeMap<u32,local_leaf::Leaf>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),leaves:BTreeMap::new()})
+  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice()})
  }
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -92,7 +92,7 @@ impl Plan{
   let retain_scalar_state=contract.state.iter().all(|f|matches!(
    f.shape,celc_mir::sum_layout::ValueShape::I64|celc_mir::sum_layout::ValueShape::U64|celc_mir::sum_layout::ValueShape::Bool
   ));
-  let leaves=contract.handlers.iter().filter_map(|h|Some((h.id,local_leaf::Leaf::prepare(handlers.get(&h.id)?,h,&contract)?))).collect();
+  let leaves:Box<[Option<local_leaf::Leaf>]>=contract.handlers.iter().map(|h|handlers.get(&h.id).and_then(|exe|local_leaf::Leaf::prepare(exe,h,&contract))).collect();
   Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,leaves})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
@@ -101,6 +101,10 @@ impl Plan{
  #[inline]
  fn signature(&self,id:u32)->Option<&HandlerContract>{
   self.handler_index(id).map(|index|&self.contract.handlers[index])
+ }
+ #[inline]
+ fn leaf(&self,id:u32)->Option<&local_leaf::Leaf>{
+  self.handler_index(id).and_then(|index|self.leaves.get(index)?.as_ref())
  }
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
   if self.contract.directory_hash!=next.contract.directory_hash
@@ -653,6 +657,7 @@ impl Actor{
    if let Some(report)=&queued.report{crate::lock(report).timing=Some(timing);}
   }
   self.queued_bytes+=queued.bytes;
+  if self.queue.capacity()==0{self.queue.reserve_exact(1);}
   self.queue.push_back(queued);
  }
  /// Zero-copy local Actor-to-Actor call: validates arguments without wire
@@ -740,7 +745,7 @@ impl Actor{
  pub(crate) fn try_inline_scalar_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
   ->Option<(Value,crate::eval::Stats)>{
   if !self.can_fast_direct()||self.hot_state.is_some(){return None;}
-  let leaf=self.plan.leaves.get(&handler)?;
+  let leaf=self.plan.leaf(handler)?;
   let _reservation=self.mailbox_quota.as_ref().map(|quota|quota.reserve_values(args)).transpose().ok()?;
   let out=self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|{
    let reply=leaf.eval_reply(&self.image,state,args,opts)?;
@@ -765,6 +770,46 @@ impl Actor{
  /// reusable `FastBurst` frame. Returns the arguments to fall back
  /// to the general queued path when the handler is multi-segment or custom.
  /// The caller checks `can_reuse_direct_frame` while it owns the Actor.
+ /// Fast path for a fire-and-forget direct scalar leaf message with default
+ /// options and no mailbox quota reservation. Caller guarantees `can_fast_direct()`.
+ #[inline]
+ pub(crate) fn try_run_direct_leaf(
+  &mut self,
+  handler_id:u32,
+  args:&owned_async::DirectArgs,
+  budget:u32,
+  reported_backend:&mut bool,
+ )->Option<u64>{
+  let leaf=self.plan.leaf(handler_id)?;
+  if self.hot_state.is_none(){
+   let signature=self.plan.signature(handler_id)?;
+   if signature.arguments.len()!=args.len(){return None;}
+   let (revision,original,_)=self.store.snapshot_release(&self.plan.contract).ok()?;
+   let WireValue::Record(fields)=original.as_ref() else{return None;};
+   let mut values=Vec::with_capacity(self.plan.contract.state.len());
+   for field in &self.plan.contract.state{
+    let raw=fields.get(&field.id)?;
+    values.push(decode_typed(&field.shape,raw).ok()?);
+   }
+   self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+  }
+  let stats=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,self.options.as_ref())?;
+  self.last_stats=stats;
+  if *reported_backend{
+   if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
+   else{self.record_unreported_stats();}
+  }else{
+   self.record_unreported_stats();
+   *reported_backend=true;
+  }
+  if let Some((id,j))=&self.events{
+   if j.trace.is_enabled(){
+    j.trace.record(*id,"receive",Some(handler_id));
+    j.trace.record(*id,"complete",Some(handler_id));
+   }
+  }
+  Some(stats.fuel_used.max(1))
+ }
  pub(crate) fn run_direct_fast(
   &mut self,
   handler_id:u32,
@@ -795,7 +840,7 @@ impl Actor{
   }
   // Leaves validate their inputs without needing the reusable frame's signature.
   // This also covers the head of the FIFO after host admission folds direct mail.
-  if let Some(leaf)=self.plan.leaves.get(&handler_id){
+  if let Some(leaf)=self.plan.leaf(handler_id){
    let effective=options.unwrap_or(self.options.as_ref());
    if let Some(stats)=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,effective){
     self.last_stats=stats;
@@ -1071,7 +1116,7 @@ impl Actor{
     &&queued.options.deadline.is_none_or(|at|std::time::Instant::now()<at)
     &&!queued.options.cancel.as_ref().is_some_and(|c|c.load(Ordering::Acquire))
    {
-    if let Some(leaf)=self.plan.leaves.get(&queued.call.handler_id){
+    if let Some(leaf)=self.plan.leaf(queued.call.handler_id){
      let handler_id=queued.call.handler_id;
      let args=queued.direct_args.as_ref().map_or(queued.call.arguments.as_slice(),|a|a.as_slice());
      let outcome=if let Some(hot)=self.hot_state.as_mut(){

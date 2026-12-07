@@ -39,6 +39,10 @@ impl Default for Trace {
 }
 impl Trace {
     #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.readers.load(Ordering::Relaxed) != 0
+    }
+    #[inline]
     pub(crate) fn record(&self, actor: u64, event: &'static str, handler: Option<u32>) {
         if self.readers.load(Ordering::Relaxed) == 0 {
             return;

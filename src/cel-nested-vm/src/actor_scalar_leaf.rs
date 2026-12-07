@@ -659,7 +659,7 @@ mod tests {
                 .iter()
                 .find(|h| h.name == name)
                 .unwrap();
-            let leaf = &plan.leaves[&handler.id];
+            let leaf = plan.leaf(handler.id).unwrap();
             let Code::UnsignedUpdate(_, stats) = &leaf.code else {
                 panic!("{name} should use the in-place update");
             };
