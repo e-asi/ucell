@@ -2,12 +2,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, RwLock},
 };
 use cel_nested_vm::{eval::Program, owned_async, scheduled_actor::Service};
-use celc_mir::{nested::Signature, sum_layout::Value};
+use celc_mir::{
+    atom::AtomId,
+    nested::Signature,
+    sum_layout::{Value, ValueShape},
+};
 use celc_parser::Item;
 use celc_project::code_path::{self, CodePath};
+#[path = "code_term.rs"]
+mod term;
 #[cfg(test)]
 #[path = "code_server_tests.rs"]
 mod tests;
@@ -18,9 +24,12 @@ const MAX_DYNAMIC_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_EVAL_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_APPLY_OUTPUT_BYTES: usize = 64 * 1024;
 
+type ModuleSnapshot = Arc<RwLock<HashMap<AtomId, Arc<Image>>>>;
+
 struct Image {
     executable: Program,
     signatures: HashMap<String, Signature>,
+    atom_exports: HashMap<(AtomId, u8), (String, Signature)>,
     exports: Vec<String>,
     managed: Option<celc_parser::Program>,
     dependencies: Vec<String>,
@@ -36,7 +45,56 @@ impl Image {
             .filter(|(_, sig)| sig.parameters.len() == arity)
             .map(|(key, sig)| (key.as_str(), sig))
     }
+    fn resolve_atom(&self, function: AtomId, arity: usize) -> Option<(&str, &Signature)> {
+        let arity = u8::try_from(arity).ok()?;
+        self.atom_exports
+            .get(&(function, arity))
+            .map(|(sym, sig)| (sym.as_str(), sig))
+    }
 }
+
+fn apply_image(
+    image: &Image,
+    function: AtomId,
+    elements: &[Value],
+    options: owned_async::Options,
+    result_shape: Option<&ValueShape>,
+) -> Result<Value> {
+    if image.managed.is_some() && function.as_str() != "module_info" {
+        return Err("dynamic apply requires a synchronous module".into());
+    }
+    let (symbol, sig) = image
+        .resolve_atom(function, elements.len())
+        .ok_or("function is private, generic, missing or arity differs")?;
+    let flavor = term::TermFlavor::from_result_shape(result_shape);
+    let mut call_args = Vec::with_capacity(elements.len());
+    for (arg_term, shape) in elements.iter().zip(&sig.parameters) {
+        call_args.push(term::term_to_value(arg_term, shape, flavor)?);
+    }
+    let outcome = image.executable.run(
+        symbol,
+        &call_args,
+        crate::Options {
+            max_depth: options.max_depth,
+            max_memory_bytes: options.max_memory_bytes,
+            max_output_bytes: options
+                .max_output_bytes
+                .max(MAX_APPLY_OUTPUT_BYTES)
+                .min(MAX_APPLY_OUTPUT_BYTES),
+            cancel: options.cancel,
+            deadline: options.deadline,
+        },
+    );
+    if let Some(error) = outcome.error {
+        return Err(error.to_string());
+    }
+    match (sig.result.as_ref(), outcome.reply.as_ref()) {
+        (Some(shape), Some(value)) => term::value_to_term(value, shape, flavor),
+        (None, None) => Ok(term::term_nil()),
+        _ => Err("invalid return value".into()),
+    }
+}
+
 struct ModuleSlot {
     current: Arc<Image>,
     old: Option<Arc<Image>>,
@@ -49,6 +107,7 @@ struct Server {
     dynamic_sources: Sources,
     linked: Arc<[String]>,
     images: BTreeMap<String, ModuleSlot>,
+    snapshot: ModuleSnapshot,
 }
 fn diagnostics(errors: Vec<crate::Diagnostic>) -> String {
     errors
@@ -89,9 +148,35 @@ pub(crate) fn attach_live(
     let registration =
         crate::observer::Registration::with_modules(service, package.clone(), inventory.clone());
     let start_observer = registration.starter();
+    let snapshot: ModuleSnapshot = Arc::new(RwLock::new(HashMap::new()));
+    let fast_snapshot = Arc::clone(&snapshot);
+    service.set_code_fast_handler(move |operation, args, options, result_shape| {
+        if operation != "std::code::apply" {
+            return None;
+        }
+        let [Value::Atom(module_atom), Value::Atom(fn_atom), Value::Vector { elements, .. }] = args
+        else {
+            return Some(Err(
+                "apply expects (module: atom, function: atom, arguments: Vec<Term>)".into(),
+            ));
+        };
+        let image = {
+            let guard = fast_snapshot.read().ok()?;
+            guard.get(module_atom).cloned().or_else(|| {
+                let raw = module_atom.as_str();
+                if raw.contains("::") {
+                    let canon = code_path::canonical(raw);
+                    AtomId::try_intern(canon).ok().and_then(|id| guard.get(&id).cloned())
+                } else {
+                    None
+                }
+            })
+        }?;
+        Some(apply_image(&image, *fn_atom, elements, options, result_shape))
+    });
     let path = path.clone();
     let mut server = None;
-    service.set_code_handler(move |operation, args, options| {
+    service.set_code_handler(move |operation, args, options, result_shape| {
         if operation == celc_async_mir::builtins::OBSERVER_LISTEN {
             let [Value::U64(port)] = args else {
                 return Err("Observer expects a port".into());
@@ -109,12 +194,13 @@ pub(crate) fn attach_live(
                 dynamic_sources: BTreeMap::new(),
                 linked: Default::default(),
                 images: BTreeMap::new(),
+                snapshot: Arc::clone(&snapshot),
             });
         }
         let server = server.as_mut().unwrap();
         server.linked = linked();
         let existing = server.images.len();
-        let result = server.request(operation, args, options);
+        let result = server.request(operation, args, options, result_shape);
         if result.is_ok()
             && (matches!(operation, "std::code::load_file" | "std::code::load_source")
                 || server.images.len() != existing)
@@ -212,10 +298,20 @@ impl Server {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let mut atom_exports = HashMap::with_capacity(signatures.len());
+        for (sym, sig) in &signatures {
+            if let Ok(arity) = u8::try_from(sig.parameters.len()) {
+                let base = celc_parser::call_lowering::base_name(sym);
+                if let Ok(fn_atom) = AtomId::try_intern(base) {
+                    atom_exports.insert((fn_atom, arity), (sym.clone(), sig.clone()));
+                }
+            }
+        }
         let executable = Program::new(mir).map_err(|e| e.to_string())?;
         Ok(Image {
             executable,
             signatures,
+            atom_exports,
             exports,
             managed,
             dependencies,
@@ -261,6 +357,11 @@ impl Server {
     }
     fn publish_image(&mut self, name: &str, image: Image) {
         let next = Arc::new(image);
+        if let Ok(mod_atom) = AtomId::try_intern(name) {
+            if let Ok(mut guard) = self.snapshot.write() {
+                guard.insert(mod_atom, Arc::clone(&next));
+            }
+        }
         match self.images.get_mut(name) {
             Some(slot) => {
                 slot.old = Some(Arc::clone(&slot.current));
@@ -357,7 +458,30 @@ impl Server {
         op: &str,
         args: &[Value],
         options: owned_async::Options,
+        result_shape: Option<&ValueShape>,
     ) -> Result<Value> {
+        if op == "std::code::apply" {
+            let [Value::Atom(module_atom), Value::Atom(fn_atom), Value::Vector { elements, .. }] =
+                args
+            else {
+                return Err(
+                    "apply expects (module: atom, function: atom, arguments: Vec<Term>)".into(),
+                );
+            };
+            let name = code_path::canonical(module_atom.as_str());
+            if !self.images.contains_key(name) {
+                let image = self.compile(name)?;
+                if options
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err("module load expired".into());
+                }
+                self.publish_image(name, image);
+            }
+            let image = Arc::clone(&self.images[name].current);
+            return apply_image(&image, *fn_atom, elements, options, result_shape);
+        }
         if op == "std::code::eval" {
             let [Value::Text(source)] = args else {
                 return Err("eval expects source string".into());
@@ -473,7 +597,7 @@ impl Server {
             {
                 return Ok(Value::Text(name.to_owned()))
             }
-            "std::code::ensure_loaded" | "std::code::load_file" | "std::code::apply" => {}
+            "std::code::ensure_loaded" | "std::code::load_file" => {}
             _ => return Err("unknown code operation".into()),
         }
         if op == "std::code::load_file" || !self.images.contains_key(name) {
@@ -486,49 +610,6 @@ impl Server {
             }
             self.publish_image(name, image);
         }
-        if op != "std::code::apply" {
-            return Ok(Value::Text(name.to_owned()));
-        }
-        let [_, Value::Text(function), Value::Vector { elements, .. }] = args else {
-            return Err("apply expects module, function and literal arguments".into());
-        };
-        let image = Arc::clone(&self.images[name].current);
-        if image.managed.is_some() && function != "module_info" {
-            return Err("dynamic apply requires a synchronous module".into());
-        }
-        let program = &image.executable;
-        let (symbol, sig) = image
-            .resolve_symbol(function, elements.len())
-            .ok_or("function is private, generic, missing or arity differs")?;
-        let args = elements
-            .iter()
-            .zip(&sig.parameters)
-            .map(|(source, shape)| match source {
-                Value::Text(s) => crate::asynchronous::constant(s, shape).map_err(diagnostics),
-                _ => Err("expected constant argument".into()),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let outcome = program.run(
-            symbol,
-            &args,
-            crate::Options {
-                max_depth: options.max_depth,
-                max_memory_bytes: options.max_memory_bytes,
-                max_output_bytes: options
-                    .max_output_bytes
-                    .max(MAX_APPLY_OUTPUT_BYTES)
-                    .min(MAX_APPLY_OUTPUT_BYTES),
-                cancel: options.cancel,
-                deadline: options.deadline,
-            },
-        );
-        if let Some(error) = outcome.error {
-            return Err(error.to_string());
-        }
-        match (sig.result.as_ref(), outcome.reply.as_ref()) {
-            (Some(shape), Some(value)) => crate::cli::json_result(shape, value).map(Value::Text),
-            (None, None) => Ok(Value::Text("null".into())),
-            _ => Err("invalid return value".into()),
-        }
+        Ok(Value::Text(name.to_owned()))
     }
 }

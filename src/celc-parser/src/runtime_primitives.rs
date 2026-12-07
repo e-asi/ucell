@@ -119,7 +119,7 @@ pub const CODE_OPERATIONS: &[CodeOperation] = &[
  ("std::code::all_loaded",&[],"Vec<String>"),
  ("std::code::load_file",&[("module","String")],"String"),
  ("std::code::ensure_loaded",&[("module","String")],"String"),
- ("std::code::apply",&[("module","String"),("function","String"),("arguments","Vec<String>")],"String"),
+ ("std::code::apply",&[("module","atom"),("function","atom"),("arguments","Vec<Term>")],"Term"),
  ("std::code::function_exported",&[("module","String"),("function","String"),("arity","u64")],"bool"),
  ("std::code::exports",&[("module","String")],"Vec<String>"),
  ("std::code::load_source",&[("module","String"),("source","String")],"String"),

@@ -599,4 +599,9 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
 | `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
 | `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
-| `std::code::apply(module: String, function: String, arguments: Vec<String>) -> Result<String, String>` | 通过代码服务器动态调用已加载模块中的导出函数。 |
+| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 通过代码服务器动态调用已加载模块中的导出函数。 |
+| `std::code::function_exported(module: String, function: String, arity: u64) -> Result<bool, String>` | 查询已加载模块是否导出指定名称与参数个数的函数。 |
+| `std::code::exports(module: String) -> Result<Vec<String>, String>` | 返回已加载模块的导出函数列表（`name/arity`）。 |
+| `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |
+| `std::code::soft_purge(module: String) -> Result<bool, String>` | 在无旧版本引用时清理模块上一代映像。 |
+| `std::code::eval(source: String) -> Result<String, String>` | 在沙箱中执行纯同步表达式并返回结果文本。 |

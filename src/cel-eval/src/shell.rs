@@ -543,11 +543,11 @@ impl Session {
 
     // The text renderer needs the original nominal identities to read Heap
     // descriptors, alongside the display names returned in Execution.
-    fn rewrite_dynamic_calls(&self, body: &mut [Statement]) {
-        let mut string_bindings: BTreeSet<String> = self
+    fn rewrite_dynamic_calls(&self, body: &mut [Statement]) -> bool {
+        let mut atom_bindings: BTreeSet<String> = self
             .bindings
             .iter()
-            .filter(|b| b.shape == ValueShape::HeapText)
+            .filter(|b| b.shape == ValueShape::Atom)
             .map(|b| b.parameter.name.clone())
             .collect();
         let mut shadowed: BTreeSet<String> = self
@@ -573,7 +573,9 @@ impl Session {
             .map(|b| (b.parameter.name.clone(), b.shape.clone()))
             .collect();
         let mut seq = 0usize;
-        rewrite_dyn_stmts(body, &mut string_bindings, &shapes, &shadowed, &mut seq);
+        let mut used_term = false;
+        rewrite_dyn_stmts(body, &mut atom_bindings, &shapes, &shadowed, &mut seq, &mut used_term);
+        used_term
     }
     pub(crate) fn submit_with_shape(&mut self, source: &str) -> Result<(Execution, Option<ValueShape>)> {
         let raw_tokens = crate::source_tokens(source)?;
@@ -621,7 +623,13 @@ impl Session {
         if celc_parser::block_has_return(&function.body) {
             return error("E_SHELL_RETURN", "use a final expression in Shell snippets; return is allowed inside defined functions");
         }
-        self.rewrite_dynamic_calls(&mut function.body);
+        if self.rewrite_dynamic_calls(&mut function.body) {
+            let mut imports = self.module_imports().to_vec();
+            if !imports.iter().any(|name| name == "std.term") {
+                imports.push("std.term".to_owned());
+                self.replace_modules(&imports, true)?;
+            }
+        }
         let source_bytes = self.definitions.values().map(|definition| definition.source.len()).sum::<usize>();
         if source_bytes.saturating_add(source.len()).saturating_add(self.macros.source_bytes()) > MAX_SOURCE_BYTES {
             return error("E_SOURCE_LIMIT", "active declarations and submission exceed 64 KiB");
@@ -923,33 +931,11 @@ fn value_bytes(value: &Value) -> Result<usize> {
 }
 
 
-fn is_string_builtin_method(name: &str) -> bool {
-    matches!(
-        name,
-        "len"
-            | "is_empty"
-            | "contains"
-            | "starts_with"
-            | "ends_with"
-            | "slice"
-            | "clone"
-            | "find"
-            | "push"
-            | "insert"
-            | "clear"
-            | "truncate"
-            | "concat"
-            | "eq"
-            | "remove_range"
-            | "replace_range"
-    )
-}
-
-fn vec_string_type() -> celc_parser::Type {
+fn vec_term_type() -> celc_parser::Type {
     celc_parser::Type {
         name: "Vec".into(),
         arguments: vec![celc_parser::Type {
-            name: "String".into(),
+            name: "Term".into(),
             arguments: Vec::new(),
         }],
     }
@@ -965,33 +951,62 @@ fn clone_if_var(expr: Expr) -> Expr {
     }
 }
 
-fn json_wrap(ctor: &str, arg: Expr) -> Expr {
+fn term_wrap(ctor: &str, arg: Expr) -> Expr {
     Expr::Call {
-        callee: Box::new(Expr::Variable("std::json::stringify".into())),
-        arguments: vec![Expr::Call {
-            callee: Box::new(Expr::Variable(ctor.into())),
-            arguments: vec![arg],
-        }],
+        callee: Box::new(Expr::Field {
+            base: Box::new(Expr::Variable("std_term".into())),
+            name: ctor.into(),
+        }),
+        arguments: vec![arg],
     }
 }
 
-fn encode_dyn_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
-    match arg {
-        Expr::Integer(n) => Expr::String(n.to_string()),
-        Expr::UnsignedInteger(n) => Expr::String(n.to_string()),
-        Expr::WideInteger(n) => Expr::String(n.to_string()),
-        Expr::Boolean(b) => Expr::String(b.to_string()),
-        Expr::Float(f) => Expr::String(f),
-        Expr::String(s) => Expr::String(serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into())),
-        Expr::Atom(a) => Expr::String(format!("'{a}'")),
-        Expr::Variable(ref name) => match shapes.get(name) {
-            Some(ValueShape::HeapText) => json_wrap("std::json::string", clone_if_var(arg)),
-            Some(ValueShape::U64) => json_wrap("std::json::unsigned", arg),
-            Some(ValueShape::Bool) => json_wrap("std::json::boolean", arg),
-            Some(ValueShape::Float(_)) => json_wrap("std::json::float64", arg),
-            _ => json_wrap("std::json::integer", arg),
+fn is_term_expr(expr: &Expr, shapes: &BTreeMap<String, ValueShape>) -> bool {
+    match expr {
+        Expr::Variable(name) if name == "Term::Nil" => true,
+        Expr::Variable(name) => matches!(
+            shapes.get(name),
+            Some(ValueShape::Enum { name, variants })
+                if variants.len() == 21
+                    && (name == celc_async_mir::builtins::STD_TERM_MANGLED || name == "Term")
+        ),
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Field { base, .. } => {
+                matches!(base.as_ref(), Expr::Variable(m) if m == "std_term" || m == "Term")
+            }
+            Expr::Variable(v) => v.starts_with("Term::") || v.starts_with("std_term::"),
+            _ => false,
         },
-        other => json_wrap("std::json::integer", other),
+        _ => false,
+    }
+}
+
+fn encode_term_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
+    if is_term_expr(&arg, shapes) {
+        return arg;
+    }
+    match arg {
+        Expr::Integer(_) => term_wrap("int", arg),
+        Expr::UnsignedInteger(_) => term_wrap("uint", arg),
+        Expr::WideInteger(_) => term_wrap("i128", arg),
+        Expr::Boolean(_) => term_wrap("bool", arg),
+        Expr::Float(_) => term_wrap("float", arg),
+        Expr::String(_) => term_wrap("str", arg),
+        Expr::Atom(_) => term_wrap("atom", arg),
+        Expr::Char(_) => term_wrap("char", arg),
+        Expr::BinaryLiteral(_) => term_wrap("bin", arg),
+        Expr::Variable(ref name) => match shapes.get(name) {
+            Some(ValueShape::HeapText | ValueShape::Text) => term_wrap("str", clone_if_var(arg)),
+            Some(ValueShape::U64) => term_wrap("uint", arg),
+            Some(ValueShape::Bool) => term_wrap("bool", arg),
+            Some(ValueShape::Float(celc_parser::float::FloatKind::F32)) => term_wrap("f32", arg),
+            Some(ValueShape::Float(_)) => term_wrap("float", arg),
+            Some(ValueShape::Atom) => term_wrap("atom", arg),
+            Some(ValueShape::Char) => term_wrap("char", arg),
+            Some(ValueShape::Binary) => term_wrap("bin", arg),
+            _ => term_wrap("int", arg),
+        },
+        other => term_wrap("int", other),
     }
 }
 
@@ -999,7 +1014,6 @@ fn build_apply_expr(
     module_expr: Expr,
     function_expr: Expr,
     args: Vec<Expr>,
-    stringify_args: bool,
     shapes: &BTreeMap<String, ValueShape>,
     seq: &mut usize,
 ) -> Expr {
@@ -1008,18 +1022,14 @@ fn build_apply_expr(
     let mut body = Vec::with_capacity(args.len() + 2);
     body.push(Statement::Let {
         name: tmp.clone(),
-        ty: Some(vec_string_type()),
+        ty: Some(vec_term_type()),
         value: Expr::Call {
             callee: Box::new(Expr::Variable("vec_new".into())),
             arguments: Vec::new(),
         },
     });
     for arg in args {
-        let encoded = if stringify_args {
-            encode_dyn_arg(arg, shapes)
-        } else {
-            arg
-        };
+        let encoded = encode_term_arg(arg, shapes);
         body.push(Statement::Expr(Expr::Call {
             callee: Box::new(Expr::Variable("vec_push".into())),
             arguments: vec![Expr::Variable(tmp.clone()), encoded],
@@ -1027,7 +1037,7 @@ fn build_apply_expr(
     }
     body.push(Statement::Expr(Expr::Call {
         callee: Box::new(Expr::Variable("std::code::apply".into())),
-        arguments: vec![clone_if_var(module_expr), clone_if_var(function_expr), Expr::Variable(tmp)],
+        arguments: vec![module_expr, function_expr, Expr::Variable(tmp)],
     }));
     Expr::Case {
         scrutinee: Box::new(Expr::Boolean(true)),
@@ -1040,55 +1050,56 @@ fn build_apply_expr(
 
 fn rewrite_dyn_stmts(
     stmts: &mut [Statement],
-    string_bindings: &mut BTreeSet<String>,
+    atom_bindings: &mut BTreeSet<String>,
     shapes: &BTreeMap<String, ValueShape>,
     shadowed: &BTreeSet<String>,
     seq: &mut usize,
+    used_term: &mut bool,
 ) {
     for stmt in stmts {
         match stmt {
             Statement::Let { name, ty, value } => {
-                rewrite_dyn_expr(value, string_bindings, shapes, shadowed, seq);
-                let is_str = ty.as_ref().is_some_and(|t| t.name == "String" && t.arguments.is_empty())
-                    || matches!(value, Expr::String(_))
-                    || matches!(value, Expr::Variable(v) if string_bindings.contains(v));
-                if is_str {
-                    string_bindings.insert(name.clone());
+                rewrite_dyn_expr(value, atom_bindings, shapes, shadowed, seq, used_term);
+                let is_atom = ty.as_ref().is_some_and(|t| t.name == "atom" && t.arguments.is_empty())
+                    || matches!(value, Expr::Atom(_))
+                    || matches!(value, Expr::Variable(v) if atom_bindings.contains(v));
+                if is_atom {
+                    atom_bindings.insert(name.clone());
                 } else {
-                    string_bindings.remove(name);
+                    atom_bindings.remove(name);
                 }
             }
             Statement::Return(Some(e)) | Statement::Expr(e) => {
-                rewrite_dyn_expr(e, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(e, atom_bindings, shapes, shadowed, seq, used_term);
             }
             Statement::Return(None) | Statement::Break | Statement::Continue => {}
             Statement::Block(inner) => {
-                let mut local = string_bindings.clone();
-                rewrite_dyn_stmts(inner, &mut local, shapes, shadowed, seq);
+                let mut local = atom_bindings.clone();
+                rewrite_dyn_stmts(inner, &mut local, shapes, shadowed, seq, used_term);
             }
             Statement::If { condition, then_body, else_body } => {
-                rewrite_dyn_expr(condition, string_bindings, shapes, shadowed, seq);
-                let mut t = string_bindings.clone();
-                rewrite_dyn_stmts(then_body, &mut t, shapes, shadowed, seq);
-                let mut e = string_bindings.clone();
-                rewrite_dyn_stmts(else_body, &mut e, shapes, shadowed, seq);
+                rewrite_dyn_expr(condition, atom_bindings, shapes, shadowed, seq, used_term);
+                let mut t = atom_bindings.clone();
+                rewrite_dyn_stmts(then_body, &mut t, shapes, shadowed, seq, used_term);
+                let mut e = atom_bindings.clone();
+                rewrite_dyn_stmts(else_body, &mut e, shapes, shadowed, seq, used_term);
             }
             Statement::While { condition, body } => {
-                rewrite_dyn_expr(condition, string_bindings, shapes, shadowed, seq);
-                let mut b = string_bindings.clone();
-                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq);
+                rewrite_dyn_expr(condition, atom_bindings, shapes, shadowed, seq, used_term);
+                let mut b = atom_bindings.clone();
+                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq, used_term);
             }
             Statement::For { name, iterable, body } => {
-                rewrite_dyn_expr(iterable, string_bindings, shapes, shadowed, seq);
-                let mut b = string_bindings.clone();
+                rewrite_dyn_expr(iterable, atom_bindings, shapes, shadowed, seq, used_term);
+                let mut b = atom_bindings.clone();
                 b.remove(name);
-                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq);
+                rewrite_dyn_stmts(body, &mut b, shapes, shadowed, seq, used_term);
             }
             Statement::Match { scrutinee, arms } => {
-                rewrite_dyn_expr(scrutinee, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(scrutinee, atom_bindings, shapes, shadowed, seq, used_term);
                 for arm in arms {
-                    let mut b = string_bindings.clone();
-                    rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq);
+                    let mut b = atom_bindings.clone();
+                    rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq, used_term);
                 }
             }
         }
@@ -1097,15 +1108,16 @@ fn rewrite_dyn_stmts(
 
 fn rewrite_dyn_expr(
     expr: &mut Expr,
-    string_bindings: &BTreeSet<String>,
+    atom_bindings: &BTreeSet<String>,
     shapes: &BTreeMap<String, ValueShape>,
     shadowed: &BTreeSet<String>,
     seq: &mut usize,
+    used_term: &mut bool,
 ) {
     match expr {
         Expr::Call { callee, arguments } => {
             for arg in arguments.iter_mut() {
-                rewrite_dyn_expr(arg, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(arg, atom_bindings, shapes, shadowed, seq, used_term);
             }
             if let Expr::Variable(name) = callee.as_ref() {
                 if name == "eval" && arguments.len() == 1 && !shadowed.contains("eval") {
@@ -1114,82 +1126,73 @@ fn rewrite_dyn_expr(
                     return;
                 }
                 if name == "apply" && arguments.len() == 3 && !shadowed.contains("apply") {
+                    *used_term = true;
                     if matches!(arguments[2], Expr::Array(_)) {
                         let mut drained = std::mem::take(arguments).into_iter();
                         let m = drained.next().unwrap();
                         let f = drained.next().unwrap();
                         let Expr::Array(items) = drained.next().unwrap() else { unreachable!() };
-                        *expr = build_apply_expr(m, f, items, false, shapes, seq);
+                        *expr = build_apply_expr(m, f, items, shapes, seq);
                         return;
                     }
-                    arguments[0] = clone_if_var(std::mem::replace(&mut arguments[0], Expr::Boolean(false)));
-                    arguments[1] = clone_if_var(std::mem::replace(&mut arguments[1], Expr::Boolean(false)));
                     *callee = Box::new(Expr::Variable("std::code::apply".into()));
                     return;
                 }
             }
             if let Expr::Field { base, name: fun_name } = callee.as_ref() {
                 if let Expr::Variable(mod_var) = base.as_ref() {
-                    if string_bindings.contains(mod_var) && !is_string_builtin_method(fun_name) {
+                    if atom_bindings.contains(mod_var) {
+                        *used_term = true;
                         let mod_expr = Expr::Variable(mod_var.clone());
-                        let fun_expr = if string_bindings.contains(fun_name) {
+                        let fun_expr = if atom_bindings.contains(fun_name) {
                             Expr::Variable(fun_name.clone())
                         } else {
-                            Expr::String(fun_name.clone())
+                            Expr::Atom(fun_name.clone())
                         };
                         let args = std::mem::take(arguments);
-                        *expr = build_apply_expr(mod_expr, fun_expr, args, true, shapes, seq);
+                        *expr = build_apply_expr(mod_expr, fun_expr, args, shapes, seq);
                         return;
                     }
                 }
             }
-            rewrite_dyn_expr(callee, string_bindings, shapes, shadowed, seq);
+            rewrite_dyn_expr(callee, atom_bindings, shapes, shadowed, seq, used_term);
         }
         Expr::Case { scrutinee, arms } => {
-            rewrite_dyn_expr(scrutinee, string_bindings, shapes, shadowed, seq);
+            rewrite_dyn_expr(scrutinee, atom_bindings, shapes, shadowed, seq, used_term);
             for arm in arms {
-                let mut b = string_bindings.clone();
-                rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq);
+                let mut b = atom_bindings.clone();
+                rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq, used_term);
             }
         }
         Expr::Typed { expression, .. }
         | Expr::Unary { operand: expression, .. }
         | Expr::Field { base: expression, .. }
-        | Expr::Group(expression) => rewrite_dyn_expr(expression, string_bindings, shapes, shadowed, seq),
+        | Expr::Group(expression) => rewrite_dyn_expr(expression, atom_bindings, shapes, shadowed, seq, used_term),
         Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-            rewrite_dyn_expr(left, string_bindings, shapes, shadowed, seq);
-            rewrite_dyn_expr(right, string_bindings, shapes, shadowed, seq);
+            rewrite_dyn_expr(left, atom_bindings, shapes, shadowed, seq, used_term);
+            rewrite_dyn_expr(right, atom_bindings, shapes, shadowed, seq, used_term);
         }
         Expr::Record { fields, .. } => {
             for (_, v) in fields {
-                rewrite_dyn_expr(v, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
             }
         }
         Expr::Array(items) | Expr::BinaryLiteral(items) => {
             for item in items {
-                rewrite_dyn_expr(item, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(item, atom_bindings, shapes, shadowed, seq, used_term);
             }
         }
         Expr::MapLiteral(entries) => {
             for (k, v) in entries {
-                rewrite_dyn_expr(k, string_bindings, shapes, shadowed, seq);
-                rewrite_dyn_expr(v, string_bindings, shapes, shadowed, seq);
+                rewrite_dyn_expr(k, atom_bindings, shapes, shadowed, seq, used_term);
+                rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
             }
         }
         Expr::Slice { base, start, end } => {
-            rewrite_dyn_expr(base, string_bindings, shapes, shadowed, seq);
-            if let Some(s) = start { rewrite_dyn_expr(s, string_bindings, shapes, shadowed, seq); }
-            if let Some(e) = end { rewrite_dyn_expr(e, string_bindings, shapes, shadowed, seq); }
+            rewrite_dyn_expr(base, atom_bindings, shapes, shadowed, seq, used_term);
+            if let Some(s) = start { rewrite_dyn_expr(s, atom_bindings, shapes, shadowed, seq, used_term); }
+            if let Some(e) = end { rewrite_dyn_expr(e, atom_bindings, shapes, shadowed, seq, used_term); }
         }
-        Expr::Integer(_)
-        | Expr::UnsignedInteger(_)
-        | Expr::WideInteger(_)
-        | Expr::Float(_)
-        | Expr::Boolean(_)
-        | Expr::String(_)
-        | Expr::Atom(_)
-        | Expr::Char(_)
-        | Expr::Variable(_)
-        | Expr::Comprehension { .. } => {}
+        _ => {}
     }
 }

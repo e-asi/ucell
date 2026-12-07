@@ -71,7 +71,7 @@ domain::math::module_info('debug_info').
 async fn main()->Result<String,String>{
     args:Vec<String>=vec_new();
     vec_push(args,"3");
-    return await std::code::apply("peer","calc",args);
+    return await std::code::apply('peer', 'calc', args);
 }
 ```
 

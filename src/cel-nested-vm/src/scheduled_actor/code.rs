@@ -1,16 +1,26 @@
 //! File access, verification and dynamic calls run on one lazy worker per VM.
+//! Already-loaded synchronous `std::code::apply` calls execute on a lock-free
+//! read-only fast path without hopping to the code worker thread.
 use super::{Effect, Service, WaitError};
 use crate::{owned_async::Options, Fault};
+use celc_mir::sum_layout::{Value, ValueShape};
 use std::{
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
-        Mutex,
+        Mutex, OnceLock,
     },
     thread,
     time::Duration,
 };
-use celc_mir::sum_layout::Value;
-type Handler = Box<dyn FnMut(&str, &[Value], Options) -> Result<Value, String> + Send>;
+type Handler = Box<
+    dyn FnMut(&str, &[Value], Options, Option<&ValueShape>) -> Result<Value, String> + Send,
+>;
+type FastHandler = Box<
+    dyn Fn(&str, &[Value], Options, Option<&ValueShape>) -> Option<Result<Value, String>>
+        + Send
+        + Sync,
+>;
 #[derive(Default)]
 struct State {
     handler: Option<Handler>,
@@ -18,27 +28,59 @@ struct State {
     closed: bool,
 }
 #[derive(Default)]
-pub(super) struct Driver(Mutex<State>);
+pub(super) struct Driver {
+    state: Mutex<State>,
+    fast: OnceLock<FastHandler>,
+    closed: AtomicBool,
+}
 impl Service {
     pub fn set_code_handler(
         &self,
-        handler: impl FnMut(&str, &[Value], Options) -> Result<Value, String> + Send + 'static,
+        handler: impl FnMut(&str, &[Value], Options, Option<&ValueShape>) -> Result<Value, String>
+            + Send
+            + 'static,
     ) {
-        let mut state = crate::lock(&self.owner.env.code.0);
+        let mut state = crate::lock(&self.owner.env.code.state);
         if !state.closed && state.sender.is_none() {
             state.handler = Some(Box::new(handler));
+        }
+    }
+    pub fn set_code_fast_handler(
+        &self,
+        handler: impl Fn(&str, &[Value], Options, Option<&ValueShape>) -> Option<Result<Value, String>>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        if !self.owner.env.code.closed.load(Ordering::Acquire) {
+            let _ = self.owner.env.code.fast.set(Box::new(handler));
         }
     }
 }
 impl Driver {
     pub(super) fn close(&self) {
-        let mut state = crate::lock(&self.0);
+        self.closed.store(true, Ordering::Release);
+        let mut state = crate::lock(&self.state);
         state.closed = true;
         state.handler.take();
         state.sender.take();
     }
+    pub(super) fn try_fast(
+        &self,
+        callee: &str,
+        args: &[Value],
+        options: Options,
+        result_shape: Option<&ValueShape>,
+    ) -> Option<Result<Value, String>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.fast
+            .get()
+            .and_then(|handler| handler(callee, args, options, result_shape))
+    }
     pub(super) fn submit(&self, effect: Effect) -> Result<(), Fault> {
-        let mut state = crate::lock(&self.0);
+        let mut state = crate::lock(&self.state);
         if state.closed {
             return Err(Fault::Cancelled);
         }
@@ -58,7 +100,12 @@ impl Driver {
                         let mut options = effect.execution_options();
                         options.deadline = effect.deadline();
                         let req = effect.request();
-                        let value = match handler(&req.callee, &req.arguments, options) {
+                        let value = match handler(
+                            &req.callee,
+                            &req.arguments,
+                            options,
+                            req.result_shape.as_ref(),
+                        ) {
                             Ok(v) => Value::Ok(Box::new(v)),
                             Err(message) => Value::Err(Box::new(Value::Text(message))),
                         };

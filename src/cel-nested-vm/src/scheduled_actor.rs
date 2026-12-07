@@ -1500,6 +1500,18 @@ impl ScheduledActor{
     return Ok(());
    }
   }
+  if request.callee=="std::code::apply"{
+   let mut options=state.core.current_options().unwrap_or_default();
+   options.deadline=state.core.current_deadline();
+   if let Some(outcome)=self.env.code.try_fast(&request.callee,&request.arguments,options,request.result_shape.as_ref()){
+    let value=match outcome{
+     Ok(v)=>Value::Ok(Box::new(v)),
+     Err(message)=>Value::Err(Box::new(Value::Text(message))),
+    };
+    state.core.resume(request.ticket,Some(value)).map_err(|e|crate::async_actor::fault(&e))?;
+    return Ok(());
+   }
+  }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
   let operation=celc_async_mir::builtins::timeout_base(&request.callee).unwrap_or(&request.callee);
   let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES|celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE);

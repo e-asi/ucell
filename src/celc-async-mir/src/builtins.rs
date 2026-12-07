@@ -25,12 +25,62 @@ fn signature(name:&str,parameters:&[(&str,&str)],result:Option<&str>)->Function{
 }
 /// Semantic-only signatures. Keep the original program for executable
 /// lowering so no placeholder body becomes an executable builtin entry.
+pub const STD_TERM_MANGLED:&str="__cel_type_3_std_4_term_4_Term";
+fn is_canonical_term_enum(decl:&celc_parser::EnumDecl)->bool{
+ decl.variants.len()==21
+  && decl.variants.first().is_some_and(|v|v.name=="Nil"&&v.payload.is_none())
+  && decl.variants.last().is_some_and(|v|v.name=="Char")
+}
+fn canonical_term_enum(name:&str)->celc_parser::TypeDecl{
+ use celc_parser::{EnumDecl,EnumVariant};
+ let heap_term=ty("Binary");
+ let vec_heap=Type{name:"Vec".into(),arguments:vec![heap_term.clone()]};
+ let map_heap=Type{name:"Map".into(),arguments:vec![ty("atom"),heap_term]};
+ let v=|vname:&str,payload:Option<Type>|EnumVariant{name:vname.into(),payload};
+ celc_parser::TypeDecl::Enum(EnumDecl{
+  name:name.into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),public:true,
+  variants:vec![
+   v("Nil",None),v("Bool",Some(ty("bool"))),v("Int",Some(ty("i64"))),v("UInt",Some(ty("u64"))),
+   v("Float",Some(ty("f64"))),v("Atom",Some(ty("atom"))),v("Str",Some(ty("String"))),v("Bin",Some(ty("Binary"))),
+   v("List",Some(vec_heap.clone())),v("Tuple",Some(vec_heap)),v("Map",Some(map_heap)),
+   v("I8",Some(ty("i8"))),v("U8",Some(ty("u8"))),v("I16",Some(ty("i16"))),v("U16",Some(ty("u16"))),
+   v("I32",Some(ty("i32"))),v("U32",Some(ty("u32"))),v("I128",Some(ty("i128"))),v("U128",Some(ty("u128"))),
+   v("F32",Some(ty("f32"))),v("Char",Some(ty("char"))),
+  ],
+ })
+}
+fn resolve_term_type(program:&mut Program)->String{
+ if program.types.iter().any(|t|matches!(t,celc_parser::TypeDecl::Enum(e) if e.name==STD_TERM_MANGLED)){
+  return STD_TERM_MANGLED.into();
+ }
+ if let Some(celc_parser::TypeDecl::Enum(e))=program.types.iter().find(|t|matches!(t,celc_parser::TypeDecl::Enum(e) if e.name=="Term")){
+  if is_canonical_term_enum(e){
+   return "Term".into();
+  }
+  let name="__cel_builtin_Term";
+  if !program.types.iter().any(|t|matches!(t,celc_parser::TypeDecl::Enum(e) if e.name==name)){
+   program.types.push(canonical_term_enum(name));
+  }
+  return name.into();
+ }
+ program.types.push(canonical_term_enum("Term"));
+ "Term".into()
+}
 pub fn inject(program:&Program)->Result<Program>{
  if program.items.iter().any(|item|matches!(item,Item::Function(function) if is_builtin(&function.name))){
   return Err(Error("compiler-owned async standard-library function cannot be redefined".into()));
  }
  let mut program=program.clone();
- for &(name,parameters,result) in CODE_OPERATIONS{program.items.push(Item::Function(signature(name,parameters,Some(result))));}
+ let term_ty=resolve_term_type(&mut program);
+ let vec_term_ty=format!("Vec<{term_ty}>");
+ for &(name,parameters,result) in CODE_OPERATIONS{
+  if name=="std::code::apply"{
+   let params=[("module","atom"),("function","atom"),("arguments",vec_term_ty.as_str())];
+   program.items.push(Item::Function(signature(name,&params,Some(term_ty.as_str()))));
+  }else{
+   program.items.push(Item::Function(signature(name,parameters,Some(result))));
+  }
+ }
  for function in [
   signature(OBSERVER_LISTEN,&[("port","u64")],Some("String")),
   signature(SLEEP_MS,&[("milliseconds","u64")],None),
