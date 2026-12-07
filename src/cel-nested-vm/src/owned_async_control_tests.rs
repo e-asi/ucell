@@ -438,6 +438,7 @@ fn scalar_resume_revalidates_the_file_after_mutable_access() {
         "async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}",
         &[Value::U64(8192)], Options::default(),
     );
+    frame.set_strict_audit(true);
     assert_eq!(frame.poll(256), Poll::Yielded);
     let machine = frame.machine.as_mut().unwrap();
     let body = machine.take_jit_body().unwrap().1;
@@ -504,6 +505,7 @@ fn funded_scalar_block_observes_cancellation_before_charging_entry() {
         &[Value::U64(8192)],
         Options { cancel: Some(cancel.clone()), ..Default::default() },
     );
+    frame.set_strict_audit(true);
     assert_eq!(frame.poll(256), Poll::Yielded);
     while frame.machine.as_ref().unwrap().cursor.entered {
         assert_eq!(frame.poll(1), Poll::Yielded);
@@ -3113,4 +3115,92 @@ fn default_4096_poll_budget_yields_on_long_loop_instead_of_running_to_completion
         }
     }
     assert!(polls > 10, "expected multi-poll cooperative execution, got {polls} polls");
+}
+
+#[test]
+fn native_fiber_work_stealing_migration_quantum_64_preserves_exact_results() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let source = "async fn entry(n:u64)->u64{
+        m:Map<u64,u64>=#{};
+        v:Vec<u64>=vec_with_capacity(n);
+        i:u64=0;
+        while i<n {
+            vec_push(v,i);
+            map_put(m,i,i*3);
+            i+=1;
+        }
+        acc:u64=0;
+        j:u64=0;
+        while j<n {
+            acc+=v[j];
+            j+=1;
+        }
+        return acc + len(m);
+    }";
+    let queue: Arc<Mutex<VecDeque<(u64, Frame)>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mut expected_total = 0u64;
+    for k in 0..64u64 {
+        let n = 64 + (k % 8) * 16;
+        expected_total += n * (n - 1) / 2 + n;
+        let f = frame(source, &[Value::U64(n)], Options::default());
+        queue.lock().unwrap().push_back((n, f));
+    }
+
+    let completed_sum = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let completed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let q = Arc::clone(&queue);
+            let sum = Arc::clone(&completed_sum);
+            let cnt = Arc::clone(&completed_count);
+            scope.spawn(move || loop {
+                let task = q.lock().unwrap().pop_front();
+                let Some((n, mut f)) = task else {
+                    if cnt.load(Ordering::Acquire) == 64 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                    continue;
+                };
+                match f.poll(64) {
+                    Poll::Yielded => {
+                        assert_eq!(f.stats.jit_frames, "native-stack");
+                        q.lock().unwrap().push_back((n, f));
+                    }
+                    Poll::Complete(Some(Value::U64(val))) => {
+                        assert_eq!(val, n * (n - 1) / 2 + n);
+                        assert_eq!(f.stats.jit_frames, "native-stack");
+                        sum.fetch_add(val, Ordering::AcqRel);
+                        cnt.fetch_add(1, Ordering::AcqRel);
+                    }
+                    other => panic!("unexpected poll outcome for n={n}: {other:?}"),
+                }
+            });
+        }
+    });
+    assert_eq!(completed_count.load(Ordering::Acquire), 64);
+    assert_eq!(completed_sum.load(Ordering::Acquire), expected_total);
+}
+
+#[test]
+fn native_fiber_cancel_and_drop_unwind_cleanly() {
+    let source = "async fn entry(n:u64)->u64{
+        v:Vec<u64>=vec_with_capacity(n);
+        i:u64=0;
+        while i<n { vec_push(v,i); i+=1; }
+        return len(v);
+    }";
+    for idx in 0..64u64 {
+        let mut f = frame(source, &[Value::U64(100_000)], Options::default());
+        assert_eq!(f.poll(64), Poll::Yielded);
+        assert_eq!(f.stats.jit_frames, "native-stack");
+        if idx % 2 == 0 {
+            f.cancel();
+            assert_eq!(f.poll(64), Poll::Failed(Error::Cancelled));
+        } else {
+            drop(f);
+        }
+    }
 }

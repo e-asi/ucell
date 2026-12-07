@@ -3239,10 +3239,10 @@ pub(super) fn compile_function(
                                 DirectTableOp::AtomicFetchAddU64 => 2,
                                 _ => unreachable!(),
                             };
-                            let base = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_FAST_U64_PTR);
-                            let has_base = builder.ins().icmp_imm(IntCC::NotEqual, base, 0);
+                            let cached_id = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_CACHED_ATOMIC_ID);
                             let has_id = builder.ins().icmp_imm(IntCC::NotEqual, id, 0);
-                            let fast_ok = builder.ins().band(has_base, has_id);
+                            let id_eq = builder.ins().icmp(IntCC::Equal, cached_id, id);
+                            let fast_ok = builder.ins().band(has_id, id_eq);
                             let check_slot_blk = builder.create_block();
                             let fast_op_blk = builder.create_block();
                             let slow_blk = builder.create_block();
@@ -3253,21 +3253,22 @@ pub(super) fn compile_function(
                             builder.ins().brif(fast_ok, check_slot_blk, &[], slow_blk, &[]);
 
                             builder.switch_to_block(check_slot_blk);
-                            let idx = builder.ins().band_imm(id, 4095);
-                            let off = builder.ins().ishl_imm(idx, 4);
-                            let slot_addr = builder.ins().iadd(base, off);
-                            let slot_id = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                            let closed_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CACHED_ATOMIC_CLOSED_PTR);
+                            let closed = builder.ins().load(types::I8, MemFlags::trusted(), closed_ptr, 0);
                             if !cfg!(target_arch = "x86_64") {
                                 builder.ins().fence();
                             }
-                            let id_eq = builder.ins().icmp(IntCC::Equal, slot_id, id);
-                            builder.ins().brif(id_eq, fast_op_blk, &[], slow_blk, &[]);
+                            let is_open = builder.ins().icmp_imm(IntCC::Equal, closed, 0);
+                            builder.ins().brif(is_open, fast_op_blk, &[], slow_blk, &[]);
 
                             builder.switch_to_block(fast_op_blk);
-                            let val_addr = builder.ins().iadd_imm(slot_addr, 8);
+                            let val_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CACHED_ATOMIC_VAL_PTR);
                             let zero_tag = builder.ins().iconst(types::I8, 0);
                             match dop {
                                 DirectTableOp::AtomicLoadU64 => {
+                                    if !cfg!(target_arch = "x86_64") {
+                                        builder.ins().fence();
+                                    }
                                     let loaded = builder.ins().load(types::I64, MemFlags::trusted(), val_addr, 0);
                                     if !cfg!(target_arch = "x86_64") {
                                         builder.ins().fence();

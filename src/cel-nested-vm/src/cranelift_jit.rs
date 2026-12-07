@@ -37,6 +37,8 @@ mod binary;
 mod branches;
 #[path = "cranelift_jit/codecs.rs"]
 mod codecs;
+#[path = "cranelift_jit/fiber.rs"]
+pub(crate) mod fiber;
 #[path = "cranelift_jit/heap_cells.rs"]
 mod heap_cells;
 mod host_heap;
@@ -179,19 +181,27 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cached_table: Option<crate::concurrent::TableSlot>,
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
-    pub(in crate::cranelift_jit) atomic_fast_u64_ptr: *const u8,
+    pub(in crate::cranelift_jit) cached_atomic: Option<crate::concurrent::TableSlot>,
+    pub(in crate::cranelift_jit) cached_atomic_id: u64,
+    pub(in crate::cranelift_jit) cached_atomic_closed_ptr: *const u8,
+    pub(in crate::cranelift_jit) cached_atomic_val_ptr: *const u64,
     pub(in crate::cranelift_jit) call_rem_depth: u64,
     pub(in crate::cranelift_jit) used_resumable_bridge: bool,
     pub(in crate::cranelift_jit) cancel: Option<&'a Arc<AtomicBool>>,
     pub(in crate::cranelift_jit) resumable_host: Option<&'a dyn ResumableCalleeHost>,
     pub(in crate::cranelift_jit) bridge_error: Option<Error>,
     pub(in crate::cranelift_jit) native_frames: Vec<crate::owned_async::FrameLocation>,
+    pub(in crate::cranelift_jit) fiber_yielder: *const (),
+    pub(in crate::cranelift_jit) last_yield_fuel: u64,
+    pub(in crate::cranelift_jit) in_fiber: bool,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
-pub(super) const OFF_ATOMIC_FAST_U64_PTR: i32 = offset_of!(JitContext, atomic_fast_u64_ptr) as i32;
+pub(super) const OFF_CACHED_ATOMIC_ID: i32 = offset_of!(JitContext, cached_atomic_id) as i32;
+pub(super) const OFF_CACHED_ATOMIC_CLOSED_PTR: i32 = offset_of!(JitContext, cached_atomic_closed_ptr) as i32;
+pub(super) const OFF_CACHED_ATOMIC_VAL_PTR: i32 = offset_of!(JitContext, cached_atomic_val_ptr) as i32;
 pub(super) const OFF_CALL_REM_DEPTH: i32 = offset_of!(JitContext, call_rem_depth) as i32;
 impl Drop for JitContext<'_> {
     fn drop(&mut self) {
@@ -328,6 +338,9 @@ pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
 
     ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
     if ctx.quantum_limit != u64::MAX && ctx.fuel_used >= ctx.quantum_limit {
+        if !ctx.fiber_yielder.is_null() {
+            return fiber::suspend_at_safepoint(ctx);
+        }
         ctx.fault = FAULT_QUANTUM;
         return FAULT_QUANTUM as u8;
     }
@@ -875,11 +888,11 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             let Some(mut rebuilt) = map::budgeted_clone(ctx, slots[0] as usize) else { return false; };
             // Keys are immutable. Detach only values, preserving the copied index and order.
             let ok = match &mut rebuilt {
-                map::JitMap::Scalar { entries, .. } => std::rc::Rc::get_mut(entries)
+                map::JitMap::Scalar { entries, .. } => std::sync::Arc::get_mut(entries)
                     .expect("budgeted_clone returns unique Rc")
                     .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value))),
-                map::JitMap::Multi { entries, .. } => std::rc::Rc::get_mut(entries)
+                map::JitMap::Multi { entries, .. } => std::sync::Arc::get_mut(entries)
                     .expect("budgeted_clone returns unique Rc")
                     .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
@@ -1440,6 +1453,14 @@ impl EntryCache {
         }
         slot.get().expect("initialized under compiler lock").as_deref().map_err(Clone::clone)
     }
+
+    pub(crate) fn require_arc<'a>(
+        &self, entry: &str, lookup: impl Fn(&str) -> Option<(usize, &'a Function)>,
+    ) -> Result<Arc<CompiledProgram>, CompileFailure> {
+        let _ = self.require(entry, &lookup)?;
+        let (id, _) = lookup(entry).ok_or_else(|| format!("unknown JIT entry {entry}"))?;
+        self.entries[id].get().expect("initialized").clone()
+    }
 }
 
 fn can_bridge_signature(func: &Function) -> bool {
@@ -1760,6 +1781,45 @@ impl CompiledProgram {
         self.run_with_hosts(entry, parameters, options, table_point_host, None, charge_entry_copy, quantum_limit, run_stackless)
     }
 
+    pub(super) fn run_inside_fiber(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        base_options: &Options,
+        charge_entry_copy: bool,
+        first_resume: fiber::FiberResume,
+        yielder: &corosensei::Yielder<fiber::FiberResume, fiber::FiberYield>,
+    ) -> Outcome {
+        if first_resume.force_fault != 0 {
+            return Outcome {
+                reply: None,
+                output: Vec::new(),
+                stats: Stats { backend: "cranelift-jit", jit_frames: "native-stack", ..Stats::default() },
+                error: Some(Error::Cancelled),
+            };
+        }
+        let table_point_host = first_resume.table_point_host.map(|p| unsafe { &*p });
+        let mut turn_opts = base_options.clone();
+        turn_opts.deadline = first_resume.has_deadline.then_some(first_resume.deadline);
+        self.run_with_hosts_inner(
+            entry,
+            parameters,
+            &turn_opts,
+            table_point_host,
+            None,
+            charge_entry_copy,
+            Some(first_resume.quantum_limit),
+            Some((yielder as *const _ as *const (), first_resume.cancel_ptr)),
+            fiber::FIBER_USABLE_STACK_BYTES,
+        )
+        .unwrap_or_else(|| Outcome {
+            reply: None,
+            output: Vec::new(),
+            stats: Stats { backend: "cranelift-jit", ..Stats::default() },
+            error: Some(Error::InvalidPlan("missing JIT entry in fiber".into())),
+        })
+    }
+
     pub(crate) fn run_with_hosts(
         &self,
         entry: &str,
@@ -1771,10 +1831,33 @@ impl CompiledProgram {
         quantum_limit: Option<u64>,
         run_stackless: impl FnOnce() -> Outcome,
     ) -> Option<Outcome> {
-        let info = self.entries.get(entry)?;
-        // Some embedding platforms cannot report native stack bounds. Choose
-        // the heap-frame JIT there, before importing values or running effects.
         let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
+        self.run_with_hosts_inner(
+            entry,
+            parameters,
+            options,
+            table_point_host,
+            resumable_host,
+            charge_entry_copy,
+            quantum_limit,
+            None,
+            available_stack,
+        )
+    }
+
+    fn run_with_hosts_inner(
+        &self,
+        entry: &str,
+        parameters: &[Value],
+        options: &Options,
+        table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        resumable_host: Option<&dyn ResumableCalleeHost>,
+        charge_entry_copy: bool,
+        quantum_limit: Option<u64>,
+        fiber_cfg: Option<(*const (), *const AtomicBool)>,
+        available_stack: usize,
+    ) -> Option<Outcome> {
+        let info = self.entries.get(entry)?;
         let make_outcome = |reply, stats, error| Outcome {
             reply,
             output: Vec::new(),
@@ -1789,17 +1872,22 @@ impl CompiledProgram {
         }
 
         // Pre-entry control checks.
-        if let Some(flag) = &options.cancel {
-            if flag.load(Ordering::Acquire) {
-                return Some(make_outcome(
-                    None,
-                    Stats {
-                        backend: "cranelift-jit",
-                        ..Stats::default()
-                    },
-                    Some(Error::Cancelled),
-                ));
-            }
+        let effective_cancel_ptr = match fiber_cfg {
+            Some((_, ptr)) => ptr,
+            None => options
+                .cancel
+                .as_ref()
+                .map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
+        };
+        if !effective_cancel_ptr.is_null() && unsafe { &*effective_cancel_ptr }.load(Ordering::Acquire) {
+            return Some(make_outcome(
+                None,
+                Stats {
+                    backend: "cranelift-jit",
+                    ..Stats::default()
+                },
+                Some(Error::Cancelled),
+            ));
         }
         if let Some(deadline) = options.deadline {
             if Instant::now() >= deadline {
@@ -1855,10 +1943,6 @@ impl CompiledProgram {
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
         let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
         let table_reg_owner = table_point_host.and_then(|h| h.table_registry_owner());
-        let atomic_fast_ptr = table_reg_owner
-            .map(|(_, r)| r.fast_u64_ptr())
-            .or_else(|| table_point_host.and_then(|h| h.atomic_registry()).map(|r| r.fast_u64_ptr()))
-            .unwrap_or(std::ptr::null());
         let init_binary_headers_ptr = if init_binary_headers.capacity() > 0 {
             init_binary_headers.as_ptr()
         } else {
@@ -1898,10 +1982,7 @@ impl CompiledProgram {
             fuel_used: 0,
             quantum_limit: q_limit,
             slice_granted: initial_slice,
-            cancel_ptr: options
-                .cancel
-                .as_ref()
-                .map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
+            cancel_ptr: effective_cancel_ptr,
             has_deadline: options.deadline.is_some(),
             deadline: options.deadline.unwrap_or_else(Instant::now),
             arg_slots,
@@ -1955,13 +2036,19 @@ impl CompiledProgram {
             cached_table: None,
             pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
             table_registry: table_reg_owner,
-            atomic_fast_u64_ptr: atomic_fast_ptr,
+            cached_atomic: None,
+            cached_atomic_id: 0,
+            cached_atomic_closed_ptr: std::ptr::null(),
+            cached_atomic_val_ptr: std::ptr::null(),
             call_rem_depth: options.max_depth as u64,
             used_resumable_bridge: false,
             cancel: options.cancel.as_ref(),
             resumable_host,
             bridge_error: None,
             native_frames: Vec::new(),
+            fiber_yielder: fiber_cfg.map_or(std::ptr::null(), |(y, _)| y),
+            last_yield_fuel: 0,
+            in_fiber: fiber_cfg.is_some(),
         };
         let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
@@ -2317,7 +2404,7 @@ fn materialize_host_map(
             };
             hm.insert(k_slot, v_slot);
         }
-        Some(map::JitMap::Scalar { max_len, entries: std::rc::Rc::new(hm) })
+        Some(map::JitMap::Scalar { max_len, entries: std::sync::Arc::new(hm) })
     } else {
         let mut hm = map::OrderedTable::new();
         let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
@@ -2335,7 +2422,7 @@ fn materialize_host_map(
             key_slots: k_slots,
             val_slots: v_slots,
             max_len,
-            entries: std::rc::Rc::new(hm),
+            entries: std::sync::Arc::new(hm),
         })
     }
 }

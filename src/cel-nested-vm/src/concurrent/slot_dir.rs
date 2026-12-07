@@ -44,6 +44,11 @@ impl<T> SlotEntry<T> {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    #[inline]
+    pub(crate) fn closed_ptr(&self) -> *const u8 {
+        &self.closed as *const AtomicBool as *const u8
+    }
 }
 
 // A checked, non-empty ArcSwap guard. Expose the entry, never its Arc.

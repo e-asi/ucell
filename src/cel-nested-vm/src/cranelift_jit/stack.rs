@@ -114,7 +114,7 @@ impl StackPlan {
 // and returns cross in the existing scratch ABI; all accounting, arena
 // handles and side effects stay in the original invocation.
 pub(super) extern "C" fn grow(ctx: &mut JitContext<'_>, depth: u64, entry: EntryTrampoline) -> i32 {
-    if depth == 0 {
+    if ctx.in_fiber || depth == 0 {
         return FAULT_DEPTH as i32;
     }
     let saved = ctx.stack_floor;

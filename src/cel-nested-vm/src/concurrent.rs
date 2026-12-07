@@ -160,28 +160,11 @@ impl Resources {
         self.by_heir.entry(heir).or_default().insert(id);
     }
 }
-#[repr(C)]
-pub(super) struct FastAtomicU64 {
-    pub(super) id: AtomicU64,
-    pub(super) val: AtomicU64,
-}
-const _: () = assert!(std::mem::size_of::<FastAtomicU64>() == 16);
-
-impl Default for FastAtomicU64 {
-    fn default() -> Self {
-        Self {
-            id: AtomicU64::new(0),
-            val: AtomicU64::new(0),
-        }
-    }
-}
-
 pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
 
 pub(crate) struct Registry {
     resources: Arc<RwLock<Resources>>,
     slots: slot_dir::SlotDirectory<Resource>,
-    fast_u64: Arc<[FastAtomicU64]>,
     waiters: mutex::Waiters,
     reclaimer: Arc<reclaim::Reclaimer>,
 }
@@ -191,7 +174,6 @@ impl Default for Registry {
         Self {
             resources: Arc::default(),
             slots: slot_dir::SlotDirectory::default(),
-            fast_u64: (0..MAX_RESOURCES).map(|_| FastAtomicU64::default()).collect(),
             waiters: mutex::Waiters::default(),
             reclaimer: Arc::default(),
         }
@@ -415,21 +397,6 @@ impl Registry {
         };
         let id = slot_dir::encode_handle(slot_idx, gen_tag);
         let is_table = matches!(resource, Resource::Table(_));
-        let resource = match resource {
-            Resource::Atomic(atomic::Atomic::Unsigned(cell)) => {
-                let initial = cell.into_inner();
-                self.fast_u64[slot_idx].val.store(initial, Ordering::Relaxed);
-                self.fast_u64[slot_idx].id.store(id, Ordering::Release);
-                Resource::Atomic(atomic::Atomic::UnsignedSlot {
-                    pool: Arc::clone(&self.fast_u64),
-                    slot: slot_idx,
-                })
-            }
-            other => {
-                self.fast_u64[slot_idx].id.store(0, Ordering::Release);
-                other
-            }
-        };
         self.slots.install(slot_idx, id, owner, resource);
         if is_table {
             state.table_ids.insert(id);
@@ -467,7 +434,6 @@ impl Registry {
             if handles.is_empty() {
                 state.by_owner.remove(&owner);
             }
-            self.fast_u64[slot_idx].id.store(0, Ordering::Release);
             let entry = self.slots.detach_slot(slot_idx, id);
             state.free_slots.push(slot_idx);
             entry
@@ -524,7 +490,6 @@ impl Registry {
                 state.table_ids.remove(&id);
                 debug_assert_eq!(creator, owner);
                 state.unregister_name(id);
-                self.fast_u64[slot_idx].id.store(0, Ordering::Release);
                 detached.push(self.slots.detach_slot(slot_idx, id));
                 state.free_slots.push(slot_idx);
             }
@@ -559,9 +524,6 @@ impl Registry {
         Self::dispose_tables_with(&self.resources, &self.reclaimer, tables);
     }
     pub(crate) fn finish(&self) {
-        for slot in self.fast_u64.iter() {
-            slot.id.store(0, Ordering::Release);
-        }
         self.slots.drain_all();
         self.reclaimer.finish();
     }
@@ -1043,25 +1005,17 @@ impl Registry {
     }
 
     #[inline]
-    pub(crate) fn fast_u64_ptr(&self) -> *const u8 {
-        self.fast_u64.as_ptr() as *const u8
+    pub(crate) fn clone_atomic_u64_slot(&self, id: u64) -> Option<(TableSlot, *const u8, *const u64)> {
+        let slot = self.slots.clone_arc(id)?;
+        let Resource::Atomic(cell) = slot.value() else {
+            return None;
+        };
+        let val_ptr = cell.unsigned_cell_ptr()?;
+        let closed_ptr = slot.closed_ptr();
+        Some((slot, closed_ptr, val_ptr))
     }
 
     pub(crate) fn atomic_u64(&self, op: AtomicU64Op, id: u64, arg: u64) -> Result<u64, String> {
-        let fast = &self.fast_u64[slot_dir::slot_index(id)];
-        if id != 0 && fast.id.load(Ordering::Acquire) == id {
-            return match op {
-                AtomicU64Op::Load => Ok(fast.val.load(Ordering::SeqCst)),
-                AtomicU64Op::Store => {
-                    fast.val.store(arg, Ordering::SeqCst);
-                    Ok(1)
-                }
-                AtomicU64Op::FetchAdd => fast
-                    .val
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(arg))
-                    .map_err(|_| "atomic u64 addition overflow".into()),
-            };
-        }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -1566,5 +1520,89 @@ mod reclaim_tests {
         });
         let state = pool.resources.read().unwrap();
         assert_eq!((state.rows, state.bytes, state.reserved), (0, 0, 0));
+    }
+
+    #[test]
+    fn atomic_u64_slot_reuse_never_corrupts_new_generation_across_100k_cycles() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let pool = Arc::new(Registry::default());
+        let scope = Arc::new(AtomicBool::new(true));
+        let weak = Arc::downgrade(&scope);
+        let current_id = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Seed initial handle.
+        let mut owns = false;
+        let Action::Reply(Value::U64(first_id)) = pool
+            .execute(1, &weak, "atomic", "new_u64", &mut [Value::U64(0)], &mut owns)
+            .unwrap()
+        else {
+            panic!("expected atomic handle");
+        };
+        current_id.store(first_id, Ordering::Release);
+
+        let pool_w = Arc::clone(&pool);
+        let id_w = Arc::clone(&current_id);
+        let stop_w = Arc::clone(&stop);
+
+        // Hammer thread: continuously writes 0xDEAD / fetch_add(1) to the published
+        // handle (and a cached slot pointer mirroring JIT fast-path behavior).
+        let hammer = std::thread::spawn(move || {
+            let mut cached: Option<(TableSlot, *const u8, *const u64)> = None;
+            while !stop_w.load(Ordering::Relaxed) {
+                let id = id_w.load(Ordering::Acquire);
+                if id == 0 {
+                    continue;
+                }
+                let _ = pool_w.atomic_u64(AtomicU64Op::Store, id, 0xDEAD_BEEF);
+                let _ = pool_w.atomic_u64(AtomicU64Op::FetchAdd, id, 1);
+                // Also exercise the cached-slot path used by Cranelift JIT.
+                let hit = cached
+                    .as_ref()
+                    .is_some_and(|(s, cptr, _)| s.id == id && unsafe { **cptr } == 0);
+                if hit {
+                    let (_, _, vptr) = cached.as_ref().unwrap();
+                    let cell = unsafe { &*(*vptr as *const AtomicU64) };
+                    cell.store(0xCAFE_BABE, Ordering::SeqCst);
+                } else {
+                    cached = pool_w.clone_atomic_u64_slot(id);
+                }
+            }
+        });
+
+        let mut active_id = first_id;
+        for _ in 0..100_000u32 {
+            // Close old handle (releases its slot for immediate reuse).
+            let closed = pool
+                .execute(1, &weak, "atomic", "close", &mut [Value::U64(active_id)], &mut owns)
+                .unwrap();
+            assert!(matches!(closed, Action::Reply(Value::Bool(true))));
+            // Closed handle must strictly reject subsequent operations.
+            assert!(pool.atomic_u64(AtomicU64Op::Load, active_id, 0).is_err());
+            assert!(pool.atomic_u64(AtomicU64Op::Store, active_id, 7).is_err());
+            assert!(pool.atomic_u64(AtomicU64Op::FetchAdd, active_id, 1).is_err());
+
+            // Allocate a brand-new u64 atomic (reuses slot 0 immediately).
+            let Action::Reply(Value::U64(new_id)) = pool
+                .execute(1, &weak, "atomic", "new_u64", &mut [Value::U64(0)], &mut owns)
+                .unwrap()
+            else {
+                panic!("expected atomic handle");
+            };
+            assert_ne!(new_id, active_id);
+            // Before publishing `new_id` to the hammer thread, no stale write from
+            // `active_id` may EVER contaminate the new atomic's value.
+            let val = pool.atomic_u64(AtomicU64Op::Load, new_id, 0).unwrap();
+            assert_eq!(val, 0, "stale handle corrupted newly allocated atomic");
+
+            active_id = new_id;
+            current_id.store(new_id, Ordering::Release);
+        }
+
+        stop.store(true, Ordering::Release);
+        hammer.join().unwrap();
+        let _ = pool.execute(1, &weak, "atomic", "close", &mut [Value::U64(active_id)], &mut owns);
+        pool.finish();
     }
 }

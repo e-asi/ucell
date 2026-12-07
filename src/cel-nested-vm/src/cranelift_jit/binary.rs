@@ -1,15 +1,46 @@
-//! Managed `Binary` (`CowBinary`: inline small-bytes up to 23 bytes, or `Rc<Vec<u8>>` + `(start, end)` sub-binary view)
+//! Managed `Binary` (`CowBinary`: inline small-bytes up to 23 bytes, or `Arc<Vec<u8>>` + `(start, end)` sub-binary view)
 //! runtime helpers for Tier 1 Cranelift JIT.
 //!
 //! - Small binaries (<= 23 bytes, including 8-byte keys/values `<<i:64/big>>`) stay inline with zero heap allocation.
 //! - `binary:slice` and `rest/binary` pattern matching are O(1) zero-copy sub-binary views.
-//! - `clone(bin)` is an O(1) inline copy or `Rc::clone` with zero byte copy.
+//! - `clone(bin)` is an O(1) inline copy or `Arc::clone` with zero byte copy.
 //! - `binary:push` / `binary:push_pair` append in-place in O(1) when inline or exclusively owned.
 
 use std::cell::UnsafeCell;
 use std::ops::Deref;
-use std::rc::Rc;
+use std::sync::Arc;
 use celc_mir::sum_layout::max_heap_bytes;
+
+/// Thread-safe handle for copy-on-write byte buffers owned by a single active
+/// (possibly suspended and work-stolen) JIT invocation. Views never escape a
+/// single `JitContext` concurrently across threads; `Arc` ensures atomic
+/// reference counting when a suspended invocation migrates between workers.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedBytes(Arc<UnsafeCell<Vec<u8>>>);
+
+// SAFETY: A `JitContext` (and every `CowBinary` inside it) is exclusively owned
+// by one worker thread at a time; migrating it between workers transfers sole
+// ownership of all handles sharing `SharedBytes`.
+unsafe impl Send for SharedBytes {}
+
+impl SharedBytes {
+    #[inline]
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(UnsafeCell::new(bytes)))
+    }
+    #[inline]
+    fn get(&self) -> *mut Vec<u8> {
+        self.0.get()
+    }
+    #[inline]
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+    #[inline]
+    fn as_ptr(&self) -> *const UnsafeCell<Vec<u8>> {
+        Arc::as_ptr(&self.0)
+    }
+}
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
@@ -25,7 +56,7 @@ pub enum CowBinary {
         // Only the active single-threaded JIT invocation holds these views.
         // Slices [start..end] are immutable forever; appends only extend past
         // vec.len() when end == vec.len(), returning a new handle.
-        data: Rc<UnsafeCell<Vec<u8>>>,
+        data: SharedBytes,
         start: usize,
         end: usize,
     },
@@ -56,7 +87,7 @@ impl CowBinary {
             Self::Inline { len: bytes.len() as u8, buf }
         } else {
             let end = bytes.len();
-            Self::Shared { data: Rc::new(UnsafeCell::new(bytes)), start: 0, end }
+            Self::Shared { data: SharedBytes::new(bytes), start: 0, end }
         }
     }
 
@@ -99,7 +130,7 @@ impl CowBinary {
         match self {
             Self::Inline { .. } => unreachable!("sub_len > INLINE_BIN_CAP"),
             Self::Shared { data, start: base, .. } => Some(Self::Shared {
-                data: Rc::clone(data),
+                data: data.clone(),
                 start: *base + start,
                 end: *base + end,
             }),
@@ -154,7 +185,7 @@ pub(super) fn binary_slice<'a>(ctx: &'a JitContext, idx: usize) -> Option<&'a [u
 #[inline]
 fn compute_write_cap(view: &CowBinary) -> u64 {
     match view {
-        CowBinary::Shared { data, start, end } if *start == 0 && Rc::strong_count(data) == 1 => {
+        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
             let vec = unsafe { &*data.get() };
             if vec.len() == *end {
                 vec.capacity().min(max_heap_bytes()) as u64
@@ -358,7 +389,7 @@ pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> 
 fn refresh_shared_headers(ctx: &mut JitContext, shared_ptr: *const UnsafeCell<Vec<u8>>, base: *const u8) {
     for (i, bin) in ctx.binaries.iter().enumerate() {
         if let CowBinary::Shared { data, start, .. } = bin {
-            if Rc::as_ptr(data) == shared_ptr {
+            if data.as_ptr() == shared_ptr {
                 ctx.binary_headers[i].ptr = unsafe { base.add(*start) };
             }
         }
@@ -386,7 +417,7 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
         return push_view(ctx, CowBinary::Inline { len: total as u8, buf }).unwrap_or(0);
     }
     if let CowBinary::Shared { data, start, end } = &ctx.binaries[idx] {
-        let data_rc = Rc::clone(data);
+        let data_rc = data.clone();
         let start = *start;
         let end = *end;
         let vec = unsafe { &mut *data_rc.get() };
@@ -398,7 +429,7 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
             let new_cap = vec.capacity();
             let new_ptr = vec.as_ptr();
             if new_ptr != old_ptr {
-                refresh_shared_headers(ctx, Rc::as_ptr(&data_rc), new_ptr);
+                refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
             }
             if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
                 return 0;
@@ -468,7 +499,7 @@ pub(super) extern "C" fn jit_binary_push(
                 }
                 let ptr = owned.as_ptr();
                 ctx.binaries[idx] = CowBinary::Shared {
-                    data: Rc::new(UnsafeCell::new(owned)),
+                    data: SharedBytes::new(owned),
                     start: 0,
                     end: total,
                 };
@@ -476,7 +507,7 @@ pub(super) extern "C" fn jit_binary_push(
                 ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
                 return handle;
             }
-            CowBinary::Shared { data, start, end } if *start == 0 && Rc::strong_count(data) == 1 => {
+            CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
                 let vec = unsafe { &mut *data.get() };
                 if vec.len() == *end {
                     let old_cap = vec.capacity();
@@ -635,3 +666,5 @@ pub(super) fn recycle_buffers(
         }
     });
 }
+
+const _: fn() = || { fn assert_send<T: Send>() {} assert_send::<CowBinary>(); };

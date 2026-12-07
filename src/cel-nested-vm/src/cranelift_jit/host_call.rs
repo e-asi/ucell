@@ -1636,7 +1636,25 @@ pub(super) extern "C" fn jit_atomic_u64(
         1 => crate::concurrent::AtomicU64Op::Store,
         _ => crate::concurrent::AtomicU64Op::FetchAdd,
     };
-    let res = reg.atomic_u64(aop, id, arg);
+    let res = if let Some((slot, closed_ptr, val_ptr)) = reg.clone_atomic_u64_slot(id) {
+        let r = match slot.value() {
+            crate::concurrent::Resource::Atomic(cell) => cell.execute_u64(aop, arg),
+            _ => Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        ctx.cached_atomic = Some(slot);
+        ctx.cached_atomic_id = id;
+        ctx.cached_atomic_closed_ptr = closed_ptr;
+        ctx.cached_atomic_val_ptr = val_ptr;
+        r
+    } else {
+        if ctx.cached_atomic_id == id {
+            ctx.cached_atomic = None;
+            ctx.cached_atomic_id = 0;
+            ctx.cached_atomic_closed_ptr = std::ptr::null();
+            ctx.cached_atomic_val_ptr = std::ptr::null();
+        }
+        Err("closed, foreign or incorrect shared resource handle".into())
+    };
     write_result_u64_unmetered(ctx, res)
 }
 

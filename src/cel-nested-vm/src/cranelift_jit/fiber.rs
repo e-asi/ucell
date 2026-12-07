@@ -1,0 +1,328 @@
+//! Pooled, suspendable native-stack fibers for Tier 1 Cranelift JIT.
+//!
+//! Eliminates the 200x quantum-exhaustion fallback cliff by suspending the
+//! Cranelift machine-code stack directly at `jit_safepoint` when a scheduler
+//! slice expires, then resuming it on any worker thread in ~20 ns with zero
+//! wasted work and zero fallback to `resumable_jit`.
+//!
+//! Memory contract:
+//! - Stacks are virtually reserved (`1 MiB` + hardware guard page via
+//!   `corosensei::stack::DefaultStack`), lazily committing only the touched
+//!   physical pages (~16–64 KiB).
+//! - Stacks are recycled through a 2-tier pool (Worker TLS cache of 4 hot
+//!   stacks -> bounded global pool of 64 stacks).
+//! - Only actively running/CPU-yielded segments hold a stack; parked actors
+//!   waiting on `SegmentExit::Await` hold zero fiber stacks (~755 B RSS).
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use celc_mir::sum_layout::Value;
+use corosensei::stack::{DefaultStack, Stack, StackPointer};
+use corosensei::{Coroutine, CoroutineResult, Yielder};
+
+use super::{CompiledProgram, JitContext, FAULT_CANCELLED, FAULT_DEADLINE, FUEL_SLICE};
+use crate::eval::{Options, Outcome};
+use crate::owned_async::DirectSendHost;
+
+/// Virtual reservation size for each pooled fiber stack (1 MiB + guard page).
+const FIBER_STACK_BYTES: usize = 1024 * 1024;
+/// Usable stack budget reported to `StackPlan::run` inside a fiber (leaves
+/// 64 KiB headroom for host C-ABI calls / `jit_safepoint` / panic frames).
+pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
+
+const TLS_POOL_CAP: usize = 4;
+const GLOBAL_POOL_CAP: usize = 64;
+
+thread_local! {
+    static TLS_STACK_POOL: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
+}
+
+fn global_pool() -> &'static Mutex<Vec<DefaultStack>> {
+    static POOL: OnceLock<Mutex<Vec<DefaultStack>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// RAII handle to a pooled `DefaultStack` that automatically returns the stack
+/// to the worker TLS pool (or bounded global pool) on drop.
+pub(super) struct PooledStack(Option<DefaultStack>);
+
+impl PooledStack {
+    fn acquire() -> Result<Self, std::io::Error> {
+        if let Some(stack) = TLS_STACK_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+        {
+            return Ok(Self(Some(stack)));
+        }
+        if let Some(stack) = global_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Ok(Self(Some(stack)));
+        }
+        DefaultStack::new(FIBER_STACK_BYTES).map(|s| Self(Some(s)))
+    }
+}
+
+impl Drop for PooledStack {
+    fn drop(&mut self) {
+        let mut stack_opt = self.0.take();
+        if stack_opt.is_none() {
+            return;
+        }
+        let _ = TLS_STACK_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < TLS_POOL_CAP {
+                if let Some(stack) = stack_opt.take() {
+                    pool.push(stack);
+                }
+            }
+        });
+        if let Some(stack) = stack_opt {
+            let mut global = global_pool().lock().unwrap_or_else(|e| e.into_inner());
+            if global.len() < GLOBAL_POOL_CAP {
+                global.push(stack);
+            }
+            // Otherwise drop `stack` to release virtual/physical pages back to OS.
+        }
+    }
+}
+
+unsafe impl Stack for PooledStack {
+    #[inline]
+    fn base(&self) -> StackPointer {
+        self.0.as_ref().expect("live pooled stack").base()
+    }
+
+    #[inline]
+    fn limit(&self) -> StackPointer {
+        self.0.as_ref().expect("live pooled stack").limit()
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    fn teb_fields(&self) -> corosensei::stack::StackTebFields {
+        self.0.as_ref().expect("live pooled stack").teb_fields()
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    fn update_teb_fields(&mut self, stack_limit: usize, guaranteed_stack_bytes: usize) {
+        self.0
+            .as_mut()
+            .expect("live pooled stack")
+            .update_teb_fields(stack_limit, guaranteed_stack_bytes);
+    }
+}
+
+/// Synchronous resume payload handed to a suspended `NativeFiberSession` for
+/// the duration of a single scheduler poll turn.
+pub(crate) struct FiberResume {
+    pub(super) quantum_limit: u64,
+    pub(super) table_point_host: Option<*const dyn DirectSendHost>,
+    pub(super) pdict_cell: Option<*const RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
+    pub(super) table_registry: Option<(u64, *const crate::concurrent::Registry)>,
+    pub(super) cancel_ptr: *const AtomicBool,
+    pub(super) has_deadline: bool,
+    pub(super) deadline: Instant,
+    pub(super) force_fault: u32,
+}
+
+// SAFETY: `FiberResume` is constructed on the polling worker thread, passed
+// synchronously into `Coroutine::resume`, and all raw pointers inside it are
+// cleared from `JitContext` before `yielder.suspend()` returns.
+unsafe impl Send for FiberResume {}
+
+impl FiberResume {
+    fn from_turn(
+        quantum: u64,
+        table_point_host: Option<&dyn DirectSendHost>,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let pdict_cell = table_point_host
+            .and_then(|h| h.pdict_cell())
+            .map(|c| c as *const RefCell<Option<Box<crate::process_dict::Dictionary>>>);
+        let table_registry = table_point_host
+            .and_then(|h| h.table_registry_owner())
+            .map(|(owner, reg)| (owner, reg as *const crate::concurrent::Registry));
+        let host_ptr = table_point_host.map(|h| {
+            // Erase lifetime for synchronous transfer into the fiber turn;
+            // cleared before the fiber yields back to this caller.
+            unsafe {
+                std::mem::transmute::<*const dyn DirectSendHost, *const (dyn DirectSendHost + 'static)>(
+                    h as *const dyn DirectSendHost,
+                )
+            }
+        });
+        Self {
+            quantum_limit: quantum,
+            table_point_host: host_ptr,
+            pdict_cell,
+            table_registry,
+            cancel_ptr: cancel.map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
+            has_deadline: deadline.is_some(),
+            deadline: deadline.unwrap_or_else(Instant::now),
+            force_fault: 0,
+        }
+    }
+
+    fn abort(fault: u32) -> Self {
+        Self {
+            quantum_limit: 0,
+            table_point_host: None,
+            pdict_cell: None,
+            table_registry: None,
+            cancel_ptr: std::ptr::null(),
+            has_deadline: false,
+            deadline: Instant::now(),
+            force_fault: fault,
+        }
+    }
+}
+
+pub(crate) struct FiberYield {
+    pub(super) fuel_consumed: u64,
+}
+
+/// Outcome of polling a `NativeFiberSession` for one scheduler slice.
+pub(crate) enum FiberPoll {
+    Yielded { fuel_consumed: u64 },
+    Complete { outcome: Outcome, remaining_fuel: u64 },
+}
+
+/// Called from `jit_safepoint` when `ctx.fiber_yielder` is non-null and the
+/// current scheduler slice's `quantum_limit` has been reached.
+pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
+    // Clear every transient host reference before leaving this worker thread
+    // so the suspended session is 100% sound to migrate via work-stealing.
+    ctx.table_point_host = None;
+    ctx.pdict_cell = None;
+    ctx.table_registry = None;
+    ctx.cancel_ptr = std::ptr::null();
+    ctx.cancel = None;
+    ctx.resumable_host = None;
+
+    let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
+    ctx.last_yield_fuel = ctx.fuel_used;
+
+    let yielder = unsafe { &*(ctx.fiber_yielder as *const Yielder<FiberResume, FiberYield>) };
+    let resume = yielder.suspend(FiberYield {
+        fuel_consumed: delta,
+    });
+
+    if resume.force_fault != 0 {
+        ctx.fault = resume.force_fault;
+        return resume.force_fault as u8;
+    }
+
+    // Rebind transient host pointers for the new polling worker turn.
+    ctx.table_point_host = resume.table_point_host.map(|p| unsafe { &*p });
+    ctx.pdict_cell = resume.pdict_cell.map(|p| unsafe { &*p });
+    ctx.table_registry = resume
+        .table_registry
+        .map(|(owner, reg)| (owner, unsafe { &*reg }));
+    ctx.cancel_ptr = resume.cancel_ptr;
+    ctx.has_deadline = resume.has_deadline;
+    ctx.deadline = resume.deadline;
+
+    if !ctx.cancel_ptr.is_null() {
+        let flag = unsafe { &*ctx.cancel_ptr };
+        if flag.load(Ordering::Acquire) {
+            ctx.fault = FAULT_CANCELLED;
+            return FAULT_CANCELLED as u8;
+        }
+    }
+    if ctx.has_deadline && Instant::now() >= ctx.deadline {
+        ctx.fault = FAULT_DEADLINE;
+        return FAULT_DEADLINE as u8;
+    }
+
+    ctx.quantum_limit = ctx.fuel_used.saturating_add(resume.quantum_limit);
+    let next_slice = resume.quantum_limit.min(FUEL_SLICE as u64) as i64;
+    ctx.slice_granted = next_slice;
+    ctx.slice_fuel = next_slice;
+    0
+}
+
+/// A live, `Send` suspendable native-stack Cranelift JIT invocation.
+pub(crate) struct NativeFiberSession {
+    coro: Option<Coroutine<FiberResume, FiberYield, Outcome, PooledStack>>,
+    fuel_reported: u64,
+}
+
+// SAFETY:
+// 1. All persistent state inside the coroutine (`Arc<CompiledProgram>`, `JitVec`,
+//    `JitMap`, `CowBinary`, `TableSlot`, `String`, `Vec<u64>`, `Options`) is `Send`.
+// 2. All transient host references (`table_point_host`, `pdict_cell`,
+//    `table_registry`, `cancel_ptr`, `cancel`, `resumable_host`) are cleared to
+//    `None`/null before `yielder.suspend()` and rebound synchronously on `resume()`.
+// 3. The coroutine stack is owned exclusively by this `NativeFiberSession`.
+unsafe impl Send for NativeFiberSession {}
+
+impl NativeFiberSession {
+    /// Start a new suspendable native-stack JIT execution on a pooled fiber stack.
+    pub(crate) fn start(
+        compiled: Arc<CompiledProgram>,
+        entry: String,
+        parameters: Vec<Value>,
+        options: Options,
+        charge_entry_copy: bool,
+    ) -> Result<Self, std::io::Error> {
+        let stack = PooledStack::acquire()?;
+        let coro = Coroutine::with_stack(stack, move |yielder, first_resume| {
+            compiled.run_inside_fiber(&entry, &parameters, &options, charge_entry_copy, first_resume, yielder)
+        });
+        Ok(Self {
+            coro: Some(coro),
+            fuel_reported: 0,
+        })
+    }
+
+    /// Drive the fiber for up to `quantum` fuel on the current worker thread.
+    pub(crate) fn poll(
+        &mut self,
+        quantum: u64,
+        table_point_host: Option<&dyn DirectSendHost>,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> FiberPoll {
+        let coro = self.coro.as_mut().expect("polled completed NativeFiberSession");
+        let resume = FiberResume::from_turn(quantum, table_point_host, cancel, deadline);
+        match coro.resume(resume) {
+            CoroutineResult::Yield(y) => {
+                self.fuel_reported = self.fuel_reported.saturating_add(y.fuel_consumed);
+                FiberPoll::Yielded {
+                    fuel_consumed: y.fuel_consumed,
+                }
+            }
+            CoroutineResult::Return(outcome) => {
+                // Drop the coroutine immediately so its `PooledStack` returns to
+                // the Worker TLS pool right away (zero stack retention when parked).
+                self.coro = None;
+                let remaining = outcome.stats.fuel_used.saturating_sub(self.fuel_reported);
+                self.fuel_reported = outcome.stats.fuel_used;
+                FiberPoll::Complete {
+                    outcome,
+                    remaining_fuel: remaining,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NativeFiberSession {
+    fn drop(&mut self) {
+        if let Some(mut coro) = self.coro.take() {
+            // Gracefully unwind the Cranelift frame via `FAULT_CANCELLED` so
+            // `JitContext::drop` recycles all buffers and drops `Arc<CompiledProgram>`
+            // before `PooledStack` returns to the pool.
+            let _ = coro.resume(FiberResume::abort(FAULT_CANCELLED));
+        }
+    }
+}

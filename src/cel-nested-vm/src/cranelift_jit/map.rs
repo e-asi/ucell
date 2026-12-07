@@ -5,18 +5,32 @@
 //! alongside a dense entry vector.
 
 use std::borrow::Borrow;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use celc_mir::const_table::FastBuildHasher;
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
+#[inline]
+fn pack_cursor(rank: usize, start: usize) -> u64 {
+    if rank <= u32::MAX as usize && start <= u32::MAX as usize {
+        ((rank as u64) << 32) | (start as u64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn unpack_cursor(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed as u32) as usize)
+}
+
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize, FastBuildHasher>,
-    ordinal_cursor: Cell<(usize, usize)>,
+    ordinal_cursor: AtomicU64,
     reserved: usize,
 }
 
@@ -25,7 +39,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Self {
             entries: Vec::new(),
             index: HashMap::with_hasher(FastBuildHasher::default()),
-            ordinal_cursor: Cell::new((0, 0)),
+            ordinal_cursor: AtomicU64::new(0),
             reserved: 0,
         }
     }
@@ -95,7 +109,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let pos = self.index.remove(key)?;
-        self.ordinal_cursor.set((0, 0));
+        self.ordinal_cursor.store(0, Ordering::Relaxed);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
         if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
             self.compact();
@@ -108,7 +122,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         for (pos, (key, _)) in self.entries.iter().flatten().enumerate() {
             *self.index.get_mut(key).expect("live map index") = pos;
         }
-        self.ordinal_cursor.set((0, 0));
+        self.ordinal_cursor.store(0, Ordering::Relaxed);
     }
 
     // A forward traversal visits each physical slot once, including tombstones.
@@ -117,11 +131,11 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         if self.len() == self.entries.len() {
             return Some((self.entries[ordinal].as_ref()?, 1));
         }
-        let cursor = self.ordinal_cursor.get();
+        let cursor = unpack_cursor(self.ordinal_cursor.load(Ordering::Relaxed));
         let (rank, start) = if ordinal >= cursor.0 { cursor } else { (0, 0) };
         let (offset, entry) = self.entries[start..].iter().enumerate()
             .filter_map(|(i, e)| Some((i, e.as_ref()?))).nth(ordinal - rank)?;
-        self.ordinal_cursor.set((ordinal, start + offset));
+        self.ordinal_cursor.store(pack_cursor(ordinal, start + offset), Ordering::Relaxed);
         Some((entry, offset + 1))
     }
 
@@ -134,7 +148,7 @@ impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
     fn clone(&self) -> Self {
         let mut entries = Vec::with_capacity(self.reserved);
         entries.extend(self.entries.iter().cloned());
-        Self { entries, index: self.index.clone(), ordinal_cursor: Cell::new(self.ordinal_cursor.get()), reserved: self.reserved }
+        Self { entries, index: self.index.clone(), ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)), reserved: self.reserved }
     }
 }
 
@@ -148,13 +162,13 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
-        entries: Rc<OrderedTable<u64, u64>>,
+        entries: Arc<OrderedTable<u64, u64>>,
     },
     Multi {
         key_slots: usize,
         val_slots: usize,
         max_len: usize,
-        entries: Rc<OrderedTable<Vec<u64>, Vec<u64>>>,
+        entries: Arc<OrderedTable<Vec<u64>, Vec<u64>>>,
     },
     Host {
         key_shape: celc_mir::sum_layout::ValueShape,
@@ -176,8 +190,8 @@ impl JitMap {
     }
     pub(super) fn is_unique(&self) -> bool {
         match self {
-            Self::Scalar { entries, .. } => Rc::strong_count(entries) == 1,
-            Self::Multi { entries, .. } => Rc::strong_count(entries) == 1,
+            Self::Scalar { entries, .. } => Arc::strong_count(entries) == 1,
+            Self::Multi { entries, .. } => Arc::strong_count(entries) == 1,
             Self::Host { .. } => false,
         }
     }
@@ -185,13 +199,13 @@ impl JitMap {
         match self {
             Self::Scalar { max_len, entries } => Self::Scalar {
                 max_len: *max_len,
-                entries: Rc::clone(entries),
+                entries: Arc::clone(entries),
             },
             Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
-                entries: Rc::clone(entries),
+                entries: Arc::clone(entries),
             },
             Self::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => Self::Host {
                 key_shape: key_shape.clone(),
@@ -207,13 +221,13 @@ impl JitMap {
         match self {
             Self::Scalar { max_len, entries } => Self::Scalar {
                 max_len: *max_len,
-                entries: Rc::new((**entries).clone()),
+                entries: Arc::new((**entries).clone()),
             },
             Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
-                entries: Rc::new((**entries).clone()),
+                entries: Arc::new((**entries).clone()),
             },
             Self::Host { .. } => unreachable!("Host maps must be materialized via materialize_host"),
         }
@@ -388,14 +402,14 @@ pub(super) extern "C" fn jit_map_new(
     let map = if key_slots == 1 && val_slots == 1 {
         JitMap::Scalar {
             max_len: max_len as usize,
-            entries: Rc::new(OrderedTable::new()),
+            entries: Arc::new(OrderedTable::new()),
         }
     } else {
         JitMap::Multi {
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
             max_len: max_len as usize,
-            entries: Rc::new(OrderedTable::new()),
+            entries: Arc::new(OrderedTable::new()),
         }
     };
     ctx.maps.push(map);
@@ -458,7 +472,7 @@ pub(super) extern "C" fn jit_map_put1(
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries } => {
-            let entries = Rc::get_mut(entries).expect("ensure_writable guarantees unique Rc");
+            let entries = Arc::get_mut(entries).expect("ensure_writable guarantees unique Arc");
             if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
                 if let Some(existing) = entries.get_mut(&key) {
                     *existing = val;
@@ -541,7 +555,7 @@ pub(super) extern "C" fn jit_map_remove1(
     let ctx = unsafe { &mut *ctx };
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let removed = match &mut ctx.maps[target_idx] {
-        JitMap::Scalar { entries, .. } => Rc::get_mut(entries).expect("unique Rc").remove(&key),
+        JitMap::Scalar { entries, .. } => Arc::get_mut(entries).expect("unique Arc").remove(&key),
         JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
@@ -566,7 +580,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries } => {
-            let entries = Rc::get_mut(entries).expect("unique Rc");
+            let entries = Arc::get_mut(entries).expect("unique Arc");
             let key = &ctx.map_key_tmp[..*key_slots];
             let value = &ctx.vec_tmp[..*val_slots];
             if let Some(existing) = entries.get_mut(key) {
@@ -639,7 +653,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
     let key_tmp = &ctx.map_key_tmp;
     let removed = match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, entries, .. } => {
-            Rc::get_mut(entries).expect("unique Rc").remove(&key_tmp[..*key_slots])
+            Arc::get_mut(entries).expect("unique Arc").remove(&key_tmp[..*key_slots])
         }
         JitMap::Scalar { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -715,3 +729,5 @@ mod table_tests {
         assert_eq!(used, limit);
     }
 }
+
+const _: fn() = || { fn assert_send_sync<T: Send + Sync>() {} assert_send_sync::<JitMap>(); };

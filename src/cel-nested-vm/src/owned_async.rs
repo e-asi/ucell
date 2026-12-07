@@ -263,6 +263,15 @@ pub struct Frame{
  local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
+ native_fiber:Option<Box<ActiveNativeFiber>>,
+}
+struct ActiveNativeFiber{
+ session:crate::cranelift_jit::fiber::NativeFiberSession,
+ kind:HelperKind,
+ base_depth:usize,
+ base_mem:usize,
+ /// `None` for a segment-level fiber; `Some(dest)` for a helper-call fiber.
+ helper_dest:Option<Option<nested::Reg>>,
 }
 fn is_acyclic(func:&nested::Function)->bool{
  let n=func.blocks.len();
@@ -505,11 +514,8 @@ impl HelperJit{
   for seg in segments{
    let mut acyclic=is_acyclic(&seg.function);
    let bounded_table=is_small_bounded_table_loop(&seg.function);
-   let mut kind=if acyclic||touches_heap_container(&seg.function)||bounded_table{
-    HelperKind::Pure
-   }else{
-    HelperKind::Ineligible
-   };
+   let _=touches_heap_container(&seg.function);
+   let mut kind=HelperKind::Pure;
    let mut has_print=false;
    if kind!=HelperKind::Ineligible{
     for block in &seg.function.blocks{
@@ -558,17 +564,17 @@ impl HelperJit{
    .find(|(_,s)|s.function.name==callee)
    .map(|(si,s)|(si,&s.function))
  }
- fn compiled(&self,name:&str)->Option<(EntryMeta,&crate::cranelift_jit::CompiledProgram)>{
+ fn compiled_arc(&self,name:&str)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
   let &idx=self.index.get(name)?;
   let meta=self.helper_meta[idx];
   if meta.kind==HelperKind::Ineligible{return None;}
-  self.cache.require(name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
+  self.cache.require_arc(name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
- fn compiled_segment(&self,segment:usize)->Option<(EntryMeta,&crate::cranelift_jit::CompiledProgram)>{
+ fn compiled_segment_arc(&self,segment:usize)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
   let meta=*self.seg_meta.get(segment)?;
   if meta.kind==HelperKind::Ineligible{return None;}
   let seg_name=self.plan.segments()[segment].function.name.as_str();
-  self.cache.require(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
+  self.cache.require_arc(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
 }
 pub struct Executable{
@@ -624,7 +630,7 @@ impl Frame{
  pub(crate) fn can_rebind(&self,next:&Executable)->bool{
   self.parked()&&self.program.as_deref().is_some_and(|old|old==next.program.as_ref())
  }
- pub(crate) fn parked(&self)->bool{!self.finished&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some()||w.inline_unit)&&self.request.is_none()}
+ pub(crate) fn parked(&self)->bool{!self.finished&&self.native_fiber.is_none()&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some()||w.inline_unit)&&self.request.is_none()}
  pub(crate) fn rebind(&mut self,next:Arc<Executable>,image:Arc<CodeImage>){
   debug_assert!(self.can_rebind(&next));
   self.plan=Arc::clone(&next.program.functions()[self.plan.name()]);
@@ -745,7 +751,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -824,6 +830,7 @@ impl Frame{
   self.pending_partial_write.take()
  }
  fn clear(&mut self){
+  self.native_fiber=None;
   self.local_loop=None;
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
   
@@ -1014,9 +1021,86 @@ impl Frame{
     engine.yielded();Ok(Poll::Yielded)
    })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
   }
+  let map_jit_err=|err:crate::eval::Error|->Error{
+   match err{
+    crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+    crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+    crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+    crate::eval::Error::Cancelled=>Error::Cancelled,
+    crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+    crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+    crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+    crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+    crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+   }
+  };
   let poll_budget=budget.min(crate::MAX_SLICE_BUDGET as u32);
   let mut quantum=poll_budget;
   loop{
+   if let Some(mut active)=self.native_fiber.take(){
+    if let Err(err)=self.check_control(){return self.fail(err);}
+    let step_quantum=u64::from(quantum);
+    let host_arg=if active.kind==HelperKind::Pure{None}else{send_host};
+    match active.session.poll(step_quantum,host_arg,self.options.cancel.as_ref(),self.options.deadline){
+     crate::cranelift_jit::fiber::FiberPoll::Yielded{fuel_consumed}=>{
+      if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
+      self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
+      self.stats.backend="cranelift-jit";
+      self.stats.jit_frames="native-stack";
+      self.native_fiber=Some(active);
+      return Poll::Yielded;
+     }
+     crate::cranelift_jit::fiber::FiberPoll::Complete{outcome,remaining_fuel}=>{
+      match outcome.error{
+       None=>{
+        if let Err(err)=self.merge_jit_output(&outcome.output){return self.fail(err);}
+        if let Err(err)=self.charge(remaining_fuel){return self.fail(err);}
+        self.stats.steps=self.stats.steps.saturating_add(remaining_fuel);
+        self.stats.max_depth=self.stats.max_depth.max(active.base_depth.saturating_add(outcome.stats.max_depth));
+        self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(active.base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+        self.stats.backend="cranelift-jit";
+        self.stats.jit_frames="native-stack";
+        match active.helper_dest{
+         None=>{
+          let before=self.stats.fuel_used;
+          match self.complete_segment(outcome.reply,send_host){
+           Ok(Poll::Yielded)=>{
+            let consumed=self.stats.fuel_used.saturating_sub(before).saturating_add(remaining_fuel).clamp(1,u64::from(u32::MAX));
+            quantum=quantum.saturating_sub(consumed as u32);
+            if quantum!=0{continue;}
+            return Poll::Yielded;
+           }
+           Ok(poll)=>return poll,
+           Err(error)=>return self.fail(error),
+          }
+         }
+         Some(dest)=>{
+          let Some(machine)=self.machine.as_mut() else{return self.fail(Error::Plan("missing active Owned async segment".into()));};
+          match (dest,outcome.reply){
+           (Some(reg),Some(val))=>{if let Err(f)=machine.store(reg,val){return self.fail(Error::Machine(f));}}
+           (None,None)=>{}
+           _=>return self.fail(Error::Plan("JIT helper return mismatch".into())),
+          }
+          machine.cursor.next_op+=1;
+          let consumed=remaining_fuel.clamp(1,u64::from(u32::MAX)) as u32;
+          quantum=quantum.saturating_sub(consumed);
+          if quantum!=0{continue;}
+          return Poll::Yielded;
+         }
+        }
+       }
+       Some(err)=>{
+        let _=self.merge_jit_output(&outcome.output);
+        if matches!(err,crate::eval::Error::OutputExceeded){
+         self.options.fail_output_exceeded();
+        }
+        let _=self.charge(remaining_fuel);
+        return self.fail(map_jit_err(err));
+       }
+      }
+     }
+    }
+   }
    #[cfg(test)]
    let allow_native_seg=!self.strict_audit && !self.trace_terminal && !self.generic_jit_only;
    #[cfg(not(test))]
@@ -1030,16 +1114,15 @@ impl Frame{
      let seg_jit=self.executable.as_ref()
       .and_then(|exe|exe.helper_jits.get(self.plan.name()))
       .cloned();
-      if let Some((meta,compiled))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment(self.segment)) {
-      if !meta.acyclic && quantum<1024 && quantum<poll_budget {
-       return Poll::Yielded;
-      }
+      if let Some((meta,compiled_arc))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment_arc(self.segment)) {
+      let compiled=&*compiled_arc;
       let seg_kind=meta.kind;
+      let can_fiber=self.options.shared.is_none();
       let kind_ok=match seg_kind{
-       HelperKind::Pure=>meta.acyclic || quantum>=1024,
-       HelperKind::ClockOnly=>(meta.acyclic || quantum>=1024) && send_host.is_some(),
+       HelperKind::Pure=>meta.acyclic || can_fiber,
+       HelperKind::ClockOnly=>(meta.acyclic || can_fiber) && send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some() && self.options.shared.is_none(),
-       HelperKind::TablePoint=>meta.acyclic && send_host.is_some(),
+       HelperKind::TablePoint=>(meta.acyclic || can_fiber) && send_host.is_some(),
        HelperKind::Ineligible=>false,
       };
       if kind_ok {
@@ -1065,7 +1148,6 @@ impl Frame{
          if params_ok {
           let side_effectful=matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded);
           let non_replayable=meta.has_print || side_effectful;
-          let quantum_limit=(!side_effectful).then_some(u64::from(quantum));
           let jit_opts=crate::eval::Options{
            max_depth:avail_depth,
            max_memory_bytes:avail_mem,
@@ -1075,6 +1157,19 @@ impl Frame{
            ..crate::eval::Options::default()
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
+          let use_fiber=!meta.acyclic && can_fiber;
+          if use_fiber {
+           if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
+            Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,
+           ){
+            self.native_fiber=Some(Box::new(ActiveNativeFiber{
+             session,kind:seg_kind,base_depth,base_mem,helper_dest:None,
+            }));
+            continue;
+           }
+           // Fall through to resumable_jit if OS stack reservation fails.
+          }else{
+          let quantum_limit=(!side_effectful).then_some(u64::from(quantum));
           let outcome=compiled.run_with_host(
            seg_name,&params,&jit_opts,if seg_kind==HelperKind::Pure{None}else{send_host},false,quantum_limit,
            ||crate::eval::Outcome{
@@ -1127,6 +1222,7 @@ impl Frame{
             }
             Some(_) => {}
            }
+          }
           }
          }
         }
@@ -2014,12 +2110,14 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    let helper_jit=self.frame.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.frame.plan.name()))
     .cloned();
-   if let Some((meta,compiled))=helper_jit.as_deref().and_then(|hj|hj.compiled(name)) {
+   if let Some((meta,compiled_arc))=helper_jit.as_deref().and_then(|hj|hj.compiled_arc(name)) {
+    let compiled=&*compiled_arc;
     let kind=meta.kind;
     let side_effectful=kind==HelperKind::TablePoint;
     let non_replayable=meta.has_print || side_effectful;
+    let can_fiber=self.frame.options.shared.is_none() && budget>=64;
     let host_ok = (kind == HelperKind::Pure || self.send_host.is_some())
-     && (!side_effectful || meta.acyclic);
+     && (!side_effectful || meta.acyclic || can_fiber);
     if host_ok && self.frame.check_control().is_ok() {
      let machine=self.frame.machine.as_ref().expect("active async segment");
      let base_depth=self.frame.parents.len()+machine.call_depth();
@@ -2040,7 +2138,6 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         }
        }
        if args_ok {
-        let quantum_limit=(!side_effectful).then_some(u64::from(budget));
         let jit_opts=crate::eval::Options{
          max_depth:avail_depth,
          max_memory_bytes:avail_mem,
@@ -2049,6 +2146,17 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          deadline:self.frame.options.deadline,
          ..crate::eval::Options::default()
         };
+        if !meta.acyclic && can_fiber {
+         if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
+          Arc::clone(&compiled_arc),name.to_owned(),arg_vals,jit_opts,false,
+         ){
+          self.frame.native_fiber=Some(Box::new(ActiveNativeFiber{
+           session,kind,base_depth,base_mem,helper_dest:Some(dest),
+          }));
+          return Ok(None);
+         }
+        }else{
+        let quantum_limit=(!side_effectful).then_some(u64::from(budget));
         let host_arg = if kind == HelperKind::Pure { None } else { self.send_host };
         let outcome=compiled.run_with_host(name,&arg_vals,&jit_opts,host_arg,false,quantum_limit,||crate::eval::Outcome{
          reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
@@ -2097,6 +2205,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
           };
           return self.budget(Err(err));
          }
+        }
         }
        }
       }
