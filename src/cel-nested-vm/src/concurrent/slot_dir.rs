@@ -8,10 +8,15 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(super) const MAX_SLOTS: usize = super::MAX_RESOURCES;
 const SLOT_MASK: u64 = (MAX_SLOTS as u64) - 1;
-const SLOT_BITS: u32 = 12;
+const SLOT_BITS: u32 = 16;
+const PAGE_SHIFT: usize = 10;
+const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+const PAGE_MASK: usize = PAGE_SIZE - 1;
+const NUM_PAGES: usize = MAX_SLOTS >> PAGE_SHIFT;
 pub(super) const MAX_GENERATION: u64 = u64::MAX >> SLOT_BITS;
 
 const _: () = assert!(MAX_SLOTS == (1 << SLOT_BITS));
+const _: () = assert!(NUM_PAGES * PAGE_SIZE == MAX_SLOTS);
 
 pub(super) fn encode_handle(slot: usize, gen_tag: u64) -> u64 {
     debug_assert!(slot < MAX_SLOTS);
@@ -101,15 +106,18 @@ impl Drop for Completion {
     }
 }
 
+type SlotPage<T> = Box<[ArcSwapOption<SlotEntry<T>>]>;
+
 pub(super) struct SlotDirectory<T> {
-    slots: Box<[ArcSwapOption<SlotEntry<T>>]>,
+    pages: Box<[OnceLock<SlotPage<T>>]>,
     pending: Arc<Pending>,
 }
 
 impl<T> Default for SlotDirectory<T> {
     fn default() -> Self {
+        let pages: Box<[OnceLock<SlotPage<T>>]> = (0..NUM_PAGES).map(|_| OnceLock::new()).collect();
         Self {
-            slots: (0..MAX_SLOTS).map(|_| ArcSwapOption::empty()).collect(),
+            pages,
             pending: Arc::default(),
         }
     }
@@ -117,8 +125,21 @@ impl<T> Default for SlotDirectory<T> {
 
 impl<T> SlotDirectory<T> {
     #[inline]
+    fn get_slot(&self, slot: usize) -> Option<&ArcSwapOption<SlotEntry<T>>> {
+        let page = self.pages.get(slot >> PAGE_SHIFT)?.get()?;
+        Some(&page[slot & PAGE_MASK])
+    }
+
+    #[inline]
+    fn get_or_alloc_slot(&self, slot: usize) -> &ArcSwapOption<SlotEntry<T>> {
+        let page = self.pages[slot >> PAGE_SHIFT]
+            .get_or_init(|| (0..PAGE_SIZE).map(|_| ArcSwapOption::empty()).collect());
+        &page[slot & PAGE_MASK]
+    }
+
+    #[inline]
     pub(super) fn read(&self, id: u64) -> Option<impl Deref<Target = SlotEntry<T>> + '_> {
-        let guard = self.slots[slot_index(id)].load();
+        let guard = self.get_slot(slot_index(id))?.load();
         if guard.as_ref()?.id == id {
             Some(SlotRead(guard))
         } else {
@@ -128,7 +149,7 @@ impl<T> SlotDirectory<T> {
 
     #[inline]
     pub(super) fn clone_arc(&self, id: u64) -> Option<Arc<SlotEntry<T>>> {
-        let guard = self.slots[slot_index(id)].load();
+        let guard = self.get_slot(slot_index(id))?.load();
         let entry = guard.as_ref()?;
         if entry.id == id && !entry.is_closed() {
             Some(Arc::clone(entry))
@@ -145,7 +166,7 @@ impl<T> SlotDirectory<T> {
             value: Some(value),
             cleanup: OnceLock::new(),
         });
-        let old = self.slots[slot].swap(Some(entry));
+        let old = self.get_or_alloc_slot(slot).swap(Some(entry));
         assert!(old.is_none(), "installing into occupied slot {slot}");
     }
 
@@ -158,7 +179,7 @@ impl<T> SlotDirectory<T> {
     // Writers are serialized by Resources. Once the swap completes no new
     // lookup can acquire this generation. Keep a reference across lock release.
     pub(super) fn detach_slot(&self, slot: usize, id: u64) -> Arc<SlotEntry<T>> {
-        let entry = self.slots[slot].swap(None).expect("retiring empty slot");
+        let entry = self.get_slot(slot).expect("retiring unallocated page").swap(None).expect("retiring empty slot");
         assert_eq!(entry.id, id);
         entry.closed.store(true, Ordering::Release);
         entry
@@ -218,7 +239,7 @@ mod tests {
         let dir = SlotDirectory::default();
         let id = encode_handle(0, 1);
         dir.install(0, id, 1, 42);
-        let probe = dir.slots[0].load_full().unwrap();
+        let probe = dir.get_slot(0).unwrap().load_full().unwrap();
         let baseline = Arc::strong_count(&probe);
         let first = dir.read(id).unwrap();
         let second = dir.read(id).unwrap();
@@ -318,5 +339,19 @@ mod tests {
         });
         dir.drain_all();
         assert_eq!(reclaimed.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn paged_directory_supports_wait_free_slots_beyond_4096() {
+        let dir = SlotDirectory::<u64>::default();
+        for &slot in &[0usize, 1023, 1024, 4096, 10_000, MAX_SLOTS - 1] {
+            let id = encode_handle(slot, (slot as u64) + 1);
+            dir.install(slot, id, 1, slot as u64 * 7);
+            assert_eq!(*dir.read(id).unwrap().value(), slot as u64 * 7);
+            assert_eq!(*dir.clone_arc(id).unwrap().value(), slot as u64 * 7);
+            let removed = dir.take_or_defer(slot, id, |_| {});
+            assert_eq!(removed, Some(slot as u64 * 7));
+            assert!(dir.read(id).is_none());
+        }
     }
 }

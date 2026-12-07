@@ -18,7 +18,7 @@ use std::sync::{
 };
 use celc_mir::sum_layout::{Value, ValueShape};
 
-const MAX_RESOURCES: usize = 4096;
+const MAX_RESOURCES: usize = 65_536;
 const MAX_TABLE_NAME_BYTES: usize = 128;
 
 const ACCESS_PUBLIC: u8 = 0;
@@ -97,6 +97,7 @@ impl Resource {
 struct Resources {
     entries: HashMap<u64, (u64, usize)>,
     free_slots: Vec<usize>,
+    next_fresh_slot: usize,
     table_ids: std::collections::BTreeSet<u64>,
     // Reverse ownership index, maintained under the same write guard as
     // entries. Actor retirement visits only that owner's live handles.
@@ -119,7 +120,8 @@ impl Default for Resources {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
-            free_slots: (0..MAX_RESOURCES).rev().collect(),
+            free_slots: Vec::new(),
+            next_fresh_slot: 0,
             table_ids: std::collections::BTreeSet::new(),
             by_owner: HashMap::new(),
             known_live_actors: HashSet::new(),
@@ -378,7 +380,13 @@ impl Registry {
         if state.reserved >= MAX_RESOURCES {
             return Err("Actor group shared resource limit reached".into());
         }
-        let Some(slot_idx) = state.free_slots.pop() else {
+        let slot_idx = if let Some(reused) = state.free_slots.pop() {
+            reused
+        } else if state.next_fresh_slot < MAX_RESOURCES {
+            let idx = state.next_fresh_slot;
+            state.next_fresh_slot += 1;
+            idx
+        } else {
             return Err("Actor group shared resource limit reached".into());
         };
         // Randomize the starting namespace across process restarts. The odd
