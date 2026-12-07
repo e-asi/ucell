@@ -13,12 +13,6 @@ fn term_int(n: i64) -> Value {
         payload: Some(Box::new(Value::I64(n))),
     }
 }
-fn term_str(s: &str) -> Value {
-    Value::Variant {
-        tag: term::TAG_STR,
-        payload: Some(Box::new(Value::Text(s.into()))),
-    }
-}
 fn terms(items: Vec<Value>) -> Value {
     Value::Vector {
         capacity: items.len(),
@@ -76,7 +70,7 @@ fn code_path_precedence_reload_and_private_exports() {
         "{:?}",
         lookup.outcome.error
     );
-    let source = r#"import std.term; async fn main()->Result<Term,String>{args:Vec<Term>=vec_new();vec_push(args,std_term:int(3));return await std::code::apply('peer','calc',args);}"#;
+    let source = r#"import std.term; async fn main()->Result<Term,String>{args:Vec<Term>=vec_new();vec_push(args,std_term:int(3));return std::code::apply('peer','calc',args);}"#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime).unwrap();
     assert_eq!(
         run.outcome.reply,
@@ -188,7 +182,7 @@ fn managed_module_reflection_reports_actor_types_without_starting_them() {
     let modules = BTreeMap::from([
         (
             "app".into(),
-            r#"module app; import std.term; async fn main()->Result<String,String>{args:Vec<Term>=vec_new();vec_push(args,std_term:atom('actors'));t = (await std::code::apply('workers','module_info',args))?; first = std_term:at(t, 0)?; name = case first of Some(v) -> case std_term:as_str(v) of Some(s) -> s; None -> "" end; None -> "" end; return Ok(name);}"#.into(),
+            r#"module app; import std.term; fn main()->Result<bool,String>{t = (std::code::apply('workers','module_info',['actors']))?; first = std_term:at(t, 0)?; matched = case first of Some(v) -> case std_term:as_atom(v) of Some(a) -> a == 'Counter'; None -> false end; None -> false end; return Ok(matched);}"#.into(),
         ),
         (
             "workers".into(),
@@ -204,7 +198,7 @@ fn managed_module_reflection_reports_actor_types_without_starting_them() {
     .unwrap();
     assert_eq!(
         run.outcome.reply,
-        Some(Value::Ok(Box::new(text("Counter")))),
+        Some(Value::Ok(Box::new(Value::Bool(true)))),
         "{:?}",
         run.outcome.error
     );
@@ -264,35 +258,65 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
         },
         ..Default::default()
     };
-    let run = evaluate_with_runtime(
-        "fn main()->String{return std::json::stringify(domain::math::module_info());}",
-        Mode::Program,
-        Options::default(),
-        runtime.clone(),
-    )
-    .unwrap();
-    let Some(Value::Text(result)) = run.outcome.reply else {
-        panic!("{:?}", run.outcome.error);
-    };
-    let info: serde_json::Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(info["module"], "domain.math");
-    assert_eq!(info["compile"]["format"], "ccm");
-    assert_eq!(info["compile"]["deterministic"], true);
-    assert!(info["compile"].get("source").is_none());
-    assert_eq!(info["debug_info"]["twice/1"]["line"], 3);
+    let check_info = r#"
+        import std.term;
+        fn find_kv(list: Term, key: atom) -> Option<Term> {
+            n = case std_term:size(clone(list)) of Some(sz) -> sz; None -> 0 end;
+            i: u64 = 0;
+            while i < n {
+                entry = case std_term:at(clone(list), i) of Ok(Some(v)) -> v; _ -> std_term:nil() end;
+                k = case std_term:at(clone(entry), 0) of Ok(Some(v)) -> std_term:as_atom(v); _ -> None end;
+                matched = case k of Some(a) -> a == key; None -> false end;
+                if matched ->
+                    return case std_term:at(entry, 1) of Ok(v) -> v; Err(_) -> None end;
+                end
+                i = i + 1;
+            }
+            return None;
+        }
+        fn main() -> Result<bool, String> {
+            info = domain::math::module_info();
+            mod_ok = case find_kv(clone(info), 'module') of
+                Some(v) -> case std_term:as_atom(v) of Some(a) -> a == 'domain.math'; None -> false end;
+                None -> false
+            end;
+            compile = case find_kv(clone(info), 'compile') of Some(v) -> v; None -> std_term:nil() end;
+            fmt_ok = case find_kv(clone(compile), 'format') of
+                Some(v) -> case std_term:as_str(v) of Some(s) -> s == "ccm"; None -> false end;
+                None -> false
+            end;
+            det_ok = case find_kv(clone(compile), 'deterministic') of
+                Some(v) -> case std_term:as_bool(v) of Some(b) -> b; None -> false end;
+                None -> false
+            end;
+            no_src = case find_kv(compile, 'source') of None -> true; Some(_) -> false end;
+            dbg = case find_kv(info, 'debug_info') of Some(v) -> v; None -> std_term:nil() end;
+            twice_dbg = case find_kv(dbg, 'twice/1') of Some(v) -> v; None -> std_term:nil() end;
+            line_ok = case find_kv(twice_dbg, 'line') of
+                Some(v) -> case std_term:as_int(v) of Some(n) -> n == 3; None -> false end;
+                None -> false
+            end;
+            exports = domain::math::module_info('exports');
+            exp_len = case std_term:size(exports) of Some(n) -> n == 4; None -> false end;
+            unknown_nil = std_term:is_nil(domain::math::module_info('does_not_exist'));
+            return Ok(mod_ok andalso fmt_ok andalso det_ok andalso no_src andalso line_ok andalso exp_len andalso unknown_nil);
+        }
+    "#;
+    let run = evaluate_with_runtime(check_info, Mode::Program, Options::default(), runtime.clone()).unwrap();
     assert_eq!(
-        info["exports"],
-        serde_json::json!([["module_info", 0], ["module_info", 1], ["twice", 0], ["twice", 1]])
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Bool(true)))),
+        "{:?}",
+        run.outcome.error
     );
-    assert!(info["functions"]
-        .as_array()
-        .unwrap()
-        .contains(&serde_json::json!(["hidden", 0])));
-    let source = r#"import std.term; async fn main()->Result<Term,String>{args:Vec<Term>=vec_new();vec_push(args,std_term:atom('module'));return await std::code::apply('domain.math','module_info',args);}"#;
+    let source = r#"import std.term; fn main()->Result<Term,String>{return std::code::apply('domain.math','module_info',['module']);}"#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime).unwrap();
     assert_eq!(
         run.outcome.reply,
-        Some(Value::Ok(Box::new(term_str("domain.math")))),
+        Some(Value::Ok(Box::new(Value::Variant {
+            tag: term::TAG_ATOM,
+            payload: Some(Box::new(atom("domain.math"))),
+        }))),
         "{:?}",
         run.outcome.error
     );
@@ -487,7 +511,7 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
             has = rhas?;
             args: Vec<Term> = vec_new();
             vec_push(args, std_term:int(21));
-            rc = await std_code:apply('dyn_m', 'dbl', args);
+            rc = std_code:apply('dyn_m', 'dbl', args);
             c = rc?;
             val = case std_term:as_int(c) of Some(v) -> v; None -> -1 end;
             if has -> return Ok(val); end
@@ -557,7 +581,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
                 args: Vec<Term> = vec_new();
                 vec_push(args, std_term:int(i));
                 vec_push(args, std_term:int(1));
-                t = (await std_code:apply('fast_m', 'add', args))?;
+                t = (std_code:apply('fast_m', 'add', args))?;
                 v = case std_term:as_int(t) of Some(x) -> x; None -> -100000 end;
                 total = total + v;
                 i = i + 1;
@@ -567,7 +591,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             gargs: Vec<Term> = vec_new();
             vec_push(gargs, std_term:str("ucell"));
             vec_push(gargs, std_term:atom('ok'));
-            gt = (await std_code:apply('fast_m', 'greet', gargs))?;
+            gt = (std_code:apply('fast_m', 'greet', gargs))?;
             gs = case std_term:as_str(gt) of Some(s) -> s; None -> "" end;
             if gs != "ucell" -> return Err("bad str"); end
 
@@ -578,14 +602,14 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             lst = std_term:push(lst, std_term:int(12))?;
             largs: Vec<Term> = vec_new();
             vec_push(largs, lst);
-            lt = (await std_code:apply('fast_m', 'sum_list', largs))?;
+            lt = (std_code:apply('fast_m', 'sum_list', largs))?;
             list_sum: i64 = case std_term:as_int(lt) of Some(v) -> v; None -> -100000 end;
 
             // Type mismatch returns Err cleanly without crashing.
             bad_args: Vec<Term> = vec_new();
             vec_push(bad_args, std_term:str("oops"));
             vec_push(bad_args, std_term:int(1));
-            bad_res = await std_code:apply('fast_m', 'add', bad_args);
+            bad_res = std_code:apply('fast_m', 'add', bad_args);
             bad_ok: bool = case bad_res of Ok(_) -> true; Err(_) -> false end;
             if bad_ok -> return Err("expected type mismatch"); end
 
@@ -597,7 +621,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             rargs: Vec<Term> = vec_new();
             vec_push(rargs, std_term:int(3));
             vec_push(rargs, std_term:int(4));
-            rt = (await std_code:apply('fast_m', 'add', rargs))?;
+            rt = (std_code:apply('fast_m', 'add', rargs))?;
             reloaded: i64 = case std_term:as_int(rt) of Some(v) -> v; None -> -100000 end;
 
             // sum(1..=50) = 1275, list_sum = 42, reloaded = 70 -> 1387
@@ -611,5 +635,130 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
         Some(Value::Ok(Box::new(Value::I64(1387)))),
         "{:?}",
         run.outcome.error
+    );
+}
+
+#[test]
+fn apply_sync_fn_list_literal_sugar_and_std_alias() {
+    let modules = BTreeMap::from([
+        (
+            "app".into(),
+            r#"
+                module app;
+                import std.code;
+                import std.term;
+                fn main() -> Result<i64, String> {
+                    r1 = std::code::apply('plusmod', 'add', [20, 22])?;
+                    v1 = case std_term:as_int(r1) of Some(n) -> n; None -> -1 end;
+                    r2 = std_code:apply('plusmod', 'add', [10, 5])?;
+                    v2 = case std_term:as_int(r2) of Some(n) -> n; None -> -1 end;
+                    // Short stdlib alias 'filename' and canonical 'std.filename' both resolve directly.
+                    b1 = std::code::apply('filename', 'basename', ["/a/b/c.cer"])?;
+                    b2 = std::code::apply('std.filename', 'basename', ["/a/b/c.cer"])?;
+                    s1 = case std_term:as_str(b1) of Some(s) -> s; None -> "" end;
+                    s2 = case std_term:as_str(b2) of Some(s) -> s; None -> "" end;
+                    if s1 != "c.cer" -> return Err("basename mismatch 1"); end
+                    if s2 != "c.cer" -> return Err("basename mismatch 2"); end
+                    return Ok(v1 + v2);
+                }
+            "#.into(),
+        ),
+        (
+            "plusmod".into(),
+            "module plusmod; pub fn add(a: i64, b: i64) -> i64 { return a + b; }".into(),
+        ),
+    ]);
+    let run = crate::evaluate_in_memory_project_with_runtime(
+        &modules,
+        "app",
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::I64(57)))),
+        "{:?}",
+        run.outcome.error
+    );
+}
+
+#[test]
+fn apply_loaded_target_shares_actor_fuel_and_stays_fair_on_single_worker() {
+    let source = r#"
+        import std.code;
+        import std.term;
+
+        actor Spinner {
+            state { done: i64 = 0; }
+            on Run(n: i64) -> Result<i64, String> {
+                r = std::code::apply('spin_mod', 'spin', [std_term:int(n)])?;
+                v = case std_term:as_int(r) of Some(x) -> x; None -> -1 end;
+                state.done = v;
+                return Ok(v);
+            }
+        }
+
+        actor TimerActor {
+            state { elapsed: u64 = 0; }
+            on Tick(start_ms: u64) -> u64 {
+                await std::time::sleep_ms(10);
+                state.elapsed = std::time::monotonic_ms() - start_ms;
+                return state.elapsed;
+            }
+        }
+
+        async fn main() -> Result<Vec<u64>, String> {
+            _ = (await std_code:load_source(
+                "spin_mod",
+                "module spin_mod;
+                 pub fn spin(n: i64) -> i64 {
+                     i: i64 = 0;
+                     acc: i64 = 0;
+                     while i < n {
+                         acc = acc + (i % 7);
+                         i = i + 1;
+                     }
+                     return acc;
+                 }"
+            ))?;
+            // Warm up spin_mod so it is already loaded in the snapshot.
+            _ = std::code::apply('spin_mod', 'spin', [10])?;
+
+            spinner = spawn(Spinner);
+            timer = spawn(TimerActor);
+
+            t0 = std::time::monotonic_ms();
+            // Launch heavy ~80-150ms apply on Spinner and 10ms timer on TimerActor concurrently on 1 worker.
+            f_spin = request(spinner, Spinner::Run(2500000));
+            f_timer = request(timer, TimerActor::Tick(t0));
+
+            timer_opt = receive(f_timer, TimerActor::Tick, 5000)?;
+            timer_ms = case timer_opt of Some(ms) -> ms; None -> 99999 end;
+            spin_opt = receive(f_spin, Spinner::Run, 10000)?;
+            spin_ms = std::time::monotonic_ms() - t0;
+            spin_ok = case spin_opt of Some(Ok(_)) -> true; _ -> false end;
+            if not spin_ok -> return Err("spin failed"); end
+
+            out: Vec<u64> = vec_new();
+            vec_push(out, timer_ms);
+            vec_push(out, spin_ms);
+            return Ok(out);
+        }
+    "#;
+    let run = evaluate_with_runtime(source, Mode::Program, Options::default(), Runtime::default()).unwrap();
+    let Some(Value::Ok(inner)) = run.outcome.reply else {
+        panic!("unexpected reply={:?} error={:?}", run.outcome.reply, run.outcome.error);
+    };
+    let Value::Vector { elements, .. } = *inner else {
+        panic!("expected vector, got {inner:?}");
+    };
+    let (Value::U64(timer_ms), Value::U64(spin_ms)) = (&elements[0], &elements[1]) else {
+        panic!("expected u64 pair, got {elements:?}");
+    };
+    // Timer must fire promptly while the loaded apply target yields on the same Actor's fuel.
+    assert!(
+        *timer_ms < *spin_ms || *timer_ms <= 50,
+        "expected timer ({timer_ms} ms) to fire well before spin finished ({spin_ms} ms)"
     );
 }

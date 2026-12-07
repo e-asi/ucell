@@ -17,7 +17,7 @@ impl Frame{
   if self.parents.len()+1>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
   let request=self.request.as_ref().ok_or(Error::RequestNotTaken)?;
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
-  if plan.parameters().len()!=request.arguments.len()||plan.result()!=request.result_shape.as_ref(){
+  if plan.parameters().len()!=request.arguments.len()||plan.result()!=request.result_shape.as_deref(){
    return Err(Error::Plan("async call parameters/result differ".into()));
   }
   for (shape,value) in plan.parameters().iter().zip(&request.arguments){shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}

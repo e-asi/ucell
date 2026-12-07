@@ -652,7 +652,7 @@ impl LocalRequestPayload<'_>{
   }
  }
 }
-struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,business_io:bool,result:Option<ValueShape>,image:Arc<CodeImage>}
+struct Slot{ticket:WaitTicket,await_ticket:AwaitTicket,source:WaitSource,business_io:bool,result:Option<Arc<ValueShape>>,image:Arc<CodeImage>}
 #[inline]
 fn is_parkable_wait(source:WaitSource,business_io:bool)->bool{
  !matches!(source,WaitSource::Io(_))&&!business_io
@@ -1234,7 +1234,7 @@ impl ScheduledActor{
   // take_request checked cancellation/deadline under this Actor's execution lock.
   // Immediate host replies can resume the frame directly without a mailbox round trip.
   let mutex_wait=if let Some((module,op,output))=celc_async_mir::builtins::concurrent_operation(&request.callee){
-   if !crate::concurrent::accepts(output,request.result_shape.as_ref()){return Err(invalid("shared resource effect reply signature mismatch"));}
+   if !crate::concurrent::accepts(output,request.result_shape.as_deref()){return Err(invalid("shared resource effect reply signature mismatch"));}
    let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
    let action=if module=="process_dict"{
     crate::process_dict::execute(&mut state.process_dict,op,&mut request.arguments).map(crate::concurrent::Action::Reply)
@@ -1500,18 +1500,6 @@ impl ScheduledActor{
     return Ok(());
    }
   }
-  if request.callee=="std::code::apply"{
-   let mut options=state.core.current_options().unwrap_or_default();
-   options.deadline=state.core.current_deadline();
-   if let Some(outcome)=self.env.code.try_fast(&request.callee,&request.arguments,options,request.result_shape.as_ref()){
-    let value=match outcome{
-     Ok(v)=>Value::Ok(Box::new(v)),
-     Err(message)=>Value::Err(Box::new(Value::Text(message))),
-    };
-    state.core.resume(request.ticket,Some(value)).map_err(|e|crate::async_actor::fault(&e))?;
-    return Ok(());
-   }
-  }
   let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
   let operation=celc_async_mir::builtins::timeout_base(&request.callee).unwrap_or(&request.callee);
   let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES|celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE);
@@ -1617,7 +1605,7 @@ impl ScheduledActor{
     Some(shape)=>value_wire::decode(shape,&bytes).map(Some).map_err(|error|invalid(error.0)),
     None if bytes.is_empty()=>Ok(None),None=>Err(invalid("awaiting a void call received a payload")),
    },
-   WaitEvent::LocalReply(reply) if matches!(slot.source,WaitSource::Rpc(_))=>reply.into_value(slot.result.as_ref()),
+   WaitEvent::LocalReply(reply) if matches!(slot.source,WaitSource::Rpc(_))=>reply.into_value(slot.result.as_deref()),
    WaitEvent::Packet4(reply) if matches!(slot.source,WaitSource::Rpc(_))=>Ok(Some(reply.into_value())),
    WaitEvent::Deadline=>Err(Fault::DeadlineExceeded),WaitEvent::Cancelled=>Err(Fault::Cancelled),
    WaitEvent::Failed(fault)=>Err(fault),
@@ -1744,6 +1732,9 @@ impl<'a> InlineSendCtx<'a>{
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
+ fn code_apply_prepare(&self,args:&[&Value],result:Option<&celc_mir::sum_layout::ValueShape>)->crate::scheduled_actor::code::DynamicApplyPlan{
+  self.actor.env.code.prepare_dynamic_call(args,result)
+ }
  fn table_point(&self,name:&str,args:&mut [Value],result:Option<&celc_mir::sum_layout::ValueShape>)->Result<Option<Value>,Fault>{
   let Some(point)=celc_async_mir::owned::table_point(name) else{return Ok(None)};
   if point.module=="process_clock"{
@@ -2486,12 +2477,12 @@ impl Effect{
  pub(crate) fn fail(self,fault:Fault){let _=self.waits.fail_rpc(self.ticket,self.id,fault);}
  pub(crate) fn scalar_result(self,reply:LocalReply)->Result<Reply,(Fault,Self)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self));}
-  if let Err(fault)=reply.into_value(self.request.result_shape.as_ref()){return Err((fault,self));}
+  if let Err(fault)=reply.into_value(self.request.result_shape.as_deref()){return Err((fault,self));}
   Ok(self.reply(WaitEvent::LocalReply(reply)))
  }
  pub(crate) fn packet4_result(self,reply:Packet4Reply)->Result<Reply,(Fault,Self)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self));}
-  let Some(ValueShape::Result(ok,error))=self.request.result_shape.as_ref()else{
+  let Some(ValueShape::Result(ok,error))=self.request.result_shape.as_deref()else{
    return Err((invalid("Packet4 completion requires a Result"),self));
   };
   let matches=match (&reply,ok.as_ref()){
@@ -2512,7 +2503,7 @@ impl Effect{
  #[allow(clippy::result_large_err)] // Preserve the effect and caller-owned reply for retry.
  pub fn encode_result(self,reply:Option<Value>)->Result<Reply,(Fault,Self,Option<Value>)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self,reply));}
-  let encoded=match (&self.request.result_shape,&reply){
+  let encoded=match (self.request.result_shape.as_deref(),&reply){
    (Some(shape),Some(value))=>value_wire::encode(shape,value).map_err(|error|invalid(error.0)),
    (None,None)=>Ok(Vec::new()),_=>Err(invalid("effect reply type mismatch")),
   };
@@ -2526,7 +2517,7 @@ impl Effect{
  #[allow(clippy::result_large_err)] // Preserve the effect for retry without boxing on failure.
  pub(crate) fn encode_borrowed_result(self,reply:&Value)->Result<Reply,(Fault,Self)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self));}
-  let encoded=self.request.result_shape.as_ref().ok_or_else(||invalid("receive needs a value result"))
+  let encoded=self.request.result_shape.as_deref().ok_or_else(||invalid("receive needs a value result"))
    .and_then(|shape|value_wire::encode(shape,reply).map_err(|error|invalid(error.0)));
   match encoded{
    Ok(bytes) if bytes.len()<=1024*1024=>Ok(self.reply(WaitEvent::Rpc(bytes))),

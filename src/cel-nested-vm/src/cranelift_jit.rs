@@ -44,6 +44,7 @@ mod host_call;
 pub(crate) fn is_host_call(name: &str) -> bool {
     print_builtin_kind(name).is_some()
         || name == celc_mir::nested::STACKTRACE
+        || name == celc_mir::nested::CODE_APPLY
         || host_call::recognizes(name)
 }
 mod slots;
@@ -1207,7 +1208,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 if codecs::operation(name).is_some() || host_call::recognizes(name) {
                     continue;
                 }
-                if name == celc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
+                if name == celc_mir::nested::STACKTRACE || name == celc_mir::nested::CODE_APPLY || is_unhandled_intrinsic(name) {
                     return None;
                 }
                 if heap_cells::classify_heap_intrinsic(name).is_none() {
@@ -1216,7 +1217,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
             }
             Op::CallUnit { name, .. } => {
                 if host_call::recognizes(name) { continue; }
-                if name == celc_mir::nested::STACKTRACE || is_unhandled_intrinsic(name) {
+                if name == celc_mir::nested::STACKTRACE || name == celc_mir::nested::CODE_APPLY || is_unhandled_intrinsic(name) {
                     return None;
                 }
                 if print_builtin_kind(name).is_none() {

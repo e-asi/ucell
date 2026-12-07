@@ -333,7 +333,267 @@ pub fn finalize_calls_diagnostics(program:&mut Program)->Result<(),Vec<Diagnosti
     for i in &mut program.impls{for m in &mut i.methods{lower.function(m,None);}}
     if !lower.errors.is_empty(){return Err(lower.errors);}
     program.items.extend(lower.generated.into_iter().map(Item::Function));
+    rewrite_apply_list_literals(program);
     ast_budget::validate_program(program).map_err(|e|vec![e])
+}
+
+fn resolve_apply_term_type(program: &Program) -> String {
+    if let Some(name) = program.types.iter().find_map(|t| match t {
+        TypeDecl::Enum(e)
+            if (e.name == "Term" || e.name.ends_with("_Term"))
+                && e.variants.iter().any(|v| v.name == "Atom")
+                && e.variants.iter().any(|v| v.name == "Int") =>
+        {
+            Some(e.name.clone())
+        }
+        _ => None,
+    }) {
+        return name;
+    }
+    let imports_term = program
+        .imports
+        .iter()
+        .any(|m| m == "std.term" || m == "term");
+    if imports_term {
+        "std::term::Term".into()
+    } else if program.imports.is_empty() {
+        "Term".into()
+    } else {
+        "std::term::Term".into()
+    }
+}
+
+fn box_apply_term_expr(
+    expr: Expr,
+    term_ty: &str,
+    stmts: &mut Vec<Statement>,
+    seq: &mut usize,
+) -> Expr {
+    let ctor = |variant: &str, args: Vec<Expr>| Expr::Call {
+        callee: Box::new(Expr::Variable(format!("{term_ty}::{variant}"))),
+        arguments: args,
+    };
+    match expr {
+        Expr::Integer(n) => ctor("Int", vec![Expr::Integer(n)]),
+        Expr::UnsignedInteger(n) => ctor("UInt", vec![Expr::UnsignedInteger(n)]),
+        Expr::Float(s) => ctor("Float", vec![Expr::Float(s)]),
+        Expr::Boolean(b) => ctor("Bool", vec![Expr::Boolean(b)]),
+        Expr::String(s) => ctor("Str", vec![Expr::String(s)]),
+        Expr::Atom(a) => ctor("Atom", vec![Expr::Atom(a)]),
+        Expr::Char(c) => ctor("Char", vec![Expr::Char(c)]),
+        Expr::Unary { ref operator, ref operand } if operator == "-" => {
+            if let Expr::Integer(_) = operand.as_ref() {
+                ctor("Int", vec![expr])
+            } else if let Expr::Float(_) = operand.as_ref() {
+                ctor("Float", vec![expr])
+            } else {
+                expr
+            }
+        }
+        Expr::Array(items) => {
+            let tmp = format!("__cel_apply_list_{}", *seq);
+            *seq += 1;
+            stmts.push(Statement::Let {
+                name: tmp.clone(),
+                ty: Some(Type {
+                    name: "Vec".into(),
+                    arguments: vec![Type {
+                        name: "Heap".into(),
+                        arguments: vec![Type {
+                            name: term_ty.into(),
+                            arguments: Vec::new(),
+                        }],
+                    }],
+                }),
+                value: Expr::Call {
+                    callee: Box::new(Expr::Variable("vec_new".into())),
+                    arguments: Vec::new(),
+                },
+            });
+            for item in items {
+                let boxed = box_apply_term_expr(item, term_ty, stmts, seq);
+                let hvar = format!("__cel_apply_h_{}", *seq);
+                *seq += 1;
+                stmts.push(Statement::Match {
+                    scrutinee: Expr::Call {
+                        callee: Box::new(Expr::Variable("heap_new".into())),
+                        arguments: vec![boxed],
+                    },
+                    arms: vec![
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                name: "Ok".into(),
+                                binding: Some(hvar.clone()),
+                            },
+                            body: vec![Statement::Expr(Expr::Call {
+                                callee: Box::new(Expr::Variable("vec_push".into())),
+                                arguments: vec![Expr::Variable(tmp.clone()), Expr::Variable(hvar)],
+                            })],
+                        },
+                        MatchArm {
+                            pattern: Pattern::Wildcard,
+                            body: Vec::new(),
+                        },
+                    ],
+                });
+            }
+            ctor("List", vec![Expr::Variable(tmp)])
+        }
+        other => other,
+    }
+}
+
+fn rewrite_apply_expr(expr: &mut Expr, term_ty: &str, seq: &mut usize) {
+    match expr {
+        Expr::Call { callee, arguments } => {
+            rewrite_apply_expr(callee, term_ty, seq);
+            for arg in arguments.iter_mut() {
+                rewrite_apply_expr(arg, term_ty, seq);
+            }
+            let is_apply_target = match callee.as_ref() {
+                Expr::Variable(name) => {
+                    matches!(name.as_str(), "std::code::apply" | "std_code::apply" | "code::apply") || name.ends_with("3_std_4_code__apply")
+                }
+                Expr::Field { base, name } if name == "apply" => {
+                    matches!(base.as_ref(), Expr::Variable(m) if matches!(m.as_str(), "std_code" | "code"))
+                }
+                _ => false,
+            };
+            if is_apply_target && arguments.len() == 3 {
+                if matches!(arguments[2], Expr::Array(_)) {
+                    let Expr::Array(items) =
+                        std::mem::replace(&mut arguments[2], Expr::Boolean(false))
+                    else {
+                        unreachable!()
+                    };
+                    let tmp = format!("__cel_apply_args_{}", *seq);
+                    *seq += 1;
+                    let mut body = Vec::with_capacity(items.len() + 2);
+                    body.push(Statement::Let {
+                        name: tmp.clone(),
+                        ty: Some(Type {
+                            name: "Vec".into(),
+                            arguments: vec![Type {
+                                name: term_ty.into(),
+                                arguments: Vec::new(),
+                            }],
+                        }),
+                        value: Expr::Call {
+                            callee: Box::new(Expr::Variable("vec_new".into())),
+                            arguments: Vec::new(),
+                        },
+                    });
+                    for item in items {
+                        let boxed = box_apply_term_expr(item, term_ty, &mut body, seq);
+                        body.push(Statement::Expr(Expr::Call {
+                            callee: Box::new(Expr::Variable("vec_push".into())),
+                            arguments: vec![Expr::Variable(tmp.clone()), boxed],
+                        }));
+                    }
+                    body.push(Statement::Expr(Expr::Variable(tmp)));
+                    arguments[2] = Expr::Case {
+                        scrutinee: Box::new(Expr::Boolean(true)),
+                        arms: vec![MatchArm {
+                            pattern: Pattern::Wildcard,
+                            body,
+                        }],
+                    };
+                }
+            }
+        }
+        Expr::Group(inner) | Expr::Unary { operand: inner, .. } | Expr::Field { base: inner, .. } | Expr::Typed { expression: inner, .. } => {
+            rewrite_apply_expr(inner, term_ty, seq);
+        }
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            rewrite_apply_expr(left, term_ty, seq);
+            rewrite_apply_expr(right, term_ty, seq);
+        }
+        Expr::Array(items) => {
+            for item in items {
+                rewrite_apply_expr(item, term_ty, seq);
+            }
+        }
+        Expr::Record { fields, .. } => {
+            for (_, v) in fields {
+                rewrite_apply_expr(v, term_ty, seq);
+            }
+        }
+        Expr::Slice { base, start, end } => {
+            rewrite_apply_expr(base, term_ty, seq);
+            if let Some(s) = start { rewrite_apply_expr(s, term_ty, seq); }
+            if let Some(e) = end { rewrite_apply_expr(e, term_ty, seq); }
+        }
+        Expr::Case { scrutinee, arms } => {
+            rewrite_apply_expr(scrutinee, term_ty, seq);
+            for arm in arms {
+                rewrite_apply_stmts(&mut arm.body, term_ty, seq);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_apply_stmts(stmts: &mut [Statement], term_ty: &str, seq: &mut usize) {
+    for stmt in stmts {
+        match stmt {
+            Statement::Let { value, .. } | Statement::Expr(value) | Statement::Return(Some(value)) => {
+                rewrite_apply_expr(value, term_ty, seq);
+            }
+            Statement::Return(None) | Statement::Break | Statement::Continue => {}
+            Statement::Block(body) => rewrite_apply_stmts(body, term_ty, seq),
+            Statement::If { condition, then_body, else_body } => {
+                rewrite_apply_expr(condition, term_ty, seq);
+                rewrite_apply_stmts(then_body, term_ty, seq);
+                rewrite_apply_stmts(else_body, term_ty, seq);
+            }
+            Statement::While { condition, body } => {
+                rewrite_apply_expr(condition, term_ty, seq);
+                rewrite_apply_stmts(body, term_ty, seq);
+            }
+            Statement::For { iterable, body, .. } => {
+                rewrite_apply_expr(iterable, term_ty, seq);
+                rewrite_apply_stmts(body, term_ty, seq);
+            }
+            Statement::Match { scrutinee, arms } => {
+                rewrite_apply_expr(scrutinee, term_ty, seq);
+                for arm in arms {
+                    rewrite_apply_stmts(&mut arm.body, term_ty, seq);
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_apply_list_literals(program: &mut Program) {
+    let term_ty = resolve_apply_term_type(program);
+    let term_ty = term_ty.as_str();
+    let mut seq = 0usize;
+    for item in &mut program.items {
+        match item {
+            Item::Function(f) => rewrite_apply_stmts(&mut f.body, term_ty, &mut seq),
+            Item::Actor(a) => {
+                for field in &mut a.state {
+                    rewrite_apply_expr(&mut field.initial, term_ty, &mut seq);
+                }
+                for h in &mut a.handlers {
+                    rewrite_apply_stmts(&mut h.body, term_ty, &mut seq);
+                }
+                for u in &mut a.upgrades {
+                    rewrite_apply_stmts(&mut u.body, term_ty, &mut seq);
+                }
+            }
+        }
+    }
+    for t in &mut program.traits {
+        for m in &mut t.methods {
+            rewrite_apply_stmts(&mut m.function.body, term_ty, &mut seq);
+        }
+    }
+    for i in &mut program.impls {
+        for m in &mut i.methods {
+            rewrite_apply_stmts(&mut m.body, term_ty, &mut seq);
+        }
+    }
 }
 
 pub fn finalize_calls(program:&mut Program)->Result<(),String>{

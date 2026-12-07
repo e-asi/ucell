@@ -211,7 +211,7 @@ fn admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
  if effect.request().callee==ADOPT{return if effect.request().result_shape.is_none()&&effect.request().arguments.is_empty(){Ok(128)}else{Err(invalid("invalid scoped resource adoption"))};}
  if builtins::is_socket(&effect.request().callee)||effect.request().callee==TRANSFER{return socket_admission(effect,config);}
  if effect.request().callee==builtins::DNS_RESOLVE{
-  if effect.request().result_shape!=Some(ValueShape::Result(Box::new(ValueShape::Vector(Box::new(ValueShape::HeapText))),Box::new(ValueShape::HeapText))){return Err(invalid("DNS reply signature mismatch"));}
+  if effect.request().result_shape.as_deref()!=Some(&ValueShape::Result(Box::new(ValueShape::Vector(Box::new(ValueShape::HeapText))),Box::new(ValueShape::HeapText))){return Err(invalid("DNS reply signature mismatch"));}
   return match effect.request().arguments.as_slice(){[Value::Text(host),Value::U64(port)]if !host.is_empty()&&host.len()<=253&&host.is_ascii()&&!host.bytes().any(|byte|byte.is_ascii_control()||byte==b' '||byte==b'\0')&&*port>0&&*port<=65535=>Ok(host.len()+4096),_=>Err(invalid("DNS requires host up to 253 ASCII bytes and port 1..65535"))};
  }
  let request=effect.request();let text=ValueShape::HeapText;
@@ -220,7 +220,7 @@ fn admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
   builtins::FS_READ_TEXT=>text.clone(),builtins::FS_WRITE|builtins::FS_WRITE_TEXT|builtins::FS_APPEND|builtins::FS_APPEND_TEXT|builtins::FS_SIZE=>ValueShape::U64,
   _=>return Err(invalid("unknown standard I/O function")),
  };
- if request.result_shape!=Some(ValueShape::Result(Box::new(output),Box::new(text))){return Err(invalid("standard I/O reply signature mismatch"));}
+ if request.result_shape.as_deref()!=Some(&ValueShape::Result(Box::new(output),Box::new(text))){return Err(invalid("standard I/O reply signature mismatch"));}
  let (path,payload,limit)=match (request.callee.as_str(),request.arguments.as_slice()){
   (builtins::FS_READ|builtins::FS_READ_TEXT,[Value::Text(path),Value::U64(limit)])=>(path,0,Some(*limit)),
   (builtins::FS_SIZE,[Value::Text(path)])=>(path,0,None),
@@ -255,7 +255,7 @@ fn matches_socket_result_shape(callee:&str,shape:Option<&ValueShape>)->bool{
 }
 fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
  let request=effect.request();
- if !matches_socket_result_shape(request.callee.as_str(),request.result_shape.as_ref()){return Err(invalid("socket reply signature mismatch"));}
+ if !matches_socket_result_shape(request.callee.as_str(),request.result_shape.as_deref()){return Err(invalid("socket reply signature mismatch"));}
  let bytes=match(request.callee.as_str(),request.arguments.as_slice()){
   (builtins::TCP_LISTEN|builtins::TCP_CONNECT,[Value::Text(address)])if address.len()<=128&&!address.contains('\0')=>address.len(),
   (builtins::TLS_LISTEN,[Value::Text(address),Value::Text(certificate),Value::Text(key)])if address.len()<=128&&!address.contains('\0')&&certificate.len()<=65536&&key.len()<=65536=>address.len()+certificate.len()+key.len(),

@@ -392,8 +392,8 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
         "Vec<Binary>" => binaries(),
         _ => return Err(invalid("protocol result type")),
     };
-    if req.result_shape
-        != Some(ValueShape::Result(
+    if req.result_shape.as_deref()
+        != Some(&ValueShape::Result(
             Box::new(shape),
             Box::new(ValueShape::HeapText),
         ))

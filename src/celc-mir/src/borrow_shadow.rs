@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use crate::codecs;
 use crate::nested::{
-    defined_register_iter, Block, Exit, Function, Op, Reg, SourceLoc, STACKTRACE,
+    defined_register_iter, Block, Exit, Function, Op, Reg, SourceLoc, CODE_APPLY, STACKTRACE,
 };
 use crate::sum_layout::ValueShape;
 
@@ -312,6 +312,7 @@ fn is_readonly_callee(name: &str) -> bool {
                 | "str_find"
                 | "str_is_empty"
                 | STACKTRACE
+                | CODE_APPLY
                 | celc_parser::list_patterns::MATCH_INDEXED_ITEM
                 | celc_parser::list_patterns::MATCH_INDEXED_TAIL
         )

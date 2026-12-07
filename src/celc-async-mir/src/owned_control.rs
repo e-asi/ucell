@@ -31,7 +31,7 @@ pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueS
      push(parameter.ty,Expr::Variable(name));
     }
     for parameter in &carry{push(parameter.ty.clone(),clone_value(&parameter.name));}
-    (SegmentExit::Await{callee,arguments:argument_shapes,result:result.as_ref().map(|ty|shape(ty,&program.types)).transpose()?,
+    (SegmentExit::Await{callee,arguments:argument_shapes,result:result.as_ref().map(|ty|shape(ty,&program.types).map(std::sync::Arc::new)).transpose()?,
      carry:shapes(&carry,&program.types)?,bind_result,next},None)
    }
    control::Exit::Jump{next,carry}=>{

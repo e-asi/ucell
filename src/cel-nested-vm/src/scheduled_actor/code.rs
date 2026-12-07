@@ -16,10 +16,18 @@ use std::{
 type Handler = Box<
     dyn FnMut(&str, &[Value], Options, Option<&ValueShape>) -> Result<Value, String> + Send,
 >;
+pub enum DynamicApplyPlan {
+    Call {
+        module: crate::call_stack::DynamicModule,
+        target_id: usize,
+        args: Vec<Value>,
+        return_adapter: crate::call_stack::DynamicReturnAdapter,
+    },
+    Immediate(Result<Value, String>),
+    LoadNeeded,
+}
 type FastHandler = Box<
-    dyn Fn(&str, &[Value], Options, Option<&ValueShape>) -> Option<Result<Value, String>>
-        + Send
-        + Sync,
+    dyn Fn(&[&Value], Option<&ValueShape>) -> DynamicApplyPlan + Send + Sync,
 >;
 #[derive(Default)]
 struct State {
@@ -47,7 +55,7 @@ impl Service {
     }
     pub fn set_code_fast_handler(
         &self,
-        handler: impl Fn(&str, &[Value], Options, Option<&ValueShape>) -> Option<Result<Value, String>>
+        handler: impl Fn(&[&Value], Option<&ValueShape>) -> DynamicApplyPlan
             + Send
             + Sync
             + 'static,
@@ -65,19 +73,18 @@ impl Driver {
         state.handler.take();
         state.sender.take();
     }
-    pub(super) fn try_fast(
+    pub(super) fn prepare_dynamic_call(
         &self,
-        callee: &str,
-        args: &[Value],
-        options: Options,
+        args: &[&Value],
         result_shape: Option<&ValueShape>,
-    ) -> Option<Result<Value, String>> {
+    ) -> DynamicApplyPlan {
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return DynamicApplyPlan::LoadNeeded;
         }
-        self.fast
-            .get()
-            .and_then(|handler| handler(callee, args, options, result_shape))
+        match self.fast.get() {
+            Some(handler) => handler(args, result_shape),
+            None => DynamicApplyPlan::LoadNeeded,
+        }
     }
     pub(super) fn submit(&self, effect: Effect) -> Result<(), Fault> {
         let mut state = crate::lock(&self.state);
@@ -104,7 +111,7 @@ impl Driver {
                             &req.callee,
                             &req.arguments,
                             options,
-                            req.result_shape.as_ref(),
+                            req.result_shape.as_deref(),
                         ) {
                             Ok(v) => Value::Ok(Box::new(v)),
                             Err(message) => Value::Err(Box::new(Value::Text(message))),

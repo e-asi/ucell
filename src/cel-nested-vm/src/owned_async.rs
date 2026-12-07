@@ -123,7 +123,7 @@ impl AwaitTicket{
 #[derive(Debug,PartialEq,Eq)]
 pub struct AwaitRequest{
  pub ticket:AwaitTicket,pub callee:String,pub arguments:Vec<Value>,
- pub result_shape:Option<ValueShape>,
+ pub result_shape:Option<Arc<ValueShape>>,
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Poll{Yielded,Awaiting(AwaitTicket),Complete(Option<Value>),Failed(Error)}
@@ -173,6 +173,7 @@ pub(crate) trait DirectSendHost{
  fn bind_scalar_send(&self,_callee:&str,_domain:u64,_slot:u64,_options:&Options)->Result<Option<BoundScalarSend<'_>>,Fault>{Ok(None)}
  /// Return None when this host leaves point operations to the external driver.
  fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
+ fn code_apply_prepare(&self,_args:&[&Value],_result:Option<&ValueShape>)->crate::scheduled_actor::code::DynamicApplyPlan{crate::scheduled_actor::code::DynamicApplyPlan::LoadNeeded}
  fn monotonic_raw(&self,_op:&str)->Option<u64>{None}
  fn pdict_get_raw(&self,_key:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
  fn pdict_put_raw(&self,_key:&[u8],_val:&[u8])->Option<Result<Option<cel_table::SmallBytes>,String>>{None}
@@ -213,7 +214,7 @@ pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str
  let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
  host.send_inline(name,*domain,*slot,payload,options)
 }
-struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<ValueShape>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool}
+struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
 #[derive(Clone,Debug)]
@@ -527,7 +528,7 @@ impl HelperJit{
        if k>kind{kind=k;}
       }else if is_print(name){
        has_print=true;
-      }else if name==nested::STACKTRACE
+      }else if name==nested::STACKTRACE || name==nested::CODE_APPLY
        || crate::nif::parse_nif_callee(name).is_some()
        || celc_async_mir::owned::is_direct_local_op(name)
        || celc_parser::runtime_primitives::is_local_actor(name)
@@ -934,6 +935,14 @@ impl Frame{
        }
       }
       if let Some(nested::Op::Call{dest,name,args})=operation{
+       if name==nested::CODE_APPLY{
+        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
+        use crate::resumable_jit::Host as _;
+        let code=host.code_apply(args,*dest).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
+        if code==2{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
+        quantum=quantum.saturating_sub(1);
+        continue;
+       }
        if celc_async_mir::owned::is_direct_call(name)||celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
         let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
         use crate::resumable_jit::Host as _;
@@ -1189,7 +1198,7 @@ impl Frame{
     self.ordinal=self.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
     let ticket=AwaitTicket{invocation:self.invocation,ordinal:self.ordinal,version:self.code.version,release:self.code.release_id};
     if let Some(host)=table_host{
-     if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_ref())?{
+     if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_deref())?{
       values.drain(..argc);
       self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false});
       self.resume_inner(ticket,Some(reply),true)?;
@@ -1477,7 +1486,7 @@ impl FrameHost<'_>{
    if frame.invocation==0{frame.invocation=fresh_invocation()?;}
    frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
-   let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned());
+   let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned().map(Arc::new));
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:result_shape.clone()});
    frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some()});
    Ok(())
@@ -1822,6 +1831,46 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   };
   self.suspend_inline(name,values,dest)?;
   Ok(false)
+ }
+ fn code_apply(&mut self,args:&[nested::Reg],dest:nested::Reg)->Result<u32,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  if let Some(host)=self.send_host{
+   if args.len()==3{
+    let plan={
+     let machine=self.frame.machine.as_ref().expect("active async segment");
+     let a0=machine.read_ref(args[0])?;
+     let a1=machine.read_ref(args[1])?;
+     let a2=machine.read_ref(args[2])?;
+     let result_shape=machine.function.kinds.get(dest.0);
+     host.code_apply_prepare(&[a0,a1,a2],result_shape)
+    };
+    match plan{
+     crate::scheduled_actor::code::DynamicApplyPlan::Call{module,target_id,args:call_args,return_adapter}=>{
+      self.machine().begin_dynamic_call(&module,target_id,call_args,dest,return_adapter)?;
+      return Ok(3); // SWITCHED
+     }
+     crate::scheduled_actor::code::DynamicApplyPlan::Immediate(outcome)=>{
+      let val=match outcome{
+       Ok(v)=>Value::Ok(Box::new(v)),
+       Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+      };
+      let machine=self.machine();
+      machine.write(dest,val)?;
+      machine.cursor.next_op+=1;
+      return Ok(0);
+     }
+     crate::scheduled_actor::code::DynamicApplyPlan::LoadNeeded=>{}
+    }
+   }
+  }
+  let values={
+   let machine=self.frame.machine.as_ref().expect("active async segment");
+   args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
+  };
+  self.suspend_inline(nested::CODE_APPLY,values,dest)?;
+  Ok(2) // AWAIT
  }
  fn direct_receive(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<bool,Fault>{
   let result=self.frame.charge(1);

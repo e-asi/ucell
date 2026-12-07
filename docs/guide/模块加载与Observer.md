@@ -23,7 +23,7 @@ cel compile . --out-dir ebin --debug-info --deterministic
 cel shell -pa ebin
 ```
 
-每个编译模块自动导出 `module_info/0` 和 `module_info/1`。它们返回 cel 的 `Json`，可以直接交给 `std::json::get` 或 `std::json::stringify`。在 Shell 中可以逐项查询。
+每个编译模块自动导出 `module_info/0` 和 `module_info/1`。`module_info/0` 直接返回以 `atom` 为键的原生 `Term` 键值列表（`[{key, value}, ...]`），`module_info/1` 按 `atom` 键返回对应 `Term` 值，无需经过 JSON 解析。在 Shell 中可以逐项查询。
 
 ```erlang
 domain::math::module_info().
@@ -41,7 +41,7 @@ domain::math::module_info('debug_info').
 | `compile` | UCM 编译组件和版本、格式版本、源码 FNV-1a 校验值、调试和确定性设置；普通构建另含源码位置 |
 | `debug_info` | 开启 `--debug-info` 后，按 `名称/参数个数` 查询函数声明的行列 |
 
-查询不存在的键返回 JSON `null`。显式定义占用的 `module_info/0` 或 `module_info/1` 会收到编译错误。旧版 UCM 可以加载，其反射由当前链接器从模块内容生成。直接运行源码或源码包时，`compile.input` 为 `cer`。
+查询不存在的键返回 `Term::Nil`。显式定义占用的 `module_info/0` 或 `module_info/1` 会收到编译错误。旧版 UCM 可以加载，其反射由当前链接器从模块内容生成。直接运行源码或源码包时，`compile.input` 为 `cer`。
 
 | 编译选项 | 行为 |
 | --- | --- |
@@ -65,17 +65,17 @@ domain::math::module_info('debug_info').
 | `is_loaded(name)`、`all_loaded()` | 查询入口已链接的模块以及动态加载的模块和依赖 |
 | `ensure_loaded(name)` | 已加载时直接返回，否则查找并校验模块 |
 | `load_file(name)` | 重新读取并校验完整依赖图。成功后发布新版本，失败后旧版本仍可调用 |
-| `apply(name, function, arguments)` | 首次调用时加载模块，调用同步模块中的公开、具体函数。参数为 cel 常量文本，结果为 CLI 约定的 JSON 文本 |
+| `apply(module, function, arguments)` | 同步动态调用公开、具体导出函数（无需 `await`）。`module` 与 `function` 为 `atom`，`arguments` 为 `Vec<Term>`（也支持字面量列表语法糖如 `[20, 22]`），返回 `Result<Term, String>`；首次命中未加载模块时自动加载 |
 
 ```rust
-async fn main()->Result<String,String>{
-    args:Vec<String>=vec_new();
-    vec_push(args,"3");
-    return await std::code::apply('peer', 'calc', args);
+import std.term;
+
+fn main() -> Result<Term, String> {
+    return std::code::apply('peer', 'calc', [3]);
 }
 ```
 
-`apply` 使用调用方的执行期限和预算，适用于无输出的同步计算。64 位整数按 CLI 约定编码为 JSON 字符串。新版本对后续动态调用生效，入口启动时已链接的调用继续使用其代码镜像。运行中 Actor 的代码和状态升级使用项目已有的发布/升级接口。
+已加载模块的 `apply` 直接将目标函数帧压入当前 Actor 的调用栈执行，与静态函数调用一样共享当前 Actor 的燃料片与调度公平性；仅首次未加载的模块才会挂起等待代码服务线程加载。标准库短名别名（如 `'filename'`）在模块加载后同样直达快照缓存。新版本热重载对后续动态调用即时生效，入口启动时已链接的调用继续使用其代码镜像。运行中 Actor 的代码和状态升级使用项目已有的发布/升级接口。
 
 ## 启动浏览器监控
 

@@ -10,7 +10,7 @@ pub async fn is_loaded(module_name:String)->Result<bool,String>{return await std
 pub async fn all_loaded()->Result<Vec<String>,String>{return await std::code::all_loaded();}
 pub async fn ensure_loaded(module_name:String)->Result<String,String>{return await std::code::ensure_loaded(module_name);}
 pub async fn load_file(module_name:String)->Result<String,String>{return await std::code::load_file(module_name);}
-pub async fn apply(module_name:atom,function_name:atom,arguments:Vec<Term>)->Result<Term,String>{return await std::code::apply(module_name,function_name,arguments);}
+pub fn apply(module_name:atom,function_name:atom,arguments:Vec<Term>)->Result<Term,String>{return std::code::apply(module_name,function_name,arguments);}
 pub async fn function_exported(module_name:String,function_name:String,arity:u64)->Result<bool,String>{return await std::code::function_exported(module_name,function_name,arity);}
 pub async fn exports(module_name:String)->Result<Vec<String>,String>{return await std::code::exports(module_name);}
 pub async fn load_source(module_name:String,source:String)->Result<String,String>{return await std::code::load_source(module_name,source);}

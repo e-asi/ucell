@@ -204,6 +204,7 @@ pub struct Signature{
 }
 pub use celc_parser::SourceLoc;
 pub const STACKTRACE: &str = "std::debug::stacktrace";
+pub const CODE_APPLY: &str = celc_parser::runtime_primitives::CODE_APPLY;
 
 #[derive(Clone,Debug)]
 pub struct Function{
@@ -1507,7 +1508,7 @@ impl<'program> Lower<'program>{
      ("str_slice",[source,start,end])=>return self.slicing(source,Some(start),Some(end),expected),
      _=>{}
     }
-    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")||name.contains("::")&&!crate::codecs::is_builtin(name)&&name!=STACKTRACE{
+    if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")||name.contains("::")&&!crate::codecs::is_builtin(name)&&name!=STACKTRACE&&name!=CODE_APPLY{
      let which=variant(expected,name)?;
      let child=slot(expected,which)?;
      if child.is_some()!= (arguments.len()==1){
@@ -3344,6 +3345,24 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       for &arg in args{let _=kind(arg)?;used.push(arg);}
       continue;
      }
+     if name==CODE_APPLY{
+      let Op::Call{dest,..}=op else{return fail("std::code::apply requires a Result<Term, String> destination");};
+      if args.len()!=3{return fail("std::code::apply expects 3 arguments");}
+      if kind(args[0])?!=&ValueShape::Atom||kind(args[1])?!=&ValueShape::Atom{
+       return fail("std::code::apply expects atom module and function names");
+      }
+      let ValueShape::Vector(arg_elem)=kind(args[2])? else{
+       return fail("std::code::apply expects Vec<Term> arguments");
+      };
+      let ValueShape::Result(ok_shape,err_shape)=kind(*dest)? else{
+       return fail("std::code::apply must return Result<Term, String>");
+      };
+      if ok_shape!=arg_elem||!matches!(err_shape.as_ref(),ValueShape::Text|ValueShape::HeapText){
+       return fail("std::code::apply Result<Term, String> shape mismatch");
+      }
+      for &arg in args{used.push(arg);}
+      continue;
+     }
      // Codec schemas own their ABI; a caller-supplied table cannot override it.
      let sig=if crate::const_table::is_const_table(name){function.const_table(name).map(|t|t.signature())}else if crate::codecs::is_builtin(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
       Error("unknown nested call signature".into())
@@ -3472,8 +3491,9 @@ fn lower_profiles(
    return fail(format!("capture table names unknown native function {name}"));
   }
  }
- let functions:Vec<_>=program.items.iter().map(|item|{
-  let Item::Function(function)=item else{unreachable!()};function
+ let functions:Vec<_>=program.items.iter().filter_map(|item|{
+  let Item::Function(function)=item else{unreachable!()};
+  (function.name!=CODE_APPLY).then_some(function)
  }).collect();
  let retains=|name:&str|retained.filter(|(entry,_)|*entry==name).map(|(_,names)|names);
  let mut result=Vec::new();let mut returns=Vec::new();

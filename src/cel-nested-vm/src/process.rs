@@ -47,7 +47,7 @@ impl Context{
    builtins::SHUTDOWN_REQUESTED|builtins::REQUEST_SHUTDOWN=>Some(ValueShape::Bool),
    builtins::WAIT_SHUTDOWN=>None,_=>return Err(Fault::InvalidValue("unknown process operation".into())),
   };
-  if !request.arguments.is_empty()||request.result_shape!=output{return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
+  if !request.arguments.is_empty()||request.result_shape.as_deref()!=output.as_ref(){return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
   let clock=matches!(request.callee.as_str(),builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::MONOTONIC_NS|builtins::UNIX_MS);
   let mut pending=crate::lock(&self.0.pending);
   if pending.len()>=4096{return Err(Fault::InvalidValue("process wait capacity reached".into()));}

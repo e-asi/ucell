@@ -1,10 +1,13 @@
 //! Reflection is captured before linker name mangling and dead-code elimination.
+//! `module_info/0` returns a native `Term` KV list with `atom` keys:
+//! `[{'module', 'foo'}, {'exports', [{'bar', 1}, ...]}, ...]`,
+//! and `module_info/1(key: atom)` returns the corresponding `Term` value (or `Term::Nil`).
 use super::{
     Error, Expr, Function, Item, MatchArm, Parameter, Pattern, Program, Result, Statement,
 };
+use celc_parser::{call_lowering, value_builtins::ty, EnumDecl, EnumVariant, Type, TypeDecl};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
-use celc_parser::{call_lowering, value_builtins::ty};
 
 pub(super) const NAME: &str = "module_info";
 const ZERO: &str = "module_info__cel_arity_0";
@@ -95,31 +98,250 @@ fn ret(value: Expr) -> Vec<Statement> {
     vec![Statement::Return(Some(value))]
 }
 
-fn json_literal(value: &Value) -> Statement {
-    // Use the ordinary Json codec so generated code respects its opaque representation.
-    let decode = call("std::json::parse", vec![Expr::String(value.to_string())]);
-    Statement::Match {
-        scrutinee: decode,
-        arms: vec![
-            MatchArm {
-                pattern: Pattern::Variant {
-                    name: "Ok".into(),
-                    binding: Some("value".into()),
-                },
-                body: ret(Expr::Variable("value".into())),
-            },
-            MatchArm {
-                pattern: Pattern::Variant {
-                    name: "Err".into(),
-                    binding: Some("_reason".into()),
-                },
-                body: vec![
-                    Statement::Expr(call("assert", vec![Expr::Boolean(false)])),
-                    Statement::Return(Some(call("std::json::null", vec![]))),
-                ],
-            },
-        ],
+fn term_ctor(term_type: &str, variant: &str, args: Vec<Expr>) -> Expr {
+    call(&format!("{term_type}::{variant}"), args)
+}
+
+fn term_nil(term_type: &str) -> Expr {
+    term_ctor(term_type, "Nil", vec![])
+}
+
+fn term_atom(term_type: &str, atom: &str) -> Expr {
+    term_ctor(term_type, "Atom", vec![Expr::Atom(atom.into())])
+}
+
+fn term_str(term_type: &str, text: &str) -> Expr {
+    term_ctor(term_type, "Str", vec![Expr::String(text.into())])
+}
+
+fn term_int(term_type: &str, n: i64) -> Expr {
+    term_ctor(term_type, "Int", vec![Expr::Integer(n)])
+}
+
+fn term_bool(term_type: &str, b: bool) -> Expr {
+    term_ctor(term_type, "Bool", vec![Expr::Boolean(b)])
+}
+
+fn vec_heap_term_type(term_type: &str) -> Type {
+    Type {
+        name: "Vec".into(),
+        arguments: vec![Type {
+            name: "Heap".into(),
+            arguments: vec![ty(term_type)],
+        }],
     }
+}
+
+fn build_seq(
+    term_type: &str,
+    variant: &str,
+    items: Vec<Expr>,
+    stmts: &mut Vec<Statement>,
+    counter: &mut usize,
+) -> Expr {
+    let var = format!("__cel_mi_{}", *counter);
+    *counter += 1;
+    stmts.push(Statement::Let {
+        name: var.clone(),
+        ty: Some(vec_heap_term_type(term_type)),
+        value: call("vec_new", vec![]),
+    });
+    for item in items {
+        let hvar = format!("__cel_mi_h_{}", *counter);
+        *counter += 1;
+        stmts.push(Statement::Match {
+            scrutinee: call("heap_new", vec![item]),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Variant {
+                        name: "Ok".into(),
+                        binding: Some(hvar.clone()),
+                    },
+                    body: vec![Statement::Expr(call(
+                        "vec_push",
+                        vec![Expr::Variable(var.clone()), Expr::Variable(hvar)],
+                    ))],
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: vec![],
+                },
+            ],
+        });
+    }
+    term_ctor(term_type, variant, vec![Expr::Variable(var)])
+}
+
+fn kv_pair(
+    term_type: &str,
+    key: &str,
+    value: Expr,
+    stmts: &mut Vec<Statement>,
+    counter: &mut usize,
+) -> Expr {
+    build_seq(
+        term_type,
+        "Tuple",
+        vec![term_atom(term_type, key), value],
+        stmts,
+        counter,
+    )
+}
+
+fn emit_fn_arity_list(
+    term_type: &str,
+    value: &Value,
+    stmts: &mut Vec<Statement>,
+    counter: &mut usize,
+) -> Expr {
+    let mut items = Vec::new();
+    if let Some(arr) = value.as_array() {
+        for entry in arr {
+            if let Some(pair) = entry.as_array() {
+                if pair.len() == 2 {
+                    let fname = pair[0].as_str().unwrap_or("");
+                    let arity = pair[1].as_i64().unwrap_or(0);
+                    let tuple = build_seq(
+                        term_type,
+                        "Tuple",
+                        vec![term_atom(term_type, fname), term_int(term_type, arity)],
+                        stmts,
+                        counter,
+                    );
+                    items.push(tuple);
+                }
+            }
+        }
+    }
+    build_seq(term_type, "List", items, stmts, counter)
+}
+
+fn emit_generic_kv(
+    term_type: &str,
+    value: &Value,
+    stmts: &mut Vec<Statement>,
+    counter: &mut usize,
+) -> Expr {
+    match value {
+        Value::Null => term_nil(term_type),
+        Value::Bool(b) => term_bool(term_type, *b),
+        Value::Number(n) => term_int(term_type, n.as_i64().unwrap_or(0)),
+        Value::String(s) => term_str(term_type, s),
+        Value::Array(arr) => {
+            let items = arr
+                .iter()
+                .map(|v| emit_generic_kv(term_type, v, stmts, counter))
+                .collect();
+            build_seq(term_type, "List", items, stmts, counter)
+        }
+        Value::Object(map) => {
+            let items = map
+                .iter()
+                .map(|(k, v)| {
+                    let val = emit_generic_kv(term_type, v, stmts, counter);
+                    kv_pair(term_type, k, val, stmts, counter)
+                })
+                .collect();
+            build_seq(term_type, "List", items, stmts, counter)
+        }
+    }
+}
+
+fn emit_field_value(
+    term_type: &str,
+    key: &str,
+    value: &Value,
+    stmts: &mut Vec<Statement>,
+    counter: &mut usize,
+) -> Expr {
+    match key {
+        "module" => term_atom(term_type, value.as_str().unwrap_or("")),
+        "exports" | "functions" => emit_fn_arity_list(term_type, value, stmts, counter),
+        "actors" => {
+            let items = value
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| term_atom(term_type, s)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            build_seq(term_type, "List", items, stmts, counter)
+        }
+        _ => emit_generic_kv(term_type, value, stmts, counter),
+    }
+}
+
+fn emit_info_kv_list(term_type: &str, info: &Value) -> Vec<Statement> {
+    let mut stmts = Vec::new();
+    let mut counter = 0usize;
+    let mut pairs = Vec::new();
+    if let Some(map) = info.as_object() {
+        for (key, value) in map {
+            let val_expr = emit_field_value(term_type, key, value, &mut stmts, &mut counter);
+            pairs.push(kv_pair(term_type, key, val_expr, &mut stmts, &mut counter));
+        }
+    }
+    let list_expr = build_seq(term_type, "List", pairs, &mut stmts, &mut counter);
+    stmts.push(Statement::Return(Some(list_expr)));
+    stmts
+}
+
+fn emit_field_return(term_type: &str, key: &str, value: &Value) -> Vec<Statement> {
+    let mut stmts = Vec::new();
+    let mut counter = 0usize;
+    let expr = emit_field_value(term_type, key, value, &mut stmts, &mut counter);
+    stmts.push(Statement::Return(Some(expr)));
+    stmts
+}
+
+fn canonical_term_enum(name: &str) -> TypeDecl {
+    let heap_term = Type {
+        name: "Heap".into(),
+        arguments: vec![ty(name)],
+    };
+    let vec_heap = Type {
+        name: "Vec".into(),
+        arguments: vec![heap_term.clone()],
+    };
+    let map_heap = Type {
+        name: "Map".into(),
+        arguments: vec![ty("atom"), heap_term],
+    };
+    let v = |vname: &str, payload: Option<Type>| EnumVariant {
+        name: vname.into(),
+        payload,
+    };
+    TypeDecl::Enum(EnumDecl {
+        name: name.into(),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        where_clause: Vec::new(),
+        public: true,
+        variants: vec![
+            v("Nil", None),
+            v("Bool", Some(ty("bool"))),
+            v("Int", Some(ty("i64"))),
+            v("UInt", Some(ty("u64"))),
+            v("Float", Some(ty("f64"))),
+            v("Atom", Some(ty("atom"))),
+            v("Str", Some(ty("String"))),
+            v("Bin", Some(ty("Binary"))),
+            v("List", Some(vec_heap.clone())),
+            v("Tuple", Some(vec_heap)),
+            v("Map", Some(map_heap)),
+            v("I8", Some(ty("i8"))),
+            v("U8", Some(ty("u8"))),
+            v("I16", Some(ty("i16"))),
+            v("U16", Some(ty("u16"))),
+            v("I32", Some(ty("i32"))),
+            v("U32", Some(ty("u32"))),
+            v("I128", Some(ty("i128"))),
+            v("U128", Some(ty("u128"))),
+            v("F32", Some(ty("f32"))),
+            v("Char", Some(ty("char"))),
+        ],
+    })
 }
 
 pub(super) fn debug_info(program: &Program) -> Value {
@@ -140,7 +362,70 @@ pub(super) fn debug_info(program: &Program) -> Value {
     json!(locations)
 }
 
-pub(super) fn attach(module: &str, program: &mut Program, stored: Option<&str>) -> Result<()> {
+
+fn expr_uses_module_info(expr: &Expr) -> bool {
+    match expr {
+        Expr::Variable(n) => n == NAME || n.ends_with("::module_info"),
+        Expr::Field { base, name } => name == NAME || expr_uses_module_info(base),
+        Expr::Call { callee, arguments } => {
+            expr_uses_module_info(callee) || arguments.iter().any(expr_uses_module_info)
+        }
+        Expr::Unary { operand, .. } | Expr::Group(operand) | Expr::Typed { expression: operand, .. } => {
+            expr_uses_module_info(operand)
+        }
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            expr_uses_module_info(left) || expr_uses_module_info(right)
+        }
+        Expr::Array(items) => items.iter().any(expr_uses_module_info),
+        Expr::Record { fields, .. } => fields.iter().any(|(_, v)| expr_uses_module_info(v)),
+        Expr::Slice { base, start, end } => {
+            expr_uses_module_info(base)
+                || start.as_deref().is_some_and(expr_uses_module_info)
+                || end.as_deref().is_some_and(expr_uses_module_info)
+        }
+        Expr::Case { scrutinee, arms } => {
+            expr_uses_module_info(scrutinee) || arms.iter().any(|a| stmts_use_module_info(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_use_module_info(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Statement::Let { value, .. } | Statement::Expr(value) | Statement::Return(Some(value)) => {
+            expr_uses_module_info(value)
+        }
+        Statement::Return(None) | Statement::Break | Statement::Continue => false,
+        Statement::Block(body) => stmts_use_module_info(body),
+        Statement::If { condition, then_body, else_body } => {
+            expr_uses_module_info(condition)
+                || stmts_use_module_info(then_body)
+                || stmts_use_module_info(else_body)
+        }
+        Statement::While { condition, body } => {
+            expr_uses_module_info(condition) || stmts_use_module_info(body)
+        }
+        Statement::For { iterable, body, .. } => {
+            expr_uses_module_info(iterable) || stmts_use_module_info(body)
+        }
+        Statement::Match { scrutinee, arms } => {
+            expr_uses_module_info(scrutinee) || arms.iter().any(|a| stmts_use_module_info(&a.body))
+        }
+    })
+}
+
+pub(super) fn references_module_info(program: &Program) -> bool {
+    program.items.iter().any(|item| match item {
+        Item::Function(f) => stmts_use_module_info(&f.body),
+        Item::Actor(a) => {
+            a.state.iter().any(|s| expr_uses_module_info(&s.initial))
+                || a.handlers.iter().any(|h| stmts_use_module_info(&h.body))
+                || a.upgrades.iter().any(|u| stmts_use_module_info(&u.body))
+        }
+    })
+}
+
+pub(super) fn validate(module: &str, program: &Program, stored: Option<&str>) -> Result<Value> {
     let mut info = describe(module, program)?;
     if let Some(stored) = stored {
         let mut saved: Value = serde_json::from_str(stored)
@@ -168,17 +453,49 @@ pub(super) fn attach(module: &str, program: &mut Program, stored: Option<&str>) 
             info["debug_info"] = debug;
         }
     }
+    Ok(info)
+}
+
+pub(super) fn attach(module: &str, program: &mut Program, stored: Option<&str>) -> Result<()> {
+    let info = validate(module, program, stored)?;
     install(program, &info);
     Ok(())
 }
 
 pub(super) fn install(program: &mut Program, info: &Value) {
+    let is_std_term = matches!(program.module.as_deref(), Some("std.term" | "std_term"));
+    let has_std_term_import = program.imports.iter().any(|m| m == "std.term");
+    let term_type = if is_std_term {
+        "Term"
+    } else if has_std_term_import {
+        "std::term::Term"
+    } else {
+        let has_term_decl = program
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDecl::Enum(e) if e.name == "Term"));
+        if !has_term_decl {
+            program.types.push(canonical_term_enum("Term"));
+            "Term"
+        } else {
+            let name = "__cel_builtin_Term";
+            if !program
+                .types
+                .iter()
+                .any(|t| matches!(t, TypeDecl::Enum(e) if e.name == name))
+            {
+                program.types.push(canonical_term_enum(name));
+            }
+            name
+        }
+    };
+
     let function = |name: &str, params, body| {
         Item::Function(Function {
             name: name.into(),
             params,
             body,
-            output: Some(ty("Json")),
+            output: Some(ty(term_type)),
             public: true,
             type_params: vec![],
             type_bounds: vec![],
@@ -189,19 +506,19 @@ pub(super) fn install(program: &mut Program, info: &Value) {
     };
     program
         .items
-        .push(function(ZERO, vec![], vec![json_literal(info)]));
+        .push(function(ZERO, vec![], emit_info_kv_list(term_type, info)));
     let mut arms: Vec<_> = info
         .as_object()
         .expect("module info object")
         .iter()
         .map(|(key, value)| MatchArm {
             pattern: Pattern::Atom(key.clone()),
-            body: vec![json_literal(value)],
+            body: emit_field_return(term_type, key, value),
         })
         .collect();
     arms.push(MatchArm {
         pattern: Pattern::Wildcard,
-        body: ret(call("std::json::null", vec![])),
+        body: ret(term_nil(term_type)),
     });
     program.items.push(function(
         ONE,

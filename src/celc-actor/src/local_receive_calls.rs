@@ -12,7 +12,7 @@ fn expression(value:&Expr,waiting:bool,functions:&HashSet<String>)->Expr{
    arms:arms.iter().map(|arm|MatchArm{pattern:arm.pattern.clone(),body:body(&arm.body,functions)}).collect()},
   Expr::Call{callee,arguments}=>{
    let direct=celc_parser::runtime_primitives::direct_callee(callee)
-    .filter(|name|functions.contains(*name)||celc_async_mir::builtins::is_builtin(name));
+    .filter(|name|functions.contains(*name)||(celc_async_mir::builtins::is_builtin(name)&&*name!=celc_parser::runtime_primitives::CODE_APPLY));
    let target=if let Some(name)=direct{Box::new(Expr::Variable(name.to_owned()))}
     else{Box::new(expression(callee,false,functions))};
    let call=Expr::Call{callee:target,arguments:arguments.iter().map(|value|expression(value,false,functions)).collect()};

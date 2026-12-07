@@ -55,6 +55,9 @@ pub(crate) trait Host {
     fn direct_receive(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
         Err(Fault::InvalidValue("local Actor driver is not attached".into()))
     }
+    fn code_apply(&mut self, _args: &[Reg], _dest: Reg) -> Result<u32, Fault> {
+        Err(Fault::InvalidValue("code server driver is not attached".into()))
+    }
     fn returning(
         &mut self,
         reply: Option<Reg>,
@@ -185,6 +188,12 @@ extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32
     boundary(exec, |exec| {
         exec.budget = exec.budget.saturating_sub(1);
         Ok(if exec.host.direct_receive(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_code_apply(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        exec.host.code_apply(&call.args, call.dest)
     })
 }
 fn boundary(
@@ -329,6 +338,7 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         else if celc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
         else if celc_async_mir::owned::table_point_callee(name).is_some() { Some((invoke_table_point, dest)) }
         else if celc_async_mir::owned::inline_packet4_callee(name).is_some() { Some((invoke_packet4_io, dest)) }
+        else if name == celc_mir::nested::CODE_APPLY { Some((invoke_code_apply, dest)) }
         else { None }
     } else { None };
     if let Some((entry, dest)) = direct {

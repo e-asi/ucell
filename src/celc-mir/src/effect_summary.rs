@@ -2,7 +2,7 @@
 //! Effects are monotone over the call graph. Unknown host calls fail closed.
 //! A summary is not a proof of termination, absence of allocation failure,
 //! or safe reordering of checked instructions.
-use crate::nested::{Exit,Function,Op,STACKTRACE};
+use crate::nested::{Exit,Function,Op,CODE_APPLY,STACKTRACE};
 use std::collections::{HashMap,VecDeque};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -34,7 +34,7 @@ fn intrinsic(function:&Function,name:&str)->Effects{
     let local=Effects::MAY_FAIL.union(Effects::READ_VALUE).union(Effects::ALLOCATE);
     match name{
         "print"|"print_i64"|"print_u64"|"print_bool"=>Effects::IO.union(Effects::MAY_FAIL),
-        STACKTRACE=>Effects::OBSERVE_RUNTIME.union(Effects::ALLOCATE).union(Effects::MAY_FAIL),
+        STACKTRACE|CODE_APPLY=>Effects::OBSERVE_RUNTIME.union(Effects::ALLOCATE).union(Effects::MAY_FAIL),
         _ if function.const_table(name).is_some()=>local,
         _ if celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()=>local,
         _ if crate::heap_codec::is_builtin(name)=>{

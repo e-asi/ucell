@@ -125,7 +125,7 @@ impl Rewrite {
                     return fail("Actor VM indirect/helper calls require resumable call frames");
                 };
                 if !(pure_intrinsic(name) || celc_mir::codecs::is_builtin(name)||self.constructors.contains(name)||self.helpers.contains(name)||
-                    self.async_mode&&matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"|"std::debug::stacktrace")) {
+                    self.async_mode&&matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"|"std::debug::stacktrace"|"std::code::apply")) {
                     return fail(format!("Actor VM helper/effect call {name} requires a resumable execution contract"));
                 }
                 let arguments = arguments.iter().enumerate().map(|(index, value)|

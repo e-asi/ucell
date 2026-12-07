@@ -57,7 +57,7 @@ fn is_direct_local_suffix(name:&str,tag:&[u8])->bool{
  let digits=&bytes[at..];
  !digits.is_empty()&&digits.len()<=10&&digits.iter().all(u8::is_ascii_digit)
 }
-pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE}
+pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE||name==nested::CODE_APPLY}
 /// Closed async call graph. Source async bodies run internally unless the
 /// embedding explicitly designates their names as external effect intents.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -77,7 +77,7 @@ impl OwnedProgram{
    for segment in plan.segments(){
     if let SegmentExit::Await{callee,arguments,result,..}=&segment.exit{
      if let Some(target)=self.functions.get(callee){
-      if target.parameters()!=arguments||target.result()!=result.as_ref(){return fail("async call signature differs from target plan");}
+      if target.parameters()!=arguments||target.result()!=result.as_deref(){return fail("async call signature differs from target plan");}
      }
     }
    }
@@ -126,7 +126,7 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum SegmentExit{
  Match{targets:Vec<usize>},
- Await{callee:String,arguments:Vec<ValueShape>,result:Option<ValueShape>,
+ Await{callee:String,arguments:Vec<ValueShape>,result:Option<Arc<ValueShape>>,
   carry:Vec<ValueShape>,bind_result:bool,next:usize},
  Jump{next:usize,carry:Vec<ValueShape>},
  Branch{yes:crate::control::Edge,no:crate::control::Edge,carry:Vec<ValueShape>},
@@ -187,7 +187,7 @@ impl OwnedPlan{
      }else if fields.len()!=expected.len()||fields.iter().zip(expected).any(|((_,actual),expected)|actual!=expected){
       return fail("Owned async boundary field types mismatch");
      }
-     let mut next_types=carry.clone();if *bind_result{next_types.push(result.clone().unwrap());}
+     let mut next_types=carry.clone();if *bind_result{next_types.push(result.as_deref().unwrap().clone());}
      if self.segments.get(*next).map(|s|&s.function.signature.parameters)!=Some(&next_types){return fail("Owned async resume signature mismatch");}
     }
     SegmentExit::Jump{next,carry}=>{
@@ -390,7 +390,7 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
   let bind_result=binding.as_ref().is_some_and(|binding|binding.name!="_");
   let next=segments.len()+1;
   let await_loc=await_calls.get_mut(&callee).and_then(VecDeque::pop_front);
-  segments.push(Segment{function:lowered,exit:SegmentExit::Await{callee,arguments,result:awaited,carry,bind_result,next},await_loc});
+  segments.push(Segment{function:lowered,exit:SegmentExit::Await{callee,arguments,result:awaited.map(Arc::new),carry,bind_result,next},await_loc});
   if let Some(binding)=binding.filter(|binding|binding.name!="_"){visible.push(binding);}
   params=visible.clone();
   if return_await{

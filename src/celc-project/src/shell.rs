@@ -99,7 +99,11 @@ impl SnapshotLoader<'_> {
         }
         self.visiting.remove(module);
         self.loaded.insert(module.into());
-        module_info::attach(module,&mut program,artifact_info.as_deref())?;
+        if module == "std.term" || program.imports.iter().any(|m| m == "std.term") {
+            module_info::attach(module,&mut program,artifact_info.as_deref())?;
+        } else {
+            let _ = module_info::validate(module,&program,artifact_info.as_deref())?;
+        }
         self.modules.push(Module { name: module.into(), program });
         Ok(())
     }

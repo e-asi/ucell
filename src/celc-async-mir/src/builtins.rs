@@ -76,7 +76,9 @@ pub fn inject(program:&Program)->Result<Program>{
  for &(name,parameters,result) in CODE_OPERATIONS{
   if name=="std::code::apply"{
    let params=[("module","atom"),("function","atom"),("arguments",vec_term_ty.as_str())];
-   program.items.push(Item::Function(signature(name,&params,Some(term_ty.as_str()))));
+   let mut func=signature(name,&params,Some(term_ty.as_str()));
+   func.is_async=false;
+   program.items.push(Item::Function(func));
   }else{
    program.items.push(Item::Function(signature(name,parameters,Some(result))));
   }

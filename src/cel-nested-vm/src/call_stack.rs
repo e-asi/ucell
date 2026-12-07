@@ -9,11 +9,63 @@ use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MA
 
 pub const MAX_CALL_DEPTH:usize=128;
 pub(crate) type DiagnosticLocation = (String, usize, usize, Option<String>, Option<nested::SourceLoc>);
+pub type DynamicReturnAdapter = Box<dyn FnOnce(Option<Value>) -> Result<Value, String> + Send>;
+struct SavedModule{
+ functions:Arc<HashMap<String,Arc<Function>>>,
+ targets:Arc<[CallTarget]>,
+ jit:Option<Arc<crate::resumable_jit::Cache>>,
+ return_adapter:DynamicReturnAdapter,
+}
+#[derive(Clone)]
+pub struct DynamicModule{
+ functions:Arc<HashMap<String,Arc<Function>>>,
+ targets:Arc<[CallTarget]>,
+ ids:Arc<HashMap<String,usize>>,
+ jit:Arc<crate::resumable_jit::Cache>,
+}
+impl DynamicModule{
+ pub fn compile(functions:Vec<Function>)->Result<Self,Fault>{
+  if functions.is_empty()||functions.len()>1024{return Err(invalid("dynamic module exceeds 1..=1024 functions"));}
+  let map:HashMap<String,Arc<Function>>=functions.into_iter().map(|f|(f.name.clone(),Arc::new(f))).collect();
+  let functions=Arc::new(map);
+  let reserved=nested::intrinsic_signatures();
+  let mut signatures:HashMap<String,Signature>=reserved.clone();
+  signatures.extend(functions.iter().map(|(name,f)|(name.clone(),f.signature.clone())));
+  for (name,body) in functions.iter(){
+   if name!=&body.name||reserved.contains_key(name){return Err(invalid("invalid/reserved dynamic function name"));}
+   crate::frame_budget(&body.kinds)?;
+   nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
+  }
+  let bodies:Vec<_>=functions.values().collect();
+  let ids_u16:HashMap<_,_>=bodies.iter().enumerate().map(|(id,f)|(f.name.as_str(),id as u16)).collect();
+  let ids:HashMap<String,usize>=bodies.iter().enumerate().map(|(id,f)|(f.name.clone(),id)).collect();
+  let targets:Arc<[CallTarget]>=bodies.iter().map(|&body|{
+   let vectors=celc_mir::vector_liveness::VectorPlan::build(body,None).map(Arc::new);
+   let sites=body.blocks.iter().map(|block|{
+    let mut sites=Vec::new();
+    for (pc,op) in block.operations.iter().enumerate(){
+     if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
+      if !(celc_mir::codecs::is_builtin(name)||celc_async_mir::owned::is_host_intrinsic(name)){
+       if let Some(&id)=ids_u16.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
+        sites.resize(pc+1,NO_CALL);sites[pc]=id;
+       }
+      }
+     }
+    }
+    sites.into_boxed_slice()
+   }).collect();
+   CallTarget{function:Arc::clone(body),vectors,sites,compiled:OnceLock::new()}
+  }).collect();
+  Ok(Self{functions,targets,ids:Arc::new(ids),jit:Arc::default()})
+ }
+ pub fn target_id(&self,symbol:&str)->Option<usize>{self.ids.get(symbol).copied()}
+}
 pub(crate) struct Parent{
  target:usize,
  function:Arc<Function>,registers:Vec<Option<Value>>,cursor:Cursor,
  memory:Option<RegisterBudget>,destination:Option<Reg>,
  vectors:Option<Arc<celc_mir::vector_liveness::VectorPlan>>,
+ saved_module:Option<SavedModule>,
 }
 pub(crate) struct State{
  pub(super) functions:Arc<HashMap<String,Arc<Function>>>,
@@ -348,12 +400,51 @@ impl Machine{
    cursor:std::mem::replace(&mut self.cursor,Cursor{block:0,next_op:0,entered:false,predecessor:None}),
    memory:self.memory.replace(memory),destination,
    vectors:std::mem::replace(&mut self.vectors,child_vectors),
+   saved_module:None,
   };
   let calls=self.calls.as_mut().unwrap();
   calls.current=id;
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.storage_bytes+=register_storage(parent.registers.len());
   calls.parents.push(parent);Ok(())
+ }
+ pub(crate) fn begin_dynamic_call(
+  &mut self,
+  module:&DynamicModule,
+  target_id:usize,
+  args:Vec<Value>,
+  destination:Reg,
+  return_adapter:DynamicReturnAdapter,
+ )->Result<(),Fault>{
+  let calls=self.calls.as_ref().ok_or_else(||invalid("dynamic call requires call stack"))?;
+  if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
+  let target=module.targets.get(target_id).ok_or_else(||invalid("dynamic target out of range"))?;
+  let function=Arc::clone(&target.function);
+  if args.len()!=function.parameters.len(){return Err(invalid("dynamic target parameter count mismatch"));}
+  let child_vectors=target.vectors.clone();
+  let caller=calls.current;
+  let buffers=self.calls.as_mut().unwrap().take_buffers(function.kinds.len());
+  let (registers,memory)=Self::argument_registers(&function,args.into_iter().map(Ok),true,buffers)?;
+  self.cursor.next_op+=1;
+  let calls=self.calls.as_mut().unwrap();
+  let prev_functions=std::mem::replace(&mut calls.functions,Arc::clone(&module.functions));
+  let prev_targets=std::mem::replace(&mut calls.targets,Arc::clone(&module.targets));
+  let prev_jit=self.jit.replace(Arc::clone(&module.jit));
+  let parent=Parent{
+   target:caller,
+   function:std::mem::replace(&mut self.function,function),
+   registers:std::mem::replace(&mut self.registers,registers),
+   cursor:std::mem::replace(&mut self.cursor,Cursor{block:0,next_op:0,entered:false,predecessor:None}),
+   memory:self.memory.replace(memory),
+   destination:Some(destination),
+   vectors:std::mem::replace(&mut self.vectors,child_vectors),
+   saved_module:Some(SavedModule{functions:prev_functions,targets:prev_targets,jit:prev_jit,return_adapter}),
+  };
+  calls.current=target_id;
+  calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
+  calls.storage_bytes+=register_storage(parent.registers.len());
+  calls.parents.push(parent);
+  Ok(())
  }
  pub(crate) fn call_nif(&mut self,module:&str,function:&str,args:&[Reg],dest:Option<Reg>,available:usize)->Result<(),Fault>{
   let values=args.iter().map(|&reg|crate::nif::Argument::from_value(self.read_ref(reg)?));
@@ -416,6 +507,21 @@ impl Machine{
   let calls=self.calls.as_mut().unwrap();
   calls.current=parent.target;
   calls.recycle(RegisterBuffers{registers,costs:memory.costs});
+  if let Some(saved)=parent.saved_module{
+   calls.functions=saved.functions;
+   calls.targets=saved.targets;
+   self.jit=saved.jit;
+   self.function=parent.function;
+   self.cursor=parent.cursor;
+   self.memory=parent.memory;self.vectors=parent.vectors;
+   let destination=parent.destination.ok_or_else(||invalid("dynamic call missing destination"))?;
+   let wrapped=match (saved.return_adapter)(value){
+    Ok(v)=>Value::Ok(Box::new(v)),
+    Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+   };
+   self.write(destination,wrapped)?;
+   return Ok(None);
+  }
   self.function=parent.function;
   self.cursor=parent.cursor;
   self.memory=parent.memory;self.vectors=parent.vectors;

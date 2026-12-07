@@ -108,6 +108,7 @@ pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (_,ops)=CONCURRENT.iter().find(|(candidate,_)|*candidate==module)?;
  ops.iter().find(|(candidate,_,_)|*candidate==op).map(|(_,_,result)|(module,op,*result))
 }
+pub const CODE_APPLY: &str = "std::code::apply";
 pub type CodeOperation = (&'static str, &'static [(&'static str, &'static str)], &'static str);
 pub const CODE_OPERATIONS: &[CodeOperation] = &[
  ("std::code::add_patha",&[("directory","String")],"bool"),

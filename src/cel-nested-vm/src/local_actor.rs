@@ -632,7 +632,7 @@ fn sweep_children(owner:&Owner,waiting:&mut Vec<ChildWait>,ready:&mut VecDeque<R
 #[expect(clippy::result_large_err)] // Rejection returns the original one-shot effect to its owner.
 fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,pending:&mut VecDeque<Pending>,waiting:&mut Vec<DownWait>,signals:&mut Vec<ExitWait>,children:&mut Vec<ChildWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,references:&mut references::State,timers:&mut ActorTimers)->Result<(),(Fault,Effect)>{
  let operation=match catalog.operations.get(&job.effect.request().callee){Some(operation)=>operation,None=>return Err((invalid("unknown local Actor operation"),job.effect))};
- if operation.result!=job.effect.request().result_shape||operation.arguments.len()!=job.effect.request().arguments.len(){return Err((invalid("local Actor operation signature mismatch"),job.effect));}
+ if operation.result.as_ref()!=job.effect.request().result_shape.as_deref()||operation.arguments.len()!=job.effect.request().arguments.len(){return Err((invalid("local Actor operation signature mismatch"),job.effect));}
  for (shape,value) in operation.arguments.iter().zip(&job.effect.request().arguments){if let Err(error)=shape.validate_value(value){return Err((invalid(error.0),job.effect));}}
  if !job.effect.begin_submission(){return Ok(());}
  let operation=&operation.operation;

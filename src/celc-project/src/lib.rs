@@ -213,10 +213,11 @@ struct Loader<'a>{
  loaded:HashSet<String>,
  modules:Vec<Module>,
  exported_macros:celc_parser::MacroDefinitions,
+ needs_module_info:bool,
 }
 impl<'a> Loader<'a>{
  fn from_sources(sources:&'a BTreeMap<String,String>)->Self{
-  Self{root:None,directories:Vec::new(),in_memory:Some(sources),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default()}
+  Self{root:None,directories:Vec::new(),in_memory:Some(sources),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
  }
  fn visit(&mut self,module:&str)->Result<()>{
   let module=canonical_standard_name(module).unwrap_or(module);
@@ -294,13 +295,23 @@ impl<'a> Loader<'a>{
     parsed.imports.push(resolved);
    }
   }
+  if !self.needs_module_info && module_info::references_module_info(&parsed) {
+   self.needs_module_info = true;
+  }
+  if self.needs_module_info && valid_module(module) && module != "std.term" && !parsed.imports.iter().any(|m| m == "std.term") && self.module_exists("std.term")? {
+   parsed.imports.push("std.term".into());
+  }
   for dependency in &parsed.imports{
    if dependency==module{return fail("module cannot import itself");}
    self.visit(dependency)?;
   }
   self.visiting.remove(module);
   if valid_module(module) {
-   module_info::attach(module,&mut parsed,artifact_info)?;
+   if self.needs_module_info {
+    module_info::attach(module,&mut parsed,artifact_info)?;
+   } else {
+    let _ = module_info::validate(module,&parsed,artifact_info)?;
+   }
   }
   self.loaded.insert(module.into());
   self.modules.push(Module{
@@ -877,7 +888,7 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
   return fail("standalone module name shadows a bundled standard module");
  }
  let entry=module.as_deref().unwrap_or(anonymous);
- let mut loader=Loader{root:None,directories,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default()};
+ let mut loader=Loader{root:None,directories,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.add_module(entry,program,None)?;
  let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
  Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
@@ -919,7 +930,7 @@ pub fn load_path_image(root:&Path,entry:&str,native_entry:bool,path:&code_path::
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
  if !root.is_dir(){return fail("project root must be a directory");}
- let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default()};
+ let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.visit(entry)?;
  let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|

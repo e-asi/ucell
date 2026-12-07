@@ -37,7 +37,7 @@ pub const TAG_CHAR: u32 = 20;
 
 const MAX_TERM_DEPTH: usize = 128;
 
-struct TermCodecPair {
+pub struct TermCodecPair {
     pack: Arc<heap_codec::Prepared>,
     unpack: Arc<heap_codec::Prepared>,
     wrap_record: bool,
@@ -146,9 +146,9 @@ pub fn is_term_shape(shape: &ValueShape) -> bool {
     )
 }
 
-#[derive(Clone, Copy)]
 pub struct TermFlavor<'a> {
     term_shape: Option<&'a ValueShape>,
+    codec: OnceLock<Arc<TermCodecPair>>,
 }
 
 impl<'a> TermFlavor<'a> {
@@ -159,18 +159,72 @@ impl<'a> TermFlavor<'a> {
             }
             _ => None,
         };
-        Self { term_shape }
+        Self {
+            term_shape,
+            codec: OnceLock::new(),
+        }
     }
 
-    fn codec(self) -> Result<Arc<TermCodecPair>, String> {
-        match self.term_shape {
-            Some(shape) => cached_codec_for_shape(shape),
-            None => Ok(Arc::clone(fallback_codec())),
+    pub fn from_codec(codec: Arc<TermCodecPair>) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(codec);
+        Self {
+            term_shape: None,
+            codec: cell,
         }
+    }
+
+    pub fn into_cached_codec(self) -> Option<Arc<TermCodecPair>> {
+        self.codec.into_inner()
+    }
+
+    pub fn resolve_codec(&self) -> Result<Arc<TermCodecPair>, String> {
+        if let Some(hit) = self.codec.get() {
+            return Ok(Arc::clone(hit));
+        }
+        let resolved = match self.term_shape {
+            Some(shape) => cached_codec_for_shape(shape)?,
+            None => Arc::clone(fallback_codec()),
+        };
+        let _ = self.codec.set(Arc::clone(&resolved));
+        Ok(resolved)
+    }
+
+    fn codec(&self) -> Result<&TermCodecPair, String> {
+        if let Some(hit) = self.codec.get() {
+            return Ok(hit.as_ref());
+        }
+        let resolved = match self.term_shape {
+            Some(shape) => cached_codec_for_shape(shape)?,
+            None => Arc::clone(fallback_codec()),
+        };
+        let _ = self.codec.set(resolved);
+        Ok(self.codec.get().expect("initialized codec").as_ref())
     }
 }
 
-fn unpack_heap_term(cell: &Value, flavor: TermFlavor<'_>) -> Result<Value, String> {
+pub fn needs_codec_for_return(shape: Option<&ValueShape>) -> bool {
+    match shape {
+        None => false,
+        Some(s) if is_term_shape(s) => false,
+        Some(
+            ValueShape::I64
+            | ValueShape::U64
+            | ValueShape::Narrow(_)
+            | ValueShape::Wide(_)
+            | ValueShape::Float(_)
+            | ValueShape::Bool
+            | ValueShape::Atom
+            | ValueShape::Char
+            | ValueShape::Text
+            | ValueShape::HeapText
+            | ValueShape::Binary,
+        ) => false,
+        _ => true,
+    }
+}
+
+fn unpack_heap_term(cell: &Value, flavor: &TermFlavor<'_>) -> Result<Value, String> {
     let inner = match cell {
         Value::Record(fields) if fields.len() == 1 => &fields[0],
         other => other,
@@ -187,7 +241,7 @@ fn unpack_heap_term(cell: &Value, flavor: TermFlavor<'_>) -> Result<Value, Strin
     }
 }
 
-fn pack_heap_term(term: &Value, flavor: TermFlavor<'_>) -> Result<Value, String> {
+fn pack_heap_term(term: &Value, flavor: &TermFlavor<'_>) -> Result<Value, String> {
     let pair = flavor.codec()?;
     let bytes = match pair.pack.execute(&[term])? {
         Value::Ok(bytes) => *bytes,
@@ -245,7 +299,7 @@ fn tag_name(tag: u32) -> &'static str {
 pub fn term_to_value(
     term: &Value,
     shape: &ValueShape,
-    flavor: TermFlavor<'_>,
+    flavor: &TermFlavor<'_>,
 ) -> Result<Value, String> {
     term_to_value_inner(term, shape, flavor, 0)
 }
@@ -253,7 +307,7 @@ pub fn term_to_value(
 fn term_to_value_inner(
     term: &Value,
     shape: &ValueShape,
-    flavor: TermFlavor<'_>,
+    flavor: &TermFlavor<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_TERM_DEPTH {
@@ -615,7 +669,7 @@ fn term_to_value_inner(
 pub fn value_to_term(
     value: &Value,
     shape: &ValueShape,
-    flavor: TermFlavor<'_>,
+    flavor: &TermFlavor<'_>,
 ) -> Result<Value, String> {
     value_to_term_inner(value, shape, flavor, 0)
 }
@@ -623,7 +677,7 @@ pub fn value_to_term(
 fn value_to_term_inner(
     value: &Value,
     shape: &ValueShape,
-    flavor: TermFlavor<'_>,
+    flavor: &TermFlavor<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_TERM_DEPTH {
@@ -743,16 +797,6 @@ fn value_to_term_inner(
                 },
             ))
         }
-        (ValueShape::Struct { name, fields }, Value::Record(values))
-            if name == "Json" && fields.len() == 1 && fields[0].0 == "__encoded_json" =>
-        {
-            let [Value::Text(raw)] = values.as_slice() else {
-                return Err("invalid Json payload".into());
-            };
-            let parsed: serde_json::Value =
-                serde_json::from_str(raw).map_err(|e| format!("invalid Json payload: {e}"))?;
-            json_to_term(&parsed, flavor, depth + 1)
-        }
         (ValueShape::Struct { fields, .. }, Value::Record(values)) => {
             let mut out = OrderedMap::default();
             for ((fname, fshape), v) in fields.iter().zip(values) {
@@ -798,7 +842,7 @@ fn pack_sequence<'a>(
     tag: u32,
     items: impl Iterator<Item = &'a Value>,
     elem_shape: &ValueShape,
-    flavor: TermFlavor<'_>,
+    flavor: &TermFlavor<'_>,
     depth: usize,
 ) -> Result<Value, String> {
     let mut packed = Vec::new();
@@ -815,54 +859,3 @@ fn pack_sequence<'a>(
     ))
 }
 
-fn json_to_term(
-    j: &serde_json::Value,
-    flavor: TermFlavor<'_>,
-    depth: usize,
-) -> Result<Value, String> {
-    if depth > MAX_TERM_DEPTH {
-        return Err("apply Json return nesting depth exceeded".into());
-    }
-    match j {
-        serde_json::Value::Null => Ok(term_nil()),
-        serde_json::Value::Bool(b) => Ok(variant(TAG_BOOL, Value::Bool(*b))),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(variant(TAG_INT, Value::I64(i)))
-            } else if let Some(u) = n.as_u64() {
-                Ok(variant(TAG_UINT, Value::U64(u)))
-            } else if let Some(f) = n.as_f64() {
-                Ok(variant(TAG_FLOAT, Value::Float(FloatValue::F64(f.to_bits()))))
-            } else {
-                Err("unsupported Json number".into())
-            }
-        }
-        serde_json::Value::String(s) => Ok(variant(TAG_STR, Value::Text(s.clone()))),
-        serde_json::Value::Array(items) => {
-            let mut packed = Vec::with_capacity(items.len());
-            for item in items {
-                let t = json_to_term(item, flavor, depth + 1)?;
-                packed.push(pack_heap_term(&t, flavor)?);
-            }
-            Ok(variant(
-                TAG_LIST,
-                Value::Vector {
-                    capacity: packed.len(),
-                    elements: packed.into(),
-                },
-            ))
-        }
-        serde_json::Value::Object(map) => {
-            let mut out = OrderedMap::default();
-            for (k, v) in map {
-                let key = Value::Atom(
-                    AtomId::try_intern(k)
-                        .map_err(|e| format!("cannot intern Json key '{k}' as atom: {e}"))?,
-                );
-                let t = json_to_term(v, flavor, depth + 1)?;
-                out.put(key, pack_heap_term(&t, flavor)?);
-            }
-            Ok(variant(TAG_MAP, Value::Map(out)))
-        }
-    }
-}

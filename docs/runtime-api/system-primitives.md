@@ -599,7 +599,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
 | `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
 | `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
-| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 通过代码服务器动态调用已加载模块中的导出函数。 |
+| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 同步动态调用导出函数（无需 `await`）；已加载模块直接压入当前 Actor 调用栈并共享其燃料片，支持字面量列表实参 `[20, 22]`。 |
 | `std::code::function_exported(module: String, function: String, arity: u64) -> Result<bool, String>` | 查询已加载模块是否导出指定名称与参数个数的函数。 |
 | `std::code::exports(module: String) -> Result<Vec<String>, String>` | 返回已加载模块的导出函数列表（`name/arity`）。 |
 | `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |

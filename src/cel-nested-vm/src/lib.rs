@@ -46,6 +46,7 @@ mod state_migration;
 pub mod guest_actor_migration;
 pub mod owned_async;
 pub mod call_stack;
+pub use call_stack::{DynamicModule, DynamicReturnAdapter};
 pub mod async_actor;
 pub mod wait_timer;
 pub mod scheduled_actor;

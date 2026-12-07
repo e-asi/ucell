@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{atomic::Ordering, Arc, RwLock},
 };
-use cel_nested_vm::{eval::Program, owned_async, scheduled_actor::Service};
+use cel_nested_vm::{eval::Program, owned_async, scheduled_actor::{code::DynamicApplyPlan, Service}, DynamicModule};
 use celc_mir::{
     atom::AtomId,
     nested::Signature,
@@ -28,6 +28,7 @@ type ModuleSnapshot = Arc<RwLock<HashMap<AtomId, Arc<Image>>>>;
 
 struct Image {
     executable: Program,
+    dynamic: Option<DynamicModule>,
     signatures: HashMap<String, Signature>,
     atom_exports: HashMap<(AtomId, u8), (String, Signature)>,
     exports: Vec<String>,
@@ -69,7 +70,7 @@ fn apply_image(
     let flavor = term::TermFlavor::from_result_shape(result_shape);
     let mut call_args = Vec::with_capacity(elements.len());
     for (arg_term, shape) in elements.iter().zip(&sig.parameters) {
-        call_args.push(term::term_to_value(arg_term, shape, flavor)?);
+        call_args.push(term::term_to_value(arg_term, shape, &flavor)?);
     }
     let outcome = image.executable.run(
         symbol,
@@ -89,7 +90,7 @@ fn apply_image(
         return Err(error.to_string());
     }
     match (sig.result.as_ref(), outcome.reply.as_ref()) {
-        (Some(shape), Some(value)) => term::value_to_term(value, shape, flavor),
+        (Some(shape), Some(value)) => term::value_to_term(value, shape, &flavor),
         (None, None) => Ok(term::term_nil()),
         _ => Err("invalid return value".into()),
     }
@@ -150,18 +151,17 @@ pub(crate) fn attach_live(
     let start_observer = registration.starter();
     let snapshot: ModuleSnapshot = Arc::new(RwLock::new(HashMap::new()));
     let fast_snapshot = Arc::clone(&snapshot);
-    service.set_code_fast_handler(move |operation, args, options, result_shape| {
-        if operation != "std::code::apply" {
-            return None;
-        }
+    service.set_code_fast_handler(move |args, result_shape| {
         let [Value::Atom(module_atom), Value::Atom(fn_atom), Value::Vector { elements, .. }] = args
         else {
-            return Some(Err(
+            return DynamicApplyPlan::Immediate(Err(
                 "apply expects (module: atom, function: atom, arguments: Vec<Term>)".into(),
             ));
         };
-        let image = {
-            let guard = fast_snapshot.read().ok()?;
+        let Some(image) = ({
+            let Ok(guard) = fast_snapshot.read() else {
+                return DynamicApplyPlan::LoadNeeded;
+            };
             guard.get(module_atom).cloned().or_else(|| {
                 let raw = module_atom.as_str();
                 if raw.contains("::") {
@@ -171,8 +171,63 @@ pub(crate) fn attach_live(
                     None
                 }
             })
-        }?;
-        Some(apply_image(&image, *fn_atom, elements, options, result_shape))
+        }) else {
+            return DynamicApplyPlan::LoadNeeded;
+        };
+        if image.managed.is_some() && fn_atom.as_str() != "module_info" {
+            return DynamicApplyPlan::Immediate(Err(
+                "dynamic apply requires a synchronous module".into(),
+            ));
+        }
+        let Some((symbol, sig)) = image.resolve_atom(*fn_atom, elements.len()) else {
+            return DynamicApplyPlan::Immediate(Err(
+                "function is private, generic, missing or arity differs".into(),
+            ));
+        };
+        let Some(dynamic) = image.dynamic.as_ref() else {
+            return DynamicApplyPlan::LoadNeeded;
+        };
+        let Some(target_id) = dynamic.target_id(symbol) else {
+            return DynamicApplyPlan::Immediate(Err(
+                "function is private, generic, missing or arity differs".into(),
+            ));
+        };
+        let flavor = term::TermFlavor::from_result_shape(result_shape);
+        let mut call_args = Vec::with_capacity(elements.len());
+        for (arg_term, shape) in elements.iter().zip(&sig.parameters) {
+            match term::term_to_value(arg_term, shape, &flavor) {
+                Ok(val) => call_args.push(val),
+                Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
+            }
+        }
+        let ret_shape = sig.result.clone();
+        let ret_codec = if term::needs_codec_for_return(ret_shape.as_ref()) {
+            match flavor.resolve_codec() {
+                Ok(codec) => Some(codec),
+                Err(e) => return DynamicApplyPlan::Immediate(Err(e)),
+            }
+        } else {
+            flavor.into_cached_codec()
+        };
+        let return_adapter: cel_nested_vm::DynamicReturnAdapter = Box::new(move |reply| {
+            match (ret_shape.as_ref(), reply.as_ref()) {
+                (Some(shape), Some(value)) => {
+                    let flavor = match ret_codec {
+                        Some(codec) => term::TermFlavor::from_codec(codec),
+                        None => term::TermFlavor::from_result_shape(None),
+                    };
+                    term::value_to_term(value, shape, &flavor)
+                }
+                (None, None) => Ok(term::term_nil()),
+                _ => Err("invalid return value".into()),
+            }
+        });
+        DynamicApplyPlan::Call {
+            module: dynamic.clone(),
+            target_id,
+            args: call_args,
+            return_adapter,
+        }
     });
     let path = path.clone();
     let mut server = None;
@@ -266,6 +321,7 @@ impl Server {
             // Metadata functions are pure and can be called without a scheduler or live Actor.
             let mut reflection =
                 celc_parser::parse("").map_err(|_| "invalid reflection image")?;
+            reflection.types = ast.types.clone();
             reflection.items.extend(
                 ast.items
                     .iter()
@@ -307,9 +363,15 @@ impl Server {
                 }
             }
         }
+        let dynamic = if mir.is_empty() {
+            None
+        } else {
+            DynamicModule::compile(mir.clone()).ok()
+        };
         let executable = Program::new(mir).map_err(|e| e.to_string())?;
         Ok(Image {
             executable,
+            dynamic,
             signatures,
             atom_exports,
             exports,
@@ -357,9 +419,16 @@ impl Server {
     }
     fn publish_image(&mut self, name: &str, image: Image) {
         let next = Arc::new(image);
-        if let Ok(mod_atom) = AtomId::try_intern(name) {
-            if let Ok(mut guard) = self.snapshot.write() {
+        if let Ok(mut guard) = self.snapshot.write() {
+            if let Ok(mod_atom) = AtomId::try_intern(name) {
                 guard.insert(mod_atom, Arc::clone(&next));
+            }
+            if code_path::bundled(name) {
+                if let Some(short) = name.strip_prefix("std.") {
+                    if let Ok(alias_atom) = AtomId::try_intern(short) {
+                        guard.insert(alias_atom, Arc::clone(&next));
+                    }
+                }
             }
         }
         match self.images.get_mut(name) {

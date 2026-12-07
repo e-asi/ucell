@@ -109,6 +109,7 @@ pub fn library(
         loaded: Default::default(),
         modules: Vec::new(),
         exported_macros: Default::default(),
+        needs_module_info: true,
     };
     loader.visit(module)?;
     let root = &loader
