@@ -1,12 +1,16 @@
-//! Read-only bounded views. A browser connection does not keep its VM alive.
+//! Read-only bounded views (plus explicit stop control). A browser connection does not keep its VM alive.
 pub use super::observer_trace::{TraceEvent, TraceSession};
-use super::{Owner, Service, WaitStats};
+use super::{ExitReason, Owner, Service, WaitStats};
 pub use crate::std_io::ObserverResource;
 use std::{
+    collections::HashMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Weak},
 };
 pub use cel_table::snapshots::RowPreview;
+
+const MAX_SCAN: usize = 2048;
+
 pub struct ChildInfo {
     pub id: u64,
     pub parent: u64,
@@ -15,6 +19,55 @@ pub struct ChildInfo {
     pub phase: &'static str,
     pub policy: super::RestartPolicy,
     pub strategy: &'static str,
+    pub failures: u64,
+    pub last_error: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LifecycleSummary {
+    pub groups: usize,
+    pub children: usize,
+    pub names: usize,
+    pub links: usize,
+    pub monitors: usize,
+    pub traps_enabled: usize,
+    pub exit_signals: usize,
+    pub restarts: u64,
+    pub exits: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActorRelations {
+    pub registered_names: Vec<String>,
+    pub links: Vec<u64>,
+    pub monitors_out: Vec<(u64, u64)>,
+    pub monitored_by: Vec<(u64, u64)>,
+    pub supervisor: Option<u64>,
+    pub children: Vec<(u64, Option<u64>, &'static str)>,
+    pub trap_exit: bool,
+    pub exit_signals: usize,
+}
+
+pub struct ActorDetail {
+    pub diagnostic: super::ActorDiagnostic,
+    pub name: Arc<str>,
+    pub queue: Vec<(u32, Option<String>, usize)>,
+    pub state_preview: Vec<(String, String)>,
+    pub pdict_entries: usize,
+    pub pdict_bytes: usize,
+    pub pdict: Vec<(Vec<u8>, usize, Vec<u8>, usize)>,
+    pub mailbox: (usize, usize),
+    pub stats: crate::eval::Stats,
+    pub relations: ActorRelations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorSort {
+    Id,
+    Pending,
+    Fuel,
+    Memory,
+    Mailbox,
 }
 
 #[derive(Clone)]
@@ -23,6 +76,7 @@ pub struct ActorInfo {
     pub id: u64,
     pub actor_type: u128,
     pub name: Option<Arc<str>>,
+    pub registered_name: Option<String>,
     pub status: &'static str,
     pub pending: Option<usize>,
     pub mailbox: Option<(usize, usize)>,
@@ -53,7 +107,7 @@ impl Service {
 }
 impl Handle {
     /// Snapshot only type names when the listener starts. An idle VM pays no scan.
-    pub fn type_names(&self) -> std::collections::HashMap<u128, String> {
+    pub fn type_names(&self) -> HashMap<u128, String> {
         let Some(owner) = self.0.upgrade() else {
             return Default::default();
         };
@@ -82,31 +136,65 @@ impl Handle {
         )>,
         &'static str,
     > {
+        let Some(full) = self.detail_full(id)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            full.diagnostic,
+            full.name,
+            full.queue.into_iter().map(|(h, _, b)| (h, b)).collect(),
+            full.state_preview.into_iter().map(|(k, _)| k).collect(),
+        )))
+    }
+    pub fn detail_full(&self, id: u64) -> Result<Option<ActorDetail>, &'static str> {
         let o = self.0.upgrade().ok_or("VM stopped")?;
-        let actor = {
+        let (actor, relations) = {
             let Ok(s) = o.state.try_lock() else {
                 return Ok(None);
             };
-            s.actors.get(&id).cloned().ok_or("Actor 已退出")?
+            let actor = s.actors.get(&id).cloned().ok_or("Actor 已退出")?;
+            let relations = s.life.observer_actor_relations(id);
+            (actor, relations)
         };
         let Ok(s) = actor.state.try_lock() else {
             return Ok(None);
         };
-        let d = actor.diagnostic_locked(Some(&s));
-        let fields = s
-            .core
-            .contract()
-            .state
-            .iter()
-            .take(48)
-            .map(|f| f.name.clone())
-            .collect();
-        Ok(Some((
-            d,
-            s.core.observer_name(),
-            s.core.observer_queue(48),
-            fields,
-        )))
+        let diagnostic = actor.diagnostic_locked(Some(&s));
+        let name = s.core.observer_name();
+        let queue = s.core.observer_queue_named(48);
+        let state_preview = s.core.observer_state_preview(48);
+        let (pdict_entries, pdict_bytes, pdict) = s
+            .process_dict
+            .as_deref()
+            .map_or((0, 0, Vec::new()), |d| d.observer_preview(48));
+        let mailbox = s.core.observer_mailbox();
+        let stats = s.core.statistics();
+        Ok(Some(ActorDetail {
+            diagnostic,
+            name,
+            queue,
+            state_preview,
+            pdict_entries,
+            pdict_bytes,
+            pdict,
+            mailbox,
+            stats,
+            relations,
+        }))
+    }
+    pub fn stop_actor(&self, id: u64) -> Result<bool, &'static str> {
+        let o = self.0.upgrade().ok_or("VM stopped")?;
+        let actor = {
+            let Ok(s) = o.state.try_lock() else {
+                return Err("VM busy · 请稍后重试");
+            };
+            s.actors.get(&id).cloned()
+        };
+        let Some(actor) = actor else {
+            return Ok(false);
+        };
+        actor.stop_with_reason(ExitReason::Stopped);
+        Ok(true)
     }
     pub fn supervision(
         &self,
@@ -119,6 +207,20 @@ impl Handle {
             state.life.observer_counts(),
             state.life.observer_children(after, limit.min(65)),
         ))
+    }
+    pub fn lifecycle_summary(&self) -> Option<LifecycleSummary> {
+        let owner = self.0.upgrade()?;
+        let state = owner.state.try_lock().ok()?;
+        Some(state.life.observer_lifecycle_summary())
+    }
+    pub fn registered_names(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Option<Vec<(String, u64, u128)>> {
+        let owner = self.0.upgrade()?;
+        let state = owner.state.try_lock().ok()?;
+        Some(state.life.observer_registered_names(after, limit.min(65)))
     }
     pub fn worker_cpu_micros(&self, start: usize, limit: usize) -> Option<Vec<Option<u64>>> {
         Some(self.0.upgrade()?.scheduler.worker_cpu_micros(start, limit))
@@ -174,55 +276,151 @@ impl Handle {
             waits: owner.waits.try_stats()?,
         })
     }
+    fn snapshot_actor(a: &Arc<super::ScheduledActor>, reg_name: Option<String>) -> ActorInfo {
+        let mut row = ActorInfo {
+            id: a.id,
+            actor_type: a.actor_type,
+            name: None,
+            registered_name: reg_name,
+            status: "busy",
+            pending: None,
+            mailbox: None,
+            version: None,
+            stats: None,
+        };
+        if let Ok(s) = a.state.try_lock() {
+            let pending = a.pending_locked(&s);
+            row.pending = Some(pending);
+            row.name = Some(s.core.observer_name());
+            row.stats = Some(s.core.statistics());
+            row.mailbox = Some(s.core.observer_mailbox());
+            row.version = Some(s.core.code_image().version);
+            row.status = if s.closed {
+                "closed"
+            } else if !s.ready {
+                "starting"
+            } else if s.stopping {
+                "stopping"
+            } else if s.wait.is_some() || s.direct_receive.is_some() {
+                "waiting"
+            } else if pending > 0 {
+                "runnable"
+            } else {
+                "idle"
+            };
+        }
+        row
+    }
     pub fn actors(&self, after: Option<u64>, limit: usize) -> Option<Vec<ActorInfo>> {
         let owner = self.0.upgrade()?;
-        let page = owner
-            .state
-            .try_lock()
-            .ok()?
-            .actors
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .take(limit.min(65))
-            .map(|(_, a)| Arc::clone(a))
-            .collect::<Vec<_>>();
+        let (page, mut reg_names) = {
+            let state = owner.state.try_lock().ok()?;
+            let page: Vec<_> = state
+                .actors
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .take(limit.min(65))
+                .map(|(_, a)| Arc::clone(a))
+                .collect();
+            let ids: Vec<u64> = page.iter().map(|a| a.id).collect();
+            let names = state.life.observer_names_for_actors(&ids);
+            (page, names)
+        };
         Some(
             page.into_iter()
                 .map(|a| {
-                    let mut row = ActorInfo {
-                        id: a.id,
-                        actor_type: a.actor_type,
-                        name: None,
-                        status: "busy",
-                        pending: None,
-                        mailbox: None,
-                        version: None,
-                        stats: None,
-                    };
-                    if let Ok(s) = a.state.try_lock() {
-                        let pending = a.pending_locked(&s);
-                        row.pending = Some(pending);
-                        row.name = Some(s.core.observer_name());
-                        row.stats = Some(s.core.statistics());
-                        row.mailbox = Some(s.core.observer_mailbox());
-                        row.version = Some(s.core.code_image().version);
-                        row.status = if s.closed {
-                            "closed"
-                        } else if !s.ready {
-                            "starting"
-                        } else if s.stopping {
-                            "stopping"
-                        } else if s.wait.is_some() || s.direct_receive.is_some() {
-                            "waiting"
-                        } else if pending > 0 {
-                            "runnable"
-                        } else {
-                            "idle"
-                        };
-                    }
-                    row
+                    let reg = reg_names.remove(&a.id);
+                    Self::snapshot_actor(&a, reg)
                 })
                 .collect(),
         )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn actors_query(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+        sort: ActorSort,
+        desc: bool,
+        filter: Option<&str>,
+        status: Option<&str>,
+        type_names: &HashMap<u128, String>,
+    ) -> Option<(Vec<ActorInfo>, bool)> {
+        let filter = filter.map(str::trim).filter(|s| !s.is_empty());
+        let status = status.map(str::trim).filter(|s| !s.is_empty());
+        if sort == ActorSort::Id && !desc && filter.is_none() && status.is_none() {
+            return self.actors(after, limit).map(|rows| (rows, false));
+        }
+        let owner = self.0.upgrade()?;
+        let (actors, mut reg_names, truncated) = {
+            let state = owner.state.try_lock().ok()?;
+            let truncated = state.actors.len() > MAX_SCAN;
+            let actors: Vec<_> = state
+                .actors
+                .values()
+                .take(MAX_SCAN)
+                .map(Arc::clone)
+                .collect();
+            let ids: Vec<u64> = actors.iter().map(|a| a.id).collect();
+            let names = state.life.observer_names_for_actors(&ids);
+            (actors, names, truncated)
+        };
+        let needle = filter.map(|f| f.to_ascii_lowercase());
+        let mut rows: Vec<ActorInfo> = actors
+            .into_iter()
+            .map(|a| {
+                let reg = reg_names.remove(&a.id);
+                Self::snapshot_actor(&a, reg)
+            })
+            .filter(|r| {
+                if let Some(st) = status {
+                    if r.status != st {
+                        return false;
+                    }
+                }
+                if let Some(q) = &needle {
+                    let id_match = r.id.to_string().contains(q.as_str());
+                    let reg_match = r
+                        .registered_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(q.as_str()));
+                    let type_str = r
+                        .name
+                        .as_deref()
+                        .or_else(|| type_names.get(&r.actor_type).map(String::as_str))
+                        .unwrap_or("");
+                    let type_match = type_str.to_ascii_lowercase().contains(q.as_str());
+                    if !id_match && !reg_match && !type_match {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let key_of = |r: &ActorInfo| -> u64 {
+            match sort {
+                ActorSort::Id => r.id,
+                ActorSort::Pending => r.pending.unwrap_or(0) as u64,
+                ActorSort::Fuel => r
+                    .stats
+                    .as_ref()
+                    .filter(|s| !s.jit_unaccounted)
+                    .map_or(0, |s| s.fuel_used),
+                ActorSort::Memory => r
+                    .stats
+                    .as_ref()
+                    .filter(|s| !s.jit_unaccounted)
+                    .map_or(0, |s| s.peak_memory_bytes as u64),
+                ActorSort::Mailbox => r.mailbox.map_or(0, |m| m.1 as u64),
+            }
+        };
+        rows.sort_unstable_by(|a, b| {
+            let ord = key_of(a).cmp(&key_of(b));
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| a.id.cmp(&b.id))
+        });
+        let offset = after.unwrap_or(0).min(rows.len() as u64) as usize;
+        let page = rows.into_iter().skip(offset).take(limit.min(65)).collect();
+        Some((page, truncated))
     }
     pub fn tables(&self, after: Option<u64>, limit: usize) -> Option<Vec<TableInfo>> {
         self.tables_with_count(after, limit).map(|(_, v)| v)

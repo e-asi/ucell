@@ -38,6 +38,29 @@ impl Dictionary {
     pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, SmallBytes, SmallBytes> {
         self.entries.iter()
     }
+
+    pub(crate) fn observer_preview(
+        &self,
+        limit: usize,
+    ) -> (usize, usize, Vec<(Vec<u8>, usize, Vec<u8>, usize)>) {
+        const PREVIEW: usize = 64;
+        let rows = self
+            .entries
+            .iter()
+            .take(limit)
+            .map(|(k, v)| {
+                let ks = k.as_slice();
+                let vs = v.as_slice();
+                (
+                    ks[..ks.len().min(PREVIEW)].to_vec(),
+                    ks.len(),
+                    vs[..vs.len().min(PREVIEW)].to_vec(),
+                    vs.len(),
+                )
+            })
+            .collect();
+        (self.entries.len(), self.bytes, rows)
+    }
 }
 
 fn binary(value: &Value, limit: usize) -> Result<&[u8], String> {

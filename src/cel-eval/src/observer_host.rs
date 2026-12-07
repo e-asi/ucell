@@ -116,6 +116,9 @@ pub(super) fn sample() -> Host {
         }
         if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
             h.rss = field(&s, "VmRSS:").map(|n| n * 1024);
+            h.commit = field(&s, "RssAnon:")
+                .or_else(|| field(&s, "VmData:"))
+                .map(|n| n * 1024);
         }
         if let Ok(s) = std::fs::read_to_string("/proc/self/io") {
             h.read = field(&s, "rchar:");

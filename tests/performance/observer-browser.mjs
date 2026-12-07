@@ -40,7 +40,7 @@ async fn main()->Result<u64,String>{
 }`);
   execFileSync(binary,['pack',project,'--out',bundle],{cwd:workspace,env,windowsHide:true});
   assert(readFileSync(bundle).includes(Buffer.from('std.observer_assets')));
-  const vm=start(binary,['run',bundle,...(startMode==='cli'?['--observer','127.0.0.1:0']:[]),'--timeout-ms','180000','--fuel','2000000000'],['ignore','ignore','pipe']);
+  const vm=start(binary,['run',bundle,...(startMode==='cli'?['--observer','127.0.0.1:0']:[]),'--timeout-ms','180000'],['ignore','ignore','pipe']);
   let logs='';vm.stderr.on('data',b=>{logs+=b.toString();});
   async function until(check,label,timeout=15000){
     const deadline=Date.now()+timeout;

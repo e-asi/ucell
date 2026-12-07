@@ -489,6 +489,10 @@ impl ActorStore{
   let lock=self.state.lock().unwrap_or_else(|p|p.into_inner());
   (lock.revision,(*lock.state).clone())
  }
+ pub(crate) fn try_snapshot_arc(&self)->Option<(u64,Arc<WireValue>)>{
+  let lock=self.state.try_lock().ok()?;
+  Some((lock.revision,Arc::clone(&lock.state)))
+ }
  /// Get the state, revision and pinned CodeImage from ONE lock turn,
  /// for atomic state snapshot serialization during hot update.
  pub(crate) fn snapshot_release(

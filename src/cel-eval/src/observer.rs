@@ -415,35 +415,181 @@ fn sample(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &'st
     data["replyBytes"] = s.waits.reply_bytes.into();
     Ok(Some(data))
 }
+fn utf8_preview(bytes: &[u8], full_len: usize) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text
+        .chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+    {
+        let mut out = text.to_owned();
+        if bytes.len() < full_len {
+            out.push('…');
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
 fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &'static str> {
     let cursor = cursor(q)?;
+    let v2 = q["v"] == 2;
     let mut rows = Vec::new();
     let mut total = None;
+    let mut truncated = false;
     let id = |i: u64| i.to_string();
     let next = match q["view"].as_str() {
         Some("actors") => {
-            let Some(mut page) = handle.actors(cursor, PAGE + 1) else {
+            use cel_nested_vm::scheduled_actor::observer::ActorSort;
+            let sort = if v2 {
+                match q["sort"].as_str() {
+                    Some("pending") => ActorSort::Pending,
+                    Some("fuel") => ActorSort::Fuel,
+                    Some("memory") => ActorSort::Memory,
+                    Some("mailbox") => ActorSort::Mailbox,
+                    _ => ActorSort::Id,
+                }
+            } else {
+                ActorSort::Id
+            };
+            let desc = v2 && q["dir"].as_str() == Some("desc");
+            let filter = if v2 { q["q"].as_str() } else { None };
+            let status_filter = if v2 { q["status"].as_str() } else { None };
+            let custom_mode = v2
+                && (sort != ActorSort::Id
+                    || desc
+                    || filter.is_some_and(|s| !s.trim().is_empty())
+                    || status_filter.is_some_and(|s| !s.trim().is_empty()));
+            let Some((mut page, scan_trunc)) =
+                handle.actors_query(cursor, PAGE + 1, sort, desc, filter, status_filter, names)
+            else {
                 return Ok(None);
             };
+            truncated = scan_trunc;
             let more = page.len() > PAGE;
             page.truncate(PAGE);
-            let next = page.last().filter(|_| more).map(|a| a.id);
+            let next = if !more {
+                None
+            } else if custom_mode {
+                Some(cursor.unwrap_or(0).saturating_add(page.len() as u64))
+            } else {
+                page.last().map(|a| a.id)
+            };
             for a in page {
                 let stats = a.stats.as_ref().filter(|s| !s.jit_unaccounted);
-                rows.push(json!({"id":id(a.id),"cells":[id(a.id),a.name.as_deref().map(str::to_owned).or_else(||names.get(&a.actor_type).cloned()).unwrap_or_else(||format!("{:032x}",a.actor_type)),a.status,a.pending,stats.map(|s|s.fuel_used),stats.map(|s|s.peak_memory_bytes),a.mailbox.map(|m|m.1),a.version]}));
+                let type_name = a
+                    .name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| names.get(&a.actor_type).cloned())
+                    .unwrap_or_else(|| format!("{:032x}", a.actor_type));
+                if v2 {
+                    rows.push(json!({
+                        "id": id(a.id),
+                        "status": a.status,
+                        "cells": [
+                            id(a.id),
+                            a.registered_name,
+                            type_name,
+                            a.status,
+                            a.pending,
+                            stats.map(|s| s.fuel_used),
+                            stats.map(|s| s.peak_memory_bytes),
+                            a.mailbox.map(|m| m.1),
+                            a.version
+                        ]
+                    }));
+                } else {
+                    rows.push(json!({
+                        "id": id(a.id),
+                        "cells": [
+                            id(a.id),
+                            type_name,
+                            a.status,
+                            a.pending,
+                            stats.map(|s| s.fuel_used),
+                            stats.map(|s| s.peak_memory_bytes),
+                            a.mailbox.map(|m| m.1),
+                            a.version
+                        ]
+                    }));
+                }
             }
             next
         }
         Some("tables") => {
-            let Some((count, mut page)) = handle.tables_with_count(cursor, PAGE + 1) else {
+            let filter = if v2 {
+                q["q"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let sort = if v2 { q["sort"].as_str() } else { None };
+            let desc = v2 && q["dir"].as_str() == Some("desc");
+            let custom = filter.is_some() || matches!(sort, Some("rows" | "bytes")) || desc;
+            let fetch_limit = if custom { 65 } else { PAGE + 1 };
+            let Some((count, mut page)) = handle.tables_with_count(if custom { None } else { cursor }, fetch_limit) else {
                 return Ok(None);
             };
-            let more = page.len() > PAGE;
-            page.truncate(PAGE);
+            if let Some(needle) = filter {
+                let low = needle.to_ascii_lowercase();
+                page.retain(|t| {
+                    t.name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&low))
+                        || t.id.to_string().contains(&low)
+                        || t.owner.to_string().contains(&low)
+                        || t.kind.to_ascii_lowercase().contains(&low)
+                });
+            }
+            if custom {
+                truncated = count > 65;
+                match sort {
+                    Some("rows") => page.sort_unstable_by(|a, b| {
+                        let o = a.rows.cmp(&b.rows);
+                        if desc { o.reverse() } else { o }.then_with(|| a.id.cmp(&b.id))
+                    }),
+                    Some("bytes") => page.sort_unstable_by(|a, b| {
+                        let o = a.bytes.cmp(&b.bytes);
+                        if desc { o.reverse() } else { o }.then_with(|| a.id.cmp(&b.id))
+                    }),
+                    _ if desc => page.sort_unstable_by(|a, b| b.id.cmp(&a.id)),
+                    _ => {}
+                }
+            }
+            let offset = if custom {
+                cursor.unwrap_or(0).min(page.len() as u64) as usize
+            } else {
+                0
+            };
+            let slice: Vec<_> = page.into_iter().skip(offset).collect();
+            let more = slice.len() > PAGE;
+            let page: Vec<_> = slice.into_iter().take(PAGE).collect();
             total = Some(count);
-            let next = page.last().filter(|_| more).map(|t| t.id);
+            let next = if !more {
+                None
+            } else if custom {
+                Some(cursor.unwrap_or(0).saturating_add(page.len() as u64))
+            } else {
+                page.last().map(|t| t.id)
+            };
             for t in page {
-                rows.push(json!({"cells":[t.name.unwrap_or_else(||id(t.id)),t.kind,id(t.owner),t.rows,t.bytes,t.access,(t.limits.0!=usize::MAX).then_some(t.limits.0),(t.limits.1!=usize::MAX).then_some(t.limits.1)],"id":id(t.id),"browse":t.browse}));
+                rows.push(json!({
+                    "cells": [
+                        t.name.unwrap_or_else(|| id(t.id)),
+                        t.kind,
+                        id(t.owner),
+                        t.rows,
+                        t.bytes,
+                        t.access,
+                        (t.limits.0 != usize::MAX).then_some(t.limits.0),
+                        (t.limits.1 != usize::MAX).then_some(t.limits.1)
+                    ],
+                    "id": id(t.id),
+                    "owner": id(t.owner),
+                    "browse": t.browse
+                }));
             }
             next
         }
@@ -452,9 +598,16 @@ fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &
                 .as_str()
                 .and_then(|v| v.parse().ok())
                 .ok_or("Invalid table ID")?;
+            let key_mode = q["keyMode"].as_str().unwrap_or("hex");
             let key = q["key"]
                 .as_str()
                 .map(|s| {
+                    if key_mode == "utf8" {
+                        if s.len() > 768 {
+                            return Err("UTF-8 键最多 768 字节");
+                        }
+                        return Ok(s.as_bytes().to_vec());
+                    }
                     if s.len() > 1536
                         || s.len() % 2 != 0
                         || !s.bytes().all(|c| c.is_ascii_hexdigit())
@@ -480,15 +633,27 @@ fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &
                     }
                     v
                 };
-                rows.push(json!({"cells":[preview(&r.key,r.key_len),r.key_len,preview(&r.value,r.value_len),r.value_len]}));
+                rows.push(json!({
+                    "cells": [
+                        preview(&r.key, r.key_len),
+                        r.key_len,
+                        preview(&r.value, r.value_len),
+                        r.value_len
+                    ],
+                    "keyText": utf8_preview(&r.key, r.key_len),
+                    "valText": utf8_preview(&r.value, r.value_len)
+                }));
             }
             next
         }
         _ => return Err("Unknown view"),
     };
-    let mut response = json!({"rows":rows,"next":next.map(id)});
+    let mut response = json!({"rows": rows, "next": next.map(id)});
     if let Some(count) = total {
         response["total"] = json!(count);
+    }
+    if truncated {
+        response["truncated"] = json!(true);
     }
     Ok(Some(response))
 }

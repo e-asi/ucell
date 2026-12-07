@@ -82,12 +82,25 @@ impl TraceSession {
         actor: Option<u64>,
         limit: usize,
     ) -> Option<(Vec<TraceEvent>, u64)> {
+        self.page_filtered(before, actor, None, limit)
+    }
+    pub fn page_filtered(
+        &self,
+        before: Option<u64>,
+        actor: Option<u64>,
+        event: Option<&str>,
+        limit: usize,
+    ) -> Option<(Vec<TraceEvent>, u64)> {
         let ring = self.0.ring.try_lock().ok()?;
         let rows = ring
             .rows
             .iter()
             .rev()
-            .filter(|e| before.is_none_or(|n| e.seq < n) && actor.is_none_or(|id| e.actor == id))
+            .filter(|e| {
+                before.is_none_or(|n| e.seq < n)
+                    && actor.is_none_or(|id| e.actor == id)
+                    && event.is_none_or(|ev| e.event == ev)
+            })
             .take(limit.min(65))
             .copied()
             .collect();

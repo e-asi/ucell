@@ -421,8 +421,125 @@ impl Actor{
  }
  pub fn code_image(&self)->Arc<CodeImage>{Arc::clone(&self.image)}
  pub(crate) fn observer_name(&self)->Arc<str>{self.plan.name.clone()}
- pub(crate) fn observer_queue(&self,limit:usize)->Vec<(u32,usize)>{self.queue.iter().take(limit).map(|q|(q.call.handler_id,q.bytes)).collect()}
  pub(crate) fn observer_mailbox(&self)->(usize,usize){(self.capacity,self.queued_bytes)}
+ pub(crate) fn observer_queue_named(&self,limit:usize)->Vec<(u32,Option<String>,usize)>{
+  self.queue.iter().take(limit).map(|q|(
+   q.call.handler_id,
+   self.plan.signature(q.call.handler_id).map(|h|h.name.clone()),
+   q.bytes,
+  )).collect()
+ }
+ pub(crate) fn observer_state_preview(&self,limit:usize)->Vec<(String,String)>{
+  fn trunc(s:String)->String{
+   if s.chars().count()>96{
+    let mut out:String=s.chars().take(95).collect();
+    out.push('…');
+    return out;
+   }
+   s
+  }
+  fn fmt_wire(v:&WireValue,depth:u8)->String{
+   match v{
+    WireValue::Null=>"null".into(),
+    WireValue::Bool(b)=>b.to_string(),
+    WireValue::I64(n)=>n.to_string(),
+    WireValue::U64(n)=>n.to_string(),
+    WireValue::Text(t)=>trunc(format!("{t:?}")),
+    WireValue::Bytes(b)=>{
+     let mut out=format!("<<{} B:",b.len());
+     for byte in b.iter().take(12){use std::fmt::Write; let _=write!(out," {byte:02x}");}
+     if b.len()>12{out.push_str(" …");}
+     out.push_str(">>");
+     out
+    }
+    WireValue::Array(items)=>{
+     if depth>=2{return format!("[{} items]",items.len());}
+     let mut parts:Vec<String>=items.iter().take(6).map(|x|fmt_wire(x,depth+1)).collect();
+     if items.len()>6{parts.push(format!("…+{}",items.len()-6));}
+     trunc(format!("[{}]",parts.join(", ")))
+    }
+    WireValue::Record(fields)=>{
+     if depth>=2{return format!("{{{} fields}}",fields.len());}
+     let mut parts:Vec<String>=fields.iter().take(6).map(|(k,x)|format!("#{k}: {}",fmt_wire(x,depth+1))).collect();
+     if fields.len()>6{parts.push(format!("…+{}",fields.len()-6));}
+     trunc(format!("{{{}}}",parts.join(", ")))
+    }
+   }
+  }
+  fn fmt_val(v:&Value,depth:u8)->String{
+   match v{
+    Value::I64(n)=>n.to_string(),
+    Value::U64(n)=>n.to_string(),
+    Value::Bool(b)=>b.to_string(),
+    Value::Char(c)=>format!("{c:?}"),
+    Value::Float(f)=>format!("{f:?}"),
+    Value::Wide(w)=>format!("{w:?}"),
+    Value::Text(t)=>trunc(format!("{t:?}")),
+    Value::Atom(a)=>format!("'{}'",a.as_str()),
+    Value::Bytes(b)=>{
+     let sl=b.as_slice();
+     let mut out=format!("<<{} B:",sl.len());
+     for byte in sl.iter().take(12){use std::fmt::Write; let _=write!(out," {byte:02x}");}
+     if sl.len()>12{out.push_str(" …");}
+     out.push_str(">>");
+     out
+    }
+    Value::Array(items)|Value::Slice(items)=>{
+     if depth>=2{return format!("[{} items]",items.len());}
+     let mut parts:Vec<String>=items.iter().take(6).map(|x|fmt_val(x,depth+1)).collect();
+     if items.len()>6{parts.push(format!("…+{}",items.len()-6));}
+     trunc(format!("[{}]",parts.join(", ")))
+    }
+    Value::Vector{elements,..}=>{
+     let sl=elements.as_slice();
+     if depth>=2{return format!("Vec({} items)",sl.len());}
+     let mut parts:Vec<String>=sl.iter().take(6).map(|x|fmt_val(x,depth+1)).collect();
+     if sl.len()>6{parts.push(format!("…+{}",sl.len()-6));}
+     trunc(format!("[{}]",parts.join(", ")))
+    }
+    Value::Map(m)=>format!("Map({} entries)",m.len()),
+    Value::None=>"None".into(),
+    Value::Some(inner)=>trunc(format!("Some({})",fmt_val(inner,depth+1))),
+    Value::Ok(inner)=>trunc(format!("Ok({})",fmt_val(inner,depth+1))),
+    Value::Err(inner)=>trunc(format!("Err({})",fmt_val(inner,depth+1))),
+    Value::Record(items)=>{
+     if depth>=2{return format!("Record({} fields)",items.len());}
+     let mut parts:Vec<String>=items.iter().take(6).map(|x|fmt_val(x,depth+1)).collect();
+     if items.len()>6{parts.push(format!("…+{}",items.len()-6));}
+     trunc(format!("{{{}}}",parts.join(", ")))
+    }
+    Value::Variant{tag,payload}=>match payload{
+     Some(inner)=>trunc(format!("Variant#{tag}({})",fmt_val(inner,depth+1))),
+     None=>format!("Variant#{tag}"),
+    },
+    Value::Owned(_)=>"<handle>".into(),
+   }
+  }
+  let state_fields=&self.plan.contract.state;
+  if let Some(hot)=self.hot_state.as_ref(){
+   let values=hot.previous.as_ref().unwrap_or(&hot.values);
+   return state_fields.iter().zip(values.iter()).take(limit)
+    .map(|(f,v)|(f.name.clone(),fmt_val(v,0))).collect();
+  }
+  if let Some((_,arc))=self.store.try_snapshot_arc(){
+   if let WireValue::Record(map)=arc.as_ref(){
+    return state_fields.iter().take(limit).map(|f|{
+     let val=match map.get(&f.id){
+      Some(v@WireValue::Bytes(b)) if b.len()<=4096=>{
+       match decode_typed(&f.shape,v){
+        Ok(decoded)=>fmt_val(&decoded,0),
+        Err(_)=>fmt_wire(v,0),
+       }
+      }
+      Some(v)=>fmt_wire(v,0),
+      None=>"—".into(),
+     };
+     (f.name.clone(),val)
+    }).collect();
+   }
+  }
+  state_fields.iter().take(limit).map(|f|(f.name.clone(),"(busy)".into())).collect()
+ }
  pub fn pending(&self)->usize{self.queue.len()+usize::from(self.current.is_some())}
  pub(crate) fn mailbox_quota(&self)->Option<Arc<MailboxQuota>>{self.mailbox_quota.clone()}
  pub(crate) fn attach_active_mailbox(&mut self,mut reservation:Option<MailboxReservation>){

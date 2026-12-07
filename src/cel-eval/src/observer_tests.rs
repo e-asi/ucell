@@ -314,3 +314,103 @@ async fn packaged_page_authentication_and_live_cursor() {
     service.shutdown();
     vm.shutdown();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn v2_rich_views_sorting_detail_state_trace_filter_and_stop_actor() {
+    let mut vm = Vm::new(2, 128).unwrap();
+    let service = Service::attach(
+        &vm,
+        Config {
+            max_actors: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ast = celc_parser::parse(
+        "actor Counter{state{count:u64=42;label:String=\"alpha\";}on Inc(n:u64)->u64{state.count+=n;return state.count;}}",
+    )
+    .unwrap();
+    let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let a1 = service.spawn(plan.clone(), image.clone(), 0).unwrap();
+    let a2 = service.spawn(plan.clone(), image.clone(), 0).unwrap();
+    let id1 = a1.id();
+    let id2 = a2.id();
+    let server = listen(
+        "127.0.0.1:0".parse().unwrap(),
+        service.observer(),
+        Arc::new(service.observer().type_names()),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let (addr, token) = parts(&server.url);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/stream"))
+        .await
+        .unwrap();
+    ws.send(Message::text(json!({"token":token}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().to_text().unwrap(),
+        r#"{"auth":true}"#
+    );
+
+    // 1. System view keeps 5 groups and exposes lifecycle stats
+    let sys = request_view(&mut ws, &json!({"v":2,"view":"system"})).await;
+    assert_eq!(sys["groups"].as_array().unwrap().len(), 5);
+
+    // 2. Load view exposes >= 7 charts including active actors
+    let load = request_view(&mut ws, &json!({"v":2,"view":"load"})).await;
+    assert!(load["charts"].as_array().unwrap().len() >= 7);
+
+    // 3. Memory view exposes breakdown bar data
+    let mem = request_view(&mut ws, &json!({"v":2,"view":"memory"})).await;
+    assert!(!mem["breakdown"].as_array().unwrap().is_empty());
+
+    // 4. Actors v2 query supports sorting and filtering
+    let actors_desc = request_view(
+        &mut ws,
+        &json!({"v":2,"view":"actors","sort":"id","dir":"desc","q":"Counter"}),
+    )
+    .await;
+    let rows = actors_desc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], id2.to_string());
+    assert_eq!(rows[1]["id"], id1.to_string());
+
+    // 5. Detail view returns live state field values + relations
+    let detail = request_view(
+        &mut ws,
+        &json!({"v":2,"view":"detail","actor":id1.to_string()}),
+    )
+    .await;
+    let state_fields = detail["state"].as_array().unwrap();
+    assert!(state_fields
+        .iter()
+        .any(|f| f[0] == "count" && f[1] == "42"));
+    assert!(state_fields
+        .iter()
+        .any(|f| f[0] == "label" && f[1] == "\"alpha\""));
+    assert!(detail["relations"].is_object());
+
+    // 6. Names & tree views respond cleanly
+    let names_view = request_view(&mut ws, &json!({"v":2,"view":"names"})).await;
+    assert!(names_view["rows"].is_array());
+    let tree_view = request_view(&mut ws, &json!({"v":2,"view":"tree"})).await;
+    assert!(tree_view["tree"].is_array());
+
+    // 7. Stop actor action stops id2 cleanly
+    let stop = request_view(
+        &mut ws,
+        &json!({"v":2,"action":"stop_actor","actor":id2.to_string()}),
+    )
+    .await;
+    assert_eq!(stop["action"], "stop_actor");
+    assert_eq!(stop["stopped"], true);
+
+    drop(ws);
+    drop(server);
+    service.shutdown();
+    vm.shutdown();
+}

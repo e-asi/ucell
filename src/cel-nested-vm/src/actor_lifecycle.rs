@@ -58,9 +58,63 @@ impl Lifecycle{
   self.children.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,c)|super::observer::ChildInfo{
    id,parent:c.parent,current:c.current,kind:c.actor_type,phase:c.phase.name(),policy:c.policy,
    strategy:self.groups.get(&c.parent).map_or("one_for_one",|g|g.strategy.name()),
+   failures:c.failures,
+   last_error:c.last_error.chars().take(120).collect(),
   }).collect()
  }
  pub(super) fn observer_counts(&self)->(usize,usize,usize,u64,u64){(self.groups.len(),self.children.len(),self.names.len(),self.restarts,self.exits)}
+ pub(super) fn observer_lifecycle_summary(&self)->super::observer::LifecycleSummary{
+  super::observer::LifecycleSummary{
+   groups:self.groups.len(),
+   children:self.children.len(),
+   names:self.names.len(),
+   links:self.links.len(),
+   monitors:self.monitors.len(),
+   traps_enabled:self.traps.values().filter(|t|t.enabled).count(),
+   exit_signals:self.traps.values().map(|t|t.signals.len()).sum(),
+   restarts:self.restarts,
+   exits:self.exits,
+  }
+ }
+ pub(super) fn observer_registered_names(&self,after:Option<&str>,limit:usize)->Vec<(String,u64,u128)>{
+  use std::ops::Bound::{Excluded,Unbounded};
+  let start=match after{Some(s)=>Excluded(s.to_owned()),None=>Unbounded};
+  self.names.range((start,Unbounded)).take(limit).map(|(name,&(actor,kind))|(name.clone(),actor,kind)).collect()
+ }
+ pub(super) fn observer_names_for_actors(&self,ids:&[u64])->std::collections::HashMap<u64,String>{
+  let mut out=std::collections::HashMap::new();
+  if self.names.is_empty()||ids.is_empty(){return out;}
+  let set:std::collections::HashSet<u64>=ids.iter().copied().collect();
+  for (name,&(actor,_)) in &self.names{
+   if set.contains(&actor){out.entry(actor).or_insert_with(||name.clone());}
+  }
+  out
+ }
+ pub(super) fn observer_actor_relations(&self,id:u64)->super::observer::ActorRelations{
+  let mut registered_names=Vec::new();
+  for (name,&(actor,_)) in &self.names{
+   if actor==id&&registered_names.len()<16{registered_names.push(name.clone());}
+  }
+  let mut links=Vec::new();
+  for &(a,b) in &self.links{
+   if a==id{if links.len()<48{links.push(b);}}
+   else if b==id{if links.len()<48{links.push(a);}}
+  }
+  let mut monitors_out=Vec::new();
+  let mut monitored_by=Vec::new();
+  for (&ref_id,m) in &self.monitors{
+   if m.observer==id&&monitors_out.len()<48{monitors_out.push((ref_id,m.target));}
+   if m.target==id&&monitored_by.len()<48{monitored_by.push((ref_id,m.observer));}
+  }
+  let mut supervisor=None;
+  let mut children=Vec::new();
+  for (&spec_id,c) in &self.children{
+   if c.current==Some(id){supervisor=Some(c.parent);}
+   if c.parent==id&&children.len()<48{children.push((spec_id,c.current,c.phase.name()));}
+  }
+  let (trap_exit,exit_signals)=self.traps.get(&id).map_or((false,0),|t|(t.enabled,t.signals.len()));
+  super::observer::ActorRelations{registered_names,links,monitors_out,monitored_by,supervisor,children,trap_exit,exit_signals}
+ }
  pub(super) fn upgraded_children(&self,catalog:&crate::local_actor::Catalog)->Result<Vec<(u64,Arc<Plan>)>,Fault>{
   if self.pending()!=0||self.children.values().any(|child|matches!(child.phase,Phase::Starting|Phase::Backoff)){return Err(invalid("supervision must settle before group publication"));}
   self.children.iter().map(|(id,child)|{
