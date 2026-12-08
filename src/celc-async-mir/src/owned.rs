@@ -169,7 +169,7 @@ impl OwnedPlan{
    }
    for body in self.helpers.iter().chain(std::iter::once(function)){
     if body.blocks.iter().flat_map(|block|&block.operations).any(|operation|
-     matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!self.helpers.iter().any(|helper|&helper.name==name))){
+     matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!self.helpers.iter().any(|helper|&helper.name==name))){
      return fail("async calls must target concrete ordinary helpers");
     }
    }
@@ -273,7 +273,7 @@ fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>
  let lowered=nested::lower(&program).map_err(|error|Error(format!("Owned async segment {index}: {}",error.0)))?;
  let function=lowered.into_iter().find(|function|function.name==name).ok_or_else(||Error("missing Owned async segment".into()))?;
  if function.blocks.iter().any(|block|block.operations.iter().any(|op|
-  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
+  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
   return fail("async calls must target concrete ordinary helpers or captured print");
  }
  Ok(function)

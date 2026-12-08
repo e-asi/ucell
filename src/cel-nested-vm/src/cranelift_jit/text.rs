@@ -80,6 +80,12 @@ pub(super) extern "C" fn jit_text_len(ctx: *mut JitContext, handle: u64) -> u64 
 
 pub(super) extern "C" fn jit_text_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
     let ctx = unsafe { &*ctx };
+    if left == right {
+        return u8::from(resolve_str(ctx, left).is_some());
+    }
+    if (left & right & CONST_TEXT_TAG) != 0 {
+        return 0;
+    }
     match (resolve_str(ctx, left), resolve_str(ctx, right)) {
         (Some(a), Some(b)) => u8::from(a == b),
         _ => 0,

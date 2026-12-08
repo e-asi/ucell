@@ -1255,14 +1255,14 @@ impl Parser<'_> {
         let coverage = (0..=MAX_PREFIX_ELEMENTS).fold(0u64, |mask, length|
             mask | (u64::from(selections[length.min(cutoff)].is_some()) << length));
         let choice = if has_tests {
-            select_constrained_arm(&mut body, &arms, &scanned, id)
+            select_constrained_arm(&mut body, &arms, &scanned, id, cutoff)
         } else {
             let choices = selections.into_iter().enumerate().map(|(length, selected)| MatchArm {
                 pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
                 body: vec![Statement::Expr(Expr::UnsignedInteger(selected.unwrap_or(unmatched)))],
             }).collect();
             Expr::Case {
-                scrutinee: Box::new(call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone())])),
+                scrutinee: Box::new(call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)])),
                 arms: choices,
             }
         };
@@ -1292,7 +1292,7 @@ impl Parser<'_> {
 }
 
 fn select_constrained_arm(
-    body: &mut Vec<Statement>, arms: &[CaseArm], scanned: &str, id: &str,
+    body: &mut Vec<Statement>, arms: &[CaseArm], scanned: &str, id: &str, cutoff: usize,
 ) -> Expr {
     let unmatched = arms.len() as u64;
     let choice_name = format!("{PREFIX}_{id}_choice");
@@ -1300,7 +1300,7 @@ fn select_constrained_arm(
     let choice = Expr::Variable(choice_name.clone());
     let length = Expr::Variable(length_name.clone());
     body.push(binding(choice_name, Expr::UnsignedInteger(unmatched)));
-    body.push(binding(length_name, call(SEQUENCE_LEN, vec![Expr::Variable(scanned.into())])));
+    body.push(binding(length_name, call(SEQUENCE_LEN, vec![Expr::Variable(scanned.into()), Expr::UnsignedInteger(cutoff as u64)])));
     for (index, CaseArm { pattern, guard, .. }) in arms.iter().enumerate() {
         let mut condition = binary("==", choice.clone(), Expr::UnsignedInteger(unmatched));
         if let CasePattern::List(list) = pattern {
@@ -1447,7 +1447,7 @@ fn test_member(element: &ListElement, subject: Expr, sizes: &mut PatternSizes) -
             },
             ListElement::Nested(nested) => {
                 let scanned = format!("{PREFIX}_{}_test_sequence", nested.id);
-                let length = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone())]);
+                let length = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(nested.cutoff() as u64)]);
                 let body = vec![
                     binding(scanned.clone(), call(SCAN, vec![subject, Expr::UnsignedInteger(nested.cutoff() as u64)])),
                 ];

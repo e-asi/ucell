@@ -258,7 +258,7 @@ impl Machine{
    nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
    for operation in body.blocks.iter().flat_map(|block|&block.operations){
     if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
-     if output&&celc_async_mir::owned::is_host_intrinsic(name)||celc_mir::codecs::is_builtin(name){continue;}
+     if output&&celc_async_mir::owned::is_host_intrinsic(name)||celc_mir::codecs::is_builtin(name)||celc_mir::const_table::is_const_table(name){continue;}
      let callee=functions.get(name).ok_or_else(||invalid(format!("unresolved helper {name}")))?;
      if callee.recoverable||!callee.captures.is_empty(){
       return Err(invalid("ordinary helpers cannot invoke an Actor capture entry"));

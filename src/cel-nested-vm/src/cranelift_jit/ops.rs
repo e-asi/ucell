@@ -224,10 +224,7 @@ pub(super) fn lower_clone_value(
             Ok(vec![h])
         }
         ValueShape::Text | ValueShape::HeapText => {
-            let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, src_vals[0]]);
-            let h = builder.inst_results(call)[0];
-            check_ctx_fault(builder, ctx_ptr, fault_block);
-            Ok(vec![h])
+            Ok(vec![emit_text_clone_fast(builder, ctx_ptr, src_vals[0], fault_block, helpers)])
         }
         _ if needs_deep_clone(shape) => lower_deep_clone(
             builder,
@@ -438,8 +435,13 @@ fn lower_single_op(
         Op::Const { dest, value } => {
             let shape = &func.kinds[dest.0];
             if let (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) = (shape, value) {
-                let id = const_texts.len() as u64;
-                const_texts.push(s.clone());
+                let id = if let Some(pos) = const_texts.iter().position(|existing| existing == s) {
+                    pos as u64
+                } else {
+                    let pos = const_texts.len() as u64;
+                    const_texts.push(s.clone());
+                    pos
+                };
                 let handle = builder.ins().iconst(types::I64, (id | CONST_TEXT_TAG) as i64);
                 return Ok(Some((*dest, vec![handle])));
             }
@@ -470,9 +472,7 @@ fn lower_single_op(
             Ok(Some((*dest, cloned)))
         }
         Op::TextClone { dest, source } => {
-            let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, regs[source.0][0]]);
-            let h = builder.inst_results(call)[0];
-            check_ctx_fault(builder, ctx_ptr, fault_block);
+            let h = emit_text_clone_fast(builder, ctx_ptr, regs[source.0][0], fault_block, helpers);
             Ok(Some((*dest, vec![h])))
         }
         Op::TextConcat { dest, left, right } => {
@@ -768,7 +768,11 @@ fn lower_single_op(
                 .iconst(types::I8, i64::from(matches!(func.kinds[end.0], ValueShape::I64)));
             let args = [ctx_ptr, regs[source.0][0], regs[start.0][0], s_signed, regs[end.0][0], e_signed];
             let call = match &func.kinds[source.0] {
-                ValueShape::Binary => builder.ins().call(helpers.binary_slice, &args),
+                ValueShape::Binary => {
+                    let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+                    let bargs = [args[0], args[1], args[2], args[3], args[4], args[5], m_flag];
+                    builder.ins().call(helpers.binary_slice, &bargs)
+                }
                 shape @ (ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)) => {
                     let shape_id = element_clone_id(builder, shape, clone_shapes)?;
                     let mut args = args.to_vec();
@@ -1184,11 +1188,8 @@ fn lower_single_op(
                 return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
             }
             if matches!(shape, ValueShape::Text | ValueShape::HeapText) {
-                let call = builder.ins().call(
-                    helpers.text_eq,
-                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
-                );
-                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], helpers);
+                return Ok(Some((*dest, vec![eq])));
             }
             let eq = lower_equal(builder, ctx_ptr, helpers, shape, &regs[left.0], &regs[right.0]);
             Ok(Some((*dest, vec![eq])))
@@ -1227,11 +1228,7 @@ fn lower_single_op(
         Op::Binary { dest, op, left, right } => {
             let shape = &func.kinds[left.0];
             if matches!(shape, ValueShape::Text | ValueShape::HeapText) && *op == Binary::NotEqual {
-                let call = builder.ins().call(
-                    helpers.text_eq,
-                    &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
-                );
-                let eq = builder.inst_results(call)[0];
+                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], helpers);
                 let ne = builder.ins().bxor_imm(eq, 1);
                 return Ok(Some((*dest, vec![ne])));
             }
@@ -1312,8 +1309,7 @@ fn lower_equal(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            let call = builder.ins().call(helpers.text_eq, &[ctx_ptr, lhs[0], rhs[0]]);
-            builder.inst_results(call)[0]
+            emit_text_eq_fast(builder, ctx_ptr, lhs[0], rhs[0], helpers)
         }
         ValueShape::Binary => {
             let call = builder.ins().call(helpers.binary_eq, &[ctx_ptr, lhs[0], rhs[0]]);
@@ -1965,4 +1961,58 @@ mod tests {
         variants.push(("64".into(), Some(ValueShape::U64)));
         assert_eq!(scalar_variant_mask(&variants), None);
     }
+}
+
+fn emit_text_clone_fast(
+    builder: &mut FunctionBuilder,
+    ctx_ptr: ClifVal,
+    src: ClifVal,
+    fault_block: Block,
+    helpers: &RuntimeHelperRefs,
+) -> ClifVal {
+    // Const texts have bit 63 set (signed i64 < 0) and are immutable: clone is identity.
+    let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, src, 0);
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    builder.append_block_param(done_blk, types::I64);
+    builder.ins().brif(is_const, done_blk, &[src], slow_blk, &[]);
+    builder.switch_to_block(slow_blk);
+    builder.seal_block(slow_blk);
+    let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, src]);
+    let h = builder.inst_results(call)[0];
+    check_ctx_fault(builder, ctx_ptr, fault_block);
+    builder.ins().jump(done_blk, &[h]);
+    builder.switch_to_block(done_blk);
+    builder.seal_block(done_blk);
+    builder.block_params(done_blk)[0]
+}
+
+fn emit_text_eq_fast(
+    builder: &mut FunctionBuilder,
+    ctx_ptr: ClifVal,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    helpers: &RuntimeHelperRefs,
+) -> ClifVal {
+    // Const texts are globally deduplicated per CompiledProgram:
+    // if both handles have CONST_TEXT_TAG (bit 63 set), handle equality == string equality.
+    // Identical live handles are also always equal.
+    let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+    let both_bits = builder.ins().band(lhs, rhs);
+    let both_const = builder.ins().icmp_imm(IntCC::SignedLessThan, both_bits, 0);
+    let fast = builder.ins().bor(same, both_const);
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    builder.append_block_param(done_blk, types::I8);
+    builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
+    builder.switch_to_block(slow_blk);
+    builder.seal_block(slow_blk);
+    let call = builder.ins().call(helpers.text_eq, &[ctx_ptr, lhs, rhs]);
+    let eq = builder.inst_results(call)[0];
+    builder.ins().jump(done_blk, &[eq]);
+    builder.switch_to_block(done_blk);
+    builder.seal_block(done_blk);
+    builder.block_params(done_blk)[0]
 }

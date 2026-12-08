@@ -3,8 +3,63 @@ use list_patterns::{indexed_pattern_type, LINKED_HEAD, LINKED_IS_CONS, LINKED_SC
     MATCH_INDEXED_ITEM, MATCH_INDEXED_TAIL, SCAN, SEQUENCE_COVERAGE, SEQUENCE_INPUT, SEQUENCE_ITEM, SEQUENCE_LEN, SEQUENCE_TAIL};
 use celc_parser::{tuple_field, TUPLE_TYPE};
 
+const DIRECT_LIST_LIMIT: u64 = 4;
+
 fn call(name: &str, arguments: Vec<Expr>) -> Expr {
     Expr::Call { callee: Box::new(Expr::Variable(name.into())), arguments }
+}
+
+fn direct_list_tail_chain(source: Expr, depth: u64) -> Expr {
+    let mut cur = call("clone", vec![source]);
+    for _ in 0..depth {
+        cur = call(LINKED_TAIL, vec![cur]);
+    }
+    cur
+}
+
+fn direct_list_len_expr(source: Expr, limit: u64) -> Expr {
+    fn build(cur: Expr, depth: u64, limit: u64) -> Expr {
+        let probe = call(LINKED_IS_CONS, vec![call("clone", vec![cur.clone()])]);
+        if depth + 1 >= limit {
+            if depth == 0 {
+                probe
+            } else {
+                Expr::Binary {
+                    operator: "+".into(),
+                    left: Box::new(Expr::UnsignedInteger(depth)),
+                    right: Box::new(probe),
+                }
+            }
+        } else {
+            let next_var = format!("__cel_list_pat_t{depth}");
+            let next_expr = build(Expr::Variable(next_var.clone()), depth + 1, limit);
+            Expr::Case {
+                scrutinee: Box::new(probe),
+                arms: vec![
+                    celc_parser::MatchArm {
+                        pattern: celc_parser::Pattern::UnsignedInteger(0),
+                        body: vec![Statement::Expr(Expr::UnsignedInteger(depth))],
+                    },
+                    celc_parser::MatchArm {
+                        pattern: celc_parser::Pattern::Wildcard,
+                        body: vec![
+                            Statement::Let {
+                                name: next_var,
+                                ty: None,
+                                value: call(LINKED_TAIL, vec![cur]),
+                            },
+                            Statement::Expr(next_expr),
+                        ],
+                    },
+                ],
+            }
+        }
+    }
+    if limit <= 1 {
+        call(LINKED_IS_CONS, vec![call("clone", vec![source])])
+    } else {
+        build(call("clone", vec![source]), 0, limit)
+    }
 }
 
 fn is_list(ty: &Type) -> bool {
@@ -38,11 +93,11 @@ impl State {
             (SEQUENCE_INPUT, [value, depth]) => self.sequence_input_hint(value, depth, locals)
                 .or_else(|| self.infer(value, locals)),
             (SEQUENCE_COVERAGE, [choice, ..]) => self.infer(choice, locals),
-            (SEQUENCE_LEN, [_]) => Some("u64".into()),
+            (SEQUENCE_LEN, [_] | [_, _]) => Some("u64".into()),
             (SCAN | SEQUENCE_ITEM | SEQUENCE_TAIL | MATCH_INDEXED_ITEM | MATCH_INDEXED_TAIL, [source, second]) => {
                 let source = concrete(&self.infer(source, locals)?).ok()?;
                 let result = match (name, scan_fields(&source)) {
-                    (SCAN, _) if is_list(&source) && matches!(second, Expr::UnsignedInteger(1)) && self.templates.contains_key(LINKED_IS_CONS) => source,
+                    (SCAN, _) if is_list(&source) && matches!(second, Expr::UnsignedInteger(1..=DIRECT_LIST_LIMIT)) && self.templates.contains_key(LINKED_IS_CONS) => source,
                     (SCAN, _) => scan_type(source),
                     (SEQUENCE_ITEM, Some((_, heads))) => indexed_pattern_type(heads, false)?,
                     (SEQUENCE_ITEM, None) if is_list(&source) => source.arguments.first()?.clone(),
@@ -68,7 +123,7 @@ impl State {
                 let source = self.expr(source, locals, None)?;
                 let ty = self.sequence_shape(&source, locals)?;
                 if is_list(&ty) {
-                    if matches!(limit, Expr::UnsignedInteger(1)) && self.templates.contains_key(LINKED_IS_CONS) {
+                    if matches!(limit, Expr::UnsignedInteger(1..=DIRECT_LIST_LIMIT)) && self.templates.contains_key(LINKED_IS_CONS) {
                         source
                     } else {
                         self.expr(&call(LINKED_SCAN, vec![source, limit.clone()]), locals, None)?
@@ -87,21 +142,31 @@ impl State {
                 let field = |index| Expr::Field { base: Box::new(source.clone()), name: tuple_field(2, index) };
                 if name == SEQUENCE_LEN {
                     if direct_list {
-                        self.expr(&call(LINKED_IS_CONS, vec![call("clone", vec![source])]), locals, None)?
+                        let limit = match arguments.get(1) {
+                            Some(Expr::UnsignedInteger(n)) => *n,
+                            _ => 1,
+                        };
+                        self.expr(&direct_list_len_expr(source, limit), locals, None)?
                     } else {
                         call("len", vec![if list { field(1) } else { source }])
                     }
                 } else {
                     let offset = arguments.get(1).ok_or_else(|| Error("pattern extraction requires an offset".into()))?.clone();
                     match (direct_list, list, name) {
-                        (true, _, SEQUENCE_ITEM) => self.expr(&call(LINKED_HEAD, vec![call("clone", vec![source])]), locals, None)?,
+                        (true, _, SEQUENCE_ITEM) => {
+                            let target = match &offset {
+                                Expr::UnsignedInteger(k @ 0..=DIRECT_LIST_LIMIT) => direct_list_tail_chain(source, *k),
+                                _ => call(LINKED_SKIP, vec![call("clone", vec![source]), offset]),
+                            };
+                            self.expr(&call(LINKED_HEAD, vec![target]), locals, None)?
+                        }
                         (true, _, SEQUENCE_TAIL) => {
-                            if matches!(offset, Expr::UnsignedInteger(0)) {
-                                source
-                            } else if matches!(offset, Expr::UnsignedInteger(1)) {
-                                self.expr(&call(LINKED_TAIL, vec![call("clone", vec![source])]), locals, None)?
-                            } else {
-                                self.expr(&call(LINKED_SKIP, vec![call("clone", vec![source]), offset]), locals, None)?
+                            match &offset {
+                                Expr::UnsignedInteger(0) => source,
+                                Expr::UnsignedInteger(k @ 1..=DIRECT_LIST_LIMIT) => {
+                                    self.expr(&direct_list_tail_chain(source, *k), locals, None)?
+                                }
+                                _ => self.expr(&call(LINKED_SKIP, vec![call("clone", vec![source]), offset]), locals, None)?,
                             }
                         }
                         (_, true, SEQUENCE_TAIL) => self.expr(&call(LINKED_SKIP, vec![call("clone", vec![field(0)]), offset]), locals, None)?,

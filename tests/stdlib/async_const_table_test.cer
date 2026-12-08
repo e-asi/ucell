@@ -1,0 +1,33 @@
+//! 异步函数调用静态 ConstTable 多子句函数回归测试。
+
+dense_code(0): i64 -> 10;
+dense_code(1) -> 20;
+dense_code(2) -> 30;
+dense_code(3) -> 40;
+dense_code(4) -> 50;
+dense_code(5) -> 60;
+dense_code(6) -> 70;
+dense_code(7) -> 80;
+dense_code(8) -> 90;
+dense_code(_) -> -1.
+
+sparse_code(1001): i64 -> 11;
+sparse_code(2003) -> 22;
+sparse_code(3007) -> 33;
+sparse_code(4011) -> 44;
+sparse_code(5017) -> 55;
+sparse_code(6029) -> 66;
+sparse_code(7039) -> 77;
+sparse_code(8053) -> 88;
+sparse_code(9067) -> 99;
+sparse_code(_) -> -2.
+
+async fn async_lookup(x: i64, y: i64) -> i64 {
+    return dense_code(x) + sparse_code(y);
+}
+
+async fn test_async_const_table_dispatch() -> bool {
+    a = await async_lookup(4, 5017);
+    b = await async_lookup(99, 9999);
+    return a == 105 andalso b == -3;
+}

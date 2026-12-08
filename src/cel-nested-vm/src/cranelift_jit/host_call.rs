@@ -14,12 +14,38 @@ enum FlatKeys {
     SparseInt(HashMap<i64, u32, FastBuildHasher>),
 }
 
+struct OpenHashScalar {
+    entries: Box<[[u64; 2]]>,
+    shift: u32,
+    empty_key: u64,
+    default_val: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InlineConstTable {
+    DenseScalar {
+        min: i64,
+        signed_key: bool,
+        ptr: usize,
+        len: u64,
+        default_val: u64,
+    },
+    OpenHashScalar {
+        ptr: usize,
+        shift: u32,
+        empty_key: u64,
+        default_val: u64,
+    },
+}
+
 struct FlatConstTable {
     signed_key: bool,
     width: usize,
     slots: Vec<u64>,
     keys: FlatKeys,
     default_offset: Option<u32>,
+    dense_scalar: Option<Box<[u64]>>,
+    open_hash: Option<OpenHashScalar>,
 }
 
 impl FlatConstTable {
@@ -146,7 +172,45 @@ impl FlatConstTable {
                 FlatKeys::SparseInt(flat_map)
             },
         };
-        Some(Self { signed_key, width, slots, keys, default_offset })
+        let mut dense_scalar = None;
+        let mut open_hash = None;
+        if width == 1 {
+            if let Some(def_off) = default_offset {
+                let default_val = slots[def_off as usize];
+                match &keys {
+                    FlatKeys::Dense { indices, .. } => {
+                        let mut vals = vec![default_val; indices.len()].into_boxed_slice();
+                        for (i, &off) in indices.iter().enumerate() {
+                            if off != u32::MAX {
+                                vals[i] = slots[off as usize];
+                            }
+                        }
+                        dense_scalar = Some(vals);
+                    }
+                    FlatKeys::SparseInt(map) if !map.is_empty() && map.len() <= 2_000_000 => {
+                        let cap = (map.len().saturating_mul(2)).next_power_of_two().max(8);
+                        let shift = 64 - cap.trailing_zeros();
+                        let mask = cap - 1;
+                        let mut empty_key = 0xDEAD_BEEF_CAFE_BABEu64;
+                        while map.contains_key(&(empty_key as i64)) {
+                            empty_key = empty_key.wrapping_add(1);
+                        }
+                        let mut entries = vec![[empty_key, 0u64]; cap].into_boxed_slice();
+                        for (&k64, &off) in map {
+                            let ku = k64 as u64;
+                            let mut idx = (ku.wrapping_mul(0x517c_c1b7_2722_0a95) >> shift) as usize;
+                            while entries[idx][0] != empty_key {
+                                idx = (idx + 1) & mask;
+                            }
+                            entries[idx] = [ku, slots[off as usize]];
+                        }
+                        open_hash = Some(OpenHashScalar { entries, shift, empty_key, default_val });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Self { signed_key, width, slots, keys, default_offset, dense_scalar, open_hash })
     }
 
     #[inline(always)]
@@ -1804,4 +1868,29 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
     };
     let ctx = unsafe { &mut *raw };
     write_result_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) fn inline_const_table_spec(calls: &Calls, id: u32) -> Option<InlineConstTable> {
+    let call = calls.get(id as usize)?;
+    let Target::FlatConstTable(ref flat) = call.target else { return None; };
+    if let (FlatKeys::Dense { min, .. }, Some(ref vals), Some(def_off)) =
+        (&flat.keys, &flat.dense_scalar, flat.default_offset)
+    {
+        return Some(InlineConstTable::DenseScalar {
+            min: *min,
+            signed_key: flat.signed_key,
+            ptr: vals.as_ptr() as usize,
+            len: vals.len() as u64,
+            default_val: flat.slots[def_off as usize],
+        });
+    }
+    if let Some(ref oh) = flat.open_hash {
+        return Some(InlineConstTable::OpenHashScalar {
+            ptr: oh.entries.as_ptr() as usize,
+            shift: oh.shift,
+            empty_key: oh.empty_key,
+            default_val: oh.default_val,
+        });
+    }
+    None
 }

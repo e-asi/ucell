@@ -246,7 +246,7 @@ impl RuntimeHelperIds {
             binary_slice: decl(
                 module,
                 "cel_jit_binary_slice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
+                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I8],
                 &[types::I64],
             )?,
             binary_pack_u64: decl(
@@ -938,8 +938,40 @@ pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
 
 const INLINE_BUDGET: usize = 128;
 
+fn inline_match_leaf(f: &Function) -> bool {
+    !f.recoverable
+        && f.captures.is_empty()
+        && f.signature.result.is_some()
+        && f.blocks.len() <= 24
+        && f.kinds.iter().all(|s| s.is_copy_value() || matches!(s, ValueShape::Text | ValueShape::HeapText))
+        && f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() <= 64
+        && f.blocks.iter().enumerate().all(|(i, b)| {
+            let forward = match b.exit {
+                Some(Exit::Jump(t)) => t.0 > i,
+                Some(Exit::Branch { yes, no, .. }) => yes.0 > i && no.0 > i,
+                Some(Exit::Return(_) | Exit::Trap) => true,
+                _ => false,
+            };
+            forward
+                && b.operations.iter().all(|op| {
+                    matches!(
+                        op,
+                        Op::Const { .. }
+                            | Op::Field { .. }
+                            | Op::Extract { .. }
+                            | Op::Test { .. }
+                            | Op::Make { .. }
+                            | Op::Record { .. }
+                            | Op::Binary { .. }
+                            | Op::Unary { .. }
+                            | Op::Equal { .. }
+                    )
+                })
+        })
+}
+
 fn inline_leaf_cost(leaf: &Function) -> Option<usize> {
-    (inline_scalar_leaf(leaf) || celc_mir::nested::small_aggregate_leaf(leaf))
+    (inline_scalar_leaf(leaf) || celc_mir::nested::small_aggregate_leaf(leaf) || inline_match_leaf(leaf))
         .then(|| leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum())
 }
 
@@ -2725,6 +2757,8 @@ pub(super) fn compile_function(
     let mut const_tags: Vec<Option<u64>> = vec![None; func.kinds.len()];
     let cross_block_uses = collect_cross_block_uses(func);
     let elided_clones = find_elided_clones(func, functions);
+    let binary_slice_plan = analyze_binary_slices(func, &elided_clones);
+    let mut ephemeral_bin_slices: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
 
     let mut inline_budget = INLINE_BUDGET;
     let recursive_base = celc_mir::nested::unsigned_identity_base(func)
@@ -3461,6 +3495,93 @@ pub(super) fn compile_function(
                         }
                     }
                     let id = super::host_call::intern(host_calls, name, func, args, dest)?;
+                    if let (Some(dest), Some(spec)) = (dest, super::host_call::inline_const_table_spec(host_calls, id)) {
+                        let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
+                        if args.len() == 1 && regs[args[0].0].len() == 1 && layout.slots.len() == 1 {
+                            let raw_arg = regs[args[0].0][0];
+                            let arg_ty = builder.func.dfg.value_type(raw_arg);
+                            let key = pack_slot_to_i64(&mut builder, raw_arg, arg_ty);
+                            let res_ty = layout.slots[0];
+                            match spec {
+                                super::host_call::InlineConstTable::DenseScalar { min, signed_key, ptr, len, default_val } => {
+                                    let min_v = builder.ins().iconst(types::I64, min);
+                                    let ge_cc = if signed_key { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual };
+                                    let ge_min = builder.ins().icmp(ge_cc, key, min_v);
+                                    let delta = builder.ins().isub(key, min_v);
+                                    let len_v = builder.ins().iconst(types::I64, len as i64);
+                                    let lt_len = builder.ins().icmp(IntCC::UnsignedLessThan, delta, len_v);
+                                    let in_bounds = builder.ins().band(ge_min, lt_len);
+                                    let hit_blk = builder.create_block();
+                                    let miss_blk = builder.create_block();
+                                    let merge_blk = builder.create_block();
+                                    builder.append_block_param(merge_blk, types::I64);
+                                    builder.ins().brif(in_bounds, hit_blk, &[], miss_blk, &[]);
+
+                                    builder.switch_to_block(hit_blk);
+                                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr); let base = builder.ins().iconst(ptr_ty, ptr as i64);
+                                    let byte_off = builder.ins().ishl_imm(delta, 3);
+                                    let addr = builder.ins().iadd(base, byte_off);
+                                    let loaded = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+                                    builder.ins().jump(merge_blk, &[loaded]);
+
+                                    builder.switch_to_block(miss_blk);
+                                    let def_v = builder.ins().iconst(types::I64, default_val as i64);
+                                    builder.ins().jump(merge_blk, &[def_v]);
+
+                                    builder.switch_to_block(merge_blk);
+                                    let raw = builder.block_params(merge_blk)[0];
+                                    regs[dest.0] = vec![unpack_slot_from_i64(&mut builder, raw, res_ty)];
+                                    continue;
+                                }
+                                super::host_call::InlineConstTable::OpenHashScalar { ptr, shift, empty_key, default_val } => {
+                                    let hash = builder.ins().imul_imm(key, 0x517c_c1b7_2722_0a95u64 as i64);
+                                    let slot = builder.ins().ushr_imm(hash, i64::from(shift));
+                                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr); let base = builder.ins().iconst(ptr_ty, ptr as i64);
+                                    let byte_off = builder.ins().ishl_imm(slot, 4);
+                                    let entry_addr = builder.ins().iadd(base, byte_off);
+                                    let k0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 0);
+                                    let is_hit = builder.ins().icmp(IntCC::Equal, k0, key);
+
+                                    let hit_blk = builder.create_block();
+                                    let check_empty_blk = builder.create_block();
+                                    let miss_blk = builder.create_block();
+                                    let slow_blk = builder.create_block();
+                                    let merge_blk = builder.create_block();
+                                    builder.append_block_param(merge_blk, types::I64);
+                                    builder.ins().brif(is_hit, hit_blk, &[], check_empty_blk, &[]);
+
+                                    builder.switch_to_block(hit_blk);
+                                    let v0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 8);
+                                    builder.ins().jump(merge_blk, &[v0]);
+
+                                    builder.switch_to_block(check_empty_blk);
+                                    let empty_v = builder.ins().iconst(types::I64, empty_key as i64);
+                                    let is_empty = builder.ins().icmp(IntCC::Equal, k0, empty_v);
+                                    builder.ins().brif(is_empty, miss_blk, &[], slow_blk, &[]);
+
+                                    builder.switch_to_block(miss_blk);
+                                    let def_v = builder.ins().iconst(types::I64, default_val as i64);
+                                    builder.ins().jump(merge_blk, &[def_v]);
+
+                                    builder.switch_to_block(slow_blk);
+                                    store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, 0, key);
+                                    let id_v = builder.ins().iconst(types::I32, i64::from(id));
+                                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id_v]);
+                                    let status = builder.inst_results(call)[0];
+                                    let slow_ok = builder.create_block();
+                                    builder.ins().brif(status, fault_block, &[status], slow_ok, &[]);
+                                    builder.switch_to_block(slow_ok);
+                                    let slow_raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
+                                    builder.ins().jump(merge_blk, &[slow_raw]);
+
+                                    builder.switch_to_block(merge_blk);
+                                    let raw = builder.block_params(merge_blk)[0];
+                                    regs[dest.0] = vec![unpack_slot_from_i64(&mut builder, raw, res_ty)];
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let mut offset = 0;
                     for arg in args {
                         for &value in &regs[arg.0] {
@@ -4192,9 +4313,47 @@ pub(super) fn compile_function(
                     } else if let Op::Clone { dest, source } = other {
                         const_ints[dest.0] = const_ints[source.0];
                     }
+                    if let Op::Slice { dest, source, start, end } = other {
+                        if binary_slice_plan.ephemeral.contains(&(b_idx, op_idx)) {
+                            let (src_ptr, src_len) = if let Some(&pair) = ephemeral_bin_slices.get(source) {
+                                pair
+                            } else {
+                                let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[source.0][0], super::OFF_BINARY_HEADERS_PTR);
+                                let pty = builder.func.dfg.value_type(ctx_ptr);
+                                let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                                let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                                (p, l)
+                            };
+                            let s_val = regs[start.0][0];
+                            let e_val = regs[end.0][0];
+                            if matches!(func.kinds[start.0], ValueShape::I64) {
+                                let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, s_val, 0);
+                                super::ops::trap_if(&mut builder, neg, fault_block, super::FAULT_INVALID_VALUE);
+                            }
+                            if matches!(func.kinds[end.0], ValueShape::I64) {
+                                let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, e_val, 0);
+                                super::ops::trap_if(&mut builder, neg, fault_block, super::FAULT_INVALID_VALUE);
+                            }
+                            let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
+                            let bad_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, e_val, src_len);
+                            let bad = builder.ins().bor(bad_order, bad_end);
+                            super::ops::trap_if(&mut builder, bad, fault_block, super::FAULT_INVALID_VALUE);
+                            let sub_len = builder.ins().isub(e_val, s_val);
+                            let sub_ptr = builder.ins().iadd(src_ptr, s_val);
+                            ephemeral_bin_slices.insert(*dest, (sub_ptr, sub_len));
+                            continue;
+                        }
+                    }
+                    if let Op::Len { dest, source } = other {
+                        if let Some(&(_, sub_len)) = ephemeral_bin_slices.get(source) {
+                            regs[dest.0] = vec![sub_len];
+                            continue;
+                        }
+                    }
                     let moved = vector_plan
                         .as_ref()
-                        .is_some_and(|p| p.moves_update_source(b_idx, op_idx));
+                        .is_some_and(|p| p.moves_update_source(b_idx, op_idx))
+                        || binary_slice_plan.moved.contains(&(b_idx, op_idx));
                     if let Op::TextConcat { dest, left, right } = other {
                         if let Some(Op::Const { dest: literal, value: celc_mir::sum_layout::Value::Text(s) }) =
                             op_idx.checked_sub(1).map(|i| &mir_block.operations[i]) {
@@ -4215,8 +4374,9 @@ pub(super) fn compile_function(
                             let sv_view = local_scratch_vec.as_ref().and_then(|sv| {
                                 sv.8.contains(source).then(|| (builder.use_var(sv.5), builder.use_var(sv.6)))
                             });
+                            let eph_view = ephemeral_bin_slices.get(source).copied();
                             super::ops::IndexRead {
-                                view: sv_view.or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0])))),
+                                view: eph_view.or(sv_view).or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0])))),
                                 guarded: guarded_indices.contains_key(dest),
                                 same_elem_base: None,
                             }
@@ -4737,4 +4897,262 @@ pub(super) fn compile_function(
         .map_err(|e| format!("define {}: {e}", func.name))?;
     module.clear_context(ctx);
     Ok(frame_bytes)
+}
+
+struct BinarySlicePlan {
+    ephemeral: std::collections::HashSet<(usize, usize)>,
+    moved: std::collections::HashSet<(usize, usize)>,
+}
+
+fn collect_exit_binary_reads(func: &Function, exit: &Option<Exit>, out: &mut Vec<Reg>) {
+    match exit {
+        Some(Exit::Return(r)) if func.kinds[r.0] == ValueShape::Binary => out.push(*r),
+        Some(Exit::ReturnCaptured { reply, values }) => {
+            for r in reply.iter().chain(values) {
+                if func.kinds[r.0] == ValueShape::Binary { out.push(*r); }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::HashSet<Reg>) -> BinarySlicePlan {
+    use std::collections::HashSet;
+    let mut plan = BinarySlicePlan {
+        ephemeral: HashSet::new(),
+        moved: HashSet::new(),
+    };
+    let has_binary_slice = func.blocks.iter().any(|b| {
+        b.operations.iter().any(|op| {
+            matches!(op, Op::Slice { source, .. } if func.kinds[source.0] == ValueShape::Binary)
+        })
+    });
+    if !has_binary_slice {
+        return plan;
+    }
+
+    // 1. Ephemeral Binary slices: dest is only used in the same block by Op::Len
+    //    (or Op::Index before any mutation/call), never in any other block, Phi, or Exit.
+    let mut reg_blocks: HashMap<Reg, HashSet<usize>> = HashMap::new();
+    let mut exit_reads = Vec::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                if func.kinds[r.0] == ValueShape::Binary {
+                    reg_blocks.entry(r).or_default().insert(b_idx);
+                }
+            }
+        }
+        exit_reads.clear();
+        collect_exit_binary_reads(func, &block.exit, &mut exit_reads);
+        for &r in &exit_reads {
+            reg_blocks.entry(r).or_default().insert(usize::MAX);
+        }
+    }
+
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for (op_idx, op) in block.operations.iter().enumerate() {
+            let Op::Slice { dest, source, .. } = op else { continue; };
+            if func.kinds[source.0] != ValueShape::Binary || func.kinds[dest.0] != ValueShape::Binary {
+                continue;
+            }
+            let Some(used_in) = reg_blocks.get(dest) else {
+                plan.ephemeral.insert((b_idx, op_idx));
+                continue;
+            };
+            if used_in.len() != 1 || !used_in.contains(&b_idx) {
+                continue;
+            }
+            let mut ok = true;
+            let mut source_mutated = false;
+            for later in &block.operations[op_idx + 1..] {
+                match later {
+                    Op::Len { source: s, .. } if s == dest => {}
+                    Op::Index { source: s, .. } if s == dest => {
+                        if source_mutated {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        if celc_mir::nested::operand_iter(later).any(|r| r == *dest) {
+                            ok = false;
+                            break;
+                        }
+                        if matches!(
+                            later,
+                            Op::Slice { .. }
+                                | Op::BinaryPush { .. }
+                                | Op::BinaryConcat { .. }
+                                | Op::Call { .. }
+                                | Op::CallUnit { .. }
+                        ) {
+                            source_mutated = true;
+                        }
+                    }
+                }
+            }
+            if ok {
+                plan.ephemeral.insert((b_idx, op_idx));
+            }
+        }
+    }
+
+    // 2. Exact backward liveness for Binary registers.
+    let n = func.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, b) in func.blocks.iter().enumerate() {
+        match b.exit {
+            Some(Exit::Jump(t)) => succs[i].push(t.0),
+            Some(Exit::Branch { yes, no, .. }) => {
+                succs[i].push(yes.0);
+                if no.0 != yes.0 { succs[i].push(no.0); }
+            }
+            _ => {}
+        }
+    }
+    let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<Reg>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b_idx in (0..n).rev() {
+            let mut out_set: HashSet<Reg> = HashSet::new();
+            for &s in &succs[b_idx] {
+                for &r in &live_in[s] {
+                    out_set.insert(r);
+                }
+                for op in &func.blocks[s].operations {
+                    if let Op::Phi { dest, sources } = op {
+                        if func.kinds[dest.0] == ValueShape::Binary {
+                            for &(pred, reg) in sources {
+                                if pred.0 == b_idx {
+                                    out_set.insert(reg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cur = out_set.clone();
+            exit_reads.clear();
+            collect_exit_binary_reads(func, &func.blocks[b_idx].exit, &mut exit_reads);
+            for &r in &exit_reads { cur.insert(r); }
+            for op in func.blocks[b_idx].operations.iter().rev() {
+                if let Op::Phi { dest, .. } = op {
+                    cur.remove(dest);
+                    continue;
+                }
+                for d in celc_mir::nested::defined_register_iter(op) {
+                    cur.remove(&d);
+                }
+                for r in celc_mir::nested::operand_iter(op) {
+                    if func.kinds[r.0] == ValueShape::Binary { cur.insert(r); }
+                }
+            }
+            if out_set != live_out[b_idx] || cur != live_in[b_idx] {
+                live_out[b_idx] = out_set;
+                live_in[b_idx] = cur;
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Unique ownership for Binary registers.
+    let mut unique: HashSet<Reg> = HashSet::new();
+    for &p in &func.parameters {
+        if func.kinds[p.0] == ValueShape::Binary {
+            unique.insert(p);
+        }
+    }
+    let mut non_exclusive: HashSet<Reg> = HashSet::new();
+    let mut phi_nodes: Vec<(Reg, Vec<Reg>)> = Vec::new();
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            match op {
+                Op::BinaryNew { dest }
+                | Op::BinaryPush { dest, .. }
+                | Op::BinaryConcat { dest, .. }
+                | Op::Slice { dest, .. }
+                | Op::Call { dest, .. }
+                    if func.kinds[dest.0] == ValueShape::Binary =>
+                {
+                    unique.insert(*dest);
+                }
+                Op::Clone { dest, source } if func.kinds[dest.0] == ValueShape::Binary => {
+                    if !elided_clones.contains(dest) {
+                        unique.insert(*dest);
+                    } else {
+                        non_exclusive.insert(*dest);
+                        non_exclusive.insert(*source);
+                    }
+                }
+                Op::Phi { dest, sources } if func.kinds[dest.0] == ValueShape::Binary => {
+                    let mut all_exclusive = true;
+                    for &(pred, inc_reg) in sources {
+                        if live_in[b_idx].contains(&inc_reg) {
+                            all_exclusive = false;
+                            break;
+                        }
+                        for &other_succ in &succs[pred.0] {
+                            if other_succ != b_idx && live_in[other_succ].contains(&inc_reg) {
+                                all_exclusive = false;
+                                break;
+                            }
+                        }
+                        if !all_exclusive { break; }
+                    }
+                    if all_exclusive {
+                        phi_nodes.push((*dest, sources.iter().map(|&(_, r)| r).collect()));
+                    } else {
+                        non_exclusive.insert(*dest);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut phi_changed = true;
+    while phi_changed {
+        phi_changed = false;
+        for (dest, incs) in &phi_nodes {
+            if unique.contains(dest) || non_exclusive.contains(dest) { continue; }
+            if incs.iter().all(|r| r == dest || (unique.contains(r) && !non_exclusive.contains(r))) {
+                unique.insert(*dest);
+                phi_changed = true;
+            }
+        }
+    }
+    for r in &non_exclusive {
+        unique.remove(r);
+    }
+
+    // 4. Mark non-ephemeral Binary Op::Slice as moved if source is uniquely owned and dead after op_idx.
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let mut live_after = live_out[b_idx].clone();
+        exit_reads.clear();
+        collect_exit_binary_reads(func, &block.exit, &mut exit_reads);
+        for &r in &exit_reads { live_after.insert(r); }
+        for (op_idx, op) in block.operations.iter().enumerate().rev() {
+            if let Op::Slice { source, .. } = op {
+                if func.kinds[source.0] == ValueShape::Binary
+                    && !plan.ephemeral.contains(&(b_idx, op_idx))
+                    && unique.contains(source)
+                    && !live_after.contains(source)
+                {
+                    plan.moved.insert((b_idx, op_idx));
+                }
+            }
+            for d in celc_mir::nested::defined_register_iter(op) {
+                live_after.remove(&d);
+            }
+            if !matches!(op, Op::Phi { .. }) {
+                for r in celc_mir::nested::operand_iter(op) {
+                    if func.kinds[r.0] == ValueShape::Binary { live_after.insert(r); }
+                }
+            }
+        }
+    }
+
+    plan
 }

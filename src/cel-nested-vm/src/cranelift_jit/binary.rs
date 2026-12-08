@@ -8,15 +8,22 @@
 
 use std::cell::UnsafeCell;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use celc_mir::sum_layout::max_heap_bytes;
+
+#[derive(Debug)]
+struct SharedInner {
+    buf: UnsafeCell<Vec<u8>>,
+    pinned: AtomicBool,
+}
 
 /// Thread-safe handle for copy-on-write byte buffers owned by a single active
 /// (possibly suspended and work-stolen) JIT invocation. Views never escape a
 /// single `JitContext` concurrently across threads; `Arc` ensures atomic
 /// reference counting when a suspended invocation migrates between workers.
 #[derive(Clone, Debug)]
-pub(crate) struct SharedBytes(Arc<UnsafeCell<Vec<u8>>>);
+pub(crate) struct SharedBytes(Arc<SharedInner>);
 
 // SAFETY: A `JitContext` (and every `CowBinary` inside it) is exclusively owned
 // by one worker thread at a time; migrating it between workers transfers sole
@@ -26,19 +33,30 @@ unsafe impl Send for SharedBytes {}
 impl SharedBytes {
     #[inline]
     fn new(bytes: Vec<u8>) -> Self {
-        Self(Arc::new(UnsafeCell::new(bytes)))
+        Self(Arc::new(SharedInner {
+            buf: UnsafeCell::new(bytes),
+            pinned: AtomicBool::new(false),
+        }))
     }
     #[inline]
     fn get(&self) -> *mut Vec<u8> {
-        self.0.get()
+        self.0.buf.get()
     }
     #[inline]
     fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
     }
     #[inline]
-    fn as_ptr(&self) -> *const UnsafeCell<Vec<u8>> {
+    fn as_ptr(&self) -> *const SharedInner {
         Arc::as_ptr(&self.0)
+    }
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        self.0.pinned.load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn mark_pinned(&self) {
+        self.0.pinned.store(true, Ordering::Relaxed);
     }
 }
 
@@ -55,12 +73,22 @@ pub enum CowBinary {
     Shared {
         // Only the active single-threaded JIT invocation holds these views.
         // Slices [start..end] are immutable forever; appends only extend past
-        // vec.len() when end == vec.len(), returning a new handle.
+        // vec.len() when end == vec.len() and !data.is_pinned(), returning a new handle.
         data: SharedBytes,
         start: usize,
         end: usize,
     },
+    /// Immutable sub-slice into a `SharedBytes` buffer pinned in `JitContext::pinned_binary_buffers`.
+    /// Zero refcount churn on clone/slice; never mutated in-place (its `binary_caps` is always 0).
+    PinnedSlice {
+        ptr: *const u8,
+        len: usize,
+    },
 }
+
+// SAFETY: `PinnedSlice` pointers refer exclusively to immutable buffers kept alive by
+// `JitContext::pinned_binary_buffers`, which moves together with `JitContext::binaries`.
+unsafe impl Send for CowBinary {}
 
 impl CowBinary {
     #[inline]
@@ -96,6 +124,13 @@ impl CowBinary {
         match self {
             Self::Inline { len, buf } => &buf[..*len as usize],
             Self::Shared { data, start, end } => unsafe { &(&*data.get())[*start..*end] },
+            Self::PinnedSlice { ptr, len } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
         }
     }
 
@@ -104,6 +139,7 @@ impl CowBinary {
         match self {
             Self::Inline { len, .. } => *len as usize,
             Self::Shared { start, end, .. } => end - start,
+            Self::PinnedSlice { len, .. } => *len,
         }
     }
 
@@ -113,6 +149,7 @@ impl CowBinary {
         match self {
             Self::Inline { .. } => INLINE_BIN_CAP,
             Self::Shared { data, .. } => unsafe { (&*data.get()).capacity() },
+            Self::PinnedSlice { len, .. } => *len,
         }
     }
 
@@ -122,6 +159,10 @@ impl CowBinary {
             return None;
         }
         let sub_len = end - start;
+        if let Self::PinnedSlice { ptr, .. } = self {
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            return Some(Self::PinnedSlice { ptr: sub_ptr, len: sub_len });
+        }
         if sub_len <= INLINE_BIN_CAP {
             let mut buf = [0u8; INLINE_BIN_CAP];
             buf[..sub_len].copy_from_slice(&self.as_slice()[start..end]);
@@ -129,6 +170,7 @@ impl CowBinary {
         }
         match self {
             Self::Inline { .. } => unreachable!("sub_len > INLINE_BIN_CAP"),
+            Self::PinnedSlice { .. } => unreachable!(),
             Self::Shared { data, start: base, .. } => Some(Self::Shared {
                 data: data.clone(),
                 start: *base + start,
@@ -375,18 +417,72 @@ pub(super) extern "C" fn jit_binary_new(ctx: *mut JitContext) -> u64 {
     push_view(ctx, CowBinary::empty()).unwrap_or(0)
 }
 
+#[inline]
+fn pin_shared_binary(ctx: &mut JitContext, idx: usize) -> (*const u8, usize) {
+    invalidate_binary_cap(ctx, idx);
+    let (ptr, len) = match &ctx.binaries[idx] {
+        CowBinary::Shared { data, start, end } => {
+            if !data.is_pinned() {
+                data.mark_pinned();
+                ctx.pinned_binary_buffers.push(data.clone());
+            }
+            let base = unsafe { (&*data.get()).as_ptr() };
+            let ptr = unsafe { base.add(*start) };
+            (ptr, end - start)
+        }
+        _ => unreachable!(),
+    };
+    ctx.binaries[idx] = CowBinary::PinnedSlice { ptr, len };
+    (ptr, len)
+}
+
+#[inline(always)]
+fn push_pinned_slice(ctx: &mut JitContext, ptr: *const u8, len: usize) -> Option<u64> {
+    let id = ctx.binaries.len();
+    if id < ctx.binaries.capacity()
+        && ctx.binary_headers.len() < ctx.binary_headers.capacity()
+        && ctx.binary_caps.len() < ctx.binary_caps.capacity()
+        && ctx.heap_cells_len == ctx.heap_pure_base_len
+    {
+        let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
+        if next > ctx.max_memory_bytes {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes = next;
+        ctx.binaries.push(CowBinary::PinnedSlice { ptr, len });
+        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: len as u64 });
+        ctx.binary_caps.push(0);
+        return Some(id as u64);
+    }
+    push_view(ctx, CowBinary::PinnedSlice { ptr, len })
+}
+
 pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    invalidate_binary_cap(ctx, handle as usize);
-    let Some(view) = ctx.binaries.get(handle as usize).cloned() else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    push_view(ctx, view).unwrap_or(0)
+    let idx = handle as usize;
+    match ctx.binaries.get(idx) {
+        Some(CowBinary::PinnedSlice { ptr, len }) => {
+            let (ptr, len) = (*ptr, *len);
+            push_pinned_slice(ctx, ptr, len).unwrap_or(0)
+        }
+        Some(CowBinary::Shared { .. }) => {
+            let (ptr, len) = pin_shared_binary(ctx, idx);
+            push_pinned_slice(ctx, ptr, len).unwrap_or(0)
+        }
+        Some(CowBinary::Inline { .. }) => {
+            let view = ctx.binaries[idx].clone();
+            push_view(ctx, view).unwrap_or(0)
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
 }
 
 #[inline]
-fn refresh_shared_headers(ctx: &mut JitContext, shared_ptr: *const UnsafeCell<Vec<u8>>, base: *const u8) {
+fn refresh_shared_headers(ctx: &mut JitContext, shared_ptr: *const SharedInner, base: *const u8) {
     for (i, bin) in ctx.binaries.iter().enumerate() {
         if let CowBinary::Shared { data, start, .. } = bin {
             if data.as_ptr() == shared_ptr {
@@ -421,7 +517,7 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
         let start = *start;
         let end = *end;
         let vec = unsafe { &mut *data_rc.get() };
-        if vec.len() == end {
+        if !data_rc.is_pinned() && vec.len() == end {
             let old_cap = vec.capacity();
             let old_ptr = vec.as_ptr();
             vec.extend_from_slice(extra);
@@ -590,6 +686,9 @@ pub(super) extern "C" fn jit_binary_concat(
 
 pub(super) extern "C" fn jit_binary_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
     let ctx = unsafe { &*ctx };
+    if left == right {
+        return u8::from(binary_slice(ctx, left as usize).is_some());
+    }
     match (binary_slice(ctx, left as usize), binary_slice(ctx, right as usize)) {
         (Some(a), Some(b)) => u8::from(a == b),
         _ => 0,
@@ -603,6 +702,7 @@ pub(super) extern "C" fn jit_binary_slice(
     start_signed: u8,
     end_raw: u64,
     end_signed: u8,
+    moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let parse = |raw: u64, signed: u8| -> Option<usize> {
@@ -616,16 +716,65 @@ pub(super) extern "C" fn jit_binary_slice(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    invalidate_binary_cap(ctx, handle as usize);
-    let Some(view) = ctx
-        .binaries
-        .get(handle as usize)
-        .and_then(|b| b.slice_view(start, end))
-    else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    push_view(ctx, view).unwrap_or(0)
+    let idx = handle as usize;
+    match ctx.binaries.get(idx) {
+        Some(CowBinary::PinnedSlice { ptr, len }) => {
+            if start > end || end > *len {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            if moved != 0 {
+                ctx.binaries[idx] = CowBinary::PinnedSlice { ptr: sub_ptr, len: sub_len };
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+                return handle;
+            }
+            push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
+        }
+        Some(CowBinary::Shared { .. }) => {
+            let (ptr, len) = pin_shared_binary(ctx, idx);
+            if start > end || end > len {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { ptr } else { unsafe { ptr.add(start) } };
+            if moved != 0 {
+                ctx.binaries[idx] = CowBinary::PinnedSlice { ptr: sub_ptr, len: sub_len };
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+                return handle;
+            }
+            push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
+        }
+        Some(CowBinary::Inline { .. }) => {
+            if moved != 0 {
+                let cur_len = ctx.binaries[idx].len();
+                if start > end || end > cur_len {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                }
+                let sub_len = end - start;
+                if let CowBinary::Inline { len, buf } = &mut ctx.binaries[idx] {
+                    if start != 0 && sub_len != 0 {
+                        buf.copy_within(start..end, 0);
+                    }
+                    *len = sub_len as u8;
+                    ctx.binary_headers[idx] = super::vec::VecHeader { ptr: buf.as_ptr(), len: sub_len as u64 };
+                }
+                return handle;
+            }
+            let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            push_view(ctx, view).unwrap_or(0)
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
 }
 
 const MAX_POOLED_BINARIES: usize = 16_384;

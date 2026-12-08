@@ -244,12 +244,12 @@ impl Function{
 /// Small forward-only record or sum transformations which can stay in their
 /// caller's registers. The cost bound also limits growth at inline sites.
 pub fn small_aggregate_leaf(f: &Function) -> bool {
-    !f.recoverable && f.signature.result.is_some() && f.blocks.len() <= 8
+    !f.recoverable && f.signature.result.is_some() && f.blocks.len() <= 20
         && f.kinds.iter().all(ValueShape::is_copy_value)
         && f.signature.parameters.iter().chain(&f.signature.result).any(|s|
             matches!(s, ValueShape::Struct { .. } | ValueShape::Result(..) |
                 ValueShape::Option(_) | ValueShape::Enum { .. }))
-        && f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() <= 32
+        && f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() <= 64
         && f.blocks.iter().enumerate().all(|(i, b)| {
             let forward = match b.exit {
                 Some(Exit::Jump(t)) => t.0 > i,
