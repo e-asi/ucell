@@ -28,9 +28,36 @@ impl Kind{
 #[derive(Clone,PartialEq,Eq)]
 struct Binding{
  kind:Kind,moved:bool,
+ /// Moved field paths (e.g. "left", "inner.text") for partial moves on structs/tuples.
+ moved_fields:HashSet<String>,
  /// Conservative roots of live local borrows. A branch may borrow
  /// different values, so their union is retained until scope exit.
  borrowed_from:Vec<String>,
+}
+fn field_path(expr:&Expr)->Option<(&str,String)>{
+ match expr{
+  Expr::Group(inner)|Expr::Typed{expression:inner,..}=>field_path(inner),
+  Expr::Field{base,name}=>{
+   let mut inner=base.as_ref();
+   while let Expr::Group(next)|Expr::Typed{expression:next,..}=inner{inner=next;}
+   match inner{
+    Expr::Variable(root)=>Some((root.as_str(),name.clone())),
+    Expr::Field{..}=>{
+     let (root,prefix)=field_path(inner)?;
+     Some((root,format!("{prefix}.{name}")))
+    }
+    _=>None,
+   }
+  }
+  _=>None,
+ }
+}
+fn conflicts_field(moved:&HashSet<String>,path:&str)->bool{
+ moved.iter().any(|existing|{
+  existing==path
+   || (path.len()>existing.len()&&path.starts_with(existing.as_str())&&path.as_bytes()[existing.len()]==b'.')
+   || (existing.len()>path.len()&&existing.starts_with(path)&&existing.as_bytes()[path.len()]==b'.')
+ })
 }
 struct LoopExits{
  visible:HashSet<String>,
@@ -119,7 +146,7 @@ impl Scanner{
  fn parameters(&mut self,params:&[Parameter]){
   for parameter in params{
    self.bindings.insert(parameter.name.clone(),
-    Binding{kind:Self::ty(&parameter.ty,&self.types),moved:false,
+    Binding{kind:Self::ty(&parameter.ty,&self.types),moved:false,moved_fields:HashSet::new(),
     borrowed_from:Vec::new()});
   }
  }
@@ -355,7 +382,7 @@ impl Scanner{
   let mut converged=false;
   for _ in 0..max_passes{
    self.bindings=header.clone();Self::union(&mut exit,&header);
-   for (name,kind) in &fresh{self.bindings.insert(name.clone(),Binding{kind:kind.clone(),moved:false,borrowed_from:Vec::new()});}
+   for (name,kind) in &fresh{self.bindings.insert(name.clone(),Binding{kind:kind.clone(),moved:false,moved_fields:HashSet::new(),borrowed_from:Vec::new()});}
    self.scan_comprehension(output,qualifiers,index+1);
    let after=self.bindings.clone();self.warn_escaping_roots(&after,&visible);
    let mut next=initial.clone();Self::union(&mut next,&after);
@@ -549,11 +576,46 @@ impl Scanner{
      self.diagnose("UseAfterMove",format!("use of moved value: {name}"));
      return Kind::Owned;
     }
+    if !binding.moved_fields.is_empty(){
+     self.diagnose("UseAfterMove",format!("use of partially moved value: {name}"));
+     return Kind::Owned;
+    }
     let kind=binding.kind.clone();
     if consume&&kind.is_owned(){binding.moved=true;}
     kind
    }
    Expr::Field{base,name}=>{
+    if let Some((root,path))=field_path(expression){
+     if !root.starts_with(celc_parser::TUPLE_BINDING_PREFIX)&&self.bindings.contains_key(root){
+      let root_owned=root.to_owned();
+      let parent_kind=self.bindings[&root_owned].kind.clone();
+      let mut kind=parent_kind;
+      for segment in path.split('.'){kind=self.field_kind(&kind,segment);}
+      let is_borrowed=self.live_borrow_of(&root_owned)||self.reserved_mutations.contains(&root_owned);
+      let (whole_moved,field_moved)={
+       let binding=&self.bindings[&root_owned];
+       (binding.moved,conflicts_field(&binding.moved_fields,&path))
+      };
+      if whole_moved{
+       self.diagnose("UseAfterMove",format!("use of moved value: {root_owned}"));
+       return kind;
+      }
+      if field_moved{
+       self.diagnose("UseAfterMove",format!("use of moved field: {root_owned}.{path}"));
+       return kind;
+      }
+      if consume&&kind.is_owned(){
+       if is_borrowed{
+        self.diagnose("MoveWhileBorrowed",
+         format!("cannot move {root_owned}.{path} while a live local reference borrows {root_owned}"));
+       }
+       if let Some(binding)=self.bindings.get_mut(&root_owned){
+        binding.moved_fields.insert(path);
+       }
+      }
+      return kind;
+     }
+    }
     let parent=self.expr(base,false);
     let kind=self.field_kind(&parent,name);
     // Destructuring temporaries are private and each field is consumed at
@@ -699,9 +761,27 @@ impl Scanner{
          existing.kind=rhs.clone();
         }
         existing.moved=false;
+        existing.moved_fields.clear();
         existing.borrowed_from=if rhs==Kind::Borrow{
          roots
         }else{Vec::new()};
+       }
+      }
+     }else if operator=="="&&field_path(left).is_some(){
+      let (root,path)=field_path(left).unwrap();
+      let root=root.to_owned();
+      if self.live_borrow_of(&root){
+       self.diagnose("AssignWhileBorrowed",
+        format!("cannot mutate {root} while a local reference borrows it"));
+      }
+      if let Some(existing)=self.bindings.get_mut(&root){
+       if existing.moved{
+        self.diagnose("UseAfterMove",format!("use of moved value: {root}"));
+       }else{
+        existing.moved_fields.retain(|existing_path|{
+         !(existing_path==&path
+          || (existing_path.len()>path.len()&&existing_path.starts_with(&path)&&existing_path.as_bytes()[path.len()]==b'.'))
+        });
        }
       }
      }else{
@@ -757,6 +837,7 @@ impl Scanner{
   for (name,binding) in target{
    if let Some(after)=other.get(name){
     binding.moved|=after.moved;
+    binding.moved_fields.extend(after.moved_fields.iter().cloned());
     if after.kind==Kind::Borrow{
      binding.kind=Kind::Borrow;
      for root in &after.borrowed_from{
@@ -819,7 +900,7 @@ impl Scanner{
       format!("shadowing requires an explicit scope: {name}"));
     }
     self.bindings.insert(name.clone(),Binding{
-     kind:kind.clone(),moved:false,
+     kind:kind.clone(),moved:false,moved_fields:HashSet::new(),
      borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
     });
     true
@@ -928,7 +1009,7 @@ impl Scanner{
      });
      if bind_item{
       self.bindings.insert(name.clone(),Binding{
-       kind:element.clone(),moved:false,borrowed_from:Vec::new(),
+       kind:element.clone(),moved:false,moved_fields:HashSet::new(),borrowed_from:Vec::new(),
       });
      }
      let body_live=self.block(body);
@@ -983,7 +1064,7 @@ impl Scanner{
       if binding!="_"{
        self.bindings.insert(binding.clone(),Binding{
         kind:scrutinee_kind.payload(name,&self.types),
-        moved:false,borrowed_from:Vec::new(),
+        moved:false,moved_fields:HashSet::new(),borrowed_from:Vec::new(),
        });
       }
      }
@@ -1187,7 +1268,7 @@ fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>,readonly_params:&Ar
  for upgrade in &actor.upgrades{
   let mut scanner=Scanner::with_returns(&returns,readonly_params,types);
   scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
-   kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
+   kind:Kind::Owned,moved:false,moved_fields:HashSet::new(),borrowed_from:Vec::new()
   });
   scanner.statements(&upgrade.body);
   result.extend(scanner.errors);
@@ -1863,5 +1944,55 @@ mod tests{
    }
   "#).unwrap();
   assert!(check(&consuming).iter().any(|e|e.code=="UseAfterMove"));
+ }
+ #[test]
+ fn field_level_partial_moves_allow_disjoint_fields_and_reinit(){
+  let disjoint=parse(r#"
+   struct Pair{left:String,right:String}
+   fn take(s:String)->String{return s;}
+   fn main()->String{
+    p=Pair{left:"a",right:"b"};
+    a=take(p.left);
+    b=take(p.right);
+    return str_concat(a,b);
+   }
+  "#).unwrap();
+  assert!(check(&disjoint).is_empty(),"{:?}",check(&disjoint));
+
+  let reinit=parse(r#"
+   struct Pair{left:String,right:String}
+   fn take(s:String)->String{return s;}
+   fn take_pair(p:Pair)->String{return p.left;}
+   fn main()->String{
+    p=Pair{left:"a",right:"b"};
+    _a=take(p.left);
+    p.left="fresh";
+    return take_pair(p);
+   }
+  "#).unwrap();
+  assert!(check(&reinit).is_empty(),"{:?}",check(&reinit));
+
+  let same_field=parse(r#"
+   struct Pair{left:String,right:String}
+   fn take(s:String)->String{return s;}
+   fn main()->String{
+    p=Pair{left:"a",right:"b"};
+    _a=take(p.left);
+    return take(p.left);
+   }
+  "#).unwrap();
+  assert!(check(&same_field).iter().any(|e|e.code=="UseAfterMove"));
+
+  let whole_after_partial=parse(r#"
+   struct Pair{left:String,right:String}
+   fn take(s:String)->String{return s;}
+   fn take_pair(p:Pair)->String{return p.right;}
+   fn main()->String{
+    p=Pair{left:"a",right:"b"};
+    _a=take(p.left);
+    return take_pair(p);
+   }
+  "#).unwrap();
+  assert!(check(&whole_after_partial).iter().any(|e|e.code=="UseAfterMove"));
  }
 }

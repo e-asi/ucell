@@ -256,15 +256,9 @@ fn overlaps(a: &ImplDecl, b: &ImplDecl) -> bool {
 }
 pub fn lower(p: &Program) -> Result<Program> {
     let registry = Registry::from_program(p);
-    if p.traits.len() > 64 || p.impls.len() > 256 {
-        return fail("trait/impl declaration budget exceeded");
-    }
     registry.validate_hierarchy(p)?;
     let mut names = HashSet::new();
     for t in &p.traits {
-        if t.associated_types.len() > 32 || t.methods.len() > 64 {
-            return fail("trait member budget exceeded");
-        }
         if !names.insert(t.name.clone())
             || t.name == "Self"
             || matches!(t.name.as_str(), "Integer" | "Scalar" | "Bool")

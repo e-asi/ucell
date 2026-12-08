@@ -375,11 +375,10 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
    let name=format!("slot{index}");fields.push(Parameter{name:name.clone(),ty:param.ty.clone()});values.push((name,Expr::Variable(param.name.clone())));
   }
   if fields.is_empty(){fields.push(Parameter{name:"unit".into(),ty:Type{name:"bool".into(),arguments:Vec::new()}});values.push(("unit".into(),Expr::Boolean(false)));}
-  if fields.len()>64{return fail("Owned async boundary exceeds 64 carried values/arguments");}
   let frame_name=format!("{PREFIX}frame{}",segments.len());
   let mut types=program.types.clone();types.push(TypeDecl::Struct(ast::StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:frame_name.clone(),fields,public:false}));
   let frame_ty=Type{name:frame_name.clone(),arguments:Vec::new()};
-  shape(&frame_ty,&types).map_err(|e|Error(format!("Owned async boundary must fit the 256-byte nominal layout: {}",e.0)))?;
+  shape(&frame_ty,&types).map_err(|e|Error(format!("Owned async boundary layout failed: {}",e.0)))?;
   body.push(Statement::Return(Some(Expr::Record{name:frame_name,fields:values})));
   let lowered=compile_segment(types,params,Some(frame_ty),std::mem::take(&mut body),segments.len(),&helpers,source_spans.clone())?;
   let arguments=target.params.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;

@@ -47,10 +47,9 @@ pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueS
   };
   let output=if matches!(exit,SegmentExit::Complete|SegmentExit::Match{..}){output}else{
    if fields.is_empty(){fields.push(Parameter{name:"unit".into(),ty:Type{name:"bool".into(),arguments:vec![]}});values.push(("unit".into(),Expr::Boolean(false)));}
-   if fields.len()>64{return fail("Owned async boundary exceeds 64 carried values/arguments");}
    let name=format!("{PREFIX}frame{index}");let ty=Type{name:name.clone(),arguments:vec![]};
    types.push(TypeDecl::Struct(ast::StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:name.clone(),fields,public:false}));
-   shape(&ty,&types).map_err(|error|Error(format!("Owned async boundary must fit the 256-byte nominal layout: {}",error.0)))?;
+   shape(&ty,&types).map_err(|error|Error(format!("Owned async boundary layout failed: {}",error.0)))?;
    body.push(Statement::Return(Some(Expr::Record{name,fields:values})));Some(ty)
   };
   // Boundary reads must not resurrect a source value moved within this node.

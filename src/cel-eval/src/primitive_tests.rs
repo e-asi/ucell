@@ -1800,3 +1800,37 @@ fn main() -> i64 {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
 }
+
+#[test]
+fn struct_disjoint_field_moves_do_not_require_clone() {
+    let source = r#"
+struct Pair { left: String, right: String }
+fn take(s: String) -> String { return s; }
+fn main() -> i64 {
+    p = Pair { left: "hello ", right: "world" };
+    a = take(p.left);
+    b = take(p.right);
+    assert(str_eq(str_concat(a, b), "hello world"));
+    return 42;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn owned_async_frame_supports_more_than_64_carried_values_beyond_256_bytes() {
+    let mut lets = String::new();
+    let mut adds = String::new();
+    for i in 0..70 {
+        lets.push_str(&format!("    v{i}: i64 = 1;\n"));
+        adds.push_str(&format!("    total = total + v{i};\n"));
+    }
+    let source = format!(
+        "async fn ping() -> i64 {{ return 2; }}\nasync fn main() -> i64 {{\n{lets}    total = await ping();\n{adds}    return total;\n}}\n"
+    );
+    let exec = run(&source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(72)));
+}
