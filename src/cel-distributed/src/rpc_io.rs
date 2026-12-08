@@ -246,7 +246,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
   (lease,CreditCustody{shared:Arc::downgrade(shared),peer:name.clone(),session,bytes:bytes as u64,response})
  };
  if matches!(packet.kind,Kind::Found|Kind::Reply|Kind::Error|Kind::Spawned|Kind::Stopped|Kind::GroupChanged|Kind::GroupMembers|Kind::Released){
-  let measured=crate::perf::Marker::new();let mut waiting=shared.waiting.lock_shard(packet.reference);let std::collections::hash_map::Entry::Occupied(entry)=waiting.entry(packet.reference) else{return Ok(());};
+  let measured=crate::perf::Marker::new();let mut waiting=shared.waiting.lock_shard(packet.reference);let std::collections::hash_map::Entry::Occupied(entry)=waiting.map.entry(packet.reference) else{return Ok(());};
   let expected=entry.get();
   let found=matches!(packet.kind,Kind::Found|Kind::Spawned);
   let valid_kind=packet.kind==Kind::Error||match expected.packet.kind{
@@ -257,10 +257,10 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    ||!valid_kind||(found&&(packet.route.owner!=lease.info().peer.id||packet.route.owner_epoch!=lease.info().peer.incarnation))
    ||(!found&&packet.route!=expected.packet.route){return Err(Error::Protocol);}
   if Instant::now()>=expected.at{
-   let expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);finish(expected,Err(Error::Timeout),None);return Ok(());
+   let expected=entry.remove();drop(waiting);finish(expected,Err(Error::Timeout),None);return Ok(());
   }
   if packet.kind==Kind::Reply&&packet.body.len()>expected.reply_limit{
-   let expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);
+   let expected=entry.remove();drop(waiting);
    drop(packet);drop(credit);
    finish(expected,Err(Error::Limit),None);return Ok(());
   }
@@ -276,7 +276,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    },
    Kind::Reply=>Answer::Reply(packet.body),Kind::Error=>Answer::Rejected(String::from_utf8(packet.body).map_err(|_|Error::Protocol)?),_=>return Err(Error::Protocol),
   };
-  let mut expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);measured.record(crate::perf::Stage::ReplyMatch);
+  let mut expected=entry.remove();drop(waiting);measured.record(crate::perf::Stage::ReplyMatch);
   let actual_bytes=match &answer{Answer::Reply(body)=>body.len(),Answer::Rejected(msg)=>msg.len(),_=>0};
   if expected.bytes.settle(actual_bytes).is_err(){
    drop(answer);drop(credit);

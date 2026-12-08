@@ -3,18 +3,38 @@
 //! This is not CPU preemption; long native handlers can still block a worker.
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::sync::{Arc,OnceLock};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
 use std::time::Duration;
 
+static NEXT_EXTERNAL_SHARD: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
  // Points to the active worker's local FIFO deque while executing a task on
  // that worker thread: `(Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>)`.
  static ACTIVE_WORKER: Cell<Option<(usize, *const Worker<Job>)>> = const { Cell::new(None) };
+ // Stable per-thread external shard seed (allocated once per OS thread) so
+ // external submitters (timers, network reactors, host callers) spread across
+ // per-worker external injectors without contending on a single global queue.
+ static EXTERNAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
  #[cfg(windows)]
  static HOST_REPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn external_shard_index(shard_count: usize) -> usize {
+ if shard_count <= 1 { return 0; }
+ let seed = EXTERNAL_SHARD.try_with(|cell| {
+  let cur = cell.get();
+  if cur != usize::MAX { cur } else {
+   let assigned = NEXT_EXTERNAL_SHARD.fetch_add(1, Ordering::Relaxed);
+   cell.set(assigned);
+   assigned
+  }
+ }).unwrap_or(0);
+ seed % shard_count
 }
 
 /// Windows processor group and index at the point of sampling.
@@ -62,11 +82,20 @@ fn dispose_untrusted<T>(value:T){
  }
 }
 
-struct Shared{
+#[repr(align(64))]
+struct ExternalShard{
  injector:Injector<Job>,
- // High bit: stopped. Low bits: active enqueue count.
- // Lock-free admission while preserving a strict shutdown publication barrier.
- admission:CachePadded<AtomicUsize>,
+ // High bit: stopped. Low bits: active enqueue count on this shard.
+ // Lock-free per-shard admission while preserving a strict shutdown publication barrier.
+ admission:AtomicUsize,
+}
+
+struct Shared{
+ // Per-worker-aligned external admission shards (1..=256) eliminating
+ // single-injector and single-admission-atomic contention on 32/64/128-core hosts.
+ external:Box<[ExternalShard]>,
+ // Read-mostly shutdown flag for worker loops and worker-local fast enqueue.
+ stopped:AtomicBool,
  // Initialized exactly once before Scheduler::new returns.
  // Hot-path wakeups never contend on an auxiliary threads mutex.
  threads:OnceLock<Vec<Thread>>,
@@ -78,17 +107,39 @@ struct Shared{
 impl Shared{
  #[inline]
  fn is_stopped(&self)->bool{
-  (self.admission.0.load(Ordering::Acquire)&STOPPED_BIT)!=0
+  self.stopped.load(Ordering::Acquire)
  }
  fn wake_idle(&self)->bool{
+  self.wake_idle_preferred(0)
+ }
+ fn wake_idle_preferred(&self,preferred:usize)->bool{
   let Some(threads)=self.threads.get() else{return false};
-  for (group,word) in self.idle.0.iter().enumerate(){
+  let bits_per_word=usize::BITS as usize;
+  // Fast path: wake the worker owning `preferred` first for cache affinity.
+  if preferred<threads.len(){
+   let group=preferred/bits_per_word;
+   let mask=1usize<<(preferred%bits_per_word);
+   let word=&self.idle.0[group];
+   let mut bits=word.load(Ordering::SeqCst);
+   while (bits&mask)!=0{
+    match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
+     Ok(_)=>{threads[preferred].unpark();return true;}
+     Err(now)=>bits=now,
+    }
+   }
+  }
+  let groups=self.idle.0.len();
+  if groups==0{return false;}
+  let start_group=(preferred/bits_per_word)%groups;
+  for offset in 0..groups{
+   let group=(start_group+offset)%groups;
+   let word=&self.idle.0[group];
    let mut bits=word.load(Ordering::SeqCst);
    while bits!=0{
     let bit=bits.trailing_zeros() as usize;
     let mask=1usize<<bit;
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{threads[group*usize::BITS as usize+bit].unpark();return true;}
+     Ok(_)=>{threads[group*bits_per_word+bit].unpark();return true;}
      Err(now)=>bits=now,
     }
    }
@@ -104,7 +155,9 @@ impl SchedulerHandle{
   let workers=self.shared.observer_queues.get().into_iter().flatten().enumerate().map(|(i,q)|{
    let bits=self.shared.idle.0[i/usize::BITS as usize].load(Ordering::Relaxed);
    (q.len(),bits&(1usize<<(i%usize::BITS as usize))!=0)
-  }).collect();(self.shared.injector.len(),workers)
+  }).collect();
+  let external_len:usize=self.shared.external.iter().map(|s|s.injector.len()).sum();
+  (external_len,workers)
  }
  pub fn worker_cpu_micros(&self,start:usize,limit:usize)->Vec<Option<u64>>{
   if self.shared.is_stopped(){return Vec::new();}
@@ -133,27 +186,33 @@ impl SchedulerHandle{
   }
   // Reject stopped submissions without incrementing the in-flight counter,
   // so post-shutdown traffic cannot prolong `shutdown()` waiting.
-  if self.shared.admission.0.try_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
+  let shard_idx=external_shard_index(self.shared.external.len());
+  let shard=&self.shared.external[shard_idx];
+  if shard.admission.try_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
    if (cur&STOPPED_BIT)!=0{None}else{Some(cur+1)}
   }).is_err(){
    return false;
   }
-  self.shared.injector.push(job);
-  self.shared.admission.0.fetch_sub(1,Ordering::Release);
-  self.shared.wake_idle();
+  shard.injector.push(job);
+  shard.admission.fetch_sub(1,Ordering::Release);
+  self.shared.wake_idle_preferred(shard_idx);
   true
  }
  /// Publish a bounded caller-owned batch under one shutdown admission.
  /// On rejection the caller retains every runnable and can retry the notification.
  pub fn enqueue_batch(&self, jobs: &mut Vec<Arc<dyn Runnable>>) -> bool {
   if jobs.is_empty() { return true; }
-  if self.shared.admission.0.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+  let shard_idx = external_shard_index(self.shared.external.len());
+  let shard = &self.shared.external[shard_idx];
+  if shard.admission.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
    if current & STOPPED_BIT == 0 { Some(current + 1) } else { None }
   }).is_err() { return false; }
   let wake = self.shared.threads.get().map_or(0, |workers| workers.len().min(jobs.len()));
-  for job in jobs.drain(..) { self.shared.injector.push(job); }
-  self.shared.admission.0.fetch_sub(1, Ordering::Release);
-  for _ in 0..wake { if !self.shared.wake_idle() { break; } }
+  for job in jobs.drain(..) { shard.injector.push(job); }
+  shard.admission.fetch_sub(1, Ordering::Release);
+  for i in 0..wake {
+   if !self.shared.wake_idle_preferred(shard_idx.wrapping_add(i)) { break; }
+  }
   true
  }
  /// Advisory ready-work hint, not an admission or synchronization fence.
@@ -161,7 +220,8 @@ impl SchedulerHandle{
   let id=Arc::as_ptr(&self.shared) as usize;
   let local=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr))).ok().flatten();
   // The TLS pointer is installed only during this thread's worker run.
-  local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})||!self.shared.injector.is_empty()
+  local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})
+   ||self.shared.external.iter().any(|s|!s.injector.is_empty())
  }
  pub fn is_stopped(&self)->bool{self.shared.is_stopped()}
 }
@@ -172,9 +232,14 @@ pub struct Scheduler{
 impl Scheduler{
  pub fn new(worker_count:usize,budget:usize)->Self{
   assert!(worker_count>0&&budget>0);
-  let shared=Arc::new(Shared{
+  let ext_shards=worker_count.clamp(1,256);
+  let external=(0..ext_shards).map(|_|ExternalShard{
    injector:Injector::new(),
-   admission:CachePadded(AtomicUsize::new(0)),
+   admission:AtomicUsize::new(0),
+  }).collect::<Vec<_>>().into_boxed_slice();
+  let shared=Arc::new(Shared{
+   external,
+   stopped:AtomicBool::new(false),
    threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
   });
@@ -200,9 +265,14 @@ impl Scheduler{
  pub fn handle(&self)->SchedulerHandle{self.handle.clone()}
  pub fn shutdown(&mut self){
   // Enqueues cannot be published after this shutdown boundary.
-  self.handle.shared.admission.0.fetch_or(STOPPED_BIT,Ordering::AcqRel);
-  while (self.handle.shared.admission.0.load(Ordering::Acquire)&INFLIGHT_MASK)!=0{
-   thread::yield_now();
+  self.handle.shared.stopped.store(true,Ordering::Release);
+  for shard in self.handle.shared.external.iter(){
+   shard.admission.fetch_or(STOPPED_BIT,Ordering::AcqRel);
+  }
+  for shard in self.handle.shared.external.iter(){
+   while (shard.admission.load(Ordering::Acquire)&INFLIGHT_MASK)!=0{
+    thread::yield_now();
+   }
   }
   if let Some(threads)=self.handle.shared.threads.get(){
    for handle in threads{handle.unpark();}
@@ -219,11 +289,13 @@ impl Scheduler{
   }
   // Release queued native pins even if SchedulerHandle clones remain.
   // No scheduler lock is held during a job destructor.
-  loop {
-   match self.handle.shared.injector.steal(){
-    Steal::Success(job)=>dispose_untrusted(job),
-    Steal::Retry=>continue,
-    Steal::Empty=>break,
+  for shard in self.handle.shared.external.iter(){
+   loop {
+    match shard.injector.steal(){
+     Steal::Success(job)=>dispose_untrusted(job),
+     Steal::Retry=>continue,
+     Steal::Empty=>break,
+    }
    }
   }
  }
@@ -237,9 +309,11 @@ fn try_steal(
  poll_external:bool,donor:Option<usize>,
 )->Option<Job>{
  // A continuously yielding local job must not hide new admissions in the
- // injector. Keep local FIFO throughput, but bound consecutive local slices.
+ // external injector. Keep local FIFO throughput, but bound consecutive local slices.
+ let ext_len=shared.external.len();
+ let home_ext=current%ext_len;
  if poll_external{
-  for _ in 0..3{match shared.injector.steal_batch_and_pop(local){
+  for _ in 0..3{match shared.external[home_ext].injector.steal_batch_and_pop(local){
    Steal::Success(task)=>return Some(task),Steal::Retry=>continue,Steal::Empty=>break,
   }}
  }
@@ -255,10 +329,13 @@ fn try_steal(
  const MAX_RETRY_ROUNDS:usize=3;
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
-  match shared.injector.steal_batch_and_pop(local){
-   Steal::Success(task)=>return Some(task),
-   Steal::Retry=>contested=true,
-   Steal::Empty=>{},
+  for offset in 0..ext_len{
+   let shard_idx=(home_ext+round+offset)%ext_len;
+   match shared.external[shard_idx].injector.steal_batch_and_pop(local){
+    Steal::Success(task)=>return Some(task),
+    Steal::Retry=>contested=true,
+    Steal::Empty=>{},
+   }
   }
   // Start after the current worker and rotate the peer priority on a
   // contested retry. An unrelated contended peer must not mask ready
@@ -288,8 +365,9 @@ fn worker_loop(
  let mut peer=index;
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
+ let home_ext=index%shared.external.len();
  while !shared.is_stopped(){
-  let poll_external=local_slices>=8||(local_slices>=2&&!shared.injector.is_empty());
+  let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
   if poll_external{local_slices=0;}
   let donor=if balance_slices==32&&peers.len()>1{
    balance_slices=0;

@@ -18,34 +18,14 @@ use cel_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
 use cel_scheduler::{Runnable,SchedulerHandle};
 use cel_timer::sharded::{ShardedTimerId,ShardedTimerService};
 
-const SHARD_BITS:u32=4;
-const SHARD_COUNT:usize=1<<SHARD_BITS;
-const SHARD_MASK:usize=SHARD_COUNT-1;
+const SHARD_BITS:u32=8;
+const MIN_SHARDS:usize=16;
+const MAX_SHARDS:usize=1<<SHARD_BITS;
 const MAX_LOCAL_SEQ:u64=u64::MAX>>SHARD_BITS;
 
-#[inline]
-fn shard_of_ticket(ticket:WaitTicket)->usize{(ticket.0 as usize)&SHARD_MASK}
-
-#[inline]
-fn shard_of_source(source:&WaitSource)->usize{
- match source{
-  WaitSource::Timer(id)=>{
-   let h=id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-   ((h^(h>>32)) as usize)&SHARD_MASK
-  }
-  WaitSource::Rpc(id)=>{
-   let lo=*id as u64;
-   let hi=(*id>>64) as u64;
-   let h=(lo^hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-   ((h^(h>>32)) as usize)&SHARD_MASK
-  }
-  WaitSource::Io(op)=>{
-   use std::hash::{Hash,Hasher};
-   let mut hasher=std::collections::hash_map::DefaultHasher::new();
-   op.hash(&mut hasher);
-   (hasher.finish() as usize)&SHARD_MASK
-  }
- }
+fn adaptive_shard_count()->usize{
+ let cores=std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+ cores.saturating_mul(2).next_power_of_two().clamp(MIN_SHARDS,MAX_SHARDS)
 }
 
 const MAX_CAPACITY:usize=1_048_576;
@@ -109,11 +89,11 @@ pub struct WaitDelivery{
  /// Carry the original code pin through event consumption.
  pub code:Arc<CodeImage>,
 }
-pub(crate) struct ImageRebind<'a>{shards:Vec<(usize,MutexGuard<'a,State>)>,updates:Vec<(WaitTicket,Arc<CodeImage>)>}
+pub(crate) struct ImageRebind<'a>{shard_mask:usize,shards:Vec<(usize,MutexGuard<'a,State>)>,updates:Vec<(WaitTicket,Arc<CodeImage>)>}
 impl ImageRebind<'_>{
  pub(crate) fn apply(&mut self){
   for(ticket,image)in &self.updates{
-   let idx=shard_of_ticket(*ticket);
+   let idx=(ticket.0 as usize)&self.shard_mask;
    let (_,state)=self.shards.iter_mut().find(|(s,_)|*s==idx).expect("locked shard for rebind");
    state.entries.get_mut(ticket).unwrap().code=Arc::clone(image);
   }
@@ -252,6 +232,7 @@ impl State{
 pub struct WaitRegistry{
  scheduler:SchedulerHandle,capacity:usize,
  reply_budget:usize,
+ shard_mask:usize,
  shards:Box<[WaitShard]>,
  rebalance:Mutex<()>,
  reply_bytes:AtomicUsize,
@@ -265,6 +246,31 @@ impl WaitRegistry{
  fn shard(&self,idx:usize)->&WaitShard{&self.shards[idx]}
 
  #[inline]
+ fn shard_of_ticket(&self,ticket:WaitTicket)->usize{(ticket.0 as usize)&self.shard_mask}
+
+ #[inline]
+ fn shard_of_source(&self,source:&WaitSource)->usize{
+  match source{
+   WaitSource::Timer(id)=>{
+    let h=id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h^(h>>32)) as usize)&self.shard_mask
+   }
+   WaitSource::Rpc(id)=>{
+    let lo=*id as u64;
+    let hi=(*id>>64) as u64;
+    let h=(lo^hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h^(h>>32)) as usize)&self.shard_mask
+   }
+   WaitSource::Io(op)=>{
+    use std::hash::{Hash,Hasher};
+    let mut hasher=FastHasher::default();
+    op.hash(&mut hasher);
+    (hasher.finish() as usize)&self.shard_mask
+   }
+  }
+ }
+
+ #[inline]
  fn cancel_sharded(&self,id:Option<ShardedTimerId>){
   if let (Some(tid),Some(svc))=(id,self.sharded_timers.get()){
    svc.cancel(tid);
@@ -274,7 +280,7 @@ impl WaitRegistry{
  fn steal_quota(&self,target_idx:usize)->usize{
   let _guard=lock(&self.rebalance);
   let mut stolen=0usize;
-  for idx in 0..SHARD_COUNT{
+  for idx in 0..self.shards.len(){
    if idx==target_idx{continue;}
    let mut other=lock(&self.shards[idx].state);
    let slack=other.quota.saturating_sub(other.entries.len());
@@ -306,7 +312,7 @@ impl WaitRegistry{
  /// Attach a multi-worker `ShardedTimerService` so timer/deadline expiration
  /// scales across cores without contending on the single `cel-await-clock` thread.
  pub fn enable_sharded_timers(self:&Arc<Self>,workers:usize){
-  let worker_count=workers.clamp(1,SHARD_COUNT);
+  let worker_count=workers.clamp(1,self.shards.len());
   let _=self.sharded_timers.get_or_init(||{
    let weak=Arc::downgrade(self);
    Arc::new(ShardedTimerService::start_with_ticket_handler(
@@ -323,7 +329,7 @@ impl WaitRegistry{
 
  /// Expire a single ticket triggered by a `ShardedTimerService` worker.
  fn expire_ticket(&self,ticket:WaitTicket){
-  let shard_idx=shard_of_ticket(ticket);
+  let shard_idx=self.shard_of_ticket(ticket);
   let task={
    let mut s=lock(&self.shard(shard_idx).state);
    let (wheel_handle,task)={
@@ -352,7 +358,7 @@ impl WaitRegistry{
 
  pub(crate) fn prepare_image_rebind(&self,updates:Vec<(WaitTicket,Arc<CodeImage>,Arc<CodeImage>)>)->Result<ImageRebind<'_>,WaitError>{
   if self.closed.load(Ordering::Acquire){return Err(WaitError::Closed);}
-  let mut indices:Vec<usize>=updates.iter().map(|(t,_,_)|shard_of_ticket(*t)).collect();
+  let mut indices:Vec<usize>=updates.iter().map(|(t,_,_)|self.shard_of_ticket(*t)).collect();
   indices.sort_unstable();
   indices.dedup();
   let mut guards=Vec::with_capacity(indices.len());
@@ -362,12 +368,12 @@ impl WaitRegistry{
    guards.push((idx,g));
   }
   for(ticket,old,_)in &updates{
-   let idx=shard_of_ticket(*ticket);
+   let idx=self.shard_of_ticket(*ticket);
    let (_,state)=guards.iter().find(|(s,_)|*s==idx).expect("locked shard");
    let entry=state.entries.get(ticket).ok_or(WaitError::UnknownTicket)?;
    if matches!(entry.source,WaitSource::Io(_))||!Arc::ptr_eq(&entry.code,old){return Err(WaitError::WrongImage);}
   }
-  Ok(ImageRebind{shards:guards,updates:updates.into_iter().map(|(ticket,_,next)|(ticket,next)).collect()})
+  Ok(ImageRebind{shard_mask:self.shard_mask,shards:guards,updates:updates.into_iter().map(|(ticket,_,next)|(ticket,next)).collect()})
  }
  pub fn new(scheduler:SchedulerHandle,capacity:usize)->Result<Self,WaitError>{
   Self::with_reply_budget(scheduler,capacity,DEFAULT_READY_BYTES)
@@ -382,10 +388,11 @@ impl WaitRegistry{
      reply_budget==0||reply_budget>MAX_READY_BYTES{
    return Err(WaitError::InvalidCapacity);
   }
-  let base_quota=capacity/SHARD_COUNT;
-  let rem=capacity%SHARD_COUNT;
-  let shards=(0..SHARD_COUNT).map(|i|WaitShard::new(base_quota+usize::from(i<rem))).collect::<Vec<_>>().into_boxed_slice();
-  Ok(Self{scheduler,capacity,reply_budget,shards,rebalance:Mutex::new(()),reply_bytes:AtomicUsize::new(0),closed:AtomicBool::new(false),sharded_timers:OnceLock::new(),clock:Arc::default()})
+  let shard_count=adaptive_shard_count();
+  let base_quota=capacity/shard_count;
+  let rem=capacity%shard_count;
+  let shards=(0..shard_count).map(|i|WaitShard::new(base_quota+usize::from(i<rem))).collect::<Vec<_>>().into_boxed_slice();
+  Ok(Self{scheduler,capacity,reply_budget,shard_mask:shard_count-1,shards,rebalance:Mutex::new(()),reply_bytes:AtomicUsize::new(0),closed:AtomicBool::new(false),sharded_timers:OnceLock::new(),clock:Arc::default()})
  }
  /// Schedule the initial slice using the SAME scheduler as subsequent
  /// wakeups. The caller must provide its own single-admission token.
@@ -402,7 +409,7 @@ impl WaitRegistry{
   &self,source:WaitSource,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
   deadline:Option<Instant>,timer_at:Option<Instant>,timer_owner:Option<u64>
  )->Result<WaitTicket,WaitError>{
-  let shard_idx=shard_of_source(&source);
+  let shard_idx=self.shard_of_source(&source);
   let mut s=loop{
    let s=lock(&self.shard(shard_idx).state);
    if s.closed{return Err(WaitError::Closed);}
@@ -476,7 +483,7 @@ impl WaitRegistry{
  /// Retire an owner's wait without enqueueing work. Drop code/task pins
  /// outside the registry lock. Exact tickets cannot affect replacement waits.
  pub fn discard(&self,ticket:WaitTicket)->bool{
-  let removed=lock(&self.shard(shard_of_ticket(ticket)).state).remove(ticket);
+  let removed=lock(&self.shard(self.shard_of_ticket(ticket)).state).remove(ticket);
   if let Some((_,sharded_id,freed_bytes))=removed{
    if freed_bytes>0{self.reply_bytes.fetch_sub(freed_bytes,Ordering::AcqRel);}
    self.cancel_sharded(sharded_id);
@@ -486,13 +493,13 @@ impl WaitRegistry{
   }
  }
  fn ticket_for(&self,source:WaitSource)->Result<WaitTicket,WaitError>{
-  lock(&self.shard(shard_of_source(&source)).state).sources.get(&source).copied()
+  lock(&self.shard(self.shard_of_source(&source)).state).sources.get(&source).copied()
    .ok_or(WaitError::UnknownSource)
  }
  /// Reserve a notification under the index lock but enqueue outside it.
  /// Failure retains the ready event and makes retry_wake available.
  fn schedule(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
-  let shard_idx=shard_of_ticket(ticket);
+  let shard_idx=self.shard_of_ticket(ticket);
   let task={
    let mut s=lock(&self.shard(shard_idx).state);
    let e=s.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
@@ -514,7 +521,7 @@ impl WaitRegistry{
   Ok(Wake::Deferred)
  }
  fn signal(&self,ticket:WaitTicket,event:WaitEvent)->Result<Wake,WaitError>{
-  let shard_idx=shard_of_ticket(ticket);
+  let shard_idx=self.shard_of_ticket(ticket);
   let (sharded_id,task)={
    let mut guard=lock(&self.shard(shard_idx).state);
    let s=&mut *guard;
@@ -559,7 +566,7 @@ impl WaitRegistry{
  )->Result<Wake,WaitError>{
   let ticket=self.ticket_for(WaitSource::Io(op))?;
   {
-   let state=lock(&self.shard(shard_of_ticket(ticket)).state);
+   let state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
    let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
    if entry.code.version!=confirmed.image_version()||
       entry.code.release_id!=confirmed.image_release_id(){
@@ -631,7 +638,7 @@ impl WaitRegistry{
   // Resolve the correlation and commit the reply under the SAME lock.
   // Resolving a ticket under a separate lock can race with removal and
   // re-registration of the same source, even when the old ticket was valid.
-  let shard_idx=shard_of_source(&WaitSource::Rpc(id));
+  let shard_idx=self.shard_of_source(&WaitSource::Rpc(id));
   let (ticket,task,sharded_id)={
    let mut state=lock(&self.shard(shard_idx).state);
    let Some(&ticket)=state.sources.get(&WaitSource::Rpc(id)) else{
@@ -678,7 +685,7 @@ impl WaitRegistry{
  }
  pub(crate) fn fail_rpc(&self,ticket:WaitTicket,id:u128,fault:crate::Fault)->Result<Wake,WaitError>{
   let sharded_id={
-   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+   let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
    let event={
     let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
     if entry.source!=WaitSource::Rpc(id){return Err(WaitError::UnknownSource);}
@@ -702,7 +709,7 @@ impl WaitRegistry{
  /// clock driver has not processed it yet.
  pub(crate) fn cancel_or_expire(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
   let sharded_id={
-   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+   let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
    let event={
     let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
     if !matches!(&entry.phase,Phase::Pending){return Err(WaitError::AlreadySignalled);}
@@ -723,7 +730,7 @@ impl WaitRegistry{
  /// it is NOT proof that a remote side effect has been transmitted, nor
  /// does it make a subsequent cancellation revoke an already-owned intent.
  pub fn claim_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
-  let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+  let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
   if entry.source!=WaitSource::Rpc(id) ||
      !matches!(&entry.phase,Phase::Pending) ||
@@ -741,7 +748,7 @@ impl WaitRegistry{
  /// accepted submission as potentially externally executed even if a
  /// later cancellation wins or the transport reports an uncertain error.
  pub fn begin_rpc_effect_submission(&self,ticket:WaitTicket,id:u128)->bool{
-  let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+  let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
   if entry.source!=WaitSource::Rpc(id) ||
      !matches!(&entry.phase,Phase::Pending) ||
@@ -758,7 +765,7 @@ impl WaitRegistry{
  /// Once Submitting, this returns false: remote execution is uncertain.
  pub fn cancel_unsubmitted_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
   let sharded_id={
-   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+   let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
    let event={
     let Some(entry)=state.entries.get(&ticket) else{return false;};
     if entry.source!=WaitSource::Rpc(id) ||
@@ -778,12 +785,12 @@ impl WaitRegistry{
  /// submission. A timeout, cancellation or reply that has already
  /// won the registry race must not cause a late Host send.
  pub fn is_pending(&self,ticket:WaitTicket)->bool{
-  let state=lock(&self.shard(shard_of_ticket(ticket)).state);
+  let state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
   matches!(state.entries.get(&ticket),
    Some(Registration{phase:Phase::Pending,deadline,..})
     if deadline.is_none_or(|at| Instant::now()<at))
  }
- pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.shard(shard_of_ticket(ticket)).state).entries.get(&ticket).and_then(|entry|entry.deadline)}
+ pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.shard(self.shard_of_ticket(ticket)).state).entries.get(&ticket).and_then(|entry|entry.deadline)}
  #[allow(dead_code)]
  pub(crate) fn next_due(&self)->Option<Instant>{
   self.shards.iter().filter_map(|shard|lock(&shard.state).wheel.next_due()).min()
@@ -839,7 +846,7 @@ impl WaitRegistry{
   if count>0 && !self.scheduler.enqueue_batch(&mut sweep.jobs) {
    for id in &sweep.fired {
     let ticket=WaitTicket(id.get());
-    let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+    let mut state=lock(&self.shard(self.shard_of_ticket(ticket)).state);
     if let Some(Registration{phase:Phase::Ready{notified,..},..})=state.entries.get_mut(&ticket) {
      *notified=false;
     }
@@ -852,7 +859,7 @@ impl WaitRegistry{
  /// The task itself must independently hold any native code pin it uses.
  pub fn take_ready(&self,ticket:WaitTicket)->Option<WaitDelivery>{
   let (entry,sharded_id,freed_bytes)={
-   let mut s=lock(&self.shard(shard_of_ticket(ticket)).state);
+   let mut s=lock(&self.shard(self.shard_of_ticket(ticket)).state);
    if !matches!(&s.entries.get(&ticket)?.phase,Phase::Ready{..}){
     return None;
    }
@@ -1787,7 +1794,7 @@ mod tests{
   // Verify every timer for this owner was routed to the exact same ShardedTimerService worker.
   let mut assigned_worker=None;
   for &ticket in &tickets{
-   let shard=lock(&registry.shard(shard_of_ticket(ticket)).state);
+   let shard=lock(&registry.shard(registry.shard_of_ticket(ticket)).state);
    if let Some(entry)=shard.entries.get(&ticket){
     if let Some(tid)=entry.sharded_timer{
      if let Some(expected)=assigned_worker{

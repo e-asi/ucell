@@ -84,7 +84,10 @@ impl EventLog{
 /// Diagnostic journal; overflow is explicit. Correctness uses fenced state,
 /// not this bounded journal, and Actor monitor delivery is a separate API.
 pub struct EventBatch{pub events:Vec<NodeEvent>,pub dropped:u64}
-const WAITING_SHARDS:usize=16;
+fn adaptive_waiting_shards()->usize{
+ let cores=thread::available_parallelism().map(usize::from).unwrap_or(4);
+ cores.saturating_mul(2).next_power_of_two().clamp(16,256)
+}
 #[derive(Default)]
 struct FastRefHasher(u64);
 impl std::hash::Hasher for FastRefHasher{
@@ -93,73 +96,89 @@ impl std::hash::Hasher for FastRefHasher{
  #[inline] fn write_u64(&mut self,i:u64){self.0=(self.0.rotate_left(5)^i).wrapping_mul(0x517cc1b727220a95);}
 }
 type FastRefMap<V>=HashMap<Reference,V,std::hash::BuildHasherDefault<FastRefHasher>>;
+struct WaitingShardState{
+ map:FastRefMap<Waiting>,
+ quota:usize,
+}
 #[repr(align(64))]
 struct WaitingShard{
- map:Mutex<FastRefMap<Waiting>>,
+ state:Mutex<WaitingShardState>,
 }
 struct WaitingTable{
- shards:[WaitingShard;WAITING_SHARDS],
- count:AtomicUsize,
+ shards:Box<[WaitingShard]>,
+ shard_mask:usize,
+ rebalance:Mutex<()>,
 }
 impl WaitingTable{
  fn new()->Self{
-  Self{shards:std::array::from_fn(|_|WaitingShard{map:Mutex::new(HashMap::default())}),count:AtomicUsize::new(0)}
+  let count=adaptive_waiting_shards();
+  let base=CAPACITY/count;
+  let rem=CAPACITY%count;
+  let shards=(0..count).map(|i|WaitingShard{
+   state:Mutex::new(WaitingShardState{map:HashMap::default(),quota:base+usize::from(i<rem)}),
+  }).collect::<Vec<_>>().into_boxed_slice();
+  Self{shards,shard_mask:count-1,rebalance:Mutex::new(())}
  }
  #[inline]
- fn shard_idx(reference:Reference)->usize{
+ fn shard_idx(&self,reference:Reference)->usize{
   let serial=reference.parts()[2];
   let h=serial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-  ((h^(h>>32)) as usize)&(WAITING_SHARDS-1)
+  ((h^(h>>32)) as usize)&self.shard_mask
  }
  #[inline]
- fn lock_shard(&self,reference:Reference)->MutexGuard<'_,FastRefMap<Waiting>>{
-  lock(&self.shards[Self::shard_idx(reference)].map)
+ fn lock_shard(&self,reference:Reference)->MutexGuard<'_,WaitingShardState>{
+  lock(&self.shards[self.shard_idx(reference)].state)
  }
- fn insert(&self,reference:Reference,value:Waiting)->Result<(),Error>{
-  let mut cur=self.count.load(Ordering::Acquire);
-  loop{
-   if cur>=CAPACITY{return Err(Error::Full);}
-   match self.count.compare_exchange_weak(cur,cur+1,Ordering::AcqRel,Ordering::Acquire){
-    Ok(_)=>break,
-    Err(next)=>cur=next,
+ fn steal_quota(&self,target_idx:usize)->usize{
+  let _guard=lock(&self.rebalance);
+  let mut stolen=0usize;
+  for idx in 0..self.shards.len(){
+   if idx==target_idx{continue;}
+   let mut other=lock(&self.shards[idx].state);
+   let slack=other.quota.saturating_sub(other.map.len());
+   if slack>0{
+    let take=(slack+1)/2;
+    other.quota-=take;
+    stolen+=take;
    }
   }
-  let mut map=self.lock_shard(reference);
-  if let std::collections::hash_map::Entry::Vacant(entry)=map.entry(reference){
-   entry.insert(value);
-   Ok(())
-  }else{
-   drop(map);
-   self.count.fetch_sub(1,Ordering::AcqRel);
-   Err(Error::Full)
+  if stolen>0{
+   lock(&self.shards[target_idx].state).quota+=stolen;
   }
+  stolen
+ }
+ fn insert(&self,reference:Reference,value:Waiting)->Result<(),Error>{
+  let idx=self.shard_idx(reference);
+  let mut state=loop{
+   let state=lock(&self.shards[idx].state);
+   if state.map.contains_key(&reference){return Err(Error::Full);}
+   if state.map.len()<state.quota{break state;}
+   drop(state);
+   if self.steal_quota(idx)==0{return Err(Error::Full);}
+  };
+  state.map.insert(reference,value);
+  Ok(())
  }
  fn remove_if(&self,reference:Reference,pred:impl FnOnce(&Waiting)->bool)->Option<Waiting>{
-  let mut map=self.lock_shard(reference);
-  let removed=if map.get(&reference).is_some_and(pred){map.remove(&reference)}else{None};
-  drop(map);
-  if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
-  removed
+  let mut state=self.lock_shard(reference);
+  if state.map.get(&reference).is_some_and(pred){state.map.remove(&reference)}else{None}
  }
  fn drain_matching(&self,mut pred:impl FnMut(&Waiting)->bool)->Vec<Waiting>{
   let mut out=Vec::new();
   for shard in &self.shards{
-   let mut map=lock(&shard.map);
-   let ids:Vec<Reference>=map.iter().filter(|(_,v)|pred(v)).map(|(id,_)|*id).collect();
-   let mut removed=0usize;
+   let mut state=lock(&shard.state);
+   let ids:Vec<Reference>=state.map.iter().filter(|(_,v)|pred(v)).map(|(id,_)|*id).collect();
    for id in ids{
-    if let Some(v)=map.remove(&id){out.push(v);removed+=1;}
+    if let Some(v)=state.map.remove(&id){out.push(v);}
    }
-   drop(map);
-   if removed>0{self.count.fetch_sub(removed,Ordering::AcqRel);}
   }
   out
  }
  fn min_deadline_for_peer(&self,name:&NodeName)->Option<Instant>{
   let mut best:Option<Instant>=None;
   for shard in &self.shards{
-   let map=lock(&shard.map);
-   for entry in map.values(){
+   let state=lock(&shard.state);
+   for entry in state.map.values(){
     if &entry.peer==name{
      best=Some(best.map_or(entry.at,|cur|cur.min(entry.at)));
     }
@@ -168,12 +187,10 @@ impl WaitingTable{
   best
  }
  #[cfg(test)]
- fn is_empty(&self)->bool{self.count.load(Ordering::Acquire)==0}
+ fn is_empty(&self)->bool{self.shards.iter().all(|s|lock(&s.state).map.is_empty())}
  #[cfg(test)]
  fn remove_raw(&self,reference:Reference)->Option<Waiting>{
-  let removed=self.lock_shard(reference).remove(&reference);
-  if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
-  removed
+  self.lock_shard(reference).map.remove(&reference)
  }
 }
 struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,

@@ -79,7 +79,10 @@ pub enum ObserverResource {
 }
 struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
-const DIRECT_SOCKET_SHARDS:usize=16;
+fn adaptive_socket_shards()->usize{
+ let cores=thread::available_parallelism().map(usize::from).unwrap_or(4);
+ cores.saturating_mul(2).next_power_of_two().clamp(16,256)
+}
 #[derive(Default)]
 struct FastU64Hasher(u64);
 impl std::hash::Hasher for FastU64Hasher{
@@ -91,15 +94,17 @@ impl std::hash::Hasher for FastU64Hasher{
 struct DirectSocketShard{
  map:Mutex<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
 }
-struct DirectSocketTable{shards:[DirectSocketShard;DIRECT_SOCKET_SHARDS]}
+struct DirectSocketTable{shards:Box<[DirectSocketShard]>,shard_mask:usize}
 impl DirectSocketTable{
  fn new()->Self{
-  Self{shards:std::array::from_fn(|_|DirectSocketShard{map:Mutex::new(HashMap::default())})}
+  let count=adaptive_socket_shards();
+  let shards=(0..count).map(|_|DirectSocketShard{map:Mutex::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
+  Self{shards,shard_mask:count-1}
  }
  #[inline]
  fn shard(&self,handle:u64)->&DirectSocketShard{
   let h=handle.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-  &self.shards[((h^(h>>32)) as usize)&(DIRECT_SOCKET_SHARDS-1)]
+  &self.shards[((h^(h>>32)) as usize)&self.shard_mask]
  }
  fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{lock(&self.shard(handle).map).get(&handle).cloned()}
  fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){lock(&self.shard(handle).map).insert(handle,direct);}
