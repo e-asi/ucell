@@ -7,7 +7,6 @@ use super::{Value,Schema,Error,encode,decode};
 use super::AsyncActorSnapshotContract;
 
 const MAGIC:&[u8]=b"CEL-ASYNC-ACTOR-DIRECTORY-v1";
-pub const MAX_ASYNC_HANDLERS:usize=usize::MAX;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AsyncActorDirectory{
@@ -15,7 +14,7 @@ pub struct AsyncActorDirectory{
 }
 impl AsyncActorDirectory{
  pub fn validate(&self,schema:&Schema)->Result<(),Error>{
-  if self.handlers.is_empty()||self.handlers.len()>MAX_ASYNC_HANDLERS{
+  if self.handlers.is_empty(){
    return Err(Error::Limit);
   }
   let mut ids=HashSet::new();
@@ -47,7 +46,7 @@ impl AsyncActorDirectory{
   let Some(Value::Array(entries))=fields.get(&2) else{
    return Err(Error::Invalid);
   };
-  if entries.is_empty()||entries.len()>MAX_ASYNC_HANDLERS{
+  if entries.is_empty(){
    return Err(Error::Limit);
   }
   let mut handlers=Vec::with_capacity(entries.len());

@@ -4,13 +4,13 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use cel_abi::{ActorHandle,ByteSpan,MutableByteSpan,GuestStatus,GuestV1,
  CEL_ABI_MAGIC,CEL_ABI_MAJOR,CEL_ABI_MINOR};
-use cel_schema::{decode,encode,Value,MAX_BYTES};
+use cel_schema::{decode,encode,Value};
 #[cfg(feature="state-v2")]
 const SCHEMA:u32=2;
 #[cfg(not(feature="state-v2"))]
 const SCHEMA:u32=1;
 fn parse(span:ByteSpan)->Result<Value,i32>{
- if span.len>MAX_BYTES||span.ptr.is_null(){return Err(GuestStatus::Invalid as i32);}
+ if span.ptr.is_null(){return Err(GuestStatus::Invalid as i32);}
  let bytes=unsafe{std::slice::from_raw_parts(span.ptr,span.len)};
  decode(bytes).map_err(|_|GuestStatus::Invalid as i32)
 }

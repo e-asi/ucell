@@ -712,7 +712,6 @@ fn boundary_bytes<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<usize,Er
  let mut bytes=0usize;
  for value in values{
   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
-   .filter(|total|*total<=crate::MAX_MANAGED_FRAME_BYTES)
    .ok_or_else(||Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())))?;
  }
  Ok(bytes)
@@ -744,13 +743,12 @@ impl Frame{
   let slice=parameters.as_slice();
   if slice.len()!=plan.parameters().len(){return Err((Error::ReplyType("Owned async parameter count mismatch".into()),parameters.into_rejected()));}
   let mut initial=0usize;
-  let max_frame=crate::MAX_MANAGED_FRAME_BYTES;
   for (shape,value) in plan.parameters().iter().zip(slice){
    if !trusted_params{
     if let Err(e)=shape.validate_value(value){return Err((Error::ReplyType(e.0),parameters.into_rejected()));}
    }
    let bytes=match crate::eval::logical_value_bytes(value){Ok(b)=>b,Err(e)=>return Err((e.into(),parameters.into_rejected()))};
-   initial=match initial.checked_add(bytes).filter(|total|*total<=max_frame){
+   initial=match initial.checked_add(bytes){
     Some(sum)=>sum,
     None=>return Err((Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())),parameters.into_rejected())),
    };
@@ -758,7 +756,7 @@ impl Frame{
   let loading=1+(initial as u64)/64;
   let Some(initial)=initial.checked_mul(2).and_then(|bytes|bytes.checked_add(plan.segments()[0].function.kinds.len()*
    (std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>()))) else{return Err((Error::MemoryExceeded,parameters.into_rejected()));};
-  if initial>options.max_memory_bytes.min(max_frame){return Err((Error::MemoryExceeded,parameters.into_rejected()));}
+  if initial>options.max_memory_bytes{return Err((Error::MemoryExceeded,parameters.into_rejected()));}
   let machine=match make_machine(Arc::clone(&code),&plan,0,parameters.into_vec(),executable.as_deref(),buffers){Ok(m)=>m,Err(e)=>return Err((e,Vec::new()))};
   if let Err(e)=control(&options){return Err((e,Vec::new()));}
   let invocation=if executable.is_some()&&plan.segments().len()==1&&matches!(plan.segments()[0].exit,SegmentExit::Complete){0}else{match fresh_invocation(){Ok(id)=>id,Err(e)=>return Err((e,Vec::new()))}};
@@ -805,7 +803,7 @@ impl Frame{
   // Reuse must charge the same logical reload cost as a fresh frame.
   let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let initial=live.saturating_mul(2).saturating_add(storage);
-  if initial>options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if initial>options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.segment=0;self.finished=false;self.terminal_error=None;
   self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
@@ -1017,7 +1015,7 @@ impl Frame{
        }
       }
       let(work,memory)=self.instruction_budget(operation)?;
-      if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+      if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
       self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);self.charge(work)?;self.stats.steps+=1;engine.control_step();
       if let Some(completed)=self.machine.as_mut().unwrap().native_control_step(owned_host)?{
        if !completed.state.is_empty(){return Err(Error::Plan("native ordinary segment returned Actor captures".into()));}
@@ -1030,7 +1028,7 @@ impl Frame{
      }
      let machine=self.machine.as_ref().unwrap();self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+machine.call_depth());
      let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
-     if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+     if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
      self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
      quantum=quantum.saturating_sub(self.stats.fuel_used.saturating_sub(before).max(1));
     }
@@ -1147,7 +1145,7 @@ impl Frame{
        let machine=self.machine.as_ref().unwrap();
        let param_count=self.plan.segments()[self.segment].function.parameters.len();
        let base_depth=self.parents.len();
-       let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+       let max_mem=self.options.max_memory_bytes;
        let base_mem=self.ancestor_bytes().ok();
        if let (Some(avail_depth),Some(base_mem))=(
         self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
@@ -1392,11 +1390,11 @@ impl Frame{
     for value in &values{bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or(Error::MemoryExceeded)?;}
     bytes=bytes.checked_add(values.capacity().saturating_sub(values.len())*std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
     let storage=edge.slots.len().checked_mul(std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
-    if bytes.checked_add(storage).is_none_or(|total|total>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)){return Err(Error::MemoryExceeded);}
+    if bytes.checked_add(storage).is_none_or(|total|total>self.options.max_memory_bytes){return Err(Error::MemoryExceeded);}
     self.charge(values.len() as u64+1)?;
     let mut inputs=Vec::new();inputs.try_reserve_exact(edge.slots.len()).map_err(|_|Error::MemoryExceeded)?;
     let memory=bytes.checked_add(inputs.capacity()*std::mem::size_of::<Value>()).ok_or(Error::MemoryExceeded)?;
-    if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+    if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
     self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
     let mut slots=edge.slots.iter().copied().peekable();
     for (index,value) in values.into_iter().enumerate(){if slots.peek()==Some(&index){inputs.push(value);slots.next();}}
@@ -1421,7 +1419,7 @@ impl Frame{
   for value in &parameters{bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or(Error::MemoryExceeded)?;}
   let memory=bytes.checked_mul(2).and_then(|bytes|bytes.checked_add(storage))
    .and_then(|bytes|bytes.checked_add(self.ancestor_bytes().ok()?)).ok_or(Error::MemoryExceeded)?;
-  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
   self.charge(1+(bytes as u64)/64)?;
   if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next)),self.machine.as_mut()){
@@ -1448,7 +1446,7 @@ impl Frame{
   let machine=self.machine.as_ref().ok_or_else(||Error::Plan("inline table machine missing".into()))?;
   let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?)
    .and_then(|live|live.checked_add(bytes)).ok_or(Error::MemoryExceeded)?;
-  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   if self.options.shared.as_ref().is_some_and(|b|external_reply&&b.is_control()){
    self.check_control()?;
   }
@@ -1519,7 +1517,7 @@ impl Frame{
   let storage=self.plan.segments()[waiting.next].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let memory=bytes.checked_mul(2).and_then(|bytes|bytes.checked_add(storage))
    .and_then(|bytes|bytes.checked_add(self.ancestor_bytes().ok()?)).ok_or(Error::MemoryExceeded)?;
-  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){
+  if memory>self.options.max_memory_bytes{
    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
   }
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
@@ -1739,7 +1737,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   }
   let result=(||{
    let(work,memory)=frame.instruction_budget(op)?;
-   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   if memory>frame.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
    frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
    let fuel=if let Some(r)=reduction{
     use crate::jit_fuel::ExtraCost;
@@ -1793,7 +1791,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    let (fuel,scratch)=plan.costs(machine)?;
    let memory=machine.managed_memory_bytes()?.checked_add(frame.ancestor_bytes()?)
     .and_then(|bytes|bytes.checked_add(scratch)).ok_or(Error::MemoryExceeded)?;
-   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   if memory>frame.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
    frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);
    if fuel!=0{
     frame.charge(fuel)?;
@@ -1811,7 +1809,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    let machine=frame.machine.as_ref().expect("active async segment");
    frame.stats.max_depth=frame.stats.max_depth.max(frame.parents.len()+machine.call_depth());
    let memory=machine.managed_memory_bytes()?.checked_add(frame.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
-   if memory>frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+   if memory>frame.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
    frame.stats.peak_memory_bytes=frame.stats.peak_memory_bytes.max(memory);Ok(())
   })();
   self.budget(result)
@@ -2107,7 +2105,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    return Ok(None);
   }else if let Some((module,function))=crate::nif::parse_nif_callee(name){
    let ancestors=self.frame.ancestor_bytes();let ancestors=self.budget(ancestors)?;
-   let available=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
+   let available=self.frame.options.max_memory_bytes
     .saturating_sub(ancestors).saturating_sub(self.machine().managed_memory_bytes()?);
    match self.machine().call_nif(module,function,args,dest,available){
     Err(Fault::MemoryExceeded)=>return self.budget(Err(Error::MemoryExceeded)),
@@ -2135,7 +2133,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     if host_ok && self.frame.check_control().is_ok() {
      let machine=self.frame.machine.as_ref().expect("active async segment");
      let base_depth=self.frame.parents.len()+machine.call_depth();
-     let max_mem=self.frame.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+     let max_mem=self.frame.options.max_memory_bytes;
      let base_mem=machine.managed_memory_bytes().ok()
       .and_then(|m|self.frame.ancestor_bytes().ok().and_then(|a|m.checked_add(a)));
      if let (Some(avail_depth),Some(base_mem))=(

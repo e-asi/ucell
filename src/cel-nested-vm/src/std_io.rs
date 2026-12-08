@@ -273,7 +273,7 @@ fn admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
   (builtins::TCP_EXCHANGE,[Value::Text(address),Value::Bytes(bytes),Value::U64(limit)])=>(address,bytes.len(),Some(*limit)),
   _=>return Err(invalid("standard I/O argument signature mismatch")),
  };
- if path.len()>4096||path.contains('\0')||payload>config.max_bytes||limit.is_some_and(|limit|limit==0||limit>config.max_bytes as u64){
+ if path.contains('\0')||payload>config.max_bytes||limit.is_some_and(|limit|limit==0||limit>config.max_bytes as u64){
   return Err(invalid("standard I/O path, payload or read limit exceeds configured bounds"));
  }
  let read_reservation=if request.callee==builtins::FS_READ_RANGE{limit.unwrap_or(0) as usize}else{0};
@@ -313,8 +313,9 @@ fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
   (builtins::TCP_READ_FRAMES,[Value::U64(_),Value::U64(limit),Value::U64(count)])
    if *limit>0&&*limit<=config.max_bytes as u64&&(1..=sockets::MAX_FRAMES as u64).contains(count)=>*limit as usize+*count as usize*4,
   (name @ (builtins::TCP_WRITE_VECTORED|builtins::TCP_WRITE_FRAMES),[Value::U64(_),Value::Vector{elements,..}])=>{
+   const MAX_VECTORED_WRITE_CHUNKS: usize = 256;
    let framed=name==builtins::TCP_WRITE_FRAMES;
-   if elements.len()>if framed{sockets::MAX_FRAMES}else{256}{return Err(invalid("too many socket write chunks"));}
+   if elements.len()>if framed{sockets::MAX_FRAMES}else{MAX_VECTORED_WRITE_CHUNKS}{return Err(invalid("too many socket write chunks"));}
    let mut total=0usize;
    for item in elements{
     let Value::Bytes(bytes)=item else{return Err(invalid("vectored write chunks must be Binary"))};

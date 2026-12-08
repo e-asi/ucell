@@ -9,7 +9,7 @@ impl Frame{
   self.output.len().checked_add(self.parent_bytes).ok_or(Error::MemoryExceeded)
  }
  fn memory(&mut self,memory:usize)->Result<(),Error>{
-  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);Ok(())
  }
  pub(super) fn enter_async(&mut self,plan:Arc<OwnedPlan>)->Result<(),Error>{
@@ -65,7 +65,7 @@ impl Frame{
   if used>self.options.max_output_bytes{if let Some(shared)=&self.options.shared{shared.fail(Fault::OutputExceeded);}return Err(Error::OutputExceeded);}
   let memory=self.ancestor_bytes()?.checked_add(machine.managed_memory_bytes()?)
    .and_then(|bytes|bytes.checked_add(data.len())).ok_or(Error::MemoryExceeded)?;
-  if memory>self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES){return Err(Error::MemoryExceeded);}
+  if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.options.charge_output(data.len())?;
   self.output.try_reserve_exact(data.len()).map_err(|_|Error::MemoryExceeded)?;self.output.extend_from_slice(data);
   self.output_used=used;self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);Ok(())

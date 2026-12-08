@@ -80,16 +80,16 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --node-reconnect-ms N    initial reconnect delay (default 100)
   --node-reconnect-max-ms N maximum reconnect delay (default 5000)
   --node-reconnect-attempt-ms N per-attempt deadline (default 500)
-  --node-credit-frames N   receive credit, 1..64 (default 64)
-  --node-credit-bytes N    receive byte credit, 1..8 MiB (default 4 MiB)
-  --node-batch-messages N  gather-write bound, 1..32 (default 8)
-  --node-batch-bytes N     gather-write bound, 1..8 MiB (default 1 MiB)
+  --node-credit-frames N   receive credit, >=1 (default 64)
+  --node-credit-bytes N    receive byte credit, >=1 MiB (default 4 MiB)
+  --node-batch-messages N  gather-write bound, 1..512 (default 8)
+  --node-batch-bytes N     gather-write bound, >=1 MiB (default 1 MiB)
   --max-requests N          serve-node exits after N remote requests
   --spawn-bundle FILE.cpr   preinstalled signed release package (repeatable; .arb compatible)
   --spawn-trust ID=PUBFILE  trusted Ed25519 public key (repeatable)
   --spawn-allow ENTRY       explicitly permitted signed entry (repeatable)
   --spawn-min-counter N     signed release counter floor (default 1)
-  --spawn-capacity N        total live spawned roots, 1..64 (default 32)
+  --spawn-capacity N        total live spawned roots, >=1 (default 32)
   --upgrade-bundle FILE.cpr signed replacement (.arb compatible); serve :upgrade, serve-node/run --service watch
   --upgrade-trust ID=PUBFILE trusted publisher Ed25519 key (repeatable)
   --upgrade-entry ENTRY     selected signed source entry
@@ -208,17 +208,17 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      match value.as_str(){
       "--upgrade-bundle"=>{if !upgrade.bundles.is_empty(){return Err("duplicate --upgrade-bundle".into());}upgrade.bundles.push(argument.into());},
       "--upgrade-entry"=>{if !upgrade.allow.is_empty(){return Err("duplicate --upgrade-entry".into());}upgrade.allow.insert(argument.clone());},
-      "--upgrade-trust"=>{let(id,path)=argument.split_once('=').ok_or("--upgrade-trust requires ID=PUBLIC_KEY_FILE")?;upgrade.trusted.push((id.into(),path.into()));if upgrade.trusted.len()>16{return Err("too many publisher trust keys".into());}},
+      "--upgrade-trust"=>{let(id,path)=argument.split_once('=').ok_or("--upgrade-trust requires ID=PUBLIC_KEY_FILE")?;upgrade.trusted.push((id.into(),path.into()));},
       _=>{if upgrade_counter_set{return Err("duplicate --upgrade-min-counter".into());}upgrade_counter_set=true;upgrade.minimum_counter=argument.parse().map_err(|_|"invalid publisher counter floor")?;},
      }
     },
     "--spawn-bundle"|"--spawn-trust"|"--spawn-allow"=>{
      spawn_requested=true;index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?;
      match value.as_str(){
-      "--spawn-bundle"=>{result.spawn.bundles.push(argument.into());if result.spawn.bundles.len()>4096{return Err("too many spawn bundles".into());}},
+      "--spawn-bundle"=>{result.spawn.bundles.push(argument.into());},
       "--spawn-allow"=>{if !result.spawn.allow.insert(argument.clone()){return Err("duplicate allowed spawn entry".into());}},
       _=>{let(key,path)=argument.split_once('=').ok_or("--spawn-trust requires KEY_ID=PUBLIC_KEY_FILE")?;
-       result.spawn.trusted.push((key.into(),path.into()));if result.spawn.trusted.len()>4096{return Err("too many spawn trust keys".into());}},
+       result.spawn.trusted.push((key.into(),path.into()));},
      }
     },
     "--spawn-min-counter"|"--spawn-capacity"=>{
@@ -237,7 +237,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       "--node-advertise"=>if node_advertise.replace(argument).is_some(){return Err("duplicate --node-advertise".into());},
       "--cookie-env"=>if cookie_env.replace(argument).is_some(){return Err("duplicate --cookie-env".into());},
       "--export"=>if result.export.replace(argument).is_some(){return Err("duplicate --export".into());},
-      "--export-handler"=>{result.export_handlers.push(argument);if result.export_handlers.len()>65536{return Err("too many exported Handlers".into());}},
+      "--export-handler"=>{result.export_handlers.push(argument);},
       _=>unreachable!(),
      }
     },
@@ -246,10 +246,10 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      match value.as_str(){
       "--actor"=>{if actor.replace(argument).is_some(){return Err("duplicate --actor".into());}},
       "--handler"=>{if handler.replace(argument).is_some(){return Err("duplicate --handler".into());}},
-      "--arg"=>{call_args.push(argument);if call_args.len()>65536{return Err("too many --arg values".into());}},
+      "--arg"=>{call_args.push(argument);},
       "--io-root"=>io_root=Some(std::path::PathBuf::from(argument)),
       "--module-root"=>{if result.module_root.replace(std::path::PathBuf::from(argument)).is_some(){return Err("duplicate --module-root".into());}},
-      "--request"=>{result.request_checks.push(argument);if result.request_checks.len()>65536{return Err("too many request checks".into());}},
+      "--request"=>{result.request_checks.push(argument);},
       _=>unreachable!(),
      }
     },
@@ -349,7 +349,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  }else if peer.is_some()||discovery.is_some()||cookie_env.is_some()||local_dev||node_timeout.is_some()||node_listen.is_some()||node_advertise.is_some()||peer_discovery.is_some()||heartbeat.is_some()||node_dead.is_some()||reg_retry.is_some()||reg_retry_max.is_some()||no_reconnect||reconnect.is_some()||reconnect_max.is_some()||reconnect_attempt.is_some()||credit_frames.is_some()||credit_bytes.is_some()||batch_messages.is_some()||batch_bytes.is_some(){return Err("node options require --node NAME".into());}
  if result.command=="serve-node"{
   if result.runtime.node.is_none()||result.export.is_none()||result.export_handlers.is_empty(){return Err("serve-node requires --node, --export NAME and explicit --export-handler selections".into());}
-  let export=result.export.as_ref().unwrap();if export.is_empty()||export.len()>128||export.chars().any(char::is_control){return Err("invalid export name".into());}
+  let export=result.export.as_ref().unwrap();if export.is_empty()||export.chars().any(char::is_control){return Err("invalid export name".into());}
  }else if result.export.is_some()||!result.export_handlers.is_empty()||result.max_requests.is_some(){return Err("export options and --max-requests require serve-node".into());}
  if result.upgrade.is_some()&&result.command=="serve"&&result.runtime.node.is_some(){return Err("node-attached publication requires serve-node".into());}
  if result.upgrade.is_some()&&result.command=="run"&&result.runtime.node.is_some(){return Err("node-connected service publication requires coordinated serve-node exports; local service watch cannot publish node contracts".into());}

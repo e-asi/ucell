@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use sha2::{Digest,Sha256};
 use super::{
  ActorKey,RequestKey,Entry,Error,Phase,JournalState,
- MAX_LOG,MAX_PAYLOAD,
 };
 
 const MAGIC:&[u8;8]=b"CELSNAP1";
@@ -20,7 +19,6 @@ const RECORD:usize=16+8+16+32+32+1+4+4;
 /// accepted merely decodable schema bytes. Ambiguous representations
 /// must never enter the compacted replay/duplicate evidence store.
 fn canonical(input:&[u8],require_record:bool)->bool{
- if input.len()>MAX_PAYLOAD{return false;}
  let Ok(value)=cel_schema::decode(input) else{return false;};
  if require_record&&!matches!(&value,cel_schema::Value::Record(_)){
   return false;
@@ -100,7 +98,7 @@ pub(super) fn parse(input:&[u8])->Result<Option<ParsedCheckpoint>,Error>{
   .try_into().map_err(|_|Error::Corrupt)?;
  let count=read_u32(input,&mut at)? as usize;
  let payload_len=read_u32(input,&mut at)? as usize;
- if at!=HEADER_NO_HASH||payload_len>MAX_LOG.saturating_sub(HEADER)||
+ if at!=HEADER_NO_HASH||
     count>payload_len/RECORD{return Err(Error::Corrupt);}
  let checkpoint_tip:[u8;32]=take(input,&mut at,32)?
   .try_into().map_err(|_|Error::Corrupt)?;
@@ -134,8 +132,7 @@ pub(super) fn parse(input:&[u8])->Result<Option<ParsedCheckpoint>,Error>{
    .first().ok_or(Error::Corrupt)?)?;
   let frame_size=read_u32(payload,&mut offset)? as usize;
   let response_size=read_u32(payload,&mut offset)? as usize;
-  if release_id==[0;32]||frame_size>MAX_PAYLOAD||
-     response_size>MAX_PAYLOAD{return Err(Error::Corrupt);}
+  if release_id==[0;32]{return Err(Error::Corrupt);}
   let frame=take(payload,&mut offset,frame_size)?;
   if !canonical(frame,true){return Err(Error::Corrupt);}
   let response=match phase{
@@ -178,7 +175,6 @@ pub(super) fn estimated_size(state:&JournalState)->Result<usize,Error>{
    n.checked_add(entry.frame.len())
   ).and_then(|n|n.checked_add(response))
    .ok_or(Error::Capacity)?;
-  if bytes>MAX_LOG{return Err(Error::Capacity);}
  }
  Ok(bytes)
 }
@@ -214,8 +210,7 @@ pub(super) fn encode(state:&JournalState)
   let response_size=u32::try_from(reply.len()).map_err(|_|Error::Capacity)?;
   let required=RECORD.checked_add(entry.frame.len())
    .and_then(|n|n.checked_add(reply.len())).ok_or(Error::Capacity)?;
-  if body.len().checked_add(required)
-     .is_none_or(|n|n>MAX_LOG.saturating_sub(HEADER)){
+  if body.len().checked_add(required).is_none(){
    return Err(Error::Capacity);
   }
   body.extend_from_slice(&key.actor.durable_id.to_le_bytes());

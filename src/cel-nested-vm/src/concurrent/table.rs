@@ -7,10 +7,6 @@ use cel_table::snapshots::{Condition, Error, Row, SnapshotTable};
 use cel_table::SmallBytes;
 use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
 
-const MAX_KEY: usize = usize::MAX;
-const MAX_PAYLOAD: usize = usize::MAX;
-const MAX_BATCH: usize = usize::MAX;
-
 pub(super) fn is_write_op(module: &str, op: &str) -> bool {
     match module {
         "table" => matches!(
@@ -73,7 +69,7 @@ pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTa
     })
 }
 
-fn bytes(v: &Value, _limit: usize) -> Result<&[u8], String> {
+fn bytes(v: &Value) -> Result<&[u8], String> {
     match v {
         Value::Bytes(b) => Ok(b),
         _ => Err("expected Binary".into()),
@@ -83,14 +79,13 @@ fn bytes(v: &Value, _limit: usize) -> Result<&[u8], String> {
 // Shared keys can be compared in place. Move a unique allocation so insertion
 // can adopt it without copying even when the key was constructed for this call.
 fn set_key(v: &mut Value) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    if matches!(v, Value::Bytes(b) if b.len() <= MAX_KEY && b.is_unique_vec())
-    {
+    if matches!(v, Value::Bytes(b) if b.is_unique_vec()) {
         let Value::Bytes(b) = std::mem::replace(v, Value::None) else {
             unreachable!()
         };
         return Ok(std::borrow::Cow::Owned(b.into_vec()));
     }
-    Ok(std::borrow::Cow::Borrowed(bytes(v, MAX_KEY)?))
+    Ok(std::borrow::Cow::Borrowed(bytes(v)?))
 }
 
 pub(super) fn message(e: Error) -> String {
@@ -188,18 +183,18 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
         ("len", []) => U64(table.len() as u64),
         ("used_bytes", []) => U64(table.used_bytes() as u64),
         ("clear", []) => U64(table.clear() as u64),
-        ("scan", [U64(cursor), U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+        ("scan", [U64(cursor), U64(limit)]) => {
             let (next, entries) = table
-                .scan(*cursor, *limit as usize, MAX_PAYLOAD)
+                .scan(*cursor, usize::try_from(*limit).unwrap_or(usize::MAX), usize::MAX)
                 .map_err(message)?;
             Value::Record(vec![U64(next), pair_vec(entries)])
         }
         ("get" | "get_versioned", [key]) => {
-            snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
+            snapshot(table.get(bytes(key)?), op == "get_versioned")
         }
         ("put" | "put_if_absent", [key, value]) => {
             let key = set_key(key)?;
-            let value = bytes(value, MAX_PAYLOAD)?;
+            let value = bytes(value)?;
             let condition = if op == "put" {
                 Condition::Any
             } else {
@@ -209,14 +204,14 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
         }
         ("compare_exchange", [key, U64(version), value]) => {
             let key = set_key(key)?;
-            let value = bytes(value, MAX_PAYLOAD)?;
+            let value = bytes(value)?;
             Bool(
                 table
                     .put_bytes(key, value, Condition::Version(*version))
                     .map_err(message)?,
             )
         }
-        ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?, None)),
+        ("remove", [key]) => Bool(table.remove(bytes(key)?, None)),
         ("init_counter", [key, I64(initial)]) => {
             let key = set_key(key)?;
             Bool(
@@ -225,20 +220,20 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
                     .map_err(message)?,
             )
         }
-        ("get_counter", [key]) => match table.get(bytes(key, MAX_KEY)?) {
+        ("get_counter", [key]) => match table.get(bytes(key)?) {
             Some(r) => Value::Some(Box::new(I64(r.counter().map_err(message)?))),
             None => Value::None,
         },
         ("remove_if_version", [key, U64(version)]) => {
-            Bool(table.remove(bytes(key, MAX_KEY)?, Some(*version)))
+            Bool(table.remove(bytes(key)?, Some(*version)))
         }
         ("update_counter", [key, I64(delta)]) => I64(table
-            .update_counter(bytes(key, MAX_KEY)?, *delta)
+            .update_counter(bytes(key)?, *delta)
             .map_err(message)?),
         ("get_many", [Vector { elements: keys, .. }]) => {
             let mut elements = Vec::with_capacity(keys.len());
             for key in keys.iter() {
-                let row = table.get(bytes(key, MAX_KEY)?);
+                let row = table.get(bytes(key)?);
                 elements.push(snapshot(row, false));
             }
             Vector {
@@ -253,12 +248,12 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
             }],
         ) if keys.len() == values.len() => {
             for (k, v) in keys.iter().zip(values.iter()) {
-                let _ = bytes(k, MAX_KEY)?;
-                let _ = bytes(v, MAX_PAYLOAD)?;
+                let _ = bytes(k)?;
+                let _ = bytes(v)?;
             }
             let mut count = 0;
             for (k, v) in keys.iter_mut().zip(values.iter()) {
-                match table.put_bytes(set_key(k)?, bytes(v, MAX_PAYLOAD)?, Condition::Any) {
+                match table.put_bytes(set_key(k)?, bytes(v)?, Condition::Any) {
                     Ok(_) => count += 1,
                     Err(Error::Full | Error::ByteLimit) => break,
                     Err(e) => return Err(message(e)),
@@ -281,11 +276,11 @@ fn execute_ordered_set(
         ("used_bytes", []) => U64(table.used_bytes() as u64),
         ("clear", []) => U64(table.clear() as u64),
         ("get" | "get_versioned", [key]) => {
-            snapshot(table.get(bytes(key, MAX_KEY)?), op == "get_versioned")
+            snapshot(table.get(bytes(key)?), op == "get_versioned")
         }
         ("put" | "put_if_absent", [key, value]) => {
             let key = set_key(key)?;
-            let value = bytes(value, MAX_PAYLOAD)?;
+            let value = bytes(value)?;
             let condition = if op == "put" {
                 Condition::Any
             } else {
@@ -295,16 +290,16 @@ fn execute_ordered_set(
         }
         ("compare_exchange", [key, U64(version), value]) => {
             let key = set_key(key)?;
-            let value = bytes(value, MAX_PAYLOAD)?;
+            let value = bytes(value)?;
             Bool(
                 table
                     .put_bytes(key, value, Condition::Version(*version))
                     .map_err(message)?,
             )
         }
-        ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?, None)),
+        ("remove", [key]) => Bool(table.remove(bytes(key)?, None)),
         ("remove_if_version", [key, U64(version)]) => {
-            Bool(table.remove(bytes(key, MAX_KEY)?, Some(*version)))
+            Bool(table.remove(bytes(key)?, Some(*version)))
         }
         ("init_counter", [key, I64(initial)]) => {
             let key = set_key(key)?;
@@ -314,36 +309,36 @@ fn execute_ordered_set(
                     .map_err(message)?,
             )
         }
-        ("get_counter", [key]) => match table.get(bytes(key, MAX_KEY)?) {
+        ("get_counter", [key]) => match table.get(bytes(key)?) {
             Some(r) => Value::Some(Box::new(I64(r.counter().map_err(message)?))),
             None => Value::None,
         },
         ("update_counter", [key, I64(delta)]) => I64(table
-            .update_counter(bytes(key, MAX_KEY)?, *delta)
+            .update_counter(bytes(key)?, *delta)
             .map_err(message)?),
         ("first", []) => pair_option(table.first()),
         ("last", []) => pair_option(table.last()),
-        ("next", [key]) => pair_option(table.next(bytes(key, MAX_KEY)?)),
-        ("prev", [key]) => pair_option(table.prev(bytes(key, MAX_KEY)?)),
-        ("range", [start, end, U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+        ("next", [key]) => pair_option(table.next(bytes(key)?)),
+        ("prev", [key]) => pair_option(table.prev(bytes(key)?)),
+        ("range", [start, end, U64(limit)]) => {
             let entries = table
                 .range(
-                    bytes(start, MAX_KEY)?,
-                    bytes(end, MAX_KEY)?,
-                    *limit as usize,
-                    MAX_PAYLOAD,
+                    bytes(start)?,
+                    bytes(end)?,
+                    usize::try_from(*limit).unwrap_or(usize::MAX),
+                    usize::MAX,
                 )
                 .map_err(message)?;
             pair_vec(entries)
         }
-        ("prefix", [prefix, U64(limit)]) if *limit <= MAX_BATCH as u64 => {
+        ("prefix", [prefix, U64(limit)]) => {
             let entries = table
-                .prefix(bytes(prefix, MAX_KEY)?, *limit as usize, MAX_PAYLOAD)
+                .prefix(bytes(prefix)?, usize::try_from(*limit).unwrap_or(usize::MAX), usize::MAX)
                 .map_err(message)?;
             pair_vec(entries)
         }
         ("remove_range", [start, end]) => {
-            U64(table.remove_range(bytes(start, MAX_KEY)?, bytes(end, MAX_KEY)?) as u64)
+            U64(table.remove_range(bytes(start)?, bytes(end)?) as u64)
         }
         _ => {
             return Err(
@@ -361,12 +356,12 @@ fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, 
         ("clear", []) => U64(table.clear() as u64),
         ("insert", [key, value]) => {
             let k = set_key(key)?;
-            let v = bytes(value, MAX_PAYLOAD)?;
+            let v = bytes(value)?;
             Bool(table.insert_bytes(k, v).map_err(message)?)
         }
         ("lookup", [key]) => {
             let values = table
-                .lookup(bytes(key, MAX_KEY)?, MAX_PAYLOAD)
+                .lookup(bytes(key)?, usize::MAX)
                 .map_err(message)?;
             let elements: Vec<Value> = values
                 .into_iter()
@@ -378,14 +373,14 @@ fn execute_bag(table: &BagTable, op: &str, args: &mut [Value]) -> Result<Value, 
             }
         }
         ("contains", [key, value]) => Bool(table.contains(
-            bytes(key, MAX_KEY)?,
-            bytes(value, MAX_PAYLOAD)?,
+            bytes(key)?,
+            bytes(value)?,
         )),
-        ("count", [key]) => U64(table.count(bytes(key, MAX_KEY)?) as u64),
-        ("delete_key", [key]) => U64(table.delete_key(bytes(key, MAX_KEY)?) as u64),
+        ("count", [key]) => U64(table.count(bytes(key)?) as u64),
+        ("delete_key", [key]) => U64(table.delete_key(bytes(key)?) as u64),
         ("delete_object", [key, value]) => U64(table.delete_object(
-            bytes(key, MAX_KEY)?,
-            bytes(value, MAX_PAYLOAD)?,
+            bytes(key)?,
+            bytes(value)?,
         ) as u64),
         _ => return Err("invalid bag table arguments".into()),
     })
@@ -413,26 +408,26 @@ fn execute_zset(table: &ZSetTable, op: &str, args: &mut [Value]) -> Result<Value
         ("len", []) => U64(table.len() as u64),
         ("used_bytes", []) => U64(table.used_bytes() as u64),
         ("clear", []) => U64(table.clear() as u64),
-        ("zadd", [member, Float(FloatValue::F64(score))]) => Bool(table.zadd(bytes(member, MAX_KEY)?, f64::from_bits(*score))?),
-        ("zincrby", [member, Float(FloatValue::F64(delta))]) => Float(FloatValue::F64(table.zincrby(bytes(member, MAX_KEY)?, f64::from_bits(*delta))?.to_bits())),
+        ("zadd", [member, Float(FloatValue::F64(score))]) => Bool(table.zadd(bytes(member)?, f64::from_bits(*score))?),
+        ("zincrby", [member, Float(FloatValue::F64(delta))]) => Float(FloatValue::F64(table.zincrby(bytes(member)?, f64::from_bits(*delta))?.to_bits())),
         ("zscore", [member]) => table
-            .zscore(bytes(member, MAX_KEY)?)
+            .zscore(bytes(member)?)
             .map_or(Value::None, |s| Value::Some(Box::new(Float(FloatValue::F64(s.to_bits()))))),
-        ("zrem", [member]) => Bool(table.zrem(bytes(member, MAX_KEY)?)),
+        ("zrem", [member]) => Bool(table.zrem(bytes(member)?)),
         ("zrank", [member]) => table
-            .zrank(bytes(member, MAX_KEY)?)
+            .zrank(bytes(member)?)
             .map_or(Value::None, |r| Value::Some(Box::new(U64(r as u64)))),
         ("zrevrank", [member]) => table
-            .zrevrank(bytes(member, MAX_KEY)?)
+            .zrevrank(bytes(member)?)
             .map_or(Value::None, |r| Value::Some(Box::new(U64(r as u64)))),
         ("zrange", [U64(start), U64(stop)]) => {
-            zset_pair_vec(table.zrange(*start as usize, *stop as usize, MAX_BATCH))
+            zset_pair_vec(table.zrange(*start as usize, *stop as usize, usize::MAX))
         }
         ("zrevrange", [U64(start), U64(stop)]) => {
-            zset_pair_vec(table.zrevrange(*start as usize, *stop as usize, MAX_BATCH))
+            zset_pair_vec(table.zrevrange(*start as usize, *stop as usize, usize::MAX))
         }
         ("zrange_by_score", [Float(FloatValue::F64(min_s)), Float(FloatValue::F64(max_s)), U64(limit)]) => {
-            let cap = (*limit as usize).min(MAX_BATCH);
+            let cap = usize::try_from(*limit).unwrap_or(usize::MAX);
             zset_pair_vec(table.zrange_by_score(f64::from_bits(*min_s), f64::from_bits(*max_s), cap)?)
         }
         _ => return Err("invalid zset_table arguments".into()),
@@ -447,25 +442,25 @@ fn execute_cache(table: &CacheTable, op: &str, args: &mut [Value]) -> Result<Val
         ("clear", []) => U64(table.clear() as u64),
         ("put", [key, value]) => Bool(
             table
-                .put(bytes(key, MAX_KEY)?, bytes(value, MAX_PAYLOAD)?)
+                .put(bytes(key)?, bytes(value)?)
                 .map_err(message)?,
         ),
         ("put_ex", [key, value, U64(ttl_ms)]) => Bool(
             table
-                .put_ex(bytes(key, MAX_KEY)?, bytes(value, MAX_PAYLOAD)?, *ttl_ms)
+                .put_ex(bytes(key)?, bytes(value)?, *ttl_ms)
                 .map_err(message)?,
         ),
         ("get", [key]) => table
-            .get(bytes(key, MAX_KEY)?)
+            .get(bytes(key)?)
             .map_or(Value::None, |v| Value::Some(Box::new(Value::Bytes(v.to_vec().into())))),
         ("ttl", [key]) => table
-            .ttl(bytes(key, MAX_KEY)?)
+            .ttl(bytes(key)?)
             .map_or(Value::None, |ms| Value::Some(Box::new(U64(ms)))),
-        ("persist", [key]) => Bool(table.persist(bytes(key, MAX_KEY)?)),
-        ("touch", [key]) => Bool(table.touch(bytes(key, MAX_KEY)?)),
-        ("remove", [key]) => Bool(table.remove(bytes(key, MAX_KEY)?)),
+        ("persist", [key]) => Bool(table.persist(bytes(key)?)),
+        ("touch", [key]) => Bool(table.touch(bytes(key)?)),
+        ("remove", [key]) => Bool(table.remove(bytes(key)?)),
         ("evict_expired", [U64(budget)]) => {
-            U64(table.evict_expired((*budget as usize).min(4096)) as u64)
+            U64(table.evict_expired(usize::try_from(*budget).unwrap_or(usize::MAX)) as u64)
         }
         ("stats", []) => {
             let s = table.stats();

@@ -104,7 +104,7 @@ node examples/http-service/online-update-check.cjs --native --status --events
 
 配置 [service] 中 workers 默认 2，范围 1..8；request_ms 默认 5000，范围 1..60000；write_ms 默认 1000，范围 1..5000。非法配置在监听前给出诊断并非零退出。
 
-每个 Worker 一次处理一个连接。每个请求共用截止时间，读取后续块不会重置期限；空闲连接到期后释放 Worker。请求头上限 16KiB，解码正文 64KiB，最多 1024 个非空块；块头元数据和 trailer 各受 16KiB 约束，trailer 最多 100 项，编码块流总上限 96KiB。业务只保留一个有界 JSON 记录。
+每个 Worker 一次处理一个连接。每个请求共用截止时间，读取后续块不会重置期限；空闲连接到期后释放 Worker。请求头、分块正文与 trailer 受配置化的 HTTP 元数据与正文预算约束。业务只保留一个有界 JSON 记录。
 
 正常连接可复用、可流水线请求。坏帧、超额、禁止的 trailer、显式 Connection:close 和默认 HTTP/1.0 会关闭连接，响应给出明确的 close。Expect 暂不支持，立即 417 并关闭。操作超时会关闭流，可能只有 EOF/Reset，不伪造一个可安全复用的 408 响应。超时或断连不能撤销已经提交的业务副作用。
 

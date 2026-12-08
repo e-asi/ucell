@@ -237,7 +237,7 @@ fn collect_stackless_units(output:&Path)->Result<Vec<(u32,PathBuf)>,String>{
     format!("invalid Handler ID in {basename}: {e}"))?;
    let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
    if !meta.is_file()||meta.file_type().is_symlink()||
-      meta.len()==0||meta.len()>8*1024*1024{
+      meta.len()==0{
     return Err(format!("invalid generated LLVM Handler file: {basename}"));
    }
    units.push((id,path));

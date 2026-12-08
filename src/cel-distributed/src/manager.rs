@@ -20,7 +20,6 @@ use crate::node::{DownReason, NodeConfig, NodeConnection, NodeError, NodeEvent, 
 use crate::transport::{PeerConnection, PeerOptions, RejectReason, SendReceipt, TransportError, TransportPolicy};
 use crate::{Message, RemoteActor};
 
-const MAX_TIMEOUT: Duration = Duration::MAX;
 
 #[derive(Clone, Debug)]
 pub struct ManagerConfig {
@@ -120,7 +119,7 @@ impl ManagerConfig {
         for timeout in [self.connect_timeout, self.accept_timeout, self.transport.hello_timeout,
             self.transport.read_timeout, self.transport.write_timeout]
         {
-            if timeout.is_zero() || timeout > MAX_TIMEOUT {
+            if timeout.is_zero() {
                 return Err(Error::InvalidConfig("timeouts must be positive"));
             }
         }

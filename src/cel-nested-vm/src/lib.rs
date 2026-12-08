@@ -82,7 +82,6 @@ pub const MAX_SLICE_BUDGET:usize=MAX_QUANTUM;
 pub fn slice_budget(requested:usize)->usize{requested.clamp(1,MAX_SLICE_BUDGET)}
 /// Logical live register values only; operation scratch and allocator/RSS
 /// are separate. Large individual operations still obey their own quotas.
-pub(crate) const MAX_MANAGED_FRAME_BYTES:usize=usize::MAX;
 /// Compute the logical register layout size for a resumable frame.
 fn frame_budget(kinds:&[ValueShape])->Result<usize,Fault>{
  let mut bytes=0usize;
@@ -165,7 +164,7 @@ impl RegisterBudget{
  fn replace_cost(&mut self,r:Reg,cost:usize,caller_bytes:usize)->Result<(),Fault>{
   let previous=self.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
   let live=self.live.checked_sub(*previous).and_then(|n|n.checked_add(cost))
-   .filter(|n|n.checked_add(caller_bytes).is_some_and(|total|total<=MAX_MANAGED_FRAME_BYTES))
+   .filter(|n|n.checked_add(caller_bytes).is_some())
    .ok_or_else(||Fault::InvalidValue("managed frame exceeds logical value budget".into()))?;
   self.live=live;*previous=cost;Ok(())
  }
@@ -294,8 +293,8 @@ impl Machine{
    let value=argument?;
    if !verified{shape.validate_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;}
    let cost=eval::typed_logical_bytes(&value,shape)?;
-   memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
-    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   memory.live=memory.live.checked_add(cost)
+    .ok_or_else(||Fault::InvalidValue("managed frame logical value size overflow".into()))?;
    memory.costs[r.0]=cost;
    registers[r.0]=Some(value);
   }
@@ -311,8 +310,8 @@ impl Machine{
   let mut memory=RegisterBudget{costs,live:0,views:None};
   for (&r,argument) in function.parameters.iter().zip(arguments){
    let (value,cost)=argument?;
-   memory.live=memory.live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
-    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   memory.live=memory.live.checked_add(cost)
+    .ok_or_else(||Fault::InvalidValue("managed frame logical value size overflow".into()))?;
    memory.costs[r.0]=cost;
    registers[r.0]=Some(value);
   }
@@ -357,16 +356,16 @@ impl Machine{
    for value in state{
     let r=self.function.parameters[idx];idx+=1;
     let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
-    live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
-     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+    live=live.checked_add(cost)
+     .ok_or_else(||Fault::InvalidValue("managed frame logical value size overflow".into()))?;
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value.clone());
    }
    for value in args{
     let r=self.function.parameters[idx];idx+=1;
     let cost=eval::typed_logical_bytes(value,&self.function.kinds[r.0])?;
-    live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
-     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+    live=live.checked_add(cost)
+     .ok_or_else(||Fault::InvalidValue("managed frame logical value size overflow".into()))?;
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value.clone());
    }
@@ -384,8 +383,8 @@ impl Machine{
   let mut costs=Vec::with_capacity(self.registers.len());let mut live=0usize;
   for value in &self.registers{
    let cost=value.as_ref().map(eval::logical_value_bytes).transpose()?.unwrap_or(0);
-   live=live.checked_add(cost).filter(|total|*total<=MAX_MANAGED_FRAME_BYTES)
-    .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   live=live.checked_add(cost)
+    .ok_or_else(||Fault::InvalidValue("managed frame logical value size overflow".into()))?;
    costs.push(cost);
   }
   self.memory=Some(RegisterBudget{costs,live,views:None});Ok(())

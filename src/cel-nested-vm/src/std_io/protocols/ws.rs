@@ -209,9 +209,6 @@ impl Session {
         limit: usize,
         protocols: &[&str],
     ) -> Result<Self, String> {
-        if uri.len() > 8192 {
-            return Err("WebSocket URI exceeds 8192 bytes".into());
-        }
         let address: SocketAddr = address.parse().map_err(error)?;
         let uri: http::Uri = uri.parse().map_err(error)?;
         let host = uri.host().ok_or("WebSocket URI requires a host")?;

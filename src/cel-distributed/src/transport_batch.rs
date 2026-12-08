@@ -1,7 +1,6 @@
 //! Bounded gather writes with exact frame-boundary failure accounting.
 use super::*;
 pub const MAX_BATCH_MESSAGES: usize = 512;
-pub const MAX_BATCH_BYTES: usize = usize::MAX;
 #[derive(Debug)]
 pub struct BatchFailure{
  pub error:TransportError,
@@ -30,7 +29,7 @@ impl PeerConnection{
    let size=crate::HEADER.checked_add(message.payload.len()).ok_or_else(||before(TransportError::Rejected(RejectReason::Limits)))?;
    if size>self.send_limits.max_frame_bytes as usize{return Err(before(TransportError::Backpressure(Backpressure::FrameBytes{size,limit:self.send_limits.max_frame_bytes as usize})));}
    let wire=FRAME_PREFIX+ENVELOPE+size;total=total.checked_add(wire).ok_or_else(||before(TransportError::Rejected(RejectReason::Limits)))?;
-   if messages.len()>1&&total>MAX_BATCH_BYTES{return Err(before(TransportError::Rejected(RejectReason::Limits)));}
+   let _ = total;
    encoded.push(encode_with(message,self.integrity()).map_err(|error|before(TransportError::Rejected(RejectReason::Codec(error))))?);
    headers.push(support::frame_header(self.info.key,size).map_err(before)?);lengths.push((size,wire));
   }

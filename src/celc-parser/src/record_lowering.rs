@@ -71,7 +71,6 @@ impl Lower<'_>{
             if !schema.type_params.is_empty(){
                 let key=(name.clone(),indices.clone());
                 let target=if let Some(target)=self.adapters.get(&key){target.clone()}else{
-                    if self.generated.len()>=4096{self.error=Some("record update adapter budget exceeded".into());return;}
                     let target=format!("{UPDATE_PREFIX}{}",self.next);self.next+=1;
                     let ty=Type{name:name.clone(),arguments:schema.type_params.iter().map(|p|Type{name:p.clone(),arguments:Vec::new()}).collect()};
                     let base_name=format!("{TUPLE_BINDING_PREFIX}update_base");

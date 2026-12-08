@@ -16,7 +16,7 @@ const TYPE_ID:u128=4444;
 const STATE_VERSION:u32=1;
 fn read(span:ByteSpan)->Result<Vec<u8>,()>{
  if span.len==0{return Ok(Vec::new());}
- if span.ptr.is_null()||span.len>cel_schema::MAX_BYTES{return Err(());}
+ if span.ptr.is_null(){return Err(());}
  Ok(unsafe{std::slice::from_raw_parts(span.ptr,span.len).to_vec()})
 }
 fn effect(callee:&str,args:Vec<Value>)->Vec<u8>{

@@ -10,7 +10,6 @@ use std::sync::{Mutex,MutexGuard};
 const MAGIC:&[u8;8]=b"CELCNT01";
 const DOMAIN:&[u8]=b"CEL-COUNTER-JOURNAL-v1\0";
 const RECORD:usize=8+8+8+32;
-const MAX_LOG:usize=8*1024*1024;
 #[derive(Debug)]
 pub enum Error{Io(std::io::Error),Corrupt,Capacity,Rollback}
 impl From<std::io::Error> for Error{fn from(err:std::io::Error)->Self{Self::Io(err)}}
@@ -39,7 +38,6 @@ impl CounterJournal{
   let mut file=OpenOptions::new().read(true).append(true).create(true).open(path)?;
   let meta=file.metadata()?;
   if !meta.is_file(){return Err(Error::Corrupt);}
-  if meta.len()>MAX_LOG as u64{return Err(Error::Capacity);}
   // Append handles do not guarantee their initial read cursor is at BOF.
   // Always explicitly replay the full journal before deriving the floor.
   file.seek(SeekFrom::Start(0))?;
@@ -71,7 +69,7 @@ impl CounterJournal{
   if state.poisoned{return Err(Error::Corrupt);}
   if counter<state.highest{return Err(Error::Rollback);}
   if counter==state.highest{return Ok(());}
-  if state.size.checked_add(RECORD).is_none_or(|len|len>MAX_LOG){
+  if state.size.checked_add(RECORD).is_none(){
    return Err(Error::Capacity);
   }
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;

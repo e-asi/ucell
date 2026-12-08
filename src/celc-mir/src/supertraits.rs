@@ -178,7 +178,7 @@ impl Registry {
             });
         }
         let key = format!("{owner}:{}:{item}", type_name(ty)?);
-        if active.len() >= 32 || !active.insert(key.clone()) {
+        if !active.insert(key.clone()) {
             return fail("recursive symbolic inherited associated type");
         }
         let vars_for = |i: &ImplDecl| i.type_params.iter().cloned().collect::<HashSet<_>>();

@@ -265,9 +265,6 @@ impl Lower{
                     let adapter=if !reordered{default_arity_name(&spec.name,order.len())}
                     else{format!("{}{NAMED_ORDER_MARKER}{}",spec.name,order.iter().map(usize::to_string).collect::<Vec<_>>().join("_"))};
                     if !self.adapter_names.contains(&adapter){
-                        if self.generated.len()>=4096||self.expanded.saturating_add(spec.params.len()*8)>250_000{
-                            self.error("named/default adapter budget exceeded".into());return;
-                        }
                         self.expanded+=spec.params.len()*8;
                         self.adapter_names.insert(adapter.clone());
                         let params=order.iter().map(|i|spec.params[*i].clone()).collect::<Vec<_>>();

@@ -6,17 +6,18 @@ use cel_app::{GuestError,GuestProgram};
 use cel_runtime::ActorId;
 use cel_code_lifetime::CodeImage;
 use cel_loader::NativeCode;
-use cel_schema::{decode,encode,Schema,Value,MAX_BYTES};
+use cel_schema::{decode,encode,Schema,Value};
+
+const INITIAL_BUFFER_BYTES: usize = 4096;
 
 fn span(v:&[u8])->ByteSpan{ByteSpan{ptr:v.as_ptr(),len:v.len()}}
 fn output(v:&mut Vec<u8>)->MutableByteSpan{
  MutableByteSpan{ptr:v.as_mut_ptr(),capacity:v.len(),written:0}
 }
 fn next_capacity(current:usize,requested:usize)->Result<usize,GuestError>{
- if requested>MAX_BYTES{return Err(GuestError::Rejected);}
- let doubled=current.saturating_mul(2).min(MAX_BYTES);
+ let doubled=current.saturating_mul(2);
  let next=requested.max(doubled);
- if next==0||next>MAX_BYTES{return Err(GuestError::Rejected);}
+ if next==0{return Err(GuestError::Rejected);}
  Ok(next)
 }
 fn execute(
@@ -25,8 +26,8 @@ fn execute(
  let native=image.resource::<NativeCode>().ok_or(GuestError::Version)?;
  let state_bytes=encode(state)?;
  let message_bytes=message.map(encode).transpose()?.unwrap_or_default();
- let mut state_capacity=4096.min(MAX_BYTES);
- let mut reply_capacity=4096.min(MAX_BYTES);
+ let mut state_capacity=INITIAL_BUFFER_BYTES;
+ let mut reply_capacity=INITIAL_BUFFER_BYTES;
  for _ in 0..4{
   let mut state_buf=vec![0u8;state_capacity];
   let mut reply_buf=vec![0u8;reply_capacity];
@@ -94,10 +95,9 @@ mod buffer_retry_tests{
  use super::*;
 
  #[test]
- fn next_capacity_clamps_doubling_to_max_bytes_and_rejects_overflow(){
-  let half_plus = (MAX_BYTES / 2) + 16;
-  assert_eq!(next_capacity(half_plus, half_plus + 32).unwrap(), MAX_BYTES);
+ fn next_capacity_doubles_and_rejects_zero(){
   assert_eq!(next_capacity(4096, 8192).unwrap(), 8192);
-  assert!(next_capacity(4096, MAX_BYTES + 1).is_err());
+  assert_eq!(next_capacity(4096, 5000).unwrap(), 8192);
+  assert!(next_capacity(0, 0).is_err());
  }
 }

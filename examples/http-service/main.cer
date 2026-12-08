@@ -21,29 +21,29 @@ read_chunked(socket:u64,deadline:u64)->Result<Binary,String>{
         if size==0 -> begin
             trailers:u64=0;blank:bool=false;
             while not blank{
-                line=read_line(socket,4096,deadline)?;
+                line=read_line(socket,16384,deadline)?;
                 blank=len(line)==2;wire_bytes+=len(line);
-                if wire_bytes>98304 -> return Err("chunked wire budget exceeded"); end
+                if wire_bytes>1572864 -> return Err("chunked wire budget exceeded"); end
                 binary_extend(batch,line);
                 if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end
-                if not blank -> begin trailers+=1;if trailers>100 -> return Err("too many chunk trailers"); end  end end
+                if not blank -> begin trailers+=1;if trailers>1024 -> return Err("too many chunk trailers"); end  end end
             }
             done=true;
          end; _ -> begin
-            chunks+=1;if chunks>1024 orelse size>65536-decoded -> return Err("chunked body exceeds limits"); end
+            chunks+=1;if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits"); end
             decoded+=size;
             data=std::net::tcp_read_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
             tail=std::net::tcp_read_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
             if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF"); end
             wire_bytes+=len(data)+len(tail);
-            if wire_bytes>98304 -> return Err("chunked wire budget exceeded"); end
+            if wire_bytes>1572864 -> return Err("chunked wire budget exceeded"); end
             binary_extend(batch,data);binary_extend(batch,tail);
             if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end
          end end
     }
     if len(batch)>0 -> vec_push(parts,batch) end
     wire=std::binary::concat_parts(parts)?;
-    return std::http::decode_chunked(wire,65536);
+    return std::http::decode_chunked(wire,1048576);
 }
 response(status:u64,kind:String,body:Binary,close:bool)->Result<Binary,String>{
     policy:String="keep-alive";if close -> policy="close" end
@@ -120,7 +120,7 @@ record_reply(attempt:Result<Ref,String>,deadline:u64)->Result<Binary,String>{
 serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64)->Result<bool,String>{
     deadline=std::time::monotonic_ms()+request_ms;
     head:Binary=<<>>;
-    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10,13,10>>,16384,remaining(deadline)?)? of
+    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10,13,10>>,262144,remaining(deadline)?)? of
         Some(bytes) -> head=bytes; None -> return Ok(false);
     end
     message:Json=std::json::null();
@@ -130,7 +130,7 @@ serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request
     keep=std::config::boolean(clone(message),"keep_alive",false)?;
     length:u64=0;
     case std::json::get(clone(message),"content_length") of Some(field) -> begin case std::json::as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end
-    if length>65536 -> return send_close(socket,413,"request body is too large\n",write_ms); end
+    if length>1048576 -> return send_close(socket,413,"request body is too large\n",write_ms); end
     case std::http::header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms); end end; None -> begin end end
     body:Binary=<<>>;
     encoding=std::config::string(message,"transfer_encoding","");

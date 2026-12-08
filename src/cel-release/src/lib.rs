@@ -222,7 +222,7 @@ fn verified_guest_source(verified:&VerifiedBundle,schema:&Schema,catalog:Option<
  let (source,file)=match (entries.get(cel_arb::GUEST_ACTOR_SOURCE),entries.get(cel_arb::GUEST_ACTOR_SOURCE_NAME)){
   (None,None)=>return Ok(None),
   (Some(source),Some(file)) if source.kind==2&&file.kind==2
-   &&!source.bytes.is_empty()&&source.bytes.len()<=cel_arb::MAX_STACKLESS_SOURCE
+   &&!source.bytes.is_empty()
    &&!file.bytes.is_empty()&&file.bytes.len()<=1024=>(source,file),
   _=>return Err(Error::InvalidSchema),
  };

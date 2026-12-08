@@ -220,7 +220,6 @@ fn begin(f: &Frame) -> Option<Box<Run>> {
         || p.peak(*n)
             > f.options
                 .max_memory_bytes
-                .min(crate::MAX_MANAGED_FRAME_BYTES)
     {
         return None;
     }

@@ -14,7 +14,7 @@ use cel_async_vm::AwaitRequest;
 use cel_code_lifetime::CodeImage;
 use cel_coro::{Budget,Continuation,Event,Step};
 use cel_loader::NativeCode;
-use cel_schema::{decode,Value,MAX_BYTES};
+use cel_schema::{decode,Value};
 
 #[derive(Clone)]
 pub struct NativeOutbox(Arc<Mutex<Option<AwaitRequest>>>);
@@ -41,7 +41,6 @@ fn checked_output(bytes:&[u8],written:usize)->Result<Vec<u8>,String>{
 fn next_capacity(current:usize,written:usize)->Result<usize,String>{
  if written<=current{return Ok(current);}
  let next=written.max(current.saturating_mul(2));
- if next>MAX_BYTES{return Err("native async output exceeds supported size".into());}
  Ok(next)
 }
 fn decode_effect(bytes:&[u8],request_id:u64)->Result<AwaitRequest,String>{
@@ -92,7 +91,6 @@ impl NativeMachine{
     table.state_type_hi==(type_id>>64) as u64
   })}.map_err(|e|format!("native async ABI mismatch: {e:?}"))?;
   if !matches{return Err("native async type/schema identity mismatch".into());}
-  if frame.len()>MAX_BYTES{return Err("native frame exceeds size limit".into());}
   if !frame.is_empty(){decode(&frame).map_err(|e|format!("invalid frame: {e:?}"))?;}
   let outbox=NativeOutbox(Arc::new(Mutex::new(None)));
   Ok((Self{image,actor,frame,outbox:outbox.clone()},outbox))
@@ -110,7 +108,6 @@ impl NativeMachine{
     return Ok(Step::Failed("native frame cancelled".into()));
    }
   };
-  if body.len()>MAX_BYTES{return Err("native reply exceeds size limit".into());}
   if kind==ASYNC_EVENT_REPLY {
    decode(&body).map_err(|e|format!("invalid reply bytes: {e:?}"))?;
   }

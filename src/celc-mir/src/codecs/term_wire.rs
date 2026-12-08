@@ -4,7 +4,6 @@ use crate::sum_layout::{AtomId, FloatValue, Value, WideValue, MAX_ATOM_BYTES};
 use std::collections::{HashMap, HashSet};
 
 const MAGIC: &[u8; 4] = b"UCT\x01";
-const MAX_ALLOWED: usize = 256;
 const DEFAULT_ATOMS: &[&str] = &["nil", "true", "false", "ok", "error", "undefined"];
 
 // Enforce the same arity, ordering, key uniqueness and limits on both paths,
@@ -203,9 +202,6 @@ pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
     let mut input = input
         .strip_prefix(MAGIC)
         .ok_or("unknown Term format or version")?;
-    if allowed.len() > MAX_ALLOWED {
-        return Err("Term atom allow-list exceeds 256 entries".into());
-    }
     // Register built-in atom names only once. Subsequent Term decodes
     // assemble their small allow-list directly from Copy identities.
     static DEFAULT_IDS:std::sync::OnceLock<[AtomId;6]>=std::sync::OnceLock::new();
@@ -337,11 +333,7 @@ mod tests {
         let custom = wire(&[5, 1, 0, 0, 0, b'x']);
         assert!(decode(&custom, &[]).is_err());
         roundtrip(&custom, &[Value::Atom("x".into())]);
-        assert!(decode(
-            &wire(&[0]),
-            &vec![Value::Atom("ok".into()); MAX_ALLOWED + 1]
-        )
-        .is_err());
+        assert!(decode(&wire(&[0]), &vec![Value::Atom("ok".into()); 257]).is_ok());
         for bytes in [
             vec![],
             b"UCT\x02\x00".to_vec(),

@@ -8,7 +8,6 @@ use sha2::{Digest,Sha256};
 use cel_schema::{decode,encode,Value};
 
 const MAGIC:&[u8;8]=b"CELSNAP1";
-const MAX_BYTES:usize=16*1024*1024;
 const HEADER:usize=8+16+4+32+4+32;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Snapshot{
@@ -23,13 +22,13 @@ impl From<cel_schema::Error> for Error{fn from(e:cel_schema::Error)->Self{Self::
 fn hash(input:&[u8])->[u8;32]{Sha256::digest(input).into()}
 pub fn encode_snapshot(s:&Snapshot)->Result<Vec<u8>,Error>{
  let payload=encode(&s.state)?;
- if payload.len()>MAX_BYTES{return Err(Error::TooLarge);}
+ let payload_len=u32::try_from(payload.len()).map_err(|_|Error::TooLarge)?;
  let mut output=Vec::with_capacity(HEADER+payload.len());
  output.extend_from_slice(MAGIC);
  output.extend_from_slice(&s.state_type_id.to_le_bytes());
  output.extend_from_slice(&s.state_schema.to_le_bytes());
  output.extend_from_slice(&s.release_id);
- output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+ output.extend_from_slice(&payload_len.to_le_bytes());
  output.extend_from_slice(&hash(&payload));
  output.extend_from_slice(&payload);
  Ok(output)
@@ -38,13 +37,12 @@ pub fn decode_snapshot(
  input:&[u8],actor_slot:u64,actor_generation:u64
 )->Result<Snapshot,Error>{
  if input.len()<HEADER{return Err(Error::Format);}
- if input.len()>HEADER+MAX_BYTES{return Err(Error::TooLarge);}
  if &input[0..8]!=MAGIC{return Err(Error::Format);}
  let type_id=u128::from_le_bytes(input[8..24].try_into().map_err(|_|Error::Format)?);
  let version=u32::from_le_bytes(input[24..28].try_into().map_err(|_|Error::Format)?);
  let release_id=input[28..60].try_into().map_err(|_|Error::Format)?;
  let size=u32::from_le_bytes(input[60..64].try_into().map_err(|_|Error::Format)?) as usize;
- if size>MAX_BYTES||size.checked_add(HEADER)!=Some(input.len()){return Err(Error::Format);}
+ if size.checked_add(HEADER)!=Some(input.len()){return Err(Error::Format);}
  if hash(&input[HEADER..]).as_slice()!=&input[64..96]{return Err(Error::Checksum);}
  let state=decode(&input[HEADER..])?;
  Ok(Snapshot{actor_slot,actor_generation,state_type_id:type_id,

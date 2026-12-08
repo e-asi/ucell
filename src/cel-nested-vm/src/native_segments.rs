@@ -94,7 +94,7 @@ impl Engine{
   let body=if machine.call_depth()==1{self.entries.get(&(name.to_owned(),segment))}else{self.helpers.get(&machine.function.name)}
    .ok_or_else(||Error::Plan("native function missing; fallback is disabled".into()))?;
   let compiled=body.get(&(machine.cursor.block,machine.cursor.next_op)).ok_or_else(||Error::Plan("native checkpoint missing; fallback is disabled".into()))?;
-  let limit=options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
+  let limit=options.max_memory_bytes;
   let mut extra=0usize;
   for reg in &compiled.plan.inputs{
    let value=machine.registers.get(reg.0).and_then(Option::as_ref).ok_or_else(||Error::Plan("native input register missing".into()))?;

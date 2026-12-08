@@ -73,7 +73,7 @@ impl DeduplicatedInbox{
   inbox:Arc<ActorInbox>,contract:Arc<ActorTypeContract>,
   capacity:usize,retention:Duration
  )->Result<Self,Fault>{
-  if capacity==0||capacity>1_000_000||retention.is_zero(){
+  if capacity==0||retention.is_zero(){
    return Err(Fault::InvalidPlan(
     "request deduplication needs bounded capacity and nonzero retention".into()
    ));

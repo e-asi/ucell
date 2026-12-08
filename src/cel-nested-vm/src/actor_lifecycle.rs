@@ -216,7 +216,6 @@ impl Owner{
   }
   if !state.actors.get(&target).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){return Err(invalid("cannot register a stale ActorRef"));}
   if state.life.names.contains_key(name){return Ok(false);}
-  if state.life.names.len()>=1024{return Err(invalid("Actor name registry capacity reached"));}
   state.life.names.insert(name.into(),(target,actor_type));Ok(true)
  }
  pub(crate) fn whereis(&self,actor_type:u128,name:&str)->Result<Option<u64>,Fault>{
@@ -225,7 +224,6 @@ impl Owner{
  }
  pub(crate) fn monitor(&self,observer:u64,target:u64,actor_type:u128)->Result<u64,Fault>{
   let mut state=lock(&self.state);if !active(&state,observer){return Err(Fault::Cancelled);}
-  if state.life.monitors.len()>=1024||state.life.monitors.values().filter(|monitor|monitor.observer==observer).count()>=64{return Err(invalid("monitor capacity reached"));}
   let event=match state.actors.get(&target){
    Some(actor) if actor.actor_type!=actor_type=>return Err(invalid("monitor target Actor type mismatch")),
    Some(actor)=>actor.exit_reason(),None=>Some(ExitReason::NoProcess),

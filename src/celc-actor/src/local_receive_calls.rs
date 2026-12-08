@@ -45,7 +45,7 @@ fn body(statements:&[Statement],functions:&HashSet<String>)->Vec<Statement>{
  }).collect()
 }
 pub(super) fn prepare(program:&mut Program)->Result<()>{
- for _ in 0..=128{
+ loop{
   let functions:HashSet<String>=program.items.iter().filter_map(|item|match item{Item::Function(function) if function.is_async=>Some(function.name.clone()),_=>None}).collect();
   let mut changed=false;
   for item in &mut program.items{
@@ -54,5 +54,4 @@ pub(super) fn prepare(program:&mut Program)->Result<()>{
   }
   if !changed{return Ok(());}
  }
- fail("receive helper effect propagation exceeds 128 iterations")
 }

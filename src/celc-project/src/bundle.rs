@@ -187,7 +187,7 @@ fn decode_ucm<'a>(raw: &'a [u8], module: &str) -> Result<(&'a str, Option<&'a st
 }
 
 pub(super) fn read_ucm(path: &Path, module: &str, limit: u64) -> Result<(String, Option<String>), String> {
-    let raw = read_bounded_file(path, MAX_UCP_BYTES)?;
+    let raw = fs::read(path).map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
     let (source, info) = decode_ucm(&raw, module)?;
     if source.len() as u64 > limit { return Err(format!("module {module} exceeds source size limit")); }
     Ok((source.into(), info.map(str::to_owned)))
@@ -259,7 +259,7 @@ pub fn check_project_incremental(
     let prev_cache: BTreeMap<String, String> = if force {
         BTreeMap::new()
     } else {
-        read_bounded_file(&cache_path, MAX_UCP_BYTES)
+        fs::read(&cache_path).map_err(|e| format!("cannot read package {}: {e}", cache_path.display()))
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default()
@@ -353,7 +353,7 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let ucm_path = out_dir.join(format!("{name}.ccm"));
         let compile = options.metadata(&cfg.root, path, &source);
-        if !options.force && read_bounded_file(&ucm_path, MAX_UCP_BYTES).ok().is_some_and(|raw| {
+        if !options.force && fs::read(&ucm_path).ok().is_some_and(|raw| {
             let Ok((cached, Some(info))) = decode_ucm(&raw, name) else { return false };
             cached == source && serde_json::from_str::<serde_json::Value>(info)
                 .is_ok_and(|saved| saved.get("compile") == Some(&compile))
@@ -507,13 +507,6 @@ pub fn pack_project_checked(
         final_bytes.extend_from_slice(b"#!/usr/bin/env cel\n");
     }
     final_bytes.extend_from_slice(&payload);
-    if final_bytes.len() as u64 > MAX_UCP_BYTES {
-        return Err(format!(
-            "package size {} bytes exceeds maximum readable package size ({} bytes)",
-            final_bytes.len(),
-            MAX_UCP_BYTES
-        ));
-    }
 
     atomic_write_file(&output, if executable { "cps" } else { "cpl" }, &final_bytes)?;
 
@@ -565,29 +558,9 @@ fn strip_shebang(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-const MAX_UCP_BYTES: u64 = u64::MAX;
-
-fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let file = fs::File::open(path)
-        .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
-    let mut raw = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
-    if raw.len() as u64 > limit {
-        return Err(format!(
-            "package {} exceeds maximum size of {} bytes",
-            path.display(),
-            limit
-        ));
-    }
-    Ok(raw)
-}
-
 /// Load and verify a `.cpl` / `.cps` (or legacy `.ucp`) single-file package from disk (no source files needed).
 pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
-    let raw = read_bounded_file(path, MAX_UCP_BYTES)?;
+    let raw = fs::read(path).map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
     let payload = strip_shebang(&raw);
     if payload.len() < 16 || !is_package_magic(&payload[..4]) {
         return Err(format!("invalid cel package header: {}", path.display()));

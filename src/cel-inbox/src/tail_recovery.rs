@@ -3,7 +3,7 @@
 //! state from local bytes alone. No truncation or re-execution here.
 use super::{
  ActorKey,RequestKey,JournalHead,Error,Phase,ActiveSegment,
- MAX_LOG,MAX_PAYLOAD,MAGIC,FIXED,DIGEST,digest,checkpoint
+ MAGIC,FIXED,DIGEST,digest,checkpoint
 };
 
 const MAX_EXAMPLES:usize=64;
@@ -61,7 +61,6 @@ fn scan<F>(
 where F:FnMut(TailTransition)->Result<(),Error>{
  active.validate()?;
  let expected=active.exact_head.ok_or(Error::UnanchoredCheckpoint)?;
- if bytes.len()>MAX_LOG{return Err(Error::Capacity);}
  let (mut position,mut sequence,mut tip)=if active.is_legacy_genesis(){
   if checkpoint::parse(bytes)?.is_some(){
    return Err(Error::UnanchoredCheckpoint);
@@ -109,7 +108,6 @@ where F:FnMut(TailTransition)->Result<(),Error>{
   let phase=Phase::decode(header[120])?;
   let payload=u32::from_le_bytes(header[121..125].try_into()
    .map_err(|_|Error::Corrupt)?) as usize;
-  if payload>MAX_PAYLOAD{return Err(Error::Corrupt);}
   let payload_end=end_fixed.checked_add(payload).ok_or(Error::Corrupt)?;
   let record_end=payload_end.checked_add(DIGEST).ok_or(Error::Corrupt)?;
   let body=bytes.get(position..payload_end).ok_or(Error::Corrupt)?;

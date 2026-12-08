@@ -65,10 +65,10 @@ impl PublicationCohort{
  pub fn queue(members:Vec<CohortMember>,node:Option<rpc::Handle>,timeout:Duration)->std::result::Result<Self,(Vec<Diagnostic>,Vec<CohortMember>)>{
   let validate=||->Result<(Vec<CatalogUpdate>,BTreeSet<u64>,Vec<ExportUpdate>)>{
    let mut names=BTreeSet::new();let mut roots=std::collections::BTreeMap::new();let mut targets=vec![];
-   if members.is_empty()||members.len()>4096{return Err(error("publish","E_COHORT_LIMIT","cohort requires at least 1 VM group"));}
+   if members.is_empty(){return Err(error("publish","E_COHORT_LIMIT","cohort requires at least 1 VM group"));}
    for member in &members{
     let session=member.group.session();
-    if member.name.is_empty()||member.name.len()>128||!names.insert(member.name.clone())||!member.candidate.matches_plan(&session.plan)||session.stopped{return Err(error("publish","E_COHORT_MEMBER","duplicate, stale or stopped cohort member"));}
+    if member.name.is_empty()||!names.insert(member.name.clone())||!member.candidate.matches_plan(&session.plan)||session.stopped{return Err(error("publish","E_COHORT_MEMBER","duplicate, stale or stopped cohort member"));}
     if session.plan.config.attached_node!=node.is_some()||session.plan.config.runtime.node.is_some(){return Err(error("publish","E_COHORT_NODE","choose detached groups or groups attached to the same external endpoint"));}
     if node.is_some()&&!session.node_attached{return Err(error("publish","E_COHORT_NODE","cohort node context is not attached"));}
     for root in member.group.roots(){roots.insert(root,&member.candidate);}

@@ -10,9 +10,6 @@ pub use async_state_patch::{AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput};
 pub mod async_patch_directory;
 pub use async_patch_directory::AsyncStatePatchDirectory;
 
-pub const MAX_DEPTH: usize = usize::MAX;
-pub const MAX_FIELDS: usize = usize::MAX;
-pub const MAX_BYTES: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -52,7 +49,7 @@ pub enum Error {
 }
 
 fn write(out: &mut Vec<u8>, input: &[u8]) -> Result<(), Error> {
-    if out.len().checked_add(input.len()).is_none_or(|len| len > MAX_BYTES) {
+    if out.len().checked_add(input.len()).is_none() {
         return Err(Error::Limit);
     }
     out.extend_from_slice(input);
@@ -63,7 +60,7 @@ fn checked_len(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::Limit)
 }
 fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-    if depth > MAX_DEPTH { return Err(Error::Limit); }
+    let _ = depth;
     match v {
         Value::Null => write(out, &[0]),
         Value::Bool(v) => write(out, &[1, u8::from(*v)]),
@@ -80,14 +77,12 @@ fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> 
             write(out, v)
         }
         Value::Array(v) => {
-            if v.len() > MAX_FIELDS { return Err(Error::Limit); }
             write(out, &[6])?;
             number(out, checked_len(v.len())?)?;
             for item in v { encode_into(item, out, depth + 1)?; }
             Ok(())
         }
         Value::Record(v) => {
-            if v.len() > MAX_FIELDS { return Err(Error::Limit); }
             write(out, &[7])?;
             number(out, checked_len(v.len())?)?;
             for (id, item) in v {
@@ -105,11 +100,11 @@ fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> 
 pub fn encoded_size(value:&Value)->Result<usize,Error>{
     fn add(a:usize,b:usize)->Result<usize,Error>{
         let result=a.checked_add(b).ok_or(Error::Limit)?;
-        if result>MAX_BYTES {return Err(Error::Limit);}
+        let _ = result;
         Ok(result)
     }
     fn walk(value:&Value,depth:usize)->Result<usize,Error>{
-        if depth>MAX_DEPTH {return Err(Error::Limit);}
+        let _ = depth;
         match value {
             Value::Null=>Ok(1),
             Value::Bool(_)=>Ok(2),
@@ -123,7 +118,6 @@ pub fn encoded_size(value:&Value)->Result<usize,Error>{
                 add(5,value.len())
             }
             Value::Array(values)=>{
-                if values.len()>MAX_FIELDS{return Err(Error::Limit);}
                 let mut size=5;
                 for value in values{
                     size=add(size,walk(value,depth+1)?)?;
@@ -131,7 +125,6 @@ pub fn encoded_size(value:&Value)->Result<usize,Error>{
                 Ok(size)
             }
             Value::Record(values)=>{
-                if values.len()>MAX_FIELDS{return Err(Error::Limit);}
                 let mut size=5;
                 for value in values.values(){
                     size=add(add(size,4)?,walk(value,depth+1)?)?;
@@ -170,7 +163,7 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
-        if depth > MAX_DEPTH { return Err(Error::Limit); }
+        let _ = depth;
         let tag = self.take(1)?[0];
         match tag {
             0 => Ok(Value::Null),
@@ -192,14 +185,12 @@ impl<'a> Reader<'a> {
             }
             6 => {
                 let len = self.u32()? as usize;
-                if len > MAX_FIELDS { return Err(Error::Limit); }
                 let mut result = Vec::with_capacity(len);
                 for _ in 0..len { result.push(self.value(depth + 1)?); }
                 Ok(Value::Array(result))
             }
             7 => {
                 let len = self.u32()? as usize;
-                if len > MAX_FIELDS { return Err(Error::Limit); }
                 let mut result = BTreeMap::new();
                 let mut previous = None;
                 for _ in 0..len {
@@ -217,7 +208,6 @@ impl<'a> Reader<'a> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Value, Error> {
-    if bytes.len() > MAX_BYTES { return Err(Error::Limit); }
     let mut reader = Reader { input: bytes, offset: 0, canonical: true };
     let value = reader.value(0)?;
     if reader.offset != bytes.len() { return Err(Error::TrailingData); }
@@ -244,7 +234,6 @@ impl Schema {
     /// state/argument value. Required (non-defaulted) fields remain legal.
     pub fn validate_definition(&self) -> Result<(), Error> {
         if self.version == 0 || self.type_id == 0 { return Err(Error::Invalid); }
-        if self.fields.len() > MAX_FIELDS { return Err(Error::Limit); }
         if self.fields.len() <= 16 {
             // Small message/state schemas are common. Preserve declaration
             // order and error precedence without allocating an index twice.

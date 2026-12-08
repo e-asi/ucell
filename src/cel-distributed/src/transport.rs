@@ -31,7 +31,7 @@ mod support;
 mod batch;
 #[path="transport_reactor.rs"]
 pub(crate) mod reactor;
-pub use batch::{BatchFailure,MAX_BATCH_MESSAGES,MAX_BATCH_BYTES};
+pub use batch::{BatchFailure,MAX_BATCH_MESSAGES};
 
 /// Frame envelope version, independent of the hello handshake version.
 const VERSION:u16=1;

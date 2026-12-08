@@ -13,7 +13,6 @@ use celc_mir::sum_layout::Value;
 type Scope = Weak<AtomicBool>;
 const CLOSED: &str = "mutex closed or unknown";
 const REENTRANT: &str = "mutex already held by this Handler turn";
-pub(super) const MAX_TIMEOUT_MS: u64 = u64::MAX;
 
 fn alive(scope: &Scope) -> bool {
     scope

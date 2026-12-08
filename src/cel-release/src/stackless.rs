@@ -371,7 +371,7 @@ pub unsafe fn prepare_signed_stackless(
     let source_plan=if verified.bundle().entries.contains_key(cel_arb::STACKLESS_SOURCE){
         let source=signed_text(&verified,cel_arb::STACKLESS_SOURCE)?;
         let file=signed_text(&verified,cel_arb::STACKLESS_SOURCE_NAME)?;
-        if source.is_empty()||source.len()>cel_arb::MAX_STACKLESS_SOURCE||file.is_empty()||file.len()>1024{
+        if source.is_empty()||file.is_empty(){
             return invalid("invalid signed stackless source size");
         }
         let signed_plan=ActorPlan::compile_source(source,file,actor_name,plan.contract().version)

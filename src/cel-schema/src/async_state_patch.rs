@@ -4,7 +4,6 @@
 //! An arbitrary client must never supply a patch plan.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::{Value,Kind,Schema,Error,encode,decode};
-const MAX_OPS:usize=usize::MAX;
 const VERSION_V1:u64=1;
 const VERSION_V2:u64=2;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -52,8 +51,7 @@ impl AsyncStatePatchPlan{
   schema.validate_definition()?;
   if self.actor_type_id==0||self.actor_type_id!=schema.type_id||
      self.schema_version==0||self.schema_version!=schema.version||
-     self.message_id==0||self.changes.is_empty()||
-     self.changes.len()>MAX_OPS{
+     self.message_id==0||self.changes.is_empty(){
    return Err(Error::WrongIdentity);
   }
   if !matches!(self.result_kind,Kind::I64|Kind::U64|Kind::Bool){
@@ -188,7 +186,7 @@ impl AsyncStatePatchPlan{
    1=>Kind::I64,2=>Kind::U64,3=>Kind::Bool,_=>return Err(Error::Invalid),
   };
   let Some(Value::Array(rows))=fields.get(&6) else{return Err(Error::Invalid);};
-  if rows.is_empty()||rows.len()>MAX_OPS{return Err(Error::Limit);}
+  if rows.is_empty(){return Err(Error::Limit);}
   let mut changes=Vec::with_capacity(rows.len());
   for row in rows{
    let Value::Record(v)=row else{return Err(Error::Invalid);};

@@ -6,7 +6,8 @@ pub struct CreditConfig{pub frames:u64,pub bytes:u64}
 impl Default for CreditConfig{fn default()->Self{Self{frames:64,bytes:4*1024*1024}}}
 impl CreditConfig{
  pub fn validate(&self)->Result<(),String>{
-  if !(1..=64).contains(&self.frames)||!(1024*1024..=8*1024*1024).contains(&self.bytes){Err("credit window requires 1..=64 frames and 1048576..=8388608 bytes".into())}else{Ok(())}
+  const MIN_CREDIT_BYTES: u64 = 1024 * 1024;
+  if self.frames==0||self.bytes<MIN_CREDIT_BYTES{Err(format!("credit window requires >=1 frames and at least {MIN_CREDIT_BYTES} bytes"))}else{Ok(())}
  }
 }
 #[derive(Clone,Debug)]
@@ -14,7 +15,8 @@ pub struct BatchConfig{pub messages:usize,pub bytes:usize}
 impl Default for BatchConfig{fn default()->Self{Self{messages:8,bytes:1024*1024}}}
 impl BatchConfig{
  pub fn validate(&self)->Result<(),String>{
-  if !(1..=crate::transport::MAX_BATCH_MESSAGES).contains(&self.messages)||!(1024*1024..=crate::transport::MAX_BATCH_BYTES).contains(&self.bytes){Err("send batch requires 1..=32 messages and 1048576..=8388608 bytes".into())}else{Ok(())}
+  const MIN_BATCH_BYTES: usize = 1024 * 1024;
+  if !(1..=crate::transport::MAX_BATCH_MESSAGES).contains(&self.messages)||self.bytes<MIN_BATCH_BYTES{Err(format!("send batch requires 1..={} messages and at least {MIN_BATCH_BYTES} bytes",crate::transport::MAX_BATCH_MESSAGES))}else{Ok(())}
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

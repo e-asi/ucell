@@ -12,17 +12,25 @@ send_response(socket: u64, status: u64, headers: Json, body: Binary, timeout_ms:
     bytes = std_http:build_response(status, headers, body)?,
     std_tcp:write_timeout(socket, bytes, timeout_ms).
 
-/// 读取并解析请求头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+/// 读取并解析请求头（默认 256 KiB 上限；更大头部请用 recv_request_head_limited）。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
 recv_request_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String> ->
-    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), 16384, timeout_ms)?,
+    recv_request_head_limited(socket, 262144, timeout_ms).
+
+/// 读取并解析请求头，按调用方指定的 max_bytes 限制头部读取字节数。正常 EOF 返回 Ok(None)。
+recv_request_head_limited(socket: u64, max_bytes: u64, timeout_ms: u64): Result<Option<Json>, String> ->
+    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), max_bytes, timeout_ms)?,
     case head of
         Some(bytes) -> Ok(Some(std_http:parse_head(bytes)?));
         None -> Ok(None)
     end.
 
-/// 读取并解析响应头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+/// 读取并解析响应头（默认 256 KiB 上限；更大头部请用 recv_response_head_limited）。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
 recv_response_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String> ->
-    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), 16384, timeout_ms)?,
+    recv_response_head_limited(socket, 262144, timeout_ms).
+
+/// 读取并解析响应头，按调用方指定的 max_bytes 限制头部读取字节数。正常 EOF 返回 Ok(None)。
+recv_response_head_limited(socket: u64, max_bytes: u64, timeout_ms: u64): Result<Option<Json>, String> ->
+    head = std_tcp:recv_until_timeout(socket, std::text::encode_utf8("\r\n\r\n"), max_bytes, timeout_ms)?,
     case head of
         Some(bytes) -> Ok(Some(std_http:parse_response_head(bytes)?));
         None -> Ok(None)

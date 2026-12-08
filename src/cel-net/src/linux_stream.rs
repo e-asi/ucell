@@ -319,8 +319,7 @@ pub struct EpollIoDriver{
 }
 impl EpollIoDriver{
     pub fn new(max_read_bytes:usize,read_chunk:usize)->io::Result<Self>{
-        if max_read_bytes==0||read_chunk==0||read_chunk>max_read_bytes||
-           max_read_bytes>1024*1024{
+        if max_read_bytes==0||read_chunk==0||read_chunk>max_read_bytes{
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                                       "invalid epoll read budget"));
         }

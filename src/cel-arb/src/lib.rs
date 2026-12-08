@@ -6,16 +6,11 @@ use ed25519_dalek::{Signature,Signer,SigningKey,Verifier,VerifyingKey};
 use sha2::{Digest,Sha256};
 
 const MAGIC: &[u8;8]=b"ARBBNDL1";
-const MAX_MANIFEST:usize=usize::MAX;
-const MAX_ENTRIES:usize=usize::MAX;
-const MAX_ENTRY:usize=usize::MAX;
-const MAX_BUNDLE:usize=usize::MAX;
 const HEADER:usize=8+2+4+4+4+8+2+2+32+64;
 const DOMAIN_CONTENT:&[u8]=b"ARB-v1-CONTENT\0";
 const DOMAIN_RELEASE:&[u8]=b"ARB-v1-RELEASE\0";
 pub const STACKLESS_SOURCE:&str="metadata/stackless-source.cer";
 pub const STACKLESS_SOURCE_NAME:&str="metadata/stackless-source-name.txt";
-pub const MAX_STACKLESS_SOURCE:usize=usize::MAX;
 pub const GUEST_ACTOR_SOURCE:&str="metadata/guest-actor-source.cer";
 pub const GUEST_ACTOR_SOURCE_NAME:&str="metadata/guest-actor-source-name.txt";
 
@@ -47,17 +42,16 @@ fn path_ok(path:&str)->bool{
  p.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)))
 }
 fn validate(b:&Bundle)->Result<(),Error>{
- if b.manifest.len()>MAX_MANIFEST||b.entries.len()>MAX_ENTRIES||
- b.target.is_empty()||b.target.len()>128||!b.target.is_ascii(){return Err(Error::Limit);}
+ if b.target.is_empty()||!b.target.is_ascii(){return Err(Error::Limit);}
  let mut len=b.manifest.len();
  let mut unique=HashSet::new();
  for (name,entry) in &b.entries{
   if !path_ok(name){return Err(Error::Path);}
   if !unique.insert(name.to_ascii_lowercase()){return Err(Error::Duplicate);}
-  if !(1..=3).contains(&entry.kind)||entry.bytes.len()>MAX_ENTRY{return Err(Error::Limit);}
+  if !(1..=3).contains(&entry.kind){return Err(Error::Limit);}
   len=len.checked_add(entry.bytes.len()).ok_or(Error::Limit)?;
-  if len>MAX_BUNDLE{return Err(Error::Limit);}
  }
+ let _ = len;
  Ok(())
 }
 fn u16vec(out:&mut Vec<u8>,n:usize)->Result<(),Error>{
@@ -93,7 +87,7 @@ fn signing_bytes(root:&[u8;32],target:&str,abi:u32,key_id:&str,counter:u64)->Vec
 }
 pub fn sign(b:&Bundle,key:&SigningKey,key_id:&str,counter:u64)->Result<Vec<u8>,Error>{
  validate(b)?;
- if key_id.is_empty()||key_id.len()>128||!key_id.is_ascii(){return Err(Error::Limit);}
+ if key_id.is_empty()||!key_id.is_ascii(){return Err(Error::Limit);}
  let idx=descriptors(b)?;
  let content_root=root(&b.manifest,&idx);
  let signature=key.sign(&signing_bytes(&content_root,&b.target,b.abi_major,key_id,counter));
@@ -138,8 +132,7 @@ pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:
  let counter=r.u64()?;let target_len=r.u16()?;let key_len=r.u16()?;
  let signed_root:[u8;32]=r.take(32)?.try_into().map_err(|_|Error::Truncated)?;
  let signature=Signature::from_bytes(r.take(64)?.try_into().map_err(|_|Error::Truncated)?);
- if count>MAX_ENTRIES||manifest_len>MAX_MANIFEST||target_len==0||target_len>128||
- key_len==0||key_len>128{return Err(Error::Limit);}
+ if target_len==0||key_len==0{return Err(Error::Limit);}
  if counter<minimum_counter{return Err(Error::Rollback);}
  let target=r.string(target_len)?;
  let key_id=r.string(key_len)?;
@@ -151,7 +144,6 @@ pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:
  let mut cumulative=manifest_len;
  for _ in 0..count{
   let size=r.u16()?;
-  if size>240{return Err(Error::Path);}
   let name=r.string(size)?;
   if !path_ok(&name){return Err(Error::Path);}
   if previous.as_deref().is_some_and(|s|s>=name.as_str()){return Err(Error::Invalid);}
@@ -159,9 +151,7 @@ pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:
   if !paths.insert(name.to_ascii_lowercase()){return Err(Error::Duplicate);}
   let kind=r.take(1)?[0];if !(1..=3).contains(&kind){return Err(Error::Unsupported);}
   let len=r.u32()?;
-  if len>MAX_ENTRY{return Err(Error::Limit);}
   cumulative=cumulative.checked_add(len).ok_or(Error::Limit)?;
-  if cumulative>MAX_BUNDLE{return Err(Error::Limit);}
   let logical:[u8;32]=r.take(32)?.try_into().map_err(|_|Error::Truncated)?;
   let stored:[u8;32]=r.take(32)?.try_into().map_err(|_|Error::Truncated)?;
   if logical!=stored{return Err(Error::Unsupported);}

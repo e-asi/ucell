@@ -96,7 +96,6 @@ pub fn emit(functions:&[Function])->Result<Module>{
    while at<block.operations.len(){
     if host_call(&block.operations[at]){at+=1;continue;}
     if op_touches_owned(&block.operations[at],&owned){owned_host_ops.push((function_index,block_index,at));at+=1;continue;}
-    if bodies.len()>=16384{return fail("native checkpoint count exceeds 16384");}
     let count=block.operations[at..].iter().take(MAX_OPERATIONS).take_while(|op|!host_call(op)&&!op_touches_owned(op,&owned)).count();
     let mut operations=block.operations[at..at+count].to_vec();let mut defined=HashSet::new();let mut inputs=BTreeSet::new();let mut outputs=Vec::new();
     for op in &operations{
@@ -125,7 +124,6 @@ pub fn emit(functions:&[Function])->Result<Module>{
   lines.extend([format!("  %ok = extractvalue {result} %result, 0"),"  br i1 %ok, label %success, label %failure".into(),"success:".into()]);
   for(i,shape)in body.captures.iter().enumerate(){let t=ty(shape)?;lines.extend([format!("  %outslot{i} = getelementptr ptr, ptr %outputs, i64 {i}"),format!("  %out{i} = load ptr, ptr %outslot{i}, align 8"),format!("  %reply{i} = extractvalue {result} %result, {}",i+1),format!("  store {t} %reply{i}, ptr %out{i}, align 1")]);}
   lines.extend(["  ret i32 0".into(),"failure:".into(),"  ret i32 1".into(),"}".into()]);ir.push_str(&lines.join("\n"));ir.push('\n');
-  if ir.len()>64*1024*1024{return fail("native checkpoint IR exceeds 64 MiB");}
  }
  Ok(Module{ir,checkpoints,owned_host_ops})
 }

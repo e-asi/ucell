@@ -160,7 +160,7 @@ struct Window<'a> {
 }
 impl Window<'_> {
     fn fits_live(&self, live: usize) -> bool {
-        self.base_bytes - self.live_bytes + 5 * live <= self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES)
+        self.base_bytes - self.live_bytes + 5 * live <= self.options.max_memory_bytes
     }
 
     // Commit the instruction's preflight peak against its original live set.
@@ -173,7 +173,7 @@ impl Window<'_> {
             self.live_bytes = live;
             self.past_peak = self.past_peak.max(self.base_bytes);
             if self.leaf_room != 0 {
-                self.leaf_room = (self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) - self.base_bytes) as u64;
+                self.leaf_room = (self.options.max_memory_bytes - self.base_bytes) as u64;
             }
         }
     }
@@ -2318,7 +2318,7 @@ impl Kernel {
             .checked_add(ancestor)
             .and_then(|base| base.checked_add(live.checked_mul(4)?))
             .ok_or(Error::MemoryExceeded)?;
-        if memory > options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) {
+        if memory > options.max_memory_bytes {
             return Ok(false);
         }
         let external =

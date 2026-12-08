@@ -21,8 +21,6 @@ use cel_schema::{decode,Value};
 
 const MAGIC:&[u8;8]=b"CELINBX1";
 const DOMAIN:&[u8]=b"CEL-ACTOR-INBOX-v1\0";
-const MAX_LOG:usize=usize::MAX;
-const MAX_PAYLOAD:usize=usize::MAX;
 const FIXED:usize=8+8+16+8+16+32+32+1+4;
 const DIGEST:usize=32;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -90,7 +88,6 @@ fn digest(prev:&[u8;32],data:&[u8])->[u8;32]{
  sha.update(DOMAIN);sha.update(prev);sha.update(data);sha.finalize().into()
 }
 fn valid_payload(input:&[u8],require_record:bool)->bool{
- if input.len()>MAX_PAYLOAD{return false;}
  let Ok(value)=decode(input) else{return false;};
  !require_record||matches!(value,Value::Record(_))
 }
@@ -422,7 +419,6 @@ impl DurableInbox{
    if e.kind()==io::ErrorKind::WouldBlock{Error::Locked}
    else{Error::Io(e)}
   })?;
-  if file.metadata()?.len()>MAX_LOG as u64{return Err(Error::Capacity);}
   file.seek(SeekFrom::Start(0))?;
   let mut bytes=Vec::new();
   file.read_to_end(&mut bytes)?;
@@ -469,7 +465,7 @@ impl DurableInbox{
    let size=u32::from_le_bytes(head[121..125].try_into().map_err(|_|Error::Corrupt)?) as usize;
    let payload_end=head_end.checked_add(size).ok_or(Error::Corrupt)?;
    let end=payload_end.checked_add(DIGEST).ok_or(Error::Corrupt)?;
-   if size>MAX_PAYLOAD||end>bytes.len()||key.request_id==0||
+   if end>bytes.len()||key.request_id==0||
     key.actor.durable_id==0||key.actor.incarnation==0{
     return Err(Error::Corrupt);
    }
@@ -590,8 +586,7 @@ impl DurableInbox{
  )->Result<(),Error>{
   if state.poisoned{return Err(Error::Poisoned);}
   if state.sealed{return Err(Error::Sealed);}
-  if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0||
-   payload.len()>MAX_PAYLOAD{return Err(Error::Invalid);}
+  if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0{return Err(Error::Invalid);}
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
   let old=JournalHead{
    sequence:state.sequence,tip:state.last_digest
@@ -611,7 +606,6 @@ impl DurableInbox{
   let hash=digest(&state.last_digest,&bytes);
   bytes.extend_from_slice(&hash);
   let next=state.size.checked_add(bytes.len()).ok_or(Error::Capacity)?;
-  if next>MAX_LOG{return Err(Error::Capacity);}
   // Commit-to-inbox protocol: write + sync_all BEFORE publishing in-memory
   // state or invoking external effects. Partial writes poison the instance.
   if let Err(e)=state.file.write_all(&bytes).and_then(|_|state.file.sync_all()){
@@ -939,7 +933,7 @@ impl DurableInbox{
  pub fn rotate_if_needed_managed<A:SegmentAuthority>(
   &self,threshold:usize,destination:&Path,authority:&A
  )->Result<RotationDecision,Error>{
-  if threshold==0||threshold>MAX_LOG{return Err(Error::Invalid);}
+  if threshold==0{return Err(Error::Invalid);}
   let owner=self.owner_fence.as_ref().ok_or(Error::Fenced)?.owner;
   if self.segment_authority.is_none(){return Err(Error::Fenced);}
   {

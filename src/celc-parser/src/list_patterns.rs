@@ -43,7 +43,6 @@ pub const LINKED_SCAN: &str = "__cel_mod_3_std_4_list__scan_pattern_prefix";
 pub const LINKED_IS_CONS: &str = "__cel_mod_3_std_4_list__pattern_is_cons";
 pub const LINKED_HEAD: &str = "__cel_mod_3_std_4_list__pattern_head";
 pub const LINKED_TAIL: &str = "__cel_mod_3_std_4_list__pattern_tail";
-const MAX_PATTERN_DEPTH: usize = usize::MAX;
 
 #[derive(Default)]
 struct LengthCoverage {
@@ -805,7 +804,7 @@ impl Parser<'_> {
     }
 
     fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
-        if depth >= MAX_PATTERN_DEPTH { return self.fail(format!("pattern exceeds {MAX_PATTERN_DEPTH} nesting levels")); }
+        let _ = depth;
         if self.at("[") {
             return self.parse_list_pattern(depth + 1).map(ListElement::Nested);
         }
@@ -884,9 +883,7 @@ impl Parser<'_> {
     }
 
     fn parse_list_pattern(&mut self, depth: usize) -> Result<ListPattern, Diagnostic> {
-        if depth > MAX_PATTERN_DEPTH {
-            return self.fail(format!("list pattern exceeds {MAX_PATTERN_DEPTH} nesting levels"));
-        }
+        let _ = depth;
         let id = self.binding_id();
         self.expect("[")?;
         if self.eat("]") {

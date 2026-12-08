@@ -299,12 +299,6 @@ wide_token(fields: WideToken): WireToken -> Err(Err(fields)).
 
 token(tag: u64, n: u64): WireToken -> base_token({tag, n, 0, 0.0, 'nil', "", <<>>}).
 
-// One slot is already reserved for this container. Every Map entry needs
-// both a key and a value, even if the value is an empty container.
-children_fit(depth: u64, written: u64, entries: u64, nodes_per_entry: u64): bool ->
-    limit: u64 = 4095,
-    entries == 0 orelse (depth < 32 andalso entries <= (limit - written) / nodes_per_entry).
-
 enum WireNode { Scalar(WireToken), Container(Term) }
 
 split_term(value: Term): WireNode ->
@@ -333,25 +327,22 @@ split_term(value: Term): WireNode ->
     end.
 
 // A growing prefix stays in the caller. Only a container starts another subtree.
-flatten_container(term: Term, depth: u64, written: u64): Result<Vec<WireToken>, String> ->
+flatten_container(term: Term): Result<Vec<WireToken>, String> ->
     case term of
-        Term::List(items) -> flatten_sequence(8, items, depth, written);
-        Term::Tuple(items) -> flatten_sequence(9, items, depth, written);
+        Term::List(items) -> flatten_sequence(8, items);
+        Term::Tuple(items) -> flatten_sequence(9, items);
         Term::Map(entries) -> {
-            if not children_fit(depth, written, len(entries), 2) -> return Err("Term container exceeds depth or node limit"); end;
             tokens: Vec<WireToken> = vec:new();
             vec:push(tokens, token(10, len(entries)));
             pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries];
             for pair in pairs {
-                used = written + len(tokens) + 1;
-                if used >= 4096 -> return Err("Term exceeds 4096 nodes"); end;
                 {key, boxed} = pair;
                 vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>}));
                 item: Term = heap_unbox(boxed)?;
                 case split_term(item) of
                     WireNode::Scalar(t) -> vec:push(tokens, t);
                     WireNode::Container(container) -> {
-                        sub = flatten_container(container, depth + 1, used)?;
+                        sub = flatten_container(container)?;
                         vec_extend(tokens, sub);
                     }
                 end;
@@ -361,28 +352,25 @@ flatten_container(term: Term, depth: u64, written: u64): Result<Vec<WireToken>, 
         _ -> Err("expected Term container")
     end.
 
-flatten_sequence(kind: u64, items: Vec<Heap<Term>>, depth: u64, written: u64): Result<Vec<WireToken>, String> ->
-    if not children_fit(depth, written, len(items), 1) -> return Err("Term container exceeds depth or node limit"); end,
+flatten_sequence(kind: u64, items: Vec<Heap<Term>>): Result<Vec<WireToken>, String> ->
     tokens: Vec<WireToken> = vec:new(),
     vec:push(tokens, token(kind, len(items))),
     for child in items {
-        used = written + len(tokens);
-        if used >= 4096 -> return Err("Term exceeds 4096 nodes"); end;
         item: Term = heap_unbox(child)?;
         case split_term(item) of
             WireNode::Scalar(t) -> vec:push(tokens, t);
             WireNode::Container(container) -> {
-                sub = flatten_container(container, depth + 1, used)?;
+                sub = flatten_container(container)?;
                 vec_extend(tokens, sub);
             }
         end;
     },
     Ok(tokens).
 
-/// 将纯数据 Term 编码成 UCT v1，最多 512 KiB、4096 个节点和 32 层子节点。
+/// 将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。
 term_to_binary(value: Term): Result<Binary, String> ->
     case split_term(value) of
-        WireNode::Container(container) -> std::term::encode_tokens(flatten_container(container, 0, 0)?);
+        WireNode::Container(container) -> std::term::encode_tokens(flatten_container(container)?);
         WireNode::Scalar(t) -> {
             tokens: Vec<WireToken> = vec:new();
             vec:push(tokens, t);

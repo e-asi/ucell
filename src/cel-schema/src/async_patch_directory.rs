@@ -4,14 +4,13 @@
 use std::collections::BTreeMap;
 use crate::{Value,Schema,Error,encode,decode,AsyncStatePatchPlan};
 const VERSION:u64=1;
-const MAX_PATCH_HANDLERS:usize=usize::MAX;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AsyncStatePatchDirectory{
  pub patches:Vec<AsyncStatePatchPlan>
 }
 impl AsyncStatePatchDirectory{
  pub fn validate(&self,schema:&Schema)->Result<(),Error>{
-  if self.patches.is_empty()||self.patches.len()>MAX_PATCH_HANDLERS{
+  if self.patches.is_empty(){
    return Err(Error::Limit);
   }
   let mut previous=0u32;
@@ -46,7 +45,7 @@ impl AsyncStatePatchDirectory{
    return Err(Error::Invalid);
   }
   let Some(Value::Array(items))=fields.get(&2) else{return Err(Error::Invalid);};
-  if items.is_empty()||items.len()>MAX_PATCH_HANDLERS{return Err(Error::Limit);}
+  if items.is_empty(){return Err(Error::Limit);}
   let mut patches=Vec::with_capacity(items.len());
   for item in items{
    let Value::Bytes(bytes)=item else{return Err(Error::Invalid);};

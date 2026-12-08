@@ -5,7 +5,7 @@ use std::sync::{Arc,OnceLock};
 use cel_code_lifetime::CodeImage;
 use celc_mir::nested::{self,Function,Op,Reg,Signature};
 use celc_mir::sum_layout::Value;
-use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MANAGED_FRAME_BYTES};
+use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers};
 
 pub(crate) type DiagnosticLocation = (String, usize, usize, Option<String>, Option<nested::SourceLoc>);
 pub enum DynamicReturnAdapter {
@@ -323,7 +323,7 @@ impl Machine{
    memory.views=None;
    for (r,value) in prepared.function.parameters.iter().copied().zip(parameters){
     let cost=crate::eval::typed_logical_bytes(&value,&prepared.function.kinds[r.0])?;
-    live=live.checked_add(cost).filter(|total|*total<=crate::MAX_MANAGED_FRAME_BYTES)
+    live=live.checked_add(cost)
      .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value);
@@ -414,7 +414,7 @@ impl Machine{
   }
   if celc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
   if let Some((module,function))=crate::nif::parse_nif_callee(name){
-   let available=MAX_MANAGED_FRAME_BYTES.saturating_sub(self.managed_memory_bytes()?);
+   let available=usize::MAX.saturating_sub(self.managed_memory_bytes()?);
    return self.call_nif(module,function,args,destination,available);
   }
   Err(invalid("helper is not registered at this call site"))
@@ -433,7 +433,7 @@ impl Machine{
   for (i,reg) in args.iter().enumerate(){
    if i>=64||(move_mask&(1u64<<i))==0{
     bytes=bytes.checked_add(self.register_bytes(*reg)?)
-     .filter(|total|*total<=MAX_MANAGED_FRAME_BYTES).ok_or_else(||invalid("call stack exceeds 64 MiB logical values"))?;
+     .ok_or_else(||invalid("call stack logical value size overflow"))?;
    }else{
     let _=self.register_bytes(*reg)?;
    }

@@ -13,7 +13,7 @@ use cel_code_lifetime::CodeImage;
 use celc_mir::nested::{self,Function,Op,Signature};
 use celc_mir::sum_layout::Value;
 use celc_llvm::nested_resume_llvm::{
- self,FRAME_MAGIC,FRAME_HEADER_SIZE,MAX_STACKLESS_FRAME_BYTES,
+ self,FRAME_MAGIC,FRAME_HEADER_SIZE,
 };
 use crate::{Cursor,Fault,Machine};
 use crate::native::{NativeFrame,NativeEntrypoint,NativeTask};
@@ -346,7 +346,6 @@ impl NativeFrame{
    .map_err(|e|invalid(e.0))?;
   let layout=emitted.layout;
   if body.len()!=layout.size||
-     body.len()>MAX_STACKLESS_FRAME_BYTES||
      body.len()<FRAME_HEADER_SIZE{
    return Err(invalid("native continuation frame length/layout mismatch"));
   }
@@ -502,7 +501,7 @@ mod tests{
   assert_eq!(restored.pc().unwrap(),frame.pc().unwrap());
   assert_eq!(restored.layout(),frame.layout());
   assert_eq!(restored.code_version(),4);
-  assert!(restored.frame_size()<=MAX_STACKLESS_FRAME_BYTES);
+  assert!(restored.frame_size()>0);
   let mut corrupt=packet.clone();
   corrupt[ENVELOPE_HEADER+24]^=1;
   assert!(NativeFrame::restore(code(),&function,&sigs,&corrupt).is_err());

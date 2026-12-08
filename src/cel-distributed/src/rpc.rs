@@ -39,7 +39,7 @@ pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"remote RPC: {self:?}")}}
 impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
-fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=128&&!name.chars().any(char::is_control)}
+fn valid_name(name:&str)->bool{!name.is_empty()&&!name.chars().any(char::is_control)}
 struct Bytes{used:Arc<AtomicUsize>,size:usize}
 impl Bytes{
  fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}
@@ -347,7 +347,7 @@ impl Endpoint{
  }
  fn start_endpoint(local:NodeIdentity,leases:Vec<PeerLease>,exports:Vec<ExportSpec>,liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,sharded:bool)->Result<(EndpointCore,Vec<ReceiveShard>),Error>{
   liveness.validate().and_then(|_|credit.validate()).and_then(|_|batch.validate()).map_err(|_|Error::Limit)?;
-  local.validate().map_err(|_|Error::Protocol)?;if leases.len()>16{return Err(Error::Limit);}
+  local.validate().map_err(|_|Error::Protocol)?;
   // Stable peer shards preserve per-connection order; share the original
   // endpoint-wide buffer budgets instead of multiplying memory by shard count.
   let owners=leases.len().div_ceil(2).clamp(1,4).min(thread::available_parallelism().map_or(1,usize::from));
@@ -496,9 +496,9 @@ impl Handle{
  pub fn binding_live(&self,binding:&Binding)->bool{self.shared.peers.get(&binding.peer).is_some_and(|peer|{let state=lock(&peer.state);state.health.down.is_none()&&state.lease.is_open()&&state.lease.connection_id()==binding.connection_id&&binding.address.owner==state.lease.info().peer.id&&binding.address.owner_epoch==state.lease.info().peer.incarnation})}
  pub fn publish(&self,name:&str,actor:u128,version:u32,directory:[u8;32],handlers:BTreeSet<u32>)->Result<RemoteActor,Error>{
   static NEXT:AtomicU64=AtomicU64::new(1);
-  if !valid_name(name)||actor==0||actor==wire::CONTROL_TYPE||version==0||handlers.is_empty()||handlers.len()>128||handlers.contains(&0){return Err(Error::Protocol);}
+  if !valid_name(name)||actor==0||actor==wire::CONTROL_TYPE||version==0||handlers.is_empty()||handlers.contains(&0){return Err(Error::Protocol);}
   let mut exports=lock(&self.shared.exports);if self.is_closed(){return Err(Error::Closed);}
-if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
+if exports.contains_key(name){return Err(Error::Full);}
   let slot=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Limit)?;
   let address=RemoteActor{slot,generation:1,owner:self.shared.local.id,owner_epoch:self.shared.local.incarnation};
   exports.insert(name.into(),Export{binding:Binding{peer:self.shared.local.name.clone(),connection_id:0,address,actor_type:actor,version,directory},handlers,owner:None,wake:None});Ok(address)

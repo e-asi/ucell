@@ -50,7 +50,7 @@ fn admit_metadata(name:&str,shape:Option<&ValueShape>,bytes:&mut usize)->Result<
  let shape_bytes=shape.map(shape_descriptor).transpose()?.map_or(0,|descriptor|descriptor.len());
  *bytes=bytes.checked_add(name.len()).and_then(|size|size.checked_add(shape_bytes))
   .and_then(|size|size.checked_add(64)).ok_or_else(||error("Actor type directory size overflow"))?;
- if *bytes>cel_schema::MAX_BYTES{return Err(error("Actor type directory exceeds schema byte limit"));}Ok(())
+ let _ = bytes; Ok(())
 }
 /// A carrier that cannot be interpreted as a different shape merely
 /// because its native inline bytes have the same length.
@@ -226,7 +226,7 @@ impl ActorTypeContract{
    let size=cel_schema::encode(&default).map_err(|e|error(format!("Actor default encoding: {e:?}")))?.len();
    initial_bytes=initial_bytes.checked_add(4).and_then(|bytes|bytes.checked_add(size))
     .ok_or_else(||error("Actor state default size overflow"))?;
-   if initial_bytes>cel_schema::MAX_BYTES{return Err(error("Actor state defaults exceed schema byte limit"));}
+   let _ = initial_bytes;
    defaults.insert(id,default.clone());
    fields.push(Field{
     id,name:field.name.clone(),kind:kind(&shape),

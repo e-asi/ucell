@@ -14,7 +14,7 @@ enum Txn<T> { Keep(T), Write({T, Vec<LockWrite>}) }
 
 /// 由长期存活的 Actor 创建，再把同一个锁池传给所有参与者。
 fn new(stripes: u64) -> Result<LockPool, String> {
-    if stripes == 0 orelse stripes > 4096 -> begin return Err("lock stripes must be 1..4096"); end end
+    if stripes == 0 -> begin return Err("lock stripes must be positive"); end end
     slots: Vec<u64> = vec_with_capacity(stripes);
     while len(slots) < stripes {
         case std_mutex:new() of
@@ -119,7 +119,6 @@ fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
 }
 
 fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
-    if timeout_ms > 86400000 -> begin return Err("lock timeout exceeds 24 hours"); end end
     start: u64 = 0;
     if timeout_ms > 0 -> begin start = std_time:monotonic_ms(); end end
     while true {

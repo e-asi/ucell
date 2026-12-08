@@ -80,8 +80,8 @@ impl Registry {
         active: &mut HashSet<String>,
     ) -> Result<Type> {
         let key = format!("assoc:{}:{}:{item}", i.trait_name, type_name(ty)?);
-        if active.len() >= 64 || !active.insert(key.clone()) {
-            return fail("recursive associated type or resolution depth exceeds 64");
+        if !active.insert(key.clone()) {
+            return fail("recursive associated type");
         }
         let definition = i
             .associated_types

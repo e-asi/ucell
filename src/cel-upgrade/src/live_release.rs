@@ -133,12 +133,6 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         if image.state_schema!=schema.version{
             return Err(LiveReleaseError::Upgrade(UpgradeError::WrongVersion));
         }
-        // Validate the entire state-cell set BEFORE acquiring any
-        // pause capability. An oversized or aliased Actor batch cannot
-        // partially freeze an otherwise-healthy set of Actors.
-        if entries.len()>1024{
-            return Err(UpgradeError::MigrationRejected.into());
-        }
         let mut seen=HashSet::with_capacity(entries.len());
         if entries.iter().any(|(_,cell)|!seen.insert(
             *cell as *const VersionedCell as usize

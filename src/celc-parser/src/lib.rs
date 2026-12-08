@@ -33,6 +33,8 @@ pub const TUPLE_TYPE: &str = "__cel_tuple";
 pub const TUPLE_BINDING_PREFIX: &str = "__cel_tuple_binding_";
 /// Compatibility name for the shared AST resource budget, not a tuple arity rule.
 pub const MAX_TUPLE_FIELDS: usize = ast_budget::MAX_AST_NODES;
+/// Guard recursive-descent parsing against native OS thread stack overflow.
+const MAX_RECURSIVE_PARSE_DEPTH: usize = 96;
 pub const VOID_TYPE: &str = "void";
 pub fn tuple_field(arity: usize, index: usize) -> String { format!("__cel_tuple_field_{arity}_{index}") }
 pub use bounds::WherePredicate;
@@ -555,7 +557,7 @@ impl Parser<'_>{
   self.block_tail(BlockTail::Discard)
  }
  fn block_tail(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
-  if self.block_depth>=96{return self.fail("block nesting exceeds 96");}
+  if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
   self.block_depth+=1;
   let result=self.block_tail_inner(tail);
   self.block_depth-=1;
@@ -728,7 +730,6 @@ impl Parser<'_>{
     (vec![pattern],binding,true)
    };
    while self.eat("|"){
-    if patterns.len()>=32{return self.fail("function head exceeds 32 pattern alternatives");}
     patterns.push(self.case_pattern()?);
    }
    if patterns.len()>1{
@@ -897,10 +898,13 @@ impl Parser<'_>{
    let mut rows=Vec::new();
    let preserve_subject=arity==1&&clauses.iter().any(|c|c.heads[0].binding.is_some());
    for clause in clauses{
-    let mut combinations:Vec<Vec<CasePattern>>=vec![Vec::new()];
+    let count=clause.heads.iter().try_fold(1usize,|acc,head|acc.checked_mul(head.patterns.len()))
+     .ok_or_else(||Diagnostic{span:0..0,message:"complex function clause expansion overflows".into()})?;
+    self.charge_pattern_expansion(&clause.body,clause.guard.as_ref(),count)?;
+    let mut combinations:Vec<Vec<CasePattern>>=Vec::with_capacity(count);
+    combinations.push(Vec::new());
     for head in &clause.heads{
-     
-     let mut next=Vec::new();
+     let mut next=Vec::with_capacity(combinations.len()*head.patterns.len());
      for prefix in combinations{
       for p in &head.patterns{
        let mut row=prefix.clone();row.push(p.clone());next.push(row);
@@ -908,9 +912,7 @@ impl Parser<'_>{
      }
      combinations=next;
     }
-    self.charge_pattern_expansion(&clause.body,clause.guard.as_ref(),combinations.len())?;
     for row in combinations{
-     if arms.len()+rows.len()>=4096{return self.fail("complex function exceeds 4096 expanded clauses");}
      if arity==1{
       let mut arm=CaseArm{pattern:row.into_iter().next().expect("one argument"),guard:clause.guard.clone(),body:clause.body.clone()};
       if let Some(binding)=&clause.heads[0].binding{arm.bind_reply(binding.clone(),&param_names[0]);}
@@ -1529,7 +1531,6 @@ impl Parser<'_>{
  fn qualifiers(&mut self,close:&str)->Result<Vec<Qualifier>,Diagnostic>{
   let mut qualifiers=Vec::new();
   while !self.at(close)&&!self.eof(){
-   if qualifiers.len()>=64{return self.fail("comprehension exceeds 64 qualifiers");}
    let next=self.tokens.get(self.pos+1).map(|token|token.kind.clone());
    let qualifier=if self.eat("<<"){
     let name=self.name()?;self.expect(">>")?;self.expect("<=")?;
@@ -1678,9 +1679,9 @@ impl Parser<'_>{
   self.expression_context(min_power,false)
  }
  fn expression_context(&mut self,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
-  if self.expression_depth>=96{return self.fail("expression nesting exceeds 96");}
+  if self.expression_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("expression nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
   let expanding=self.macros.expanding();
-  if expanding&&self.macros.expression_depth>=96{return self.fail("macro expression nesting exceeds 96");}
+  if expanding&&self.macros.expression_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("macro expression nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
   self.expression_depth+=1;
   if expanding{self.macros.expression_depth+=1;}
   let result=self.expression_inner(min_power,followed_by_block);
@@ -2358,7 +2359,6 @@ fn parse_shell_tokens(
 }
 /// Bounded standalone type selector for concrete Actor entry points.
 pub fn parse_type(source:&str)->Result<Type,Vec<Diagnostic>>{
- if source.len()>4096{return Err(vec![Diagnostic{span:0..source.len(),message:"type selector exceeds 4096 bytes".into()}]);}
  let tokens=tokenize(source).map_err(|errors|errors.into_iter().map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
  let mut parser=Parser::new(tokens);
  let ty=parser.ty().map_err(|e|vec![e])?;

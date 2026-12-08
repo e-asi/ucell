@@ -12,7 +12,7 @@ const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4B50;
 const EOCD_SIG: u32 = 0x0605_4B50;
 
 fn validate_entry_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 1024 {
+    if name.is_empty() || u16::try_from(name.len()).is_err() {
         return Err("invalid zip entry name length".into());
     }
     if name.starts_with('/') || name.starts_with('\\') || name.contains("..") || name.contains('\0') {

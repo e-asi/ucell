@@ -112,7 +112,7 @@ impl NativeActorArtifacts{
  /// No unknown file in the project root is silently included.
  pub fn collect(&self)->Result<Bundle,Error>{
   self.schema.validate_definition()?;
-  if self.manifest.is_empty()||self.manifest.len()>1024*1024||
+  if self.manifest.is_empty()||
     self.target.is_empty()||!self.target.is_ascii()||
     !valid_module_path(&self.module_path){
    return Err(invalid("invalid signed native module path/manifest/target"));
@@ -261,7 +261,7 @@ impl NativeActorArtifacts{
   key:&SigningKey,key_id:&str,counter:u64
  )->Result<Vec<u8>,Error>{
   let (text,file)=source;
-  if text.is_empty()||text.len()>cel_arb::MAX_STACKLESS_SOURCE||file.is_empty()||file.len()>1024{
+  if text.is_empty()||file.is_empty(){
    return Err(invalid("invalid native Actor source or file name size"));
   }
   let mut bundle=self.collect()?;

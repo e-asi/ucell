@@ -14,7 +14,7 @@ impl Packet{
  pub fn header(&self)->Self{Self{kind:self.kind,reference:self.reference,actor:self.actor,version:self.version,directory:self.directory,handler:self.handler,ttl:self.ttl,route:self.route,name:String::new(),body:Vec::new()}}
 }
 pub(super) fn valid(packet:&Packet)->Result<(),Error>{
- if packet.actor==0||packet.version==0||packet.route.generation==0||packet.route.owner_epoch==0||packet.body.len()>MAX_BODY||packet.name.len()>128{return Err(Error::Protocol);}
+ if packet.actor==0||packet.version==0||packet.route.generation==0||packet.route.owner_epoch==0||packet.body.len()>MAX_BODY{return Err(Error::Protocol);}
  if matches!(packet.kind,Kind::Ping|Kind::Pong|Kind::Credit){
   let body=if packet.kind==Kind::Credit{packet.body.len()==32}else{packet.body.is_empty()};
   return if packet.actor==CONTROL_TYPE&&packet.version==1&&packet.directory==[0;32]&&packet.handler==0&&packet.ttl==0&&packet.route.slot==0&&packet.route.generation==1&&packet.name.is_empty()&&body{Ok(())}else{Err(Error::Protocol)};
@@ -22,7 +22,7 @@ pub(super) fn valid(packet:&Packet)->Result<(),Error>{
  if packet.actor==CONTROL_TYPE{
   let common=packet.version==1&&packet.directory==[0;32]&&packet.handler==0&&packet.route.slot==0&&packet.route.generation==1;
   let valid=match packet.kind{
-   Kind::Release=>valid_name(&packet.name)&&packet.ttl>0&&packet.ttl<=60_000&&crate::release::Command::decode(&packet.body).is_ok(),
+   Kind::Release=>valid_name(&packet.name)&&packet.ttl>0&&crate::release::Command::decode(&packet.body).is_ok(),
    Kind::Released=>packet.name.is_empty()&&packet.ttl==0&&crate::release::Reply::decode(&packet.body).is_ok(),
    Kind::Error=>packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=MAX_REJECTION&&std::str::from_utf8(&packet.body).is_ok(),_=>false,
   };return if common&&valid{Ok(())}else{Err(Error::Protocol)};

@@ -293,9 +293,6 @@ impl Relay {
                 .checked_add(FRAME_PREFIX + ENVELOPE + size)
                 .ok_or_else(|| before(TransportError::Rejected(RejectReason::Limits)))?;
         }
-        if messages.len() > 1 && bytes > MAX_BATCH_BYTES {
-            return Err(before(TransportError::Rejected(RejectReason::Limits)));
-        }
         let permit =
             BufferPermit::reserve(&self.handle.control.send_bytes, bytes).map_err(before)?;
         let mut frames = Frames::new(messages.len());

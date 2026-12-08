@@ -1186,7 +1186,7 @@ impl Registry {
                 ("try_lock", []) => Value::Bool(lock.try_lock(scope, owner)?),
                 ("unlock", []) => Value::Bool(lock.unlock(scope)?),
                 ("holder", []) => lock.holder().map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))),
-                ("lock_timeout", [Value::U64(ms)]) if *ms <= mutex::MAX_TIMEOUT_MS => {
+                ("lock_timeout", [Value::U64(ms)]) => {
                     if lock.try_lock(scope, owner)? {
                         Value::Bool(true)
                     } else if *ms == 0 {

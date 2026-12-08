@@ -153,13 +153,13 @@ fn nested_sum_projection_reuses_only_the_destination_box_and_keeps_clone_costs()
 
     // Exercise failure before changing the destination or its shared budget.
     m.write(src,Value::Ok(Box::new(some("larger replacement")))).unwrap();
-    m.memory.as_mut().unwrap().live=crate::MAX_MANAGED_FRAME_BYTES;
+    m.memory.as_mut().unwrap().live=usize::MAX;
     let old_bytes=m.register_bytes(dest).unwrap();
     assert!(matches!(m.operation_moving(&op,false),Err(Fault::InvalidValue(_))));
     assert_eq!(m.read(dest).unwrap(),some("fresh"));
     assert_eq!(address(m.read_ref(dest).unwrap()),old_box);
     assert_eq!(m.register_bytes(dest).unwrap(),old_bytes);
-    assert_eq!(m.memory.as_ref().unwrap().live,crate::MAX_MANAGED_FRAME_BYTES);
+    assert_eq!(m.memory.as_ref().unwrap().live,usize::MAX);
 }
 
 #[test]

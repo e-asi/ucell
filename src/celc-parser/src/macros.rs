@@ -3,11 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_PARAMETERS: usize = usize::MAX;
 const MAX_DEPTH: usize = 1024;
-const MAX_NESTING: usize = usize::MAX;
-const MAX_TOKENS: usize = usize::MAX;
-const MAX_EXPANSION_BYTES: usize = usize::MAX;
 
 #[derive(Clone, Debug, Default)]
 pub struct MacroDefinitions(BTreeMap<(String, Option<usize>), Arc<Definition>>);
@@ -98,8 +94,6 @@ pub(super) struct State<'a> {
     pub expression_depth: usize,
     spellings: Option<Vec<Arc<str>>>,
     depth: usize,
-    expanded_tokens: usize,
-    expanded_bytes: usize,
     temporary: usize,
 }
 
@@ -207,9 +201,6 @@ impl Parser<'_> {
                 }
                 _ => {}
             }}
-            if closers.len() > MAX_NESTING || tokens.len() == MAX_TOKENS {
-                return self.fail("macro token or delimiter limit exceeded");
-            }
             let mut lexeme = self.lexeme();
             lexeme.closes_type = closes_type;
             if symbol(kind, "{") && matches!(&self.tokens[self.pos + 1..], [
@@ -238,7 +229,6 @@ impl Parser<'_> {
         let arity = if self.eat("(") {
             if !self.at(")") {
                 loop {
-                    if parameters.len() >= MAX_PARAMETERS { return self.fail("too many macro parameters"); }
                     let parameter = self.name()?;
                     if parameters.contains(&parameter) {
                         return self.fail(format!("duplicate macro parameter {parameter}"));
@@ -321,13 +311,7 @@ impl Parser<'_> {
         result
     }
 
-    fn expand_tokens(&mut self, call: Range<usize>, mut expanded: Vec<Lexeme>, bytes: usize) -> Result<Expr, Diagnostic> {
-        let remaining = MAX_TOKENS - self.macros.expanded_tokens;
-        let remaining_bytes = MAX_EXPANSION_BYTES - self.macros.expanded_bytes;
-        if expanded.len() > remaining { return Err(span_error(call, "macro expansion exceeds token limit")); }
-        if bytes > remaining_bytes { return Err(span_error(call, "macro expansion exceeds byte limit")); }
-        self.macros.expanded_tokens += expanded.len();
-        self.macros.expanded_bytes += bytes;
+    fn expand_tokens(&mut self, call: Range<usize>, mut expanded: Vec<Lexeme>) -> Result<Expr, Diagnostic> {
         expanded.push(Lexeme {
             token: Token { kind: Kind::Eof, span: call }, spelling: "".into(), closes_type: false, opens_return_block: false,
         });
@@ -411,8 +395,7 @@ impl Parser<'_> {
             }
             _ => unreachable!("handled by system_macro"),
         }
-        let bytes = expanded.iter().map(|token| token.spelling.len()).sum();
-        self.expand_tokens(call, expanded, bytes)
+        self.expand_tokens(call, expanded)
     }
 
     pub(super) fn macro_expression(&mut self) -> Result<Expr, Diagnostic> {
@@ -433,7 +416,6 @@ impl Parser<'_> {
         let arity = if self.eat("(") {
             if !self.at(")") {
                 loop {
-                    if arguments.len() == MAX_PARAMETERS { return self.fail("too many macro arguments"); }
                     arguments.push(self.macro_tokens(true)?);
                     if !self.eat(",") { break; }
                 }
@@ -456,9 +438,6 @@ impl Parser<'_> {
             return Err(span_error(call, format!("macro expansion of ?{name} exceeds {MAX_DEPTH} nested calls")));
         }
         let mut expanded = Vec::new();
-        let remaining = MAX_TOKENS - self.macros.expanded_tokens;
-        let remaining_bytes = MAX_EXPANSION_BYTES - self.macros.expanded_bytes;
-        let mut bytes = 0;
         let mut body = definition.body.iter().enumerate().peekable();
         while let Some((index, lexeme)) = body.next() {
             let parameter = |kind: &Kind| match kind {
@@ -468,15 +447,11 @@ impl Parser<'_> {
             let generated = |kind, spelling| Lexeme {
                 token: Token { kind, span: call.clone() }, spelling, closes_type: false, opens_return_block: false,
             };
-            let previous_len = expanded.len();
             if stringifies(&definition.body, index, &definition.parameters) {
                 let (_, formal) = body.next().expect("validated stringification");
                 let index = parameter(&formal.token.kind).expect("validated macro parameter");
                 let parts = arguments[index].iter().filter_map(|token|
                     (!token.spelling.is_empty()).then_some(token.spelling.as_ref())).collect::<Vec<_>>();
-                if parts.iter().map(|part| part.len() + 1).sum::<usize>() > remaining_bytes - bytes {
-                    return Err(span_error(call, "macro stringification exceeds byte limit"));
-                }
                 let text = parts.join(" ");
                 let spelling = format!("{text:?}").into();
                 expanded.push(generated(Kind::String(text), spelling));
@@ -488,23 +463,14 @@ impl Parser<'_> {
                 let (_, selector) = body.next().expect("peeked macro selector");
                 expanded.push(generated(selector.token.kind.clone(), Arc::clone(&selector.spelling)));
             } else if let Some(index) = parameter(&lexeme.token.kind) {
-                if expanded.len() + arguments[index].len() + 2 > remaining {
-                    return Err(span_error(call, "macro expansion exceeds token limit"));
-                }
-                if arguments[index].iter().map(|token| token.spelling.len()).sum::<usize>() > remaining_bytes - bytes {
-                    return Err(span_error(call, "macro expansion exceeds byte limit"));
-                }
                 expanded.push(generated(Kind::Symbol("("), "".into()));
                 expanded.extend(arguments[index].iter().cloned());
                 expanded.push(generated(Kind::Symbol(")"), "".into()));
             } else {
                 expanded.push(generated(lexeme.token.kind.clone(), Arc::clone(&lexeme.spelling)));
             }
-            if expanded.len() > remaining { return Err(span_error(call, "macro expansion exceeds token limit")); }
-            bytes += expanded[previous_len..].iter().map(|token| token.spelling.len()).sum::<usize>();
-            if bytes > remaining_bytes { return Err(span_error(call, "macro expansion exceeds byte limit")); }
         }
-        self.expand_tokens(call, expanded, bytes)
+        self.expand_tokens(call, expanded)
     }
 
     pub(super) fn synthetic_macro_group(&self) -> bool {
