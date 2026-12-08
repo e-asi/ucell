@@ -118,9 +118,6 @@ impl Groups {
             if output.name == VOID_TYPE && !output.arguments.is_empty() {
                 return fail("void takes no type arguments");
             }
-            if self.0.len() >= 128 && !self.0.contains_key(&key(t)) {
-                return fail("program exceeds 128 callable signatures");
-            }
             self.0
                 .entry(key(t))
                 .or_insert_with(|| (t.clone(), BTreeMap::new()));
@@ -147,9 +144,6 @@ impl Groups {
                 let ty = residual(f, captures.len())?;
                 self.ty(&ty)?;
                 let targets = &mut self.0.get_mut(&key(&ty)).unwrap().1;
-                if targets.len() >= 64 && !targets.contains_key(name) {
-                    return fail("callable signature exceeds 64 named targets");
-                }
                 // Variant identity is derived from its target, never a pointer
                 // or a traversal ordinal. Layout changes remain schema checked.
                 let captures = f.params[..captures.len()]

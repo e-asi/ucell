@@ -83,7 +83,7 @@ impl<'a> Hints<'a>{
   Expr::Boolean(_)=>Some(plain("bool")),Expr::String(_)=>Some(plain("String")),Expr::Integer(_)=>expected.cloned().or_else(||Some(plain("i64"))),Expr::UnsignedInteger(_)=>Some(plain("u64")),
   Expr::Float(_)=>Some(plain(expected.filter(|ty| matches!(ty.name.as_str(),"f32"|"f64")).map_or("f64",|ty|ty.name.as_str()))),
   Expr::WideInteger(_)=>Some(plain(expected.filter(|ty| matches!(ty.name.as_str(),"i128"|"u128")).map_or("u128",|ty|ty.name.as_str()))),
-  Expr::Char(_)=>Some(plain("char")),
+  Expr::Char(_)=>Some(plain("char")),Expr::Atom(_)=>Some(plain("atom")),
   Expr::Comprehension{output,qualifiers}=>{
    let mut scope=self.clone();for qualifier in qualifiers{match qualifier{
     ast::Qualifier::Generate{name,iterable}=>{if let Some(ty)=child(scope.ty(iterable,None).as_ref(),0){scope.locals.insert(name.clone(),ty);}},

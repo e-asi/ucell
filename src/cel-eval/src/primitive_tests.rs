@@ -1588,3 +1588,36 @@ fn main() -> i64 {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
 }
+
+#[test]
+fn first_class_function_values_work_in_vec_and_map_dispatch_tables() {
+    let source = r#"
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn sub(a: i64, b: i64) -> i64 { return a - b; }
+fn main() -> i64 {
+    offset: i64 = 10;
+    table: Vec<Fn<i64, i64, i64>> = vec_new();
+    vec_push(table, fn_ref(add));
+    vec_push(table, fn_ref(sub));
+    r1 = table[0](10, 12);
+    r2 = table[1](30, 10);
+
+    routes = #{
+        'add' => fn_ref(add),
+        'sub' => fn_ref(sub),
+        'bump' => fn [offset: i64](a: i64, b: i64) -> i64 { return a + b + offset; }
+    };
+    r3 = case map_get(routes, 'bump') of
+        Some(f) -> f(5, 5);
+        None -> 0
+    end;
+    assert(r1 == 22);
+    assert(r2 == 20);
+    assert(r3 == 20);
+    return r1 + r2;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
