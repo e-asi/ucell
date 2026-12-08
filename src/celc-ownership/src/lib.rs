@@ -44,6 +44,7 @@ struct Scanner{
  /// Functions are already specialized by the CLI; only declarations
  /// from this program may supply a Copy result classification.
  returns:Arc<HashMap<String,Kind>>,
+ readonly_params:Arc<HashMap<String,Vec<bool>>>,
  types:Arc<AggregateTypes>,
  reserved_mutations:HashSet<String>,
  /// Shared recursive/fixed-point budget. A per-loop cap alone would
@@ -64,12 +65,13 @@ fn comprehension_any(output:&ComprehensionOutput,qualifiers:&[Qualifier],mut tes
 impl Scanner{
  fn new()->Self{Self{
   bindings:HashMap::new(),errors:Vec::new(),loops:Vec::new(),
-  returns:Arc::new(HashMap::new()),types:Arc::new(AggregateTypes::default()),
+  returns:Arc::new(HashMap::new()),readonly_params:Arc::new(HashMap::new()),types:Arc::new(AggregateTypes::default()),
   reserved_mutations:HashSet::new(),fuel:100_000
  }}
- fn with_returns(returns:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Self{
+ fn with_returns(returns:&Arc<HashMap<String,Kind>>,readonly_params:&Arc<HashMap<String,Vec<bool>>>,types:&Arc<AggregateTypes>)->Self{
   let mut scanner=Self::new();
   scanner.returns=Arc::clone(returns);
+  scanner.readonly_params=Arc::clone(readonly_params);
   scanner.types=Arc::clone(types);
   scanner
  }
@@ -612,19 +614,16 @@ impl Scanner{
       return self.vector_mutation(name,arguments);
      }
     }
+    let callee_path=callee_qualified_name(callee);
     let unsafe_send=matches!(callee.as_ref(),
      Expr::Variable(name) if name=="send"||name=="spawn");
-    let readonly=matches!(callee.as_ref(),Expr::Variable(name) if celc_parser::value_builtins::signature(name).is_some()||matches!(name.as_str(),
-     "print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
-     "len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
-     "vec_clone"|"vec_capacity"|"vec_from"|"vec_is_empty"|"clone"|
-     "map_get"|"map_has"|"map_is_empty"|"binary_concat"|"binary_slice"|
-     celc_parser::list_patterns::MATCH_INDEXED_ITEM|celc_parser::list_patterns::MATCH_INDEXED_TAIL|
-     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"));
+    let readonly=callee_path.as_deref().is_some_and(is_readonly_builtin);
+    let fn_readonly_params=callee_path.as_deref().and_then(|name|self.readonly_params.get(name)).cloned();
     if !matches!(callee.as_ref(),Expr::Variable(_)){self.expr(callee,false);}
     let mut kinds=Vec::new();
-    for argument in arguments{
-     let kind=self.expr(argument,!readonly);
+    for (arg_idx,argument) in arguments.iter().enumerate(){
+     let arg_readonly=readonly||fn_readonly_params.as_ref().and_then(|flags|flags.get(arg_idx).copied()).unwrap_or(false);
+     let kind=self.expr(argument,!arg_readonly);
      if unsafe_send&&kind==Kind::Borrow{
       self.diagnose("NotSend","borrowed references cannot cross an Actor boundary");
      }
@@ -1044,13 +1043,139 @@ impl Scanner{
  }
 
 }
-fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
- let mut scanner=Scanner::with_returns(returns,types);
+fn callee_qualified_name(expr:&Expr)->Option<String>{
+ match expr{
+  Expr::Variable(name)=>Some(name.clone()),
+  Expr::Field{base,name}=>Some(format!("{}::{name}",callee_qualified_name(base)?)),
+  Expr::Group(inner)=>callee_qualified_name(inner),
+  _=>None,
+ }
+}
+
+fn is_readonly_builtin(name:&str)->bool{
+ if celc_parser::value_builtins::signature(name).is_some(){return true;}
+ if matches!(name,
+  "print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
+  "len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+  "vec_clone"|"vec_capacity"|"vec_from"|"vec_is_empty"|"vec_len"|"vec_get"|"clone"|
+  "map_get"|"map_has"|"map_is_empty"|"map_keys"|"map_values"|"map_entries"|
+  "binary_concat"|"binary_slice"|"binary_len"|"binary_is_empty"|"binary_eq"|
+  celc_parser::list_patterns::MATCH_INDEXED_ITEM|celc_parser::list_patterns::MATCH_INDEXED_TAIL|
+  "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty")
+ {
+  return true;
+ }
+ // Standard library modules that borrow/copy their inputs without taking ownership.
+ const READONLY_STD_PREFIXES:&[&str]=&[
+  "std::json::","std::config::","std::table::","std::pdict::",
+  "std::crypto::","std::re::","std::zip::","std::term::",
+  "std::http::","std::net::","std::uri::","std::calendar::",
+  "std::filename::","std::fs::","std::env::","std::os::",
+  "std::binary::","std::str::","std::lists::","std::maps::",
+  "std::queue::","std::math::","std::time::",
+  "__cel_mod_3_std_4_json__","__cel_mod_3_std_6_config__",
+  "__cel_mod_3_std_5_table__","__cel_mod_3_std_5_pdict__",
+  "__cel_mod_3_std_6_crypto__","__cel_mod_3_std_2_re__",
+  "__cel_mod_3_std_3_zip__","__cel_mod_3_std_4_term__",
+  "__cel_mod_3_std_4_http__","__cel_mod_3_std_3_net__",
+  "__cel_mod_3_std_3_uri__","__cel_mod_3_std_8_calendar__",
+  "__cel_mod_3_std_8_filename__","__cel_mod_3_std_2_fs__",
+  "__cel_mod_3_std_3_env__","__cel_mod_3_std_2_os__",
+  "__cel_mod_3_std_6_binary__","__cel_mod_3_std_3_str__",
+  "__cel_mod_3_std_5_lists__","__cel_mod_3_std_4_maps__",
+  "__cel_mod_3_std_5_queue__","__cel_mod_3_std_4_math__",
+  "__cel_mod_3_std_4_time__",
+ ];
+ READONLY_STD_PREFIXES.iter().any(|prefix|name.starts_with(prefix))
+}
+
+fn param_is_strictly_readonly(param:&str,body:&[Statement])->bool{
+ struct Probe<'a>{param:&'a str,read:bool,consumed:bool}
+ impl Probe<'_>{
+  fn stmt(&mut self,s:&Statement){
+   if self.consumed{return;}
+   match s{
+    Statement::Let{value,..}=>self.expr(value,true),
+    Statement::Return(Some(e))=>self.expr(e,true),
+    Statement::Return(None)|Statement::Break|Statement::Continue=>{}
+    Statement::Expr(e)=>self.expr(e,true),
+    Statement::Block(b)=>for s in b{self.stmt(s);},
+    Statement::If{condition,then_body,else_body}=>{
+     self.expr(condition,false);
+     for s in then_body{self.stmt(s);}
+     for s in else_body{self.stmt(s);}
+    }
+    Statement::While{condition,body}=>{
+     self.expr(condition,false);
+     for s in body{self.stmt(s);}
+    }
+    Statement::For{iterable,body,..}=>{
+     self.expr(iterable,false);
+     for s in body{self.stmt(s);}
+    }
+    Statement::Match{scrutinee,arms}=>{
+     self.expr(scrutinee,true);
+     for arm in arms{for s in &arm.body{self.stmt(s);}}
+    }
+   }
+  }
+  fn expr(&mut self,e:&Expr,consume:bool){
+   if self.consumed{return;}
+   match e{
+    Expr::Variable(n) if n==self.param=>{
+     self.read=true;
+     if consume{self.consumed=true;}
+    }
+    Expr::Group(inner)|Expr::Typed{expression:inner,..}=>self.expr(inner,consume),
+    Expr::Unary{operator,operand}=>{
+     let c=matches!(operator.as_str(),"await"|"try");
+     self.expr(operand,c);
+    }
+    Expr::Binary{operator,left,right}=>{
+     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
+      self.expr(left,true);
+      self.expr(right,true);
+     }else{
+      self.expr(left,false);
+      self.expr(right,false);
+     }
+    }
+    Expr::Call{callee,arguments}=>{
+     let ro=callee_qualified_name(callee).as_deref().is_some_and(is_readonly_builtin);
+     self.expr(callee,false);
+     for a in arguments{self.expr(a,!ro);}
+    }
+    Expr::Field{base,..}=>self.expr(base,consume),
+    Expr::Index{base,index}=>{self.expr(base,false);self.expr(index,false);}
+    Expr::Slice{base,start,end}=>{
+     self.expr(base,false);
+     if let Some(s)=start{self.expr(s,false);}
+     if let Some(e)=end{self.expr(e,false);}
+    }
+    Expr::Record{fields,..}=>for (_,v) in fields{self.expr(v,true);},
+    Expr::Array(vs)|Expr::BinaryLiteral(vs)=>for v in vs{self.expr(v,true);},
+    Expr::MapLiteral(entries)=>for (k,v) in entries{self.expr(k,false);self.expr(v,true);},
+    Expr::Case{scrutinee,arms}=>{
+     self.expr(scrutinee,true);
+     for arm in arms{for s in &arm.body{self.stmt(s);}}
+    }
+    Expr::Comprehension{..}=>{self.consumed=true;}
+    _=>{}
+   }
+  }
+ }
+ let mut probe=Probe{param,read:false,consumed:false};
+ for s in body{probe.stmt(s);}
+ probe.read&&!probe.consumed
+}
+
+fn scan_fn(f:&Function,returns:&Arc<HashMap<String,Kind>>,readonly_params:&Arc<HashMap<String,Vec<bool>>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
+ let mut scanner=Scanner::with_returns(returns,readonly_params,types);
  scanner.parameters(&f.params);
  scanner.statements(&f.body);
  scanner.errors
 }
-fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
+fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>,readonly_params:&Arc<HashMap<String,Vec<bool>>>,types:&Arc<AggregateTypes>)->Vec<Diagnostic>{
  let mut outputs=global.as_ref().clone();
  for handler in &actor.handlers{
   outputs.insert(handler.name.clone(),handler.output.as_ref()
@@ -1058,9 +1183,9 @@ fn scan_actor(actor:&Actor,global:&Arc<HashMap<String,Kind>>,types:&Arc<Aggregat
  }
  let returns=Arc::new(outputs);
  let mut result=Vec::new();
- for handler in &actor.handlers{result.extend(scan_fn(handler,&returns,types));}
+ for handler in &actor.handlers{result.extend(scan_fn(handler,&returns,readonly_params,types));}
  for upgrade in &actor.upgrades{
-  let mut scanner=Scanner::with_returns(&returns,types);
+  let mut scanner=Scanner::with_returns(&returns,readonly_params,types);
   scanner.bindings.insert(upgrade.old_parameter.clone(),Binding{
    kind:Kind::Owned,moved:false,borrowed_from:Vec::new()
   });
@@ -1073,20 +1198,28 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
  let (types,type_errors)=AggregateTypes::build(program);
  let types=Arc::new(types);
  let mut returns=HashMap::new();
+ let mut readonly_params=HashMap::new();
  for item in &program.items{
   if let Item::Function(function)=item{
    returns.insert(function.name.clone(),
     function.output.as_ref().map(|ty|Scanner::ty(ty,&types)).unwrap_or(Kind::Copy));
+   let flags:Vec<bool>=function.params.iter().map(|p|{
+    Scanner::ty(&p.ty,&types).is_owned()&&param_is_strictly_readonly(&p.name,&function.body)
+   }).collect();
+   if flags.iter().any(|&f|f){
+    readonly_params.insert(function.name.clone(),flags);
+   }
   }
  }
  let returns=Arc::new(returns);
+ let readonly_params=Arc::new(readonly_params);
  let mut result=type_errors.into_iter().map(|error|Diagnostic{
   code:error.code,message:error.message,
  }).collect::<Vec<_>>();
  for item in &program.items{
   match item{
-   Item::Function(function)=>result.extend(scan_fn(function,&returns,&types)),
-   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns,&types)),
+   Item::Function(function)=>result.extend(scan_fn(function,&returns,&readonly_params,&types)),
+   Item::Actor(actor)=>result.extend(scan_actor(actor,&returns,&readonly_params,&types)),
   }
  }
  result
@@ -1699,5 +1832,36 @@ mod tests{
    }
   "#).unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
+ }
+ #[test]
+ fn auto_readonly_borrows_for_std_and_user_helpers(){
+  let ast=parse(r#"
+   fn inspect(s:String)->u64{return len(s);}
+   fn check_prefix(s:String,p:String)->bool{return str_starts_with(s,p) andalso len(s)>0;}
+   fn main()->u64{
+    doc:String="hello";
+    a=std::json::get(doc,"a");
+    b=std::json::get(doc,"b");
+    p:String="he";
+    ok=check_prefix(doc,p);
+    n=inspect(doc)+inspect(doc)+inspect(p);
+    if ok -> begin return n; end end
+    return 0;
+   }
+  "#).unwrap();
+  let errors=check(&ast);
+  assert!(errors.is_empty(),"{errors:?}");
+
+  // Consuming helpers that return or store an owned parameter still move it.
+  let consuming=parse(r#"
+   fn take(s:String)->String{return s;}
+   fn main()->String{
+    s:String="hi";
+    a=take(s);
+    b=take(s);
+    return a;
+   }
+  "#).unwrap();
+  assert!(check(&consuming).iter().any(|e|e.code=="UseAfterMove"));
  }
 }
