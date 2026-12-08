@@ -632,9 +632,6 @@ fn lower(program: &Program, synchronous: bool) -> Result<(Program, Groups,celc_m
     if groups.0.is_empty() {
         return Ok((program.clone(), groups,nominals));
     }
-    if groups.0.values().map(|(_, targets)| targets.len()).sum::<usize>() > 256 {
-        return fail("callable registry exceeds 256 target recipes");
-    }
     let dummy = Function {
         name: String::new(),
         params: vec![],

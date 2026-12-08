@@ -12,7 +12,7 @@ mod inputs;
 #[path="control_match.rs"]
 pub(crate) mod matching;
 
-pub const MAX_SEGMENTS: usize = 1024;
+pub const MAX_SEGMENTS: usize = 65_536;
 const PREFIX: &str = "__cel_async_control_";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,13 +251,18 @@ struct Loop { exit: usize, header: usize }
 struct Builder<'a> { keep_sync_tails: bool, nodes: Vec<Node>, functions: HashMap<&'a str, &'a ast::Function>, types:&'a [ast::TypeDecl], awaits: usize, result: Option<Type> }
 impl Builder<'_> {
     fn node(&mut self, parameters: Vec<Parameter>) -> Result<usize> {
-        if self.nodes.len() == MAX_SEGMENTS { return fail("async control flow exceeds 1024 segments"); }
+        if self.nodes.len() == MAX_SEGMENTS { return fail(format!("async control flow exceeds {MAX_SEGMENTS} segments")); }
         let index = self.nodes.len();
         self.nodes.push(Node { available: parameters.clone(), parameters, body: vec![], end: End::Complete });
         Ok(index)
     }
-    fn sequence(&mut self, source: &[Statement], mut env: Vec<Parameter>, end: Option<usize>, loop_: Option<Loop>) -> Result<usize> {
+    fn sequence(&mut self, source: &[Statement], env: Vec<Parameter>, end: Option<usize>, loop_: Option<Loop>) -> Result<usize> {
         let entry = self.node(env.clone())?;
+        self.sequence_into(entry, source, env, end, loop_)?;
+        Ok(entry)
+    }
+    fn sequence_into(&mut self, mut entry: usize, mut source: &[Statement], mut env: Vec<Parameter>, end: Option<usize>, loop_: Option<Loop>) -> Result<()> {
+        'seq: loop {
         let sync_tail = if self.keep_sync_tails && loop_.is_none() && matches!(source.last(), Some(Statement::Return(_))) {
             // An explicit final return gives the entire suffix the source ABI, including
             // early returns inside its loops. A surrounding loop could own break/continue.
@@ -267,17 +272,19 @@ impl Builder<'_> {
             if sync_tail == Some(index) {
                 self.nodes[entry].body.extend_from_slice(&source[index..]);
                 self.nodes[entry].available = env;
-                return Ok(entry);
+                return Ok(());
             }
             match statement {
                 Statement::If { condition, then_body, else_body } if statement_await(statement) || escapes(statement, 0) => {
                     if has_await(condition) { return fail("await in a condition is not supported"); }
-                    let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
+                    let join = self.node(env.clone())?;
                     let yes = self.sequence(then_body, env.clone(), Some(join), loop_)?;
                     let no = self.sequence(else_body, env.clone(), Some(join), loop_)?;
-                    self.nodes[entry].available = env;
+                    self.nodes[entry].available = env.clone();
                     self.nodes[entry].end = End::Branch { condition: condition.clone(), yes, no };
-                    return Ok(entry);
+                    entry = join;
+                    source = &source[index + 1..];
+                    continue 'seq;
                 }
                 Statement::While { condition, body } if statement_await(statement) || escapes(statement, 0) => {
                     if has_await(condition) { return fail("await in a loop condition is not supported"); }
@@ -299,12 +306,12 @@ impl Builder<'_> {
                                 name: early.clone(), ty: Some(opt_ty.clone()), value: Expr::Variable("None".into()),
                             });
                             self.nodes[entry].body.push(Statement::While { condition: condition.clone(), body });
-                            let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
+                            let join = self.node(env.clone())?;
                             let binding_name = binding.name.clone();
                             let mut exit_env = env.clone();
                             exit_env.push(binding);
                             let exit = self.sequence(&exit, exit_env, None, None)?;
-                            self.nodes[entry].available = env;
+                            self.nodes[entry].available = env.clone();
                             self.nodes[entry].available.push(Parameter { name: early.clone(), ty: opt_ty });
                             self.nodes[entry].end = End::Match {
                                 scrutinee: Expr::Variable(early),
@@ -313,41 +320,50 @@ impl Builder<'_> {
                                     (ast::Pattern::Variant { name: "None".into(), binding: None }, join),
                                 ],
                             };
-                            return Ok(entry);
+                            entry = join;
+                            source = &source[index + 1..];
+                            continue 'seq;
                         }
                     }
-                    let exit = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
+                    let exit = self.node(env.clone())?;
                     let header = self.node(env.clone())?;
                     let yes = self.sequence(body, env.clone(), Some(header), Some(Loop { exit, header }))?;
                     self.nodes[header].end = End::Branch { condition: condition.clone(), yes, no: exit };
-                    self.nodes[entry].available = env;
+                    self.nodes[entry].available = env.clone();
                     self.nodes[entry].end = End::Jump(header);
-                    return Ok(entry);
+                    entry = exit;
+                    source = &source[index + 1..];
+                    continue 'seq;
                 }
                 Statement::Block(body) if statement_await(statement) || escapes(statement, 0) => {
-                    let join = self.sequence(&source[index + 1..], env.clone(), end, loop_)?;
+                    let join = self.node(env.clone())?;
                     let target = self.sequence(body, env.clone(), Some(join), loop_)?;
-                    self.nodes[entry].available = env; self.nodes[entry].end = End::Jump(target);
-                    return Ok(entry);
+                    self.nodes[entry].available = env.clone(); self.nodes[entry].end = End::Jump(target);
+                    entry = join;
+                    source = &source[index + 1..];
+                    continue 'seq;
                 }
                 Statement::Break | Statement::Continue => {
                     let loop_ = loop_.ok_or_else(|| Error("async loop control outside a loop".into()))?;
                     self.nodes[entry].available = env;
                     self.nodes[entry].end = End::Jump(if matches!(statement, Statement::Break) { loop_.exit } else { loop_.header });
-                    return Ok(entry);
+                    return Ok(());
                 }
                 Statement::Match {scrutinee,arms} if statement_await(statement) || escapes(statement, 0) => {
                     let Expr::Variable(name)=bare(scrutinee) else{return fail("async match input was not normalized");};
-                    let ty=&env.iter().find(|parameter|&parameter.name==name).ok_or_else(||Error("async match input type is missing".into()))?.ty;
-                    let join=self.sequence(&source[index+1..],env.clone(),end,loop_)?;
+                    let ty=env.iter().find(|parameter|&parameter.name==name).ok_or_else(||Error("async match input type is missing".into()))?.ty.clone();
+                    let join=self.node(env.clone())?;
                     let mut targets=vec![];
                     for arm in arms{
                         let mut inner=env.clone();
-                        if let Some(parameter)=matching::binding(ty,&arm.pattern,self.types)?{inner.push(parameter);}
+                        if let Some(parameter)=matching::binding(&ty,&arm.pattern,self.types)?{inner.push(parameter);}
                         targets.push((arm.pattern.clone(),self.sequence(&arm.body,inner,Some(join),loop_)?));
                     }
-                    self.nodes[entry].available=env;
-                    self.nodes[entry].end=End::Match{scrutinee:scrutinee.clone(),arms:targets};return Ok(entry);
+                    self.nodes[entry].available=env.clone();
+                    self.nodes[entry].end=End::Match{scrutinee:scrutinee.clone(),arms:targets};
+                    entry = join;
+                    source = &source[index + 1..];
+                    continue 'seq;
                 }
                 _ => {},
             }
@@ -361,7 +377,6 @@ impl Builder<'_> {
             };
             if let Some((callee, arguments)) = call {
                 self.awaits += 1;
-                if self.awaits > 256 { return fail("async function exceeds 256 awaits"); }
                 let target = self.functions.get(callee.as_str()).copied().ok_or_else(|| Error(format!("await needs a declared signature for {callee}")))?;
                 if !target.is_async || !target.type_params.is_empty() || target.params.len() != arguments.len() {
                     return fail("await requires a concrete matching async signature");
@@ -372,16 +387,22 @@ impl Builder<'_> {
                 }
                 let mut resume = env.clone();
                 if let Some(binding) = &binding { resume.push(binding.clone()); }
-                let continuation;
-                let rest = if returning {
-                    continuation = vec![Statement::Return(binding.as_ref().map(|binding| Expr::Variable(binding.name.clone())))];
-                    continuation.as_slice()
-                } else { &source[index + 1..] };
-                let next = self.sequence(rest, resume, if returning { None } else { end }, loop_)?;
+                if returning {
+                    let continuation = vec![Statement::Return(binding.as_ref().map(|binding| Expr::Variable(binding.name.clone())))];
+                    let next = self.sequence(&continuation, resume, None, loop_)?;
+                    self.nodes[entry].available = env;
+                    self.nodes[entry].end = End::Await { callee, arguments: target.params.iter().cloned().zip(arguments).collect(),
+                        result: target.output.clone(), binding, next };
+                    return Ok(());
+                }
+                let next = self.node(resume.clone())?;
                 self.nodes[entry].available = env;
                 self.nodes[entry].end = End::Await { callee, arguments: target.params.iter().cloned().zip(arguments).collect(),
                     result: target.output.clone(), binding, next };
-                return Ok(entry);
+                entry = next;
+                source = &source[index + 1..];
+                env = resume;
+                continue 'seq;
             }
             if expressions(statement).into_iter().any(has_await) { return fail("await must initialize a local or be an expression/return statement"); }
             self.nodes[entry].body.push(statement.clone());
@@ -389,14 +410,15 @@ impl Builder<'_> {
                 if name != "_" { env.push(Parameter { name: name.clone(), ty: ty.clone() }); }
             }
             if matches!(statement, Statement::Return(_)) {
-                self.nodes[entry].available = env; return Ok(entry);
+                self.nodes[entry].available = env; return Ok(());
             }
         }
         self.nodes[entry].available = env;
         self.nodes[entry].end = if let Some(end) = end { End::Jump(end) } else {
             self.nodes[entry].body.push(Statement::Return(None)); End::Complete
         };
-        Ok(entry)
+        return Ok(());
+        }
     }
 }
 // Only a standalone assignment to a whole local kills its previous value. Field/index
@@ -584,7 +606,6 @@ fn expand_for(body: &mut Vec<Statement>, ordinal: &mut usize) -> Result<()> {
                 if has_await(iterable) { return fail("await in a for iterable is not supported"); }
                 let snapshot = format!("{PREFIX}collection{ordinal}");
                 let cursor = format!("{PREFIX}cursor{ordinal}"); *ordinal += 1;
-                if *ordinal > 256 { return fail("async function exceeds 256 collection loops"); }
                 expand_for(body, ordinal)?;
                 let variable = |name: &str| Expr::Variable(name.into());
                 let call = |name: &str, arguments| Expr::Call { callee: Box::new(variable(name)), arguments };

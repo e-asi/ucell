@@ -1649,3 +1649,84 @@ fn main() -> i64 {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
 }
+
+#[test]
+fn const_bounds_work_in_range_and_case_patterns() {
+    let source = r#"
+const LOW = 10;
+const HIGH = 20;
+const SPECIAL = 42;
+
+fn classify(n: i64) -> i64 {
+    return case n of
+        SPECIAL -> 3;
+        LOW..=HIGH -> 2;
+        0..LOW -> 1;
+        _ -> 0
+    end;
+}
+
+fn main() -> i64 {
+    assert(classify(5) == 1);
+    assert(classify(10) == 2);
+    assert(classify(20) == 2);
+    assert(classify(42) == 3);
+    assert(classify(99) == 0);
+    return 42;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn anonymous_functions_auto_capture_enclosing_locals() {
+    let source = r#"
+fn apply(f: Fn<i64, i64>, x: i64) -> i64 {
+    return f(x);
+}
+
+fn main() -> i64 {
+    offset = 10;
+    factor = 3;
+    add_offset = fn (x: i64) -> i64 { return x + offset; };
+    scale: Fn<i64, i64> = fn (x) -> x * factor end;
+    mixed = fn [a: i64 = 2](x: i64) -> i64 { return x + a + offset; };
+    handlers: Vec<Fn<i64, i64>> = vec_from([add_offset, scale, mixed]);
+    r1 = apply(handlers[0], 5);
+    r2 = apply(handlers[1], 4);
+    r3 = apply(handlers[2], 3);
+    assert(r1 == 15);
+    assert(r2 == 12);
+    assert(r3 == 15);
+    return r1 + r2 + r3;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn await_expressions_lift_in_arguments_conditions_and_short_circuit() {
+    let source = r#"
+async fn fetch(v: i64) -> i64 { return v; }
+async fn check(flag: bool) -> bool { return flag; }
+fn sum2(a: i64, b: i64) -> i64 { return a + b; }
+
+async fn main() -> i64 {
+    total = sum2(await fetch(20), await fetch(12));
+    if await check(true) andalso await check(true) -> begin
+        total = total + await fetch(10);
+    end end;
+    if await check(false) andalso await check(true) -> begin
+        total = 0;
+    end end;
+    return total;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}

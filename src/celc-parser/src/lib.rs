@@ -37,7 +37,7 @@ pub const VOID_TYPE: &str = "void";
 pub fn tuple_field(arity: usize, index: usize) -> String { format!("__cel_tuple_field_{arity}_{index}") }
 pub use bounds::WherePredicate;
 mod anonymous;
-pub use anonymous::{LAMBDA_INPUT,LAMBDA_OUTPUT};
+pub use anonymous::{LAMBDA_CAPTURE,LAMBDA_INPUT,LAMBDA_OUTPUT};
 mod bindings;
 mod constants;
 pub use constants::{constant_name, CONSTANT_PREFIX};
@@ -58,7 +58,7 @@ pub fn is_default_helper_name(name:&str)->bool{call_lowering::is_default_helper(
 pub const DEFAULT_ARITY_MARKER:&str="__cel_default_arity_";
 pub fn default_arity_name(name:&str,arity:usize)->String{format!("{name}{DEFAULT_ARITY_MARKER}{arity}")}
 pub fn is_anonymous_name(name:&str)->bool{name.starts_with("__cel_lambda_")}
-pub fn is_inferred_lambda_type(name:&str)->bool{name==LAMBDA_OUTPUT||name.starts_with(LAMBDA_INPUT)}
+pub fn is_inferred_lambda_type(name:&str)->bool{name==LAMBDA_OUTPUT||name.starts_with(LAMBDA_INPUT)||name.starts_with(LAMBDA_CAPTURE)}
 const RECEIVE_BINDING_PREFIX: &str = "__cel_receive_reply_";
 
 /// The legacy receive(ref, schema, timeout) call remains an ordinary call.
@@ -1194,6 +1194,26 @@ impl Parser<'_>{
   if self.eat("true"){return Ok(Pattern::Bool(true));}
   if self.eat("false"){return Ok(Pattern::Bool(false));}
   let negative=self.eat("-");
+  if let Kind::Ident(name)=&self.current().kind{
+   if let Some(constant)=self.constants.get(name).cloned(){
+    if let [Statement::Return(Some(value))]=constant.body.as_slice(){
+     let resolved=match value{
+      Expr::Integer(n)=>if negative{
+       n.checked_neg().map(Pattern::Integer).ok_or_else(||Diagnostic{span:self.current().span.clone(),message:"pattern integer overflow".into()})?
+      }else{Pattern::Integer(*n)},
+      Expr::UnsignedInteger(n)=>if negative{
+       if *n==i64::MAX as u64+1{Pattern::Integer(i64::MIN)}
+       else{return self.fail("negative pattern overflows i64");}
+      }else{Pattern::UnsignedInteger(*n)},
+      Expr::Boolean(b) if !negative=>Pattern::Bool(*b),
+      Expr::Atom(a) if !negative=>Pattern::Atom(a.clone()),
+      _=>return self.fail("constant in pattern must be a bool, integer, or atom"),
+     };
+     self.advance();
+     return Ok(resolved);
+    }
+   }
+  }
   match self.current().kind{
    Kind::Integer(value)=>{
     self.advance();

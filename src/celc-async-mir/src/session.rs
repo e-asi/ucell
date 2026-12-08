@@ -12,8 +12,6 @@ use super::{Error, Result, fail};
 mod control_lower;
 
 const PREFIX: &str = "__cel_async_session_";
-const MAX_FUNCTIONS: usize = 128;
-const MAX_AWAITS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -54,8 +52,8 @@ pub enum Exit {
 impl Program {
     /// Verify even a caller-constructed graph before any execution takes place.
     pub fn verify(&self) -> Result<()> {
-        if self.functions.is_empty() || self.functions.len() > MAX_FUNCTIONS || !self.functions.contains_key(&self.entry) {
-            return fail("async Shell program needs an entry and at most 128 functions");
+        if self.functions.is_empty() || !self.functions.contains_key(&self.entry) {
+            return fail("async Shell program needs an entry function");
         }
         let mut segment_count = 0usize;
         let mut operation_count = 0usize;
@@ -64,9 +62,8 @@ impl Program {
                 return fail("async Shell function uses a reserved driver name");
             }
             if function.segments.is_empty() || function.segments.len() > crate::control::MAX_SEGMENTS {
-                return fail("async Shell function needs 1..=1024 segments");
+                return fail(format!("async Shell function needs 1..={} segments", crate::control::MAX_SEGMENTS));
             }
-            if function.segments.iter().filter(|segment| matches!(segment.exit, Exit::Await { .. })).count() > MAX_AWAITS { return fail("async Shell exceeds 256 awaits"); }
             let mut completion_bindings = None;
             segment_count = segment_count.checked_add(function.segments.len()).ok_or_else(|| Error("async segment count overflow".into()))?;
             for shape in function.parameters.iter().chain(function.result.iter()) {
@@ -334,7 +331,6 @@ fn lower_function(program: &ast::Program, source: &ast::Function, retained: &[Pa
             body.push(statement.clone());
             continue;
         };
-        if segments.len() >= MAX_AWAITS { return fail("async Shell function exceeds 256 awaits"); }
         if body.iter().any(has_return) { return fail("early return before a later await is not supported by Shell frames"); }
         if crate::builtins::is_io(&callee) || crate::builtins::is_local_actor(&callee)&&!crate::shared::external(&callee) {
             return fail("async Shell currently supports ordinary async functions and timers, not I/O or Actor operations");
@@ -410,7 +406,6 @@ pub fn lower(program: &ast::Program, entry: &str, bindings: &[Parameter]) -> Res
     for item in &program.items {
         let Item::Function(function) = item else { unreachable!("validated ordinary functions"); };
         if !function.is_async||crate::shared::external(&function.name) { continue; }
-        if functions.len() == MAX_FUNCTIONS { return fail("async Shell exceeds 128 functions"); }
         let retained = if function.name == entry { bindings } else { &[] };
         let lowered = lower_function(&typed, function, retained)?;
         if functions.insert(function.name.clone(), lowered).is_some() { return fail("duplicate async Shell function"); }

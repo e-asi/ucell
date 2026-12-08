@@ -137,7 +137,7 @@ impl Expansion<'_>{
     actions.extend(expanded.into_iter().map(Action::Statement));Ok((actions,variable(&accumulator)))
    },
    Expr::Unary{operator,operand}if operator=="try"=>{
-    if self.questions>=256{return fail("function exceeds 256 propagation sites");}self.questions+=1;
+    self.questions+=1;
     let result=self.hints.result.clone().ok_or_else(||Error("? requires an Option or Result return type".into()))?;
     if !matches!(result.name.as_str(),"Option"|"Result"){return fail("? requires an Option or Result return type");}
     let(mut actions,input)=self.expression(operand,Some(&result))?;let input_ty=self.hints.ty(&input,Some(&result));let input=self.save(&mut actions,input,input_ty.as_ref())?;

@@ -9,7 +9,6 @@ fn input(value: &Expr, condition: bool, ordinal: &mut usize) -> Result<Option<(S
     if await_call(value)?.is_none() {
         return fail("an awaited control input must normalize to a direct named await call");
     }
-    if *ordinal >= 256 { return fail("async function exceeds 256 awaited control inputs"); }
     let name = format!("{PREFIX}input{ordinal}"); *ordinal += 1;
     Ok(Some((Statement::Let { name: name.clone(),
         ty: condition.then(|| Type { name: "bool".into(), arguments: vec![] }), value: value.clone() }, Expr::Variable(name))))
@@ -250,10 +249,9 @@ mod tests {
     }
 
     #[test]
-    fn awaited_inputs_have_a_static_expansion_limit() {
-        let source=format!("async fn yes()->bool{{true}} async fn entry(){{{}}}","if await yes() -> begin end end ".repeat(257));
+    fn awaited_inputs_support_more_than_256_sites() {
+        let source=format!("async fn yes()->bool{{true}} async fn entry(){{{}}}","if await yes() -> begin end end ".repeat(260));
         let ast=celc_parser::parse(&source).unwrap();
-        let error=crate::owned::lower_program(&ast,"entry").err().unwrap();
-        assert!(error.0.contains("256 awaited control inputs"),"{error:?}");
+        crate::owned::lower_program(&ast,"entry").unwrap();
     }
 }

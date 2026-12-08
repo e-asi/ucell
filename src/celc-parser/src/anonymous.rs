@@ -3,6 +3,7 @@
 use super::*;
 pub const LAMBDA_INPUT: &str = "__cel_inferred_lambda_input";
 pub const LAMBDA_OUTPUT: &str = "__cel_inferred_lambda_output";
+pub const LAMBDA_CAPTURE: &str = "__cel_inferred_lambda_capture";
 impl Parser<'_> {
     pub(super) fn anonymous(&mut self) -> Result<Expr, Diagnostic> {
         let mut captures = Vec::new();
@@ -10,9 +11,6 @@ impl Parser<'_> {
         let mut names = HashSet::new();
         if self.eat("[") {
             while !self.at("]") {
-                if captures.len() >= 32 {
-                    return self.fail("anonymous function exceeds 32 captures");
-                }
                 let name = self.name()?;
                 if !names.insert(name.clone()) {
                     return self.fail("duplicate anonymous capture");
@@ -145,9 +143,6 @@ impl Parser<'_> {
             b = (b ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
         let name = format!("__cel_lambda_{a:016x}{b:016x}");
-        if self.lifted.len() >= 128 {
-            return self.fail("source exceeds 128 anonymous functions");
-        }
         self.lifted.push(Function {
             name: name.clone(),
             type_params: generics.iter().map(|(n, _)| n.clone()).collect(),

@@ -19,10 +19,8 @@ impl Parser<'_> {
         while !self.at("}") && !self.eof() {
             if self.eat("type") {
                 let name = self.name()?;
-                if name == "Self" || !names.insert(name.clone()) || associated_types.len() >= 32 {
-                    return self.fail(
-                        "duplicate/reserved associated type or more than 32 associated types",
-                    );
+                if name == "Self" || !names.insert(name.clone()) {
+                    return self.fail("duplicate or reserved associated type");
                 }
                 let bound = if self.eat(":") {
                     Some(self.trait_bounds()?)
@@ -54,8 +52,8 @@ impl Parser<'_> {
             };
             self.type_scope = previous;
             self.where_scope = previous_where;
-            if !names.insert(method.clone()) || methods.len() >= 64 {
-                return self.fail("duplicate trait method or more than 64 methods");
+            if !names.insert(method.clone()) {
+                return self.fail("duplicate trait method");
             }
             methods.push(TraitMethod {
                 has_default,
@@ -119,10 +117,8 @@ impl Parser<'_> {
                     return self.fail("associated type definitions require a trait impl");
                 }
                 let name = self.name()?;
-                if name == "Self" || !names.insert(name.clone()) || associated_types.len() >= 32 {
-                    return self.fail(
-                        "duplicate/reserved associated type or more than 32 associated types",
-                    );
+                if name == "Self" || !names.insert(name.clone()) {
+                    return self.fail("duplicate or reserved associated type");
                 }
                 self.expect("=")?;
                 let ty = self.ty()?;
@@ -137,8 +133,8 @@ impl Parser<'_> {
                 return self
                     .fail("impl methods inherit impl where constraints");
             }
-            if !names.insert(f.name.clone()) || methods.len() >= 64 {
-                return self.fail("duplicate impl method or more than 64 methods");
+            if !names.insert(f.name.clone()) {
+                return self.fail("duplicate impl method");
             }
             methods.push(f);
         }

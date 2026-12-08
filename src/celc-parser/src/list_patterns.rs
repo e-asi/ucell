@@ -43,10 +43,39 @@ pub const LINKED_SCAN: &str = "__cel_mod_3_std_4_list__scan_pattern_prefix";
 pub const LINKED_IS_CONS: &str = "__cel_mod_3_std_4_list__pattern_is_cons";
 pub const LINKED_HEAD: &str = "__cel_mod_3_std_4_list__pattern_head";
 pub const LINKED_TAIL: &str = "__cel_mod_3_std_4_list__pattern_tail";
-const MAX_PREFIX_ELEMENTS: usize = 60;
 const MAX_PATTERN_DEPTH: usize = 128;
-// The final bit also represents lengths above the maximum fixed prefix.
-const ALL_PREFIX_LENGTHS: u64 = (1 << (MAX_PREFIX_ELEMENTS + 2)) - 1;
+
+#[derive(Default)]
+struct LengthCoverage {
+    exact: HashSet<usize>,
+    tail_from: Option<usize>,
+}
+
+impl LengthCoverage {
+    fn covers(&self, length: usize) -> bool {
+        self.exact.contains(&length) || self.tail_from.is_some_and(|start| length >= start)
+    }
+    fn covers_pattern(&self, list: &ListPattern) -> bool {
+        if list.tail.is_some() {
+            self.tail_from.is_some_and(|start| (list.heads.len()..start).all(|len| self.exact.contains(&len)))
+        } else {
+            self.covers(list.heads.len())
+        }
+    }
+    fn add(&mut self, list: &ListPattern) {
+        if list.tail.is_some() {
+            self.tail_from = Some(self.tail_from.map_or(list.heads.len(), |start| start.min(list.heads.len())));
+        } else {
+            self.exact.insert(list.heads.len());
+        }
+    }
+    fn complete(&self) -> bool {
+        self.tail_from.is_some_and(|start| (0..start).all(|len| self.exact.contains(&len)))
+    }
+    fn u64_mask(&self) -> u64 {
+        (0..64).fold(0u64, |mask, length| mask | (u64::from(self.covers(length)) << length))
+    }
+}
 
 pub fn indexed_pattern_type(source: &Type, tail: bool) -> Option<Type> {
     match (source.name.as_str(), tail) {
@@ -333,11 +362,6 @@ impl ListPattern {
         if self.tail.is_some() { length >= self.heads.len() } else { length == self.heads.len() }
     }
 
-    fn length_mask(&self) -> u64 {
-        if self.tail.is_some() { ALL_PREFIX_LENGTHS & (u64::MAX << self.heads.len()) }
-        else { 1 << self.heads.len() }
-    }
-
     fn constrained(&self) -> bool {
         self.heads.iter().any(|head| !matches!(head, ListElement::Binding(_)))
     }
@@ -596,8 +620,10 @@ impl Parser<'_> {
     }
 
     fn starts_pattern_literal(&self) -> bool {
-        self.at("true") || self.at("false") || matches!(self.current().kind,
+        self.at("true") || self.at("false") || matches!(&self.current().kind,
             Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::Atom(_) | Kind::Symbol("-"))
+            || (matches!(&self.current().kind, Kind::Ident(name) if self.constants.contains_key(name))
+                && !matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(Kind::Symbol("="))))
     }
 
     fn is_typed_binding_after_colon(tokens: &[Token]) -> bool {
@@ -858,9 +884,6 @@ impl Parser<'_> {
         }
         let mut heads = vec![self.list_element_pattern(depth)?];
         while self.eat(",") {
-            if heads.len() >= MAX_PREFIX_ELEMENTS {
-                return self.fail(format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements"));
-            }
             heads.push(self.list_element_pattern(depth)?);
         }
         let tail = if self.eat("|") {
@@ -868,9 +891,6 @@ impl Parser<'_> {
                 // Both prefixes match the same spine. Flatten them so that
                 // length checks, bindings and reachability share one pattern.
                 let suffix = self.parse_list_pattern(depth + 1)?;
-                if heads.len() + suffix.heads.len() > MAX_PREFIX_ELEMENTS {
-                    return self.fail(format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements"));
-                }
                 heads.extend(suffix.heads);
                 suffix.tail
             } else {
@@ -970,7 +990,7 @@ impl Parser<'_> {
             let mut bools = HashSet::new();
             let mut literals = HashSet::new();
             let mut binary_coverage = BinaryCoverage::default();
-            let mut bracket_coverage = 0u64;
+            let mut bracket_coverage = LengthCoverage::default();
             let mut wildcard_index = 0;
             for &(index, variant, guard) in &group {
                 dispatch.wildcard_guards(&mut body, &mut wildcard_index, index);
@@ -1000,12 +1020,11 @@ impl Parser<'_> {
                         complete = binary_coverage.complete();
                     }
                     if let ListElement::Nested(list) = pattern.as_ref() {
-                        let lengths = list.length_mask();
-                        if lengths & !bracket_coverage == 0 {
+                        if bracket_coverage.covers_pattern(list) {
                             return self.fail(format!("case branch {} is unreachable", index + 1));
                         }
-                        if !guarded && !list.constrained() && repeated.is_empty() { bracket_coverage |= lengths; }
-                        complete = bracket_coverage == ALL_PREFIX_LENGTHS;
+                        if !guarded && !list.constrained() && repeated.is_empty() { bracket_coverage.add(list); }
+                        complete = bracket_coverage.complete();
                     }
                     let subject = || pattern.probe(Expr::Variable(binding.clone()));
                     let test = test_element(pattern, subject()).unwrap_or(Expr::Boolean(true));
@@ -1029,7 +1048,7 @@ impl Parser<'_> {
                     // The compiler replaces this arm with a wildcard only
                     // when every value of the typed payload is covered.
                     let selection = call(SEQUENCE_COVERAGE, vec![
-                        Expr::UnsignedInteger(0), Expr::Variable(binding.clone()), Expr::UnsignedInteger(bracket_coverage),
+                        Expr::UnsignedInteger(0), Expr::Variable(binding.clone()), Expr::UnsignedInteger(bracket_coverage.u64_mask()),
                     ]);
                     body.push(Statement::Match { scrutinee: selection, arms: vec![
                         MatchArm { pattern: Pattern::UnsignedInteger(0), body: Vec::new() },
@@ -1587,7 +1606,7 @@ impl Parser<'_> {
         let mut body = vec![
             binding(scanned.clone(), call(SCAN, vec![scrutinee, Expr::UnsignedInteger(cutoff as u64)])),
         ];
-        let coverage = (0..=MAX_PREFIX_ELEMENTS).fold(0u64, |mask, length|
+        let coverage = (0..64usize).fold(0u64, |mask, length|
             mask | (u64::from(selections[length.min(cutoff)].is_some()) << length));
         let unique_len_dispatch = !has_tests && exhaustive && {
             let mut used = vec![false; arms.len()];
@@ -2161,11 +2180,10 @@ mod tests {
     }
 
     #[test]
-    fn tail_patterns_share_the_prefix_limit() {
-        let prefix = vec!["_"; MAX_PREFIX_ELEMENTS - 1].join(", ");
+    fn list_patterns_support_more_than_60_prefix_elements() {
+        let prefix = vec!["_"; 75].join(", ");
         let source = |suffix: &str| format!("fn main()->i64 {{ case items of [{prefix} | {suffix}] -> 1; _ -> 0 end }}");
         assert!(parse(&source("[_]")).is_ok());
-        let Err(errors) = parse(&source("[_, _]")) else { panic!("accepted more than 32 prefix elements"); };
-        assert!(errors.iter().any(|error| error.message == format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements")));
+        assert!(parse(&source("[_, _]")).is_ok());
     }
 }

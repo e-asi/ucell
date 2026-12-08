@@ -149,9 +149,7 @@ impl OwnedPlan{
  pub fn segments(&self)->&[Segment]{&self.segments}
  pub fn helpers(&self)->&[Function]{&self.helpers}
  pub fn verify(&self)->Result<()>{
-  if self.helpers.len()>=1024{return fail("async call program exceeds 1024 functions");}
-  if self.segments.is_empty()||self.segments.len()>crate::control::MAX_SEGMENTS{return fail("Owned async needs 1..=1024 segments");}
-  if self.segments.iter().filter(|segment|matches!(segment.exit,SegmentExit::Await{..})).count()>256{return fail("Owned async exceeds 256 awaits");}
+  if self.segments.is_empty()||self.segments.len()>crate::control::MAX_SEGMENTS{return fail(format!("Owned async needs 1..={} segments",crate::control::MAX_SEGMENTS));}
   if self.segments[0].function.signature.parameters!=self.parameters{return fail("Owned async entry signature mismatch");}
   for segment in &self.segments{
    let function=&segment.function;
@@ -361,7 +359,6 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
    }
    body.push(statement.clone());continue;
   };
-  if segments.len()>=256{return fail("Owned async exceeds 256 awaits");}
   if body.iter().any(has_return){return fail("early return before a later await is not supported by Owned frames");}
   let target=functions.get(callee.as_str()).copied().ok_or_else(||Error(format!("Owned await needs a declared signature for {callee}")))?;
   if !target.type_params.is_empty()||target.params.len()!=args.len(){return fail("Owned await requires a concrete matching callee signature");}
