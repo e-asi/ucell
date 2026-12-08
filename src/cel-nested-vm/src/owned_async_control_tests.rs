@@ -3329,3 +3329,63 @@ fn reset_reusable_clears_suspended_native_fiber() {
     };
     assert_eq!(out, Poll::Complete(Some(Value::U64(7))));
 }
+
+#[test]
+fn native_fiber_flushes_shared_output_on_yield_and_preserves_output_on_cancel() {
+    let source_a = "async fn entry(n:u64)->u64{
+        print(\"AAAA\");
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + i; i += 1; }
+        return acc;
+    }";
+    let source_b = "async fn entry(n:u64)->u64{
+        print(\"BBBB\");
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + i; i += 1; }
+        return acc;
+    }";
+    // 1. Shared 6-byte output budget: A prints 4 bytes ("AAAA") and yields;
+    //    B must see only 2 bytes left and fail, while A retains its output and completes.
+    let shared_out = Arc::new(OutputBudget::new(6));
+    let mut a = frame(
+        source_a,
+        &[Value::U64(5_000)],
+        Options {
+            shared_output: Some(Arc::clone(&shared_out)),
+            ..Options::default()
+        },
+    );
+    let mut b = frame(
+        source_b,
+        &[Value::U64(10)],
+        Options {
+            shared_output: Some(Arc::clone(&shared_out)),
+            ..Options::default()
+        },
+    );
+    assert_eq!(a.poll(64), Poll::Yielded);
+    assert_eq!(a.output(), b"AAAA");
+    let out_b = loop {
+        match b.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out_b, Poll::Failed(Error::OutputExceeded));
+    let out_a = loop {
+        match a.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out_a, Poll::Complete(Some(Value::U64(12_497_500))));
+    assert_eq!(a.output(), b"AAAA");
+
+    // 2. Cancelling a suspended fiber preserves output flushed prior to yield.
+    let mut c = frame(source_a, &[Value::U64(5_000)], Options::default());
+    assert_eq!(c.poll(64), Poll::Yielded);
+    assert_eq!(c.output(), b"AAAA");
+    c.cancel();
+    assert_eq!(c.poll(64), Poll::Failed(Error::Cancelled));
+    assert_eq!(c.output(), b"AAAA");
+}

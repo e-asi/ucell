@@ -78,14 +78,18 @@ fn direct_raw_read_and_write_reject_non_owner_and_zero_actor_id() {
     let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
     let direct = reactor.direct_tcp(socket).expect("plain TCP stream exposes DirectTcp");
 
-    // Unowned socket (owner == 0) must reject even actor_id == 0.
+    // Unowned socket (owner == 0) must reject even actor_id == 0 and empty writes.
     assert!(matches!(direct.try_write_raw_partial(0, b"nope", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(0, b"", 64), DirectWrite::Retry));
     assert!(direct.try_read_raw(0, 64, 0).is_none());
 
-    // Once owned by actor 42, non-owner and 0 are rejected while owner 42 succeeds.
+    // Once owned by actor 42, non-owner and 0 are rejected (including empty writes) while owner 42 succeeds.
     direct.set_owner(42);
     assert!(matches!(direct.try_write_raw_partial(99, b"nope", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(99, b"", 64), DirectWrite::Retry));
     assert!(matches!(direct.try_write_raw_partial(0, b"nope", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(0, b"", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(42, b"", 64), DirectWrite::Complete(0)));
     assert!(matches!(direct.try_write_raw_partial(42, b"hello", 64), DirectWrite::Complete(5)));
     let mut buf = [0u8; 5];
     peer.read_exact(&mut buf).unwrap();
@@ -96,6 +100,59 @@ fn direct_raw_read_and_write_reject_non_owner_and_zero_actor_id() {
     assert!(direct.try_read_raw(0, 64, 0).is_none());
     let received = direct.try_read_raw(42, 64, 50_000).expect("owner direct raw read");
     assert_eq!(&received, b"world");
+}
+
+#[test]
+fn concurrent_writes_queue_in_order_and_cancel_queued_write_preserves_stream() {
+    let mut reactor = Reactor::new(4, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // Queue three concurrent writes on the same socket before polling.
+    reactor.submit(10, Request::Write(socket, b"first-".to_vec()), deadline).unwrap();
+    reactor.submit(11, Request::Write(socket, b"CANCEL-".to_vec()), deadline).unwrap();
+    reactor.submit(12, Request::Write(socket, b"third".to_vec()), deadline).unwrap();
+
+    // Cancelling a queued (not-yet-started) write must not close or corrupt the stream.
+    assert!(reactor.cancel(11));
+
+    let mut done_ids = Vec::new();
+    let until = Instant::now() + Duration::from_secs(2);
+    while done_ids.len() < 2 {
+        assert!(Instant::now() < until, "timed out waiting for queued writes: {done_ids:?}");
+        for c in reactor.poll(Duration::from_millis(5)).unwrap() {
+            assert!(c.result.is_ok(), "unexpected error on id {}: {:?}", c.id, c.result);
+            done_ids.push(c.id);
+        }
+    }
+    assert_eq!(done_ids, vec![10, 12]);
+    assert!(reactor.is_idle(socket));
+
+    let mut received = [0u8; 11];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"first-third");
+}
+
+#[test]
+fn write_queue_enforces_max_queued_writes_bound() {
+    let mut reactor = Reactor::new(4, MAX_QUEUED_WRITES + 8).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let _peer = Peer::connect(address).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // 1 active write + MAX_QUEUED_WRITES queued writes are admitted.
+    for i in 0..=(MAX_QUEUED_WRITES as u64) {
+        reactor.submit(100 + i, Request::Write(socket, b"x".to_vec()), deadline).unwrap();
+    }
+    // Next write exceeds the per-socket queue bound and fails with WouldBlock.
+    let err = reactor
+        .submit(1000, Request::Write(socket, b"overflow".to_vec()), deadline)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 }
 
 #[test]

@@ -1041,9 +1041,11 @@ impl Frame{
    if let Some(mut active)=self.native_fiber.take(){
     if let Err(err)=self.check_control(){return self.fail(err);}
     let step_quantum=u64::from(quantum);
+    let max_output_bytes=self.options.available_output(self.output_used);
     let host_arg=if active.kind==HelperKind::Pure{None}else{send_host};
-    match active.session.poll(step_quantum,host_arg,self.options.cancel.as_ref(),self.options.deadline){
-     crate::cranelift_jit::fiber::FiberPoll::Yielded{fuel_consumed}=>{
+    match active.session.poll(step_quantum,max_output_bytes,host_arg,self.options.cancel.as_ref(),self.options.deadline){
+     crate::cranelift_jit::fiber::FiberPoll::Yielded{fuel_consumed,output}=>{
+      if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
       if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
       self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
       self.stats.backend="cranelift-jit";
@@ -1157,7 +1159,7 @@ impl Frame{
            ..crate::eval::Options::default()
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
-          let use_fiber=!meta.acyclic || quantum<512;
+          let use_fiber=!meta.acyclic;
           if use_fiber {
            if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
             Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,
@@ -2146,7 +2148,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          deadline:self.frame.options.deadline,
          ..crate::eval::Options::default()
         };
-        if can_fiber && (!meta.acyclic || budget<512) {
+        if can_fiber && !meta.acyclic {
          if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
           Arc::clone(&compiled_arc),name.to_owned(),arg_vals,jit_opts,false,
          ){

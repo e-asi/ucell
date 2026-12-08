@@ -1076,6 +1076,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                             Ok(())
                         },
                     );
+                    drop(slot);
                     if mem_fault {
                         return Some(FAULT_MEMORY as u8);
                     }

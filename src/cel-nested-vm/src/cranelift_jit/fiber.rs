@@ -124,6 +124,7 @@ unsafe impl Stack for PooledStack {
 /// the duration of a single scheduler poll turn.
 pub(crate) struct FiberResume {
     pub(super) quantum_limit: u64,
+    pub(super) max_output_bytes: usize,
     pub(super) table_point_host: Option<*const dyn DirectSendHost>,
     pub(super) pdict_cell: Option<*const RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(super) table_registry: Option<(u64, *const crate::concurrent::Registry)>,
@@ -141,6 +142,7 @@ unsafe impl Send for FiberResume {}
 impl FiberResume {
     fn from_turn(
         quantum: u64,
+        max_output_bytes: usize,
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
@@ -162,6 +164,7 @@ impl FiberResume {
         });
         Self {
             quantum_limit: quantum,
+            max_output_bytes,
             table_point_host: host_ptr,
             pdict_cell,
             table_registry,
@@ -175,6 +178,7 @@ impl FiberResume {
     fn abort(fault: u32) -> Self {
         Self {
             quantum_limit: 0,
+            max_output_bytes: 0,
             table_point_host: None,
             pdict_cell: None,
             table_registry: None,
@@ -188,11 +192,12 @@ impl FiberResume {
 
 pub(crate) struct FiberYield {
     pub(super) fuel_consumed: u64,
+    pub(super) output: Vec<u8>,
 }
 
 /// Outcome of polling a `NativeFiberSession` for one scheduler slice.
 pub(crate) enum FiberPoll {
-    Yielded { fuel_consumed: u64 },
+    Yielded { fuel_consumed: u64, output: Vec<u8> },
     Complete { outcome: Outcome, remaining_fuel: u64 },
 }
 
@@ -217,10 +222,12 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
 
     let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
     ctx.last_yield_fuel = ctx.fuel_used;
+    let output = std::mem::take(&mut ctx.output);
 
     let yielder = unsafe { &*(ctx.fiber_yielder as *const Yielder<FiberResume, FiberYield>) };
     let resume = yielder.suspend(FiberYield {
         fuel_consumed: delta,
+        output,
     });
 
     if resume.force_fault != 0 {
@@ -237,6 +244,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     ctx.cancel_ptr = resume.cancel_ptr;
     ctx.has_deadline = resume.has_deadline;
     ctx.deadline = resume.deadline;
+    ctx.max_output_bytes = resume.max_output_bytes;
 
     if !ctx.cancel_ptr.is_null() {
         let flag = unsafe { &*ctx.cancel_ptr };
@@ -295,17 +303,19 @@ impl NativeFiberSession {
     pub(crate) fn poll(
         &mut self,
         quantum: u64,
+        max_output_bytes: usize,
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
     ) -> FiberPoll {
         let coro = self.coro.as_mut().expect("polled completed NativeFiberSession");
-        let resume = FiberResume::from_turn(quantum, table_point_host, cancel, deadline);
+        let resume = FiberResume::from_turn(quantum, max_output_bytes, table_point_host, cancel, deadline);
         match coro.resume(resume) {
             CoroutineResult::Yield(y) => {
                 self.fuel_reported = self.fuel_reported.saturating_add(y.fuel_consumed);
                 FiberPoll::Yielded {
                     fuel_consumed: y.fuel_consumed,
+                    output: y.output,
                 }
             }
             CoroutineResult::Return(outcome) => {

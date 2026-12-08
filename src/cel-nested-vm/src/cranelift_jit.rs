@@ -1854,6 +1854,7 @@ impl CompiledProgram {
         let table_point_host = first_resume.table_point_host.map(|p| unsafe { &*p });
         let mut turn_opts = base_options.clone();
         turn_opts.deadline = first_resume.has_deadline.then_some(first_resume.deadline);
+        turn_opts.max_output_bytes = first_resume.max_output_bytes;
         self.run_with_hosts_inner(
             entry,
             parameters,
