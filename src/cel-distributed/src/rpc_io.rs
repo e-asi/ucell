@@ -6,8 +6,7 @@ fn reject(shared:&Arc<Shared>,name:&NodeName,session:u64,mut packet:Packet,messa
 }
 fn failed_write(shared:&Shared,name:&NodeName,job:Write,error:Error){
  if let Some(reference)=job.reference{
-  let waiting={let mut map=lock(&shared.waiting);
-   if map.get(&reference).is_some_and(|entry|entry.peer==*name&&entry.session==job.session&&job.alive.as_ref().is_some_and(|alive|Arc::ptr_eq(alive,&entry.alive))){map.remove(&reference)}else{None}};
+  let waiting=shared.waiting.remove_if(reference,|entry|entry.peer==*name&&entry.session==job.session&&job.alive.as_ref().is_some_and(|alive|Arc::ptr_eq(alive,&entry.alive)));
   if let Some(waiting)=waiting{finish(waiting,Err(error),None);}
  }
  if let Some(ack)=job.ack{let _=ack.try_send(Err(error));}
@@ -186,7 +185,7 @@ pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Wri
    continue;
   }
   let next=if peer.active.load(Ordering::Acquire)==0{None}else{
-   lock(&shared.waiting).values().filter(|entry|entry.peer==name).map(|entry|entry.at).min()
+   shared.waiting.min_deadline_for_peer(&name)
   };
   let mut state=lock(&peer.state);
   if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(&shared,&name,session){continue;}
@@ -247,7 +246,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
   (lease,CreditCustody{shared:Arc::downgrade(shared),peer:name.clone(),session,bytes:bytes as u64,response})
  };
  if matches!(packet.kind,Kind::Found|Kind::Reply|Kind::Error|Kind::Spawned|Kind::Stopped|Kind::GroupChanged|Kind::GroupMembers|Kind::Released){
-  let measured=crate::perf::Marker::new();let mut waiting=lock(&shared.waiting);let std::collections::hash_map::Entry::Occupied(entry)=waiting.entry(packet.reference) else{return Ok(());};
+  let measured=crate::perf::Marker::new();let mut waiting=shared.waiting.lock_shard(packet.reference);let std::collections::hash_map::Entry::Occupied(entry)=waiting.entry(packet.reference) else{return Ok(());};
   let expected=entry.get();
   let found=matches!(packet.kind,Kind::Found|Kind::Spawned);
   let valid_kind=packet.kind==Kind::Error||match expected.packet.kind{
@@ -258,10 +257,10 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    ||!valid_kind||(found&&(packet.route.owner!=lease.info().peer.id||packet.route.owner_epoch!=lease.info().peer.incarnation))
    ||(!found&&packet.route!=expected.packet.route){return Err(Error::Protocol);}
   if Instant::now()>=expected.at{
-   let expected=entry.remove();drop(waiting);finish(expected,Err(Error::Timeout),None);return Ok(());
+   let expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);finish(expected,Err(Error::Timeout),None);return Ok(());
   }
   if packet.kind==Kind::Reply&&packet.body.len()>expected.reply_limit{
-   let expected=entry.remove();drop(waiting);
+   let expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);
    drop(packet);drop(credit);
    finish(expected,Err(Error::Limit),None);return Ok(());
   }
@@ -277,7 +276,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    },
    Kind::Reply=>Answer::Reply(packet.body),Kind::Error=>Answer::Rejected(String::from_utf8(packet.body).map_err(|_|Error::Protocol)?),_=>return Err(Error::Protocol),
   };
-  let mut expected=entry.remove();drop(waiting);measured.record(crate::perf::Stage::ReplyMatch);
+  let mut expected=entry.remove();drop(waiting);shared.waiting.count.fetch_sub(1,Ordering::AcqRel);measured.record(crate::perf::Stage::ReplyMatch);
   let actual_bytes=match &answer{Answer::Reply(body)=>body.len(),Answer::Rejected(msg)=>msg.len(),_=>0};
   if expected.bytes.settle(actual_bytes).is_err(){
    drop(answer);drop(credit);

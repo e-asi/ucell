@@ -84,7 +84,99 @@ impl EventLog{
 /// Diagnostic journal; overflow is explicit. Correctness uses fenced state,
 /// not this bounded journal, and Actor monitor delivery is a separate API.
 pub struct EventBatch{pub events:Vec<NodeEvent>,pub dropped:u64}
-struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:Mutex<HashMap<Reference,Waiting>>,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
+const WAITING_SHARDS:usize=16;
+#[derive(Default)]
+struct FastRefHasher(u64);
+impl std::hash::Hasher for FastRefHasher{
+ #[inline] fn finish(&self)->u64{self.0}
+ #[inline] fn write(&mut self,bytes:&[u8]){for &b in bytes{self.0=(self.0.rotate_left(5)^(b as u64)).wrapping_mul(0x517cc1b727220a95);}}
+ #[inline] fn write_u64(&mut self,i:u64){self.0=(self.0.rotate_left(5)^i).wrapping_mul(0x517cc1b727220a95);}
+}
+type FastRefMap<V>=HashMap<Reference,V,std::hash::BuildHasherDefault<FastRefHasher>>;
+#[repr(align(64))]
+struct WaitingShard{
+ map:Mutex<FastRefMap<Waiting>>,
+}
+struct WaitingTable{
+ shards:[WaitingShard;WAITING_SHARDS],
+ count:AtomicUsize,
+}
+impl WaitingTable{
+ fn new()->Self{
+  Self{shards:std::array::from_fn(|_|WaitingShard{map:Mutex::new(HashMap::default())}),count:AtomicUsize::new(0)}
+ }
+ #[inline]
+ fn shard_idx(reference:Reference)->usize{
+  let serial=reference.parts()[2];
+  let h=serial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+  ((h^(h>>32)) as usize)&(WAITING_SHARDS-1)
+ }
+ #[inline]
+ fn lock_shard(&self,reference:Reference)->MutexGuard<'_,FastRefMap<Waiting>>{
+  lock(&self.shards[Self::shard_idx(reference)].map)
+ }
+ fn insert(&self,reference:Reference,value:Waiting)->Result<(),Error>{
+  let mut cur=self.count.load(Ordering::Acquire);
+  loop{
+   if cur>=CAPACITY{return Err(Error::Full);}
+   match self.count.compare_exchange_weak(cur,cur+1,Ordering::AcqRel,Ordering::Acquire){
+    Ok(_)=>break,
+    Err(next)=>cur=next,
+   }
+  }
+  let mut map=self.lock_shard(reference);
+  if let std::collections::hash_map::Entry::Vacant(entry)=map.entry(reference){
+   entry.insert(value);
+   Ok(())
+  }else{
+   drop(map);
+   self.count.fetch_sub(1,Ordering::AcqRel);
+   Err(Error::Full)
+  }
+ }
+ fn remove_if(&self,reference:Reference,pred:impl FnOnce(&Waiting)->bool)->Option<Waiting>{
+  let mut map=self.lock_shard(reference);
+  let removed=if map.get(&reference).is_some_and(pred){map.remove(&reference)}else{None};
+  drop(map);
+  if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
+  removed
+ }
+ fn drain_matching(&self,mut pred:impl FnMut(&Waiting)->bool)->Vec<Waiting>{
+  let mut out=Vec::new();
+  for shard in &self.shards{
+   let mut map=lock(&shard.map);
+   let ids:Vec<Reference>=map.iter().filter(|(_,v)|pred(v)).map(|(id,_)|*id).collect();
+   let mut removed=0usize;
+   for id in ids{
+    if let Some(v)=map.remove(&id){out.push(v);removed+=1;}
+   }
+   drop(map);
+   if removed>0{self.count.fetch_sub(removed,Ordering::AcqRel);}
+  }
+  out
+ }
+ fn min_deadline_for_peer(&self,name:&NodeName)->Option<Instant>{
+  let mut best:Option<Instant>=None;
+  for shard in &self.shards{
+   let map=lock(&shard.map);
+   for entry in map.values(){
+    if &entry.peer==name{
+     best=Some(best.map_or(entry.at,|cur|cur.min(entry.at)));
+    }
+   }
+  }
+  best
+ }
+ #[cfg(test)]
+ fn is_empty(&self)->bool{self.count.load(Ordering::Acquire)==0}
+ #[cfg(test)]
+ fn remove_raw(&self,reference:Reference)->Option<Waiting>{
+  let removed=self.lock_shard(reference).remove(&reference);
+  if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
+  removed
+ }
+}
+struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
  request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
@@ -104,7 +196,7 @@ impl Observer{
 }
 pub struct Pending{shared:Arc<Shared>,reference:Reference,receiver:completion::Receiver<Completion>,at:Instant,alive:Arc<completion::Cell<Completion>>,reactor:usize}
 impl Pending{
- fn remove(&self){let mut waiting=lock(&self.shared.waiting);if waiting.get(&self.reference).is_some_and(|entry|Arc::ptr_eq(&entry.alive,&self.alive)){waiting.remove(&self.reference);}}
+ fn remove(&self){let _=self.shared.waiting.remove_if(self.reference,|entry|Arc::ptr_eq(&entry.alive,&self.alive));}
  pub fn poll(&mut self)->Result<Option<Completion>,Error>{match self.receiver.try_recv(){
   Ok(value)=>{value.ready_at.record(crate::perf::Stage::CallerWake);Ok(Some(value))},Err(TryRecvError::Disconnected)=>Err(Error::DeliveryUnknown),Err(TryRecvError::Empty)=>{
    if Instant::now()>=self.at{self.remove();self.alive.store(false,Ordering::Release);Err(Error::Timeout)}else{Ok(None)}
@@ -263,7 +355,7 @@ impl Endpoint{
   }
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
-  let shared=Arc::new(Shared{local,peers,waiting:Mutex::new(HashMap::new()),exports:Mutex::new(BTreeMap::new()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
+  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:Mutex::new(BTreeMap::new()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
    request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
@@ -437,16 +529,16 @@ if exports.len()>=128||exports.contains_key(name){return Err(Error::Full);}
   let target = self.shared.peers.get(peer).ok_or(missing_peer)?;
   let active = Arc::clone(&target.active);
   let mut metadata=packet.header();if packet.kind==Kind::Release{metadata.body=packet.body.clone();}
-    {let mut waiting=lock(&self.shared.waiting);if waiting.len()>=CAPACITY{return Err(Error::Full);}
-     let std::collections::hash_map::Entry::Vacant(entry)=waiting.entry(reference) else{return Err(Error::Full);};
    active.fetch_add(1,Ordering::AcqRel);
-     entry.insert(Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}});}
+   if let Err(err)=self.shared.waiting.insert(reference,Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}}){
+    return Err(err);
+   }
   let measured = crate::perf::Marker::new();
   let mut payload = wire::encode_reusing_validated(&mut packet);
   measured.record(crate::perf::Stage::RequestEncode);
   let context = WriteContext { alive: Some(Arc::clone(&alive)), ack: None, credit: None };
   if let Err(error) = enqueue_payload(&self.shared, peer, session, &packet, &mut payload, context) {
-   let mut waiting=lock(&self.shared.waiting);if waiting.get(&reference).is_some_and(|entry|Arc::ptr_eq(&entry.alive,&alive)){waiting.remove(&reference);}return Err(error);
+   let _=self.shared.waiting.remove_if(reference,|entry|Arc::ptr_eq(&entry.alive,&alive));return Err(error);
   }
   began.record(crate::perf::Stage::RequestSubmit);
   Ok(Pending{shared:Arc::clone(&self.shared),reference,receiver,at,alive,reactor:target.reactor})
@@ -524,10 +616,11 @@ fn finish(waiting:Waiting,result:Result<Answer,Error>,credit:Option<CreditCustod
  if notify{if let Some(wake)=wake{crate::perf::Marker::new().record(crate::perf::Stage::CallerNotify);let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||wake()));}}
 }
 fn fail_peer(shared:&Shared,name:&NodeName,session:u64,error:Error){
- let pending={let mut waiting=lock(&shared.waiting);let ids=waiting.iter().filter(|(_,v)|&v.peer==name&&v.session==session).map(|(id,_)|*id).collect::<Vec<_>>();ids.into_iter().filter_map(|id|waiting.remove(&id)).collect::<Vec<_>>()};
+ let pending=shared.waiting.drain_matching(|v|&v.peer==name&&v.session==session);
  for waiting in pending{finish(waiting,Err(error),None);}
 }
 fn expire(shared:&Shared,name:&NodeName){
- let expired={let mut waiting=lock(&shared.waiting);let now=Instant::now();let ids=waiting.iter().filter(|(_,v)|&v.peer==name&&now>=v.at).map(|(id,_)|*id).collect::<Vec<_>>();ids.into_iter().filter_map(|id|waiting.remove(&id)).collect::<Vec<_>>()};
+ let now=Instant::now();
+ let expired=shared.waiting.drain_matching(|v|&v.peer==name&&now>=v.at);
  for waiting in expired{finish(waiting,Err(Error::Timeout),None);}
 }

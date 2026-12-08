@@ -187,7 +187,7 @@ fn blocking_wait_drives_serial_reply_without_the_async_callback(){
  let worker=thread::spawn(move||pending.wait(Duration::from_secs(2)).unwrap().into_result().unwrap());
  until(||cell.blocking());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();
  assert!(matches!(worker.join().unwrap(),Answer::Reply(bytes) if bytes==vec![3;20]));
- assert_eq!(wakes.load(Ordering::Acquire),0);assert!(lock(&ah.shared.waiting).is_empty());
+ assert_eq!(wakes.load(Ordering::Acquire),0);assert!(ah.shared.waiting.is_empty());
  assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
 }
 #[test]
@@ -203,7 +203,7 @@ fn concurrent_blocking_waits_match_out_of_order_replies(){
  first_incoming.reply(vec![1]).map_err(|(error,_,_)|error).unwrap().wait(Duration::from_secs(1)).unwrap();
  assert!(matches!(first_waiter.join().unwrap(),Answer::Reply(bytes) if bytes==[1]));
  assert!(matches!(second_waiter.join().unwrap(),Answer::Reply(bytes) if bytes==[2]));
- assert!(lock(&ah.shared.waiting).is_empty());
+ assert!(ah.shared.waiting.is_empty());
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn blocking_timeout_cancels_local_pending_and_late_reply_releases_credit(){
  let(a,b)=endpoints(2);let(ah,bh)=(a.handle(),b.handle());let target=binding(&ah,&bh.local().name);
  let pending=request(&ah,&target,Reference::fresh().unwrap());let held=receive(&b);
  assert!(matches!(pending.wait(Duration::from_millis(5)),Err(Error::Timeout)));
- assert!(lock(&ah.shared.waiting).is_empty());assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
+ assert!(ah.shared.waiting.is_empty());assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
  reply(held).wait(Duration::from_secs(1)).unwrap();
  until(||bh.peer_info(&ah.local().name).unwrap().reply_credit_frames==2);
  let pending=request(&ah,&target,Reference::fresh().unwrap());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();
@@ -305,7 +305,7 @@ fn rejected_binding_releases_request_slots_and_does_not_cross_incarnations(){
  let mut stale=target.clone();stale.address.owner_epoch+=1;
  assert!(matches!(ah.request(&stale,Reference::fresh().unwrap(),1,vec![],Duration::from_secs(1)),Err(Error::StaleBinding)));
  assert!(matches!(ah.stop_remote(&stale,Duration::from_secs(1)),Err(Error::StaleBinding)));
- assert!(lock(&ah.shared.waiting).is_empty());assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
+ assert!(ah.shared.waiting.is_empty());assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
  let peer=&ah.shared.peers[&target.peer];assert_eq!(peer.active.load(Ordering::Acquire),0);assert_eq!(peer.writes.load(Ordering::Acquire),0);
  let mut pending=request(&ah,&target,Reference::fresh().unwrap());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();assert_reply(&mut pending);
 }
@@ -315,7 +315,7 @@ fn cancellation_after_response_claim_does_not_wake_an_abandoned_caller(){
  let wakes=Arc::new(AtomicUsize::new(0));let signal=Arc::clone(&wakes);
  let ah=a.handle().with_completion_waker(Arc::new(move||{signal.fetch_add(1,Ordering::Relaxed);}));
  let reference=Reference::fresh().unwrap();let pending=request(&ah,&target,reference);let held=receive(&b);
- let claimed=lock(&ah.shared.waiting).remove(&reference).unwrap();drop(pending);
+ let claimed=ah.shared.waiting.remove_raw(reference).unwrap();drop(pending);
  finish(claimed,Ok(Answer::Reply(vec![5])),None);drop(held);
  assert_eq!(wakes.load(Ordering::Acquire),0);assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
  assert_eq!(ah.shared.peers[&target.peer].active.load(Ordering::Acquire),0);
@@ -430,7 +430,7 @@ fn cancelled_and_unclaimed_completions_release_budgets_and_credit(){
    until(||bh.peer_info(&ah.local().name).unwrap().reply_credit_frames==1);
    assert_eq!(ah.peer_info(&bh.local().name).unwrap().reply_inflight_frames,0);
    assert_eq!(ah.shared.request_bytes.load(Ordering::Acquire),0);
-   assert!(lock(&ah.shared.waiting).is_empty());
+   assert!(ah.shared.waiting.is_empty());
   }
  }
  let mut pending=request(&ah,&target,Reference::fresh().unwrap());reply(receive(&b)).wait(Duration::from_secs(1)).unwrap();assert_reply(&mut pending);

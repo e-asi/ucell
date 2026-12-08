@@ -79,10 +79,37 @@ pub enum ObserverResource {
 }
 struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
+const DIRECT_SOCKET_SHARDS:usize=16;
+#[derive(Default)]
+struct FastU64Hasher(u64);
+impl std::hash::Hasher for FastU64Hasher{
+ #[inline] fn finish(&self)->u64{self.0}
+ #[inline] fn write(&mut self,bytes:&[u8]){for &b in bytes{self.0=(self.0.rotate_left(5)^(b as u64)).wrapping_mul(0x517cc1b727220a95);}}
+ #[inline] fn write_u64(&mut self,i:u64){self.0=(self.0.rotate_left(5)^i).wrapping_mul(0x517cc1b727220a95);}
+}
+#[repr(align(64))]
+struct DirectSocketShard{
+ map:Mutex<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+}
+struct DirectSocketTable{shards:[DirectSocketShard;DIRECT_SOCKET_SHARDS]}
+impl DirectSocketTable{
+ fn new()->Self{
+  Self{shards:std::array::from_fn(|_|DirectSocketShard{map:Mutex::new(HashMap::default())})}
+ }
+ #[inline]
+ fn shard(&self,handle:u64)->&DirectSocketShard{
+  let h=handle.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+  &self.shards[((h^(h>>32)) as usize)&(DIRECT_SOCKET_SHARDS-1)]
+ }
+ fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{lock(&self.shard(handle).map).get(&handle).cloned()}
+ fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){lock(&self.shard(handle).map).insert(handle,direct);}
+ fn remove(&self,handle:u64){lock(&self.shard(handle).map).remove(&handle);}
+ fn clear(&self){for shard in &self.shards{lock(&shard.map).clear();}}
+}
 struct Shared{
  observer:SyncSender<ObserverQuery>,
  sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,io_sleeping:AtomicBool,budget:Mutex<Budget>,
- direct_sockets:Mutex<HashMap<u64,Arc<sockets::DirectTcp>>>,
+ direct_sockets:DirectSocketTable,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  abandoned:Mutex<Vec<u64>>,retiring:Mutex<Vec<(u64,Arc<AtomicBool>)>>,sockets:AtomicUsize,
 }
@@ -121,7 +148,7 @@ impl Handle{
   let done=Arc::new(AtomicBool::new(false));lock(&self.shared.retiring).push((id,Arc::clone(&done)));let _=self.shared.waker.wake();done
  }
  pub(crate) fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
-  lock(&self.shared.direct_sockets).get(&handle).cloned()
+  self.shared.direct_sockets.get(handle)
  }
  pub(crate) fn max_bytes(&self)->usize{
   self.shared.config.max_bytes
@@ -200,7 +227,7 @@ impl Driver{
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);
   let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
-   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:Mutex::new(HashMap::new()),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
+   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
   let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,pool,queries))?;
   Ok(Self{handle,thread:Some(thread)})
@@ -393,7 +420,7 @@ fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sock
   if let Some((handle,owner))=created{
    if let Some(direct)=sockets.direct_tcp(handle){
     direct.set_owner(owner.actor_id);
-    lock(&shared.direct_sockets).insert(handle,direct);
+    shared.direct_sockets.insert(handle,direct);
    }
    owners.insert(handle,owner);completed.socket=Some(handle);
   }
@@ -447,14 +474,14 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
      let _=q.reply.send(page);
     }
    }
-   for handle in std::mem::take(&mut *lock(&shared.abandoned)){sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}
+   for handle in std::mem::take(&mut *lock(&shared.abandoned)){sockets.close(handle);shared.direct_sockets.remove(handle);}
    let now = Instant::now();
    let retired = owners.iter().filter_map(|(&handle, owner)| {
     let retire = !sockets.contains(handle) || owner.expired();
     active.check_scope(handle, now, retire);
     retire.then_some(handle)
    }).collect::<Vec<_>>();
-   for handle in retired{sockets.close(handle);owners.remove(&handle);lock(&shared.direct_sockets).remove(&handle);}
+   for handle in retired{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
   }
   for _ in 0..64{
    let Some(mut job)=prefetched.take().or_else(||receiver.try_recv().ok()) else{break;};
@@ -477,7 +504,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
      owners.insert(*handle,new_owner);
     }
     let protocol=source.as_ref().map(|actor|protocols.adopt(actor.id(),SocketOwner::for_effect(&job.effect,target)));
-    if let Some(mut reply)=complete(job,Ok(Value::Bool(true))){reply.adopted=handles;reply.protocol=protocol;replies.push_back(reply);}else{for handle in handles{sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}}
+    if let Some(mut reply)=complete(job,Ok(Value::Bool(true))){reply.adopted=handles;reply.protocol=protocol;replies.push_back(reply);}else{for handle in handles{sockets.close(handle);shared.direct_sockets.remove(handle);}}
    }else if job.effect.request().callee==builtins::TCP_ACTIVE{
     if !job.effect.begin_submission(){continue;}
     let result=active.configure(&job.effect,&owners,&mut sockets,&shared.config);
@@ -505,7 +532,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
      // Until acknowledgement publication, cancellation must not strand a
      // socket unknown to its new controller. Reuse creation's custody guard.
      if transferred{reply.socket=Some(handle);}replies.push_back(reply);
-    }else if transferred{sockets.close(handle);lock(&shared.direct_sockets).remove(&handle);}
+    }else if transferred{sockets.close(handle);shared.direct_sockets.remove(handle);}
    }else if builtins::is_socket(&job.effect.request().callee){
     if !job.effect.begin_submission(){continue;}
     if job.socket_handle.is_some_and(|h|active.busy(h))&&job.effect.request().callee.starts_with("std::net::tcp_read"){
@@ -624,7 +651,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
   for(id,done)in retirements{
    protocols.retire(id);
    let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
-   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);lock(&shared.direct_sockets).remove(&handle);}
+   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
    // Detached filesystem work keeps its reservation until the physical
    // worker/receipt releases it. It cannot be mistaken for retired work.
    if lock(&shared.budget).actors.contains_key(&id){lock(&shared.retiring).push((id,done));}else{done.store(true,Ordering::Release);}
@@ -638,7 +665,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
  for job in receiver.try_iter(){job.effect.cancel_wait();}
  drop(replies);
  for reply in completed.try_iter(){drop(reply);}
- drop(sockets);lock(&shared.direct_sockets).clear();shared.sockets.store(0,Ordering::Release);
+ drop(sockets);shared.direct_sockets.clear();shared.sockets.store(0,Ordering::Release);
  // A blocked filesystem syscall retains its closure/buffer on its worker;
  // it cannot delay VM shutdown or free data still used by that syscall.
  pool.shutdown_detached();

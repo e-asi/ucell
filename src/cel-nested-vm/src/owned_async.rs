@@ -678,8 +678,23 @@ impl Executable{
  pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),helper_jits:self.helper_jits.clone(),native:Some(native),local_loop:None})}
 }
 fn fresh_invocation()->Result<u64,Error>{
+ const BLOCK:u64=256;
  static NEXT:AtomicU64=AtomicU64::new(1);
- NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::TicketExhausted)
+ thread_local!{
+  static CACHE:std::cell::Cell<(u64,u64)>=const{std::cell::Cell::new((0,0))};
+ }
+ let reserve=|amount:u64|->Result<(u64,u64),Error>{
+  let start=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
+   if n==u64::MAX{None}else{Some(n.saturating_add(amount))}
+  }).map_err(|_|Error::TicketExhausted)?;
+  Ok((start,start.saturating_add(amount)))
+ };
+ CACHE.try_with(|cache|{
+  let (mut start,mut end)=cache.get();
+  if start==end{(start,end)=reserve(BLOCK)?;}
+  cache.set((start+1,end));
+  Ok(start)
+ }).unwrap_or_else(|_|reserve(1).map(|(start,_)|start))
 }
 fn make_machine(code:Arc<CodeImage>,plan:&OwnedPlan,segment:usize,parameters:Vec<Value>,executable:Option<&Executable>,buffers:crate::RegisterBuffers)->Result<Machine,Error>{
  let _profile=crate::perf::Span::new(crate::perf::Stage::MachineBuild);

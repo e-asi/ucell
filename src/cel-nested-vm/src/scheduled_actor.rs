@@ -30,9 +30,23 @@ pub use crate::async_actor::{Upgrade,UpgradeStatus};
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{mutex.lock().unwrap_or_else(|p|p.into_inner())}
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 fn fresh()->Result<u64,Fault>{
+ const BLOCK:u64=256;
  static NEXT:AtomicU64=AtomicU64::new(1);
- NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
-  .map_err(|_|invalid("scheduled await identity exhausted"))
+ thread_local!{
+  static CACHE:std::cell::Cell<(u64,u64)>=const{std::cell::Cell::new((0,0))};
+ }
+ let reserve=|amount:u64|->Result<(u64,u64),Fault>{
+  let start=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
+   if n==u64::MAX{None}else{Some(n.saturating_add(amount))}
+  }).map_err(|_|invalid("scheduled await identity exhausted"))?;
+  Ok((start,start.saturating_add(amount)))
+ };
+ CACHE.try_with(|cache|{
+  let (mut start,mut end)=cache.get();
+  if start==end{(start,end)=reserve(BLOCK)?;}
+  cache.set((start+1,end));
+  Ok(start)
+ }).unwrap_or_else(|_|reserve(1).map(|(start,_)|start))
 }
 #[derive(Clone,Debug)]
 pub struct Config{
