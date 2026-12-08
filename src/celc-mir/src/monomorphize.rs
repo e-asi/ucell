@@ -935,6 +935,7 @@ impl State{
   if self.nominal{if let Some(e)=self.nominal_expr(expr,locals,expected)?{return Ok(e);}}
   Ok(match expr{
    Expr::Case{scrutinee,arms}=>{
+    if let Some(uncons)=self.try_direct_list_uncons_case(scrutinee,arms,locals,expected)?{return Ok(uncons);}
     let (scrutinee,arms,array_coverage)=self.case_subject(scrutinee,arms,locals,expected)?;
     let branch_type=if expected.is_none(){self.case_list_context(&scrutinee,arms,locals)}else{None};
     let expected=expected.or(branch_type.as_deref());
@@ -1277,6 +1278,7 @@ impl State{
     Statement::Break=>Statement::Break,
     Statement::Continue=>Statement::Continue,
     Statement::Match{scrutinee,arms}=>{
+     if let Some(uncons)=self.try_direct_list_uncons_stmt(scrutinee,arms,locals,return_type)?{result.push(uncons);continue;}
      let (scrutinee,arms,array_coverage)=self.case_subject(scrutinee,arms,locals,None)?;
      let mut arms=self.rewrite_arms(&scrutinee,arms,locals,return_type,None)?;
      if array_coverage{if let Some(last)=arms.last_mut(){last.pattern=Pattern::Wildcard;}}

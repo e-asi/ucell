@@ -2910,10 +2910,16 @@ pub(super) fn compile_function(
         builder.def_var(v_cap, zero);
         (b0, op0, slots, max_len, sv_handle_slot, v_ptr, v_len, v_cap, aliases)
     });
-    let hoisted_heap_view = (host_heap_ops.is_none() && is_readonly_list_scan(func)).then(|| {
+    let readonly_list = is_readonly_list_scan(func);
+    let hoisted_heap_view = (host_heap_ops.is_none() && readonly_list).then(|| {
         let pure_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
         let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
         (pure_len, data_ptr)
+    });
+    let hoisted_host_heap_view = (host_heap_ops.is_some() && readonly_list).then(|| {
+        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
+        let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
+        (cur_len, cells_ptr)
     });
     let heap_rewind_var = can_rewind_heap_cells(func, functions).then(|| {
         let v = Variable::from_u32(6);
@@ -3906,12 +3912,20 @@ pub(super) fn compile_function(
                                         let compact_tag = super::host_heap::is_compact_tag_shape(&func.kinds[dest.0]);
                                         let shape_id = super::host_heap::intern_shape_id(ops, &func.kinds[dest.0]);
                                         let expected_low = super::host_heap::expected_meta_low(shape_id, false, compact_tag) as i64;
-                                        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
+                                        let (cur_len, cells_ptr_hoisted) = match hoisted_host_heap_view {
+                                            Some((l, p)) => (l, Some(p)),
+                                            None => (
+                                                builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN),
+                                                None,
+                                            ),
+                                        };
                                         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
                                         let ok = builder.ins().band(is_cons, in_bounds);
                                         builder.ins().brif(ok, check_meta, &[], slow_blk, &[]);
                                         builder.switch_to_block(check_meta);
-                                        let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
+                                        let cells_ptr = cells_ptr_hoisted.unwrap_or_else(|| {
+                                            builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR)
+                                        });
                                         let byte_off = builder.ins().ishl_imm(handle, 5);
                                         let cell_ptr = builder.ins().iadd(cells_ptr, byte_off);
                                         let low = builder.ins().uload32(MemFlags::trusted(), cell_ptr, 0);

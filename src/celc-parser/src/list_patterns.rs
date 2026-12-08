@@ -1419,36 +1419,65 @@ impl Parser<'_> {
         ];
         let coverage = (0..=MAX_PREFIX_ELEMENTS).fold(0u64, |mask, length|
             mask | (u64::from(selections[length.min(cutoff)].is_some()) << length));
-        let choice = if has_tests {
-            select_constrained_arm(&mut body, &arms, &scanned, id, cutoff)
-        } else {
-            let choices = selections.into_iter().enumerate().map(|(length, selected)| MatchArm {
-                pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
-                body: vec![Statement::Expr(Expr::UnsignedInteger(selected.unwrap_or(unmatched)))],
+        let unique_len_dispatch = !has_tests && exhaustive && {
+            let mut used = vec![false; arms.len()];
+            selections.iter().all(|s| s.is_some_and(|idx| {
+                let i = idx as usize;
+                if i < used.len() && !used[i] { used[i] = true; true } else { false }
+            }))
+        };
+        if unique_len_dispatch {
+            let mut arm_bodies: Vec<Option<Vec<Statement>>> = arms.into_iter().map(|CaseArm { pattern, body, .. }| {
+                let mut bindings = Vec::new();
+                if let CasePattern::List(list) = pattern {
+                    let mut capture = Capture::bindings();
+                    capture.list(&list, &scanned);
+                    bindings = capture.body;
+                }
+                bindings.extend(body);
+                Some(bindings)
             }).collect();
-            Expr::Case {
-                scrutinee: Box::new(call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)])),
-                arms: choices,
-            }
-        };
-        let choice = if exhaustive { choice } else {
-            call(SEQUENCE_COVERAGE, vec![choice, Expr::Variable(scanned.clone()), Expr::UnsignedInteger(coverage)])
-        };
-        let last_arm = arms.len() - 1;
-        let selected_arms = arms.into_iter().enumerate().map(|(index, CaseArm { pattern, body, .. })| {
-            let mut bindings = Vec::new();
-            if let CasePattern::List(list) = pattern {
-                let mut capture = Capture::bindings();
-                capture.list(&list, &scanned);
-                bindings = capture.body;
-            }
-            bindings.extend(body);
-            MatchArm {
-                pattern: if exhaustive && index == last_arm { Pattern::Wildcard } else { Pattern::UnsignedInteger(index as u64) },
-                body: bindings,
-            }
-        }).collect();
-        body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(choice), arms: selected_arms }));
+            let direct_arms = selections.into_iter().enumerate().map(|(length, selected)| {
+                let idx = selected.unwrap() as usize;
+                MatchArm {
+                    pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
+                    body: arm_bodies[idx].take().unwrap(),
+                }
+            }).collect();
+            let len_scrutinee = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)]);
+            body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(len_scrutinee), arms: direct_arms }));
+        } else {
+            let choice = if has_tests {
+                select_constrained_arm(&mut body, &arms, &scanned, id, cutoff)
+            } else {
+                let choices = selections.into_iter().enumerate().map(|(length, selected)| MatchArm {
+                    pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
+                    body: vec![Statement::Expr(Expr::UnsignedInteger(selected.unwrap_or(unmatched)))],
+                }).collect();
+                Expr::Case {
+                    scrutinee: Box::new(call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)])),
+                    arms: choices,
+                }
+            };
+            let choice = if exhaustive { choice } else {
+                call(SEQUENCE_COVERAGE, vec![choice, Expr::Variable(scanned.clone()), Expr::UnsignedInteger(coverage)])
+            };
+            let last_arm = arms.len() - 1;
+            let selected_arms = arms.into_iter().enumerate().map(|(index, CaseArm { pattern, body, .. })| {
+                let mut bindings = Vec::new();
+                if let CasePattern::List(list) = pattern {
+                    let mut capture = Capture::bindings();
+                    capture.list(&list, &scanned);
+                    bindings = capture.body;
+                }
+                bindings.extend(body);
+                MatchArm {
+                    pattern: if exhaustive && index == last_arm { Pattern::Wildcard } else { Pattern::UnsignedInteger(index as u64) },
+                    body: bindings,
+                }
+            }).collect();
+            body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(choice), arms: selected_arms }));
+        }
         Ok(Expr::Case {
             scrutinee: Box::new(Expr::Boolean(true)),
             arms: vec![MatchArm { pattern: Pattern::Wildcard, body }],

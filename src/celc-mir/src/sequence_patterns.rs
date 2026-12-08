@@ -187,6 +187,213 @@ impl State {
             .ok_or_else(|| Error("cannot infer sequence pattern input type; provide a type annotation".into()))
     }
 
+    pub(super) fn try_direct_list_uncons_case(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[celc_parser::MatchArm],
+        locals: &HashMap<String, String>,
+        expected: Option<&str>,
+    ) -> Result<Option<Expr>> {
+        let Expr::Call { callee, arguments } = scrutinee else { return Ok(None); };
+        if !matches!(callee.as_ref(), Expr::Variable(name) if name == SEQUENCE_LEN) {
+            return Ok(None);
+        }
+        let [Expr::Variable(scanned_name), Expr::UnsignedInteger(cutoff @ 1..=DIRECT_LIST_LIMIT)] = arguments.as_slice() else {
+            return Ok(None);
+        };
+        if !self.templates.contains_key(LINKED_IS_CONS) {
+            return Ok(None);
+        }
+        let Some(ty_name) = locals.get(scanned_name) else { return Ok(None); };
+        let Ok(ty) = concrete(ty_name) else { return Ok(None); };
+        if !is_list(&ty) {
+            return Ok(None);
+        }
+        let cutoff_usize = *cutoff as usize;
+        if arms.len() != cutoff_usize + 1 {
+            return Ok(None);
+        }
+        for i in 0..cutoff_usize {
+            if arms[i].pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
+                return Ok(None);
+            }
+        }
+        if arms[cutoff_usize].pattern != celc_parser::Pattern::Wildcard {
+            return Ok(None);
+        }
+
+        fn rewrite_list_expr(expr: &mut Expr, scanned: &str, nodes: &[String]) {
+            celc_parser::ast_walk::children(expr, &mut |child| rewrite_list_expr(child, scanned, nodes));
+            let replacement = if let Expr::Call { callee, arguments } = expr {
+                if let (Expr::Variable(fname), [Expr::Variable(src), Expr::UnsignedInteger(k)]) = (callee.as_ref(), arguments.as_slice()) {
+                    if src == scanned {
+                        let ku = *k as usize;
+                        if fname == SEQUENCE_ITEM && ku < nodes.len() {
+                            Some(call(LINKED_HEAD, vec![call("clone", vec![Expr::Variable(nodes[ku].clone())])]))
+                        } else if fname == SEQUENCE_TAIL && ku < nodes.len() {
+                            Some(call("clone", vec![Expr::Variable(nodes[ku].clone())]))
+                        } else if fname == SEQUENCE_TAIL && ku == nodes.len() && ku > 0 {
+                            Some(call(LINKED_TAIL, vec![call("clone", vec![Expr::Variable(nodes[ku - 1].clone())])]))
+                        } else {
+                            None
+                        }
+                    } else { None }
+                } else { None }
+            } else { None };
+            if let Some(new_expr) = replacement {
+                *expr = new_expr;
+            }
+        }
+
+        fn rewrite_body(body: &[Statement], scanned: &str, nodes: &[String]) -> Vec<Statement> {
+            let mut cloned = body.to_vec();
+            celc_parser::ast_walk::block(&mut cloned, &mut |expr| rewrite_list_expr(expr, scanned, nodes));
+            cloned
+        }
+
+        fn build_uncons(
+            depth: usize,
+            cutoff: usize,
+            scanned: &str,
+            arms: &[celc_parser::MatchArm],
+            nodes: &[String],
+        ) -> Expr {
+            let cur_node = nodes[depth].clone();
+            let empty_body = rewrite_body(&arms[depth].body, scanned, nodes);
+            let cons_body = if depth + 1 < cutoff {
+                let next_var = format!("{scanned}_u{}", depth + 1);
+                let mut next_nodes = nodes.to_vec();
+                next_nodes.push(next_var.clone());
+                let nested = build_uncons(depth + 1, cutoff, scanned, arms, &next_nodes);
+                vec![
+                    Statement::Let {
+                        name: next_var,
+                        ty: None,
+                        value: call(LINKED_TAIL, vec![call("clone", vec![Expr::Variable(cur_node.clone())])]),
+                    },
+                    Statement::Expr(nested),
+                ]
+            } else {
+                rewrite_body(&arms[cutoff].body, scanned, nodes)
+            };
+            Expr::Case {
+                scrutinee: Box::new(call(LINKED_IS_CONS, vec![call("clone", vec![Expr::Variable(cur_node)])])),
+                arms: vec![
+                    celc_parser::MatchArm { pattern: celc_parser::Pattern::UnsignedInteger(0), body: empty_body },
+                    celc_parser::MatchArm { pattern: celc_parser::Pattern::Wildcard, body: cons_body },
+                ],
+            }
+        }
+
+        let nodes = vec![scanned_name.clone()];
+        let rewritten = build_uncons(0, cutoff_usize, scanned_name, arms, &nodes);
+        self.expr(&rewritten, locals, expected).map(Some)
+    }
+
+    pub(super) fn try_direct_list_uncons_stmt(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[celc_parser::MatchArm],
+        locals: &mut HashMap<String, String>,
+        return_type: Option<&str>,
+    ) -> Result<Option<Statement>> {
+        let Expr::Call { callee, arguments } = scrutinee else { return Ok(None); };
+        if !matches!(callee.as_ref(), Expr::Variable(name) if name == SEQUENCE_LEN) {
+            return Ok(None);
+        }
+        let [Expr::Variable(scanned_name), Expr::UnsignedInteger(cutoff @ 1..=DIRECT_LIST_LIMIT)] = arguments.as_slice() else {
+            return Ok(None);
+        };
+        if !self.templates.contains_key(LINKED_IS_CONS) {
+            return Ok(None);
+        }
+        let Some(ty_name) = locals.get(scanned_name) else { return Ok(None); };
+        let Ok(ty) = concrete(ty_name) else { return Ok(None); };
+        if !is_list(&ty) {
+            return Ok(None);
+        }
+        let cutoff_usize = *cutoff as usize;
+        if arms.len() != cutoff_usize + 1 {
+            return Ok(None);
+        }
+        for i in 0..cutoff_usize {
+            if arms[i].pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
+                return Ok(None);
+            }
+        }
+        if arms[cutoff_usize].pattern != celc_parser::Pattern::Wildcard {
+            return Ok(None);
+        }
+
+        fn rewrite_list_expr(expr: &mut Expr, scanned: &str, nodes: &[String]) {
+            celc_parser::ast_walk::children(expr, &mut |child| rewrite_list_expr(child, scanned, nodes));
+            let replacement = if let Expr::Call { callee, arguments } = expr {
+                if let (Expr::Variable(fname), [Expr::Variable(src), Expr::UnsignedInteger(k)]) = (callee.as_ref(), arguments.as_slice()) {
+                    if src == scanned {
+                        let ku = *k as usize;
+                        if fname == SEQUENCE_ITEM && ku < nodes.len() {
+                            Some(call(LINKED_HEAD, vec![call("clone", vec![Expr::Variable(nodes[ku].clone())])]))
+                        } else if fname == SEQUENCE_TAIL && ku < nodes.len() {
+                            Some(call("clone", vec![Expr::Variable(nodes[ku].clone())]))
+                        } else if fname == SEQUENCE_TAIL && ku == nodes.len() && ku > 0 {
+                            Some(call(LINKED_TAIL, vec![call("clone", vec![Expr::Variable(nodes[ku - 1].clone())])]))
+                        } else {
+                            None
+                        }
+                    } else { None }
+                } else { None }
+            } else { None };
+            if let Some(new_expr) = replacement {
+                *expr = new_expr;
+            }
+        }
+
+        fn rewrite_body(body: &[Statement], scanned: &str, nodes: &[String]) -> Vec<Statement> {
+            let mut cloned = body.to_vec();
+            celc_parser::ast_walk::block(&mut cloned, &mut |expr| rewrite_list_expr(expr, scanned, nodes));
+            cloned
+        }
+
+        fn build_uncons_stmt(
+            depth: usize,
+            cutoff: usize,
+            scanned: &str,
+            arms: &[celc_parser::MatchArm],
+            nodes: &[String],
+        ) -> Statement {
+            let cur_node = nodes[depth].clone();
+            let empty_body = rewrite_body(&arms[depth].body, scanned, nodes);
+            let cons_body = if depth + 1 < cutoff {
+                let next_var = format!("{scanned}_u{}", depth + 1);
+                let mut next_nodes = nodes.to_vec();
+                next_nodes.push(next_var.clone());
+                let nested = build_uncons_stmt(depth + 1, cutoff, scanned, arms, &next_nodes);
+                vec![
+                    Statement::Let {
+                        name: next_var,
+                        ty: None,
+                        value: call(LINKED_TAIL, vec![call("clone", vec![Expr::Variable(cur_node.clone())])]),
+                    },
+                    nested,
+                ]
+            } else {
+                rewrite_body(&arms[cutoff].body, scanned, nodes)
+            };
+            Statement::Match {
+                scrutinee: call(LINKED_IS_CONS, vec![call("clone", vec![Expr::Variable(cur_node)])]),
+                arms: vec![
+                    celc_parser::MatchArm { pattern: celc_parser::Pattern::UnsignedInteger(0), body: empty_body },
+                    celc_parser::MatchArm { pattern: celc_parser::Pattern::Wildcard, body: cons_body },
+                ],
+            }
+        }
+
+        let nodes = vec![scanned_name.clone()];
+        let rewritten = build_uncons_stmt(0, cutoff_usize, scanned_name, arms, &nodes);
+        let mut stmts = self.body(&[rewritten], locals, return_type)?;
+        Ok(stmts.pop())
+    }
+
     pub(super) fn sequence_coverage<'a>(&self, choice: &'a Expr, locals: &HashMap<String, String>) -> (&'a Expr, bool) {
         if let Expr::Call { callee, arguments } = choice {
             if let [selector, subject, Expr::UnsignedInteger(covered)] = arguments.as_slice() {
