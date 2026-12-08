@@ -1482,3 +1482,33 @@ fn main() -> Result<u64, String> {
         Some(Value::Ok(Box::new(Value::U64(2048 * 2047 / 2 + 512 + 5))))
     );
 }
+
+#[test]
+fn actor_constructor_parameters_initialize_state_before_first_message() {
+    let source = r#"
+actor Counter(base: i64, label: String) {
+    state {
+        total: i64 = base;
+        name: String = label;
+    }
+    on Add(delta: i64) -> i64 {
+        state.total = state.total + delta;
+        return state.total;
+    }
+    on Name() -> String {
+        return clone(state.name);
+    }
+}
+fn main() -> i64 {
+    c = spawn(Counter(40, "worker"));
+    got = call(c, Counter::Add(2));
+    nm = call(c, Counter::Name());
+    assert(str_eq(nm, "worker"));
+    stop(c, Counter);
+    return got;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}

@@ -125,6 +125,14 @@ impl Rewrite{
       if let Some(Expr::Variable(actor))=arguments.first(){
        if self.actors.contains_key(actor){return Some(actor.clone());}
       }
+      if let Some(Expr::Call{callee:inner,..})=arguments.first(){
+       if let Expr::Variable(actor)=inner.as_ref(){
+        if self.actors.contains_key(actor){return Some(actor.clone());}
+       }
+      }
+     }
+     if let Some(actor)=op.strip_prefix("__cel_ctor_spawn_scoped_").or_else(||op.strip_prefix("__cel_ctor_spawn_")){
+      if self.actors.contains_key(actor){return Some(actor.to_owned());}
      }
     }
     None
@@ -499,7 +507,193 @@ fn take_code_changes(program:&mut Program)->Result<BTreeMap<String,Vec<celc_pars
 fn prepare_inner(program:&Program,ready:bool)->Result<Prepared>{
  prepare_stage(program,ready,false,None,None)
 }
+fn default_literal_for_type(ty:&Type)->Result<Expr>{
+ match ty.name.as_str(){
+  "i8"|"i16"|"i32"|"i64"|"i128"=>Ok(Expr::Integer(0)),
+  "u8"|"u16"|"u32"|"u64"|"u128"=>Ok(Expr::UnsignedInteger(0)),
+  "f32"|"f64"=>Ok(Expr::Float("0.0".into())),
+  "bool"=>Ok(Expr::Boolean(false)),
+  "char"=>Ok(Expr::Char('\0')),
+  "String"=>Ok(Expr::String(String::new())),
+  "Binary"=>Ok(Expr::BinaryLiteral(Vec::new())),
+  "Vec"=>Ok(Expr::Call{callee:Box::new(Expr::Variable("vec_new".into())),arguments:Vec::new()}),
+  "Map"=>Ok(Expr::Call{callee:Box::new(Expr::Variable("map_new".into())),arguments:Vec::new()}),
+  "Option"=>Ok(Expr::Variable("None".into())),
+  other=>fail(format!("Actor constructor state field of type {other} has no default placeholder; initialize via a handler or Option<{other}>")),
+ }
+}
+
+fn expr_mentions_any(expr:&Expr,names:&std::collections::BTreeSet<String>)->bool{
+ fn walk(e:&mut Expr,names:&std::collections::BTreeSet<String>,found:&mut bool){
+  if *found{return;}
+  if let Expr::Variable(n)=e{if names.contains(n){*found=true;return;}}
+  celc_parser::ast_walk::children(e,&mut |child|walk(child,names,found));
+ }
+ let mut found=false;
+ let mut clone=expr.clone();
+ walk(&mut clone,names,&mut found);
+ found
+}
+
+fn desugar_actor_constructors(program:&mut Program)->Result<()>{
+ let mut ctor_actors:BTreeMap<String,Vec<Parameter>>=BTreeMap::new();
+ for item in &mut program.items{
+  let Item::Actor(actor)=item else{continue;};
+  if actor.params.is_empty(){continue;}
+  let params=std::mem::take(&mut actor.params);
+  let param_names:std::collections::BTreeSet<String>=params.iter().map(|p|p.name.clone()).collect();
+  let mut next_id=1u32;
+  for h in &actor.handlers{
+   if let Some(id)=h.message_id{next_id=next_id.max(id.saturating_add(1));}
+  }
+  let mut used_ids:std::collections::BTreeSet<u32>=actor.handlers.iter().filter_map(|h|h.message_id).collect();
+  for h in &mut actor.handlers{
+   if h.message_id.is_none(){
+    while used_ids.contains(&next_id){next_id+=1;}
+    h.message_id=Some(next_id);
+    used_ids.insert(next_id);
+    next_id+=1;
+   }
+  }
+  while used_ids.contains(&next_id){next_id+=1;}
+  let init_id=next_id;
+  let mut init_body=Vec::new();
+  for field in &mut actor.state{
+   if expr_mentions_any(&field.initial,&param_names){
+    let orig=std::mem::replace(&mut field.initial,default_literal_for_type(&field.ty)?);
+    init_body.push(Statement::Expr(Expr::Binary{
+     operator:"=".into(),
+     left:Box::new(Expr::Field{base:Box::new(Expr::Variable("state".into())),name:field.name.clone()}),
+     right:Box::new(orig),
+    }));
+   }
+  }
+  init_body.push(Statement::Return(Some(Expr::Boolean(true))));
+  actor.handlers.push(Function{
+   name:"__cel_ctor_init".into(),
+   type_params:Vec::new(),
+   type_bounds:Vec::new(),
+   where_clause:Vec::new(),
+   params:params.clone(),
+   output:Some(plain("bool")),
+   body:init_body,
+   message_id:Some(init_id),
+   is_async:false,
+   public:false,
+  });
+  ctor_actors.insert(actor.name.clone(),params);
+ }
+ if ctor_actors.is_empty(){return Ok(());}
+
+ fn extract_ctor_spawn(expr:&mut Expr,ctor_actors:&BTreeMap<String,Vec<Parameter>>,prelude:&mut Vec<Statement>,seq:&mut usize,err:&mut Option<CodegenError>){
+  if err.is_some(){return;}
+  let inner=match expr{
+   Expr::Unary{operator,operand} if operator=="await"=>operand.as_mut(),
+   _=>expr,
+  };
+  if let Expr::Call{callee,arguments}=inner{
+   if let Expr::Variable(op)=callee.as_ref(){
+    if op=="spawn"||op=="spawn_scoped"{
+     if let [Expr::Variable(actor_name)]=arguments.as_slice(){
+      if let Some(expected)=ctor_actors.get(actor_name){
+       *err=Some(CodegenError(format!("Actor {actor_name} requires {} constructor argument(s): {op}({actor_name}(...))",expected.len())));
+       return;
+      }
+     }
+     if let [Expr::Call{callee:actor_callee,arguments:ctor_args}]=arguments.as_mut_slice(){
+      if let Expr::Variable(actor_name)=actor_callee.as_ref(){
+       let Some(expected)=ctor_actors.get(actor_name) else{
+        *err=Some(CodegenError(format!("Actor {actor_name} has no constructor parameters")));
+        return;
+       };
+       if ctor_args.len()!=expected.len(){
+        *err=Some(CodegenError(format!("Actor {actor_name} expects {} constructor argument(s), got {}",expected.len(),ctor_args.len())));
+        return;
+       }
+       for a in ctor_args.iter_mut(){extract_ctor_spawn(a,ctor_actors,prelude,seq,err);}
+       let id=*seq;*seq+=1;
+       let ref_name=format!("__cel_ctor_ref_{id}");
+       let ref_ty=Type{name:"ActorRef".into(),arguments:vec![plain(actor_name)]};
+       let op_owned=op.clone();
+       let actor_owned=actor_name.clone();
+       let args_owned=std::mem::take(ctor_args);
+       prelude.push(Statement::Let{
+        name:ref_name.clone(),
+        ty:Some(ref_ty),
+        value:Expr::Call{callee:Box::new(Expr::Variable(op_owned)),arguments:vec![Expr::Variable(actor_owned.clone())]},
+       });
+       prelude.push(Statement::Expr(Expr::Call{
+        callee:Box::new(Expr::Variable("send".into())),
+        arguments:vec![
+         Expr::Variable(ref_name.clone()),
+         Expr::Call{
+          callee:Box::new(Expr::Variable(format!("{actor_owned}::__cel_ctor_init"))),
+          arguments:args_owned,
+         },
+        ],
+       }));
+       *expr=Expr::Variable(ref_name);
+       return;
+      }
+     }
+    }
+   }
+  }
+  celc_parser::ast_walk::children(expr,&mut |child|extract_ctor_spawn(child,ctor_actors,prelude,seq,err));
+ }
+
+ fn rewrite_block(body:&mut Vec<Statement>,ctor_actors:&BTreeMap<String,Vec<Parameter>>,seq:&mut usize,err:&mut Option<CodegenError>){
+  let old=std::mem::take(body);
+  for mut stmt in old{
+   let mut prelude=Vec::new();
+   match &mut stmt{
+    Statement::Let{value,..}|Statement::Expr(value)=>extract_ctor_spawn(value,ctor_actors,&mut prelude,seq,err),
+    Statement::Return(Some(value))=>extract_ctor_spawn(value,ctor_actors,&mut prelude,seq,err),
+    Statement::Block(inner)=>rewrite_block(inner,ctor_actors,seq,err),
+    Statement::If{condition,then_body,else_body}=>{
+     extract_ctor_spawn(condition,ctor_actors,&mut prelude,seq,err);
+     rewrite_block(then_body,ctor_actors,seq,err);
+     rewrite_block(else_body,ctor_actors,seq,err);
+    }
+    Statement::While{condition,body:inner}=>{
+     extract_ctor_spawn(condition,ctor_actors,&mut prelude,seq,err);
+     rewrite_block(inner,ctor_actors,seq,err);
+    }
+    Statement::For{iterable,body:inner,..}=>{
+     extract_ctor_spawn(iterable,ctor_actors,&mut prelude,seq,err);
+     rewrite_block(inner,ctor_actors,seq,err);
+    }
+    Statement::Match{scrutinee,arms}=>{
+     extract_ctor_spawn(scrutinee,ctor_actors,&mut prelude,seq,err);
+     for arm in arms{rewrite_block(&mut arm.body,ctor_actors,seq,err);}
+    }
+    Statement::Return(None)|Statement::Break|Statement::Continue=>{}
+   }
+   body.extend(prelude);
+   body.push(stmt);
+  }
+ }
+
+ let mut err=None;
+ let mut seq=0usize;
+ for item in &mut program.items{
+  match item{
+   Item::Function(f)=>rewrite_block(&mut f.body,&ctor_actors,&mut seq,&mut err),
+   Item::Actor(a)=>{
+    for h in &mut a.handlers{
+     rewrite_block(&mut h.body,&ctor_actors,&mut seq,&mut err);
+    }
+   }
+  }
+ }
+ if let Some(e)=err{return Err(e);}
+ Ok(())
+}
+
 fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Option<&Prepared>,shell_entry:Option<&str>)->Result<Prepared>{
+ let mut program_owned=program.clone();
+ desugar_actor_constructors(&mut program_owned)?;
+ let program=&program_owned;
  // Generic callbacks need typed Actor-operation signatures during inference.
  let deferred=program.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty()));
  let callable=if deferred||ready{program.clone()}else{celc_async_mir::callables::prepare(program).map_err(|e|CodegenError(e.0))?};let program=&callable;
