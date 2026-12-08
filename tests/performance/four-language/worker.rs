@@ -169,10 +169,7 @@ fn main() {
             program.prepare_jit(name).expect("prepare measured JIT entry");
         }
         measure(&args, |n, seed| {
-            let options = Options {
-                fuel: 200_000_000_000,
-                ..Options::default()
-            };
+            let options = Options::default();
             let result = if use_jit {
                 program.run_jit(name, &[Value::U64(n), Value::U64(seed)], options)
             } else {

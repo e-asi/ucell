@@ -7,7 +7,7 @@ static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAlloca
 
 fn run(program: &Program, name: &str, input: &[Value], expected: &[Value]) -> (u128, Stats) {
     let start = Instant::now();
-    let result = program.run(name, input, Options { fuel: 10_000_000_000, ..Options::default() });
+    let result = program.run(name, input, Options::default());
     let elapsed = start.elapsed().as_nanos();
     assert!(result.error.is_none(), "{name}: {:?}", result.error);
     match result.reply.unwrap() {
