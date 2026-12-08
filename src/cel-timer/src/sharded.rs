@@ -42,9 +42,17 @@ pub struct ShardedTimerId {
     pub handle: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerSleep {
+    Awake,
+    ParkedInfinite,
+    ParkedUntil(Instant),
+}
+
 struct ShardState {
     wheel: HierarchicalWheel<TimerEntry>,
     leased_free: usize,
+    sleep: WorkerSleep,
     stopping: bool,
 }
 
@@ -166,6 +174,7 @@ impl ShardedTimerService {
                 state: Mutex::new(ShardState {
                     wheel: HierarchicalWheel::new(),
                     leased_free: 0,
+                    sleep: WorkerSleep::Awake,
                     stopping: false,
                 }),
                 wake: DeadlineParker::default(),
@@ -229,14 +238,25 @@ impl ShardedTimerService {
         let shard = &self.shared.shards[shard_idx];
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
-                let earlier = state.wheel.next_due().is_none_or(|first| deadline < first);
                 let handle = state.wheel.insert(deadline, TimerEntry::Ticket(ticket));
+                let wake = match state.sleep {
+                    WorkerSleep::Awake => false,
+                    WorkerSleep::ParkedInfinite => {
+                        state.sleep = WorkerSleep::Awake;
+                        true
+                    }
+                    WorkerSleep::ParkedUntil(armed) if deadline < armed => {
+                        state.sleep = WorkerSleep::Awake;
+                        true
+                    }
+                    WorkerSleep::ParkedUntil(_) => false,
+                };
                 (
                     Ok(ShardedTimerId {
                         worker: shard_idx as u16,
                         handle: handle.raw(),
                     }),
-                    earlier,
+                    wake,
                 )
             }
             Err(error) => (Err(error), false),
@@ -262,17 +282,28 @@ impl ShardedTimerService {
         let mut task: Option<Action> = Some(Box::new(task));
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
-                let earlier = state.wheel.next_due().is_none_or(|first| deadline < first);
                 let handle = state.wheel.insert(
                     deadline,
                     TimerEntry::Action(task.take().expect("task owned by admission")),
                 );
+                let wake = match state.sleep {
+                    WorkerSleep::Awake => false,
+                    WorkerSleep::ParkedInfinite => {
+                        state.sleep = WorkerSleep::Awake;
+                        true
+                    }
+                    WorkerSleep::ParkedUntil(armed) if deadline < armed => {
+                        state.sleep = WorkerSleep::Awake;
+                        true
+                    }
+                    WorkerSleep::ParkedUntil(_) => false,
+                };
                 (
                     Ok(ShardedTimerId {
                         worker: shard_idx as u16,
                         handle: handle.raw(),
                     }),
-                    earlier,
+                    wake,
                 )
             }
             Err(error) => (Err(error), false),
@@ -328,6 +359,7 @@ impl ShardedTimerService {
         for shard in &self.shared.shards {
             let mut state = lock(&shard.state);
             state.stopping = true;
+            state.sleep = WorkerSleep::Awake;
             shard.wake.notify();
             let count = state.wheel.len();
             if count > 0 {
@@ -369,6 +401,7 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
     loop {
         let action = {
             let mut state = lock(&shard.state);
+            state.sleep = WorkerSleep::Awake;
             if state.stopping {
                 return;
             }
@@ -383,6 +416,10 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
                 }
                 popped
             } else {
+                state.sleep = match next {
+                    Some(at) => WorkerSleep::ParkedUntil(at),
+                    None => WorkerSleep::ParkedInfinite,
+                };
                 drop(state);
                 shard.wake.wait_until(next);
                 None
