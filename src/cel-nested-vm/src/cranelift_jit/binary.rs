@@ -777,6 +777,31 @@ pub(super) extern "C" fn jit_binary_slice(
     }
 }
 
+pub(super) extern "C" fn jit_binary_slice_u64_moved(
+    ctx: *mut JitContext,
+    handle: u64,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let start = start as usize;
+    let end = end as usize;
+    let idx = handle as usize;
+    if let Some(CowBinary::PinnedSlice { ptr, len }) = ctx.binaries.get_mut(idx) {
+        if start <= end && end <= *len {
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            *ptr = sub_ptr;
+            *len = sub_len;
+            ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+            return handle;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    jit_binary_slice(ctx, handle, start as u64, 0, end as u64, 0, 1)
+}
+
 const MAX_POOLED_BINARIES: usize = 16_384;
 
 thread_local! {

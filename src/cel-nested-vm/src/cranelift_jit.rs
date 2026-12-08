@@ -1590,6 +1590,7 @@ impl CompiledProgram {
         builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
         builder.symbol("cel_jit_binary_eq", binary::jit_binary_eq as *const u8);
         builder.symbol("cel_jit_binary_slice", binary::jit_binary_slice as *const u8);
+        builder.symbol("cel_jit_binary_slice_u64_moved", binary::jit_binary_slice_u64_moved as *const u8);
         builder.symbol("cel_jit_binary_pack_u64", binary::jit_binary_pack_u64 as *const u8);
         builder.symbol("cel_jit_vec_new", vec::jit_vec_new as *const u8);
         builder.symbol("cel_jit_vec_clone", vec::jit_vec_clone as *const u8);

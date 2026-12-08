@@ -769,9 +769,19 @@ fn lower_single_op(
             let args = [ctx_ptr, regs[source.0][0], regs[start.0][0], s_signed, regs[end.0][0], e_signed];
             let call = match &func.kinds[source.0] {
                 ValueShape::Binary => {
-                    let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-                    let bargs = [args[0], args[1], args[2], args[3], args[4], args[5], m_flag];
-                    builder.ins().call(helpers.binary_slice, &bargs)
+                    if moved
+                        && !matches!(func.kinds[start.0], ValueShape::I64)
+                        && !matches!(func.kinds[end.0], ValueShape::I64)
+                    {
+                        builder.ins().call(
+                            helpers.binary_slice_u64_moved,
+                            &[ctx_ptr, regs[source.0][0], regs[start.0][0], regs[end.0][0]],
+                        )
+                    } else {
+                        let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+                        let bargs = [args[0], args[1], args[2], args[3], args[4], args[5], m_flag];
+                        builder.ins().call(helpers.binary_slice, &bargs)
+                    }
                 }
                 shape @ (ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)) => {
                     let shape_id = element_clone_id(builder, shape, clone_shapes)?;
@@ -1044,7 +1054,7 @@ fn lower_single_op(
                     entry.push(unpack_slot_from_i64(builder, word, ty));
                 }
                 if needs_deep_clone(value) {
-                    let cloned = lower_deep_clone(builder, value, &entry[1..], ctx_ptr, fault_block, helpers, clone_shapes)?;
+                    let cloned = lower_clone_value(builder, value, &entry[1..], ctx_ptr, fault_block, helpers, clone_shapes)?;
                     entry.truncate(1);
                     entry.extend(cloned);
                 }
@@ -1084,7 +1094,7 @@ fn lower_single_op(
                         out.push(unpack_slot_from_i64(builder, raw, ty));
                     }
                     if needs_deep_clone(elem) {
-                        let cloned = lower_deep_clone(
+                        let cloned = lower_clone_value(
                             builder,
                             elem,
                             &out,
