@@ -532,17 +532,26 @@ impl State{
   match expr{
    Expr::Case{scrutinee,arms}=>{
     let shape=self.infer(scrutinee,locals).and_then(|ty|concrete(&ty).ok());
-    arms.iter().find_map(|arm|{
-     let (Statement::Expr(value),prefix)=arm.body.split_last()? else{return None;};
-     let mut scope=self.arm_locals(locals,shape.as_ref(),&arm.pattern).ok()?;
+    let mut fallback=None;
+    for arm in arms{
+     let Some((Statement::Expr(value),prefix))=arm.body.split_last() else{continue;};
+     let Ok(mut scope)=self.arm_locals(locals,shape.as_ref(),&arm.pattern) else{continue;};
+     let mut ok=true;
      for statement in prefix{
       if let Statement::Let{name,ty,value}=statement{
-       let ty=ty.as_ref().and_then(|ty|type_name(ty).ok()).or_else(||self.infer(value,&scope))?;
+       let Some(ty)=ty.as_ref().and_then(|ty|type_name(ty).ok()).or_else(||self.infer(value,&scope)) else{ok=false;break;};
        scope.insert(name.clone(),ty);
       }
      }
-     self.infer(value,&scope)
-    })
+     if !ok{continue;}
+     if let Some(inferred)=self.infer(value,&scope){
+      if !list_literals::contextual_list(value)||list_literals::list_type(&inferred).is_some(){
+       return Some(inferred);
+      }
+      if fallback.is_none(){fallback=Some(inferred);}
+     }
+    }
+    fallback
    }
    Expr::Typed{expression,..} if matches!(expression.as_ref(),Expr::Call{callee,..}
     if matches!(callee.as_ref(),Expr::Variable(name) if name==list_patterns::MATCH_EQUAL))=>Some("bool".into()),

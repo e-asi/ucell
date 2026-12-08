@@ -139,27 +139,57 @@ impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).
 // One atomic reservation covers both direct and ordinary admission. The
 // existing nested-VM capacity includes an active turn; bytes only count
 // queued arguments. Unbounded actors carry no quota allocation or RMW.
-pub(crate) struct MailboxQuota{capacity:usize,used:AtomicU64}
-pub(crate) struct MailboxReservation{quota:Arc<MailboxQuota>}
+const DEFAULT_MAILBOX_BYTES:usize=8*1024*1024;
+const MAILBOX_COUNT_SHIFT:u32=40;
+const MAILBOX_BYTES_MASK:u64=(1u64<<MAILBOX_COUNT_SHIFT)-1;
+const MAILBOX_MAX_PACKED_COUNT:u64=(1u64<<(64-MAILBOX_COUNT_SHIFT))-1;
+pub(crate) struct MailboxQuota{capacity:usize,max_bytes:usize,used:AtomicU64}
+pub(crate) struct MailboxReservation{quota:Arc<MailboxQuota>,bytes:usize}
 impl MailboxQuota{
- fn new(capacity:usize)->Self{Self{capacity,used:AtomicU64::new(0)}}
- pub(crate) fn count(&self)->usize{self.used.load(Ordering::Acquire) as usize}
- fn reserve(self:&Arc<Self>,_bytes:usize)->Result<MailboxReservation,Fault>{
-  self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|{
-   if used>=self.capacity as u64{return None;}
-   used.checked_add(1)
-  }).map_err(|_|invalid("async Actor mailbox is full"))?;
-  Ok(MailboxReservation{quota:Arc::clone(self)})
+ fn new(capacity:usize)->Self{Self::with_max_bytes(capacity,DEFAULT_MAILBOX_BYTES)}
+ fn with_max_bytes(capacity:usize,max_bytes:usize)->Self{
+  Self{capacity,max_bytes:max_bytes.min(MAILBOX_BYTES_MASK as usize),used:AtomicU64::new(0)}
  }
- pub(crate) fn reserve_values(self:&Arc<Self>,_args:&[Value])->Result<MailboxReservation,Fault>{
-  self.reserve(0)
+ pub(crate) fn count(&self)->usize{(self.used.load(Ordering::Acquire)>>MAILBOX_COUNT_SHIFT) as usize}
+ fn reserve(self:&Arc<Self>,bytes:usize)->Result<MailboxReservation,Fault>{
+  if bytes>self.max_bytes{return Err(invalid("async Actor mailbox byte budget exceeded"));}
+  let cap=(self.capacity as u64).min(MAILBOX_MAX_PACKED_COUNT);
+  let max_bytes=self.max_bytes as u64;
+  let add_bytes=bytes as u64;
+  self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|{
+   let count=used>>MAILBOX_COUNT_SHIFT;
+   let queued_bytes=used&MAILBOX_BYTES_MASK;
+   if count>=cap{return None;}
+   let next_bytes=queued_bytes.checked_add(add_bytes)?;
+   if next_bytes>max_bytes{return None;}
+   let next_count=count.checked_add(1)?;
+   Some((next_count<<MAILBOX_COUNT_SHIFT)|next_bytes)
+  }).map_err(|used|{
+   let count=used>>MAILBOX_COUNT_SHIFT;
+   if count>=cap{invalid("async Actor mailbox is full")}
+   else{invalid("async Actor mailbox byte budget exceeded")}
+  })?;
+  Ok(MailboxReservation{quota:Arc::clone(self),bytes})
+ }
+ pub(crate) fn reserve_values(self:&Arc<Self>,args:&[Value])->Result<MailboxReservation,Fault>{
+  let mut bytes=0usize;
+  for value in args{
+   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
+  }
+  self.reserve(bytes)
  }
 }
 impl MailboxReservation{
- fn start(&mut self){}
+ fn start(&mut self){
+  let bytes=std::mem::take(&mut self.bytes);
+  if bytes>0{self.quota.used.fetch_sub(bytes as u64,Ordering::AcqRel);}
+ }
 }
 impl Drop for MailboxReservation{
- fn drop(&mut self){self.quota.used.fetch_sub(1,Ordering::AcqRel);}
+ fn drop(&mut self){
+  let delta=(1u64<<MAILBOX_COUNT_SHIFT)+self.bytes as u64;
+  self.quota.used.fetch_sub(delta,Ordering::AcqRel);
+ }
 }
 pub(crate) struct Queued{call:VmActorCall,direct_args:Option<owned_async::DirectArgs>,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>,reservation:Option<MailboxReservation>}
 impl Queued {

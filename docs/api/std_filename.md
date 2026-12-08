@@ -10,6 +10,12 @@
 is_sep(byte: u64): bool
 ```
 
+### `std_filename:is_drive_root_prefix/2`
+
+```cer
+is_drive_root_prefix(bytes: Binary, n: u64): bool
+```
+
 ### `std_filename:trim_trailing_seps/1`
 
 ```cer

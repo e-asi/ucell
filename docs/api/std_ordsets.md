@@ -59,6 +59,7 @@ from_list<T>(xs: Vec<T>): Vec<T>
 ```
 
 从无序列表构造有序集合，对应 Erlang `ordsets:from_list/1`。
+已升序输入走 O(N) 线性去重；乱序/降序输入走 O(N log N) 自底向上归并排序后一次去重。
 
 ### `std_ordsets:to_list/1`
 

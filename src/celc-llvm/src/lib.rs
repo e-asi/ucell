@@ -17,6 +17,72 @@ use celc_parser::bitwise::Bitwise;
 pub struct CodegenError(pub String);
 type Result<T>=std::result::Result<T,CodegenError>;
 fn fail<T>(message:impl Into<String>)->Result<T>{Err(CodegenError(message.into()))}
+
+pub(crate) const NUMERIC_PRINT_HELPERS:&str=r#"define internal void @.cel.print.u64(i64 %value) {
+entry:
+  %buf = alloca [24 x i8], align 1
+  br label %loop
+loop:
+  %cur = phi i64 [ %value, %entry ], [ %q, %loop ]
+  %len = phi i64 [ 0, %entry ], [ %next_len, %loop ]
+  %q = udiv i64 %cur, 10
+  %r = urem i64 %cur, 10
+  %r8 = trunc i64 %r to i8
+  %digit = add i8 %r8, 48
+  %slot = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %len
+  store i8 %digit, ptr %slot, align 1
+  %next_len = add i64 %len, 1
+  %more = icmp ne i64 %q, 0
+  br i1 %more, label %loop, label %emit
+emit:
+  %idx = phi i64 [ %next_len, %loop ], [ %prev, %emit ]
+  %prev = sub i64 %idx, 1
+  %p = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %prev
+  %ch = load i8, ptr %p, align 1
+  %wide = zext i8 %ch to i32
+  call i32 @putchar(i32 %wide)
+  %rem = icmp ne i64 %prev, 0
+  br i1 %rem, label %emit, label %done
+done:
+  ret void
+}
+define internal void @.cel.print.i64(i64 %value) {
+entry:
+  %neg = icmp slt i64 %value, 0
+  br i1 %neg, label %minus, label %positive
+minus:
+  call i32 @putchar(i32 45)
+  %abs = sub i64 0, %value
+  call void @.cel.print.u64(i64 %abs)
+  ret void
+positive:
+  call void @.cel.print.u64(i64 %value)
+  ret void
+}
+define internal void @.cel.print.bool(i1 %value) {
+entry:
+  %ch = select i1 %value, i32 49, i32 48
+  call i32 @putchar(i32 %ch)
+  ret void
+}"#;
+
+const CSTR_PRINT_HELPER:&str=r#"define internal void @.cel.print.cstr(ptr %str) {
+entry:
+  br label %loop
+loop:
+  %idx = phi i64 [ 0, %entry ], [ %next, %emit ]
+  %p = getelementptr inbounds i8, ptr %str, i64 %idx
+  %ch = load i8, ptr %p, align 1
+  %done_cond = icmp eq i8 %ch, 0
+  br i1 %done_cond, label %done, label %emit
+emit:
+  %wide = zext i8 %ch to i32
+  call i32 @putchar(i32 %wide)
+  %next = add i64 %idx, 1
+  br label %loop
+done:
+  ret void
+}"#;
 fn bitwise_opcode(operator:Bitwise,signed:bool)->&'static str{
  match operator{
   Bitwise::And=>"and",Bitwise::Xor=>"xor",Bitwise::Or=>"or",
@@ -251,27 +317,14 @@ impl Emitter{
     let values=args.iter().zip(signature.params.iter())
      .map(|(reg,kind)|format!("{} {}",ty(kind),Self::register(*reg)))
      .collect::<Vec<_>>().join(", ");
-    // Built-in output. `print` lowers to printf("%s") so no newline is
-    // implied. Numeric intrinsics use C variadic promotions: i64/u64
-    // pass as %lld/%llu, and bool widens to i32 for %d.
-    let (format,operand)=match name.as_str(){
-     "print"=>("%s",values.clone()),
-     "print_i64"=>("%lld",values.clone()),
-     "print_u64"=>("%llu",values.clone()),
-     "print_bool"=>{
-      let wide=self.temporary();
-      self.line(format!("{wide} = zext i1 {} to i32",Self::register(args[0])));
-      ("%d",format!("i32 {wide}"))
-     }
-     _=>("",String::new()),
-    };
-    if !format.is_empty(){
-     let slot=self.strings.len();
-     self.strings.push(format.to_string());
-     self.line(format!(
-      "call i32 (ptr, ...) @printf(ptr @{}.str{slot}, {operand})",
-      self.string_prefix));
-     return Ok(());
+    // Built-in output. Uses @putchar-backed internal helpers rather than
+    // @printf so Windows MSVC UCRT links cleanly without legacy_stdio_definitions.
+    match name.as_str(){
+     "print"=>{self.line(format!("call void @.cel.print.cstr({values})"));return Ok(());}
+     "print_i64"=>{self.line(format!("call void @.cel.print.i64({values})"));return Ok(());}
+     "print_u64"=>{self.line(format!("call void @.cel.print.u64({values})"));return Ok(());}
+     "print_bool"=>{self.line(format!("call void @.cel.print.bool({values})"));return Ok(());}
+     _=>{}
     }
     self.line(format!("call void @{}({values})",symbol(name)?));
    }
@@ -518,7 +571,9 @@ pub fn emit_ir(program:&Program)->Result<String>{
   "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
-  "declare i32 @printf(ptr, ...)".into(),
+  "declare i32 @putchar(i32)".into(),
+  CSTR_PRINT_HELPER.into(),
+  NUMERIC_PRINT_HELPERS.into(),
  ];
  for function in &functions{
   out.push(Emitter::new().function(function,&signatures)?);

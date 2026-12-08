@@ -39,14 +39,14 @@ pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"remote RPC: {self:?}")}}
 impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
-fn valid_name(name:&str)->bool{!name.is_empty()&&!name.chars().any(char::is_control)}
-struct Bytes{used:Arc<AtomicUsize>,size:usize}
+fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=wire::MAX_NAME_BYTES&&!name.chars().any(char::is_control)}
+struct Bytes{used:Arc<AtomicUsize>,size:usize,budget:usize}
 impl Bytes{
- fn reserve(used:&Arc<AtomicUsize>,size:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size})}
+ fn reserve(used:&Arc<AtomicUsize>,size:usize,budget:usize)->Result<Self,Error>{used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(size).filter(|n|*n<=budget)).map_err(|_|Error::Full)?;Ok(Self{used:Arc::clone(used),size,budget})}
  fn settle(&mut self,actual:usize)->Result<(),Error>{
   if actual>self.size{
    let delta=actual-self.size;
-   self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(delta).filter(|n|*n<=BYTE_BUDGET)).map_err(|_|Error::Full)?;
+   self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(delta).filter(|n|*n<=self.budget)).map_err(|_|Error::Full)?;
    self.size=actual;
   }else if actual<self.size{
    self.used.fetch_sub(self.size-actual,Ordering::AcqRel);
@@ -195,7 +195,7 @@ impl WaitingTable{
 }
 struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
- request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,
+ request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
 #[derive(Clone,Copy,Debug)]
 pub struct HandoffStats{pub direct_submissions:u64,pub queued_submissions:u64,pub idle_socket_completions:u64}
@@ -372,8 +372,9 @@ impl Endpoint{
   }
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
+  let byte_budget=usize::try_from(credit.bytes).unwrap_or(usize::MAX).saturating_mul(peers.len().max(1)).max(BYTE_BUDGET);
   let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:Mutex::new(BTreeMap::new()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
-   request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
+   request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
   for (index,driver) in shared.drivers.iter().enumerate(){
@@ -536,7 +537,7 @@ if exports.contains_key(name){return Err(Error::Full);}
    let target=if reply_limit==MAX_BODY{packet.body.len().max(DEFAULT_CALL_RESERVE).min(MAX_BODY)}else{reply_limit};
    target.max(wire::MAX_REJECTION)
   }else if packet.kind==Kind::GroupQuery{64*1024}else{512};
-  let bytes=Bytes::reserve(&self.shared.request_bytes,reserved)?;
+  let bytes=Bytes::reserve(&self.shared.request_bytes,reserved,self.shared.byte_budget)?;
   let reference=packet.reference;let at=Instant::now()+timeout;let(sender,receiver)=completion::channel();let alive=receiver.cell();let wake=self.callback();
   let missing_peer = if matches!(packet.kind, Kind::Call | Kind::CallContinuation | Kind::Stop) {
    Error::StaleBinding
@@ -586,7 +587,7 @@ fn enqueue_reusing(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:&mut Pa
 struct WriteContext{alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>,credit:Option<ReceiveCredit>}
 fn enqueue_payload(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:&Packet,payload:&mut Vec<u8>,context:WriteContext)->Result<(),Error>{
  let WriteContext{alive,ack,credit}=context;
- let peer=shared.peers.get(name).ok_or(Error::PeerMissing)?;let bytes=Bytes::reserve(&shared.write_bytes,payload.len())?;
+ let peer=shared.peers.get(name).ok_or(Error::PeerMissing)?;let bytes=Bytes::reserve(&shared.write_bytes,payload.len(),shared.byte_budget)?;
  // Local submissions cannot consume the reply reserve. Reply custody
  // remains held through the write, bounding response generation as well.
  let slot=if alive.is_some(){

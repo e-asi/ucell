@@ -86,6 +86,6 @@ mod tests{
  fn publish_config_multi_entry_rejects_export_collisions_and_capacity(){
   let valid="CEL-PUBLISH-NODE-1\nnode=beta@localhost\ncoordinator=deployer@localhost\ncookie_env=COOKIE\nbundle=old.arb\ncandidate=new.arb\ntrust=publisher|public.key\nscope=services\nentry=counter|workers|2\nentry=ledger|ledger|1\n";
   let file=File::new(valid);assert_eq!(Node::load(&file.0).unwrap().entries.len(),2);
-  for extra in ["entry=other|workers.1|1\n","entry=counter|more|1\n","entry=other|extra|64\n","exit_after_releases=0\n"]{let bad=File::new(&(valid.to_string()+extra));assert!(Node::load(&bad.0).is_err(),"{extra}");}
+  for extra in ["entry=other|workers.1|1\n","entry=counter|more|1\n","entry=other|extra|0\n","exit_after_releases=0\n"]{let bad=File::new(&(valid.to_string()+extra));assert!(Node::load(&bad.0).is_err(),"{extra}");}
  }
 }

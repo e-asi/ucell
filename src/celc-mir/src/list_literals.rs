@@ -124,7 +124,16 @@ impl State {
     pub(super) fn case_list_context(
         &self, subject: &Expr, arms: &[MatchArm], locals: &HashMap<String, String>,
     ) -> Option<String> {
-        if !arms.iter().any(|arm| matches!(arm.body.last(), Some(Statement::Expr(expr)) if contextual_list(expr))) {
+        fn has_contextual_list(expr: &Expr) -> bool {
+            match expr {
+                Expr::Group(inner) => has_contextual_list(inner),
+                Expr::Case { arms, .. } => arms.iter().any(|arm| {
+                    matches!(arm.body.last(), Some(Statement::Expr(e)) if has_contextual_list(e))
+                }),
+                _ => contextual_list(expr),
+            }
+        }
+        if !arms.iter().any(|arm| matches!(arm.body.last(), Some(Statement::Expr(expr)) if has_contextual_list(expr))) {
             return None;
         }
         let subject = self.infer(subject, locals).and_then(|ty| concrete(&ty).ok());

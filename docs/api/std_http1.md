@@ -26,7 +26,15 @@ send_response(socket: u64, status: u64, headers: Json, body: Binary, timeout_ms:
 recv_request_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String>
 ```
 
-读取并解析请求头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+读取并解析请求头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_request_head_limited`）。正常 EOF 返回 Ok(None)。
+
+### `std_http1:recv_request_head_limited/3`
+
+```cer
+recv_request_head_limited(socket: u64, max_bytes: u64, timeout_ms: u64): Result<Option<Json>, String>
+```
+
+读取并解析请求头，对收包与解析层使用同一个 `max_bytes` 上限。正常 EOF 返回 Ok(None)。
 
 ### `std_http1:recv_response_head/2`
 
@@ -34,5 +42,13 @@ recv_request_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String>
 recv_response_head(socket: u64, timeout_ms: u64): Result<Option<Json>, String>
 ```
 
-读取并解析响应头。读取只消耗头部，正文留在连接中。正常 EOF 返回 Ok(None)。
+读取并解析响应头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_response_head_limited`）。正常 EOF 返回 Ok(None)。
+
+### `std_http1:recv_response_head_limited/3`
+
+```cer
+recv_response_head_limited(socket: u64, max_bytes: u64, timeout_ms: u64): Result<Option<Json>, String>
+```
+
+读取并解析响应头，对收包与解析层使用同一个 `max_bytes` 上限。正常 EOF 返回 Ok(None)。
 

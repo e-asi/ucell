@@ -110,6 +110,9 @@ value_builtins! {
  BinaryUnpackU64 => "std::binary::unpack_u64",
  BinaryPackI64 => "std::binary::pack_i64",
  BinaryPackU64 => "std::binary::pack_u64",
+ HttpMaxHeaderBytes => "std::http::max_header_bytes",
+ HttpParseHeadLimited => "std::http::parse_head_limited",
+ HttpParseResponseHeadLimited => "std::http::parse_response_head_limited",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -171,9 +174,12 @@ impl ValueBuiltin{
   Self::ConfigRequired=>(vec![ty("Json"),ty("String")],result(ty("String"))),
   Self::ConfigKeys=>(vec![ty("Json")],result(container("Vec",vec![ty("String")]))),
   Self::ConfigSet=>(vec![ty("Json"),ty("String"),ty("String")],result(ty("Json"))),
+  Self::HttpMaxHeaderBytes=>(vec![],ty("u64")),
   Self::HttpParseHead=>(vec![ty("Binary")],result(ty("Json"))),
+  Self::HttpParseHeadLimited=>(vec![ty("Binary"),ty("u64")],result(ty("Json"))),
   Self::HttpParseRequest=>(vec![ty("Binary")],result(ty("Json"))),
   Self::HttpParseResponseHead=>(vec![ty("Binary")],result(ty("Json"))),
+  Self::HttpParseResponseHeadLimited=>(vec![ty("Binary"),ty("u64")],result(ty("Json"))),
   Self::HttpParseResponse=>(vec![ty("Binary")],result(ty("Json"))),
   Self::HttpBuildResponse=>(vec![ty("u64"),ty("Json"),ty("Binary")],result(ty("Binary"))),
   Self::HttpBuildRequest=>(vec![ty("String"),ty("String"),ty("String"),ty("Json"),ty("Binary")],result(ty("Binary"))),

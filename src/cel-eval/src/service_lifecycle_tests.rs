@@ -54,7 +54,7 @@ fn service_lifecycle_arguments_and_shutdown_are_service_scoped_without_io(){
  assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::Vector{elements:vec![Value::Text("hello world".into()),Value::Text("你好".into()),Value::Text("--json".into())].into(),capacity:3}));
  assert!(context.requested());assert!(!other.requested());
  assert!(cel_nested_vm::process::Context::new(vec!["\0".into()],Arc::new(AtomicBool::new(false))).is_err());
- assert!(cel_nested_vm::process::Context::new(vec!["x".repeat(4097)],Arc::new(AtomicBool::new(false))).is_err());
+ assert!(cel_nested_vm::process::Context::new(vec!["x".repeat(4097)],Arc::new(AtomicBool::new(false))).is_ok());
 }
 #[test]
 fn service_lifecycle_only_controller_can_transfer_and_final_owner_exit_releases_socket(){

@@ -174,7 +174,7 @@ fn macro_errors_report_the_call_site_and_bound_recursion() {
         ("-define(a(x),??missing). fn main(){}", "?? requires a parameter"),
         ("-define(LINE,1). fn main(){}", "is reserved"),
         ("-define(a,1) fn main(){}", "expected ."),
-        ("-define(a,?a). fn main()->i64 { ?a }", "exceeds 32 nested calls"),
+        ("-define(a,?a). fn main()->i64 { ?a }", "nesting exceeds"),
         ("fn main()->i64 { ?a } -define(a,1).", "undefined macro ?a"),
     ] {
         let Err(error) = evaluate(source, Mode::Program, Options::default()) else { panic!("expected error: {source}") };

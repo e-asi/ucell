@@ -83,5 +83,5 @@ decode_chunked(data: Binary, max_bytes: u64): Result<Binary, String>
 encode_chunked(body: Binary): Result<Binary, String>
 ```
 
-把正文编码为完整分块正文，包含终止块。
+把最多 64 KiB 的正文编码为完整分块正文，包含终止块。
 

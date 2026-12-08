@@ -13,7 +13,7 @@ pub(super) struct Sender<T>(Arc<Shared<T>>);
 pub(super) struct Receiver<T>(Arc<Shared<T>>, PhantomData<Cell<()>>);
 pub(super) fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity > 0);
-    let shared=Arc::new(Shared { state: Mutex::new(State { queue: VecDeque::with_capacity(capacity), closed: false, waiter: None }), capacity });
+    let shared=Arc::new(Shared { state: Mutex::new(State { queue: VecDeque::new(), closed: false, waiter: None }), capacity });
     (Sender(Arc::clone(&shared)), Receiver(shared,PhantomData))
 }
 impl<T> Sender<T> {

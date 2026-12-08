@@ -244,8 +244,12 @@ fn keep_alive(version:&str,headers:&Map<String,Json>)->bool{
 /// `content_length` is authoritative here and `transfer_encoding` is reported
 /// rather than decoded, because a chunked body has to be read incrementally.
 pub fn parse_response_head(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > max_http_header_bytes() {
-        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
+    parse_response_head_limited(bytes, max_http_header_bytes())
+}
+
+pub fn parse_response_head_limited(bytes: &[u8], max_bytes: usize) -> Result<Json, Failure> {
+    if bytes.len() > max_bytes {
+        return Err(format!("HTTP headers exceed {max_bytes} bytes"));
     }
     let head = head_body(bytes)?;
     let (version, code, reason) = status_line(head)?;
@@ -269,8 +273,12 @@ pub fn parse_response_head(bytes: &[u8]) -> Result<Json, Failure> {
 }
 
 pub fn parse_head(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > max_http_header_bytes() {
-        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
+    parse_head_limited(bytes, max_http_header_bytes())
+}
+
+pub fn parse_head_limited(bytes: &[u8], max_bytes: usize) -> Result<Json, Failure> {
+    if bytes.len() > max_bytes {
+        return Err(format!("HTTP headers exceed {max_bytes} bytes"));
     }
     let head = head_body(bytes)?;
     let mut start = lines(head);

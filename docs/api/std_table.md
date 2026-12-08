@@ -39,7 +39,7 @@ fn main() -> Result<i64, String> {
 
 ## 限额和生命周期
 
-无参数 new() 创建按需增长的 ETS 表。需要配额时使用 new(max_entries,max_bytes)，两个参数均为正数。同域各表可分别配置容量。无参数建表按实际用量计入内存统计，声明配额统计只累计显式容量。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。键长、值长与批量大小不再设置人为固定上限，由表自身配额与宿主内存约束决定。
+无参数 new() 创建按需增长的 ETS 表。需要配额时使用 new(max_entries,max_bytes)，两个参数均为正数。同域各表可分别配置容量。无参数建表按实际用量计入内存统计，声明配额统计只累计显式容量。同域最多有 4,096 个表、原子量和锁句柄。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。单键最大 4,096 字节，单值最大 512 KiB。每批最多 256 个键，批量写入的键值合计、批量读取的返回载荷各限 512 KiB。
 
 持有句柄的最后一个变量离开作用域时，表仍归创建 Actor 所有。表行只保存字节，不会为编码进去的整数句柄维持任何资源的生命期。当前接口供同一运行域使用，表由创建者负责关闭。单键接口提供独立的原子操作，批量操作不提供整表快照或跨键事务。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
 
@@ -47,17 +47,17 @@ fn main() -> Result<i64, String> {
 
 ## 导出函数
 
-### `std_table:new/0`
-
-`new(): Result<u64, String>` 创建按需增长的表，条数和总字节由可用内存决定。
-
-### `std_table:new/2`
+### `std_table:new__cel_arity_0/0`
 
 ```cer
-new(max_entries: u64, max_bytes: u64): Result<u64, String>
+new__cel_arity_0(): Result<u64, String>
 ```
 
-创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。
+### `std_table:new__cel_arity_2/2`
+
+```cer
+new__cel_arity_2(max_entries: u64, max_bytes: u64): Result<u64, String>
+```
 
 ### `std_table:close/1`
 
@@ -153,7 +153,7 @@ update_counter(table: u64, key: Binary, delta: i64): Result<i64, String>
 get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String>
 ```
 
-按输入顺序返回各键的独立快照。
+按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。
 
 ### `std_table:put_many/3`
 
@@ -161,7 +161,7 @@ get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String>
 put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String>
 ```
 
-按顺序写入，返回已写入的前缀长度。遇到表配额停止。
+按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。
 
 ### `std_table:key/1`
 
@@ -194,4 +194,212 @@ get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<
 ```
 
 读取包含业务 atom 的 Term。allowed 列出额外允许的 atom。
+
+### `std_table:size/1`
+
+```cer
+size(table: u64): Result<u64, String>
+```
+
+返回当前表内条目数量。
+
+### `std_table:used_bytes/1`
+
+```cer
+used_bytes(table: u64): Result<u64, String>
+```
+
+返回当前表已占用的逻辑键值字节数。
+
+### `std_table:clear/1`
+
+```cer
+clear(table: u64): Result<u64, String>
+```
+
+清空全表并返回删除的条目数量。
+
+### `std_table:scan/3`
+
+```cer
+scan(table: u64, cursor: u64, limit: u64): Result<{u64, Vec<{Binary, Binary}>}, String>
+```
+
+有界分片游标扫描。cursor=0 表示从头开始；返回的新 cursor=0 表示扫描结束。
+
+### `std_table:set_access/2`
+
+```cer
+set_access(table: u64, mode: String): Result<bool, String>
+```
+
+设置访问权限："public"、"protected" 或 "private"（仅创建者可修改）。
+
+### `std_table:register_name/2`
+
+```cer
+register_name(table: u64, name: String): Result<bool, String>
+```
+
+为表注册域内唯一名称（1..=128 字节）。名称已被占用返回 false。
+
+### `std_table:lookup_name/1`
+
+```cer
+lookup_name(name: String): Result<Option<u64>, String>
+```
+
+按名称查找同域已注册的 set 表句柄。
+
+### `std_table:self_id/0`
+
+```cer
+self_id(): Result<u64, String>
+```
+
+返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。
+
+### `std_table:owner_id/1`
+
+```cer
+owner_id(table: u64): Result<u64, String>
+```
+
+返回当前表的所有者 Actor ID。
+
+### `std_table:set_heir/2`
+
+```cer
+set_heir(table: u64, heir: u64): Result<bool, String>
+```
+
+设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。
+
+### `std_table:give_away/2`
+
+```cer
+give_away(table: u64, new_owner: u64): Result<bool, String>
+```
+
+立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
+
+### `std_table:memory_stats/0`
+
+```cer
+memory_stats(): Result<{u64, u64, u64, u64}, String>
+```
+
+MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。
+
+### `std_table:put_str/3`
+
+```cer
+put_str(table: u64, key: String, value: String): Result<bool, String>
+```
+
+类型化便捷接口：按 String 键写入 String 值（UTF-8 自动编解码）。
+
+### `std_table:get_str/2`
+
+```cer
+get_str(table: u64, key: String): Result<Option<String>, String>
+```
+
+类型化便捷接口：按 String 键读取 String 值。
+
+### `std_table:remove_str/2`
+
+```cer
+remove_str(table: u64, key: String): Result<bool, String>
+```
+
+类型化便捷接口：按 String 键删除条目。
+
+### `std_table:put_u64/3`
+
+```cer
+put_u64(table: u64, key: String, value: u64): Result<bool, String>
+```
+
+类型化便捷接口：按 String 键写入大端 8 字节 u64 值。
+
+### `std_table:get_u64/2`
+
+```cer
+get_u64(table: u64, key: String): Result<Option<u64>, String>
+```
+
+类型化便捷接口：按 String 键读取大端 8 字节 u64 值。
+
+### `std_table:put_i64/3`
+
+```cer
+put_i64(table: u64, key: String, value: i64): Result<bool, String>
+```
+
+类型化便捷接口：按 String 键写入大端 8 字节 i64 值。
+
+### `std_table:get_i64/2`
+
+```cer
+get_i64(table: u64, key: String): Result<Option<i64>, String>
+```
+
+类型化便捷接口：按 String 键读取大端 8 字节 i64 值。
+
+### `std_table:put_bool/3`
+
+```cer
+put_bool(table: u64, key: String, value: bool): Result<bool, String>
+```
+
+类型化便捷接口：按 String 键写入 1 字节 bool 值。
+
+### `std_table:get_bool/2`
+
+```cer
+get_bool(table: u64, key: String): Result<Option<bool>, String>
+```
+
+类型化便捷接口：按 String 键读取 1 字节 bool 值。
+
+### `std_table:put_u64_by_u64/3`
+
+```cer
+put_u64_by_u64(table: u64, key: u64, value: u64): Result<bool, String>
+```
+
+类型化便捷接口：按大端 8 字节 u64 键写入 u64 值（走 JIT 融合快路径）。
+
+### `std_table:get_u64_by_u64/2`
+
+```cer
+get_u64_by_u64(table: u64, key: u64): Result<Option<u64>, String>
+```
+
+类型化便捷接口：按大端 8 字节 u64 键读取 u64 值（走 JIT 融合快路径）。
+
+### `std_table:put_str_by_u64/3`
+
+```cer
+put_str_by_u64(table: u64, key: u64, value: String): Result<bool, String>
+```
+
+类型化便捷接口：按大端 8 字节 u64 键写入 String 值。
+
+### `std_table:get_str_by_u64/2`
+
+```cer
+get_str_by_u64(table: u64, key: u64): Result<Option<String>, String>
+```
+
+类型化便捷接口：按大端 8 字节 u64 键读取 String 值。
+
+### `std_table:remove_u64/2`
+
+```cer
+remove_u64(table: u64, key: u64): Result<bool, String>
+```
+
+类型化便捷接口：按大端 8 字节 u64 键删除条目。
 

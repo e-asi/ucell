@@ -154,7 +154,7 @@ unzip<A, B>(pairs: Vec<{A, B}>): {Vec<A>, Vec<B>}
 sort<T>(xs: Vec<T>): Vec<T>
 ```
 
-升序排序（稳定插入排序），对应 Erlang `lists:sort/1`。
+升序排序（稳定排序），对应 Erlang `lists:sort/1`。
 
 ### `std_lists:usort/1`
 

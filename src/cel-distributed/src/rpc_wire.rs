@@ -3,8 +3,10 @@ use super::*;
 const MAGIC:&[u8;8]=b"CELACT06";
 pub(super) const CONTROL_TYPE:u128=u128::MAX;
 pub(super) const MAX_BODY:usize=16*1024*1024;
+pub(super) const MAX_NAME_BYTES:usize=u16::MAX as usize;
 pub(super) const MAX_REJECTION:usize=256;
 const HEADER:usize=139;
+const STACK_HEADER_CAP:usize=HEADER+256;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Kind{Lookup=1,Found=2,Call=3,Reply=4,Error=5,Ping=6,Pong=7,Credit=8,Watch=9,Watched=10,Unwatch=11,Down=12,Link=13,Linked=14,Unlink=15,LinkExit=16,Spawn=17,Spawned=18,Stop=19,Stopped=20,GroupJoin=21,GroupLeave=22,GroupQuery=23,GroupChanged=24,GroupMembers=25,Release=26,Released=27,CallContinuation=28}
 impl Kind{pub fn monitor(self)->bool{matches!(self,Self::Watch|Self::Watched|Self::Unwatch|Self::Down|Self::Link|Self::Linked|Self::Unlink|Self::LinkExit)}}
@@ -14,7 +16,7 @@ impl Packet{
  pub fn header(&self)->Self{Self{kind:self.kind,reference:self.reference,actor:self.actor,version:self.version,directory:self.directory,handler:self.handler,ttl:self.ttl,route:self.route,name:String::new(),body:Vec::new()}}
 }
 pub(super) fn valid(packet:&Packet)->Result<(),Error>{
- if packet.actor==0||packet.version==0||packet.route.generation==0||packet.route.owner_epoch==0||packet.body.len()>MAX_BODY{return Err(Error::Protocol);}
+ if packet.actor==0||packet.version==0||packet.route.generation==0||packet.route.owner_epoch==0||packet.body.len()>MAX_BODY||packet.name.len()>MAX_NAME_BYTES{return Err(Error::Protocol);}
  if matches!(packet.kind,Kind::Ping|Kind::Pong|Kind::Credit){
   let body=if packet.kind==Kind::Credit{packet.body.len()==32}else{packet.body.is_empty()};
   return if packet.actor==CONTROL_TYPE&&packet.version==1&&packet.directory==[0;32]&&packet.handler==0&&packet.ttl==0&&packet.route.slot==0&&packet.route.generation==1&&packet.name.is_empty()&&body{Ok(())}else{Err(Error::Protocol)};
@@ -79,10 +81,18 @@ pub(super) fn encode_reusing_validated(packet:&mut Packet)->Vec<u8>{
  // Small newly encoded replies have no header headroom. Keep the ordinary
  // single output allocation instead of reallocating their body only to move it.
  if packet.body.capacity()<HEADER+packet.name.len()+packet.body.len(){return encode_validated(packet);}
- let mut bytes=[0u8;HEADER+128];let mut len=0;
- header(packet,|part|{bytes[len..len+part.len()].copy_from_slice(part);len+=part.len();});
- let mut out=std::mem::take(&mut packet.body);let body=out.len();
- out.resize(body+len,0);out.copy_within(0..body,len);out[..len].copy_from_slice(&bytes[..len]);out
+ if HEADER+packet.name.len()<=STACK_HEADER_CAP{
+  let mut bytes=[0u8;STACK_HEADER_CAP];let mut len=0;
+  header(packet,|part|{bytes[len..len+part.len()].copy_from_slice(part);len+=part.len();});
+  let mut out=std::mem::take(&mut packet.body);let body=out.len();
+  out.resize(body+len,0);out.copy_within(0..body,len);out[..len].copy_from_slice(&bytes[..len]);out
+ }else{
+  let mut bytes=Vec::with_capacity(HEADER+packet.name.len());
+  header(packet,|part|bytes.extend_from_slice(part));
+  let len=bytes.len();
+  let mut out=std::mem::take(&mut packet.body);let body=out.len();
+  out.resize(body+len,0);out.copy_within(0..body,len);out[..len].copy_from_slice(&bytes);out
+ }
 }
 pub(super) fn decode_owned(mut frame:Vec<u8>,offset:usize)->Result<Packet,Error>{
  let data=frame.get(offset..).ok_or(Error::Protocol)?;
@@ -92,7 +102,7 @@ pub(super) fn decode_owned(mut frame:Vec<u8>,offset:usize)->Result<Packet,Error>
  packet.body=frame;valid(&packet)?;Ok(packet)
 }
 fn decode_header(data:&[u8])->Result<(Packet,std::ops::Range<usize>),Error>{
- if data.len()>MAX_BODY+272{return Err(Error::Limit);}let mut pos=0usize;
+ if data.len()>HEADER+MAX_NAME_BYTES+MAX_BODY{return Err(Error::Limit);}let mut pos=0usize;
  let mut take=|len:usize|{let end=pos.checked_add(len).ok_or(Error::Protocol)?;let slice=data.get(pos..end).ok_or(Error::Protocol)?;pos=end;Ok::<_,Error>(slice)};
  if take(8)?!=MAGIC{return Err(Error::Protocol);}
  let kind=match take(1)?[0]{1=>Kind::Lookup,2=>Kind::Found,3=>Kind::Call,4=>Kind::Reply,5=>Kind::Error,6=>Kind::Ping,7=>Kind::Pong,8=>Kind::Credit,9=>Kind::Watch,10=>Kind::Watched,11=>Kind::Unwatch,12=>Kind::Down,13=>Kind::Link,14=>Kind::Linked,15=>Kind::Unlink,16=>Kind::LinkExit,17=>Kind::Spawn,18=>Kind::Spawned,19=>Kind::Stop,20=>Kind::Stopped,21=>Kind::GroupJoin,22=>Kind::GroupLeave,23=>Kind::GroupQuery,24=>Kind::GroupChanged,25=>Kind::GroupMembers,26=>Kind::Release,27=>Kind::Released,28=>Kind::CallContinuation,_=>return Err(Error::Protocol)};
@@ -101,7 +111,7 @@ fn decode_header(data:&[u8])->Result<(Packet,std::ops::Range<usize>),Error>{
  let actor=u128::from_le_bytes(take(16)?.try_into().unwrap());let version=u32::from_le_bytes(take(4)?.try_into().unwrap());let directory=take(32)?.try_into().unwrap();
  let handler=u32::from_le_bytes(take(4)?.try_into().unwrap());let ttl=u32::from_le_bytes(take(4)?.try_into().unwrap());let owner=crate::NodeId(take(16)?.try_into().unwrap());
  let slot=u64::from_le_bytes(take(8)?.try_into().unwrap());let generation=u64::from_le_bytes(take(8)?.try_into().unwrap());let owner_epoch=u64::from_le_bytes(take(8)?.try_into().unwrap());
- let name_len=u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;if name_len>128{return Err(Error::Protocol);}
+ let name_len=u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;if name_len>MAX_NAME_BYTES{return Err(Error::Protocol);}
  let name=std::str::from_utf8(take(name_len)?).map_err(|_|Error::Protocol)?.to_owned();let len=u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
  if len>MAX_BODY{return Err(Error::Limit);}take(len)?;if pos!=data.len(){return Err(Error::Protocol);}
  let packet=Packet{kind,reference,actor,version,directory,handler,ttl,route:RemoteActor{slot,generation,owner,owner_epoch},name,body:Vec::new()};Ok((packet,pos-len..pos))
@@ -126,5 +136,15 @@ mod tests{
   let mut frame=vec![0;44];frame.extend_from_slice(&encoded);let allocation=frame.as_ptr();
   let decoded=decode_owned(frame,44).unwrap();assert_eq!(decoded.body,packet.body);assert_eq!(decoded.body.as_ptr(),allocation);
   let mut corrupt=encoded;corrupt.push(0);assert!(matches!(decode_owned(corrupt,0),Err(Error::Protocol)));
+ }
+ #[test]
+ fn long_name_roundtrips_through_reusing_encode_and_decode_and_rejects_oversized(){
+  let long_name="a".repeat(300);
+  let mut packet=Packet{kind:Kind::Lookup,reference:Reference::from_parts([1,2,3]).unwrap(),actor:7,version:1,directory:[5;32],handler:0,ttl:1000,route:RemoteActor{owner:crate::NodeId([8;16]),owner_epoch:2,slot:0,generation:1},name:long_name.clone(),body:Vec::with_capacity(2048)};
+  let encoded=encode_reusing(&mut packet).unwrap();
+  let decoded=decode_owned(encoded,0).unwrap();
+  assert_eq!(decoded.name,long_name);
+  let mut oversized=Packet{kind:Kind::Lookup,reference:Reference::from_parts([1,2,3]).unwrap(),actor:7,version:1,directory:[5;32],handler:0,ttl:1000,route:RemoteActor{owner:crate::NodeId([8;16]),owner_epoch:2,slot:0,generation:1},name:"b".repeat(MAX_NAME_BYTES+1),body:Vec::new()};
+  assert!(matches!(encode_reusing(&mut oversized),Err(Error::Protocol)));
  }
 }

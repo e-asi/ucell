@@ -822,9 +822,12 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    if !config_name(path){return Err(format!("invalid configuration key '{path}'"));}
    entries.insert(path.into(),Json::String(text(replacement)?.into()));
    Ok(success(json(Json::Object(entries))))},
+  (ValueBuiltin::HttpMaxHeaderBytes,[])=>Ok(Value::U64(crate::http::max_http_header_bytes() as u64)),
   (ValueBuiltin::HttpParseHead,[value])=>Ok(success(crate::http::parse_head(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpParseHeadLimited,[value,Value::U64(limit)])=>Ok(success(crate::http::parse_head_limited(bytes(value)?,usize::try_from(*limit).unwrap_or(usize::MAX)).and_then(json))),
   (ValueBuiltin::HttpParseRequest,[value])=>Ok(success(crate::http::parse_request(bytes(value)?).and_then(json))),
   (ValueBuiltin::HttpParseResponseHead,[value])=>Ok(success(crate::http::parse_response_head(bytes(value)?).and_then(json))),
+  (ValueBuiltin::HttpParseResponseHeadLimited,[value,Value::U64(limit)])=>Ok(success(crate::http::parse_response_head_limited(bytes(value)?,usize::try_from(*limit).unwrap_or(usize::MAX)).and_then(json))),
   (ValueBuiltin::HttpParseResponse,[value])=>Ok(success(crate::http::parse_response(bytes(value)?).and_then(json))),
   (ValueBuiltin::HttpBuildResponse,[Value::U64(status),headers,body])=>{
    let raw=crate::http::build_response(*status,&document(headers)?,bytes(body)?);

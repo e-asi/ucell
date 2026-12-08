@@ -1313,11 +1313,17 @@ pub fn check(program:&Program)->Vec<Diagnostic>{
   if let Item::Function(function)=item{
    returns.insert(function.name.clone(),
     function.output.as_ref().map(|ty|Scanner::ty(ty,&types)).unwrap_or(Kind::Copy));
-   let flags:Vec<bool>=function.params.iter().map(|p|{
-    Scanner::ty(&p.ty,&types).is_owned()&&param_is_strictly_readonly(&p.name,&function.body)
-   }).collect();
-   if flags.iter().any(|&f|f){
-    readonly_params.insert(function.name.clone(),flags);
+   // Suspending/async functions move owned parameters into their frame;
+   // implicit read-only borrowing across a suspension boundary is disallowed.
+   if !function.is_async
+    && !celc_parser::block_has_expression(&function.body,&|e|matches!(e,Expr::Unary{operator,..} if operator=="await"))
+   {
+    let flags:Vec<bool>=function.params.iter().map(|p|{
+     Scanner::ty(&p.ty,&types).is_owned()&&param_is_strictly_readonly(&p.name,&function.body)
+    }).collect();
+    if flags.iter().any(|&f|f){
+     readonly_params.insert(function.name.clone(),flags);
+    }
    }
   }
  }

@@ -319,7 +319,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
 }
 fn admit(shared:&Arc<Shared>,inbox:&inbox::Sender<Incoming>,lease:&PeerLease,packet:Packet,credit:ReceiveCredit,binding:Binding,operation:IncomingKind)->Result<(),Error>{
  let name=lease.info().peer.name.clone();let session=lease.connection_id();
- let bytes=match Bytes::reserve(&shared.incoming_bytes,packet.body.len()){Ok(bytes)=>bytes,Err(_)=>return reject(shared,&name,session,packet,"remote mailbox full",&credit)};
+ let bytes=match Bytes::reserve(&shared.incoming_bytes,packet.body.len(),shared.byte_budget){Ok(bytes)=>bytes,Err(_)=>return reject(shared,&name,session,packet,"remote mailbox full",&credit)};
  let mut packet=packet;let payload=std::mem::take(&mut packet.body);
  let incoming=Incoming{operation,peer:name,connection_id:session,reference:packet.reference,binding,handler:packet.handler,payload,deadline:Instant::now()+Duration::from_millis(u64::from(packet.ttl)),shared:Arc::clone(shared),session_live:lease.open_flag(),packet,_bytes:bytes,_credit:credit,queued_at:crate::perf::Marker::new()};
  // Lease/credit admission was validated together above. Publication need not

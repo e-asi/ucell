@@ -2280,20 +2280,11 @@ impl Writer{
     }
     if let Op::CallUnit{..}=op{
      if name=="print"{return self.print_text(kind(args[0])?,args[0]);}
-     let format=match name.as_str(){
-      "print_i64"=>Some("i64"),"print_u64"=>Some("u64"),
-      "print_bool"=>Some("bool"),_=>None,
-     };
-     if let Some(format)=format{
-      let value=if name=="print_bool"{
-       let widened=self.temp();
-       self.line(format!("{widened} = zext i1 {} to i32",reg(args[0])));
-       format!("i32 {widened}")
-      }else{format!("i64 {}",reg(args[0]))};
-      self.line(format!(
-       "call i32 (ptr, ...) @printf(ptr @.cel.nested.format.{format}, {value})"
-      ));
-      return Ok(());
+     match name.as_str(){
+      "print_i64"=>{self.line(format!("call void @.cel.print.i64(i64 {})",reg(args[0])));return Ok(());}
+      "print_u64"=>{self.line(format!("call void @.cel.print.u64(i64 {})",reg(args[0])));return Ok(());}
+      "print_bool"=>{self.line(format!("call void @.cel.print.bool(i1 {})",reg(args[0])));return Ok(());}
+      _=>{}
      }
     }
     if name==&f.name && !self.poll && !f.recoverable{
@@ -2631,13 +2622,9 @@ fn emit_functions_profile(functions:&[Function],native_profile:bool,poll:bool)->
  let mut out=vec![
   "; cel recursive tagged value AOT, private intra-image byte-array ABI".into(),
   "declare void @llvm.trap()".into(),
-  "declare i32 @printf(ptr, ...)".into(),
   "declare i32 @putchar(i32)".into(),
   "declare i32 @memcmp(ptr, ptr, i64)".into(),
   "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)".into(),
-  "@.cel.nested.format.i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"".into(),
-  "@.cel.nested.format.u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"".into(),
-  "@.cel.nested.format.bool = private unnamed_addr constant [3 x i8] c\"%d\\00\"".into(),
   "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64,i64)".into(),
@@ -2645,6 +2632,10 @@ fn emit_functions_profile(functions:&[Function],native_profile:bool,poll:bool)->
   "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64,i64)".into(),
   "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64,i64)".into(),
  ];
+ if functions.iter().any(|f|f.blocks.iter().flat_map(|b|&b.operations).any(|op|
+  matches!(op,Op::CallUnit{name,..} if matches!(name.as_str(),"print_i64"|"print_u64"|"print_bool")))){
+  out.push(crate::NUMERIC_PRINT_HELPERS.into());
+ }
  for bits in [8,16,32,128]{
   if functions.iter().any(|f|f.kinds.iter().any(|kind|
    matches!(kind,ValueShape::Narrow(width) if width.bits()==bits)||bits==128&&matches!(kind,ValueShape::Wide(_)))){
@@ -3054,9 +3045,9 @@ mod tests{
   assert!(ir.contains("phi [16 x i8]"),"{ir}");
   assert!(!ir.contains("__nested_tail_"),"{ir}");
   for name in ["i64","u64","bool"]{
-   assert!(ir.contains(&format!("@printf(ptr @.cel.nested.format.{name},")),"{ir}");
+   assert!(ir.contains(&format!("@.cel.print.{name}(")),"{ir}");
   }
-  assert!(ir.contains(" = zext i1 "),"{ir}");
+  assert!(!ir.contains("@printf"),"{ir}");
   assert!(!ir.contains("@cel_print_"),"{ir}");
  }
  #[test]

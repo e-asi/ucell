@@ -1924,7 +1924,12 @@ if !self.eat(","){break;}}
   Ok(arguments)
  }
  fn expression_tail(&mut self,mut lhs:Expr,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
+  let mut chain_depth=0usize;
   loop{
+   if chain_depth>0&&self.expression_depth.saturating_add(chain_depth)>=ast_budget::MAX_AST_DEPTH{
+    return self.fail(format!("AST nesting exceeds {}",ast_budget::MAX_AST_DEPTH));
+   }
+   chain_depth+=1;
    
    // Postfix propagation binds tighter than arithmetic and assignment.
    // It is represented as an explicit AST operator so that HIR can
