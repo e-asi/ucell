@@ -176,3 +176,83 @@ give_away(table: u64, new_owner: u64): Result<bool, String> ->
 /// MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。
 memory_stats(): Result<{u64, u64, u64, u64}, String> ->
     std::table::memory_stats().
+
+/// 类型化便捷接口：按 String 键写入 String 值（UTF-8 自动编解码）。
+put_str(table: u64, key: String, value: String): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), std::text::encode_utf8(value)).
+
+/// 类型化便捷接口：按 String 键读取 String 值。
+get_str(table: u64, key: String): Result<Option<String>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(bytes) -> decoded = std::text::decode_utf8(bytes)?, Ok(Some(decoded));
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键删除条目。
+remove_str(table: u64, key: String): Result<bool, String> ->
+    std::table::remove(table, std::text::encode_utf8(key)).
+
+/// 类型化便捷接口：按 String 键写入大端 8 字节 u64 值。
+put_u64(table: u64, key: String, value: u64): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), <<value:64/big>>).
+
+/// 类型化便捷接口：按 String 键读取大端 8 字节 u64 值。
+get_u64(table: u64, key: String): Result<Option<u64>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<v:64/big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid u64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键写入大端 8 字节 i64 值。
+put_i64(table: u64, key: String, value: i64): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), <<value:64/signed-big>>).
+
+/// 类型化便捷接口：按 String 键读取大端 8 字节 i64 值。
+get_i64(table: u64, key: String): Result<Option<i64>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<v:64/signed-big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid i64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键写入 1 字节 bool 值。
+put_bool(table: u64, key: String, value: bool): Result<bool, String> ->
+    b: u64 = if value -> 1; _ -> 0 end,
+    std::table::put(table, std::text::encode_utf8(key), <<b:8>>).
+
+/// 类型化便捷接口：按 String 键读取 1 字节 bool 值。
+get_bool(table: u64, key: String): Result<Option<bool>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<0:8>>) -> Ok(Some(false));
+        Some(<<1:8>>) -> Ok(Some(true));
+        Some(_) -> Err("invalid bool table value");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键写入 u64 值（走 JIT 融合快路径）。
+put_u64_by_u64(table: u64, key: u64, value: u64): Result<bool, String> ->
+    std::table::put(table, <<key:64/big>>, <<value:64/big>>).
+
+/// 类型化便捷接口：按大端 8 字节 u64 键读取 u64 值（走 JIT 融合快路径）。
+get_u64_by_u64(table: u64, key: u64): Result<Option<u64>, String> ->
+    case std::table::get(table, <<key:64/big>>)? of
+        Some(<<v:64/big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid u64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键写入 String 值。
+put_str_by_u64(table: u64, key: u64, value: String): Result<bool, String> ->
+    std::table::put(table, <<key:64/big>>, std::text::encode_utf8(value)).
+
+/// 类型化便捷接口：按大端 8 字节 u64 键读取 String 值。
+get_str_by_u64(table: u64, key: u64): Result<Option<String>, String> ->
+    case std::table::get(table, <<key:64/big>>)? of
+        Some(bytes) -> decoded = std::text::decode_utf8(bytes)?, Ok(Some(decoded));
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键删除条目。
+remove_u64(table: u64, key: u64): Result<bool, String> ->
+    std::table::remove(table, <<key:64/big>>).

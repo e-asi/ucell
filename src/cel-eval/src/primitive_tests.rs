@@ -1512,3 +1512,51 @@ fn main() -> i64 {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
 }
+
+#[test]
+fn typed_std_table_helpers_roundtrip_scalars_and_strings() {
+    let source = r#"
+import std.table;
+fn main() -> Result<i64, String> {
+    t = std_table:new()?;
+    assert(std_table:put_str(t, "greeting", "hello")?);
+    assert(std_table:put_u64(t, "port", 8080)?);
+    assert(std_table:put_i64(t, "delta", -12)?);
+    assert(std_table:put_bool(t, "enabled", true)?);
+    assert(std_table:put_u64_by_u64(t, 7, 54)?);
+    assert(std_table:put_str_by_u64(t, 9, "nine")?);
+    case std_table:get_str(t, "greeting")? of
+        Some(s) -> begin assert(str_eq(s, "hello")); end;
+        None -> begin assert(false); end
+    end
+    case std_table:get_u64(t, "port")? of
+        Some(p) -> begin assert(p == 8080); end;
+        None -> begin assert(false); end
+    end
+    d: i64 = case std_table:get_i64(t, "delta")? of
+        Some(v) -> v;
+        None -> 0
+    end;
+    case std_table:get_bool(t, "enabled")? of
+        Some(b) -> begin assert(b); end;
+        None -> begin assert(false); end
+    end
+    u: u64 = case std_table:get_u64_by_u64(t, 7)? of
+        Some(v) -> v;
+        None -> 0
+    end;
+    case std_table:get_str_by_u64(t, 9)? of
+        Some(s) -> begin assert(str_eq(s, "nine")); end;
+        None -> begin assert(false); end
+    end
+    assert(std_table:remove_str(t, "greeting")?);
+    assert(std_table:remove_u64(t, 7)?);
+    assert(std_table:close(t)?);
+    assert(u == 54);
+    return Ok(54 + d);
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::I64(42)))));
+}
