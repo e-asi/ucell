@@ -109,15 +109,9 @@ impl Parser<'_> {
     /// directly into nested `case` CFG expressions (LC-06).
     pub(super) fn maybe_expression(&mut self) -> Result<Expr, Diagnostic> {
         self.expect("maybe")?;
-        const MAX_STEPS:usize=65_536;
-        const MAX_BINDS:usize=24;
         let mut steps: Vec<MaybeStep> = Vec::new();
-        let mut bindings=0usize;
         while !self.at("else") && !self.at("end") && !self.eof() {
-            if steps.len()>=MAX_STEPS{return self.fail("maybe exceeds step limit");}
             if self.looks_like_maybe_bind() {
-                if bindings>=MAX_BINDS{return self.fail("maybe conditional matching exceeds 24 steps");}
-                bindings+=1;
                 let pattern = self.case_pattern()?;
                 self.expect("?=")?;
                 let rhs = self.expression(0)?;

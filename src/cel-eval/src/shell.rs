@@ -14,8 +14,6 @@ const PREFIX: &str = "__cel_shell_";
 const RESULT: &str = "__cel_shell_result";
 #[path="shell_callables.rs"]mod callables;
 #[path="shell_actors.rs"] mod actors;
-pub const MAX_BINDINGS: usize = 64;
-pub const MAX_DEFINITIONS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -616,7 +614,6 @@ impl Session {
             _=>return error("E_SHELL_INPUT","expected a Shell snippet"),
         }}
         let Some(mut function)=function else{return error("E_SHELL_INPUT","missing Shell entry");};
-        if self.definitions.len()+pending_lambdas.len()+self.macros.names().count()>MAX_DEFINITIONS{return error("E_SHELL_LIMIT","too many definitions including macros and anonymous helpers");}
         if !parsed.types.is_empty() || !parsed.aliases.is_empty() || parsed.module.is_some() || !parsed.imports.is_empty() || function.name != ENTRY {
             return error("E_SHELL_INPUT", "submit declarations separately from statements");
         }
@@ -674,7 +671,6 @@ impl Session {
             parameters.push(parameter.clone());
             shapes.push(shape);
         }
-        if parameters.len() > MAX_BINDINGS { return error("E_SHELL_LIMIT", "Shell retains at most 64 bindings"); }
         selectors.retain(|name, _| parameters.iter().any(|p| p.name == *name && p.ty.name == celc_actor::local_actor::REF_TYPE));
         let function = program.items.iter_mut().find_map(|item| match item {
             Item::Function(function) if function.name == ENTRY => Some(function), _ => None,
@@ -857,7 +853,6 @@ impl Session {
             }
         }
         let keys = self.definitions.keys().chain(additions.keys()).collect::<BTreeSet<_>>();
-        if keys.len() + macros.names().count() > MAX_DEFINITIONS { return error("E_SHELL_LIMIT", "Shell retains at most 128 definitions"); }
         let mut program = empty_program();
         let mut combined = String::new();
         let macro_bytes = macros.source_bytes();

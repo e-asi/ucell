@@ -80,28 +80,17 @@ pub const MAX_SLICE_BUDGET:usize=MAX_QUANTUM;
 /// still yields immediately (0 work), and native segments may apply a tighter
 /// backend-specific `segment_fuel` cap.
 pub fn slice_budget(requested:usize)->usize{requested.clamp(1,MAX_SLICE_BUDGET)}
-const MAX_FRAME_REGISTERS:usize=2_048;
-const MAX_FRAME_LOGICAL_BYTES:usize=128*1024;
 /// Logical live register values only; operation scratch and allocator/RSS
 /// are separate. Large individual operations still obey their own quotas.
 pub(crate) const MAX_MANAGED_FRAME_BYTES:usize=usize::MAX;
-/// Enforce a per-suspension register/layout budget BEFORE allocating
-/// the frame. High Actor concurrency must not turn a valid 16K-register
-/// compiler function into hundreds of megabytes of parked register
-/// files per task.
+/// Compute the logical register layout size for a resumable frame.
 fn frame_budget(kinds:&[ValueShape])->Result<usize,Fault>{
- if kinds.len()>MAX_FRAME_REGISTERS{
-  return Err(Fault::InvalidPlan("resumable frame has too many registers".into()));
- }
  let mut bytes=0usize;
  for kind in kinds{
   let size=kind.layout().map_err(|e|Fault::InvalidPlan(e.0))?.size;
   bytes=bytes.checked_add(size).ok_or_else(||
    Fault::InvalidPlan("resumable frame size overflow".into())
   )?;
-  if bytes>MAX_FRAME_LOGICAL_BYTES{
-   return Err(Fault::InvalidPlan("resumable frame byte budget exceeded".into()));
-  }
  }
  Ok(bytes)
 }
@@ -911,7 +900,7 @@ impl Task{
 impl Runnable for Task{
  fn run(&self,budget:usize)->bool{
   if self.finished.load(Ordering::Acquire){return false;}
-  let quantum=budget.min(MAX_QUANTUM).min(u32::MAX as usize) as u32;
+  let quantum=budget as u32;
   let mut machine=lock(&self.machine);
   if machine.is_finished(){return false;}
   if self.park_requested.load(Ordering::Acquire){
@@ -975,12 +964,12 @@ mod tests{
   Completed{reply:Some(last.clone()),state:vec![Value::U64(6),last]}
  }
  #[test]
- fn parked_frames_have_explicit_register_and_inline_byte_limits(){
-  assert!(frame_budget(&vec![ValueShape::I64;2_049]).is_err());
+ fn parked_frames_compute_register_layout_without_artificial_cap(){
+  assert_eq!(frame_budget(&vec![ValueShape::I64;2_049]).unwrap(),2_049*8);
   let deep=ValueShape::Option(Box::new(ValueShape::Result(
    Box::new(ValueShape::U64),Box::new(ValueShape::Bool)
   )));
-  assert!(frame_budget(&vec![deep;2_049]).is_err());
+  assert!(frame_budget(&vec![deep;2_049]).is_ok());
   assert_eq!(frame_budget(&[ValueShape::U64,ValueShape::Bool]).unwrap(),9);
  }
  fn execute_sequence_source(source:&str,parameters:&[Value])->Poll{

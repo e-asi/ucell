@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45_369;
 pub const MAX_NAME_BYTES: usize = crate::node::MAX_NODE_NAME_BYTES;
-pub const MAX_LIST_ENTRIES: usize = 128;
-pub const MAX_CONNECTIONS: usize = 256;
-pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
+pub const MAX_LIST_ENTRIES: usize = u16::MAX as usize;
+pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"CELDIS01";
 const VERSION: u16 = 1;
 const REGISTER: u8 = 1;
@@ -114,11 +113,10 @@ impl DiscoveryConfig {
             loopback_address(self.listen, true)?;
         }
         timeout(self.io_timeout)?;
-        if self.max_connections < 2 || self.max_connections > MAX_CONNECTIONS {
-            return Err(Error::InvalidConfig("connection limit must be in 2..=256"));
+        if self.max_connections < 2 {
+            return Err(Error::InvalidConfig("connection limit must be >= 2"));
         }
         if self.max_registrations == 0
-            || self.max_registrations > MAX_LIST_ENTRIES
             || self.max_registrations >= self.max_connections
         {
             return Err(Error::InvalidConfig(
@@ -469,7 +467,7 @@ impl DiscoveryClient {
     /// registry is capped at `MAX_LIST_ENTRIES`, so that limit lists all nodes.
     pub fn list(&self, limit: usize) -> Result<Vec<DiscoveryEntry>, Error> {
         if !(1..=MAX_LIST_ENTRIES).contains(&limit) {
-            return Err(Error::InvalidConfig("list limit must be in 1..=128"));
+            return Err(Error::InvalidConfig("list limit must be in 1..=65535"));
         }
         let mut stream = self.connect()?;
         write_frame(&mut stream, LIST, &(limit as u16).to_be_bytes())?;

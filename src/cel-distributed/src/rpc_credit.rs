@@ -79,7 +79,7 @@ impl Credit{
   frames-self.rx_announced.frames>=self.window.frames.div_ceil(2)
    ||bytes-self.rx_announced.bytes>=self.window.bytes.div_ceil(2)
    ||self.rx_announced.frames-self.rx_spent.frames<=self.window.frames/2
-   ||self.rx_announced.bytes-self.rx_spent.bytes<=(super::wire::MAX_BODY+272)as u64
+   ||self.rx_announced.bytes-self.rx_spent.bytes<=((super::wire::MAX_BODY+272)as u64).min(self.window.bytes/2)
  }
  pub fn announced(&self)->Grant{self.rx_announced}
  pub fn in_flight(&self)->Grant{Grant{frames:self.rx_spent.frames-self.rx_released.frames,bytes:self.rx_spent.bytes-self.rx_released.bytes}}

@@ -100,7 +100,7 @@ impl Options{
  }
 }
 impl Default for Options{
- fn default()->Self{Self{deadline:None,cancel:None,max_depth:4096,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
+ fn default()->Self{Self{deadline:None,cancel:None,max_depth:usize::MAX,max_memory_bytes:usize::MAX,max_output_bytes:usize::MAX,shared:None,shared_output:None}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Error{
@@ -917,7 +917,7 @@ impl Frame{
    Some(nested::Op::Call{name,..}|nested::Op::CallUnit{name,..})=>{
     if celc_async_mir::owned::is_direct_send(name){0}
     else if let Some(storage)=machine.helper_storage(){
-     if self.parents.len()+machine.call_depth()>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
+     if self.parents.len()+machine.call_depth()>=self.options.max_depth{return Err(Error::DepthExceeded);}
      storage
     }else if celc_mir::codecs::is_builtin(name)||crate::nif::parse_nif_callee(name).is_some(){
      let expanded=if name=="std::term::decode_tokens"{celc_mir::codecs::expanded_token_scratch(bytes)}else{0};
@@ -1035,7 +1035,7 @@ impl Frame{
     crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
    }
   };
-  let poll_budget=budget.min(crate::MAX_SLICE_BUDGET as u32);
+  let poll_budget=budget;
   let mut quantum=poll_budget;
   loop{
    if let Some(mut active)=self.native_fiber.take(){
@@ -1135,7 +1135,7 @@ impl Frame{
        let max_mem=self.options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES);
        let base_mem=self.ancestor_bytes().ok();
        if let (Some(avail_depth),Some(base_mem))=(
-        self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH).checked_sub(base_depth).filter(|&d|d>0),
+        self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
         base_mem,
        ) {
         if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
@@ -2127,7 +2127,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
      let base_mem=machine.managed_memory_bytes().ok()
       .and_then(|m|self.frame.ancestor_bytes().ok().and_then(|a|m.checked_add(a)));
      if let (Some(avail_depth),Some(base_mem))=(
-      self.frame.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH).checked_sub(base_depth).filter(|&d|d>0),
+      self.frame.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
       base_mem,
      ) {
       if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {

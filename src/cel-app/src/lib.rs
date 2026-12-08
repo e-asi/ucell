@@ -38,7 +38,6 @@ impl GuestProgram{
 /// Not a durable replay store and not a network authentication mechanism.
 const REPLAY_LIMIT:usize=1024;
 const REPLAY_BYTES:usize=4*1024*1024;
-const MAX_CACHED_REPLY:usize=128*1024;
 struct CachedReply{
  fingerprint:[u8;32],
  execution_schema:u32,
@@ -65,7 +64,7 @@ impl ReplayWindow{
  fn remember(&mut self,id:u128,fingerprint:[u8;32],result:&Value,
   encoded_size:usize,execution_schema:u32){
   if id==0{return;} // Fire-and-forget messages are deliberately not deduplicated.
-  let cacheable=encoded_size<=MAX_CACHED_REPLY;
+  let cacheable=encoded_size<=REPLAY_BYTES;
   let cost=if cacheable{encoded_size}else{0};
   while self.entries.len()>=REPLAY_LIMIT||
     self.bytes.checked_add(cost).is_none_or(|n|n>REPLAY_BYTES){

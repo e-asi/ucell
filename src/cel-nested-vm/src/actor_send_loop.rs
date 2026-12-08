@@ -253,7 +253,7 @@ pub(super) fn poll(f: &mut Frame, budget: u32, host: Option<&dyn DirectSendHost>
             begin(f)?
         }
     };
-    let mut q = budget.min(crate::MAX_SLICE_BUDGET as u32);
+    let mut q = budget;
     f.stats.backend = "actor-send-loop";
     f.stats.jit_frames = "";
     if !r.setup {

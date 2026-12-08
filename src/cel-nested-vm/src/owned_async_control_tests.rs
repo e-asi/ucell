@@ -2512,7 +2512,7 @@ fn phi_proofs_and_recycled_calls_on_original_workloads() {
         if name == "binary_search" {
             assert_eq!((hits::SEQ_SCANS.get(), hits::seq_elem_checks()), (1, 1024));
         } else {
-            assert!(FRESH_FRAMES.get() <= crate::call_stack::MAX_CALL_DEPTH as u64);
+            assert!(FRESH_FRAMES.get() <= 128);
             assert!(REUSED_FRAMES.get() > 13_000);
         }
         eprintln!("{name}: scans={} elements={} fresh={} reused={}",
@@ -2966,9 +2966,9 @@ fn native_and_resumable_actor_paths_enforce_same_max_call_depth() {
             return recurse(n);
         }
     "#;
-    // max_depth=512 exceeds MAX_CALL_DEPTH (128). Both native-stack (quantum=4096)
-    // and resumable (quantum=1) must agree on DepthExceeded for depth=240.
-    let opts = Options { max_depth: 512, ..Options::default() };
+    // Both native-stack (quantum=4096) and resumable (quantum=1) must agree on
+    // DepthExceeded when recursion exceeds Options::max_depth (128).
+    let opts = Options { max_depth: 128, ..Options::default() };
     let mut fast = frame(source, &[Value::U64(240)], opts.clone());
     let fast_res = loop {
         match fast.poll(4096) {

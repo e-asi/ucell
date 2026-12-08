@@ -18,7 +18,6 @@ use crate::checkpoint::{seal,open,Reader};
 
 const MIR_ACTOR_MAGIC:&[u8;8]=b"CELAC001";
 const NATIVE_ACTOR_MAGIC:&[u8;8]=b"CELAN001";
-const MAX_STATE_BYTES:usize=128*1024;
 fn bad(message:impl Into<String>)->Fault{
  Fault::InvalidPlan(message.into())
 }
@@ -26,12 +25,8 @@ struct Ticket{
  handler:u32,revision:u64,original:WireValue,frame:Vec<u8>,
 }
 fn prepare_original(state:&WireValue)->Result<Vec<u8>,Fault>{
- let bytes=cel_schema::encode(state)
-  .map_err(|e|bad(format!("Actor checkpoint state encode: {e:?}")))?;
- if bytes.len()>MAX_STATE_BYTES{
-  return Err(bad("Actor checkpoint state exceeds 128 KiB"));
- }
- Ok(bytes)
+ cel_schema::encode(state)
+  .map_err(|e|bad(format!("Actor checkpoint state encode: {e:?}")))
 }
 fn pack(
  magic:&[u8;8],plan:&celc_actor::nested_contract::ActorTypeContract,
@@ -68,9 +63,6 @@ fn unpack(
  let handler=reader.u32()?;
  let revision=reader.u64()?;
  let length=reader.u32()? as usize;
- if length>MAX_STATE_BYTES{
-  return Err(bad("Actor checkpoint state too large"));
- }
  let original=cel_schema::decode(reader.take(length)?)
   .map_err(|e|bad(format!("Actor checkpoint malformed state: {e:?}")))?;
  let original=plan.contract.validate_state(&original)

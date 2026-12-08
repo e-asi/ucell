@@ -10,11 +10,6 @@ use std::collections::{HashMap, HashSet};
 use celc_parser::{Parameter, Program};
 use super::{Block, Exit, Function, Op, Reg, Result, ValueShape};
 
-pub const MAX_BINDINGS: usize = 64;
-/// Internal async boundaries also carry evaluated arguments and temporaries.
-/// The public Shell binding limit remains MAX_BINDINGS.
-pub const MAX_CARRIED_VALUES: usize = 256;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReturnSite {
     pub block: Block,
@@ -34,17 +29,11 @@ pub struct Plan {
 /// A name missing at any successful return rejects the entire plan. The
 /// caller should not permit explicit early returns that bypass new bindings.
 pub fn lower(program: &Program, entry: &str, bindings: &[Parameter]) -> Result<Plan> {
-    if bindings.len() > MAX_BINDINGS {
-        return super::fail("session retained bindings exceed 64");
-    }
     lower_carried(program, entry, bindings)
 }
 
-/// Lower an internal boundary without imposing the user-visible binding count.
+/// Lower an internal boundary without imposing an artificial binding count.
 pub fn lower_carried(program: &Program, entry: &str, bindings: &[Parameter]) -> Result<Plan> {
-    if bindings.len() > MAX_CARRIED_VALUES {
-        return super::fail("session internal carried values exceed 256");
-    }
     let mut seen = HashSet::new();
     let mut names = Vec::with_capacity(bindings.len());
     let mut shapes = Vec::with_capacity(bindings.len());
@@ -65,11 +54,8 @@ pub fn lower_carried(program: &Program, entry: &str, bindings: &[Parameter]) -> 
 /// This is separate from ordinary Function verification: a normal/native
 /// consumer never sees or acts upon the retained-binding contract.
 pub fn verify(plan: &Plan) -> Result<()> {
-    if plan.functions.is_empty() || plan.functions.len() > 4096 {
-        return super::fail("session program needs 1..=4096 functions");
-    }
-    if plan.bindings.len() > MAX_CARRIED_VALUES {
-        return super::fail("session internal carried values exceed 256");
+    if plan.functions.is_empty() {
+        return super::fail("session program needs at least one function");
     }
     for shape in &plan.bindings {
         shape.layout().map_err(|error| super::Error(error.0))?;
@@ -170,13 +156,9 @@ mod tests {
         let parameters = (0..65).map(|index| format!("value{index}:i64")).collect::<Vec<_>>().join(",");
         let ast = celc_parser::parse(&format!("fn entry({parameters}) {{}}" )).unwrap();
         let Item::Function(function) = &ast.items[0] else { panic!("expected entry"); };
-        assert!(lower(&ast, "entry", &function.params).is_err());
-        let plan = lower_carried(&ast, "entry", &function.params).unwrap();
+        let plan = lower(&ast, "entry", &function.params).unwrap();
         assert_eq!(plan.bindings.len(), 65);
         verify(&plan).unwrap();
-        let mut excessive = plan;
-        excessive.bindings.resize(MAX_CARRIED_VALUES + 1, ValueShape::I64);
-        assert!(verify(&excessive).is_err());
     }
 
     #[test]

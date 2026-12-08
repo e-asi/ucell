@@ -78,7 +78,7 @@ pub(super) fn read_module(path: &Path, module: &str, limit: u64, directories: &[
     }
     if meta.len() > limit { return Err(Error(format!("module {module} exceeds {} KiB source size limit", limit / 1024))); }
     let mut source = String::new();
-    fs::File::open(&actual).and_then(|f| f.take(limit + 1).read_to_string(&mut source))
+    fs::File::open(&actual).and_then(|f| f.take(limit.saturating_add(1)).read_to_string(&mut source))
         .map_err(|e| Error(format!("cannot read module {module}: {e}")))?;
     Ok((source, None))
 }

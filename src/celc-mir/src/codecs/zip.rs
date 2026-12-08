@@ -7,7 +7,6 @@ use crate::sum_layout::Value;
 
 type Result<T> = std::result::Result<T, String>;
 
-const MAX_ZIP_ENTRIES: usize = 1024;
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4B50;
 const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4B50;
 const EOCD_SIG: u32 = 0x0605_4B50;
@@ -24,8 +23,8 @@ fn validate_entry_name(name: &str) -> Result<()> {
 
 /// Build a ZIP archive from `Vec<{String, Binary}>`.
 pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
-    if entries.len() > MAX_ZIP_ENTRIES {
-        return Err("zip archive exceeds 1024 entries".into());
+    if entries.len() > u16::MAX as usize {
+        return Err("zip archive exceeds u16 entry count".into());
     }
     struct CentralEntry {
         name: Vec<u8>,
@@ -168,9 +167,6 @@ fn parse_entries(archive: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
     }
     let eocd = eocd_pos.ok_or("invalid zip archive: missing EOCD")?;
     let entry_count = usize::from(rd_u16(archive, eocd + 10)?);
-    if entry_count > MAX_ZIP_ENTRIES {
-        return Err("zip archive exceeds 1024 entries".into());
-    }
     let cd_size = rd_u32(archive, eocd + 12)? as usize;
     let cd_offset = rd_u32(archive, eocd + 16)? as usize;
     if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd) {

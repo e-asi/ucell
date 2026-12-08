@@ -19,7 +19,7 @@ fn max_codec_nodes()->usize{crate::value_wire::max_wire_nodes()}
 /// A sequence of one-byte Nil nodes can expand to a vector of typed records.
 /// Reserve the records, their fields, and native/arena copies before decoding.
 pub fn expanded_token_scratch(input_bytes: usize) -> usize {
- input_bytes.min(term_wire::MAX_NODES) * 32 * std::mem::size_of::<Value>()
+ input_bytes.min(MAX_BYTES).saturating_mul(32 * std::mem::size_of::<Value>())
 }
 pub fn is_builtin(name:&str)->bool{
  ValueBuiltin::from_name(name).is_some()||crate::heap_codec::is_builtin(name)

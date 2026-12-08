@@ -14,7 +14,7 @@ impl Frame{
  }
  pub(super) fn enter_async(&mut self,plan:Arc<OwnedPlan>)->Result<(),Error>{
   self.check_control()?;
-  if self.parents.len()+1>=self.options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH){return Err(Error::DepthExceeded);}
+  if self.parents.len()+1>=self.options.max_depth{return Err(Error::DepthExceeded);}
   let request=self.request.as_ref().ok_or(Error::RequestNotTaken)?;
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if plan.parameters().len()!=request.arguments.len()||plan.result()!=request.result_shape.as_deref(){

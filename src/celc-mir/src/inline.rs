@@ -10,8 +10,8 @@ use crate::nested::{defined_register_iter, BasicBlock, Block, Exit, Function, Op
 use crate::sum_layout::ValueShape;
 use std::collections::HashMap;
 
-const MAX_INLINE_BLOCKS: usize = 8;
-const MAX_INLINE_OPS: usize = 28;
+const MAX_INLINE_BLOCKS: usize = 12;
+const MAX_INLINE_OPS: usize = 56;
 const MAX_CALLER_BLOCKS: usize = 512;
 const MAX_CALLER_REGS: usize = 2048;
 

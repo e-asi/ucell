@@ -2333,8 +2333,8 @@ impl Kernel {
         }
         let depth = parent_depth + m.call_depth();
         let base = memory - 4 * live;
-        let leaf_room = if depth < options.max_depth.min(crate::call_stack::MAX_CALL_DEPTH) {
-            options.max_memory_bytes.min(crate::MAX_MANAGED_FRAME_BYTES) - base
+        let leaf_room = if depth < options.max_depth {
+            options.max_memory_bytes - base
         } else { 0 };
         let budget = m.memory.as_mut().expect("metered frame");
         let costs = budget.costs.as_mut_ptr();

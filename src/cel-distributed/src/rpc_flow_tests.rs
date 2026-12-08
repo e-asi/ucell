@@ -500,13 +500,11 @@ fn direct_and_queued_calls_preserve_fifo_and_exact_replies(){
 #[test]
 fn monitor_node_reserves_notifications_beyond_diagnostic_overflow(){
  let(a,b)=endpoints(1);let(ah,bh)=(a.handle(),b.handle());
- let monitors=(0..128).map(|_|ah.monitor_node(&bh.local().name).unwrap()).collect::<Vec<_>>();
- assert!(matches!(ah.monitor_node(&bh.local().name),Err(Error::Full)));
+ let monitors=(0..130).map(|_|ah.monitor_node(&bh.local().name).unwrap()).collect::<Vec<_>>();
  health::close_peer(&ah.shared,&bh.local().name,1,DownReason::HeartbeatTimeout);
  for id in 100..260{ah.record_connection_failure(NodeEvent::ConnectionFailed{peer:bh.local().clone(),visibility:crate::node::NodeVisibility::Visible,connection_id:id,reason:DownReason::TransportLost});}
  let journal=ah.take_events();assert!(journal.dropped>0);
  assert!(!journal.events.iter().any(|event|matches!(event,NodeEvent::NodeDown{connection_id:1,..})));
- assert!(matches!(ah.monitor_node(&bh.local().name),Err(Error::Full)));
  let claimed=monitors[0].try_claim().unwrap().unwrap();assert_eq!(claimed.event().reason,MonitorReason::Node(DownReason::HeartbeatTimeout));
  drop(claimed); // A cancelled delivery must restore the exact one-shot event.
  for monitor in &monitors{

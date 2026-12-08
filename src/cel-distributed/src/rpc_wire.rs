@@ -2,7 +2,7 @@
 use super::*;
 const MAGIC:&[u8;8]=b"CELACT06";
 pub(super) const CONTROL_TYPE:u128=u128::MAX;
-pub(super) const MAX_BODY:usize=512*1024;
+pub(super) const MAX_BODY:usize=16*1024*1024;
 pub(super) const MAX_REJECTION:usize=256;
 const HEADER:usize=139;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

@@ -10,7 +10,7 @@ use mio::{Poll,Events,Interest,Registry,Token,Waker,net::TcpStream};
 const WAKE:Token=Token(0);
 const TURN_BYTES:usize=64*1024;
 const TURN_CALLS:usize=32;
-pub const MAX_BYTES:usize=512*1024;
+pub const MAX_BYTES:usize=u32::MAX as usize;
 enum Phase{Connecting,Writing,Reading}
 struct Pending{stream:TcpStream,id:u64,request:Vec<u8>,offset:usize,response:Vec<u8>,
  limit:usize,deadline:Instant,phase:Phase}

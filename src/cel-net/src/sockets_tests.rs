@@ -138,17 +138,18 @@ fn concurrent_writes_queue_in_order_and_cancel_queued_write_preserves_stream() {
 
 #[test]
 fn write_queue_enforces_max_queued_writes_bound() {
-    let mut reactor = Reactor::new(4, MAX_QUEUED_WRITES + 8).unwrap();
+    let limit = 4;
+    let mut reactor = Reactor::new(4, limit + 8).unwrap().with_max_queued_writes(limit);
     let (listener, address) = listen(&mut reactor);
     let _peer = Peer::connect(address).unwrap();
     let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
     let deadline = Instant::now() + Duration::from_secs(2);
 
-    // 1 active write + MAX_QUEUED_WRITES queued writes are admitted.
-    for i in 0..=(MAX_QUEUED_WRITES as u64) {
+    // 1 active write + `limit` queued writes are admitted.
+    for i in 0..=(limit as u64) {
         reactor.submit(100 + i, Request::Write(socket, b"x".to_vec()), deadline).unwrap();
     }
-    // Next write exceeds the per-socket queue bound and fails with WouldBlock.
+    // Next write exceeds the configured per-socket queue bound and fails with WouldBlock.
     let err = reactor
         .submit(1000, Request::Write(socket, b"overflow".to_vec()), deadline)
         .unwrap_err();

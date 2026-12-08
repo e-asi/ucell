@@ -1,12 +1,9 @@
 //! UCT version 1. Nodes are in preorder. A Map stores an atom node before each value.
 //! The host sees plain tokens, so no executor-specific Heap handle crosses this ABI.
-use super::MAX_BYTES;
 use crate::sum_layout::{AtomId, FloatValue, Value, WideValue, MAX_ATOM_BYTES};
 use std::collections::{HashMap, HashSet};
 
 const MAGIC: &[u8; 4] = b"UCT\x01";
-const MAX_DEPTH: usize = 32;
-pub(super) const MAX_NODES: usize = 4096;
 const MAX_ALLOWED: usize = 256;
 const DEFAULT_ATOMS: &[&str] = &["nil", "true", "false", "ok", "error", "undefined"];
 
@@ -26,9 +23,6 @@ impl Tree {
         while self.stack.last().is_some_and(|c| c.remaining == 0) {
             self.stack.pop();
         }
-        if self.stack.len() > MAX_DEPTH || self.nodes >= MAX_NODES {
-            return Err("Term exceeds depth 32 or 4096 nodes".into());
-        }
         if let Some(parent) = self.stack.last_mut() {
             if let Some(keys) = &mut parent.keys {
                 if parent.remaining % 2 == 0
@@ -45,8 +39,8 @@ impl Tree {
         if matches!(tag, 8..=10) {
             let children = count
                 .checked_mul(if tag == 10 { 2 } else { 1 })
-                .filter(|&n| n <= (MAX_NODES - self.nodes) as u64)
-                .ok_or("Term container exceeds node limit")?;
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Term container length overflow")?;
             if children != 0 {
                 self.stack.push(Container {
                     remaining: children as usize,
@@ -66,16 +60,10 @@ impl Tree {
 }
 
 fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() > MAX_BYTES - out.len() {
-        return Err("Term encoding exceeds 512 KiB".into());
-    }
     out.extend_from_slice(bytes);
     Ok(())
 }
 pub(super) fn encode(tokens: &[Value]) -> Result<Vec<u8>, String> {
-    if tokens.len() > MAX_NODES {
-        return Err("Term exceeds 4096 nodes".into());
-    }
     let mut out = MAGIC.to_vec();
     let mut tree = Tree::default();
     for token in tokens {
@@ -212,9 +200,6 @@ fn decode_extra(tag: u8, input: &mut &[u8]) -> Result<Value, String> {
     Ok(Value::Err(Box::new(tuple)))
 }
 pub(super) fn decode(input: &[u8], allowed: &[Value]) -> Result<Value, String> {
-    if input.len() > MAX_BYTES {
-        return Err("Term encoding exceeds 512 KiB".into());
-    }
     let mut input = input
         .strip_prefix(MAGIC)
         .ok_or("unknown Term format or version")?;
@@ -403,10 +388,9 @@ mod tests {
         }
     }
     #[test]
-    fn depth_node_and_byte_limits_include_the_root_and_header() {
+    fn deep_nesting_large_lists_and_byte_limits_work_without_artificial_node_caps() {
         let nested = |depth| wire(&[[8, 1, 0, 0, 0].repeat(depth), vec![0]].concat());
-        roundtrip(&nested(MAX_DEPTH), &[]);
-        assert!(decode(&nested(MAX_DEPTH + 1), &[]).is_err());
+        roundtrip(&nested(512), &[]);
         let list = |count: usize| {
             wire(
                 &[
@@ -417,9 +401,8 @@ mod tests {
                 .concat(),
             )
         };
-        roundtrip(&list(MAX_NODES - 1), &[]);
-        assert!(decode(&list(MAX_NODES), &[]).is_err());
-        let size = MAX_BYTES - MAGIC.len() - 5;
+        roundtrip(&list(10_000), &[]);
+        let size = 1024 * 1024;
         let bin = |size: usize| {
             wire(
                 &[
@@ -431,6 +414,5 @@ mod tests {
             )
         };
         roundtrip(&bin(size), &[]);
-        assert!(decode(&bin(size + 1), &[]).is_err());
     }
 }

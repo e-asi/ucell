@@ -440,7 +440,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 return FAULT_INVALID_VALUE as u8;
             };
             if len > celc_mir::codecs::max_codec_bytes() {
-                ctx.codec_error = Some("JSON exceeds 512KiB".into());
+                ctx.codec_error = Some("JSON exceeds codec byte budget".into());
                 return FAULT_CODEC as u8;
             }
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
@@ -464,7 +464,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             };
             let max_b = celc_mir::codecs::max_codec_bytes();
             if raw_len > max_b || key_len > max_b {
-                ctx.codec_error = Some("JSON exceeds 512KiB".into());
+                ctx.codec_error = Some("JSON exceeds codec byte budget".into());
                 return FAULT_CODEC as u8;
             }
             let work = 1 + raw_len as u64 + key_len as u64;

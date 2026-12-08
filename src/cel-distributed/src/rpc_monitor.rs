@@ -2,7 +2,6 @@
 //! Network control never executes an Actor; a node loss is not actor death.
 use super::*;
 #[path="rpc_link.rs"] mod links;
-const MAX_MONITORS:usize=128;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
 pub enum RemoteExit{Normal=0,Stopped=1,Failed=2,Shutdown=3,NoProcess=4,Unpublished=5,Rejected=6}
@@ -101,7 +100,7 @@ impl Handle{
   let mut local=Local{peer:state.lease.info().peer.clone(),session:state.lease.connection_id(),deadline:packet.as_ref().map(|_|Instant::now()+timeout),
    packet,slot:Arc::clone(&slot),wake,sent:false,writing:false,acknowledged:binding.is_none(),cancelled:false,terminal:false,remote_done:false,cleanup_done:false,exit:None};
   let mut wakes=vec![];
-  let mut book=lock(&self.shared.monitors);if book.local.len()>=MAX_MONITORS{return Err(Error::Full);}
+  let mut book=lock(&self.shared.monitors);
   if let Some(reason)=state.health.down{publish(&mut local,MonitorReason::Node(reason),&mut wakes);}
   book.local.insert(reference,local);drop(book);drop(state);peer.changed.notify_all();notify(wakes);
   Ok(Monitor{shared:Arc::downgrade(&self.shared),reference,slot})
@@ -162,7 +161,6 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
    if let Some(remote)=book.remote.get_mut(&key){links::publish(remote,MonitorReason::Remote(RemoteExit::from_code(packet.body[0]).ok_or(Error::Protocol)?),&mut wakes);}
   }
   else if !book.remote.contains_key(&key){
-   if book.remote.len()>=MAX_MONITORS{return Err(Error::Full);}
    let export=exports.values().find(|export|export.binding.address==packet.route);
    let down=match export{
     Some(export) if export.binding.actor_type==packet.actor&&export.binding.version==packet.version&&export.binding.directory==packet.directory=>None,

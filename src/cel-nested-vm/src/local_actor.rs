@@ -475,14 +475,11 @@ struct Pending{caller:u64,call:Call,effect:Option<Effect>,shape:Option<ValueShap
 struct DownWait{caller:u64,monitor:u64,actor_type:u128,effect:Effect,permit:Permit}
 struct ExitWait{caller:u64,effect:Effect,permit:Permit}
 struct ChildWait{caller:u64,child:u64,actor_type:u128,effect:Effect,permit:Permit,at:Instant,restart:bool}
-const MAX_ACTOR_TIMERS:usize=4096;
 struct ScheduledSend{caller:u64,slot:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,shape:Option<ValueShape>,options:crate::owned_async::Options}
 struct ActorTimers{entries:BTreeMap<(Instant,u64),ScheduledSend>,index:HashMap<u64,Instant>,next_id:u64}
 impl ActorTimers{
  fn new()->Self{Self{entries:BTreeMap::new(),index:HashMap::new(),next_id:1}}
  fn schedule(&mut self,delay_ms:u64,item:ScheduledSend)->Result<u64,Fault>{
-  if delay_ms>86_400_000{return Err(invalid("send_after delay exceeds 24 hours"));}
-  if self.entries.len()>=MAX_ACTOR_TIMERS{return Err(invalid("actor timer limit (4096) exceeded"));}
   let at=Instant::now().checked_add(Duration::from_millis(delay_ms)).ok_or_else(||invalid("send_after deadline overflow"))?;
   let id=self.next_id;
   self.next_id=self.next_id.checked_add(1).ok_or_else(||invalid("actor timer id exhausted"))?;

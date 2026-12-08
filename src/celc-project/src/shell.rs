@@ -6,9 +6,6 @@
 //! ownership and retained value shapes before publishing a replacement.
 use super::*;
 
-const MAX_SOURCE_BYTES: u64 = 64 * 1024;
-const MAX_GRAPH_BYTES: usize = 1024 * 1024;
-const MAX_SHELL_MODULES: usize = 64;
 const SHELL_MODULE: &str = "<shell>";
 const SHELL_ENTRY: &str = "__cel_shell_entry";
 
@@ -50,9 +47,6 @@ impl SnapshotLoader<'_> {
         if self.visiting.contains(module) {
             return fail(format!("cyclic .cer import detected at {module}"));
         }
-        if self.loaded.len() + self.visiting.len() >= MAX_SHELL_MODULES {
-            return fail("Shell module count exceeds 64");
-        }
         let mut target = if standard_module(module).is_some(){ filename(Path::new(""),module)? }
             else {code_path::which(self.directories,module)?.ok_or_else(||Error(format!("cannot stat module {module}: not found on code path")))?};
         let compiled=target.extension().is_some_and(|ext|ext=="ucm");
@@ -60,18 +54,12 @@ impl SnapshotLoader<'_> {
         let source = if let Some(source) = standard_module(module) {
             Cow::Borrowed(source)
         } else {
-            let (source,info)=code_path::read_module(&target,module,MAX_SOURCE_BYTES,self.directories)?;
+            let (source,info)=code_path::read_module(&target,module,u64::MAX,self.directories)?;
             artifact_info=info;
             if target.extension().is_some_and(|ext|ext=="ucm"){target.set_extension("cer");}
             Cow::Owned(source)
         };
-        if source.len() as u64 > MAX_SOURCE_BYTES {
-            return fail(format!("module {module} grew past 64 KiB limit"));
-        }
         self.source_bytes += source.len();
-        if self.source_bytes > MAX_GRAPH_BYTES {
-            return fail("Shell module graph source exceeds 1 MiB");
-        }
         (self.validate_source)(&source)
             .map_err(|error| Error(format!("module {module}: {error}")))?;
         self.visiting.insert(module.into());
@@ -117,7 +105,6 @@ impl Snapshot {
         Self::load_on_path(root,&Default::default(),imports,validate_source,None)
     }
     pub fn load_on_path(root:&Path,path:&code_path::CodePath,imports:&[String],validate_source:&dyn Fn(&str)->std::result::Result<(),String>,previous:Option<&Self>)->Result<Self>{
-        if imports.len() > MAX_MODULES { return fail("Shell direct import count exceeds 64"); }
         let imports: Vec<String> = imports.iter().map(|name| canonical_standard_name(name).unwrap_or(name).to_owned()).collect();
         let mut unique = HashSet::new();
         for module in &imports {
@@ -428,23 +415,16 @@ mod tests {
     }
 
     #[test]
-    fn source_graph_and_module_count_budgets_apply_before_parsing_excess() {
+    fn large_shell_modules_and_graphs_load_without_artificial_caps() {
         let source = Sources::new();
-        source.write("app.large", &" ".repeat(MAX_SOURCE_BYTES as usize + 1));
-        assert!(failure(source.load(&["app.large"])).contains("64 KiB"));
-        let mut imports = Vec::new();
-        for index in 0..17 {
-            let name = format!("app.m{index}");
-            let mut contents = format!("module {name};");
-            contents.push_str(&" ".repeat(MAX_SOURCE_BYTES as usize - contents.len()));
-            source.write(&name, &contents);
-            imports.push(name);
-        }
-        assert!(failure(Snapshot::load(&source.0, &imports, &|_| Ok(()))).contains("1 MiB"));
-        for index in 0..65 {
+        let mut large = String::from("module app.large;\n");
+        large.push_str(&" ".repeat(70 * 1024));
+        source.write("app.large", &large);
+        assert!(source.load(&["app.large"]).is_ok());
+        for index in 0..70 {
             source.write(&format!("app.m{index}"), &format!("module app.m{index}; {}",
-                if index < 64 { format!("import app.m{};", index + 1) } else { String::new() }));
+                if index < 69 { format!("import app.m{};", index + 1) } else { String::new() }));
         }
-        assert!(failure(source.load(&["app.m0"])).contains("count exceeds 64"));
+        assert!(source.load(&["app.m0"]).is_ok());
     }
 }

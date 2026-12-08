@@ -35,7 +35,7 @@ pub const TAG_U128: u32 = 18;
 pub const TAG_F32: u32 = 19;
 pub const TAG_CHAR: u32 = 20;
 
-const MAX_TERM_DEPTH: usize = 128;
+const MAX_TERM_DEPTH: usize = 1024;
 
 pub struct TermCodecPair {
     pack: Arc<heap_codec::Prepared>,

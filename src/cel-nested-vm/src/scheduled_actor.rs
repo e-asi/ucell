@@ -514,11 +514,9 @@ impl Service{
  }
  pub fn shutdown(&self){self.owner.close();}
 }
-const MAX_DIRECT_REFS:usize=4096;
-const DIRECT_REF_REPLY_BUDGET:usize=8*1024*1024;
 fn direct_reply_bytes(res:&Result<Option<Value>,Fault>)->usize{
  match res{
-  Ok(Some(v))=>crate::eval::logical_value_bytes(v).unwrap_or(DIRECT_REF_REPLY_BUDGET.saturating_add(1)),
+  Ok(Some(v))=>crate::eval::logical_value_bytes(v).unwrap_or(0),
   _=>0,
  }
 }
@@ -547,40 +545,20 @@ struct DirectRefBox{
  reply_bytes:usize,
 }
 impl DirectRefBox{
- fn can_admit(&self,extra_count:usize,extra_bytes:usize)->Result<(),Fault>{
-  if self.entries.len().saturating_add(extra_count)>=MAX_DIRECT_REFS{
-   return Err(invalid("Ref reply mailbox is full"));
-  }
-  if self.reply_bytes.saturating_add(extra_bytes)>DIRECT_REF_REPLY_BUDGET{
-   return Err(Fault::MemoryExceeded);
-  }
-  Ok(())
- }
- fn store_reply(&mut self,reference:&cel_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant,inline_bytes:usize)->bool{
+ fn store_reply(&mut self,reference:&cel_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant,_inline_bytes:usize)->bool{
   let Some(entry)=self.entries.get_mut(reference) else{return false;};
   let bytes=direct_reply_bytes(&res);
   let base=self.reply_bytes.saturating_sub(entry.reply_bytes);
-  if base.saturating_add(inline_bytes).saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
-   self.reply_bytes=base;
-   entry.reply_bytes=0;
-   entry.result=Some((Err(Fault::MemoryExceeded),arrived));
-  }else{
-   self.reply_bytes=base.saturating_add(bytes);
-   entry.reply_bytes=bytes;
-   entry.result=Some((res,arrived));
-  }
+  self.reply_bytes=base.saturating_add(bytes);
+  entry.reply_bytes=bytes;
+  entry.result=Some((res,arrived));
   entry.waiting
  }
  fn insert_completed(&mut self,old:CompletedDirectRef){
-  let (result,reply_bytes)=if self.reply_bytes.saturating_add(old.reply_bytes)>DIRECT_REF_REPLY_BUDGET{
-   (Err(Fault::MemoryExceeded),0)
-  }else{
-   self.reply_bytes=self.reply_bytes.saturating_add(old.reply_bytes);
-   (old.result,old.reply_bytes)
-  };
+  self.reply_bytes=self.reply_bytes.saturating_add(old.reply_bytes);
   let prev=self.entries.insert(old.reference,DirectRefEntry{
    actor_type:old.actor_type,handler:old.handler,
-   result:Some((result,old.arrived)),reply_bytes,waiting:false,
+   result:Some((old.result,old.arrived)),reply_bytes:old.reply_bytes,waiting:false,
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
   if let Some(prev)=prev{self.reply_bytes=self.reply_bytes.saturating_sub(prev.reply_bytes);}
@@ -1373,13 +1351,6 @@ impl ScheduledActor{
        let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type) else{
         return Err(invalid("stale ActorRef or Actor type mismatch"));
        };
-       let last_count=usize::from(state.last_direct_ref.is_some());
-       let last_bytes=state.last_direct_ref.as_ref().map_or(0,|r|r.reply_bytes);
-       if let Some(r)=self.direct_refs.get(){
-        lock(r).can_admit(last_count,last_bytes)?;
-       }else if last_bytes>DIRECT_REF_REPLY_BUDGET{
-        return Err(Fault::MemoryExceeded);
-       }
        let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
        let mut inserted_ref=false;
        let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Effect(&mut request.arguments),&cur_opts,||{
@@ -1405,23 +1376,15 @@ impl ScheduledActor{
          // Eager in-worker completion: store in inline 1-slot cache (spilling
          // any previous unconsumed slot to `direct_refs`) so the immediately
          // following `receive` hits with zero Mutex/HashMap/Timer overhead.
-         let box_bytes=if let Some(old)=state.last_direct_ref.take(){
+         if let Some(old)=state.last_direct_ref.take(){
           let refs=self.direct_refs_box();
           let mut guard=lock(&refs);
           guard.insert_completed(*old);
-          guard.reply_bytes
-         }else{
-          self.direct_refs.get().map_or(0,|r|lock(r).reply_bytes)
-         };
-         let bytes=direct_reply_bytes(&res);
-         let (result,reply_bytes)=if box_bytes.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
-          (Err(Fault::MemoryExceeded),0)
-         }else{
-          (res,bytes)
-         };
+         }
+         let reply_bytes=direct_reply_bytes(&res);
          self.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
          state.last_direct_ref=Some(Box::new(CompletedDirectRef{
-          reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
+          reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:Instant::now(),
          }));
          let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
          return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
@@ -1948,15 +1911,6 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     (tt,h,target)
    }
   };
-  let (last_count,last_bytes)={
-   let slot_ref=self.last_direct_ref.borrow();
-   (usize::from(slot_ref.is_some()),slot_ref.as_ref().map_or(0,|r|r.reply_bytes))
-  };
-  if let Some(r)=self.actor.direct_refs.get(){
-   lock(r).can_admit(last_count,last_bytes)?;
-  }else if last_bytes>DIRECT_REF_REPLY_BUDGET{
-   return Err(Fault::MemoryExceeded);
-  }
   let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
   let mut inserted_ref=false;
   let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Inline(args),options,||{
@@ -1980,23 +1934,15 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   match outcome{
    Ok(LocalRequestResult::Completed(res))=>{
     let mut slot_ref=self.last_direct_ref.borrow_mut();
-    let box_bytes=if let Some(old)=slot_ref.take(){
+    if let Some(old)=slot_ref.take(){
      let refs=self.actor.direct_refs_box();
      let mut guard=lock(&refs);
      guard.insert_completed(old);
-     guard.reply_bytes
-    }else{
-     self.actor.direct_refs.get().map_or(0,|r|lock(r).reply_bytes)
-    };
-    let bytes=direct_reply_bytes(&res);
-    let (result,reply_bytes)=if box_bytes.saturating_add(bytes)>DIRECT_REF_REPLY_BUDGET{
-     (Err(Fault::MemoryExceeded),0)
-    }else{
-     (res,bytes)
-    };
+    }
+    let reply_bytes=direct_reply_bytes(&res);
     self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
     *slot_ref=Some(CompletedDirectRef{
-     reference,actor_type:target_type,handler,result,reply_bytes,arrived:Instant::now(),
+     reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:Instant::now(),
     });
     let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
     Ok(InlineOpOutcome::Done(Some(ref_val)))
@@ -2295,7 +2241,7 @@ impl ScheduledActor{
    return (false,false);
   }
   if self.close_failed_turn(state){return (false,true);}
-  let slice=crate::slice_budget(budget) as u32;
+  let slice=budget as u32;
   let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=None;
@@ -2734,36 +2680,29 @@ mod direct_ref_budget_and_slot_tests{
   let big=Value::Bytes(vec![0u8;5*1024*1024].into());
   assert!(rbox.store_reply(&r1,Ok(Some(big)),Instant::now(),0));
   assert!(rbox.reply_bytes>=5*1024*1024);
-  assert!(rbox.can_admit(0,0).is_ok());
 
-  // Second 5 MiB reply exceeds 8 MiB budget -> fails closed with Fault::MemoryExceeded
+  // Second 5 MiB reply succeeds without artificial 8 MiB direct-ref cap.
   rbox.entries.insert(r2,DirectRefEntry{
    actor_type:1,handler:0,result:None,reply_bytes:0,waiting:false,
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
   let big2=Value::Bytes(vec![1u8;5*1024*1024].into());
   assert!(!rbox.store_reply(&r2,Ok(Some(big2)),Instant::now(),0));
-  let e2=rbox.entries.get(&r2).unwrap();
-  assert_eq!(e2.reply_bytes,0);
-  assert!(matches!(e2.result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
+  assert!(rbox.entries.get(&r2).unwrap().result.as_ref().unwrap().0.is_ok());
+  assert!(rbox.reply_bytes>=10*1024*1024);
 
-  // Spilling another 4 MiB completed ref also fails closed
+  // Spilling another 4 MiB completed ref also succeeds and tracks bytes accurately.
   let big3_bytes=direct_reply_bytes(&Ok(Some(Value::Bytes(vec![2u8;4*1024*1024].into()))));
   rbox.insert_completed(CompletedDirectRef{
    reference:r3,actor_type:1,handler:0,
    result:Ok(Some(Value::Bytes(vec![2u8;4*1024*1024].into()))),
    reply_bytes:big3_bytes,arrived:Instant::now(),
   });
-  let e3=rbox.entries.get(&r3).unwrap();
-  assert_eq!(e3.reply_bytes,0);
-  assert!(matches!(e3.result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
 
-  // Admission rejects when extra_bytes pushes total over budget
-  assert!(matches!(rbox.can_admit(1,4*1024*1024),Err(Fault::MemoryExceeded)));
-
-  // Removing r1 reclaims its bytes cleanly
+  // Removing r1 reclaims its bytes, and drain_all reclaims the remaining two entries.
+  let before_remove=rbox.reply_bytes;
   assert!(rbox.remove_entry(&r1).is_some());
-  assert_eq!(rbox.reply_bytes,0);
+  assert!(rbox.reply_bytes<before_remove);
   let drained=rbox.drain_all();
   assert_eq!(drained.len(),2);
   assert!(rbox.entries.is_empty());

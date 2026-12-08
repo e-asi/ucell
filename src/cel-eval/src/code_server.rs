@@ -21,10 +21,6 @@ mod tests;
 type Sources = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, String>;
 
-const MAX_DYNAMIC_SOURCE_BYTES: usize = 256 * 1024;
-const MAX_EVAL_SOURCE_BYTES: usize = 64 * 1024;
-const MAX_APPLY_OUTPUT_BYTES: usize = 64 * 1024;
-
 type ModuleSnapshot = Arc<RwLock<HashMap<AtomId, Arc<Image>>>>;
 
 struct AtomExport {
@@ -84,10 +80,7 @@ fn apply_image(
         crate::Options {
             max_depth: options.max_depth,
             max_memory_bytes: options.max_memory_bytes,
-            max_output_bytes: options
-                .max_output_bytes
-                .max(MAX_APPLY_OUTPUT_BYTES)
-                .min(MAX_APPLY_OUTPUT_BYTES),
+            max_output_bytes: options.max_output_bytes,
             cancel: options.cancel,
             deadline: options.deadline,
         },
@@ -439,12 +432,6 @@ impl Server {
         self.build_image(ast, exports, dependencies)
     }
     fn compile_source(&self, name: &str, source: &str) -> Result<Image> {
-        if source.len() > MAX_DYNAMIC_SOURCE_BYTES {
-            return Err(format!(
-                "dynamic module source exceeds {}KiB limit",
-                MAX_DYNAMIC_SOURCE_BYTES / 1024
-            ));
-        }
         if name.is_empty() || code_path::bundled(name) {
             return Err(format!("invalid or reserved module name: {name}"));
         }
@@ -484,12 +471,6 @@ impl Server {
         }
     }
     fn eval_snippet(&self, source: &str, options: owned_async::Options) -> Result<Value> {
-        if source.len() > MAX_EVAL_SOURCE_BYTES {
-            return Err(format!(
-                "eval source exceeds {}KiB limit",
-                MAX_EVAL_SOURCE_BYTES / 1024
-            ));
-        }
         if options
             .cancel
             .as_ref()
@@ -542,7 +523,7 @@ impl Server {
             crate::Options {
                 max_depth: options.max_depth,
                 max_memory_bytes: options.max_memory_bytes,
-                max_output_bytes: options.max_output_bytes.min(MAX_APPLY_OUTPUT_BYTES),
+                max_output_bytes: options.max_output_bytes,
                 cancel: options.cancel,
                 deadline: options.deadline,
             },

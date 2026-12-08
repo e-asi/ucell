@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_DEFINITIONS: usize = 128;
-const MAX_PARAMETERS: usize = 32;
-const MAX_DEPTH: usize = 32;
+const MAX_PARAMETERS: usize = 128;
+const MAX_DEPTH: usize = 128;
 const MAX_NESTING: usize = 64;
 const MAX_TOKENS: usize = 65_536;
 const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
@@ -271,9 +270,6 @@ impl Parser<'_> {
         let key = (name, arity);
         if self.macros.definitions.0.contains_key(&key) {
             return Err(span_error(start..end, format!("duplicate {label}")));
-        }
-        if self.macros.definitions.0.len() == MAX_DEFINITIONS {
-            return Err(span_error(start..end, "too many macro definitions"));
         }
         self.macros.definitions.0.insert(key, Arc::new(Definition {
             label, parameters, body, source_bytes: end - start, exported: false,

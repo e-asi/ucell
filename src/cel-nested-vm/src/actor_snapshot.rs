@@ -13,7 +13,6 @@ use crate::checkpoint::{seal,open,Reader};
 use crate::Fault;
 
 const STATE_SNAPSHOT_MAGIC:&[u8;8]=b"CELSS001";
-const MAX_SNAPSHOT_STATE:usize=128*1024;
 fn bad(message:impl Into<String>)->Fault{
  Fault::InvalidPlan(message.into())
 }
@@ -26,9 +25,6 @@ impl ActorStore{
    .map_err(|e|bad(e.0))?;
   let serialized=cel_schema::encode(&canonical)
    .map_err(|e|bad(format!("Actor state serialization: {e:?}")))?;
-  if serialized.len()>MAX_SNAPSHOT_STATE{
-   return Err(bad("Actor snapshot state exceeds 128 KiB"));
-  }
   let mut body=Vec::new();
   body.extend_from_slice(&plan.contract().actor_type_id.to_le_bytes());
   body.extend_from_slice(&plan.contract().version.to_le_bytes());
@@ -68,9 +64,6 @@ impl ActorStore{
    return Err(bad("Actor snapshot belongs to another CodeImage"));
   }
   let len=reader.u32()? as usize;
-  if len>MAX_SNAPSHOT_STATE{
-   return Err(bad("Actor snapshot stored state too large"));
-  }
   let stored=cel_schema::decode(reader.take(len)?)
    .map_err(|e|bad(format!("Actor snapshot invalid encoding: {e:?}")))?;
   reader.finish()?;

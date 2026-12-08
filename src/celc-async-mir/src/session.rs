@@ -97,9 +97,6 @@ impl Program {
                         if name != &self.entry && !segment.plan.bindings.is_empty() {
                             return fail("async helper cannot publish Shell bindings");
                         }
-                        if name == &self.entry && segment.plan.bindings.len() > nested::session::MAX_BINDINGS {
-                            return fail("async Shell retains at most 64 bindings");
-                        }
                         if completion_bindings.as_ref().is_some_and(|bindings| bindings != &segment.plan.bindings) {
                             return fail("async Shell completion binding signatures differ");
                         }
@@ -387,7 +384,6 @@ fn lower_function(program: &ast::Program, source: &ast::Function, retained: &[Pa
 /// final locals, with explicit ownership reads inserted by the Shell frontend.
 /// All concrete async bodies are checked, including currently uncalled helpers.
 pub fn lower(program: &ast::Program, entry: &str, bindings: &[Parameter]) -> Result<Program> {
-    if bindings.len() > nested::session::MAX_BINDINGS { return fail("async Shell retains at most 64 bindings"); }
     if !program.imports.is_empty() { return fail("link async Shell imports before lowering"); }
     if program.items.iter().any(|item| match item {
         Item::Actor(_) => true,

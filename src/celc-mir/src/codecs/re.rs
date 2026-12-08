@@ -7,10 +7,6 @@ use crate::sum_layout::Value;
 
 type Result<T> = std::result::Result<T, String>;
 
-const MAX_PATTERN_BYTES: usize = 4096;
-const MAX_STATES: usize = 2048;
-const MAX_MATCHES: usize = 8192;
-
 #[derive(Clone, Debug)]
 enum Matcher {
     Any,
@@ -55,9 +51,6 @@ struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     fn compile(pattern: &str) -> Result<Vec<Inst>> {
-        if pattern.len() > MAX_PATTERN_BYTES {
-            return Err("regex pattern exceeds 4KiB".into());
-        }
         let chars: Vec<char> = pattern.chars().collect();
         let mut c = Compiler { chars: &chars, pos: 0, insts: Vec::new() };
         let (start, ends) = c.parse_alt(0)?;
@@ -80,9 +73,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn push(&mut self, inst: Inst) -> Result<usize> {
-        if self.insts.len() >= MAX_STATES {
-            return Err("regex exceeds maximum state count".into());
-        }
         let id = self.insts.len();
         self.insts.push(inst);
         Ok(id)
@@ -413,9 +403,6 @@ pub fn find_all(subject: &str, pattern: &str) -> Result<Value> {
         let Some((s, e)) = find_from(&insts, &chars, subject.len(), idx) else {
             break;
         };
-        if out.len() >= MAX_MATCHES {
-            return Err("regex match count exceeds 8192".into());
-        }
         out.push(Value::Text(subject[s..e].to_owned()));
         // Advance past match; if empty match, advance by 1 char to avoid infinite loop
         let next_idx = chars.partition_point(|&(b, _)| b < e);
@@ -426,37 +413,25 @@ pub fn find_all(subject: &str, pattern: &str) -> Result<Value> {
 
 /// Replace first or all (`global = true`) matches (like Erlang `re:replace/4`).
 pub fn replace(subject: &str, pattern: &str, replacement: &str, global: bool) -> Result<String> {
-    if subject.len() > MAX_BYTES || replacement.len() > MAX_BYTES {
-        return Err("text exceeds 512KiB".into());
-    }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
     let mut out = String::with_capacity(subject.len());
     let mut last_byte = 0usize;
     let mut idx = 0usize;
-    let mut count = 0usize;
     while idx <= chars.len() {
         let Some((s, e)) = find_from(&insts, &chars, subject.len(), idx) else {
             break;
         };
-        let add_len = (s - last_byte) + replacement.len();
-        if out.len() + add_len > MAX_BYTES {
-            return Err("regex replacement output exceeds 512KiB".into());
-        }
         out.push_str(&subject[last_byte..s]);
         out.push_str(replacement);
         last_byte = e;
-        count += 1;
-        if !global || count >= MAX_MATCHES {
+        if !global {
             break;
         }
         let next_idx = chars.partition_point(|&(b, _)| b < e);
         if e == s {
             if next_idx < chars.len() {
                 let ch = chars[next_idx].1;
-                if out.len() + ch.len_utf8() > MAX_BYTES {
-                    return Err("regex replacement output exceeds 512KiB".into());
-                }
                 out.push(ch);
                 last_byte = chars[next_idx].0 + ch.len_utf8();
             }
@@ -465,18 +440,12 @@ pub fn replace(subject: &str, pattern: &str, replacement: &str, global: bool) ->
             idx = next_idx;
         }
     }
-    if out.len() + (subject.len() - last_byte) > MAX_BYTES {
-        return Err("regex replacement output exceeds 512KiB".into());
-    }
     out.push_str(&subject[last_byte..]);
     Ok(out)
 }
 
 /// Split `subject` by regex matches (like Erlang `re:split/2`).
 pub fn split(subject: &str, pattern: &str) -> Result<Value> {
-    if subject.len() > MAX_BYTES {
-        return Err("text exceeds 512KiB".into());
-    }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
     let mut out = Vec::new();
@@ -486,9 +455,6 @@ pub fn split(subject: &str, pattern: &str) -> Result<Value> {
         let Some((s, e)) = find_from(&insts, &chars, subject.len(), idx) else {
             break;
         };
-        if out.len() >= MAX_MATCHES {
-            return Err("regex split count exceeds 8192".into());
-        }
         out.push(Value::Text(subject[last_byte..s].to_owned()));
         last_byte = e;
         let next_idx = chars.partition_point(|&(b, _)| b < e);

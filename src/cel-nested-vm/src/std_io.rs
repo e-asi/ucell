@@ -43,12 +43,15 @@ pub struct Config{
  pub max_bytes:usize,
  /// Total admitted request bytes, 1–64 MiB. Operations reserve size before I/O.
  pub request_budget:usize,
- /// Maximum number of live persistent listeners and connections, 1–4096.
+ /// Maximum number of live persistent listeners and connections.
  pub max_sockets:usize,
+ /// Maximum number of concurrent queued writes per socket behind an active write.
+ pub max_queued_writes:usize,
 }
 impl Default for Config{
  fn default()->Self{Self{root:PathBuf::from("."),file_workers:2,max_inflight:64,
-  max_bytes:512*1024,request_budget:16*1024*1024,max_sockets:128}}
+  max_bytes:sockets::MAX_BYTES,request_budget:usize::MAX,max_sockets:usize::MAX,
+  max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
 }
 /// A point-in-time view of driver activity, capacity reservations and totals.
 #[derive(Clone,Copy,Debug)]
@@ -185,13 +188,14 @@ impl Handle{
 pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(mut config:Config,process:crate::process::Context)->io::Result<Self>{
-  if !(1..=128).contains(&config.max_inflight)||!(1..=8).contains(&config.file_workers)||
-   config.max_bytes==0||config.max_bytes>512*1024||config.request_budget==0||config.request_budget>64*1024*1024||config.max_sockets==0||config.max_sockets>4096{
+  if config.max_inflight==0||config.file_workers==0||
+   config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES||config.request_budget==0||config.max_sockets==0{
    return Err(input("invalid standard I/O capacities"));
   }
   config.root=config.root.canonicalize()?;
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
-  let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?;
+  let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?
+   .with_max_queued_writes(config.max_queued_writes);
   let pool=EffectExecutor::new(config.file_workers,config.max_inflight).map_err(input)?;
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);

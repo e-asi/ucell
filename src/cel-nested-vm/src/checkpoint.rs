@@ -21,7 +21,6 @@ use crate::native::{NativeFrame,NativeEntrypoint,NativeTask};
 const MIR_MAGIC:&[u8;8]=b"CELMC001";
 const MIR_OWNED_MAGIC:&[u8;8]=b"CELMC002";
 const NATIVE_MAGIC:&[u8;8]=b"CELNC001";
-const MAX_CHECKPOINT_BYTES:usize=512*1024;
 const ENVELOPE_HEADER:usize=8+4+32;
 
 fn invalid(message:impl Into<String>)->Fault{
@@ -30,9 +29,6 @@ fn invalid(message:impl Into<String>)->Fault{
 /// Fixed-format, bounded integrity wrapper with a domain-separated
 /// SHA-256 checksum. No trust comes from the embedded checksum itself.
 pub(crate) fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
- if body.len()>MAX_CHECKPOINT_BYTES-ENVELOPE_HEADER{
-  return Err(invalid("continuation checkpoint exceeds maximum size"));
- }
  let length=u32::try_from(body.len()).map_err(|_|
   invalid("checkpoint payload length overflow")
  )?;
@@ -51,7 +47,7 @@ pub(crate) fn seal(magic:&[u8;8],body:&[u8])->Result<Vec<u8>,Fault>{
  Ok(result)
 }
 pub(crate) fn open<'a>(magic:&[u8;8],packet:&'a [u8])->Result<&'a [u8],Fault>{
- if packet.len()<ENVELOPE_HEADER||packet.len()>MAX_CHECKPOINT_BYTES||
+ if packet.len()<ENVELOPE_HEADER||
     packet.get(..8)!=Some(magic.as_slice()){
   return Err(invalid("unknown or oversized continuation checkpoint"));
  }
@@ -120,7 +116,6 @@ fn encode_capacities(value:&Value,bytes:&mut Vec<u8>,depth:usize)->Result<(),Fau
  if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
  match value{
   Value::Vector{elements,capacity}=>{
-   if bytes.len()>MAX_CHECKPOINT_BYTES-8{return Err(invalid("frame capacity data exceeds limit"));}
    let capacity=u64::try_from(*capacity).map_err(|_|invalid("frame capacity overflow"))?;
    bytes.extend_from_slice(&capacity.to_le_bytes());
    for value in elements{encode_capacities(value,bytes,depth+1)?;}
@@ -245,11 +240,6 @@ impl Machine{
       let encoded=celc_mir::value_wire::encode(kind,value)
        .map_err(|error|Fault::InvalidValue(error.0))?;
       let mut capacities=Vec::new();encode_capacities(value,&mut capacities,0)?;
-      if body.len().checked_add(8).and_then(|length|length.checked_add(encoded.len()))
-        .and_then(|length|length.checked_add(capacities.len()))
-        .is_none_or(|length|length>MAX_CHECKPOINT_BYTES-ENVELOPE_HEADER){
-       return Err(invalid("Owned continuation checkpoint exceeds maximum size"));
-      }
       append_u32(&mut body,encoded.len())?;body.extend_from_slice(&encoded);
       append_u32(&mut body,capacities.len())?;body.extend_from_slice(&capacities);
      }else{
@@ -545,6 +535,9 @@ mod tests{
   assert!(open(MIR_MAGIC,&extra).is_err());
   let mut wrong=saved;wrong[8]=0xff;
   assert!(open(MIR_MAGIC,&wrong).is_err());
-  assert!(seal(MIR_MAGIC,&vec![0;MAX_CHECKPOINT_BYTES]).is_err());
+  // Large payloads (> 512 KiB) seal and open cleanly without artificial cap.
+  let big=vec![0xABu8;1024*1024];
+  let sealed_big=seal(MIR_MAGIC,&big).unwrap();
+  assert_eq!(open(MIR_MAGIC,&sealed_big).unwrap(),big.as_slice());
  }
 }

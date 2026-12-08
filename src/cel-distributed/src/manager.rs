@@ -20,7 +20,6 @@ use crate::node::{DownReason, NodeConfig, NodeConnection, NodeError, NodeEvent, 
 use crate::transport::{PeerConnection, PeerOptions, RejectReason, SendReceipt, TransportError, TransportPolicy};
 use crate::{Message, RemoteActor};
 
-pub const MAX_MANAGER_PEERS: usize = 128;
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
@@ -114,9 +113,7 @@ impl ManagerConfig {
         if self.node.connect_all {
             return Err(Error::InvalidConfig("automatic connection propagation is not implemented"));
         }
-        if !(1..=MAX_MANAGER_PEERS).contains(&self.max_peers)
-            || !(1..=65_536).contains(&self.export_capacity)
-        {
+        if self.max_peers == 0 || self.export_capacity == 0 {
             return Err(Error::InvalidConfig("peer or export capacity exceeds manager bounds"));
         }
         self.transport.limits.validate().map_err(|reason| Error::Transport(TransportError::Rejected(reason)))?;

@@ -251,8 +251,6 @@ fn standard_module(name: &str) -> Option<&'static str> {
 pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
 fn fail<T>(reason:impl Into<String>)->Result<T>{Err(Error(reason.into()))}
-const MAX_MODULES:usize=128;
-const MAX_MODULE_BYTES:u64=16*1024*1024;
 const MAX_MODULE_NAME:usize=160;
 fn valid_segment(segment:&str)->bool{
  let mut chars=segment.bytes();
@@ -296,9 +294,6 @@ impl<'a> Loader<'a>{
   if self.visiting.contains(module){
    return fail(format!("cyclic .cer import detected at {module}"));
   }
-  if self.loaded.len()+self.visiting.len()>=MAX_MODULES{
-   return fail("multi-file project module count exceeds 64");
-  }
   let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
   let mut artifact_info=None;
   let source = if let Some(source) = standard_module(module) {
@@ -313,14 +308,11 @@ impl<'a> Loader<'a>{
      target = found;
     }
     } else {return fail(format!("module {module} is not in the bundled standard library or code path; use cel run-project for project imports"));}
-   let (source,info)=code_path::read_module(&target,module,MAX_MODULE_BYTES,&self.directories)?;
+   let (source,info)=code_path::read_module(&target,module,u64::MAX,&self.directories)?;
    artifact_info=info;
    if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
    Cow::Owned(source)
   };
-  if source.len() as u64>MAX_MODULE_BYTES{
-   return fail(format!("module {module} grew past 1 MiB limit"));
-  }
   self.visiting.insert(module.into());
   for macro_mod in discovery::scan_macro_module_refs(&source) {
    if macro_mod != module && self.module_exists(&macro_mod)? {

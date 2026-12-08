@@ -6,7 +6,6 @@ use ed25519_dalek::VerifyingKey;
 use crate::{resident,Diagnostic};
 #[path="spawn_host.rs"] mod host;
 pub use host::{Host,SpawnOutcome};
-const MAX_PACKAGE:usize=2*1024*1024;
 pub const TARGET:&str="cel-source-v1";
 pub const DESCRIPTOR:&str="metadata/spawn-entries.txt";
 #[derive(Clone,Debug)]
@@ -29,8 +28,8 @@ pub fn release_hex(bytes:&[u8;32])->String{bytes.iter().map(|b|format!("{b:02x}"
 impl Options{
  pub fn enabled(&self)->bool{!self.bundles.is_empty()}
  pub fn validate(&self)->Result<(),Vec<Diagnostic>>{
-  if self.bundles.is_empty()||self.bundles.len()>16||self.trusted.is_empty()||self.trusted.len()>16||self.allow.is_empty()||self.allow.len()>16||self.minimum_counter==0||!(1..=64).contains(&self.capacity){
-   return Err(error("E_SPAWN_CONFIG","spawn requires 1..16 bundles/trusted keys/allowed entries, positive counter floor and capacity 1..64"));
+  if self.bundles.is_empty()||self.trusted.is_empty()||self.allow.is_empty()||self.minimum_counter==0||self.capacity==0{
+   return Err(error("E_SPAWN_CONFIG","spawn requires non-empty bundles/trusted keys/allowed entries, positive counter floor and capacity"));
   }
   let mut keys=BTreeSet::new();for(id,_)in &self.trusted{if !identifier(id)||!keys.insert(id){return Err(error("E_SPAWN_CONFIG","invalid or duplicate spawn trust key ID"));}}
   if self.allow.iter().any(|name|!identifier(name)){return Err(error("E_SPAWN_CONFIG","invalid allowed spawn entry"));}Ok(())
@@ -68,7 +67,7 @@ impl Catalog{
   options.validate()?;let trusted=trusted_keys(&options.trusted)?;
   let mut catalog=Self{entries:BTreeMap::new(),capacity:options.capacity};
   for path in &options.bundles{
-   let bytes=bounded_file(path,MAX_PACKAGE)?;catalog.add_signed(&bytes,&trusted,options,&config)?;
+   let bytes=std::fs::read(path).map_err(|e|error("E_SPAWN_INPUT",e.to_string()))?;catalog.add_signed(&bytes,&trusted,options,&config)?;
   }
   if options.allow.iter().any(|key|!catalog.entries.contains_key(key)){return Err(error("E_SPAWN_ALLOW","allowed entry was not found in verified packages"));}Ok(catalog)
  }
@@ -97,7 +96,6 @@ impl Catalog{
  /// Initial installs use the remote-spawn profile; publications retain
  /// the actual running host profile and its existing permissions.
  pub(crate) fn add_signed_schema_aligned(&mut self,bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,options:&Options,config:&resident::Config,schema:u32,previous:Option<&cel_nested_vm::local_actor::Catalog>)->Result<(),Vec<Diagnostic>>{
-   if bytes.len()>MAX_PACKAGE{return Err(error("E_SPAWN_LIMIT","spawn package exceeds size limit"));}
    let verified=cel_arb::verify(bytes,trusted,options.minimum_counter).map_err(|e|error("E_SPAWN_SIGNATURE",format!("spawn package verification failed: {e:?}")))?;
    let bundle=verified.bundle();
    if bundle.target!=TARGET||bundle.abi_major!=1||bundle.entries.values().any(|entry|entry.kind!=2){return Err(error("E_SPAWN_PROFILE","spawn requires a signed cel-source-v1 resource-only bundle"));}

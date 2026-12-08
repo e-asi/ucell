@@ -43,8 +43,8 @@ pub const LINKED_SCAN: &str = "__cel_mod_3_std_4_list__scan_pattern_prefix";
 pub const LINKED_IS_CONS: &str = "__cel_mod_3_std_4_list__pattern_is_cons";
 pub const LINKED_HEAD: &str = "__cel_mod_3_std_4_list__pattern_head";
 pub const LINKED_TAIL: &str = "__cel_mod_3_std_4_list__pattern_tail";
-const MAX_PREFIX_ELEMENTS: usize = 32;
-const MAX_PATTERN_DEPTH: usize = 32;
+const MAX_PREFIX_ELEMENTS: usize = 60;
+const MAX_PATTERN_DEPTH: usize = 128;
 // The final bit also represents lengths above the maximum fixed prefix.
 const ALL_PREFIX_LENGTHS: u64 = (1 << (MAX_PREFIX_ELEMENTS + 2)) - 1;
 
@@ -769,7 +769,7 @@ impl Parser<'_> {
     }
 
     fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
-        if depth >= MAX_PATTERN_DEPTH { return self.fail("pattern exceeds 32 nesting levels"); }
+        if depth >= MAX_PATTERN_DEPTH { return self.fail(format!("pattern exceeds {MAX_PATTERN_DEPTH} nesting levels")); }
         if self.at("[") {
             return self.parse_list_pattern(depth + 1).map(ListElement::Nested);
         }
@@ -850,7 +850,7 @@ impl Parser<'_> {
 
     fn parse_list_pattern(&mut self, depth: usize) -> Result<ListPattern, Diagnostic> {
         if depth > MAX_PATTERN_DEPTH {
-            return self.fail("list pattern exceeds 32 nesting levels");
+            return self.fail(format!("list pattern exceeds {MAX_PATTERN_DEPTH} nesting levels"));
         }
         let id = self.binding_id();
         self.expect("[")?;
@@ -860,7 +860,7 @@ impl Parser<'_> {
         let mut heads = vec![self.list_element_pattern(depth)?];
         while self.eat(",") {
             if heads.len() >= MAX_PREFIX_ELEMENTS {
-                return self.fail("list pattern exceeds 32 prefix elements");
+                return self.fail(format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements"));
             }
             heads.push(self.list_element_pattern(depth)?);
         }
@@ -870,7 +870,7 @@ impl Parser<'_> {
                 // length checks, bindings and reachability share one pattern.
                 let suffix = self.parse_list_pattern(depth + 1)?;
                 if heads.len() + suffix.heads.len() > MAX_PREFIX_ELEMENTS {
-                    return self.fail("list pattern exceeds 32 prefix elements");
+                    return self.fail(format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements"));
                 }
                 heads.extend(suffix.heads);
                 suffix.tail
@@ -2167,6 +2167,6 @@ mod tests {
         let source = |suffix: &str| format!("fn main()->i64 {{ case items of [{prefix} | {suffix}] -> 1; _ -> 0 end }}");
         assert!(parse(&source("[_]")).is_ok());
         let Err(errors) = parse(&source("[_, _]")) else { panic!("accepted more than 32 prefix elements"); };
-        assert!(errors.iter().any(|error| error.message == "list pattern exceeds 32 prefix elements"));
+        assert!(errors.iter().any(|error| error.message == format!("list pattern exceeds {MAX_PREFIX_ELEMENTS} prefix elements")));
     }
 }

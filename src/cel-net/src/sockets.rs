@@ -17,11 +17,11 @@ const HANDSHAKE_TIMEOUT:Duration=Duration::from_secs(10);
 /// registered, which would leave the connect waiting forever.
 const CONNECT_RETRY:Duration=Duration::from_millis(2);
 /// Maximum payload or read limit for a persistent socket operation, in bytes.
-pub const MAX_BYTES:usize=512*1024;
+pub const MAX_BYTES:usize=u32::MAX as usize;
 /// Bound the number of Packet4 messages in a single socket operation.
 pub const MAX_FRAMES:usize=128;
-/// Bound queued concurrent writes waiting behind an active socket write.
-pub const MAX_QUEUED_WRITES:usize=64;
+/// Default bound for queued concurrent writes waiting behind an active socket write.
+pub const DEFAULT_MAX_QUEUED_WRITES:usize=64;
 static NEXT_HANDLE:AtomicU64=AtomicU64::new(1);
 fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,message)}
 fn closed()->io::Error{io::Error::new(io::ErrorKind::Interrupted,"socket closed or operation cancelled")}
@@ -529,17 +529,18 @@ impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter(
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,max_queued_writes:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
- /// Create a reactor. The socket capacity is 1–4096. The capacity for pending
- /// and unpublished completed operations is 1–128.
+ /// Create a reactor with the given socket and in-flight capacities.
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
-  if capacity==0||capacity>4096||inflight==0||inflight>128{return Err(invalid("invalid persistent socket capacities"));}
+  if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
+ /// Configure the per-socket queued write backpressure limit (0 disables queueing).
+ pub fn with_max_queued_writes(mut self,limit:usize)->Self{self.max_queued_writes=limit;self}
  /// Shortens the handshake window; used by tests that must not wait ten seconds.
  #[cfg(test)]
  pub(crate) fn with_handshake_timeout(mut self,window:Duration)->Self{self.handshake=window;self}
@@ -693,7 +694,7 @@ impl Reactor{
       (handle,Work::Read{limit,mode:Mode::Frames(count),bytes:Vec::new()})
      },
      Request::Read(handle,limit)|Request::ReadExact(handle,limit)|Request::ReadFrame(handle,limit)|Request::ReadFrame2(handle,limit)|Request::ReadLine(handle,limit)|Request::ReadUntil(handle,limit,_)=>{
-      if limit==0||limit>MAX_BYTES{return Err(invalid("read size must be 1..512KiB"));}
+      if limit==0||limit>MAX_BYTES{return Err(invalid("read size exceeds maximum socket byte limit"));}
       let mode=match request{
        Request::ReadExact(..)=>Mode::Exact,
        Request::ReadFrame(..)|Request::ReadFrame2(..)=>Mode::Frame{
@@ -703,7 +704,7 @@ impl Reactor{
       (handle,Work::Read{limit,mode,bytes:Vec::new()})
      },
      Request::Write(handle,bytes)|Request::WriteFrame(handle,bytes)|Request::WriteFrame2(handle,bytes)|Request::WriteLine(handle,bytes)=>{
-      if bytes.len()>MAX_BYTES{return Err(invalid("write exceeds 512KiB"));}let reported=bytes.len();
+      if bytes.len()>MAX_BYTES{return Err(invalid("write exceeds maximum socket byte limit"));}let reported=bytes.len();
       let bytes=if frame_width!=0{
        if frame_width==2&&reported>usize::from(u16::MAX){return Err(invalid("2-byte frame exceeds 65535 bytes"));}
        let header=(reported as u32).to_be_bytes();
@@ -720,7 +721,7 @@ impl Reactor{
       let mut total=0usize;
       for c in &chunks{
        total=total.checked_add(c.len()).ok_or_else(||invalid("vectored write overflows"))?;
-       if total>MAX_BYTES{return Err(invalid("write exceeds 512KiB"));}
+       if total>MAX_BYTES{return Err(invalid("write exceeds maximum socket byte limit"));}
       }
       (handle,Work::WriteVectored{chunks,chunk_idx:0,offset:0,reported:total})
      },
@@ -729,7 +730,7 @@ impl Reactor{
       let mut reported=0usize;
       for frame in &frames{
        reported=reported.checked_add(frame.len()).ok_or_else(||invalid("Packet4 batch size overflows"))?;
-       if reported>MAX_BYTES{return Err(invalid("Packet4 batch exceeds 512KiB"));}
+       if reported>MAX_BYTES{return Err(invalid("Packet4 batch exceeds maximum socket byte limit"));}
       }
       let wire_len=reported+frames.len()*4;
       if wire_len<=TURN_BYTES{
@@ -782,7 +783,7 @@ impl Reactor{
        state.reactor_write_busy=true;
        drop(state);
        resource.write=Some(pending);
-      }else if resource.write_queue.len()<MAX_QUEUED_WRITES{
+      }else if resource.write_queue.len()<self.max_queued_writes{
        state.reactor_write_busy=true;
        drop(state);
        resource.write_queue.push_back(pending);
@@ -794,7 +795,7 @@ impl Reactor{
      (Socket::Tls(_),Work::Write{..}|Work::WriteVectored{..}|Work::WriteFrames{..})if !resource.write.as_ref().is_some_and(|p|matches!(p.work,Work::Connect))=>{
       if resource.write.is_none(){
        resource.write=Some(pending);
-      }else if resource.write_queue.len()<MAX_QUEUED_WRITES{
+      }else if resource.write_queue.len()<self.max_queued_writes{
        resource.write_queue.push_back(pending);
       }else{
        return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket write queue is full"));

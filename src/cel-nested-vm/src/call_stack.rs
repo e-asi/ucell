@@ -7,7 +7,6 @@ use celc_mir::nested::{self,Function,Op,Reg,Signature};
 use celc_mir::sum_layout::Value;
 use crate::{Completed,Cursor,Fault,Machine,RegisterBudget,RegisterBuffers,MAX_MANAGED_FRAME_BYTES};
 
-pub const MAX_CALL_DEPTH:usize=128;
 pub(crate) type DiagnosticLocation = (String, usize, usize, Option<String>, Option<nested::SourceLoc>);
 pub enum DynamicReturnAdapter {
  Tag(u32),
@@ -422,7 +421,6 @@ impl Machine{
  }
  fn begin_helper(&mut self,id:usize,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
   let calls=self.calls.as_ref().expect("verified helper site");
-  if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
   let target=&calls.targets[id];
   let function=Arc::clone(&target.function);
   let child_vectors=target.vectors.clone();
@@ -480,7 +478,6 @@ impl Machine{
   return_adapter:DynamicReturnAdapter,
  )->Result<(),Fault>{
   let calls=self.calls.as_ref().ok_or_else(||invalid("dynamic call requires call stack"))?;
-  if calls.parents.len()+1>=MAX_CALL_DEPTH{return Err(Fault::InvalidValue("resumable call depth exceeds 128".into()));}
   let target=module.targets.get(target_id).ok_or_else(||invalid("dynamic target out of range"))?;
   let function=Arc::clone(&target.function);
   if args.len()!=function.parameters.len(){return Err(invalid("dynamic target parameter count mismatch"));}
@@ -641,7 +638,7 @@ impl Machine{
 mod admission_tests {
  use super::*;
  #[test]
- fn preparation_rejects_register_layouts_before_creating_frames(){
+ fn preparation_accepts_large_register_layouts_without_artificial_cap(){
   let ast=celc_parser::parse("fn entry(value:i64)->i64{return value;}").unwrap();
   let mut functions=nested::lower_with_captures(&ast,&HashMap::new()).unwrap();
   let mut body=functions.remove(0);let first=body.kinds.len();body.kinds.resize(2049,celc_mir::sum_layout::ValueShape::I64);
@@ -649,7 +646,6 @@ mod admission_tests {
   let function=Arc::new(body);let signatures=HashMap::from([(function.name.clone(),function.signature.clone())]);
   nested::verify(&function,&signatures).unwrap();
   let functions=Arc::new(HashMap::from([(function.name.clone(),Arc::clone(&function))]));
-  let failure=Machine::prepare_functions(function,functions,false).err();
-  assert!(matches!(&failure,Some(Fault::InvalidPlan(message)) if message.contains("too many registers")),"{failure:?}");
+  assert!(Machine::prepare_functions(function,functions,false).is_ok());
  }
 }
