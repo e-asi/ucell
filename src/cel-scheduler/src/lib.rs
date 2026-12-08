@@ -24,8 +24,8 @@ thread_local! {
 }
 
 #[inline]
-fn external_shard_index(shard_count: usize) -> usize {
- if shard_count <= 1 { return 0; }
+fn external_shard_index(ext_mask: usize) -> usize {
+ if ext_mask == 0 { return 0; }
  let seed = EXTERNAL_SHARD.try_with(|cell| {
   let cur = cell.get();
   if cur != usize::MAX { cur } else {
@@ -34,7 +34,7 @@ fn external_shard_index(shard_count: usize) -> usize {
    assigned
   }
  }).unwrap_or(0);
- seed % shard_count
+ seed & ext_mask
 }
 
 /// Windows processor group and index at the point of sampling.
@@ -91,9 +91,10 @@ struct ExternalShard{
 }
 
 struct Shared{
- // Per-worker-aligned external admission shards (1..=256) eliminating
+ // Power-of-two external admission shards (1..=256) eliminating
  // single-injector and single-admission-atomic contention on 32/64/128-core hosts.
  external:Box<[ExternalShard]>,
+ ext_mask:usize,
  // Read-mostly shutdown flag for worker loops and worker-local fast enqueue.
  stopped:AtomicBool,
  // Initialized exactly once before Scheduler::new returns.
@@ -184,13 +185,13 @@ impl SchedulerHandle{
    if self.shared.threads.get().is_some_and(|threads|threads.len()>1){self.shared.wake_idle();}
    return true;
   }
-  // Reject stopped submissions without incrementing the in-flight counter,
-  // so post-shutdown traffic cannot prolong `shutdown()` waiting.
-  let shard_idx=external_shard_index(self.shared.external.len());
+  // Fast reject post-shutdown traffic before touching per-shard admission,
+  // then admit with a single wait-free `fetch_add` (no CAS loop).
+  if self.shared.stopped.load(Ordering::Relaxed){return false;}
+  let shard_idx=external_shard_index(self.shared.ext_mask);
   let shard=&self.shared.external[shard_idx];
-  if shard.admission.try_update(Ordering::AcqRel,Ordering::Acquire,|cur|{
-   if (cur&STOPPED_BIT)!=0{None}else{Some(cur+1)}
-  }).is_err(){
+  if (shard.admission.fetch_add(1,Ordering::AcqRel)&STOPPED_BIT)!=0{
+   shard.admission.fetch_sub(1,Ordering::Release);
    return false;
   }
   shard.injector.push(job);
@@ -202,11 +203,13 @@ impl SchedulerHandle{
  /// On rejection the caller retains every runnable and can retry the notification.
  pub fn enqueue_batch(&self, jobs: &mut Vec<Arc<dyn Runnable>>) -> bool {
   if jobs.is_empty() { return true; }
-  let shard_idx = external_shard_index(self.shared.external.len());
+  if self.shared.stopped.load(Ordering::Relaxed) { return false; }
+  let shard_idx = external_shard_index(self.shared.ext_mask);
   let shard = &self.shared.external[shard_idx];
-  if shard.admission.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-   if current & STOPPED_BIT == 0 { Some(current + 1) } else { None }
-  }).is_err() { return false; }
+  if (shard.admission.fetch_add(1, Ordering::AcqRel) & STOPPED_BIT) != 0 {
+   shard.admission.fetch_sub(1, Ordering::Release);
+   return false;
+  }
   let wake = self.shared.threads.get().map_or(0, |workers| workers.len().min(jobs.len()));
   for job in jobs.drain(..) { shard.injector.push(job); }
   shard.admission.fetch_sub(1, Ordering::Release);
@@ -232,13 +235,14 @@ pub struct Scheduler{
 impl Scheduler{
  pub fn new(worker_count:usize,budget:usize)->Self{
   assert!(worker_count>0&&budget>0);
-  let ext_shards=worker_count.clamp(1,256);
+  let ext_shards=worker_count.next_power_of_two().clamp(1,256);
   let external=(0..ext_shards).map(|_|ExternalShard{
    injector:Injector::new(),
    admission:AtomicUsize::new(0),
   }).collect::<Vec<_>>().into_boxed_slice();
   let shared=Arc::new(Shared{
    external,
+   ext_mask:ext_shards-1,
    stopped:AtomicBool::new(false),
    threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
@@ -311,7 +315,7 @@ fn try_steal(
  // A continuously yielding local job must not hide new admissions in the
  // external injector. Keep local FIFO throughput, but bound consecutive local slices.
  let ext_len=shared.external.len();
- let home_ext=current%ext_len;
+ let home_ext=current&shared.ext_mask;
  if poll_external{
   for _ in 0..3{match shared.external[home_ext].injector.steal_batch_and_pop(local){
    Steal::Success(task)=>return Some(task),Steal::Retry=>continue,Steal::Empty=>break,
@@ -330,7 +334,7 @@ fn try_steal(
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
   for offset in 0..ext_len{
-   let shard_idx=(home_ext+round+offset)%ext_len;
+   let shard_idx=(home_ext+round+offset)&shared.ext_mask;
    match shared.external[shard_idx].injector.steal_batch_and_pop(local){
     Steal::Success(task)=>return Some(task),
     Steal::Retry=>contested=true,
@@ -365,7 +369,7 @@ fn worker_loop(
  let mut peer=index;
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
- let home_ext=index%shared.external.len();
+ let home_ext=index&shared.ext_mask;
  while !shared.is_stopped(){
   let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
   if poll_external{local_slices=0;}

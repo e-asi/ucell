@@ -14,7 +14,7 @@ use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
 use std::path::{Path,PathBuf,Component};
-use std::sync::{Arc,Weak,Mutex,MutexGuard,mpsc::{self,SyncSender,Receiver,TrySendError}};
+use std::sync::{Arc,Weak,Mutex,MutexGuard,RwLock,mpsc::{self,SyncSender,Receiver,TrySendError}};
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
@@ -92,13 +92,13 @@ impl std::hash::Hasher for FastU64Hasher{
 }
 #[repr(align(64))]
 struct DirectSocketShard{
- map:Mutex<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+ map:RwLock<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
 }
 struct DirectSocketTable{shards:Box<[DirectSocketShard]>,shard_mask:usize}
 impl DirectSocketTable{
  fn new()->Self{
   let count=adaptive_socket_shards();
-  let shards=(0..count).map(|_|DirectSocketShard{map:Mutex::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
+  let shards=(0..count).map(|_|DirectSocketShard{map:RwLock::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
   Self{shards,shard_mask:count-1}
  }
  #[inline]
@@ -106,10 +106,18 @@ impl DirectSocketTable{
   let h=handle.wrapping_mul(0x9e37_79b9_7f4a_7c15);
   &self.shards[((h^(h>>32)) as usize)&self.shard_mask]
  }
- fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{lock(&self.shard(handle).map).get(&handle).cloned()}
- fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){lock(&self.shard(handle).map).insert(handle,direct);}
- fn remove(&self,handle:u64){lock(&self.shard(handle).map).remove(&handle);}
- fn clear(&self){for shard in &self.shards{lock(&shard.map).clear();}}
+ fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
+  self.shard(handle).map.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
+ }
+ fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){
+  self.shard(handle).map.write().unwrap_or_else(|p|p.into_inner()).insert(handle,direct);
+ }
+ fn remove(&self,handle:u64){
+  self.shard(handle).map.write().unwrap_or_else(|p|p.into_inner()).remove(&handle);
+ }
+ fn clear(&self){
+  for shard in &self.shards{shard.map.write().unwrap_or_else(|p|p.into_inner()).clear();}
+ }
 }
 struct Shared{
  observer:SyncSender<ObserverQuery>,

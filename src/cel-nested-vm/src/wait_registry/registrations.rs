@@ -2,7 +2,7 @@
 //! index never copies all live registrations. Dense per-page values keep a
 //! million pending waits compact. Empty and sparsely populated pages give
 //! back their storage independently of a long-lived wait in another page.
-use super::{Registration, WaitTicket};
+use super::{FastBuildHasher, Registration, WaitTicket};
 use indexmap::IndexMap;
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -11,7 +11,7 @@ const MASK: u64 = (1 << PAGE_BITS) - 1;
 
 #[derive(Default)]
 pub(super) struct Registrations {
-    pages: HashMap<u64, IndexMap<u16, Registration>>,
+    pages: HashMap<u64, IndexMap<u16, Registration, FastBuildHasher>, FastBuildHasher>,
     len: usize,
 }
 

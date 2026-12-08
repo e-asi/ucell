@@ -136,6 +136,10 @@ impl std::hash::Hasher for FastHasher {
  fn write_u8(&mut self, i: u8) {
   self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
  }
+ #[inline]
+ fn write_u16(&mut self, i: u16) {
+  self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+ }
 }
 type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
 type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
