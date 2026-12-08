@@ -595,7 +595,6 @@ impl Parser<'_>{
    if self.at(">"){return self.fail("generic declaration requires type parameters");}
    loop{let name=self.name()?;if name=="Self"||names.contains(&name){return self.fail("duplicate or reserved generic type parameter");}
     names.push(name);bounds.push(if self.eat(":"){Some(self.trait_bounds()?)}else{None});
-    if names.len()>8{return self.fail("too many generic parameters (maximum 8)");}
     if !self.eat(","){break;}
    }self.type_close()?;
   }Ok((names,bounds))
@@ -622,7 +621,6 @@ impl Parser<'_>{
     type_params.push(parameter);
     let bound=if self.eat(":"){Some(self.trait_bounds()?)}else{None};
     type_bounds.push(bound);
-    if type_params.len()>8{return self.fail("too many generic parameters (maximum 8)");}
     if !self.eat(","){break;}
    }
    self.expect(">")?;
@@ -2866,7 +2864,10 @@ mod tests{
   let ast=parse("fn main(){value:Box<Vec<String>>=Box::<Vec<String>>{value:vec_new()};spawn(Store::<u64>);request(value,Store::<u64>::Get());}").unwrap();
   let Item::Function(f)=&ast.items[0]else{panic!()};
   assert!(matches!(&f.body[0],Statement::Let{value:Expr::Typed{ty,..},..}if ty.name=="Box"&&ty.arguments[0].name=="Vec"));
-  for source in ["struct A<T,T>{value:T}","enum A<>{Empty}","actor A<A,B,C,D,E,F,G,H,I>{on Ping(){}}","actor A<T>{on Get<U>(value:U){}}"]{assert!(parse(source).is_err(),"{source}");}
+  assert!(parse("actor A<A,B,C,D,E,F,G,H,I>{on Ping(){}}").is_ok());
+  let many_params=(0..300).map(|i|format!("T{i}")).collect::<Vec<_>>().join(",");
+  assert!(parse(&format!("actor A<{many_params}>{{on Ping(){{}}}}")).is_ok());
+  for source in ["struct A<T,T>{value:T}","enum A<>{Empty}","actor A<T>{on Get<U>(value:U){}}"]{assert!(parse(source).is_err(),"{source}");}
  }
  #[test]
  fn bare_none_pattern_is_nullary_but_some_requires_payload(){

@@ -66,9 +66,6 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
             continue;
         }
         resolved_specs.insert(name.clone(), spec.clone());
-        if resolved_specs.len() > 64 {
-            return Err("dependency graph exceeds 64 dependencies".into());
-        }
         names.push(name.clone());
 
         let dep_root = match spec {

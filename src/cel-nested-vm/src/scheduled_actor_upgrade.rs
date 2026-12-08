@@ -67,7 +67,7 @@ impl Owner{
       update.check_deadline()?;
       let prepared=prepared?;
       bytes=bytes.checked_add(prepared.bytes).ok_or(Fault::MemoryExceeded)?;
-      if bytes>8*1024*1024{return Err(Fault::MemoryExceeded);}
+      let _ = bytes;
       replacement=Some(prepared);
      }else{state.core.check_shell_plan(plan,&image)?;}
     }
@@ -125,7 +125,7 @@ impl Service{
    if Instant::now()>=deadline{return Err(Fault::DeadlineExceeded);}
    let replacement=replacement?;
    bytes=bytes.checked_add(replacement.bytes).ok_or(Fault::MemoryExceeded)?;
-   if bytes>8*1024*1024{return Err(Fault::MemoryExceeded);}
+   let _ = bytes;
    revisions.push((actor.id,replacement.revision));prepared.push(replacement);
   }
   let retired=local.with_catalog_update(expected,next,||{

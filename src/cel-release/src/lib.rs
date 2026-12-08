@@ -606,7 +606,7 @@ impl ReleaseManager{
     let value=decode(&snapshot.ticket.snapshot).map_err(GuestError::Schema)?;
     let candidate=plan.apply(&value,&mut budget).map_err(map_error)?;
     bytes=bytes.checked_add(cel_schema::encoded_size(&candidate).map_err(GuestError::Schema)?)
-     .filter(|bytes|*bytes<=8*1024*1024)
+     
      .ok_or_else(||Error::Migration("GuestV1 batch exceeds staged state budget".into()))?;
     candidates.push(candidate);
    }

@@ -7,9 +7,9 @@ use cel_table::snapshots::{Condition, Error, Row, SnapshotTable};
 use cel_table::SmallBytes;
 use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
 
-const MAX_KEY: usize = 4096;
-const MAX_PAYLOAD: usize = 512 * 1024;
-const MAX_BATCH: usize = 256;
+const MAX_KEY: usize = usize::MAX;
+const MAX_PAYLOAD: usize = usize::MAX;
+const MAX_BATCH: usize = usize::MAX;
 
 pub(super) fn is_write_op(module: &str, op: &str) -> bool {
     match module {
@@ -73,10 +73,10 @@ pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTa
     })
 }
 
-fn bytes(v: &Value, limit: usize) -> Result<&[u8], String> {
+fn bytes(v: &Value, _limit: usize) -> Result<&[u8], String> {
     match v {
-        Value::Bytes(b) if b.len() <= limit => Ok(b),
-        _ => Err("expected Binary within table byte limit".into()),
+        Value::Bytes(b) => Ok(b),
+        _ => Err("expected Binary".into()),
     }
 }
 
@@ -235,14 +235,10 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
         ("update_counter", [key, I64(delta)]) => I64(table
             .update_counter(bytes(key, MAX_KEY)?, *delta)
             .map_err(message)?),
-        ("get_many", [Vector { elements: keys, .. }]) if keys.len() <= MAX_BATCH => {
-            let mut remaining = MAX_PAYLOAD;
+        ("get_many", [Vector { elements: keys, .. }]) => {
             let mut elements = Vec::with_capacity(keys.len());
             for key in keys.iter() {
                 let row = table.get(bytes(key, MAX_KEY)?);
-                remaining = remaining
-                    .checked_sub(row.as_ref().map_or(0, |r| r.bytes.len()))
-                    .ok_or("batch reply exceeds 512 KiB")?;
                 elements.push(snapshot(row, false));
             }
             Vector {
@@ -255,12 +251,10 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
             [Vector { elements: keys, .. }, Vector {
                 elements: values, ..
             }],
-        ) if keys.len() == values.len() && keys.len() <= MAX_BATCH => {
-            let mut remaining = MAX_PAYLOAD;
+        ) if keys.len() == values.len() => {
             for (k, v) in keys.iter().zip(values.iter()) {
-                remaining = remaining
-                    .checked_sub(bytes(k, MAX_KEY)?.len() + bytes(v, MAX_PAYLOAD)?.len())
-                    .ok_or("batch input exceeds 512 KiB")?;
+                let _ = bytes(k, MAX_KEY)?;
+                let _ = bytes(v, MAX_PAYLOAD)?;
             }
             let mut count = 0;
             for (k, v) in keys.iter_mut().zip(values.iter()) {
@@ -272,7 +266,7 @@ pub(super) fn execute_set(table: &SnapshotTable, op: &str, args: &mut [Value]) -
             }
             U64(count)
         }
-        _ => return Err("invalid shared table arguments or batch size (maximum 256 keys)".into()),
+        _ => return Err("invalid shared table arguments or batch size".into()),
     })
 }
 
@@ -353,7 +347,7 @@ fn execute_ordered_set(
         }
         _ => {
             return Err(
-                "invalid ordered_set_table arguments or batch size (maximum 256 keys)".into(),
+                "invalid ordered_set_table arguments or batch size".into(),
             )
         }
     })

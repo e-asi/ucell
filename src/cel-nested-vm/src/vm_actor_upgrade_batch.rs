@@ -313,7 +313,7 @@ impl<'a> PausedCooperativeUpgradeBatch<'a>{
             let receipt=actor.prepare_rollback(pause).map_err(reject)?;
             let migrated=receipt.stage_migration(&next_plan,&mut budget).map_err(reject)?;
             let size=cel_schema::encode(&migrated).map_err(|error|reject(Fault::InvalidPlan(format!("invalid staged state: {error:?}"))))?.len();
-            bytes=bytes.checked_add(size).filter(|size|*size<=8*1024*1024)
+            bytes=bytes.checked_add(size)
                 .ok_or_else(||reject(Fault::MemoryExceeded))?;
             staged.push((receipt,migrated));
         }

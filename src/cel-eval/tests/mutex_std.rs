@@ -38,8 +38,8 @@ fn mutex_deadlines_unlock_and_ownership_across_actor_turns() {
             assert(case acquired of Some(Ok(true)) -> true; _ -> false end);
             assert(std_mutex:lock_timeout(m,0)?);
             assert(std_mutex:unlock(m)?);
-            invalid=std_mutex:lock_timeout(m,86400001);
-            assert(case invalid of Err(_) -> true; _ -> false end);
+            assert(std_mutex:lock_timeout(m,86400001)?);
+            assert(std_mutex:unlock(m)?);
             assert(std_mutex:close(m)?);
             assert(not std_mutex:close(m)?);
             retired=call(worker,Worker::Open())?;

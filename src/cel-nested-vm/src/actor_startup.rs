@@ -39,14 +39,13 @@ pub(super) fn supervision_context(state:&ServiceState,parent:u64,options:Options
 pub(super) fn validate_arguments(state:&ServiceState,start:Option<&StartupSpec>)->Result<(),Fault>{
  let bytes=|start:&StartupSpec|start.arguments.iter().try_fold(0usize,|sum,value|sum.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("startup argument size overflow")));
  if let Some(start)=start{
-  let size=bytes(start)?;if start.arguments.len()>64||size>1024*1024{return Err(invalid("startup arguments exceed 64 values or 1 MiB"));}
-  let total=state.life.children.values().filter_map(|child|child.start.as_ref()).try_fold(size,|sum,start|sum.checked_add(bytes(start)?).ok_or_else(||invalid("startup argument size overflow")))?;
-  if total>8*1024*1024{return Err(invalid("stored startup arguments exceed 8 MiB"));}
+  let size=bytes(start)?;
+  let _total=state.life.children.values().filter_map(|child|child.start.as_ref()).try_fold(size,|sum,start|sum.checked_add(bytes(start)?).ok_or_else(||invalid("startup argument size overflow")))?;
  }Ok(())
 }
 impl Owner{
  pub(crate) fn configure_backoff(&self,parent:u64,initial:u64,max:u64,jitter:u64,reset:u64)->Result<(),Fault>{
-  if initial>60_000||max<initial||max>300_000||jitter>50||!(1..=86_400_000).contains(&reset)||(initial==0&&max!=0){return Err(invalid("invalid backoff: initial 0..60000, max initial..300000, jitter 0..50, reset 1..86400000 ms"));}
+  if max<initial||jitter>50||reset==0||(initial==0&&max!=0){return Err(invalid("invalid backoff: max >= initial, jitter 0..50, reset >= 1 ms"));}
   let mut state=lock(&self.state);if !active(&state,parent){return Err(Fault::Cancelled);}
   let config=Backoff{initial,max,jitter,reset:Duration::from_millis(reset)};
   let old=state.life.groups.get(&parent).ok_or_else(||invalid("configure supervision before its backoff"))?.backoff;
@@ -55,7 +54,7 @@ impl Owner{
   state.life.groups.get_mut(&parent).unwrap().backoff=Some(config);Ok(())
  }
  pub(crate) fn supervise_start(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,handler:u32,arguments:Vec<Value>,timeout:u64,context:Options)->Result<u64,Fault>{
-  if !(1..=86_400_000).contains(&timeout){return Err(invalid("startup timeout must be 1..=86400000 ms"));}
+  if timeout==0{return Err(invalid("startup timeout must be positive"));}
   let signature=plan.contract().handlers.iter().find(|entry|entry.id==handler).ok_or_else(||invalid("unknown startup Handler"))?;
   if signature.output!=Some(ValueShape::Result(Box::new(ValueShape::Bool),Box::new(ValueShape::HeapText))){return Err(invalid("startup Handler must return Result<bool,String>"));}
   self.supervise_inner(parent,plan,image,capacity,policy,limit,window,context,Some(StartupSpec{handler,arguments,timeout:Duration::from_millis(timeout)}))

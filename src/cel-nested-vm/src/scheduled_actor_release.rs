@@ -205,7 +205,7 @@ impl CatalogUpgrade{
     };
     if Instant::now()>=self.deadline{return Err(Fault::DeadlineExceeded);}
     let replacement=replacement?;
-    bytes=bytes.checked_add(replacement.bytes).ok_or(Fault::MemoryExceeded)?;if bytes>8*1024*1024{return Err(Fault::MemoryExceeded);}
+    bytes=bytes.checked_add(replacement.bytes).ok_or(Fault::MemoryExceeded)?;
     revisions.push(state.core.snapshot().0);states.push(replacement);
    }
    let waits=guards.iter().map(|state|state.wait.as_ref().map(|slot|(slot.ticket,slot.await_ticket))).collect();

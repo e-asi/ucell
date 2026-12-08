@@ -86,7 +86,7 @@ impl EventLog{
 pub struct EventBatch{pub events:Vec<NodeEvent>,pub dropped:u64}
 fn adaptive_waiting_shards()->usize{
  let cores=thread::available_parallelism().map(usize::from).unwrap_or(4);
- cores.saturating_mul(2).next_power_of_two().clamp(16,256)
+ if cores<=1{1}else{cores.saturating_mul(2).next_power_of_two().clamp(2,256)}
 }
 #[derive(Default)]
 struct FastRefHasher(u64);

@@ -316,7 +316,6 @@ impl<'a> Emitter<'a>{
 }
 pub fn emit(ir:&FunctionMir)->Result<Module>{
  celc_async_mir::verify(ir).map_err(|e|Error(e.0))?;
- if ir.states.len()>256||ir.slots.len()>256{return fail("LLVM async size limit: 256 slots/states");}
  if ir.parameter_count>ir.slots.len(){return fail("invalid LLVM async parameter count");}
  let name=symbol(&ir.name)?;
  let mut emitter=Emitter::new(ir)?;

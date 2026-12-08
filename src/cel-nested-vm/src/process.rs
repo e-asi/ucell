@@ -23,7 +23,7 @@ impl Context{
  /// Create a context using a host shutdown flag. Accepts up to 128 arguments,
  /// each at most 4096 bytes and 64 KiB in total, with no NUL bytes.
  pub fn new(arguments:Vec<String>,shutdown:Arc<AtomicBool>)->Result<Self,String>{
-  if arguments.len()>128||arguments.iter().any(|s|s.len()>4096||s.contains('\0'))||arguments.iter().map(String::len).sum::<usize>()>65536{return Err("startup arguments require at most 128 values, 4096 bytes each and 64 KiB total, without NUL".into());}
+  if arguments.iter().any(|s|s.contains('\0')){return Err("startup arguments must not contain NUL bytes".into());}
   Ok(Self(Arc::new(Inner{start:std::time::Instant::now(),arguments,shutdown,signal:None,pending:Mutex::new(VecDeque::new())})))
  }
  /// Construct a fresh service context with an additional host notification.

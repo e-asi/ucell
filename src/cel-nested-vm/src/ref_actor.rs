@@ -12,8 +12,8 @@ mod watch;
 pub(super) use links::Receipt as LinkReceipt;
 pub(super) use watch::Receipt as WatchReceipt;
 const MESSAGE_BYTES:usize=1024*1024;
-const MAILBOX_BYTES:usize=64*MESSAGE_BYTES;
-const CALLER_MAILBOX_BYTES:usize=8*MESSAGE_BYTES;
+const MAILBOX_BYTES:usize=1024*1024*1024;
+const CALLER_MAILBOX_BYTES:usize=256*1024*1024;
 const MAX_ERROR_TEXT_BYTES:usize=512;
 
 fn clip_error_text(text:String)->String{
@@ -65,15 +65,25 @@ fn reply_reservation_bytes(shape:&ValueShape)->usize{
 
 struct Bytes { global:Arc<AtomicUsize>,caller:Arc<AtomicUsize>,count:usize }
 impl Bytes{
- fn settle(&mut self,actual:usize){
-  debug_assert!(actual<=self.count);
-  if let Some(refund)=self.count.checked_sub(actual){
+ fn settle(&mut self,actual:usize)->Result<(),Fault>{
+  if actual<=self.count{
+   let refund=self.count-actual;
    if refund>0{
     self.global.fetch_sub(refund,Ordering::AcqRel);
     self.caller.fetch_sub(refund,Ordering::AcqRel);
     self.count=actual;
    }
+   return Ok(());
   }
+  let extra=actual-self.count;
+  self.global.try_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(extra).filter(|total|*total<=MAILBOX_BYTES))
+   .map_err(|_|invalid("Ref reply mailbox byte budget reached"))?;
+  if self.caller.try_update(Ordering::AcqRel,Ordering::Acquire,|used|used.checked_add(extra).filter(|total|*total<=CALLER_MAILBOX_BYTES)).is_err(){
+   self.global.fetch_sub(extra,Ordering::AcqRel);
+   return Err(invalid("Ref reply mailbox byte budget reached"));
+  }
+  self.count=actual;
+  Ok(())
  }
 }
 impl Drop for Bytes{
@@ -91,8 +101,8 @@ impl Drop for StartReceipt{fn drop(&mut self){if !self.committed{self.state.stor
 enum Work{Local(Option<LocalCall>),Remote{binding:rpc::Binding,plan:Arc<Plan>,payload:Option<Vec<u8>>,pending:Option<rpc::Pending>,options:crate::owned_async::Options}}
 struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,work:Work,_permit:Permit,bytes:Option<Bytes>,start:Arc<AtomicU8> }
 impl Drop for Request{fn drop(&mut self){if let Work::Local(Some(call))=&self.work{call.cancel();}}}
-struct Receive { caller:u64,reference:Reference,actor:u128,handler:u32,at:Instant,effect:Effect,permit:Permit,unwrap:bool }
-struct Select{caller:u64,keys:Vec<Reference>,at:Instant,shutdown:bool,effect:Effect,permit:Permit}
+struct Receive { caller:u64,reference:Reference,actor:u128,handler:u32,at:Option<Instant>,effect:Effect,permit:Permit,unwrap:bool }
+struct Select{caller:u64,keys:Vec<Reference>,at:Option<Instant>,shutdown:bool,effect:Effect,permit:Permit}
 pub(super) struct State { scoped:HashMap<(u64,Reference),Weak<AtomicBool>>,selects:Vec<Select>,capacity:usize,inboxes:HashMap<u64,Inbox>,requests:Vec<Request>,receives:Vec<Receive>,bytes:Arc<AtomicUsize>,remote:Option<rpc::Handle>,imports:BTreeMap<u64,rpc::Binding>,next_import:u64,lookups:Vec<remote::Lookup>,watches:watch::State,links:links::State }
 fn reference(value:&Value)->Result<Reference,Fault>{
  let Value::Record(parts)=value else{return Err(invalid("Ref carrier is missing"));};
@@ -142,10 +152,10 @@ impl State{
   if celc_actor::local_actor::is_remote_operation(operation.kind){return self.remote_route(owner,catalog,job,operation,ready);}
   if matches!(operation.kind,Kind::WaitAny|Kind::WaitAnyShutdown){
    let [Value::Vector{elements,..},Value::U64(milliseconds)]=job.effect.request().arguments.as_slice()else{return fail(invalid("wait_any requires Vec<Ref>,timeout"),job);};
-   if elements.len()>64||*milliseconds>86_400_000{return fail(invalid("wait_any allows at most 64 refs and 24 hours"),job);}
+   let at=if *milliseconds==u64::MAX{None}else{let Some(at)=Instant::now().checked_add(Duration::from_millis(*milliseconds)) else{return fail(invalid("wait_any timeout overflow"),job);};Some(at)};
    let keys=match elements.iter().map(reference).collect::<Result<Vec<_>,_>>(){Ok(keys)=>keys,Err(fault)=>return fail(fault,job)};
    let mut unique=std::collections::HashSet::new();if keys.iter().any(|key|!unique.insert(*key)){return fail(invalid("wait_any rejects duplicate refs"),job);}
-   self.selects.push(Select{caller:job.caller,keys,at:Instant::now()+Duration::from_millis(*milliseconds),shutdown:operation.kind==Kind::WaitAnyShutdown,effect:job.effect,permit:job.permit});return Ok(());
+   self.selects.push(Select{caller:job.caller,keys,at,shutdown:operation.kind==Kind::WaitAnyShutdown,effect:job.effect,permit:job.permit});return Ok(());
   }
   if operation.kind==Kind::CancelRequest{
    let selected=match reference(&job.effect.request().arguments[0]){Ok(key)=>key,Err(fault)=>return fail(fault,job)};
@@ -159,7 +169,7 @@ impl State{
    let args=&job.effect.request().arguments;
    let selected=match reference(&args[0]){Ok(reference)=>reference,Err(fault)=>return fail(fault,job)};
    let Value::U64(milliseconds)=args[1] else{return fail(invalid("receive timeout requires u64 milliseconds"),job);};
-   let Some(at)=Instant::now().checked_add(Duration::from_millis(milliseconds)) else{return fail(invalid("receive timeout overflow"),job);};
+   let at=if milliseconds==u64::MAX{None}else{let Some(at)=Instant::now().checked_add(Duration::from_millis(milliseconds)) else{return fail(invalid("receive timeout overflow"),job);};Some(at)};
    self.receives.push(Receive{caller:job.caller,reference:selected,actor,handler,at,effect:job.effect,permit:job.permit,unwrap:operation.kind==Kind::ReceiveValue});return Ok(());
   }
   let arguments=job.effect.take_arguments();
@@ -234,15 +244,23 @@ impl State{
    };
    let mut bytes=request.bytes.take().unwrap();
    let payload=match payload{Ok(value)=>ok(value),Err(fault)=>err_payload(format!("{fault:?}"))};
-   let (payload,actual)=match crate::eval::logical_value_bytes(&payload){
-    Ok(actual)=>(payload,actual),
+   let payload=match crate::eval::logical_value_bytes(&payload){
+    Ok(actual)=>match bytes.settle(actual){
+     Ok(())=>payload,
+     Err(fault)=>{
+      let error=err_payload(format!("{fault:?}"));
+      let err_actual=crate::eval::logical_value_bytes(&error).unwrap_or(bytes.count).min(bytes.count);
+      let _=bytes.settle(err_actual);
+      error
+     }
+    },
     Err(_)=>{
      let error=err_payload("reply size overflow".into());
-     let actual=crate::eval::logical_value_bytes(&error).unwrap_or(bytes.count).min(bytes.count);
-     (error,actual)
+     let err_actual=crate::eval::logical_value_bytes(&error).unwrap_or(bytes.count).min(bytes.count);
+     let _=bytes.settle(err_actual);
+     error
     },
    };
-   bytes.settle(actual);
    if let Some(inbox)=self.inboxes.get_mut(&request.caller){
     inbox.pending-=1;
     let message=Message{actor:request.actor,handler:request.handler,value:payload,arrived:Instant::now(),_bytes:bytes};
@@ -258,7 +276,7 @@ impl State{
    if let Some(claim)=selected{
     // A zero/expired timeout may only select messages admitted by its cutoff.
     // Polling delay must not make a late reply win an already expired receive.
-    if claim.value().arrived>receive.at{
+    if receive.at.is_some_and(|at|claim.value().arrived>at){
      drop(claim);result(receive.effect,Some(Value::Ok(Box::new(Value::None))),receive.permit,ready);continue;
     }
     if claim.value().actor!=receive.actor||claim.value().handler!=receive.handler{
@@ -273,7 +291,7 @@ impl State{
      Ok(reply)=>ready.push_back(Ready{reply:Some(reply),_permit:receive.permit,receipt:None,reference:Some(claim),start:None,watch:None,link_exit:None}),
      Err((fault,effect))=>effect.fail(fault),
     }
-   }else if Instant::now()>=receive.at{
+   }else if receive.at.is_some_and(|at|Instant::now()>=at){
     if receive.unwrap{receive.effect.fail(Fault::DeadlineExceeded);}else{result(receive.effect,Some(Value::Ok(Box::new(Value::None))),receive.permit,ready);}
    }else{keep.push(receive);}
   }self.receives=keep;
@@ -281,10 +299,10 @@ impl State{
   for selected in self.selects.drain(..){
    if !selected.effect.is_pending(){continue;}
    let claim=self.inboxes.get(&selected.caller).and_then(|inbox|inbox.queue.try_claim_select(&selected.keys).ok().flatten());
-   let index=claim.as_ref().filter(|claim|claim.value().arrived<=selected.at).and_then(|claim|selected.keys.iter().position(|key|*key==claim.key()));
+   let index=claim.as_ref().filter(|claim|selected.at.is_none_or(|at|claim.value().arrived<=at)).and_then(|claim|selected.keys.iter().position(|key|*key==claim.key()));
    drop(claim); // Readiness does not consume or reorder the typed reply.
    if let Some(index)=index{result(selected.effect,Some(ok(Value::U64(index as u64))),selected.permit,ready);}
-   else if Instant::now()>=selected.at||selected.shutdown&&owner.shutdown_requested(){result(selected.effect,Some(Value::Ok(Box::new(Value::None))),selected.permit,ready);}
+   else if selected.at.is_some_and(|at|Instant::now()>=at)||selected.shutdown&&owner.shutdown_requested(){result(selected.effect,Some(Value::Ok(Box::new(Value::None))),selected.permit,ready);}
    else{keep.push(selected);}
   }self.selects=keep;
 
@@ -309,7 +327,7 @@ mod tests{
   let mut guard=state.reserve(7,u64_reserved).unwrap();
   assert_eq!(state.bytes.load(Ordering::Acquire),u64_reserved);
   assert_eq!(state.inboxes[&7].bytes.load(Ordering::Acquire),u64_reserved);
-  guard.settle(ok_bytes);
+  guard.settle(ok_bytes).unwrap();
   assert_eq!(state.bytes.load(Ordering::Acquire),ok_bytes);
   assert_eq!(state.inboxes[&7].bytes.load(Ordering::Acquire),ok_bytes);
   drop(guard);
@@ -320,7 +338,7 @@ mod tests{
  fn caller_budget_rollback_leaves_global_budget_clean(){
   let mut state=State::new(16,None);
   let mut guards=Vec::new();
-  for _ in 0..8{guards.push(state.reserve(1,MESSAGE_BYTES).unwrap());}
+  for _ in 0..8{guards.push(state.reserve(1,CALLER_MAILBOX_BYTES/8).unwrap());}
   assert!(state.reserve(1,1).is_err());
   assert_eq!(state.bytes.load(Ordering::Acquire),CALLER_MAILBOX_BYTES);
   // Another caller can still reserve from global budget.
@@ -328,5 +346,17 @@ mod tests{
   assert_eq!(state.bytes.load(Ordering::Acquire),CALLER_MAILBOX_BYTES+1024);
   drop(other);drop(guards);
   assert_eq!(state.bytes.load(Ordering::Acquire),0);
+ }
+ #[test]
+ fn large_reply_beyond_initial_reservation_settles_accurately(){
+  let mut state=State::new(16,None);
+  let mut guard=state.reserve(9,MESSAGE_BYTES).unwrap();
+  let two_mib=2*1024*1024;
+  guard.settle(two_mib).unwrap();
+  assert_eq!(state.bytes.load(Ordering::Acquire),two_mib);
+  assert_eq!(state.inboxes[&9].bytes.load(Ordering::Acquire),two_mib);
+  drop(guard);
+  assert_eq!(state.bytes.load(Ordering::Acquire),0);
+  assert_eq!(state.inboxes[&9].bytes.load(Ordering::Acquire),0);
  }
 }

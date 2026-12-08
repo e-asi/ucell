@@ -49,7 +49,7 @@ fn descriptors(bytes:&[u8])->Result<Vec<Descriptor>,Vec<Diagnostic>>{
   if !(1..=64).contains(&limit)||handlers.is_empty()||handlers.len()>128||handlers.iter().any(|name|!identifier(name))
    ||!matches!(fields[5],"no-io"|"io")||!(fields[6]=="-"||identifier(fields[6])){return Err(error("E_SPAWN_DESCRIPTOR","invalid entry permissions/handlers/capacity"));}
   entries.push(Descriptor{key:fields[0].into(),source:fields[1].into(),actor:fields[2].into(),limit,handlers,io:fields[5]=="io",initializer:(fields[6]!="-").then(||fields[6].into())});
-  if entries.len()>16{return Err(error("E_SPAWN_LIMIT","too many signed spawn entries"));}
+  if entries.len()>4096{return Err(error("E_SPAWN_LIMIT","too many signed spawn entries"));}
  }if entries.is_empty(){return Err(error("E_SPAWN_DESCRIPTOR","empty spawn descriptor"));}Ok(entries)
 }
 pub(crate) fn deployment_sources(bytes: &[u8]) -> Result<Vec<String>, Vec<Diagnostic>> {
@@ -104,7 +104,7 @@ impl Catalog{
     if !options.allow.contains(&descriptor.key){continue;}
     if self.entries.contains_key(&descriptor.key){return Err(error("E_SPAWN_DESCRIPTOR","duplicate allowed entry across packages"));}
     let source=bundle.entries.get(&descriptor.source).filter(|entry|entry.kind==2).ok_or_else(||error("E_SPAWN_SOURCE","signed source entry is missing"))?;
-    if source.bytes.len()>crate::MAX_SOURCE_BYTES{return Err(error("E_SPAWN_LIMIT","signed source exceeds 64 KiB"));}
+    if source.bytes.len()>crate::MAX_SOURCE_BYTES{return Err(error("E_SPAWN_LIMIT","signed source exceeds source size limit"));}
     let source=std::str::from_utf8(&source.bytes).map_err(|_|error("E_SPAWN_SOURCE","signed source is not UTF-8"))?;
     let mut entry_config=config.clone();
     if previous.is_none(){entry_config.attached_node=true;entry_config.runtime.node=None;}

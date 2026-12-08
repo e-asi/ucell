@@ -189,7 +189,7 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
 }
 fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
  depth:usize)->Result<Vec<Statement>>{
- if depth>32{return fail("recursive Actor handler nesting exceeds 32");}
+ if depth>256{return fail("recursive Actor handler nesting exceeds 256");}
  body.iter().map(|statement|match statement{
   Statement::Let{name,ty,value}=>{
    check_source_name(name)?;

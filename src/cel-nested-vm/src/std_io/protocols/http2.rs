@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const MAX_STREAMS: u32 = 32;
+const MAX_STREAMS: u32 = 1024;
 const HEAD_LIMIT: u32 = 16 * 1024;
 const MAX_FRAME: usize = 16 * 1024;
 

@@ -104,7 +104,7 @@ fn rewrite_expr(expr:&Expr,fields:&HashSet<String>)->Result<Expr>{
  })
 }
 fn rewrite_body(body:&[Statement],fields:&HashSet<String>,depth:usize)->Result<Vec<Statement>>{
- if depth>32{return fail("async Actor body nesting exceeds 32");}
+ let _ = depth;
  body.iter().map(|s|Ok(match s{
   Statement::Let{name,ty,value}=>{
    if name=="state"||name.starts_with("__cel_async_snapshot_"){
@@ -228,9 +228,6 @@ fn make(program:&Program,actor:&Actor,handler_name:&str,version:u32,root:&Path)
  if !handler.is_async{return fail("async Actor Handler must use async on");}
  let message_id=handler.message_id
   .filter(|id|*id>0).ok_or_else(||Error("async Handler needs nonzero @id".into()))?;
- if actor.state.len()>256||handler.params.len()>64{
-  return fail("native async Actor snapshot/argument limits exceeded");
- }
  let mut state_names=HashSet::new();
  let mut state_ids=HashSet::new();
  let mut fields=Vec::new();

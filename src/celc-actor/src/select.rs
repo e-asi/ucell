@@ -50,7 +50,7 @@ impl Expansion{
   if !is_task_selection(args){
    return Ok(call("wait_any",args.iter().map(|arg|self.expression(arg)).collect::<Result<_>>()?));
   }
-  if !(2..=8).contains(&args.len())||self.sites>=32{return bad("select needs 2..8 branches and at most 32 source sites");}
+  if args.len()<2{return bad("select needs at least 2 branches");}
   let id=self.sites;self.sites+=1;
   let arguments=args.iter().map(|arg|self.expression(arg)).collect::<Result<Vec<_>>>()?;
   let branches=arguments.iter().map(|arg|self.branch(arg)).collect::<Result<Vec<_>>>()?;
@@ -68,7 +68,7 @@ impl Expansion{
    statements.push_str(&format!("task{index}:ActorRef<{actor}>=await spawn_scoped({actor});reply{index}:Ref=await request(task{index},{actor}::{name}({}));\n",names.join(",")));
   }
   let keys=(0..args.len()).map(|n|format!("reply{n}")).collect::<Vec<_>>().join(",");
-  statements.push_str(&format!("keys:Vec<Ref>=vec_from([{keys}]);selected:u64=0;case await wait_any(keys,86400000) of Ok(value) -> begin case value of Some(index) -> begin selected=index; end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end\n"));
+  statements.push_str(&format!("keys:Vec<Ref>=vec_from([{keys}]);selected:u64=0;case await wait_any(keys,18446744073709551615) of Ok(value) -> begin case value of Some(index) -> begin selected=index; end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end\n"));
   let stop=(0..args.len()).map(|n|format!("await cancel_request(reply{n});await stop(task{n},{actor});")).collect::<String>();
   // Parse a typed function scaffold, then replace its placeholder result type
   // with the exact recursive type. No user expression is string-interpolated.

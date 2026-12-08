@@ -107,7 +107,6 @@ impl<'a> Aliases<'a> {
             if active.contains(&name) {
                 return Err(format!("cyclic type alias: {} -> {name}", active.join(" -> ")));
             }
-            if active.len() >= 32 { return Err("type alias chain exceeds 32 declarations".into()); }
             let bindings = alias.type_params.iter().map(String::as_str).zip(&arguments).collect();
             active.push(name);
             let expanded = self.resolve(&alias.target, &bindings, active, depth, remaining);

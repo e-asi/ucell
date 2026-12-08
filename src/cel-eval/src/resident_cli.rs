@@ -32,7 +32,7 @@ pub(super) fn read_line(input:&mut impl BufRead)->std::result::Result<Option<Str
   let chunk=input.fill_buf().map_err(|error|error.to_string())?;
   if chunk.is_empty(){if bytes.is_empty(){return Ok(None);}break;}
   let count=chunk.iter().position(|byte|*byte==b'\n').map_or(chunk.len(),|index|index+1);
-  if bytes.len().checked_add(count).is_none_or(|bytes|bytes>MAX_SOURCE_BYTES){return Err("resident input line exceeds 64 KiB".into());}
+  if bytes.len().checked_add(count).is_none_or(|bytes|bytes>MAX_SOURCE_BYTES){return Err("resident input line exceeds source size limit".into());}
   let complete=chunk[count-1]==b'\n';bytes.extend_from_slice(&chunk[..count]);input.consume(count);if complete{break;}
  }
  String::from_utf8(bytes).map(Some).map_err(|_|"resident input must be UTF-8".into())

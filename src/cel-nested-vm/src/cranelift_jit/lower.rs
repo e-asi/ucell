@@ -1143,25 +1143,25 @@ fn emit_inline_const_table(
             let byte_off = builder.ins().ishl_imm(slot, 4);
             let entry_addr = builder.ins().iadd(base, byte_off);
             let k0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 0);
-            let is_hit = builder.ins().icmp(IntCC::Equal, k0, key);
+            let empty_v = builder.ins().iconst(types::I64, empty_key as i64);
+            let is_empty = builder.ins().icmp(IntCC::Equal, k0, empty_v);
 
+            let check_hit_blk = builder.create_block();
             let hit_blk = builder.create_block();
-            let check_empty_blk = builder.create_block();
             let miss_blk = builder.create_block();
             let slow_blk = builder.create_block();
             builder.set_cold_block(slow_blk);
             let merge_blk = builder.create_block();
             builder.append_block_param(merge_blk, types::I64);
-            builder.ins().brif(is_hit, hit_blk, &[], check_empty_blk, &[]);
+            builder.ins().brif(is_empty, miss_blk, &[], check_hit_blk, &[]);
+
+            builder.switch_to_block(check_hit_blk);
+            let is_hit = builder.ins().icmp(IntCC::Equal, k0, key);
+            builder.ins().brif(is_hit, hit_blk, &[], slow_blk, &[]);
 
             builder.switch_to_block(hit_blk);
             let v0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 8);
             builder.ins().jump(merge_blk, &[v0]);
-
-            builder.switch_to_block(check_empty_blk);
-            let empty_v = builder.ins().iconst(types::I64, empty_key as i64);
-            let is_empty = builder.ins().icmp(IntCC::Equal, k0, empty_v);
-            builder.ins().brif(is_empty, miss_blk, &[], slow_blk, &[]);
 
             builder.switch_to_block(miss_blk);
             let def_v = builder.ins().iconst(types::I64, default_val as i64);
@@ -3770,24 +3770,24 @@ pub(super) fn compile_function(
                                     let byte_off = builder.ins().ishl_imm(slot, 4);
                                     let entry_addr = builder.ins().iadd(base, byte_off);
                                     let k0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 0);
-                                    let is_hit = builder.ins().icmp(IntCC::Equal, k0, key);
+                                    let empty_v = builder.ins().iconst(types::I64, empty_key as i64);
+                                    let is_empty = builder.ins().icmp(IntCC::Equal, k0, empty_v);
 
+                                    let check_hit_blk = builder.create_block();
                                     let hit_blk = builder.create_block();
-                                    let check_empty_blk = builder.create_block();
                                     let miss_blk = builder.create_block();
                                     let slow_blk = builder.create_block();
                                     let merge_blk = builder.create_block();
                                     builder.append_block_param(merge_blk, types::I64);
-                                    builder.ins().brif(is_hit, hit_blk, &[], check_empty_blk, &[]);
+                                    builder.ins().brif(is_empty, miss_blk, &[], check_hit_blk, &[]);
+
+                                    builder.switch_to_block(check_hit_blk);
+                                    let is_hit = builder.ins().icmp(IntCC::Equal, k0, key);
+                                    builder.ins().brif(is_hit, hit_blk, &[], slow_blk, &[]);
 
                                     builder.switch_to_block(hit_blk);
                                     let v0 = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 8);
                                     builder.ins().jump(merge_blk, &[v0]);
-
-                                    builder.switch_to_block(check_empty_blk);
-                                    let empty_v = builder.ins().iconst(types::I64, empty_key as i64);
-                                    let is_empty = builder.ins().icmp(IntCC::Equal, k0, empty_v);
-                                    builder.ins().brif(is_empty, miss_blk, &[], slow_blk, &[]);
 
                                     builder.switch_to_block(miss_blk);
                                     let def_v = builder.ins().iconst(types::I64, default_val as i64);

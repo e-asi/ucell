@@ -740,7 +740,7 @@ fn actor_statements(
  statements:&[Statement],state:&std::collections::HashSet<String>,
  depth:usize
 )->Result<Vec<Statement>>{
- if depth>32{return fail("native Actor handler nesting exceeds 32");}
+ let _ = depth;
  statements.iter().map(|stmt|Ok(match stmt{
   Statement::Let{name,ty,value}=>{
    if name=="state"||name.starts_with("__cel_state_"){
@@ -781,7 +781,6 @@ pub fn lower_actor_handler(actor:&celc_parser::Actor,handler:&Function)
  ->Result<MirFunction>{
  if handler.is_async{return fail("async Actor requires continuation MIR");}
  if !actor.params.is_empty(){return fail("Actor constructor parameters need spawn ABI");}
- if actor.state.len()>256{return fail("native Actor LLVM core state limit is 256 fields");}
  let mut state=std::collections::HashSet::new();
  let mut params=Vec::new();
  for field in &actor.state{

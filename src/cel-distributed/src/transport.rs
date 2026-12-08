@@ -74,8 +74,8 @@ pub struct TransportLimits{
 }
 impl Default for TransportLimits{
  fn default()->Self{Self{
-  max_frame_bytes:1024*1024,max_session_frames:65_536,
-  max_session_bytes:64*1024*1024,
+  max_frame_bytes:16*1024*1024,max_session_frames:65_536,
+  max_session_bytes:256*1024*1024,
  }}
 }
 impl TransportLimits{

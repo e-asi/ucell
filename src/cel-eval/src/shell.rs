@@ -629,7 +629,7 @@ impl Session {
         }
         let source_bytes = self.definitions.values().map(|definition| definition.source.len()).sum::<usize>();
         if source_bytes.saturating_add(source.len()).saturating_add(self.macros.source_bytes()) > MAX_SOURCE_BYTES {
-            return error("E_SOURCE_LIMIT", "active declarations and submission exceed 64 KiB");
+            return error("E_SOURCE_LIMIT", "active declarations and submission exceed source size limit");
         }
         let mut combined = self.definitions.values().map(|definition| definition.source.as_str()).collect::<Vec<_>>().join("\n");
         combined.push('\n'); combined.push_str(source);
@@ -856,12 +856,12 @@ impl Session {
         let mut program = empty_program();
         let mut combined = String::new();
         let macro_bytes = macros.source_bytes();
-        if macro_bytes > MAX_SOURCE_BYTES { return error("E_SOURCE_LIMIT", "active macro source exceeds 64 KiB"); }
+        if macro_bytes > MAX_SOURCE_BYTES { return error("E_SOURCE_LIMIT", "active macro source exceeds source size limit"); }
         for key in keys {
             let definition = additions.get(key).unwrap_or_else(|| &self.definitions[key]);
             combined.push_str(&definition.source); combined.push('\n');
             if combined.len().saturating_add(macro_bytes) > MAX_SOURCE_BYTES {
-                return error("E_SOURCE_LIMIT", "active declaration source exceeds 64 KiB");
+                return error("E_SOURCE_LIMIT", "active declaration source exceeds source size limit");
             }
             definition.append_to(&mut program);
         }

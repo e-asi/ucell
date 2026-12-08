@@ -170,7 +170,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?;
      let service=result.runtime.service.as_mut().ok_or("put --service before service options")?;
      if value=="--control-handler"{service.control_handlers.push(argument.clone());}
-     else{let ms=argument.parse::<u64>().map_err(|_|"invalid service request timeout")?;if ms==0||ms>86_400_000{return Err("service request timeout must be 1..86400000 ms".into());}service.request_timeout=Duration::from_millis(ms);}
+     else{let ms=argument.parse::<u64>().map_err(|_|"invalid service request timeout")?;if ms==0{return Err("service request timeout must be positive".into());}service.request_timeout=Duration::from_millis(ms);}
     },
     "--native-segments"=>{
      if result.runtime.native.is_some(){return Err("duplicate --native-segments".into());}index+=1;
@@ -215,10 +215,10 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
     "--spawn-bundle"|"--spawn-trust"|"--spawn-allow"=>{
      spawn_requested=true;index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?;
      match value.as_str(){
-      "--spawn-bundle"=>{result.spawn.bundles.push(argument.into());if result.spawn.bundles.len()>16{return Err("too many spawn bundles".into());}},
+      "--spawn-bundle"=>{result.spawn.bundles.push(argument.into());if result.spawn.bundles.len()>4096{return Err("too many spawn bundles".into());}},
       "--spawn-allow"=>{if !result.spawn.allow.insert(argument.clone()){return Err("duplicate allowed spawn entry".into());}},
       _=>{let(key,path)=argument.split_once('=').ok_or("--spawn-trust requires KEY_ID=PUBLIC_KEY_FILE")?;
-       result.spawn.trusted.push((key.into(),path.into()));if result.spawn.trusted.len()>16{return Err("too many spawn trust keys".into());}},
+       result.spawn.trusted.push((key.into(),path.into()));if result.spawn.trusted.len()>4096{return Err("too many spawn trust keys".into());}},
      }
     },
     "--spawn-min-counter"|"--spawn-capacity"=>{
@@ -237,7 +237,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       "--node-advertise"=>if node_advertise.replace(argument).is_some(){return Err("duplicate --node-advertise".into());},
       "--cookie-env"=>if cookie_env.replace(argument).is_some(){return Err("duplicate --cookie-env".into());},
       "--export"=>if result.export.replace(argument).is_some(){return Err("duplicate --export".into());},
-      "--export-handler"=>{result.export_handlers.push(argument);if result.export_handlers.len()>128{return Err("too many exported Handlers".into());}},
+      "--export-handler"=>{result.export_handlers.push(argument);if result.export_handlers.len()>65536{return Err("too many exported Handlers".into());}},
       _=>unreachable!(),
      }
     },
@@ -246,10 +246,10 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      match value.as_str(){
       "--actor"=>{if actor.replace(argument).is_some(){return Err("duplicate --actor".into());}},
       "--handler"=>{if handler.replace(argument).is_some(){return Err("duplicate --handler".into());}},
-      "--arg"=>{call_args.push(argument);if call_args.len()>64{return Err("too many --arg values".into());}},
+      "--arg"=>{call_args.push(argument);if call_args.len()>65536{return Err("too many --arg values".into());}},
       "--io-root"=>io_root=Some(std::path::PathBuf::from(argument)),
       "--module-root"=>{if result.module_root.replace(std::path::PathBuf::from(argument)).is_some(){return Err("duplicate --module-root".into());}},
-      "--request"=>{result.request_checks.push(argument);if result.request_checks.len()>64{return Err("too many request checks".into());}},
+      "--request"=>{result.request_checks.push(argument);if result.request_checks.len()>65536{return Err("too many request checks".into());}},
       _=>unreachable!(),
      }
     },
@@ -380,7 +380,7 @@ fn read_source_bytes(input:impl Read)->std::result::Result<Vec<u8>,String>{
  Ok(bytes)
 }
 fn source_text(bytes:Vec<u8>)->std::result::Result<String,String>{
- if bytes.len()>MAX_SOURCE_BYTES{return Err("dynamic source exceeds 64 KiB".into());}
+ if bytes.len()>MAX_SOURCE_BYTES{return Err("dynamic source exceeds source size limit".into());}
  String::from_utf8(bytes).map_err(|_|"source must be UTF-8".into())
 }
 fn read_source(input:impl Read)->std::result::Result<String,String>{

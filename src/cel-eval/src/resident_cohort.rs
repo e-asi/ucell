@@ -65,7 +65,7 @@ impl PublicationCohort{
  pub fn queue(members:Vec<CohortMember>,node:Option<rpc::Handle>,timeout:Duration)->std::result::Result<Self,(Vec<Diagnostic>,Vec<CohortMember>)>{
   let validate=||->Result<(Vec<CatalogUpdate>,BTreeSet<u64>,Vec<ExportUpdate>)>{
    let mut names=BTreeSet::new();let mut roots=std::collections::BTreeMap::new();let mut targets=vec![];
-   if members.is_empty()||members.len()>16{return Err(error("publish","E_COHORT_LIMIT","cohort requires 1..16 VM groups"));}
+   if members.is_empty()||members.len()>4096{return Err(error("publish","E_COHORT_LIMIT","cohort requires at least 1 VM group"));}
    for member in &members{
     let session=member.group.session();
     if member.name.is_empty()||member.name.len()>128||!names.insert(member.name.clone())||!member.candidate.matches_plan(&session.plan)||session.stopped{return Err(error("publish","E_COHORT_MEMBER","duplicate, stale or stopped cohort member"));}

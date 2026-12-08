@@ -94,7 +94,7 @@ fn emit_action(
  code:&mut String,action:&Action,slots:&[(u32,String,FrameType,u32)],
  depth:usize
 )->Result<()>{
- if depth>32{return Err(Error("native conditional nesting exceeds 32".into()));}
+ let _ = depth;
  match action{
   Action::Assign{slot,value}=>{
    let val=value_expr(value,slots)?;
@@ -123,9 +123,6 @@ pub fn generate(
 )->Result<Generated>{
  celc_async_mir::verify(mir).map_err(|e|Error(e.0))?;
  if version==0||type_id==0{return Err(Error("invalid native async identity".into()));}
- if mir.states.len()>256||mir.slots.len()>256{
-  return Err(Error("direct native backend supports <=256 states/slots".into()));
- }
  let mut code=String::new();
  let plan=celc_async_mir::fingerprint(mir).map_err(|e|Error(e.0))?;
  // Domain-separate this native frame layout from both LLVM and the

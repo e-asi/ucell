@@ -919,7 +919,7 @@ impl Registry {
         limit: u64,
     ) -> Result<Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
         if start.len() > 4096 || end.len() > 4096 || limit > 256 {
-            return Err("invalid ordered_set_table arguments or batch size (maximum 256 keys)".into());
+            return Err("invalid ordered_set_table arguments or batch size".into());
         }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
@@ -1237,7 +1237,7 @@ impl Registry {
                         return Ok(Action::Wait);
                     }
                 }
-                _ => return Err("invalid mutex operation or timeout (maximum 24 hours)".into()),
+                _ => return Err("invalid mutex operation or timeout".into()),
             },
         };
         Ok(Action::Reply(value))

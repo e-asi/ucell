@@ -396,11 +396,14 @@ impl State {
 
     pub(super) fn sequence_coverage<'a>(&self, choice: &'a Expr, locals: &HashMap<String, String>) -> (&'a Expr, bool) {
         if let Expr::Call { callee, arguments } = choice {
-            if let [selector, subject, Expr::UnsignedInteger(covered)] = arguments.as_slice() {
+            if let [selector, subject, Expr::UnsignedInteger(tail_min), exact @ ..] = arguments.as_slice() {
                 if matches!(callee.as_ref(), Expr::Variable(name) if name == SEQUENCE_COVERAGE) {
                     let length = self.sequence_shape(subject, locals).ok().filter(|ty| ty.name == "Array")
-                        .and_then(|ty| ty.arguments.get(1)?.name.parse::<u32>().ok());
-                    let complete = length.and_then(|length| covered.checked_shr(length)).is_some_and(|mask| mask & 1 != 0);
+                        .and_then(|ty| ty.arguments.get(1)?.name.parse::<u64>().ok());
+                    let complete = length.is_some_and(|length| {
+                        (*tail_min != u64::MAX && length >= *tail_min)
+                            || exact.iter().any(|item| matches!(item, Expr::UnsignedInteger(n) if *n == length))
+                    });
                     return (selector, complete);
                 }
             }

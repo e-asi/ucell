@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value as Json};
 use std::result::Result;
 
 type Failure = String;
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 const MAX_TARGET: usize = 8 * 1024;

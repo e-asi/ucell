@@ -166,7 +166,7 @@ impl RegisterBudget{
   let previous=self.costs.get_mut(r.0).ok_or_else(||Fault::InvalidPlan("missing register budget".into()))?;
   let live=self.live.checked_sub(*previous).and_then(|n|n.checked_add(cost))
    .filter(|n|n.checked_add(caller_bytes).is_some_and(|total|total<=MAX_MANAGED_FRAME_BYTES))
-   .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+   .ok_or_else(||Fault::InvalidValue("managed frame exceeds logical value budget".into()))?;
   self.live=live;*previous=cost;Ok(())
  }
 }

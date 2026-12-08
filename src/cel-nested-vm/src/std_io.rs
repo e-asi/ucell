@@ -80,7 +80,7 @@ pub enum ObserverResource {
 struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
 fn socket_shards_for_workers(workers:usize)->usize{
- workers.max(1).saturating_mul(2).next_power_of_two().clamp(16,256)
+ if workers<=1{1}else{workers.saturating_mul(2).next_power_of_two().clamp(2,256)}
 }
 #[derive(Default)]
 struct FastU64Hasher(u64);

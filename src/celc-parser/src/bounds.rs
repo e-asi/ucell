@@ -105,12 +105,7 @@ impl Parser<'_> {
         if !self.eat("where") {
             return Ok(predicates);
         }
-        let mut count = 0;
         loop {
-            count += 1;
-            if count > 32 {
-                return self.fail("where clause exceeds 32 predicates");
-            }
             let ty = self.ty()?;
             self.expect(":")?;
             let required = self.constraint_list()?;

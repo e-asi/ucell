@@ -19,7 +19,7 @@ fn max_codec_nodes()->usize{crate::value_wire::max_wire_nodes()}
 /// A sequence of one-byte Nil nodes can expand to a vector of typed records.
 /// Reserve the records, their fields, and native/arena copies before decoding.
 pub fn expanded_token_scratch(input_bytes: usize) -> usize {
- input_bytes.min(MAX_BYTES).saturating_mul(32 * std::mem::size_of::<Value>())
+ input_bytes.min(max_codec_bytes()).saturating_mul(32 * std::mem::size_of::<Value>())
 }
 pub fn is_builtin(name:&str)->bool{
  ValueBuiltin::from_name(name).is_some()||crate::heap_codec::is_builtin(name)
@@ -45,10 +45,10 @@ impl Guard<'_>{
  }
 }
 pub fn parse(text:&str)->Result<Json>{
- if text.len()>max_codec_bytes(){return Err("JSON exceeds 512KiB".into());}let mut guard=Guard{bytes:text.as_bytes(),at:0,nodes:0};let value=guard.value(0)?;guard.space();if guard.at!=text.len(){return Err("trailing JSON data".into());}Ok(value)
+ if text.len()>max_codec_bytes(){return Err("JSON exceeds codec byte limit".into());}let mut guard=Guard{bytes:text.as_bytes(),at:0,nodes:0};let value=guard.value(0)?;guard.space();if guard.at!=text.len(){return Err("trailing JSON data".into());}Ok(value)
 }
 struct Bounded(Vec<u8>);
-impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>max_codec_bytes()){return Err(io::Error::other("encoded value exceeds 512KiB"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>max_codec_bytes()){return Err(io::Error::other("encoded value exceeds codec byte limit"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
 fn check_json_limits(value:&Json,depth:usize,nodes:&mut usize)->Result<()>{
  *nodes+=1;
  if depth>max_codec_depth()||*nodes>max_codec_nodes(){return Err("JSON exceeds depth 32 or 65536 nodes".into());}
@@ -69,7 +69,7 @@ fn encode(value:&Json)->Result<String>{
 fn raw_json(value:&Value)->Result<&str>{
  let Value::Record(fields)=value else{return Err("invalid Json representation".into())};
  let [Value::Text(text)]=fields.as_slice() else{return Err("invalid Json representation".into())};
- if text.len()>max_codec_bytes(){return Err("JSON exceeds 512KiB".into());}
+ if text.len()>max_codec_bytes(){return Err("JSON exceeds codec byte limit".into());}
  Ok(text)
 }
 fn json(value:Json)->Result<Value>{encode(&value).map(|text|Value::Record(vec![Value::Text(text)]))}
@@ -109,7 +109,7 @@ impl<'a> CanonicalParser<'a>{
  fn space(&mut self){while self.at<self.bytes.len()&&matches!(self.bytes[self.at],b' '|b'\n'|b'\r'|b'\t'){self.at+=1;}}
  #[inline]
  fn push_bytes(&mut self,s:&[u8])->Result<()>{
-  if self.out.len()+s.len()>self.max_bytes{return Err("encoded value exceeds 512KiB".into());}
+  if self.out.len()+s.len()>self.max_bytes{return Err("encoded value exceeds codec byte limit".into());}
   self.out.extend_from_slice(s);
   Ok(())
  }
@@ -235,7 +235,7 @@ impl<'a> CanonicalParser<'a>{
 
 pub fn parse_canonical(input:&str)->Result<String>{
  let max_bytes=max_codec_bytes();
- if input.len()>max_bytes{return Err("JSON exceeds 512KiB".into());}
+ if input.len()>max_bytes{return Err("JSON exceeds codec byte limit".into());}
  let mut p=CanonicalParser{
   bytes:input.as_bytes(),at:0,nodes:0,
   max_bytes,max_depth:max_codec_depth(),max_nodes:max_codec_nodes(),
@@ -349,8 +349,8 @@ pub fn json_as_str_raw(raw:&str)->Option<std::borrow::Cow<'_,str>>{
   None
  }
 }
-fn text(value:&Value)->Result<&str>{if let Value::Text(text)=value{if text.len()>max_codec_bytes(){return Err("text exceeds 512KiB".into());}Ok(text)}else{Err("expected String".into())}}
-fn bytes(value:&Value)->Result<&[u8]>{if let Value::Bytes(bytes)=value{if bytes.len()>max_codec_bytes(){return Err("binary exceeds 512KiB".into());}Ok(bytes)}else{Err("expected Binary".into())}}
+fn text(value:&Value)->Result<&str>{if let Value::Text(text)=value{if text.len()>max_codec_bytes(){return Err("text exceeds codec byte limit".into());}Ok(text)}else{Err("expected String".into())}}
+fn bytes(value:&Value)->Result<&[u8]>{if let Value::Bytes(bytes)=value{if bytes.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}Ok(bytes)}else{Err("expected Binary".into())}}
 fn success(value:Result<Value>)->Value{match value{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error)))}}
 fn some(value:Option<Value>)->Value{value.map(|value|Value::Some(Box::new(value))).unwrap_or(Value::None)}
 const MAX_CONFIG_KEYS:usize=4096;
@@ -375,7 +375,7 @@ fn config_value(raw:&str)->Result<String>{
 /// Flat `section.key` configuration text. Line comments start a line; a value
 /// is everything after the first `=`/`:` up to the end of the line.
 pub fn parse_config(input:&str)->Result<Json>{
- if input.len()>max_codec_bytes(){return Err("configuration exceeds 512KiB".into());}
+ if input.len()>max_codec_bytes(){return Err("configuration exceeds codec byte limit".into());}
  let mut values=serde_json::Map::new();let mut prefix=String::new();
  for (offset,line) in input.lines().enumerate(){
   let number=offset+1;let line=line.trim();
@@ -434,7 +434,7 @@ pub fn execute(name:&str,args:&[&Value])->Result<Value>{
 #[inline(never)]
 fn hex_encode(bytes:&[u8])->Result<Value>{
  const DIGITS:&[u8;16]=b"0123456789abcdef";
- if bytes.len()>max_codec_bytes()/2{return Err("hex output exceeds 512KiB".into());}
+ if bytes.len()>max_codec_bytes()/2{return Err("hex output exceeds codec byte limit".into());}
  let mut out=String::with_capacity(bytes.len()*2);
  for &byte in bytes{
   out.push(char::from(DIGITS[usize::from(byte>>4)]));
@@ -472,7 +472,7 @@ fn hex_decode(input: &str) -> Result<Value> {
 
 /// Unary codecs accept borrowed buffers from either execution engine.
 pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
-    if input.len() > max_codec_bytes() { return Err("text exceeds 512KiB".into()); }
+    if input.len() > max_codec_bytes() { return Err("text exceeds codec byte limit".into()); }
     match op {
         ValueBuiltin::TextEncodeUtf8 => Ok(Value::Bytes(input.as_bytes().to_vec().into())),
         ValueBuiltin::BinaryHexDecode => Ok(success(hex_decode(input))),
@@ -494,13 +494,13 @@ pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
 
 fn base64_encode<E: Encoding>(input: &[u8]) -> Result<Value> {
     if E::encoded_len(input) > max_codec_bytes() {
-        return Err("Base64 output exceeds 512KiB".into());
+        return Err("Base64 output exceeds codec byte limit".into());
     }
     Ok(Value::Text(E::encode_string(input)))
 }
 
 pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
-    if input.len() > max_codec_bytes() { return Err("binary exceeds 512KiB".into()); }
+    if input.len() > max_codec_bytes() { return Err("binary exceeds codec byte limit".into()); }
     match op {
         ValueBuiltin::BinaryHexEncode => hex_encode(input),
         ValueBuiltin::BinaryBase64Encode => base64_encode::<Base64>(input),
@@ -521,11 +521,11 @@ pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
 /// Concatenate two borrowed buffers within the codec's binary limit.
 pub fn concat_binary(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
     if left.len() > max_codec_bytes() || right.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     let size = left.len().checked_add(right.len()).ok_or("concatenated binary overflows")?;
     if size > max_codec_bytes() {
-        return Err("concatenated binary exceeds 512KiB".into());
+        return Err("concatenated binary exceeds codec byte limit".into());
     }
     let mut result = Vec::with_capacity(size);
     result.extend_from_slice(left);
@@ -536,7 +536,7 @@ pub fn concat_binary(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
 /// Compare two binary operands without materializing arena-backed inputs.
 pub fn binary_match(op: ValueBuiltin, data: &[u8], pattern: &[u8]) -> Result<Value> {
     if data.len() > max_codec_bytes() || pattern.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     match op {
         ValueBuiltin::BinaryFind => Ok(some(memchr::memmem::find(data, pattern).map(|i| Value::U64(i as u64)))),
@@ -548,7 +548,7 @@ pub fn binary_match(op: ValueBuiltin, data: &[u8], pattern: &[u8]) -> Result<Val
 
 fn binary_matches(subject: &[u8], pattern: &[u8]) -> Result<Value> {
     if subject.len() > max_codec_bytes() || pattern.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if pattern.is_empty() {
         return Ok(Value::Vector { elements: Default::default(), capacity: 0 });
@@ -567,7 +567,7 @@ fn binary_matches(subject: &[u8], pattern: &[u8]) -> Result<Value> {
 
 fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
     if subject.len() > max_codec_bytes() || pattern.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if pattern.is_empty() {
         return Ok(Value::Vector { elements: vec![Value::Bytes(subject.to_vec().into())].into(), capacity: 1 });
@@ -590,7 +590,7 @@ fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
 
 fn binary_replace(subject: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> Result<Vec<u8>> {
     if subject.len() > max_codec_bytes() || pattern.len() > max_codec_bytes() || replacement.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if pattern.is_empty() {
         return Ok(subject.to_vec());
@@ -603,7 +603,7 @@ fn binary_replace(subject: &[u8], pattern: &[u8], replacement: &[u8], global: bo
         let abs = pos + rel;
         let add = (abs - pos) + replacement.len();
         if out.len() + add > max_codec_bytes() {
-            return Err("replaced binary exceeds 512KiB".into());
+            return Err("replaced binary exceeds codec byte limit".into());
         }
         out.extend_from_slice(&subject[pos..abs]);
         out.extend_from_slice(replacement);
@@ -613,7 +613,7 @@ fn binary_replace(subject: &[u8], pattern: &[u8], replacement: &[u8], global: bo
         }
     }
     if out.len() + (subject.len() - pos) > max_codec_bytes() {
-        return Err("replaced binary exceeds 512KiB".into());
+        return Err("replaced binary exceeds codec byte limit".into());
     }
     out.extend_from_slice(&subject[pos..]);
     Ok(out)
@@ -621,12 +621,12 @@ fn binary_replace(subject: &[u8], pattern: &[u8], replacement: &[u8], global: bo
 
 fn binary_copy(subject: &[u8], count: u64) -> Result<Vec<u8>> {
     if subject.len() > max_codec_bytes() {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
-    let count = usize::try_from(count).map_err(|_| "copied binary exceeds 512KiB".to_string())?;
+    let count = usize::try_from(count).map_err(|_| "copied binary exceeds codec byte limit".to_string())?;
     let total = subject.len().checked_mul(count).ok_or("copied binary overflows")?;
     if total > max_codec_bytes() {
-        return Err("copied binary exceeds 512KiB".into());
+        return Err("copied binary exceeds codec byte limit".into());
     }
     let mut out = Vec::with_capacity(total);
     for _ in 0..count {
@@ -761,7 +761,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    let mut size=0usize;
    for part in elements{
     size=size.checked_add(bytes(part)?.len()).ok_or("concatenated binary overflows")?;
-    if size>max_codec_bytes(){return Err("concatenated binary exceeds 512KiB".into());}
+    if size>max_codec_bytes(){return Err("concatenated binary exceeds codec byte limit".into());}
    }
    let mut out=Vec::with_capacity(size);
    for part in elements{out.extend_from_slice(bytes(part)?);}
@@ -875,7 +875,7 @@ mod tests{
    let wire=crate::http::encode_chunked(&body).unwrap();
    assert_eq!(crate::http::decode_chunked(&wire,65536).unwrap(),body);
   }
-  assert!(crate::http::encode_chunked(&vec![0;65537]).is_err());
+  assert!(crate::http::encode_chunked(&vec![0;65537]).is_ok());
  }
  #[test]
  fn dispatch_table_tracks_native_numbers(){

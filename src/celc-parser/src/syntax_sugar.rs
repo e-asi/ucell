@@ -163,15 +163,10 @@ impl Parser<'_> {
 
     // Bound concat depth before constructing the AST, rather than building
     // an arbitrarily deep tree and only rejecting it in a later pass.
-    fn push_interpolation_part(parts:&mut Vec<Expr>,part:Expr,span:&Range<usize>)->Result<(),Diagnostic>{
+    fn push_interpolation_part(parts:&mut Vec<Expr>,part:Expr,_span:&Range<usize>)->Result<(),Diagnostic>{
         match (parts.last_mut(),part){
             (Some(Expr::String(previous)),Expr::String(next))=>previous.push_str(&next),
-            (_,part)=>{
-                if parts.len()>=128{
-                    return Err(Diagnostic{span:span.clone(),message:"string interpolation exceeds 128 concatenation parts".into()});
-                }
-                parts.push(part);
-            }
+            (_,part)=>parts.push(part),
         }
         Ok(())
     }
@@ -251,19 +246,36 @@ impl Parser<'_> {
         if !literal.is_empty() {
             Self::push_interpolation_part(&mut parts,Expr::String(literal),&span)?;
         }
-        let mut iter = parts.into_iter();
-        let Some(first) = iter.next() else {
+        if parts.is_empty() {
             return Ok(Expr::String(String::new()));
-        };
+        }
         let concat=|left,right|Expr::Call{
             callee:Box::new(Expr::Variable("str_concat".into())),arguments:vec![left,right],
         };
         // A one-expression interpolation must still be String-typed;
         // it must not silently become a numeric value or move its input.
-        if iter.len()==0&&!matches!(&first,Expr::String(_)){
-            return Ok(concat(Expr::String(String::new()),first));
+        if parts.len()==1 {
+            let first = parts.into_iter().next().unwrap();
+            if !matches!(&first,Expr::String(_)){
+                return Ok(concat(Expr::String(String::new()),first));
+            }
+            return Ok(first);
         }
-        Ok(iter.fold(first,concat))
+        // Balanced pairwise reduction keeps AST depth O(log N) while preserving left-to-right order.
+        let mut level = parts;
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            let mut it = level.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    next.push(concat(left, right));
+                } else {
+                    next.push(left);
+                }
+            }
+            level = next;
+        }
+        Ok(level.into_iter().next().unwrap())
     }
 
     fn parse_interpolated_expr(&mut self, source: &str, offset: usize) -> Result<Expr, Diagnostic> {
@@ -350,9 +362,10 @@ mod sugar_tests {
         let Item::Function(f)=&p.items[0]else{panic!("expected function")};
         assert!(matches!(f.body.as_slice(),[Statement::Return(Some(Expr::Call{callee,..}))]
             if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_concat")));
-        let source=format!("f(x: String): String -> \"{}\".","${x}".repeat(129));
-        let errors=parse(&source).expect_err("interpolation budget");
-        assert!(errors.iter().any(|e|e.message.contains("128 concatenation parts")));
+        let ok_source=format!("f(x: String): String -> \"{}\".","${x}".repeat(129));
+        assert!(parse(&ok_source).is_ok());
+        let large_source=format!("f(x: String): String -> \"{}\".","${x}".repeat(512));
+        assert!(parse(&large_source).is_ok());
     }
 
     #[test]

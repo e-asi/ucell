@@ -176,7 +176,7 @@ impl Rewrite{
    }
    if matches!(callee.as_ref(),Expr::Variable(name) if name=="receive_call"){
     let mut rec_args=arguments.clone();
-    if rec_args.len()==2{rec_args.push(Expr::UnsignedInteger(86400000));}
+    if rec_args.len()==2{rec_args.push(Expr::UnsignedInteger(u64::MAX));}
     if rec_args.len()!=3{return fail("receive_call expects Ref, Actor::Handler and optional timeout milliseconds");}
     let Expr::Variable(selector)=&rec_args[1] else{return fail("receive_call schema must be Actor::Handler");};
     let (actor_name,handler_name)=selector.rsplit_once("::").ok_or_else(||CodegenError("receive_call schema must be Actor::Handler".into()))?;
@@ -305,7 +305,7 @@ impl Rewrite{
         (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("post schema needs stable Handler ID".into()))?),selected,
          vec![self.expr_with_env(receiver,env)?,self.expr_with_env(reference,env)?,self.expr_with_env(&arguments[0],env)?])
        }else if matches!(selected,Kind::Receive|Kind::ReceiveValue){
-        let expanded=if selected==Kind::ReceiveValue{let mut args=arguments.clone();args.push(Expr::UnsignedInteger(86400000));args}else{arguments.clone()};
+        let expanded=if selected==Kind::ReceiveValue{let mut args=arguments.clone();args.push(Expr::UnsignedInteger(u64::MAX));args}else{arguments.clone()};
         let [reference,Expr::Variable(selector),timeout]=expanded.as_slice() else{return fail("receive expects Ref, Actor::Handler reply schema and timeout milliseconds");};
         let (actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("receive schema must be Actor::Handler".into()))?;
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("receive schema names an unknown Actor".into()))?;
@@ -585,7 +585,7 @@ fn desugar_actor_constructors(program:&mut Program)->Result<()>{
  }
  if ctor_actors.is_empty(){return Ok(());}
 
- fn extract_ctor_spawn(expr:&mut Expr,ctor_actors:&BTreeMap<String,Vec<Parameter>>,prelude:&mut Vec<Statement>,seq:&mut usize,err:&mut Option<CodegenError>){
+ fn extract_ctor_spawn(expr:&mut Expr,ctor_actors:&BTreeMap<String,Vec<Parameter>>,seq:&mut usize,err:&mut Option<CodegenError>){
   if err.is_some(){return;}
   let inner=match expr{
    Expr::Unary{operator,operand} if operator=="await"=>operand.as_mut(),
@@ -610,67 +610,69 @@ fn desugar_actor_constructors(program:&mut Program)->Result<()>{
         *err=Some(CodegenError(format!("Actor {actor_name} expects {} constructor argument(s), got {}",expected.len(),ctor_args.len())));
         return;
        }
-       for a in ctor_args.iter_mut(){extract_ctor_spawn(a,ctor_actors,prelude,seq,err);}
+       for a in ctor_args.iter_mut(){extract_ctor_spawn(a,ctor_actors,seq,err);}
        let id=*seq;*seq+=1;
        let ref_name=format!("__cel_ctor_ref_{id}");
        let ref_ty=Type{name:"ActorRef".into(),arguments:vec![plain(actor_name)]};
        let op_owned=op.clone();
        let actor_owned=actor_name.clone();
        let args_owned=std::mem::take(ctor_args);
-       prelude.push(Statement::Let{
-        name:ref_name.clone(),
-        ty:Some(ref_ty),
-        value:Expr::Call{callee:Box::new(Expr::Variable(op_owned)),arguments:vec![Expr::Variable(actor_owned.clone())]},
-       });
-       prelude.push(Statement::Expr(Expr::Call{
-        callee:Box::new(Expr::Variable("send".into())),
-        arguments:vec![
-         Expr::Variable(ref_name.clone()),
-         Expr::Call{
-          callee:Box::new(Expr::Variable(format!("{actor_owned}::__cel_ctor_init"))),
-          arguments:args_owned,
-         },
-        ],
-       }));
-       *expr=Expr::Variable(ref_name);
+       let block=vec![
+        Statement::Let{
+         name:ref_name.clone(),
+         ty:Some(ref_ty),
+         value:Expr::Call{callee:Box::new(Expr::Variable(op_owned)),arguments:vec![Expr::Variable(actor_owned.clone())]},
+        },
+        Statement::Expr(Expr::Call{
+         callee:Box::new(Expr::Variable("send".into())),
+         arguments:vec![
+          Expr::Variable(ref_name.clone()),
+          Expr::Call{
+           callee:Box::new(Expr::Variable(format!("{actor_owned}::__cel_ctor_init"))),
+           arguments:args_owned,
+          },
+         ],
+        }),
+        Statement::Expr(Expr::Variable(ref_name)),
+       ];
+       *expr=Expr::Case{
+        scrutinee:Box::new(Expr::UnsignedInteger(0)),
+        arms:vec![MatchArm{pattern:celc_parser::Pattern::Wildcard,body:block}],
+       };
        return;
       }
      }
     }
    }
   }
-  celc_parser::ast_walk::children(expr,&mut |child|extract_ctor_spawn(child,ctor_actors,prelude,seq,err));
+  celc_parser::ast_walk::children(expr,&mut |child|extract_ctor_spawn(child,ctor_actors,seq,err));
  }
 
  fn rewrite_block(body:&mut Vec<Statement>,ctor_actors:&BTreeMap<String,Vec<Parameter>>,seq:&mut usize,err:&mut Option<CodegenError>){
-  let old=std::mem::take(body);
-  for mut stmt in old{
-   let mut prelude=Vec::new();
-   match &mut stmt{
-    Statement::Let{value,..}|Statement::Expr(value)=>extract_ctor_spawn(value,ctor_actors,&mut prelude,seq,err),
-    Statement::Return(Some(value))=>extract_ctor_spawn(value,ctor_actors,&mut prelude,seq,err),
+  for stmt in body.iter_mut(){
+   match stmt{
+    Statement::Let{value,..}|Statement::Expr(value)=>extract_ctor_spawn(value,ctor_actors,seq,err),
+    Statement::Return(Some(value))=>extract_ctor_spawn(value,ctor_actors,seq,err),
     Statement::Block(inner)=>rewrite_block(inner,ctor_actors,seq,err),
     Statement::If{condition,then_body,else_body}=>{
-     extract_ctor_spawn(condition,ctor_actors,&mut prelude,seq,err);
+     extract_ctor_spawn(condition,ctor_actors,seq,err);
      rewrite_block(then_body,ctor_actors,seq,err);
      rewrite_block(else_body,ctor_actors,seq,err);
     }
     Statement::While{condition,body:inner}=>{
-     extract_ctor_spawn(condition,ctor_actors,&mut prelude,seq,err);
+     extract_ctor_spawn(condition,ctor_actors,seq,err);
      rewrite_block(inner,ctor_actors,seq,err);
     }
     Statement::For{iterable,body:inner,..}=>{
-     extract_ctor_spawn(iterable,ctor_actors,&mut prelude,seq,err);
+     extract_ctor_spawn(iterable,ctor_actors,seq,err);
      rewrite_block(inner,ctor_actors,seq,err);
     }
     Statement::Match{scrutinee,arms}=>{
-     extract_ctor_spawn(scrutinee,ctor_actors,&mut prelude,seq,err);
+     extract_ctor_spawn(scrutinee,ctor_actors,seq,err);
      for arm in arms{rewrite_block(&mut arm.body,ctor_actors,seq,err);}
     }
     Statement::Return(None)|Statement::Break|Statement::Continue=>{}
    }
-   body.extend(prelude);
-   body.push(stmt);
   }
  }
 

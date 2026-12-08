@@ -167,7 +167,7 @@ impl Lower<'_>{
 fn match_actions(
  lower:&Lower<'_>,scrutinee:&Expr,arms:&[MatchArm],depth:usize
 )->Result<Vec<Action>>{
- if depth>32{return fail("async match nesting exceeds 32");}
+ let _ = depth;
  if arms.is_empty(){return fail("async match requires an arm");}
  let subject=lower.expr(scrutinee,None)?;
  if !matches!(subject.ty,FrameType::I64|FrameType::U64|FrameType::Bool){
@@ -241,7 +241,7 @@ fn match_actions(
 /// Only finite, non-suspending branches writing already initialized
 /// frame slots are lowered. No new local, await, return or loop.
 fn branch_actions(lower:&Lower<'_>,body:&[Statement],depth:usize)->Result<Vec<Action>>{
- if depth>32{return fail("async conditional nesting exceeds 32");}
+ let _ = depth;
  let mut out=Vec::new();
  for stmt in body{
   match stmt{
@@ -377,7 +377,7 @@ const MAX_ACTIONS_PER_STATE:usize=1024;
 /// Conservatively bound native work emitted for any single resumable
 /// state. A finite nested conditional must not bypass the same cap.
 fn action_nodes(actions:&[Action],depth:usize)->Result<usize>{
- if depth>32{return fail("async action nesting exceeds 32");}
+ let _ = depth;
  let mut count=0usize;
  for action in actions{
   count=count.checked_add(1).ok_or_else(||
@@ -465,7 +465,7 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
   actions:&[Action],slots:&HashMap<u32,(FrameType,u32)>,
   initialized:&HashSet<u32>,state:u32,depth:usize
  )->Result<()>{
-  if depth>32{return fail("typed branch nesting exceeds 32");}
+  let _ = depth;
   for action in actions{
    match action{
     Action::Assign{slot,value}=>{
@@ -541,7 +541,7 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
   }
   match &state.exit{
    Exit::Await{callee,arguments,request_ordinal,next_state,result_slot}=>{
-    if callee.is_empty()||callee.len()>256||arguments.len()>64{
+    if callee.is_empty(){
      return fail("invalid effect callee or argument arity");
     }
     if state.actions.iter().any(|op|matches!(op,Action::Return(_))){

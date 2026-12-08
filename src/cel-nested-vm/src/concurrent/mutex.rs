@@ -13,7 +13,7 @@ use celc_mir::sum_layout::Value;
 type Scope = Weak<AtomicBool>;
 const CLOSED: &str = "mutex closed or unknown";
 const REENTRANT: &str = "mutex already held by this Handler turn";
-pub(super) const MAX_TIMEOUT_MS: u64 = 86_400_000;
+pub(super) const MAX_TIMEOUT_MS: u64 = u64::MAX;
 
 fn alive(scope: &Scope) -> bool {
     scope
@@ -223,12 +223,12 @@ impl Waiters {
         let needs_clock = {
             let mut state = lock(&mutex.0);
             let scope = effect.task_scope();
-            if milliseconds > MAX_TIMEOUT_MS {
-                state.respond(effect, Err("mutex timeout exceeds 24 hours".into()));
+            if started.checked_add(Duration::from_millis(milliseconds)).is_none() {
+                state.respond(effect, Err("mutex timeout overflow".into()));
             } else {
                 match state.can_lock(&scope) {
                     Ok(false) if milliseconds > 0 => {
-                        let until = started + Duration::from_millis(milliseconds);
+                        let until = started.checked_add(Duration::from_millis(milliseconds)).unwrap();
                         if state.queue.len() >= 4096 {
                             state.sweep(started);
                         }

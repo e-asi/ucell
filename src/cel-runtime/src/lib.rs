@@ -63,7 +63,6 @@ pub struct ActorExit {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorError { Capacity }
-const MAX_EXIT_WATCHERS: usize = 1024;
 pub const MAX_ACTOR_EXTERNAL_WORK:usize=65536;
 
 
@@ -660,9 +659,6 @@ impl<M: Send + 'static> ActorRef<M> {
             if state.exit_published {
                 state.stop_reason.map(|reason|ActorExit{id:self.id,reason})
             } else {
-                if state.watchers.len()+state.exit_callbacks.len() >= MAX_EXIT_WATCHERS {
-                    return Err(MonitorError::Capacity);
-                }
                 state.watchers.push(notify.clone());
                 None
             }
@@ -688,8 +684,6 @@ impl<M: Send + 'static> ActorRef<M> {
             let mut state=lock(&self.mailbox.state);
             if state.exit_published {
                 Ok((0,state.stop_reason.map(|reason|ActorExit{id:self.id,reason})))
-            } else if state.watchers.len()+state.exit_callbacks.len()>=MAX_EXIT_WATCHERS {
-                Err(MonitorError::Capacity)
             } else if let Some(next)=state.next_exit_callback.checked_add(1){
                 let id=state.next_exit_callback;
                 state.next_exit_callback=next;
@@ -2212,7 +2206,7 @@ mod tests {
         let runtime=Runtime::new(1,1).unwrap();
         let actor=runtime.spawn(2,|_:(),_|ActorDecision::Continue).unwrap();
         let fired=Arc::new(AtomicUsize::new(0));
-        for _ in 0..(MAX_EXIT_WATCHERS*2){
+        for _ in 0..2048{
             let count=Arc::clone(&fired);
             let subscription=actor.watch_exit_callback(move |_|{
                 count.fetch_add(1,Ordering::SeqCst);
@@ -2235,17 +2229,15 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst),2);
     }
     #[test]
-    fn bounded_exit_watchers_do_not_grow_without_limit() {
+    fn exit_watchers_scale_beyond_legacy_1024_limit() {
         let runtime=Runtime::new(1,1).unwrap();
         let actor=runtime.spawn(1,|_:(),_|ActorDecision::Continue).unwrap();
         let mut receivers=Vec::new();
-        for _ in 0..MAX_EXIT_WATCHERS {
+        for _ in 0..2048 {
             let (tx,rx)=mpsc::sync_channel(1);
             actor.watch_exit(tx).unwrap();
             receivers.push(rx);
         }
-        let (tx,_rx)=mpsc::sync_channel(1);
-        assert_eq!(actor.watch_exit(tx),Err(MonitorError::Capacity));
         assert!(actor.close());
         for rx in receivers {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().id,actor.id());

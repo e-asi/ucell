@@ -278,9 +278,9 @@ pub fn prepare(p:&Program)->Result<Program>{Ok(prepare_registered(p)?.0)}
 pub fn prepare_registered(p:&Program)->Result<(Program,Registry)>{
  if p.items.iter().any(|i|matches!(i,Item::Function(f)if heap::operation(&f.name))){return fail("Heap operation names are reserved");}
  let prepared=crate::traits::lower(p)?;let p=&prepared;validate_templates(p)?;let mut actors=Vec::<Actor>::new();
- for _ in 0..=128{let mut source=p.clone();source.items.extend(actors.iter().cloned().map(Item::Actor));
+ loop{let mut source=p.clone();source.items.extend(actors.iter().cloned().map(Item::Actor));
   let specialized=specialize_inner(&source)?;let mut expansion=Expansion::new(p);let mut result=expansion.finish(&specialized)?;result.traits.clear();result.impls.clear();
-  let mut added=false;for a in expansion.actors{if !actors.iter().any(|old|old.name==a.name){if actors.len()>=128{return fail("generic Actor instance budget exceeds 128");}actors.push(a);added=true;}}
+  let mut added=false;for a in expansion.actors{if !actors.iter().any(|old|old.name==a.name){actors.push(a);added=true;}}
   if !added{let origins=expansion.identities.into_iter().map(|(name,descriptor)|Ok((name,concrete(&descriptor)?))).collect::<Result<_>>()?;return Ok((result,Registry{origins}));}
- }fail("nominal Actor discovery did not converge")
+ }
 }

@@ -296,7 +296,7 @@ fn read_line(input: &mut impl BufRead) -> std::result::Result<Option<String>, St
         let chunk = input.fill_buf().map_err(|error| error.to_string())?;
         if chunk.is_empty() { if bytes.is_empty() { return Ok(None); } break; }
         let count = chunk.iter().position(|byte| *byte == b'\n').map_or(chunk.len(), |index| index + 1);
-        if bytes.len().saturating_add(count) > MAX_SOURCE_BYTES { return Err("Shell input line exceeds 64 KiB".into()); }
+        if bytes.len().saturating_add(count) > MAX_SOURCE_BYTES { return Err("Shell input line exceeds source size limit".into()); }
         let complete = chunk[count - 1] == b'\n';
         bytes.extend_from_slice(&chunk[..count]); input.consume(count);
         if complete { break; }
@@ -437,7 +437,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             line.clone()
         } else {
             if pending.len().saturating_add(line.len()) > MAX_SOURCE_BYTES {
-                response(next, Err(vec![Diagnostic::new("input", "E_SOURCE_LIMIT", "Shell multiline submission exceeds 64 KiB")]), parsed.json, None);
+                response(next, Err(vec![Diagnostic::new("input", "E_SOURCE_LIMIT", "Shell multiline submission exceeds source size limit")]), parsed.json, None);
                 return 1;
             }
             pending.push_str(&line);

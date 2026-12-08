@@ -72,8 +72,17 @@ impl LengthCoverage {
     fn complete(&self) -> bool {
         self.tail_from.is_some_and(|start| (0..start).all(|len| self.exact.contains(&len)))
     }
-    fn u64_mask(&self) -> u64 {
-        (0..64).fold(0u64, |mask, length| mask | (u64::from(self.covers(length)) << length))
+    fn coverage_call(&self, selector: Expr, subject: Expr) -> Expr {
+        let mut args = Vec::with_capacity(3 + self.exact.len());
+        args.push(selector);
+        args.push(subject);
+        args.push(Expr::UnsignedInteger(self.tail_from.map_or(u64::MAX, |n| n as u64)));
+        let mut exact: Vec<usize> = self.exact.iter().copied().collect();
+        exact.sort_unstable();
+        for len in exact {
+            args.push(Expr::UnsignedInteger(len as u64));
+        }
+        call(SEQUENCE_COVERAGE, args)
     }
 }
 
@@ -737,11 +746,13 @@ impl Parser<'_> {
             }
         }
         let temporary = format!("{TUPLE_BINDING_PREFIX}pattern_{id}");
-        let subject = || pattern.probe(Expr::Variable(temporary.clone()));
-        let repeated = CasePattern::repeated_names(|visit| pattern.visit_bindings(visit));
+        let mut pattern = pattern;
         let mut body = vec![Statement::Let {
             name: temporary.clone(), ty, value: call(MATCH_SUBJECT, vec![value]),
         }];
+        hoist_dynamic_map_keys(&mut pattern, &mut body);
+        let subject = || pattern.probe(Expr::Variable(temporary.clone()));
+        let repeated = CasePattern::repeated_names(|visit| pattern.visit_bindings(visit));
         let mut capture = Capture::bindings();
         capture.assign = true;
         // Tuple field names encode their arity. Plain destructuring can
@@ -1047,9 +1058,9 @@ impl Parser<'_> {
                     // The concrete array length can finish proving coverage.
                     // The compiler replaces this arm with a wildcard only
                     // when every value of the typed payload is covered.
-                    let selection = call(SEQUENCE_COVERAGE, vec![
-                        Expr::UnsignedInteger(0), Expr::Variable(binding.clone()), Expr::UnsignedInteger(bracket_coverage.u64_mask()),
-                    ]);
+                    let selection = bracket_coverage.coverage_call(
+                        Expr::UnsignedInteger(0), Expr::Variable(binding.clone()),
+                    );
                     body.push(Statement::Match { scrutinee: selection, arms: vec![
                         MatchArm { pattern: Pattern::UnsignedInteger(0), body: Vec::new() },
                     ] });
@@ -1327,7 +1338,19 @@ impl Parser<'_> {
         }
         let mut selected = Vec::new();
         let mut direct_arms: Vec<DirectArm> = Vec::new();
-        let allow_direct = arms.len() >= 2 && arms.len() <= 32;
+        let has_dynamic_map_keys = arms.iter().any(|arm| {
+            fn has_dyn(el: &ListElement) -> bool {
+                match el {
+                    ListElement::Map(m) => m.entries.iter().any(|(k, p)| !is_pure_map_key(k) || has_dyn(p)),
+                    ListElement::Nested(l) => l.heads.iter().any(has_dyn),
+                    ListElement::Record(r) => r.fields.iter().any(|(_, p)| has_dyn(p)),
+                    ListElement::Variant(v) => v.payload.as_deref().is_some_and(has_dyn),
+                    _ => false,
+                }
+            }
+            matches!(&arm.pattern, CasePattern::Aggregate(el) if has_dyn(el))
+        });
+        let allow_direct = has_dynamic_map_keys || (arms.len() >= 2 && arms.len() <= 32);
         let mut map_prefix: Vec<Statement> = Vec::new();
         let mut map_cache: HashMap<String, String> = HashMap::new();
         let mut map_checked_var: Option<String> = None;
@@ -1380,8 +1403,13 @@ impl Parser<'_> {
         let mut binary_coverage = BinaryCoverage::default();
         let mut distinct = HashSet::new();
         let mut scalar_patterns = HashSet::new();
+        let mut arm_prefixes: Vec<Vec<Statement>> = Vec::with_capacity(arms.len());
         for (index, CaseArm { pattern, guard, body: arm_body }) in arms.iter_mut().enumerate() {
             if exhaustive { return self.fail(format!("case branch {} is unreachable", index + 1)); }
+            let mut arm_prefix = Vec::new();
+            if let CasePattern::Aggregate(value) = pattern {
+                hoist_dynamic_map_keys(value, &mut arm_prefix);
+            }
             let repeated = pattern.repeated();
             let no_repeated = repeated.is_empty();
             let remaining = binary("==", choice.clone(), Expr::UnsignedInteger(unmatched));
@@ -1506,6 +1534,7 @@ impl Parser<'_> {
             let condition = with_guard(condition, guard.as_ref(), || captures.body.clone());
             select_arm(&mut body, &choice, condition, index);
             captures.body.append(arm_body);
+            arm_prefixes.push(arm_prefix);
             if let Some(dv) = direct_variant {
                 direct_arms.push(dv);
             } else if let Some(dcond) = direct_cond {
@@ -1516,20 +1545,42 @@ impl Parser<'_> {
                 body: captures.body,
             });
         }
-        if allow_direct && exhaustive && direct_arms.len() >= 2 {
-            let mut tail_body = match direct_arms.pop().unwrap() {
-                DirectArm::Bool(_, b) | DirectArm::Variant { then_body: b, .. } => b,
+        if allow_direct && (has_dynamic_map_keys || (exhaustive && direct_arms.len() >= 2)) && !direct_arms.is_empty() {
+            let mut tail_body = if exhaustive {
+                let last_prefix = arm_prefixes.pop().unwrap_or_default();
+                let mut last_body = match direct_arms.pop().unwrap() {
+                    DirectArm::Bool(_, b) | DirectArm::Variant { then_body: b, .. } => b,
+                };
+                if !last_prefix.is_empty() {
+                    let mut combined = last_prefix;
+                    combined.append(&mut last_body);
+                    last_body = combined;
+                }
+                last_body
+            } else {
+                vec![Statement::Expr(Expr::Case {
+                    scrutinee: Box::new(Expr::UnsignedInteger(unmatched)),
+                    arms: vec![MatchArm { pattern: Pattern::UnsignedInteger(0), body: Vec::new() }],
+                })]
             };
-            for arm in direct_arms.into_iter().rev() {
+            for (arm, arm_prefix) in direct_arms.into_iter().zip(arm_prefixes.into_iter()).rev() {
                 let expr = match arm {
-                    DirectArm::Bool(cond, then_body) => Expr::Case {
-                        scrutinee: Box::new(cond),
-                        arms: vec![
-                            MatchArm { pattern: Pattern::Bool(true), body: then_body },
-                            MatchArm { pattern: Pattern::Bool(false), body: tail_body },
-                        ],
-                    },
-                    DirectArm::Variant { prefix, scrutinee, pattern, then_body } => {
+                    DirectArm::Bool(cond, then_body) => {
+                        let case_expr = Expr::Case {
+                            scrutinee: Box::new(cond),
+                            arms: vec![
+                                MatchArm { pattern: Pattern::Bool(true), body: then_body },
+                                MatchArm { pattern: Pattern::Bool(false), body: tail_body },
+                            ],
+                        };
+                        if arm_prefix.is_empty() { case_expr } else { scoped(arm_prefix, case_expr) }
+                    }
+                    DirectArm::Variant { mut prefix, scrutinee, pattern, then_body } => {
+                        if !arm_prefix.is_empty() {
+                            let mut combined = arm_prefix;
+                            combined.append(&mut prefix);
+                            prefix = combined;
+                        }
                         let case_expr = Expr::Case {
                             scrutinee: Box::new(scrutinee),
                             arms: vec![
@@ -1606,8 +1657,15 @@ impl Parser<'_> {
         let mut body = vec![
             binding(scanned.clone(), call(SCAN, vec![scrutinee, Expr::UnsignedInteger(cutoff as u64)])),
         ];
-        let coverage = (0..64usize).fold(0u64, |mask, length|
-            mask | (u64::from(selections[length.min(cutoff)].is_some()) << length));
+        let mut coverage = LengthCoverage::default();
+        if selections[cutoff].is_some() {
+            coverage.tail_from = Some(cutoff);
+        }
+        for (length, selected) in selections.iter().enumerate().take(cutoff) {
+            if selected.is_some() {
+                coverage.exact.insert(length);
+            }
+        }
         let unique_len_dispatch = !has_tests && exhaustive && {
             let mut used = vec![false; arms.len()];
             selections.iter().all(|s| s.is_some_and(|idx| {
@@ -1720,7 +1778,7 @@ impl Parser<'_> {
                 }
             };
             let choice = if exhaustive { choice } else {
-                call(SEQUENCE_COVERAGE, vec![choice, Expr::Variable(scanned.clone()), Expr::UnsignedInteger(coverage)])
+                coverage.coverage_call(choice, Expr::Variable(scanned.clone()))
             };
             let last_arm = arms.len() - 1;
             let selected_arms = arms.into_iter().enumerate().map(|(index, CaseArm { pattern, body, .. })| {
@@ -1850,6 +1908,56 @@ fn test_list_members(list: &ListPattern, heads: &str, length: Expr, sizes: &mut 
         }
     }
     condition
+}
+
+fn is_pure_map_key(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Atom(_)
+            | Expr::Integer(_)
+            | Expr::UnsignedInteger(_)
+            | Expr::WideInteger(_)
+            | Expr::String(_)
+            | Expr::Char(_)
+            | Expr::Boolean(_)
+            | Expr::Variable(_)
+    )
+}
+
+fn hoist_dynamic_map_keys(element: &mut ListElement, prefix: &mut Vec<Statement>) {
+    match element {
+        ListElement::Map(map) => {
+            for (idx, (key, pat)) in map.entries.iter_mut().enumerate() {
+                if !is_pure_map_key(key) {
+                    let kvar = format!("{PREFIX}_{}_dyn_key_{idx}", map.id);
+                    let expr = std::mem::replace(key, call("clone", vec![Expr::Variable(kvar.clone())]));
+                    prefix.push(binding(kvar, expr));
+                }
+                hoist_dynamic_map_keys(pat, prefix);
+            }
+        }
+        ListElement::Nested(list) => {
+            for head in &mut list.heads {
+                hoist_dynamic_map_keys(head, prefix);
+            }
+        }
+        ListElement::Record(record) => {
+            for (_, pat) in &mut record.fields {
+                hoist_dynamic_map_keys(pat, prefix);
+            }
+        }
+        ListElement::Variant(variant) => {
+            if let Some(payload) = variant.payload.as_deref_mut() {
+                hoist_dynamic_map_keys(payload, prefix);
+            }
+        }
+        ListElement::Binding(_)
+        | ListElement::Literal(_)
+        | ListElement::IntegerRange { .. }
+        | ListElement::String(_)
+        | ListElement::Char(_)
+        | ListElement::Binary(_) => {}
+    }
 }
 
 fn map_value(key: &Expr, map: &str) -> Expr {

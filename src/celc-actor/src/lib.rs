@@ -232,7 +232,7 @@ impl<'a> Generator<'a>{
   Ok(code)
  }
  fn block(&mut self,stmts:&[Statement],out:&mut String,depth:usize)->Result<()>{
-  if depth>32{return reject("handler nesting exceeds 32 levels");}
+  let _ = depth;
   let previous=self.locals.clone();
   for stmt in stmts{
    match stmt{
@@ -400,7 +400,6 @@ fn generate_actor(
  if !actor.upgrades.is_empty(){
   return reject("source-level upgrade blocks are not yet lowered; additive migration uses generated field defaults");
  }
- if actor.state.len()>4096{return reject("too many Actor fields");}
  let mut specs=Vec::new();
  let mut initial=BTreeMap::new();
  let mut schema_fields=Vec::new();
@@ -482,7 +481,7 @@ fn generate_actor(
   }
   if handler.is_async{return reject("async Actor codegen requires real stackless continuations");}
   ident(&handler.name)?;
-  if handler.params.len()>64{return reject("message exceeds 64 scalar arguments");}
+  if handler.params.len()>1024{return reject("message exceeds 1024 scalar arguments");}
   let mut generator=Generator::new(&specs,handler)?;
   let mut argument_fields=Vec::new();
   for (index,param) in handler.params.iter().enumerate(){

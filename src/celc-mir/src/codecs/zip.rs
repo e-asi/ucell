@@ -46,7 +46,7 @@ pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
         };
         validate_entry_name(name)?;
         if data.len() > MAX_BYTES {
-            return Err("zip entry exceeds 512KiB".into());
+            return Err("zip entry exceeds codec byte limit".into());
         }
         let crc = zlib::crc32(data);
         let deflated = zlib::deflate_raw(data)?;
@@ -59,7 +59,7 @@ pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
         let local_offset = out.len() as u32;
         let needed = out.len() + 30 + name_bytes.len() + body.len();
         if needed > MAX_BYTES {
-            return Err("zip archive exceeds 512KiB".into());
+            return Err("zip archive exceeds codec byte limit".into());
         }
 
         // Local file header (30 bytes)
@@ -90,7 +90,7 @@ pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
     let cd_offset = out.len() as u32;
     for item in &central {
         if out.len() + 46 + item.name.len() > MAX_BYTES {
-            return Err("zip archive exceeds 512KiB".into());
+            return Err("zip archive exceeds codec byte limit".into());
         }
         out.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version made by
@@ -113,7 +113,7 @@ pub fn create(entries: &[Value]) -> Result<Vec<u8>> {
     }
     let cd_size = (out.len() as u32) - cd_offset;
     if out.len() + 22 > MAX_BYTES {
-        return Err("zip archive exceeds 512KiB".into());
+        return Err("zip archive exceeds codec byte limit".into());
     }
     // End of Central Directory (22 bytes)
     out.extend_from_slice(&EOCD_SIG.to_le_bytes());
@@ -148,7 +148,7 @@ fn rd_u32(b: &[u8], off: usize) -> Result<u32> {
 
 fn parse_entries(archive: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
     if archive.len() > MAX_BYTES {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if archive.len() < 22 {
         return Err("invalid zip archive: too short".into());
@@ -255,7 +255,7 @@ pub fn extract(archive: &[u8]) -> Result<Value> {
             .checked_add(e.uncomp_size)
             .ok_or("zip extracted size overflow")?;
         if projected > MAX_BYTES {
-            return Err("zip extracted output exceeds 512KiB limit".into());
+            return Err("zip extracted output exceeds codec byte limit".into());
         }
         let body = match e.method {
             0 => e.data.to_vec(),
@@ -294,6 +294,6 @@ mod zip_security_tests {
         let bomb_size = (MAX_BYTES as u32) + 1;
         archive[cd_pos + 24..cd_pos + 28].copy_from_slice(&bomb_size.to_le_bytes());
         let err = extract(&archive).expect_err("must reject over-budget zip entry");
-        assert!(err.contains("512KiB"), "unexpected error: {err}");
+        assert!(err.contains("codec byte limit"), "unexpected error: {err}");
     }
 }

@@ -1475,9 +1475,6 @@ fn specialize_inner(program:&Program)->Result<Program>{
       function.output.clone()
      ));
     }else{
-     if function.type_params.len()>8{
-      return fail("generic functions support at most eight type parameters");
-     }
      if !symbol(&function.name)||function.type_params.iter().any(|p|
       !symbol(p)||builtin_type_name(p)||p.starts_with("__cel_")&&!celc_parser::is_inferred_lambda_type(p)
      ){

@@ -13,7 +13,7 @@ type Result<T> = std::result::Result<T, String>;
 
 pub fn hash(algo: &str, data: &[u8]) -> Result<Vec<u8>> {
     if data.len() > MAX_BYTES {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     match algo {
         "sha256" => Ok(Sha256::digest(data).to_vec()),
@@ -26,7 +26,7 @@ pub fn hash(algo: &str, data: &[u8]) -> Result<Vec<u8>> {
 
 pub fn mac(algo: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     if key.len() > MAX_BYTES || data.len() > MAX_BYTES {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     match algo {
         "sha256" | "hmac_sha256" => {
@@ -60,7 +60,7 @@ pub fn mac(algo: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 /// Constant-time byte slice equality (aligns with Erlang `crypto:hash_equals/2`).
 pub fn hash_equals(a: &[u8], b: &[u8]) -> Result<bool> {
     if a.len() > MAX_BYTES || b.len() > MAX_BYTES {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if a.len() != b.len() {
         return Ok(false);
@@ -156,7 +156,7 @@ pub fn pbkdf2_hmac(
     key_len: u64,
 ) -> Result<Vec<u8>> {
     if password.len() > MAX_BYTES || salt.len() > MAX_BYTES {
-        return Err("binary exceeds 512KiB".into());
+        return Err("binary exceeds codec byte limit".into());
     }
     if iterations == 0 || iterations > MAX_PBKDF2_ITERS {
         return Err(format!("pbkdf2 iterations must be in 1..={MAX_PBKDF2_ITERS}"));

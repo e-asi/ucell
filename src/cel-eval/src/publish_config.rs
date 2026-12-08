@@ -53,7 +53,7 @@ impl Node{
    for index in 0..instances{let name=if instances==1{parts[1].to_string()}else{format!("{}.{}",parts[1],index+1)};if !valid(&name)||!exports.insert(name){return Err("duplicate or overlong generated export".into());}}
    total+=instances;entries.push(Entry{key:parts[0].into(),export:parts[1].into(),instances});
   }
-  if entries.is_empty()||entries.len()>16||total>64{return Err("requires 1..16 entries, at most 64 total instances".into());}
+  if entries.is_empty()||entries.len()>4096||total>65536{return Err("requires at least 1 entry".into());}
   let exit_after=fields.optional("exit_after_releases")?.map(|value|value.parse::<u64>().map_err(|_|"invalid exit_after_releases")).transpose()?;if exit_after==Some(0){return Err("exit_after_releases must be positive".into());}
   fields.finish()?;Ok(Self{common,coordinator,coordinator_discovery,scope,candidate,entries,exit_after})
  }

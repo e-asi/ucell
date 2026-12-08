@@ -16,7 +16,7 @@ fn leases(a:&NodeIdentity,b:&NodeIdentity,first:u64)->(PeerLease,PeerLease){
  let mut options=PeerOptions{policy:TransportPolicy::Cookie,cookie:Some(Cookie::new(b"credit-test-cookie").unwrap()),..Default::default()};
  // RPC rolling credit must supersede these lifetime quotas, not weaken
  // the negotiated per-message size or any standalone transport quota.
- options.limits.max_session_frames=2;options.limits.max_session_bytes=2*1024*1024;
+ options.limits.max_frame_bytes=1024*1024;options.limits.max_session_frames=2;options.limits.max_session_bytes=2*1024*1024;
  let (local,peer,accept_options)=(b.clone(),a.clone(),options.clone());
  let accepted=thread::spawn(move||{let(stream,_)=listener.accept().unwrap();PeerConnection::accept(stream,local,peer,accept_options).unwrap()});
  let stream=TcpStream::connect_timeout(&address,Duration::from_secs(2)).unwrap();

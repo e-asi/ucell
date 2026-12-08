@@ -170,7 +170,7 @@ pub(crate) fn validate_remote_handler(contract:&celc_actor::nested_contract::Act
 }
 pub(crate) fn remote_handler_signature(contract:&celc_actor::nested_contract::ActorTypeContract,handler:u32)->Result<&celc_actor::nested_contract::HandlerContract>{
  let signature=contract.handlers.iter().find(|candidate|candidate.id==handler).ok_or_else(||error("profile","E_REMOTE_SCHEMA","unknown remote Handler"))?;
- if signature.arguments.len()>64{return Err(error("profile","E_REMOTE_SCHEMA","remote Handler supports at most 64 arguments"));}
+ if signature.arguments.len()>1024{return Err(error("profile","E_REMOTE_SCHEMA","remote Handler supports at most 1024 arguments"));}
  if signature.arguments.iter().any(|field|celc_actor::local_actor::is_reference(&field.shape))||signature.output.as_ref().is_some_and(celc_actor::local_actor::is_reference){
   return Err(error("profile","E_REMOTE_CAPABILITY","remote Handler arguments/results cannot contain runtime capabilities"));
  }Ok(signature)

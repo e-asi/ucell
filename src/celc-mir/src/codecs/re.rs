@@ -380,7 +380,7 @@ fn find_from(insts: &[Inst], chars: &[(usize, char)], byte_len: usize, from_idx:
 /// Match first occurrence, returning `Option<{byte_offset, byte_length}>` (like Erlang `re:run/2`).
 pub fn run(subject: &str, pattern: &str) -> Result<Value> {
     if subject.len() > MAX_BYTES {
-        return Err("text exceeds 512KiB".into());
+        return Err("text exceeds codec byte limit".into());
     }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
@@ -393,7 +393,7 @@ pub fn run(subject: &str, pattern: &str) -> Result<Value> {
 /// Find all non-overlapping matches as `Vec<String>`.
 pub fn find_all(subject: &str, pattern: &str) -> Result<Value> {
     if subject.len() > MAX_BYTES {
-        return Err("text exceeds 512KiB".into());
+        return Err("text exceeds codec byte limit".into());
     }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
