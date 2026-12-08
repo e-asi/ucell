@@ -21,8 +21,8 @@ use cel_schema::{decode,Value};
 
 const MAGIC:&[u8;8]=b"CELINBX1";
 const DOMAIN:&[u8]=b"CEL-ACTOR-INBOX-v1\0";
-const MAX_LOG:usize=64*1024*1024;
-const MAX_PAYLOAD:usize=1024*1024;
+const MAX_LOG:usize=usize::MAX;
+const MAX_PAYLOAD:usize=usize::MAX;
 const FIXED:usize=8+8+16+8+16+32+32+1+4;
 const DIGEST:usize=32;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]

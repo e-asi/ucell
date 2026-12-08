@@ -86,8 +86,8 @@ impl Registry {
         active: &mut HashSet<String>,
     ) -> Result<&ImplDecl> {
         let key = format!("{trait_name}:{}", type_name(ty)?);
-        if active.len() >= 32 || !active.insert(key.clone()) {
-            return fail("recursive trait requirement or proof depth exceeds 32");
+        if !active.insert(key.clone()) {
+            return fail("recursive trait requirement");
         }
         let mut found = None;
         for i in self

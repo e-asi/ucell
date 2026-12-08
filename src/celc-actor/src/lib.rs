@@ -481,7 +481,7 @@ fn generate_actor(
   }
   if handler.is_async{return reject("async Actor codegen requires real stackless continuations");}
   ident(&handler.name)?;
-  if handler.params.len()>1024{return reject("message exceeds 1024 scalar arguments");}
+  
   let mut generator=Generator::new(&specs,handler)?;
   let mut argument_fields=Vec::new();
   for (index,param) in handler.params.iter().enumerate(){

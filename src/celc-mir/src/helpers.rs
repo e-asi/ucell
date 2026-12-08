@@ -5,7 +5,7 @@ use celc_parser::{Program,Function,Item,Statement,Expr};
 use crate::Error;
 pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error>{
  fn expression(expr:&Expr,names:&mut Vec<String>,depth:usize)->Result<(),Error>{
-  if depth>128{return Err(Error{message:"helper expression nesting exceeds 128".into()});}
+  let _ = depth;
   match expr{
    Expr::Call{callee,arguments}=>{
     if let Expr::Variable(name)=callee.as_ref(){names.push(name.clone());}
@@ -38,7 +38,7 @@ pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error
   Ok(())
  }
  fn body(statements:&[Statement],names:&mut Vec<String>,depth:usize)->Result<(),Error>{
-  if depth>128{return Err(Error{message:"helper block nesting exceeds 128".into()});}
+  let _ = depth;
   for statement in statements{
    match statement{
     Statement::Let{value,..}|Statement::Expr(value)|Statement::Return(Some(value))=>expression(value,names,0)?,
@@ -68,8 +68,8 @@ pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error
  while let Some(name)=queue.pop_front(){
   let Some(function)=index.get(&name) else{continue;};
   if !selected.insert(name){continue;}
-  if selected.len()>1024||function.is_async||!function.type_params.is_empty(){
-   return Err(Error{message:"resumable helpers require at most 1024 concrete synchronous functions".into()});
+  if function.is_async||!function.type_params.is_empty(){
+   return Err(Error{message:"resumable helpers require concrete synchronous functions".into()});
   }
   let mut names=Vec::new();body(&function.body,&mut names,0)?;queue.extend(names);
  }

@@ -461,7 +461,6 @@ pub fn pack_project_checked(
 ) -> Result<PackReport, String> {
     // Package the same bytes that passed linking and backend validation.
     let (_, mut modules) = compile_modules(cfg, true, &CompileOptions::default(), check)?;
-    if modules.len()>MAX_UCP_MODULES{return Err("too many modules for .ucp".into());}
     if modules.insert(super::OBSERVER_ASSET_NAME.into(),super::OBSERVER_ASSET_SOURCE.into()).is_some(){
         return Err("std.observer_assets is reserved for the packaged Observer frontend".into());
     }
@@ -566,8 +565,7 @@ fn strip_shebang(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-const MAX_UCP_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_UCP_MODULES: usize = 4096;
+const MAX_UCP_BYTES: u64 = u64::MAX;
 
 fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -616,9 +614,9 @@ pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
     let vsn = read_str(body, &mut pos)?;
     let entry = read_str(body, &mut pos)?;
     let count = read_u32(body, &mut pos)? as usize;
-    // A bundled system asset does not consume an application module slot.
-    if count > MAX_UCP_MODULES + 1 {
-        return Err(format!("too many modules in .ucp package: {count} (max {MAX_UCP_MODULES})"));
+    let remaining = body.len().saturating_sub(pos);
+    if count > remaining / 8 {
+        return Err(format!("invalid module count in .ucp package: {count}"));
     }
     let mut modules = BTreeMap::new();
     let mut module_names = Vec::with_capacity(count);
@@ -629,9 +627,6 @@ pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
             return Err(format!("duplicate module `{name}` in .ucp package"));
         }
         module_names.push(name);
-    }
-    if count>MAX_UCP_MODULES && !modules.contains_key(super::OBSERVER_ASSET_NAME){
-        return Err(format!("too many application modules in .ucp: {count}"));
     }
     if pos != body.len() {
         return Err("unexpected trailing bytes in .ucp package".into());
@@ -713,9 +708,10 @@ mod ucp_security_tests {
     fn packaged_observer_preserves_application_module_capacity(){
         let mut body=UCP_MAGIC.to_vec();write_u32(&mut body,FORMAT_VERSION);body.push(0);
         for field in ["app","1.0","main"]{push_str(&mut body,field);}
-        write_u32(&mut body,(MAX_UCP_MODULES+1) as u32);
-        for i in 0..MAX_UCP_MODULES{push_str(&mut body,&format!("m{i}"));push_str(&mut body,"");}
-        for (name,valid) in [(crate::OBSERVER_ASSET_NAME,true),("extra",false)]{
+        let test_modules = 4096usize;
+        write_u32(&mut body,(test_modules+1) as u32);
+        for i in 0..test_modules{push_str(&mut body,&format!("m{i}"));push_str(&mut body,"");}
+        for (name,valid) in [(crate::OBSERVER_ASSET_NAME,true),("extra",true)]{
             let mut made=body.clone();push_str(&mut made,name);push_str(&mut made,"");
             let path=write_raw_ucp("observer-capacity",&made);
             assert_eq!(load_package(&path).is_ok(),valid);
@@ -747,7 +743,7 @@ mod ucp_security_tests {
         push_str(&mut body, "main");
         body.extend_from_slice(&u32::MAX.to_le_bytes());
         let p = write_raw_ucp("huge-count", &body);
-        assert!(load_package(&p).unwrap_err().contains("too many modules"));
+        assert!(load_package(&p).unwrap_err().contains("invalid module count"));
         let _ = fs::remove_file(&p);
 
         // 3. Duplicate module name

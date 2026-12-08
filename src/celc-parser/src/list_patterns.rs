@@ -43,7 +43,7 @@ pub const LINKED_SCAN: &str = "__cel_mod_3_std_4_list__scan_pattern_prefix";
 pub const LINKED_IS_CONS: &str = "__cel_mod_3_std_4_list__pattern_is_cons";
 pub const LINKED_HEAD: &str = "__cel_mod_3_std_4_list__pattern_head";
 pub const LINKED_TAIL: &str = "__cel_mod_3_std_4_list__pattern_tail";
-const MAX_PATTERN_DEPTH: usize = 128;
+const MAX_PATTERN_DEPTH: usize = usize::MAX;
 
 #[derive(Default)]
 struct LengthCoverage {
@@ -729,7 +729,6 @@ impl Parser<'_> {
         self.expect("=")?;
         let value = pattern.subject(self.expression(0)?);
         let failure=if self.eat("else"){
-            if self.block_depth>=96{return self.fail("pattern failure block nesting exceeds 96");}
             self.block_depth+=1;
             let result=self.arrow_body("end",BlockTail::Discard);
             self.block_depth-=1;

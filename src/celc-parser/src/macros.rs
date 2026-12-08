@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_PARAMETERS: usize = 128;
-const MAX_DEPTH: usize = 128;
-const MAX_NESTING: usize = 64;
-const MAX_TOKENS: usize = 65_536;
-const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
+const MAX_PARAMETERS: usize = usize::MAX;
+const MAX_DEPTH: usize = 1024;
+const MAX_NESTING: usize = usize::MAX;
+const MAX_TOKENS: usize = usize::MAX;
+const MAX_EXPANSION_BYTES: usize = usize::MAX;
 
 #[derive(Clone, Debug, Default)]
 pub struct MacroDefinitions(BTreeMap<(String, Option<usize>), Arc<Definition>>);

@@ -4,7 +4,7 @@
 //! An arbitrary client must never supply a patch plan.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::{Value,Kind,Schema,Error,encode,decode};
-const MAX_OPS:usize=64;
+const MAX_OPS:usize=usize::MAX;
 const VERSION_V1:u64=1;
 const VERSION_V2:u64=2;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

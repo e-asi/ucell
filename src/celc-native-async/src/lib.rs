@@ -62,9 +62,7 @@ fn validate_expr(expr:&Expr)->Result<()>{
  }
 }
 fn validate_plan(plan:&ContinuationPlan)->Result<()>{
- if plan.states.len()>4096||plan.slots.len()>4096{
-  return fail("native async frame exceeds 4096 states/slots");
- }
+ 
  for state in &plan.states{
   for statement in &state.statements{
    match statement{
@@ -76,9 +74,7 @@ fn validate_plan(plan:&ContinuationPlan)->Result<()>{
    }
   }
   if let Some(wait)=&state.wait{
-   if wait.arguments.len()>64||wait.callee.len()>256{
-    return fail("await call name or arity exceeds native guest limits");
-   }
+   
    for argument in &wait.arguments{validate_expr(argument)?;}
   }
  }

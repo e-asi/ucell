@@ -113,7 +113,7 @@ fn portable_registers(kinds:&[celc_mir::sum_layout::ValueShape])->bool{
  kinds.iter().any(|shape|shape.contains_heap()||celc_mir::owned_boundary::contains_carrier(shape))
 }
 fn encode_capacities(value:&Value,bytes:&mut Vec<u8>,depth:usize)->Result<(),Fault>{
- if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
+ let _ = depth;
  match value{
   Value::Vector{elements,capacity}=>{
    let capacity=u64::try_from(*capacity).map_err(|_|invalid("frame capacity overflow"))?;
@@ -134,7 +134,7 @@ fn encode_capacities(value:&Value,bytes:&mut Vec<u8>,depth:usize)->Result<(),Fau
  Ok(())
 }
 fn decode_capacities(value:&mut Value,reader:&mut Reader<'_>,depth:usize)->Result<(),Fault>{
- if depth>32{return Err(invalid("frame capacity nesting exceeds 32"));}
+ let _ = depth;
  match value{
   Value::Vector{elements,capacity}=>{
    *capacity=usize::try_from(reader.u64()?).map_err(|_|invalid("frame capacity exceeds address space"))?;

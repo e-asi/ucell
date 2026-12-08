@@ -65,7 +65,7 @@ pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char,
 pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
  #[derive(Clone,Copy)]
  enum Mode{Code(usize),Quoted(&'static [u8],bool)}
- const MAX_NESTING:usize=64;
+ const MAX_NESTING: usize = usize::MAX;
  let bytes=input.as_bytes();
  let mut stack=vec![Mode::Code(1)];
  let mut pos=start;

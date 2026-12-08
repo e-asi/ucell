@@ -186,12 +186,7 @@ impl ActorInbox{
   &self,calls:Vec<QueuedCall>
  )->Result<(),IngressBatchError>{
   if calls.is_empty(){return Ok(());}
-  if calls.len()>cel_mailbox::MAX_RECEIVE_BATCH{
-   return Err(IngressBatchError::Invalid(
-    Fault::InvalidPlan("Actor ingress batch exceeds 4096 messages".into()),
-    calls
-   ));
-  }
+
   let release=(calls[0].code.version,calls[0].code.release_id);
   let preflight=calls.iter().try_for_each(|call|->Result<(),Fault>{
    if (call.code.version,call.code.release_id)!=release{

@@ -7,7 +7,7 @@ use super::{Value,Schema,Error,encode,decode};
 use super::AsyncActorSnapshotContract;
 
 const MAGIC:&[u8]=b"CEL-ASYNC-ACTOR-DIRECTORY-v1";
-pub const MAX_ASYNC_HANDLERS:usize=64;
+pub const MAX_ASYNC_HANDLERS:usize=usize::MAX;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AsyncActorDirectory{

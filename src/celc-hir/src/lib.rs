@@ -1257,7 +1257,7 @@ impl Context<'_>{
       if operator=="+"&&left_ty==Ty::String&&right_ty==Ty::String{
        if self.restricted_aggregates{self.diagnostics.push(err("SequenceBackendUnsupported","String concatenation requires the synchronous heap-value profile"));}
        if self.known_length(expr).is_some_and(|length|length>string_heap_limit()){
-        self.diagnostics.push(err("StringCapacity","String concatenation exceeds the 16 MiB heap resource limit"));
+        self.diagnostics.push(err("StringCapacity","String concatenation exceeds the configured heap resource limit"));
        }
        return Ty::String;
       }

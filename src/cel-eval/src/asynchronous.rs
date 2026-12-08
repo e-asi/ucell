@@ -70,9 +70,6 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
   .ok_or_else(||error("entry","E_HANDLER",format!("unknown Handler {actor_name}.{handler_name}")))?;
  let arguments=runtime.actor.as_ref().map_or(&[][..],|entry|entry.arguments.as_slice());
  if arguments.len()!=signature.arguments.len(){return Err(error("entry","E_ARGUMENTS","Handler argument count differs from --arg count"));}
- if arguments.len()>64||arguments.iter().map(String::len).sum::<usize>()>crate::MAX_SOURCE_BYTES{
-  return Err(error("input","E_SOURCE_LIMIT","Actor arguments exceed 64 values or 64 KiB source"));
- }
  let values=arguments.iter().zip(&signature.arguments).map(|(source,field)|constant(source,&field.shape)).collect::<Result<Vec<_>>>()?;
  let handler=signature.id;let result=signature.output.clone();
  let needs_local=plan.handler_program(handler).unwrap().functions().values().flat_map(|function|function.segments()).any(|segment|

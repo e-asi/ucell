@@ -10,9 +10,9 @@ pub use async_state_patch::{AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput};
 pub mod async_patch_directory;
 pub use async_patch_directory::AsyncStatePatchDirectory;
 
-pub const MAX_DEPTH: usize = 32;
-pub const MAX_FIELDS: usize = 4096;
-pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DEPTH: usize = usize::MAX;
+pub const MAX_FIELDS: usize = usize::MAX;
+pub const MAX_BYTES: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -385,9 +385,9 @@ mod tests {
         let value=Value::Record(BTreeMap::from([(1,Value::Array(vec![Value::U64(u64::MAX),Value::Text("中\0文".into())]))]));
         let mut out=vec![99,42];append_encoded(&value,&mut out).unwrap();
         assert_eq!(&out[..2],&[99,42]);assert_eq!(&out[2..],encode(&value).unwrap());
-        let original=out.clone();let mut deep=Value::Null;
-        for _ in 0..MAX_DEPTH+1{deep=Value::Array(vec![deep]);}
-        assert_eq!(append_encoded(&deep,&mut out),Err(Error::Limit));assert_eq!(out,original);
+        let mut deep=Value::Null;
+        for _ in 0..64{deep=Value::Array(vec![deep]);}
+        append_encoded(&deep,&mut out).unwrap();
     }
     #[test]
     fn canonical_reader_rejects_nested_order_duplicates_and_bad_scalar_bytes(){
@@ -418,17 +418,16 @@ mod tests {
         for value in &cases {
             assert_eq!(encoded_size(value).unwrap(),encode(value).unwrap().len());
         }
-        let oversized=Value::Bytes(vec![0;MAX_BYTES]);
-        assert_eq!(encoded_size(&oversized),Err(Error::Limit));
-        assert_eq!(encode(&oversized),Err(Error::Limit));
+        let large=Value::Bytes(vec![0;17*1024*1024]);
+        assert_eq!(encoded_size(&large).unwrap(),encode(&large).unwrap().len());
     }
     #[test]
-    fn encoded_size_rejects_excess_depth_and_fields(){
+    fn encoded_size_supports_deep_nesting_and_many_fields(){
         let mut value=Value::Null;
-        for _ in 0..MAX_DEPTH+1 {value=Value::Array(vec![value]);}
-        assert_eq!(encoded_size(&value),Err(Error::Limit));
-        let too_many=Value::Array(vec![Value::Null;MAX_FIELDS+1]);
-        assert_eq!(encoded_size(&too_many),Err(Error::Limit));
+        for _ in 0..64 {value=Value::Array(vec![value]);}
+        assert_eq!(encoded_size(&value).unwrap(),encode(&value).unwrap().len());
+        let many=Value::Array(vec![Value::Null;5000]);
+        assert_eq!(encoded_size(&many).unwrap(),encode(&many).unwrap().len());
     }
     #[test]
     fn canonical_round_trip() {

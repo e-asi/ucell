@@ -41,11 +41,11 @@ fn decode_hex(text:&str)->Result<Vec<u8>,String>{
   u8::from_str_radix(s,16).map_err(|e|e.to_string())
  }).collect()
 }
-const MAX_KEY_FILE_BYTES:u64=1024;
-const MAX_MANIFEST_BYTES:u64=1024*1024;
-const MAX_BUNDLE_BYTES:u64=64*1024*1024;
-const MAX_PACK_DEPTH:usize=32;
-const MAX_PACK_ENTRIES:usize=1024;
+const MAX_KEY_FILE_BYTES:u64=u64::MAX;
+const MAX_MANIFEST_BYTES:u64=u64::MAX;
+const MAX_BUNDLE_BYTES:u64=u64::MAX;
+const MAX_PACK_DEPTH:usize=usize::MAX;
+const MAX_PACK_ENTRIES:usize=usize::MAX;
 
 fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>,String>{
  use std::io::Read;

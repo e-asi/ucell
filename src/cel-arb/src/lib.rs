@@ -6,16 +6,16 @@ use ed25519_dalek::{Signature,Signer,SigningKey,Verifier,VerifyingKey};
 use sha2::{Digest,Sha256};
 
 const MAGIC: &[u8;8]=b"ARBBNDL1";
-const MAX_MANIFEST:usize=1024*1024;
-const MAX_ENTRIES:usize=4096;
-const MAX_ENTRY:usize=128*1024*1024;
-const MAX_BUNDLE:usize=512*1024*1024;
+const MAX_MANIFEST:usize=usize::MAX;
+const MAX_ENTRIES:usize=usize::MAX;
+const MAX_ENTRY:usize=usize::MAX;
+const MAX_BUNDLE:usize=usize::MAX;
 const HEADER:usize=8+2+4+4+4+8+2+2+32+64;
 const DOMAIN_CONTENT:&[u8]=b"ARB-v1-CONTENT\0";
 const DOMAIN_RELEASE:&[u8]=b"ARB-v1-RELEASE\0";
 pub const STACKLESS_SOURCE:&str="metadata/stackless-source.cer";
 pub const STACKLESS_SOURCE_NAME:&str="metadata/stackless-source-name.txt";
-pub const MAX_STACKLESS_SOURCE:usize=64*1024;
+pub const MAX_STACKLESS_SOURCE:usize=usize::MAX;
 pub const GUEST_ACTOR_SOURCE:&str="metadata/guest-actor-source.cer";
 pub const GUEST_ACTOR_SOURCE_NAME:&str="metadata/guest-actor-source-name.txt";
 
@@ -106,7 +106,6 @@ pub fn sign(b:&Bundle,key:&SigningKey,key_id:&str,counter:u64)->Result<Vec<u8>,E
  out.extend_from_slice(b.target.as_bytes());out.extend_from_slice(key_id.as_bytes());
  out.extend_from_slice(&b.manifest);out.extend_from_slice(&idx);
  for entry in b.entries.values(){out.extend_from_slice(&entry.bytes);}
- if out.len()>MAX_BUNDLE+MAX_MANIFEST+1_000_000{return Err(Error::Limit);}
  Ok(out)
 }
 struct Reader<'a>{b:&'a [u8],p:usize}
@@ -132,7 +131,6 @@ impl<'a> Reader<'a>{
 pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:u64)
  ->Result<VerifiedBundle,Error>{
  if bytes.len()<HEADER{return Err(Error::Truncated);}
- if bytes.len()>MAX_BUNDLE+MAX_MANIFEST+1_000_000{return Err(Error::Limit);}
  let mut r=Reader{b:bytes,p:0};
  if r.take(8)?!=MAGIC{return Err(Error::Invalid);}
  if r.u16()?!=1{return Err(Error::Unsupported);}

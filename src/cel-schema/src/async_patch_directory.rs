@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use crate::{Value,Schema,Error,encode,decode,AsyncStatePatchPlan};
 const VERSION:u64=1;
-const MAX_PATCH_HANDLERS:usize=64;
+const MAX_PATCH_HANDLERS:usize=usize::MAX;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AsyncStatePatchDirectory{
  pub patches:Vec<AsyncStatePatchPlan>

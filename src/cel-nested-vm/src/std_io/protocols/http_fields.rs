@@ -35,7 +35,7 @@ pub(super) fn check_body(
 
 pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
     let Value::Vector{elements,..}=value else{return Err("expected header pairs".into());};
-    if elements.len()%2!=0 || elements.len()>200{return Err("expected at most 100 header pairs".into());}
+    let max_headers=celc_mir::http::max_http_headers();if elements.len()%2!=0 || elements.len()>max_headers.saturating_mul(2){return Err(format!("expected at most {max_headers} header pairs"));}
     let mut fields=HeaderMap::new();
     let mut it=elements.into_iter();
     while let Some(key)=it.next(){

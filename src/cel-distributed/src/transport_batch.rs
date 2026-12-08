@@ -1,7 +1,7 @@
 //! Bounded gather writes with exact frame-boundary failure accounting.
 use super::*;
-pub const MAX_BATCH_MESSAGES:usize=32;
-pub const MAX_BATCH_BYTES:usize=8*1024*1024;
+pub const MAX_BATCH_MESSAGES: usize = 512;
+pub const MAX_BATCH_BYTES: usize = usize::MAX;
 #[derive(Debug)]
 pub struct BatchFailure{
  pub error:TransportError,

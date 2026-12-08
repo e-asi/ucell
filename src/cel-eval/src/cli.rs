@@ -361,7 +361,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
   result.runtime.actor=Some(ActorEntry{actor:actor.ok_or("--handler/--arg requires --actor")?,
    handler:handler.ok_or("--actor requires --handler")?,arguments:call_args});
  }
- if !result.request_checks.is_empty()&&(result.command!="serve"||result.request_checks.iter().map(String::len).sum::<usize>()>MAX_SOURCE_BYTES){return Err("request checks require serve and at most 64 KiB total source".into());}
+ if !result.request_checks.is_empty()&&result.command!="serve"{return Err("request checks require serve".into());}
  if result.runtime.async_snippet&&(result.command!="eval"||result.program||result.runtime.actor.is_some()){
   return Err("--async requires eval snippet mode".into());
  }
@@ -489,7 +489,7 @@ fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
  }
  status
 }
-const MAX_JSON_BYTES:usize=8*1024*1024;
+const MAX_JSON_BYTES: usize = usize::MAX;
 pub(crate) fn quote_json(value:&str)->std::result::Result<String,()>{let mut json=Json::new();json.string(value)?;Ok(json.text)}
 pub(crate) fn json_result(shape:&ValueShape,value:&Value)->std::result::Result<String,String>{
  let mut json=Json::new();

@@ -19,8 +19,8 @@ impl Registry {
             if matches!(name, "Scalar" | "Integer" | "Bool") {
                 return Ok(());
             }
-            if active.len() >= 32 || active.contains(name) {
-                return fail("cyclic supertrait hierarchy or inheritance depth exceeds 32");
+            if active.contains(name) {
+                return fail("cyclic supertrait hierarchy");
             }
             if !seen.insert(name.into()) {
                 return Ok(());

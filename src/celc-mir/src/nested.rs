@@ -3548,9 +3548,7 @@ fn lower_entry(
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
   let recoverable=captures.is_some();
   let capture_names=captures.unwrap_or_default().to_vec();
-  if capture_names.len()>64{
-   return fail("Actor return captures exceed 64 state fields");
-  }
+  
   let mut seen=HashSet::new();
   let mut captured=Vec::new();
   for name in &capture_names{

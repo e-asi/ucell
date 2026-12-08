@@ -28,7 +28,7 @@ const LIST: u8 = 3;
 const RESPONSE: u8 = 0x80;
 const HEADER_SIZE: usize = 16;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_TIMEOUT: Duration = Duration::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -120,7 +120,7 @@ impl DiscoveryConfig {
             || self.max_registrations >= self.max_connections
         {
             return Err(Error::InvalidConfig(
-                "registration limit must be in 1..=128 and below connection limit",
+                "registration limit must be positive and below connection limit",
             ));
         }
         Ok(())
@@ -129,7 +129,7 @@ impl DiscoveryConfig {
 
 fn timeout(value: Duration) -> Result<(), Error> {
     if value.is_zero() || value > MAX_TIMEOUT {
-        return Err(Error::InvalidConfig("timeout must be positive and at most 60 seconds"));
+        return Err(Error::InvalidConfig("timeout must be positive"));
     }
     Ok(())
 }

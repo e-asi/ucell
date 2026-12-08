@@ -13,7 +13,7 @@ use super::CodegenError;
 
 type Result<T> = std::result::Result<T, CodegenError>;
 const PREFIX: &str = "__cel_actor_";
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = usize::MAX;
 fn fail<T>(reason: impl Into<String>) -> Result<T> { Err(CodegenError(reason.into())) }
 fn source_name(name: &str) -> Result<()> {
     if name == "state" || name.starts_with(PREFIX) {

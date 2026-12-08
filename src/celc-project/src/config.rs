@@ -147,12 +147,7 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 fn scan_cer_files(root: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
     let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
-        visited += 1;
-        if visited > 512 {
-            return Err("project directory scan exceeded 512 directories".into());
-        }
         let entries = fs::read_dir(&dir)
             .map_err(|e| format!("cannot read directory {}: {e}", dir.display()))?;
         for entry in entries.flatten() {

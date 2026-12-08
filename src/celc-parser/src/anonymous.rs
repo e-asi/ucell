@@ -34,7 +34,6 @@ impl Parser<'_> {
         let mut params = Vec::new();
         let mut inferred = Vec::new();
         while !self.at(")") {
-            if params.len() >= 256 { return self.fail("too many parameters (maximum 256)"); }
             let name = self.binding_name()?;
             let ty = if self.eat(":") { self.ty()? } else {
                 let name = format!("{LAMBDA_INPUT}{}", params.len());

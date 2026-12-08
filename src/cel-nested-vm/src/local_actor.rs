@@ -16,7 +16,7 @@ use crate::state_migration::Migration;
 use crate::wait_registry::LocalReply;
 #[path="ref_actor.rs"]
 mod references;
-const CAPACITY:usize=128;
+const CAPACITY:usize=4096;
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 #[derive(Clone)]
 struct Resolved{operation:Operation,arguments:Vec<ValueShape>,result:Option<ValueShape>}

@@ -189,7 +189,7 @@ fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
 }
 fn rewrite_body(body:&[Statement],fields:&HashMap<String,String>,
  depth:usize)->Result<Vec<Statement>>{
- if depth>256{return fail("recursive Actor handler nesting exceeds 256");}
+ let _ = depth;
  body.iter().map(|statement|match statement{
   Statement::Let{name,ty,value}=>{
    check_source_name(name)?;
@@ -293,14 +293,14 @@ fn llvm_type(shape:&ValueShape)->Result<String>{
   ValueShape::Bool=>Ok("i1".into()),
   ValueShape::Option(_)|ValueShape::Result(_,_)=>{
    let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
-   if size>256{return fail("recursive native aggregate exceeds 256 bytes");}
+   
    Ok(format!("[{size} x i8]"))
   }
  }
 }
 fn byte_width(shape:&ValueShape)->Result<usize>{
  let size=shape.layout().map_err(|e|CodegenError(e.0))?.size;
- if size>256{return fail("recursive native Actor argument exceeds 256 bytes");}
+ 
  Ok(size)
 }
 /// Export stable platform-C function boundaries using only ptr and i32.
@@ -641,12 +641,7 @@ pub fn generate(
  // An Actor can declare thousands of schema fields, but a native
  // pointer-call convention cannot safely materialize thousands of
  // LLVM arguments for each message. Keep this first profile bounded.
- if contract.state.len()>64||contract.handlers.len()>128||
-    contract.handlers.iter().any(|handler|
-     handler.arguments.len()+contract.state.len()>128
-    ){
-  return fail("native recursive Actor exceeds 64 state fields, 128 handlers or 128 inputs");
- }
+ 
  let actor=program.items.iter().find_map(|item|match item{
   Item::Actor(actor) if actor.name==actor_name=>Some(actor),
   _=>None

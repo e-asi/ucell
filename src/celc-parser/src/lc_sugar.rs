@@ -140,9 +140,6 @@ impl Parser<'_> {
                 let first = self.case_pattern_with_alias()?;
                 let mut alternatives = vec![first];
                 while self.eat("|") {
-                    if alternatives.len() >= 256 {
-                        return self.fail("maybe else exceeds 256 pattern alternatives");
-                    }
                     alternatives.push(self.case_pattern_with_alias()?);
                 }
                 if alternatives.len() > 1 {
@@ -158,9 +155,6 @@ impl Parser<'_> {
                 let mut iter = alternatives.into_iter();
                 let (first_pat, first_alias) = iter.next().expect("at least one else pattern");
                 let (first_arm, control) = self.pattern_branch(first_pat, true)?;
-                if else_arms.len().saturating_add(1+iter.len())>4096{
-                    return self.fail("maybe else exceeds 4096 arms");
-                }
                 self.charge_pattern_expansion(&first_arm.body, first_arm.guard.as_ref(), iter.len())?;
                 let first=else_arms.len();
                 else_arms.push((first_arm, first_alias));

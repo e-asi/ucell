@@ -10,7 +10,7 @@ const MAGIC:&[u8;8]=b"CELWIRE1";
 const WIRE_MAJOR:u16=1;
 const HEADER_WITHOUT_DIGEST:usize=8+2+2+16+4+4+16+4;
 const HEADER:usize=HEADER_WITHOUT_DIGEST+32;
-pub const MAX_FRAME:usize=1024*1024;
+pub const MAX_FRAME:usize=(u32::MAX as usize)-4;
 
 pub mod response;
 pub use response::{WireResponse,ResponseStatus,ResponseError};

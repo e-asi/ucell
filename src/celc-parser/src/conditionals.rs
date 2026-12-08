@@ -2,7 +2,7 @@
 use super::{macros, syntax_boundaries, Diagnostic, Kind, MacroDefinitions, Token};
 use std::{borrow::Cow, collections::HashSet, ops::Range};
 
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = usize::MAX;
 
 pub struct ConditionalError {
     pub diagnostic: Diagnostic,

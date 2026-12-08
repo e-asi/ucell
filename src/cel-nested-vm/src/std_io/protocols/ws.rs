@@ -52,9 +52,7 @@ fn handshake_info(path: &str, selected: &str, headers: &HeaderMap) -> Result<Vec
         .fold(path.len() + selected.len(), |n, (key, value)| {
             n + key.as_str().len() + value.len()
         });
-    if size > 16 * 1024 || headers.len() > 100 {
-        return Err("WebSocket handshake metadata exceeds 16 KiB or 100 fields".into());
-    }
+    let max_bytes=celc_mir::http::max_http_header_bytes();let max_headers=celc_mir::http::max_http_headers();if size > max_bytes || headers.len() > max_headers { return Err(format!("WebSocket handshake metadata exceeds {max_bytes} bytes or {max_headers} fields")); }
     let mut info = vec![path.as_bytes().to_vec(), selected.as_bytes().to_vec()];
     for (key, value) in headers {
         info.push(key.as_str().as_bytes().to_vec());

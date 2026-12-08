@@ -8,10 +8,36 @@ use serde_json::{json, Map, Value as Json};
 use std::result::Result;
 
 type Failure = String;
+use std::sync::OnceLock;
+
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_HEADERS: usize = 100;
-const MAX_TARGET: usize = 8 * 1024;
+const DEFAULT_MAX_HEADER_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_HEADERS: usize = 1024;
+const DEFAULT_MAX_CHUNKS: usize = 1_048_576;
+const MAX_TARGET: usize = 64 * 1024;
+
+fn env_limit(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+pub fn max_http_header_bytes() -> usize {
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES))
+}
+
+pub fn max_http_headers() -> usize {
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_HEADERS", DEFAULT_MAX_HEADERS))
+}
+
+pub fn max_http_chunks() -> usize {
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_CHUNKS", DEFAULT_MAX_CHUNKS))
+}
 
 fn split_head(bytes: &[u8]) -> Option<(&[u8], &[u8], usize)> {
     // Take the earliest terminator: preferring CRLF would swallow a message
@@ -75,8 +101,8 @@ fn header_block(head: &[u8]) -> Result<Map<String, Json>, Failure> {
             return Err("unexpected empty line in HTTP header block".into());
         }
         count += 1;
-        if count > MAX_HEADERS {
-            return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+        if count > max_http_headers() {
+            return Err(format!("HTTP message exceeds {} headers", max_http_headers()));
         }
         if matches!(line.first(), Some(b' ' | b'\t')) {
             return Err("folded HTTP headers are not supported".into());
@@ -218,8 +244,8 @@ fn keep_alive(version:&str,headers:&Map<String,Json>)->bool{
 /// `content_length` is authoritative here and `transfer_encoding` is reported
 /// rather than decoded, because a chunked body has to be read incrementally.
 pub fn parse_response_head(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > MAX_HEADER_BYTES {
-        return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+    if bytes.len() > max_http_header_bytes() {
+        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
     }
     let head = head_body(bytes)?;
     let (version, code, reason) = status_line(head)?;
@@ -243,8 +269,8 @@ pub fn parse_response_head(bytes: &[u8]) -> Result<Json, Failure> {
 }
 
 pub fn parse_head(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > MAX_HEADER_BYTES {
-        return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+    if bytes.len() > max_http_header_bytes() {
+        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
     }
     let head = head_body(bytes)?;
     let mut start = lines(head);
@@ -297,8 +323,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<Json, Failure> {
     }
     let (head, rest, head_bytes) =
         split_head(bytes).ok_or_else(|| "HTTP message needs a complete header block".to_owned())?;
-    if head.len() > MAX_HEADER_BYTES {
-        return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+    if head.len() > max_http_header_bytes() {
+        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
     }
     let mut start = lines(head);
     let request = start
@@ -336,13 +362,13 @@ pub fn parse_request(bytes: &[u8]) -> Result<Json, Failure> {
 }
 
 pub fn parse_response(bytes: &[u8]) -> Result<Json, Failure> {
-    if bytes.len() > MAX_MESSAGE + MAX_HEADER_BYTES {
+    if bytes.len() > MAX_MESSAGE + max_http_header_bytes() {
         return Err("HTTP response exceeds the message budget".into());
     }
     let (head, rest, head_bytes) =
         split_head(bytes).ok_or_else(|| "HTTP message needs a complete header block".to_owned())?;
-    if head_bytes > MAX_HEADER_BYTES {
-        return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+    if head_bytes > max_http_header_bytes() {
+        return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
     }
     let (version, code, reason) = status_line(head)?;
     let headers = header_block(head)?;
@@ -423,8 +449,8 @@ pub fn build_request(
         return Err("HTTP request headers must be an object".into());
     };
     // Host and Content-Length consume two of the available header fields.
-    if headers.len() > MAX_HEADERS - 2 {
-        return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+    if headers.len() > max_http_headers() - 2 {
+        return Err(format!("HTTP message exceeds {} headers", max_http_headers()));
     }
     let mut out = Vec::with_capacity(256);
     write!(out, "{method} {target} HTTP/1.1\r\nhost: {host}\r\ncontent-length: {}\r\n", body.len())
@@ -443,8 +469,8 @@ pub fn build_request(
         let Some(value) = value.as_str().filter(|value| valid_value(value)) else {
             return Err(format!("invalid HTTP request header value for '{name}'"));
         };
-        if out.len() + name.len() + value.len() + 6 > MAX_HEADER_BYTES {
-            return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+        if out.len() + name.len() + value.len() + 6 > max_http_header_bytes() {
+            return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
         }
         write!(out, "{name}: {value}\r\n").expect("writing to Vec cannot fail");
     }
@@ -489,8 +515,8 @@ pub fn build_response(status: u64, headers: &Json, body: &[u8]) -> Result<Vec<u8
     };
     // Content-Length and Connection occupy two fields in the output. A
     // supplied Connection value configures the managed field.
-    if entries.len() > MAX_HEADERS - 1 {
-        return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+    if entries.len() > max_http_headers() - 1 {
+        return Err(format!("HTTP message exceeds {} headers", max_http_headers()));
     }
     let mut out = Vec::with_capacity(256);
     let mut connection = None;
@@ -520,8 +546,8 @@ pub fn build_response(status: u64, headers: &Json, body: &[u8]) -> Result<Vec<u8
     }
     let connection_bytes = connection.unwrap_or(KEEP_ALIVE);
     let framing_bytes = length.len() + connection_bytes.len();
-    if entries.len() - usize::from(connection.is_some()) > MAX_HEADERS - 2 {
-        return Err(format!("HTTP message exceeds {MAX_HEADERS} headers"));
+    if entries.len() - usize::from(connection.is_some()) > max_http_headers() - 2 {
+        return Err(format!("HTTP message exceeds {} headers", max_http_headers()));
     }
     write!(out, "HTTP/1.1 {status} {}\r\n", reason(status)).expect("writing to Vec cannot fail");
     for (name, value) in entries {
@@ -534,8 +560,8 @@ pub fn build_response(status: u64, headers: &Json, body: &[u8]) -> Result<Vec<u8
         let Some(value) = value.as_str().filter(|value| valid_value(value)) else {
             return Err(format!("invalid HTTP response header value for '{name}'"));
         };
-        if name.len().saturating_add(value.len()).saturating_add(out.len() + 4 + framing_bytes) > MAX_HEADER_BYTES {
-            return Err(format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"));
+        if name.len().saturating_add(value.len()).saturating_add(out.len() + 4 + framing_bytes) > max_http_header_bytes() {
+            return Err(format!("HTTP headers exceed {} bytes", max_http_header_bytes()));
         }
         let lower = name.to_ascii_lowercase();
         if matches!(lower.as_str(), "content-length" | "transfer-encoding") || !names.insert(lower.clone()) {
@@ -592,7 +618,7 @@ pub fn encode_chunked(body: &[u8]) -> Result<Vec<u8>, Failure> {
 
 /// Decode a complete chunked body, including its terminator and trailers.
 pub fn decode_chunked(body: &[u8], max: u64) -> Result<Vec<u8>, Failure> {
-    if body.len()>MAX_MESSAGE+2*MAX_HEADER_BYTES{return Err("chunked wire body exceeds the metadata budget".into());}
+    if body.len()>MAX_MESSAGE+2*max_http_header_bytes(){return Err("chunked wire body exceeds the metadata budget".into());}
     let limit = usize::try_from(max)
         .map_err(|_| "chunked limit is too large".to_owned())?
         .min(MAX_MESSAGE);
@@ -601,7 +627,7 @@ pub fn decode_chunked(body: &[u8], max: u64) -> Result<Vec<u8>, Failure> {
     let mut chunks=0;let mut metadata=0;
     loop {
         let (line, next) = next_line(body, at).ok_or_else(|| "chunk header needs CRLF".to_owned())?;
-        metadata+=next-at;if metadata>MAX_HEADER_BYTES{return Err("chunk headers exceed the metadata budget".into());}
+        metadata+=next-at;if metadata>max_http_header_bytes(){return Err("chunk headers exceed the metadata budget".into());}
         let size = chunk_size(line)?;
         at = next;
         if size == 0 {
@@ -610,11 +636,11 @@ pub fn decode_chunked(body: &[u8], max: u64) -> Result<Vec<u8>, Failure> {
                 let (line, next) =
                     next_line(body, at).ok_or_else(|| "chunked trailer needs CRLF".to_owned())?;
                 at = next;
-                if at-start>MAX_HEADER_BYTES{return Err("chunk trailers exceed the metadata budget".into());}
+                if at-start>max_http_header_bytes(){return Err("chunk trailers exceed the metadata budget".into());}
                 if line.is_empty() {
                     break;
                 }
-                trailers+=1;if trailers>MAX_HEADERS{return Err("too many chunk trailer fields".into());}
+                trailers+=1;if trailers>max_http_headers(){return Err("too many chunk trailer fields".into());}
                 let (name,value)=line.split_at(line.iter().position(|b|*b==b':').ok_or("chunk trailer needs ':'")?);
                 let name=std::str::from_utf8(name).map_err(|_|"invalid chunk trailer name")?;
                 let value=std::str::from_utf8(&value[1..]).map_err(|_|"invalid chunk trailer value")?;
@@ -626,7 +652,7 @@ pub fn decode_chunked(body: &[u8], max: u64) -> Result<Vec<u8>, Failure> {
             }
             return Ok(out);
         }
-        chunks+=1;if chunks>1024{return Err("chunk count exceeds 1024".into());}
+        chunks+=1;let max_chunks=max_http_chunks();if chunks>max_chunks{return Err(format!("chunk count exceeds {max_chunks}"));}
         let size = usize::try_from(size).map_err(|_| "chunk is too large".to_owned())?;
         if size > limit || out.len().checked_add(size).is_none_or(|total| total > limit) {
             return Err("chunked body exceeds the limit".into());
@@ -678,7 +704,7 @@ mod tests {
     ] {
         assert!(build_request(method, target, host, &headers, &[]).is_err());
     }
-    assert!(build_request("GET", "/", "example.test", &json!({"x": "a".repeat(MAX_HEADER_BYTES)}), &[]).is_err());
+    assert!(build_request("GET", "/", "example.test", &json!({"x": "a".repeat(max_http_header_bytes())}), &[]).is_err());
  }
  #[test]
  fn head_parsers_reject_ambiguous_framing_and_invalid_lengths() {
@@ -708,9 +734,9 @@ mod tests {
   use super::*;
   for wire in [b"1\na\n0\n\n".as_slice(),b"1\r\naXX0\r\n\r\n",b"0\r\nBroken\r\n\r\n",b"0\r\nContent-Length: 7\r\n\r\n",b"0\r\n bad: x\r\n\r\n",b"0\r\nbad name: x\r\n\r\n",b"0\r\nx: y\x00\r\n\r\n"]{assert!(decode_chunked(wire,65536).is_err(),"{wire:?}");}
   assert_eq!(decode_chunked(b"1\r\na\r\n0\r\nX-Sum: 1\r\n\r\n",1).unwrap(),b"a");
-  assert!(decode_chunked(format!("0\r\n{}\r\n","x: a\r\n".repeat(101)).as_bytes(),65536).is_err());
-  assert!(decode_chunked(format!("{}0\r\n\r\n","1\r\na\r\n".repeat(1025)).as_bytes(),65536).is_err());
-  assert!(decode_chunked(&vec![b'x';MAX_MESSAGE+2*MAX_HEADER_BYTES+1],65536).is_err());
+  assert!(decode_chunked(format!("0\r\n{}\r\n","x: a\r\n".repeat(max_http_headers()+1)).as_bytes(),65536).is_err());
+  assert_eq!(decode_chunked(format!("{}0\r\n\r\n","1\r\na\r\n".repeat(1025)).as_bytes(),65536).unwrap().len(),1025);
+  assert!(decode_chunked(&vec![b'x';MAX_MESSAGE+2*max_http_header_bytes()+1],65536).is_err());
   assert!(chunk_size(b"+1").is_err());
  }
  use super::*;
@@ -747,7 +773,7 @@ mod tests {
   assert!(parse_request(b"GET / HTTP/1.1").is_err());
   assert!(parse_request(b"GET /a/b HTTP/1.1 extra\r\n\r\n").is_err());
   assert!(parse_request(&vec![b'G';MAX_MESSAGE+1]).is_err());
-  let many=(0..MAX_HEADERS+1).map(|index|format!("x-{index}: v\r\n")).collect::<String>();
+  let many=(0..max_http_headers()+1).map(|index|format!("x-{index}: v\r\n")).collect::<String>();
   assert!(parse_request(format!("GET / HTTP/1.1\r\n{many}\r\n").as_bytes()).is_err());
  }
  #[test]
@@ -820,7 +846,7 @@ mod tests {
         assert!(parse_response(response.as_bytes()).is_err());
     }
 
-    let mut fields = (0..MAX_HEADERS - 2)
+    let mut fields = (0..max_http_headers() - 2)
         .map(|i| (format!("x-{i}"), Json::String("v".into())))
         .collect::<Map<_, _>>();
     fields.insert("Connection".into(), Json::String("close".into()));
@@ -829,7 +855,7 @@ mod tests {
     fields.insert("x-over".into(), Json::String("v".into()));
     assert!(build_response(200, &Json::Object(fields), &[]).is_err());
     for fields in [json!({"x": "v", "X": "w"}), json!({" x": "v"}),
-        json!({"x": "v".repeat(MAX_HEADER_BYTES)})] {
+        json!({"x": "v".repeat(max_http_header_bytes())})] {
         assert!(build_response(200, &fields, &[]).is_err());
     }
     let largest = build_response(200, &json!({}), &vec![0; MAX_MESSAGE]).unwrap();

@@ -20,8 +20,8 @@ use super::nested_llvm::{self,Writer};
 
 pub const FRAME_MAGIC:u64=u64::from_le_bytes(*b"CELS0001");
 pub const FRAME_HEADER_SIZE:usize=96;
-pub const MAX_STACKLESS_FRAME_BYTES:usize=128*1024;
-pub const MAX_STACKLESS_REGISTERS:usize=2048;
+pub const MAX_STACKLESS_FRAME_BYTES:usize=usize::MAX;
+pub const MAX_STACKLESS_REGISTERS:usize=usize::MAX;
 const MAX_NATIVE_STEPS:usize=65_536;
 const MAX_NATIVE_LINES:usize=350_000;
 // Bound duplicated code for the full-block path. Larger or non-scalar

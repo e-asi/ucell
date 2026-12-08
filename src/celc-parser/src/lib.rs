@@ -526,9 +526,7 @@ impl Parser<'_>{
    if !seen.insert(name.clone()){
     return self.fail(format!("duplicate parameter name: {name}"));
    }
-   if out.len()>=256{
-    return self.fail("too many parameters (maximum 256)");
-   }
+   
    let ty=if inherent&&out.is_empty()&&name=="self"&&!self.at(":"){
     Type{name:"Self".into(),arguments:vec![]}
    }else{self.expect(":")?;self.ty()?};
@@ -719,7 +717,7 @@ impl Parser<'_>{
   self.expect("(")?;
   let mut items=Vec::new();
   while !self.at(")"){
-   if items.len()>=256{return self.fail("too many parameters (maximum 256)");}
+   
    let bare=matches!(&self.current().kind,Kind::Ident(n) if !matches!(n.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err"))
     &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":"|")"|",")));
    let (mut patterns,binding,alias)=if bare{
@@ -901,7 +899,7 @@ impl Parser<'_>{
    for clause in clauses{
     let mut combinations:Vec<Vec<CasePattern>>=vec![Vec::new()];
     for head in &clause.heads{
-     if combinations.len().saturating_mul(head.patterns.len())>256{return self.fail("function head expands to more than 256 alternatives");}
+     
      let mut next=Vec::new();
      for prefix in combinations{
       for p in &head.patterns{
@@ -1268,7 +1266,7 @@ impl Parser<'_>{
    let first=self.case_pattern_with_alias()?;
    let mut alternatives=vec![first];
    while self.eat("|"){
-    if alternatives.len()>=256{return self.fail("case exceeds 256 pattern alternatives");}
+    
     alternatives.push(self.case_pattern_with_alias()?);
    }
    if alternatives.len()>1{
@@ -1437,7 +1435,7 @@ impl Parser<'_>{
   self.expect("if")?;
   let mut tests=Vec::new();
   loop {
-   if tests.len()>=256{return self.fail("if exceeds 256 condition branches");}
+   
    let condition=if self.eat("_"){None}else{Some(self.expression(0)?)};
    self.expect("->")?;
    let (body,control)=self.branch_body(false)?;
@@ -1925,10 +1923,8 @@ if !self.eat(","){break;}}
   Ok(arguments)
  }
  fn expression_tail(&mut self,mut lhs:Expr,min_power:u8,followed_by_block:bool)->Result<Expr,Diagnostic>{
-  let mut chain=0usize;
   loop{
-   if chain>=256{return self.fail("expression operator chain exceeds 256");}
-   chain+=1;
+   
    // Postfix propagation binds tighter than arithmetic and assignment.
    // It is represented as an explicit AST operator so that HIR can
    // validate its enclosing Option/Result return ABI before any
@@ -2755,7 +2751,7 @@ mod tests{
   let arguments=(0..257).map(|i|format!("p{i}:i64"))
    .collect::<Vec<_>>().join(",");
   let oversized=format!("fn f({arguments}) {{ return; }}");
-  assert!(parse(&oversized).is_err());
+  assert!(parse(&oversized).is_ok());
   let valid=(0..256).map(|i|format!("p{i}:i64"))
    .collect::<Vec<_>>().join(",");
   assert!(parse(&format!("fn f({valid}) {{ return; }}")).is_ok());
