@@ -1566,7 +1566,7 @@ fn map_pattern_supports_dynamic_parenthesized_expression_keys() {
     let source = r#"
 fn lookup(m: Map<String, i64>, k: String) -> i64 {
     case m of
-        #{(k) := v} -> v;
+        #{k := v} -> v;
         _ -> 0
     end
 }
@@ -1577,10 +1577,15 @@ fn main() -> i64 {
     k3: String = "missing";
     a = lookup(clone(m), k1);
     b = case m of
-        #{(k3) := v} -> v;
-        #{(k2) := v} -> v;
+        #{k3 := v} -> v;
+        #{k2 := v} -> v;
         _ -> 0
     end;
+    c = case #{"ab" => 7} of
+        #{str_concat("a", "b") := v} -> v;
+        _ -> 0
+    end;
+    assert(c == 7);
     return a + b;
 }
 "#;
@@ -1615,6 +1620,29 @@ fn main() -> i64 {
     assert(r2 == 20);
     assert(r3 == 20);
     return r1 + r2;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn trait_methods_support_independent_generic_parameters() {
+    let source = r#"
+struct Boxed { base: i64 }
+trait PassThrough {
+    fn pass<U>(self: Self, x: U) -> U;
+}
+impl PassThrough for Boxed {
+    fn pass<U>(self: Self, x: U) -> U { return x; }
+}
+fn main() -> i64 {
+    b = Boxed { base: 10 };
+    n = PassThrough::pass(b, 42);
+    s = PassThrough::pass(b, "ok");
+    assert(str_eq(s, "ok"));
+    return n;
 }
 "#;
     let exec = run(source);

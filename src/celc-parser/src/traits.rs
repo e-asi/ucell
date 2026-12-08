@@ -35,14 +35,13 @@ impl Parser<'_> {
             }
             self.eat("fn");
             let method = self.name()?;
-            if self.at("<") {
-                return self
-                    .fail("trait methods use Self; independent method generics are not supported");
-            }
+            let (m_type_params, m_type_bounds) = self.generic_params()?;
             let params = self.params()?;
             let output = self.return_type()?;
             let previous = self.type_scope.clone();
             self.type_scope.push(("Self".into(), Some(name.clone())));
+            self.type_scope
+                .extend(m_type_params.iter().cloned().zip(m_type_bounds.iter().cloned()));
             let previous_where = self.where_scope.clone();
             self.where_scope.extend(where_clause.clone());
             let (has_default, body) = if self.eat(";") {
@@ -62,8 +61,8 @@ impl Parser<'_> {
                 has_default,
                 function: Function {
                     name: method,
-                    type_params: vec![],
-                    type_bounds: vec![],
+                    type_params: m_type_params,
+                    type_bounds: m_type_bounds,
                     where_clause: vec![],
                     is_async: false,
                     public: true,
@@ -134,9 +133,9 @@ impl Parser<'_> {
             let is_async = self.eat("async");
             self.eat("fn");
             let f = self.function_with_receiver(true, is_async, false, inherent,false)?;
-            if !f.type_params.is_empty() || !f.where_clause.is_empty() {
+            if !f.where_clause.is_empty() {
                 return self
-                    .fail("impl methods inherit impl type parameters and where constraints");
+                    .fail("impl methods inherit impl where constraints");
             }
             if !names.insert(f.name.clone()) || methods.len() >= 64 {
                 return self.fail("duplicate impl method or more than 64 methods");

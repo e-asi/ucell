@@ -286,6 +286,8 @@ pub fn lower(p: &Program) -> Result<Program> {
             {
                 return fail("trait method must expose Self in parameters or result");
             }
+            let mut method_scope = vec!["Self".to_string()];
+            method_scope.extend(m.function.type_params.iter().cloned());
             for ty in m
                 .function
                 .params
@@ -293,8 +295,8 @@ pub fn lower(p: &Program) -> Result<Program> {
                 .map(|p| &p.ty)
                 .chain(m.function.output.iter())
             {
-                nominal::validate_signature_type(ty, &["Self".into()], p)?;
-                registry.validate_projections(ty, &[], &[], Some(&t.name))?;
+                nominal::validate_signature_type(ty, &method_scope, p)?;
+                registry.validate_projections(ty, &m.function.type_params, &m.function.type_bounds, Some(&t.name))?;
             }
         }
         let mut members = HashSet::new();
@@ -409,6 +411,34 @@ pub fn lower(p: &Program) -> Result<Program> {
                     i.trait_name, tm.function.name
                 ));
             };
+            if method.type_params.len() != tm.function.type_params.len() {
+                return fail(format!(
+                    "impl method {} generic parameter count does not match its trait signature",
+                    method.name
+                ));
+            }
+            for mp in &method.type_params {
+                if i.type_params.contains(mp) || mp == "Self" {
+                    return fail(format!(
+                        "impl method {} generic parameter {} shadows impl scope",
+                        method.name, mp
+                    ));
+                }
+            }
+            if !method.type_params.is_empty() {
+                let mut rename = b.clone();
+                for (tp, mp) in tm.function.type_params.iter().zip(&method.type_params) {
+                    rename.insert(tp.clone(), mp.clone());
+                }
+                for p in &mut expected.params {
+                    p.ty = substitute(&p.ty, &rename)?;
+                }
+                expected.output = expected
+                    .output
+                    .as_ref()
+                    .map(|t| substitute(t, &rename))
+                    .transpose()?;
+            }
             for p in &mut method.params {
                 p.ty = substitute(&p.ty, &b)?;
             }
@@ -437,13 +467,19 @@ pub fn lower(p: &Program) -> Result<Program> {
             }
             nominal::substitute_body(&mut method.body, &b)?;
             method.name = method_name(i, &tm.function.name)?;
+            let own_type_params = std::mem::take(&mut method.type_params);
+            let own_type_bounds = std::mem::take(&mut method.type_bounds);
             method.type_params = i.type_params.clone();
+            method.type_params.extend(own_type_params);
             method.type_bounds = i
                 .type_bounds
                 .iter()
                 .map(|v| requirements::substitute_bound(v.as_deref(), &b))
                 .collect::<Result<_>>()?;
             registry.add_implicit_self_bound(i, &mut method.type_bounds)?;
+            for v in &own_type_bounds {
+                method.type_bounds.push(requirements::substitute_bound(v.as_deref(), &b)?);
+            }
             method.where_clause = i
                 .where_clause
                 .iter()

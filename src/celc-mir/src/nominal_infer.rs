@@ -3,7 +3,7 @@ impl State{
  pub(super) fn trait_infer(&self,e:&Expr,locals:&HashMap<String,String>)->Option<String>{
   let Expr::Call{callee,arguments}=e else{return None};let Expr::Variable(name)=callee.as_ref()else{return None};
   let (declaring,method)=self.traits.method(name).ok()??;if method.params.len()!=arguments.len(){return None;}
-  let vars=HashSet::from(["Self".into()]);let mut b=HashMap::new();
+  let mut vars=HashSet::from(["Self".into()]); for tp in &method.type_params{vars.insert(tp.clone());} let mut b=HashMap::new();
   for(p,a)in method.params.iter().zip(arguments){let hint=resolved_hint(&p.ty,&vars,&b);if let Some(actual)=self.infer_argument(a,locals,hint.as_deref()){bind_formal(&p.ty,&actual,&vars,&mut b).ok()?;}}
   self.traits.extend_bindings(&["Self".into()],&[Some(declaring)],&mut b).ok()?;
   type_name(&substitute(method.output.as_ref()?,&b).ok()?).ok()
@@ -118,7 +118,7 @@ impl State{
   }}}
   if let Expr::Call{callee,arguments}=e{if let Expr::Variable(name)=callee.as_ref(){if let Some((declaring,method))=self.traits.method(name)?{
    if method.params.len()!=arguments.len(){return fail("trait method argument count mismatch");}
-   let vars=HashSet::from(["Self".into()]);let mut b=HashMap::new();
+   let mut vars=HashSet::from(["Self".into()]); for tp in &method.type_params{vars.insert(tp.clone());} let mut b=HashMap::new();
    if let(Some(out),Some(want))=(&method.output,expected){bind_formal(out,want,&vars,&mut b)?;}
    for(p,a)in method.params.iter().zip(arguments){let hint=resolved_hint(&p.ty,&vars,&b);if let Some(actual)=self.infer_argument(a,locals,hint.as_deref()){bind_formal(&p.ty,&actual,&vars,&mut b)?;}}
    self.traits.extend_bindings(&["Self".into()],&[Some(declaring)],&mut b)?;

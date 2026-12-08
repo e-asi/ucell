@@ -795,13 +795,7 @@ impl Parser<'_> {
             let mut entries = Vec::new();
             while !self.eat("}") {
                 let raw = self.expression(3)?;
-                let key = if let Some(lit) = literal_key(raw.clone()) {
-                    lit
-                } else if let Expr::Group(inner) = raw {
-                    *inner
-                } else {
-                    return self.fail("Map pattern key must be a literal or parenthesized expression `(key)`");
-                };
+                let key = literal_key(raw.clone()).unwrap_or(raw);
                 if entries.iter().any(|(old, _)| old == &key) { return self.fail("duplicate Map pattern key"); }
                 self.expect(":=")?;
                 entries.push((key, self.list_element_pattern(depth + 1)?));
@@ -2131,7 +2125,7 @@ mod tests {
     fn rejects_invalid_list_patterns_and_reserved_bindings() {
         for pattern in ["[head,]", "[head | tail | more]", "[head | 1]", "[head | [tail]",
             "{a, b", "Point {x: a, x: b}", "#{'key' := a, 'key' := b}", "#{1 := a, (1) := b}",
-            "#{key := a}", "#{'key' => a}"] {
+            "#{'key' => a}"] {
             let source = format!("fn main()->i64 {{ case items of {pattern} -> 1; _ -> 0 end }}");
             assert!(parse(&source).is_err(), "accepted {pattern}");
         }

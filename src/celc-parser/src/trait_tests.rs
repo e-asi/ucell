@@ -92,11 +92,11 @@ fn trait_metadata_rejects_duplicates_method_generics_and_private_heap_access() {
     for source in [
         "trait A{fn f(value:Self);fn f(value:Self);}",
         "trait A{}",
-        "trait A{fn f<T>(value:T);}",
-        "impl A for String{fn f<T>(value:T){}}",
         "struct Heap<T>{value:T}",
         "fn f(value:u64){value.__cel_heap_bytes;}",
     ] {
         assert!(parse(source).is_err(), "{source}");
     }
+    assert!(parse("trait A{fn f<T>(self:Self, value:T)->T;}").is_ok());
+    assert!(parse("impl A for String{fn f<T>(self:Self, value:T)->T{value}}").is_ok());
 }
