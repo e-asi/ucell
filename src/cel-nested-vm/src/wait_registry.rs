@@ -396,11 +396,11 @@ impl WaitRegistry{
   &self,source:WaitSource,code:Arc<CodeImage>,
   runnable:Arc<dyn Runnable>,deadline:Option<Instant>
  )->Result<WaitTicket,WaitError>{
-  self.register_at(source,code,runnable,deadline,None)
+  self.register_at(source,code,runnable,deadline,None,None)
  }
  fn register_at(
   &self,source:WaitSource,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
-  deadline:Option<Instant>,timer_at:Option<Instant>
+  deadline:Option<Instant>,timer_at:Option<Instant>,timer_owner:Option<u64>
  )->Result<WaitTicket,WaitError>{
   let shard_idx=shard_of_source(&source);
   let mut s=loop{
@@ -430,7 +430,15 @@ impl WaitRegistry{
   let mut sharded_timer=None;
   let wheel_handle=effective.and_then(|(at,_)|{
    if let Some(svc)=self.sharded_timers.get(){
-    if let Ok(tid)=svc.schedule_ticket_at(shard_idx,at,ticket.0){
+    let scheduled=match timer_owner{
+     Some(owner)=>{
+      let h=owner.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+      let owner_shard=(h^(h>>32)) as usize;
+      svc.schedule_ticket_at(owner_shard,at,ticket.0)
+     }
+     None=>svc.schedule_ticket_local_at(at,ticket.0),
+    };
+    if let Ok(tid)=scheduled{
      sharded_timer=Some(tid);
      return None;
     }
@@ -454,7 +462,16 @@ impl WaitRegistry{
   &self,id:u64,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
   at:Instant,deadline:Option<Instant>
  )->Result<WaitTicket,WaitError>{
-  self.register_at(WaitSource::Timer(id),code,runnable,deadline,Some(at))
+  self.register_at(WaitSource::Timer(id),code,runnable,deadline,Some(at),None)
+ }
+ /// Register a clock-driven timer pinned to a stable `owner` (e.g. Actor ID)
+ /// so all timers from the same Actor route to the same sharded timer wheel
+ /// and fire in strict FIFO order for equal deadlines, matching Erlang/OTP.
+ pub fn register_timer_for(
+  &self,owner:u64,id:u64,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
+  at:Instant,deadline:Option<Instant>
+ )->Result<WaitTicket,WaitError>{
+  self.register_at(WaitSource::Timer(id),code,runnable,deadline,Some(at),Some(owner))
  }
  /// Retire an owner's wait without enqueueing work. Drop code/task pins
  /// outside the registry lock. Exact tickets cannot affect replacement waits.
@@ -1742,6 +1759,50 @@ mod tests{
   let stats=registry.stats();
   assert_eq!(stats.registered,0);
   assert_eq!(stats.deadline_entries,0);
+  scheduler.shutdown();
+ }
+ #[test]
+ fn same_owner_equal_deadline_timers_route_to_one_sharded_wheel(){
+  let mut scheduler=Scheduler::new(1,64);
+  let registry=Arc::new(WaitRegistry::new(scheduler.handle(),128).unwrap());
+  registry.enable_sharded_timers(4);
+  let fired=CountJob::new();
+  let same_deadline=Instant::now()+Duration::from_millis(15);
+  let owner:u64=0xDEAD_BEEF;
+  let mut tickets=Vec::with_capacity(64);
+  // Register first 32 on main thread, next 32 on another thread (simulating Actor migration).
+  for id in 1..=32u64{
+   tickets.push(registry.register_timer_for(owner,id,image(),fired.clone(),same_deadline,None).unwrap());
+  }
+  let reg2=Arc::clone(&registry);
+  let job2=fired.clone();
+  let migrated=thread::spawn(move||{
+   let mut more=Vec::with_capacity(32);
+   for id in 33..=64u64{
+    more.push(reg2.register_timer_for(owner,id,image(),job2.clone(),same_deadline,None).unwrap());
+   }
+   more
+  }).join().unwrap();
+  tickets.extend(migrated);
+  // Verify every timer for this owner was routed to the exact same ShardedTimerService worker.
+  let mut assigned_worker=None;
+  for &ticket in &tickets{
+   let shard=lock(&registry.shard(shard_of_ticket(ticket)).state);
+   if let Some(entry)=shard.entries.get(&ticket){
+    if let Some(tid)=entry.sharded_timer{
+     if let Some(expected)=assigned_worker{
+      assert_eq!(tid.worker,expected,"same-owner timers must share one timer worker for FIFO order");
+     }else{
+      assigned_worker=Some(tid.worker);
+     }
+    }
+   }
+  }
+  assert!(assigned_worker.is_some());
+  wait_count(&fired,64);
+  for ticket in tickets{
+   assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Timer);
+  }
   scheduler.shutdown();
  }
 }

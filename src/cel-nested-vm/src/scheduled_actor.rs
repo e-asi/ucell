@@ -1223,7 +1223,7 @@ impl ScheduledActor{
    };
    let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
    let image=state.core.code_image();
-   let timer=match self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()){
+   let timer=match self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()){
     Ok(timer)=>Some(timer),
     Err(e)=>{
      if let Some(refs)=self.direct_refs.get(){if let Some(entry)=lock(refs).remove_entry(&reference){entry.cancel();}}
@@ -1330,7 +1330,7 @@ impl ScheduledActor{
           let id=fresh()?;
           let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
           let image=state.core.code_image();
-          let timer=Some(self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
+          let timer=Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
           state.direct_receive=Some(Box::new(DirectReceiveWait{reference,actor_type:target_type,handler,unwrap:true,deadline:at,await_ticket:request.ticket,timer}));
           return Ok(());
          }
@@ -1453,7 +1453,7 @@ impl ScheduledActor{
          let id=fresh()?;
          let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
          let image=state.core.code_image();
-         Some(self.env.waits.register_timer(id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
+         Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
         }else{None};
         state.direct_receive=Some(Box::new(DirectReceiveWait{reference:selected,actor_type:target_type,handler,unwrap,deadline:at,await_ticket:request.ticket,timer}));
         return Ok(());
@@ -1495,7 +1495,7 @@ impl ScheduledActor{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
    if request.result_shape.is_some(){return Err(invalid("sleep_ms requires a void return"));}
    let at=now.checked_add(Duration::from_millis(*milliseconds)).ok_or_else(||invalid("timer overflow"))?;
-   let ticket=self.env.waits.register_timer(id,Arc::clone(&image),runnable,at,state.core.current_deadline());
+   let ticket=self.env.waits.register_timer_for(self as *const Self as u64,id,Arc::clone(&image),runnable,at,state.core.current_deadline());
    (ticket,WaitSource::Timer(id),false)
   }else{
    let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;

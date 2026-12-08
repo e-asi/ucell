@@ -216,3 +216,26 @@ fn global_capacity_is_enforced_and_reclaimed_across_shards_and_shutdown_drains()
     svc.shutdown();
     assert_eq!(drops.load(Ordering::Acquire), 250);
 }
+
+#[test]
+fn same_shard_equal_deadline_tickets_fire_strictly_fifo() {
+    use std::sync::Mutex;
+    let order = Arc::new(Mutex::new(Vec::with_capacity(64)));
+    let order_cb = Arc::clone(&order);
+    let mut svc = ShardedTimerService::start_with_ticket_handler(4, 128, move |ticket| {
+        order_cb.lock().unwrap().push(ticket);
+    });
+    let deadline = Instant::now() + Duration::from_millis(15);
+    for id in 1..=64u64 {
+        svc.schedule_ticket_at(2, deadline, id).unwrap();
+    }
+    let start = Instant::now();
+    while order.lock().unwrap().len() < 64 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let observed = order.lock().unwrap().clone();
+    let expected: Vec<u64> = (1..=64).collect();
+    assert_eq!(observed, expected, "equal-deadline tickets on one shard must fire strictly FIFO");
+    svc.shutdown();
+}

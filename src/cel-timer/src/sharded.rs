@@ -227,6 +227,18 @@ impl ShardedTimerService {
     }
 
     /// Zero-allocation fast path: schedule a `u64` ticket at an exact `Instant` on
+    /// the calling thread's pinned home worker shard, preserving strict FIFO order
+    /// for equal deadlines registered from the same thread.
+    pub fn schedule_ticket_local_at(
+        &self,
+        deadline: Instant,
+        ticket: u64,
+    ) -> Result<ShardedTimerId, TimerError> {
+        let worker = self.home_worker();
+        self.schedule_ticket_at(worker, deadline, ticket)
+    }
+
+    /// Zero-allocation fast path: schedule a `u64` ticket at an exact `Instant` on
     /// `worker_idx % worker_count()`, invoking the shared ticket handler on expiry.
     pub fn schedule_ticket_at(
         &self,
