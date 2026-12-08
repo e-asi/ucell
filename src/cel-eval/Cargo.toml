@@ -78,3 +78,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Diagnostics_ToolH
 [[example]]
 name = "t24_managed_table"
 path = "../../tests/performance/managed-table/main.rs"
+
+[[example]]
+name = "feature_opt_bench"
+path = "../../tests/performance/feature_opt_bench.rs"
