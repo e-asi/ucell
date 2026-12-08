@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 const LEASE_CHUNK: usize = 64;
 
 type Action = Box<dyn FnOnce() + Send + 'static>;
+type TicketHandler = Arc<dyn Fn(u64) + Send + Sync + 'static>;
+
+enum TimerEntry {
+    Action(Action),
+    Ticket(u64),
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -37,7 +43,7 @@ pub struct ShardedTimerId {
 }
 
 struct ShardState {
-    wheel: HierarchicalWheel<Action>,
+    wheel: HierarchicalWheel<TimerEntry>,
     leased_free: usize,
     stopping: bool,
 }
@@ -52,6 +58,7 @@ struct Shared {
     shards: Vec<WorkerShard>,
     global_free: AtomicUsize,
     next_affinity: AtomicUsize,
+    on_ticket: Option<TicketHandler>,
 }
 
 impl Shared {
@@ -136,6 +143,23 @@ pub struct ShardedTimerService {
 impl ShardedTimerService {
     /// Start a per-worker timer service with `worker_count` independent wheels and threads.
     pub fn start(worker_count: usize, total_capacity: usize) -> Self {
+        Self::start_inner(worker_count, total_capacity, None)
+    }
+
+    /// Start a per-worker timer service with a shared zero-allocation `u64` ticket handler.
+    pub fn start_with_ticket_handler(
+        worker_count: usize,
+        total_capacity: usize,
+        on_ticket: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_inner(worker_count, total_capacity, Some(Arc::new(on_ticket)))
+    }
+
+    fn start_inner(
+        worker_count: usize,
+        total_capacity: usize,
+        on_ticket: Option<TicketHandler>,
+    ) -> Self {
         let count = worker_count.clamp(1, u16::MAX as usize);
         let shards: Vec<WorkerShard> = (0..count)
             .map(|_| WorkerShard {
@@ -151,6 +175,7 @@ impl ShardedTimerService {
             shards,
             global_free: AtomicUsize::new(total_capacity),
             next_affinity: AtomicUsize::new(0),
+            on_ticket,
         });
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
@@ -192,6 +217,36 @@ impl ShardedTimerService {
         self.schedule_on(worker, delay, task)
     }
 
+    /// Zero-allocation fast path: schedule a `u64` ticket at an exact `Instant` on
+    /// `worker_idx % worker_count()`, invoking the shared ticket handler on expiry.
+    pub fn schedule_ticket_at(
+        &self,
+        worker_idx: usize,
+        deadline: Instant,
+        ticket: u64,
+    ) -> Result<ShardedTimerId, TimerError> {
+        let shard_idx = worker_idx % self.shared.shards.len();
+        let shard = &self.shared.shards[shard_idx];
+        let (result, wake) = match self.shared.acquire_slot(shard_idx) {
+            Ok(mut state) => {
+                let earlier = state.wheel.next_due().is_none_or(|first| deadline < first);
+                let handle = state.wheel.insert(deadline, TimerEntry::Ticket(ticket));
+                (
+                    Ok(ShardedTimerId {
+                        worker: shard_idx as u16,
+                        handle: handle.raw(),
+                    }),
+                    earlier,
+                )
+            }
+            Err(error) => (Err(error), false),
+        };
+        if wake {
+            shard.wake.notify();
+        }
+        result
+    }
+
     /// Schedule a timer explicitly on `worker_idx % worker_count()`.
     pub fn schedule_on(
         &self,
@@ -205,22 +260,26 @@ impl ShardedTimerService {
         let shard_idx = worker_idx % self.shared.shards.len();
         let shard = &self.shared.shards[shard_idx];
         let mut task: Option<Action> = Some(Box::new(task));
-        let result = match self.shared.acquire_slot(shard_idx) {
+        let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
                 let earlier = state.wheel.next_due().is_none_or(|first| deadline < first);
-                let handle = state
-                    .wheel
-                    .insert(deadline, task.take().expect("task owned by admission"));
-                if earlier {
-                    shard.wake.notify();
-                }
-                Ok(ShardedTimerId {
-                    worker: shard_idx as u16,
-                    handle: handle.raw(),
-                })
+                let handle = state.wheel.insert(
+                    deadline,
+                    TimerEntry::Action(task.take().expect("task owned by admission")),
+                );
+                (
+                    Ok(ShardedTimerId {
+                        worker: shard_idx as u16,
+                        handle: handle.raw(),
+                    }),
+                    earlier,
+                )
             }
-            Err(error) => Err(error),
+            Err(error) => (Err(error), false),
         };
+        if wake {
+            shard.wake.notify();
+        }
         discard_untrusted(task);
         result
     }
@@ -245,10 +304,12 @@ impl ShardedTimerService {
             }
             removed
         };
-        let Some(action) = cancelled else {
+        let Some(entry) = cancelled else {
             return false;
         };
-        discard_untrusted(action);
+        if let TimerEntry::Action(action) = entry {
+            discard_untrusted(action);
+        }
         true
     }
 
@@ -280,8 +341,10 @@ impl ShardedTimerService {
                 self.shared.global_free.fetch_add(give_back, Ordering::AcqRel);
             }
         }
-        for action in drained {
-            discard_untrusted(action);
+        for entry in drained {
+            if let TimerEntry::Action(action) = entry {
+                discard_untrusted(action);
+            }
         }
         let current = thread::current().id();
         for worker in self.workers.drain(..) {
@@ -325,9 +388,20 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
                 None
             }
         };
-        if let Some(action) = action {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-                discard_untrusted(payload);
+        if let Some(entry) = action {
+            match entry {
+                TimerEntry::Action(action) => {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
+                        discard_untrusted(payload);
+                    }
+                }
+                TimerEntry::Ticket(ticket) => {
+                    if let Some(handler) = &shared.on_ticket {
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(ticket))) {
+                            discard_untrusted(payload);
+                        }
+                    }
+                }
             }
         }
     }

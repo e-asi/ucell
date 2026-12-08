@@ -11,7 +11,7 @@ mod registrations;
 use registrations::Registrations;
 use crate::timing_wheel::{TimerHandle,TimingWheel};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
-use std::sync::{Arc,Mutex,MutexGuard,OnceLock,Weak};
+use std::sync::{Arc,Mutex,MutexGuard,OnceLock};
 use std::time::Instant;
 use cel_code_lifetime::CodeImage;
 use cel_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
@@ -130,12 +130,42 @@ struct Registration{
  phase:Phase,
  rpc_effect:RpcEffectPhase,
 }
+#[derive(Default)]
+struct FastHasher(u64);
+impl std::hash::Hasher for FastHasher {
+ #[inline]
+ fn finish(&self) -> u64 { self.0 }
+ #[inline]
+ fn write(&mut self, bytes: &[u8]) {
+  let mut h = self.0;
+  for &b in bytes {
+   h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+  }
+  self.0 = h;
+ }
+ #[inline]
+ fn write_u64(&mut self, i: u64) {
+  self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+ }
+ #[inline]
+ fn write_u128(&mut self, i: u128) {
+  self.write_u64(i as u64);
+  self.write_u64((i >> 64) as u64);
+ }
+ #[inline]
+ fn write_u8(&mut self, i: u8) {
+  self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+ }
+}
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 // Timer IDs are u64. A separate index avoids widening every timer key to the
 // alignment and size of the RPC variant (u128).
 #[derive(Default)]
 struct Sources {
- timers: HashMap<u64,WaitTicket>,
- other: HashMap<WaitSource,WaitTicket>,
+ timers: FastMap<u64,WaitTicket>,
+ other: FastMap<WaitSource,WaitTicket>,
 }
 impl Sources {
  fn get(&self, source: &WaitSource) -> Option<&WaitTicket> {
@@ -145,7 +175,7 @@ impl Sources {
   match source { WaitSource::Timer(id) => self.timers.insert(id,ticket), _ => self.other.insert(source,ticket) };
  }
  fn remove(&mut self, source: &WaitSource) {
-  fn remove<K: std::hash::Hash + Eq>(map: &mut HashMap<K,WaitTicket>, key: &K) {
+  fn remove<K: std::hash::Hash + Eq>(map: &mut FastMap<K,WaitTicket>, key: &K) {
    map.remove(key);
    if map.len() <= 1024 && map.capacity() >= 65_536 { map.shrink_to_fit(); }
   }
@@ -226,7 +256,7 @@ pub struct WaitRegistry{
  rebalance:Mutex<()>,
  reply_bytes:AtomicUsize,
  closed:AtomicBool,
- sharded_timers:OnceLock<(Arc<ShardedTimerService>,Weak<WaitRegistry>)>,
+ sharded_timers:OnceLock<Arc<ShardedTimerService>>,
  pub(crate) clock:Arc<crate::wait_timer::Clock>,
 }
 impl Drop for WaitRegistry { fn drop(&mut self) { self.clock.notify(false); } }
@@ -236,7 +266,7 @@ impl WaitRegistry{
 
  #[inline]
  fn cancel_sharded(&self,id:Option<ShardedTimerId>){
-  if let (Some(tid),Some((svc,_)))=(id,self.sharded_timers.get()){
+  if let (Some(tid),Some(svc))=(id,self.sharded_timers.get()){
    svc.cancel(tid);
   }
  }
@@ -278,8 +308,16 @@ impl WaitRegistry{
  pub fn enable_sharded_timers(self:&Arc<Self>,workers:usize){
   let worker_count=workers.clamp(1,SHARD_COUNT);
   let _=self.sharded_timers.get_or_init(||{
-   let svc=Arc::new(ShardedTimerService::start(worker_count,self.capacity));
-   (svc,Arc::downgrade(self))
+   let weak=Arc::downgrade(self);
+   Arc::new(ShardedTimerService::start_with_ticket_handler(
+    worker_count,
+    self.capacity,
+    move|raw|{
+     if let Some(reg)=weak.upgrade(){
+      reg.expire_ticket(WaitTicket(raw));
+     }
+    },
+   ))
   });
  }
 
@@ -391,10 +429,8 @@ impl WaitRegistry{
   let mut wake_clock=false;
   let mut sharded_timer=None;
   let wheel_handle=effective.and_then(|(at,_)|{
-   if let Some((svc,weak))=self.sharded_timers.get(){
-    let delay=at.saturating_duration_since(Instant::now());
-    let weak=Weak::clone(weak);
-    if let Ok(tid)=svc.schedule_on(shard_idx,delay,move||{if let Some(reg)=weak.upgrade(){reg.expire_ticket(ticket);}}){
+   if let Some(svc)=self.sharded_timers.get(){
+    if let Ok(tid)=svc.schedule_ticket_at(shard_idx,at,ticket.0){
      sharded_timer=Some(tid);
      return None;
     }
