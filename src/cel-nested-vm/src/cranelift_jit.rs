@@ -151,6 +151,10 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) heap_pure_prefix: u64,
     pub(in crate::cranelift_jit) heap_pure_cap: u64,
     pub(in crate::cranelift_jit) heap_pure_base_len: u64,
+    pub(in crate::cranelift_jit) cons_cells_ptr: *mut [u64; 2],
+    pub(in crate::cranelift_jit) cons_bytes_len: u64,
+    pub(in crate::cranelift_jit) cons_bytes_cap: u64,
+    pub(in crate::cranelift_jit) cons_bytes_base: u64,
     pub(in crate::cranelift_jit) scratch_vec_handle: u64,
     pub(in crate::cranelift_jit) scratch_vec_slots: u32,
     heap_cell_words: ArenaVec<u64>,
@@ -216,13 +220,23 @@ impl JitContext<'_> {
     #[inline]
     pub(super) fn sync_pure_heap_bytes(&mut self) {
         let delta = self.heap_cells_len.saturating_sub(self.heap_pure_base_len);
-        if delta != 0 {
-            self.heap_bytes = self.heap_bytes.saturating_add((delta as usize).saturating_mul(33));
+        let cons_delta = self.cons_bytes_len.saturating_sub(self.cons_bytes_base);
+        if delta != 0 || cons_delta != 0 {
+            self.heap_bytes = self
+                .heap_bytes
+                .saturating_add((delta as usize).saturating_mul(33))
+                .saturating_add(cons_delta as usize);
             self.heap_pure_base_len = self.heap_cells_len;
+            self.cons_bytes_base = self.cons_bytes_len;
             if self.heap_pure_cap != 0 {
                 let phys = self.heap_cells.inline_data.capacity().min(self.heap_cells.meta.capacity()) as u64;
                 let mem_room = (self.max_memory_bytes.saturating_sub(self.heap_bytes).saturating_sub(65536) / 33) as u64;
                 self.heap_pure_cap = phys.min(self.heap_cells_len.saturating_add(mem_room));
+            }
+            if self.heap_cells.cons_data.capacity() > 0 {
+                let phys_bytes = (self.heap_cells.cons_data.capacity() as u64) << 4;
+                let mem_room = (self.max_memory_bytes.saturating_sub(self.heap_bytes).saturating_sub(65536) as u64) & !15u64;
+                self.cons_bytes_cap = phys_bytes.min(self.cons_bytes_len.saturating_add(mem_room));
             }
         }
     }
@@ -249,6 +263,9 @@ pub(super) const OFF_HEAP_CELLS_LEN: i32 = offset_of!(JitContext, heap_cells_len
 pub(super) const OFF_HEAP_CELLS_CAP: i32 = offset_of!(JitContext, heap_cells_cap) as i32;
 pub(super) const OFF_HEAP_PURE_PREFIX: i32 = offset_of!(JitContext, heap_pure_prefix) as i32;
 pub(super) const OFF_HEAP_PURE_CAP: i32 = offset_of!(JitContext, heap_pure_cap) as i32;
+pub(super) const OFF_CONS_CELLS_PTR: i32 = offset_of!(JitContext, cons_cells_ptr) as i32;
+pub(super) const OFF_CONS_BYTES_LEN: i32 = offset_of!(JitContext, cons_bytes_len) as i32;
+pub(super) const OFF_CONS_BYTES_CAP: i32 = offset_of!(JitContext, cons_bytes_cap) as i32;
 pub(super) const OFF_SCRATCH_VEC_HANDLE: i32 = offset_of!(JitContext, scratch_vec_handle) as i32;
 pub(super) const OFF_SCRATCH_VEC_SLOTS: i32 = offset_of!(JitContext, scratch_vec_slots) as i32;
 pub(super) const OFF_HOST_CELLS_PTR: i32 = offset_of!(JitContext, host_cells_ptr) as i32;
@@ -1649,6 +1666,7 @@ impl CompiledProgram {
         builder.symbol("cel_jit_atomic_u64", host_call::jit_atomic_u64 as *const u8);
         builder.symbol("cel_jit_pdict_get_u64_bytes", host_call::jit_pdict_get_u64_bytes as *const u8);
         builder.symbol("cel_jit_table_get_u64_bytes", host_call::jit_table_get_u64_bytes as *const u8);
+        builder.symbol("cel_jit_cons_pack", heap_cells::jit_cons_pack as *const u8);
         builder.symbol("cel_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
         builder.symbol("cel_jit_deep_clone", jit_deep_clone as *const u8);
         let mut memory = CodeMemory(Some(JITModule::new(builder)));
@@ -1984,6 +2002,20 @@ impl CompiledProgram {
         };
         let init_mem_room = (options.max_memory_bytes.saturating_sub(65536) / 33) as u64;
         let init_heap_pure_cap = init_heap_cap.min(init_mem_room);
+        let (init_cons_ptr, init_cons_cap_bytes) = if init_heap_cells.cons_data.capacity() > 0 {
+            init_heap_cells.cons_data.push([0, 0]);
+            let phys_bytes = (init_heap_cells.cons_data.capacity() as u64) << 4;
+            let cons_mem_room = (options.max_memory_bytes.saturating_sub(65536) as u64) & !15u64;
+            (
+                init_heap_cells.cons_data.as_mut_ptr(),
+                phys_bytes.min(16u64.saturating_add(cons_mem_room)),
+            )
+        } else {
+            (
+                &heap_cells::EMPTY_CONS_SENTINEL as *const [u64; 2] as *mut [u64; 2],
+                16u64,
+            )
+        };
         let mut ctx = JitContext {
             slice_fuel: initial_slice,
             stack_floor: 0,
@@ -2024,6 +2056,10 @@ impl CompiledProgram {
             heap_pure_prefix: 0,
             heap_pure_cap: init_heap_pure_cap,
             heap_pure_base_len: 0,
+            cons_cells_ptr: init_cons_ptr,
+            cons_bytes_len: 16,
+            cons_bytes_cap: init_cons_cap_bytes,
+            cons_bytes_base: 16,
             scratch_vec_handle: u64::MAX,
             scratch_vec_slots: 0,
             heap_cell_words: ArenaVec::new_in(Arena),

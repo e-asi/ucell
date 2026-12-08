@@ -344,6 +344,7 @@ pub(super) fn push_inline_8(ctx: &mut JitContext, word_bytes: [u8; 8]) -> Option
         && ctx.binary_headers.len() < ctx.binary_headers.capacity()
         && ctx.binary_caps.len() < ctx.binary_caps.capacity()
         && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
     {
         let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
         if next > ctx.max_memory_bytes {
@@ -443,6 +444,7 @@ fn push_pinned_slice(ctx: &mut JitContext, ptr: *const u8, len: usize) -> Option
         && ctx.binary_headers.len() < ctx.binary_headers.capacity()
         && ctx.binary_caps.len() < ctx.binary_caps.capacity()
         && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
     {
         let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
         if next > ctx.max_memory_bytes {

@@ -14,30 +14,44 @@ pub(super) const META_INLINE_OWNED: u8 = 1;
 const META_WIDE_HEAP: u8 = 2;
 const META_WIDE_OWNED: u8 = 3;
 const MAX_POOLED_CELLS: usize = 65_536;
+/// High bit tagging a compact 16-byte cons-cell byte-offset handle.
+/// `CONS_HANDLE_BIT | 0` represents `Nil` (pointing to `[0, 0]` sentinel slot 0);
+/// `CONS_HANDLE_BIT | byte_off` (`byte_off >= 16`, 16-byte aligned) points to
+/// `[head, tail_handle]` at `cons_cells_ptr + byte_off`.
+pub(super) const CONS_HANDLE_BIT: u64 = 1u64 << 63;
+pub(super) static EMPTY_CONS_SENTINEL: [u64; 2] = [0, 0];
 
 thread_local! {
-    static CELL_POOL: RefCell<Option<(Vec<[u64; INLINE_WORDS]>, Vec<u8>)>> = const { RefCell::new(None) };
+    static CELL_POOL: RefCell<Option<(Vec<[u64; INLINE_WORDS]>, Vec<u8>, Vec<[u64; 2]>)>> = const { RefCell::new(None) };
 }
 
 pub(super) struct Cells {
     pub(super) inline_data: Vec<[u64; INLINE_WORDS]>,
     pub(super) meta: Vec<u8>,
+    pub(super) cons_data: Vec<[u64; 2]>,
 }
 
 impl Drop for Cells {
     fn drop(&mut self) {
         let cap = self.inline_data.capacity();
-        if cap == 0 || cap > MAX_POOLED_CELLS {
+        let cons_cap = self.cons_data.capacity();
+        if (cap == 0 && cons_cap == 0) || cap > MAX_POOLED_CELLS || cons_cap > MAX_POOLED_CELLS {
             return;
         }
         self.inline_data.clear();
         self.meta.clear();
+        self.cons_data.clear();
         let data = std::mem::take(&mut self.inline_data);
         let meta = std::mem::take(&mut self.meta);
+        let cons = std::mem::take(&mut self.cons_data);
         let _ = CELL_POOL.try_with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
-                if guard.as_ref().is_none_or(|(d, _)| d.capacity() < cap) {
-                    *guard = Some((data, meta));
+                let score = cap.max(cons_cap);
+                if guard
+                    .as_ref()
+                    .is_none_or(|(d, _, c)| d.capacity().max(c.capacity()) < score)
+                {
+                    *guard = Some((data, meta, cons));
                 }
             }
         });
@@ -51,11 +65,28 @@ impl Cells {
             .ok()
             .flatten();
         match pooled {
-            Some((inline_data, meta)) => Self { inline_data, meta },
+            Some((inline_data, meta, cons_data)) => Self {
+                inline_data,
+                meta,
+                cons_data,
+            },
             None => Self {
                 inline_data: Vec::new(),
                 meta: Vec::new(),
+                cons_data: Vec::new(),
             },
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_cons_len(&mut self, byte_len: usize) {
+        let len = byte_len >> 4;
+        if len > self.cons_data.len() && self.cons_data.capacity() >= len {
+            // SAFETY: Cranelift IR only advances `ctx.cons_bytes_len` after
+            // initializing each 16-byte `[head, tail]` slot within capacity.
+            unsafe {
+                self.cons_data.set_len(len);
+            }
         }
     }
 
@@ -182,6 +213,47 @@ pub(super) extern "C" fn jit_heap_pack(
 /// Unpack cell `handle` into `ctx.vec_tmp[..len]`.
 /// Returns `0` (`Ok`) on success, or `1` (`Err`) with an error text handle in
 /// `ctx.vec_tmp[0]` if the handle is invalid or has the wrong carrier kind.
+/// Pack a 16-byte compact cons cell `[head, tail_handle]` into `ctx.heap_cells.cons_data`.
+/// Returns `CONS_HANDLE_BIT | byte_off`; sets `ctx.fault = FAULT_MEMORY` on quota exceeded.
+pub(super) extern "C" fn jit_cons_pack(
+    ctx: *mut JitContext,
+    head: u64,
+    tail_handle: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    ctx.sync_pure_heap_bytes();
+    let next = ctx.heap_bytes.saturating_add(16);
+    if next > ctx.max_memory_bytes {
+        ctx.fault = FAULT_MEMORY;
+        return CONS_HANDLE_BIT;
+    }
+    if ctx.heap_cells.cons_data.capacity() == 0 {
+        ctx.heap_cells.cons_data.reserve(64);
+        ctx.heap_cells.cons_data.push([0, 0]);
+    } else {
+        ctx.heap_cells.sync_cons_len(ctx.cons_bytes_len as usize);
+        if ctx.heap_cells.cons_data.is_empty() {
+            ctx.heap_cells.cons_data.push([0, 0]);
+        }
+        if ctx.heap_cells.cons_data.len() == ctx.heap_cells.cons_data.capacity() {
+            let cap = ctx.heap_cells.cons_data.capacity();
+            ctx.heap_cells.cons_data.reserve(cap);
+        }
+    }
+    let idx = ctx.heap_cells.cons_data.len();
+    ctx.heap_cells.cons_data.push([head, tail_handle]);
+    ctx.heap_bytes = next;
+    let byte_off = (idx as u64) << 4;
+    let new_bytes_len = byte_off + 16;
+    ctx.cons_cells_ptr = ctx.heap_cells.cons_data.as_mut_ptr();
+    ctx.cons_bytes_len = new_bytes_len;
+    ctx.cons_bytes_base = new_bytes_len;
+    let phys_bytes = (ctx.heap_cells.cons_data.capacity() as u64) << 4;
+    let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) as u64) & !15u64;
+    ctx.cons_bytes_cap = phys_bytes.min(new_bytes_len.saturating_add(mem_room));
+    CONS_HANDLE_BIT | byte_off
+}
+
 pub(super) extern "C" fn jit_heap_unpack(
     ctx: *mut JitContext,
     handle: u64,
@@ -189,6 +261,39 @@ pub(super) extern "C" fn jit_heap_unpack(
     clone_shape_id: u32,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    if (handle & CONS_HANDLE_BIT) != 0 {
+        if expect_owned != 0 {
+            let err_id = ctx.texts.len() as u64;
+            ctx.texts.push("wrong heap handle kind".into());
+            ctx.vec_tmp[0] = err_id;
+            return 1;
+        }
+        let byte_off = handle ^ CONS_HANDLE_BIT;
+        if byte_off >= ctx.cons_bytes_len || (byte_off & 15) != 0 {
+            let err_id = ctx.texts.len() as u64;
+            ctx.texts.push("invalid heap handle".into());
+            ctx.vec_tmp[0] = err_id;
+            return 1;
+        }
+        let words = if byte_off == 0 {
+            [0u64, 0u64]
+        } else {
+            ctx.heap_cells.sync_cons_len(ctx.cons_bytes_len as usize);
+            ctx.heap_cells.cons_data[(byte_off >> 4) as usize]
+        };
+        ctx.vec_tmp[0] = u64::from(byte_off != 0);
+        ctx.vec_tmp[1] = words[0];
+        ctx.vec_tmp[2] = words[1];
+        if clone_shape_id != u32::MAX {
+            let plan = unsafe { &(&*ctx.clone_plans)[clone_shape_id as usize] };
+            let mut copy = [ctx.vec_tmp[0], ctx.vec_tmp[1], ctx.vec_tmp[2]];
+            if !super::deep_clone_slots(ctx, plan, &mut copy) {
+                return 0;
+            }
+            ctx.vec_tmp[..3].copy_from_slice(&copy);
+        }
+        return 0;
+    }
     ctx.heap_cells.sync_len(ctx.heap_cells_len as usize);
     let idx = handle as usize;
     let Some(&meta) = ctx.heap_cells.meta.get(idx) else {
@@ -237,10 +342,29 @@ pub(super) extern "C" fn jit_heap_unpack(
 
 /// Rewind pure-inline `heap_cells` back to `saved_len` on exit of a function
 /// proven not to escape any `Heap` handles through its parameters or return value.
-pub(super) extern "C" fn jit_heap_rewind(ctx: *mut JitContext, saved_len: u64) {
+pub(super) extern "C" fn jit_heap_rewind(
+    ctx: *mut JitContext,
+    saved_len: u64,
+    saved_cons_bytes: u64,
+) {
     let ctx = unsafe { &mut *ctx };
     ctx.sync_pure_heap_bytes();
     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+    if saved_cons_bytes >= 16 && saved_cons_bytes < ctx.cons_bytes_len {
+        let freed_cons = (ctx.cons_bytes_len - saved_cons_bytes) as usize;
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_cons);
+        ctx.cons_bytes_len = saved_cons_bytes;
+        ctx.cons_bytes_base = saved_cons_bytes;
+        let target_elems = (saved_cons_bytes >> 4) as usize;
+        if target_elems < ctx.heap_cells.cons_data.len() {
+            ctx.heap_cells.cons_data.truncate(target_elems);
+        }
+        if ctx.heap_cells.cons_data.capacity() > 0 {
+            let phys_bytes = (ctx.heap_cells.cons_data.capacity() as u64) << 4;
+            let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) as u64) & !15u64;
+            ctx.cons_bytes_cap = phys_bytes.min(saved_cons_bytes.saturating_add(mem_room));
+        }
+    }
     if ctx.heap_pure_cap != 0 && saved_len <= ctx.heap_cells_len {
         let freed = (ctx.heap_cells_len - saved_len) as usize;
         ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed.saturating_mul(33));

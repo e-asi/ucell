@@ -16,15 +16,16 @@ use celc_mir::sum_layout::ValueShape;
 use celc_mir::vector_liveness::VectorPlan;
 
 use super::fuel_register::{self, Counter, MeteredImport};
-use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic};
+use super::heap_cells::{classify_heap_intrinsic, HeapIntrinsic, CONS_HANDLE_BIT};
 use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
     intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
-    FAULT_TRAP, OFF_ARG_SLOTS, OFF_BINARY_HEADERS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP,
-    OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR, OFF_HEAP_META_PTR, OFF_HEAP_PURE_CAP,
-    OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP, OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS,
-    OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR, OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR,
-    OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS, OFF_STACK_FLOOR, OFF_VEC_TMP,
+    FAULT_TRAP, OFF_ARG_SLOTS, OFF_BINARY_HEADERS_PTR, OFF_CONS_BYTES_CAP, OFF_CONS_BYTES_LEN,
+    OFF_CONS_CELLS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP, OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR,
+    OFF_HEAP_META_PTR, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
+    OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
+    OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
+    OFF_STACK_FLOOR, OFF_VEC_TMP,
 };
 
 pub(super) struct RuntimeHelperIds {
@@ -91,6 +92,7 @@ pub(super) struct RuntimeHelperIds {
     pub text_truncate: FuncId,
     pub text_query: FuncId,
     pub heap_pack: FuncId,
+    pub cons_pack: FuncId,
     pub heap_rewind: FuncId,
     pub host_heap: FuncId,
     pub host_call: FuncId,
@@ -172,6 +174,7 @@ pub(super) struct RuntimeHelperRefs {
     pub text_truncate: FuncRef,
     pub text_query: FuncRef,
     pub heap_pack: FuncRef,
+    pub cons_pack: FuncRef,
     pub heap_rewind: FuncRef,
     pub host_heap: MeteredImport,
     pub host_call: MeteredImport,
@@ -473,10 +476,16 @@ impl RuntimeHelperIds {
                 &[ptr_ty, types::I32, types::I8],
                 &[types::I64],
             )?,
+            cons_pack: decl(
+                module,
+                "cel_jit_cons_pack",
+                &[ptr_ty, types::I64, types::I64],
+                &[types::I64],
+            )?,
             heap_rewind: decl(
                 module,
                 "cel_jit_heap_rewind",
-                &[ptr_ty, types::I64],
+                &[ptr_ty, types::I64, types::I64],
                 &[],
             )?,
             host_heap: decl(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8])?,
@@ -570,6 +579,7 @@ impl RuntimeHelperIds {
             text_truncate: module.declare_func_in_func(self.text_truncate, func),
             text_query: module.declare_func_in_func(self.text_query, func),
             heap_pack: module.declare_func_in_func(self.heap_pack, func),
+            cons_pack: module.declare_func_in_func(self.cons_pack, func),
             heap_rewind: module.declare_func_in_func(self.heap_rewind, func),
             host_heap: MeteredImport::new(module.declare_func_in_func(self.host_heap, func), fuel),
             host_call: MeteredImport::new(module.declare_func_in_func(self.host_call, func), fuel),
@@ -2914,7 +2924,11 @@ pub(super) fn compile_function(
     let hoisted_heap_view = (host_heap_ops.is_none() && readonly_list).then(|| {
         let pure_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
         let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
-        (pure_len, data_ptr)
+        let cons_bytes_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
+        let cons_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_CELLS_PTR);
+        let cons_bit = builder.ins().iconst(types::I64, CONS_HANDLE_BIT as i64);
+        let cons_ptr_biased = builder.ins().iadd(cons_ptr, cons_bit);
+        (pure_len, data_ptr, cons_bytes_len, cons_ptr_biased, cons_bit)
     });
     let hoisted_host_heap_view = (host_heap_ops.is_some() && readonly_list).then(|| {
         let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
@@ -2923,10 +2937,14 @@ pub(super) fn compile_function(
     });
     let heap_rewind_var = can_rewind_heap_cells(func, functions).then(|| {
         let v = Variable::from_u32(6);
+        let v_cons = Variable::from_u32(7);
         builder.declare_var(v, types::I64);
+        builder.declare_var(v_cons, types::I64);
         let saved = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+        let saved_cons = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
         builder.def_var(v, saved);
-        v
+        builder.def_var(v_cons, saved_cons);
+        (v, v_cons)
     });
     builder.ins().jump(mir_blocks[0], &[]);
 
@@ -3952,9 +3970,68 @@ pub(super) fn compile_function(
                                             }
                                         }
                                         builder.ins().jump(done_blk, &fast_vals);
+                                    } else if n_slots == 3 {
+                                        let (pure_len_hoisted, data_ptr_hoisted, cons_bytes_len, cons_ptr_biased_hoisted, cons_bit) =
+                                            match hoisted_heap_view {
+                                                Some((p, d, cl, cpb, cb)) => (Some(p), Some(d), cl, Some(cpb), cb),
+                                                None => (
+                                                    None,
+                                                    None,
+                                                    builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN),
+                                                    None,
+                                                    builder.ins().iconst(types::I64, CONS_HANDLE_BIT as i64),
+                                                ),
+                                            };
+                                        let byte_off = builder.ins().bxor(handle, cons_bit);
+                                        let in_cons = builder.ins().icmp(IntCC::UnsignedLessThan, byte_off, cons_bytes_len);
+                                        let ok_cons = builder.ins().band(is_cons, in_cons);
+                                        let fallback_blk = builder.create_block();
+                                        builder.set_cold_block(fallback_blk);
+                                        builder.ins().brif(ok_cons, fast_blk, &[], fallback_blk, &[]);
+
+                                        builder.switch_to_block(fast_blk);
+                                        let cell_ptr = match cons_ptr_biased_hoisted {
+                                            Some(cpb) => builder.ins().iadd(cpb, handle),
+                                            None => {
+                                                let cons_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_CELLS_PTR);
+                                                builder.ins().iadd(cons_ptr, byte_off)
+                                            }
+                                        };
+                                        let next_tag_b = builder.ins().icmp(IntCC::NotEqual, handle, cons_bit);
+                                        let next_tag_i64 = builder.ins().uextend(types::I64, next_tag_b);
+                                        let raw_head = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 0);
+                                        let raw_tail = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8);
+                                        let fast_vals = vec![
+                                            unpack_slot_from_i64(&mut builder, next_tag_i64, dest_layout.slots[0]),
+                                            unpack_slot_from_i64(&mut builder, raw_head, dest_layout.slots[1]),
+                                            unpack_slot_from_i64(&mut builder, raw_tail, dest_layout.slots[2]),
+                                        ];
+                                        builder.ins().jump(done_blk, &fast_vals);
+
+                                        builder.switch_to_block(fallback_blk);
+                                        let pure_len = pure_len_hoisted.unwrap_or_else(|| {
+                                            builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX)
+                                        });
+                                        let in_pure = builder.ins().icmp(IntCC::UnsignedLessThan, handle, pure_len);
+                                        let ok_pure = builder.ins().band(is_cons, in_pure);
+                                        let pure_blk = builder.create_block();
+                                        builder.set_cold_block(pure_blk);
+                                        builder.ins().brif(ok_pure, pure_blk, &[], slow_blk, &[]);
+                                        builder.switch_to_block(pure_blk);
+                                        let data_ptr = data_ptr_hoisted.unwrap_or_else(|| {
+                                            builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR)
+                                        });
+                                        let pure_off = builder.ins().ishl_imm(handle, 5);
+                                        let pure_ptr = builder.ins().iadd(data_ptr, pure_off);
+                                        let mut pure_vals = Vec::with_capacity(n_slots);
+                                        for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                            let raw = builder.ins().load(types::I64, MemFlags::trusted(), pure_ptr, (i as i32) * 8);
+                                            pure_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                        }
+                                        builder.ins().jump(done_blk, &pure_vals);
                                     } else {
                                         let (pure_len, data_ptr_hoisted) = match hoisted_heap_view {
-                                            Some((p, d)) => (p, Some(d)),
+                                            Some((p, d, _, _, _)) => (p, Some(d)),
                                             None => (
                                                 builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX),
                                                 None,
@@ -4095,39 +4172,77 @@ pub(super) fn compile_function(
                                             continue;
                                         }
                                     } else {
-                                        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
-                                        let pure_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_CAP);
-                                        let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_len, pure_cap);
-                                        let fast_blk = builder.create_block();
-                                        let slow_blk = builder.create_block();
-                                        builder.set_cold_block(slow_blk);
-                                        let done_blk = builder.create_block();
-                                        builder.append_block_param(done_blk, types::I64);
-                                        builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
-                                        builder.switch_to_block(fast_blk);
-                                        let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
-                                        let byte_off = builder.ins().ishl_imm(cur_len, 5);
-                                        let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
-                                        for (i, (&val, &ty)) in regs[args[1].0].iter().zip(tail_layout.slots.iter()).enumerate() {
-                                            let packed = pack_slot_to_i64(&mut builder, val, ty);
-                                            builder.ins().store(MemFlags::trusted(), packed, cell_ptr, (i as i32) * 8);
-                                        }
-                                        let next_len = builder.ins().iadd_imm(cur_len, 1);
-                                        builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_CELLS_LEN);
-                                        builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_PURE_PREFIX);
-                                        builder.ins().jump(done_blk, &[cur_len]);
-                                        builder.switch_to_block(slow_blk);
-                                        store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[args[1].0], &tail_layout.slots);
-                                        let n_slots = builder.ins().iconst(types::I32, tail_layout.slots.len() as i64);
-                                        let owned_flag = builder.ins().iconst(types::I8, 0);
-                                        let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
-                                        let slow_handle = builder.inst_results(call)[0];
-                                        let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
-                                        let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
-                                        let fcode = builder.ins().ireduce(types::I8, fault);
-                                        builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
-                                        builder.switch_to_block(done_blk);
-                                        let handle = builder.block_params(done_blk)[0];
+                                        let handle = if tail_layout.slots.len() == 3 {
+                                            let tail_tag = regs[args[1].0][0];
+                                            let is_nil = builder.ins().icmp_imm(IntCC::Equal, tail_tag, 0);
+                                            let cons_bit = builder.ins().iconst(types::I64, CONS_HANDLE_BIT as i64);
+                                            let alloc_blk = builder.create_block();
+                                            let fast_blk = builder.create_block();
+                                            let slow_blk = builder.create_block();
+                                            builder.set_cold_block(slow_blk);
+                                            let done_blk = builder.create_block();
+                                            builder.append_block_param(done_blk, types::I64);
+                                            builder.ins().brif(is_nil, done_blk, &[cons_bit], alloc_blk, &[]);
+                                            builder.switch_to_block(alloc_blk);
+                                            let tail_head = pack_slot_to_i64(&mut builder, regs[args[1].0][1], tail_layout.slots[1]);
+                                            let tail_tail = pack_slot_to_i64(&mut builder, regs[args[1].0][2], tail_layout.slots[2]);
+                                            let cur_bytes = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
+                                            let cap_bytes = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_CAP);
+                                            let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_bytes, cap_bytes);
+                                            builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                                            builder.switch_to_block(fast_blk);
+                                            let cons_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_CELLS_PTR);
+                                            let cell_ptr = builder.ins().iadd(cons_ptr, cur_bytes);
+                                            builder.ins().store(MemFlags::trusted(), tail_head, cell_ptr, 0);
+                                            builder.ins().store(MemFlags::trusted(), tail_tail, cell_ptr, 8);
+                                            let next_bytes = builder.ins().iadd_imm(cur_bytes, 16);
+                                            builder.ins().store(MemFlags::trusted(), next_bytes, ctx_ptr, OFF_CONS_BYTES_LEN);
+                                            let fast_handle = builder.ins().bor(cur_bytes, cons_bit);
+                                            builder.ins().jump(done_blk, &[fast_handle]);
+                                            builder.switch_to_block(slow_blk);
+                                            let call = builder.ins().call(helpers.cons_pack, &[ctx_ptr, tail_head, tail_tail]);
+                                            let slow_handle = builder.inst_results(call)[0];
+                                            let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                            let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                            let fcode = builder.ins().ireduce(types::I8, fault);
+                                            builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
+                                            builder.switch_to_block(done_blk);
+                                            builder.block_params(done_blk)[0]
+                                        } else {
+                                            let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                            let pure_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_CAP);
+                                            let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, cur_len, pure_cap);
+                                            let fast_blk = builder.create_block();
+                                            let slow_blk = builder.create_block();
+                                            builder.set_cold_block(slow_blk);
+                                            let done_blk = builder.create_block();
+                                            builder.append_block_param(done_blk, types::I64);
+                                            builder.ins().brif(has_cap, fast_blk, &[], slow_blk, &[]);
+                                            builder.switch_to_block(fast_blk);
+                                            let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
+                                            let byte_off = builder.ins().ishl_imm(cur_len, 5);
+                                            let cell_ptr = builder.ins().iadd(data_ptr, byte_off);
+                                            for (i, (&val, &ty)) in regs[args[1].0].iter().zip(tail_layout.slots.iter()).enumerate() {
+                                                let packed = pack_slot_to_i64(&mut builder, val, ty);
+                                                builder.ins().store(MemFlags::trusted(), packed, cell_ptr, (i as i32) * 8);
+                                            }
+                                            let next_len = builder.ins().iadd_imm(cur_len, 1);
+                                            builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_CELLS_LEN);
+                                            builder.ins().store(MemFlags::trusted(), next_len, ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                                            builder.ins().jump(done_blk, &[cur_len]);
+                                            builder.switch_to_block(slow_blk);
+                                            store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[args[1].0], &tail_layout.slots);
+                                            let n_slots = builder.ins().iconst(types::I32, tail_layout.slots.len() as i64);
+                                            let owned_flag = builder.ins().iconst(types::I8, 0);
+                                            let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                            let slow_handle = builder.inst_results(call)[0];
+                                            let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                            let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+                                            let fcode = builder.ins().ireduce(types::I8, fault);
+                                            builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
+                                            builder.switch_to_block(done_blk);
+                                            builder.block_params(done_blk)[0]
+                                        };
                                         let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                         res_vals.push(builder.ins().iconst(types::I8, 0));
                                         res_vals.push(builder.ins().iconst(types::I64, 1));
@@ -5080,9 +5195,10 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::Return(reg)) => {
-                if let Some(saved_var) = heap_rewind_var {
+                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
                     let saved = builder.use_var(saved_var);
-                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved]);
+                    let saved_cons = builder.use_var(saved_cons_var);
+                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved, saved_cons]);
                 }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
@@ -5106,9 +5222,10 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::ReturnUnit) => {
-                if let Some(saved_var) = heap_rewind_var {
+                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
                     let saved = builder.use_var(saved_var);
-                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved]);
+                    let saved_cons = builder.use_var(saved_cons_var);
+                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved, saved_cons]);
                 }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
