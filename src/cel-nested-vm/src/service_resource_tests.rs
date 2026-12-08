@@ -117,7 +117,7 @@ fn reference_http_recovers_workers(native:bool){
  let source=include_str!("../../../examples/http-service/main.cer");
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
- let compiled=Catalog::compile(&ast,image).unwrap();
+ let compiled=if native{Catalog::compile_unmanaged(&ast,image).unwrap()}else{Catalog::compile(&ast,image).unwrap()};
  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-http-recovery-native/{}",std::process::id()));
  let registry=if native{let programs=compiled.plans().values().flat_map(|plan|plan.native_programs()).collect();Some(crate::native_segments::Registry::prepare(programs,&crate::native_segments::Config::new(directory.clone()),false).unwrap())}else{None};
  let catalog=Arc::new(if let Some(registry)=&registry{compiled.with_native(registry).unwrap()}else{compiled});

@@ -171,7 +171,7 @@ pub(super) struct JitContext<'a> {
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
     // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
-    map_strings: indexmap::IndexSet<Box<str>>,
+    map_strings: indexmap::IndexSet<map::MapString<'a>>,
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
@@ -2516,7 +2516,7 @@ fn encode_map_key(ctx: &mut JitContext, shape: &ValueShape, key: &Value, out: &m
 fn decode_map_key(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<Value> {
     if *shape == ValueShape::HeapText {
         let id = usize::try_from(*slots.first()?).ok()?;
-        return Some(Value::Text(ctx.map_strings.get_index(id)?.to_string()));
+        return Some(Value::Text(ctx.map_strings.get_index(id)?.as_str().to_string()));
     }
     decode_entry_value(ctx, shape, slots).map(|(key, _)| key)
 }

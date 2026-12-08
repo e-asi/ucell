@@ -6,12 +6,58 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use celc_mir::const_table::FastBuildHasher;
-use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use super::{text::CONST_TEXT_TAG, JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+
+/// Interned map string key. Compile-time constant strings borrow directly from
+/// `CompiledProgram::const_texts` and carry their `CONST_TEXT_TAG` handle so
+/// both insertion and ordinal extraction avoid duplicate heap allocations.
+pub(super) enum MapString<'a> {
+    Const(&'a str, u64),
+    Owned(Box<str>),
+}
+
+impl<'a> MapString<'a> {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Const(s, _) => s,
+            Self::Owned(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_str().len()
+    }
+}
+
+impl Borrow<str> for MapString<'_> {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for MapString<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for MapString<'_> {}
+
+impl Hash for MapString<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
 
 #[inline]
 fn pack_cursor(rank: usize, start: usize) -> u64 {
@@ -229,7 +275,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         }
     }
 
-    pub(super) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    pub(super) fn remove<Q>(&mut self, key: &Q) -> Option<(V, usize)>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -237,10 +283,14 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         let pos = self.index.remove(key)?;
         self.ordinal_cursor.store(0, Ordering::Relaxed);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
-        if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
+        let compact_work = if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
+            let scanned = self.entries.len();
             self.compact();
-        }
-        Some(val)
+            scanned
+        } else {
+            0
+        };
+        Some((val, compact_work))
     }
 
     fn compact(&mut self) {
@@ -432,10 +482,13 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
             super::encode_entry_value(ctx, &v_shape, &v_val, &mut vs)?;
             ctx.vec_tmp[0] = ks;
             ctx.vec_tmp.get_mut(1..=vs.len())?.copy_from_slice(&vs);
-            1usize
+            match ctx.maps.get(handle_idx)? {
+                JitMap::Host { entries, .. } => entries.len().checked_ilog2().map_or(1, |l| l as usize + 1),
+                _ => 1usize,
+            }
         } else {
             match ctx.maps.get(handle_idx)? {
-                JitMap::Host { .. } => 1usize,
+                JitMap::Host { entries, .. } => entries.len().checked_ilog2().map_or(1, |l| l as usize + 1),
                 JitMap::Scalar { entries, .. } => {
                     let (&(key, value), cost) = entries.at(index)?;
                     ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
@@ -456,10 +509,18 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
         }
         if text_key != 0 {
             let id = usize::try_from(ctx.vec_tmp[0]).ok()?;
-            let len = ctx.map_strings.get_index(id)?.len();
-            if !check_mem(ctx, len) { return None; }
-            ctx.vec_tmp[0] = ctx.texts.len() as u64;
-            ctx.texts.push(ctx.map_strings.get_index(id)?.to_string());
+            match ctx.map_strings.get_index(id)? {
+                MapString::Const(_, const_handle) => {
+                    ctx.vec_tmp[0] = *const_handle;
+                }
+                MapString::Owned(s) => {
+                    let len = s.len();
+                    let text = s.to_string();
+                    if !check_mem(ctx, len) { return None; }
+                    ctx.vec_tmp[0] = ctx.texts.len() as u64;
+                    ctx.texts.push(text);
+                }
+            }
         }
         Some(())
     };
@@ -485,11 +546,26 @@ pub(super) enum KeySource<'a> {
     Text(u64),
 }
 
-pub(super) fn string_key_id(ctx: &mut JitContext, source: KeySource<'_>, insert: bool) -> Option<u64> {
-    let key = match source {
+pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>, insert: bool) -> Option<u64> {
+    let mut const_ref: Option<(&'a str, u64)> = None;
+    let key: &str = match source {
         KeySource::Host(s) => s,
-        KeySource::Text(handle) => match super::text::resolve_str(ctx, handle) {
-            Some(s) => s,
+        KeySource::Text(handle) if (handle & CONST_TEXT_TAG) != 0 => {
+            if ctx.const_texts.is_null() {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            }
+            let idx = (handle & !CONST_TEXT_TAG) as usize;
+            let pool: &'a Vec<String> = unsafe { &*ctx.const_texts };
+            let Some(s) = pool.get(idx) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            };
+            const_ref = Some((s.as_str(), handle));
+            s.as_str()
+        }
+        KeySource::Text(handle) => match ctx.texts.get(handle as usize) {
+            Some(s) => s.as_str(),
             None => { ctx.fault = FAULT_INVALID_VALUE; return None; }
         },
     };
@@ -499,18 +575,27 @@ pub(super) fn string_key_id(ctx: &mut JitContext, source: KeySource<'_>, insert:
     if !insert {
         return Some(u64::MAX);
     }
-    // Charge one byte buffer and a conservative allowance for the dense entry,
-    // cached hash, bucket index and spare capacity before allocating the key.
-    const METADATA: usize = 2 * (size_of::<Box<str>>() + 2 * size_of::<usize>());
+    // Charge one byte buffer (only for owned keys) and a conservative allowance
+    // for the dense entry, cached hash, bucket index and spare capacity.
+    const METADATA: usize = 2 * (size_of::<MapString<'static>>() + 2 * size_of::<usize>());
     let available = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes);
-    let bytes = key.len().saturating_add(METADATA);
-    if bytes > available {
-        ctx.fault = FAULT_MEMORY;
-        return None;
-    }
-    let owned = Box::<str>::from(key);
-    ctx.heap_bytes += bytes;
-    Some(ctx.map_strings.insert_full(owned).0 as u64)
+    let entry = if let Some((s, handle)) = const_ref {
+        if METADATA > available {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes += METADATA;
+        MapString::Const(s, handle)
+    } else {
+        let bytes = key.len().saturating_add(METADATA);
+        if bytes > available {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes += bytes;
+        MapString::Owned(Box::<str>::from(key))
+    };
+    Some(ctx.map_strings.insert_full(entry).0 as u64)
 }
 
 pub(super) const KEY_CACHE_SIZE: usize = 8;
@@ -693,12 +778,15 @@ pub(super) extern "C" fn jit_map_remove1(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
-    let removed = match &mut ctx.maps[target_idx] {
+    let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Scalar { entries, .. } => {
             let st = Arc::get_mut(entries).expect("unique Arc");
             let r = st.remove(&key);
             st.sync_flat();
-            r
+            match r {
+                Some((v, work)) => (Some(v), work),
+                None => (None, 0),
+            }
         }
         JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -706,6 +794,12 @@ pub(super) extern "C" fn jit_map_remove1(
         }
     };
     ctx.sync_map_header(target_idx);
+    if compact_work > 0 {
+        ctx.slice_fuel = ctx.slice_fuel.saturating_sub(compact_work as i64);
+        if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+            return 0;
+        }
+    }
     match removed {
         Some(v) => {
             ctx.wide_tmp[0] = 1;
@@ -796,15 +890,24 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
     let ctx = unsafe { &mut *ctx };
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let key_tmp = &ctx.map_key_tmp;
-    let removed = match &mut ctx.maps[target_idx] {
+    let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, entries, .. } => {
-            Arc::get_mut(entries).expect("unique Arc").remove(&key_tmp[..*key_slots])
+            match Arc::get_mut(entries).expect("unique Arc").remove(&key_tmp[..*key_slots]) {
+                Some((v, work)) => (Some(v), work),
+                None => (None, 0),
+            }
         }
         JitMap::Scalar { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
     };
+    if compact_work > 0 {
+        ctx.slice_fuel = ctx.slice_fuel.saturating_sub(compact_work as i64);
+        if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+            return 0;
+        }
+    }
     match removed {
         Some(v) => {
             ctx.wide_tmp[0] = 1;
@@ -823,10 +926,19 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
     if matches!(ctx.maps.get(li), Some(JitMap::Host { .. }))
         && matches!(ctx.maps.get(ri), Some(JitMap::Host { .. }))
     {
-        return match (ctx.maps.get(li), ctx.maps.get(ri)) {
-            (Some(JitMap::Host { entries: a, .. }), Some(JitMap::Host { entries: b, .. })) => u8::from(a == b),
-            _ => 0,
+        let (eq, work) = match (ctx.maps.get(li), ctx.maps.get(ri)) {
+            (Some(JitMap::Host { entries: a, .. }), Some(JitMap::Host { entries: b, .. })) => {
+                (u8::from(a == b), a.len().max(b.len()))
+            }
+            _ => (0, 0),
         };
+        if work > 0 {
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(work as i64);
+            if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+                return 0;
+            }
+        }
+        return eq;
     }
     if let (Some(a), Some(b)) = (ctx.maps.get(li), ctx.maps.get(ri)) {
         if a.len() != b.len() { return 0; }
@@ -841,16 +953,23 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
         ctx.maps[ri] = m;
         ctx.sync_map_header(ri);
     }
-    match (ctx.maps.get(li), ctx.maps.get(ri)) {
+    let (eq, work) = match (ctx.maps.get(li), ctx.maps.get(ri)) {
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
-            u8::from(a == b)
+            (u8::from(a == b), a.entries.len().max(b.entries.len()))
         }
         (
             Some(JitMap::Multi { key_slots: ak, val_slots: av, entries: a, .. }),
             Some(JitMap::Multi { key_slots: bk, val_slots: bv, entries: b, .. }),
-        ) => u8::from(ak == bk && av == bv && a == b),
-        _ => 0,
+        ) => (u8::from(ak == bk && av == bv && a == b), a.entries.len().max(b.entries.len())),
+        _ => (0, 0),
+    };
+    if work > 0 {
+        ctx.slice_fuel = ctx.slice_fuel.saturating_sub(work as i64);
+        if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+            return 0;
+        }
     }
+    eq
 }
 
 #[cfg(test)]
@@ -868,7 +987,7 @@ mod table_tests {
         assert!(table.reserve_slots(70, 0, &mut used, limit));
         for key in 0..70 { table.insert(key, key); }
         let capacity = table.entries.capacity();
-        for key in 0..36 { assert_eq!(table.remove(&key), Some(key)); }
+        for key in 0..36 { assert_eq!(table.remove(&key).map(|(v, _)| v), Some(key)); }
         assert_eq!(table.entries.capacity(), capacity);
         for i in 0..34 { assert_eq!(table.at(i).unwrap().0.0, i as u64 + 36); }
         assert!(table.reserve_slots(70, 0, &mut used, limit));
