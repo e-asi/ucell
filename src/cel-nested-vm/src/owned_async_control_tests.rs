@@ -3250,3 +3250,82 @@ fn w3_native_stack_binary_push_and_handle_equality() {
     assert_eq!(out3, Poll::Complete(Some(Value::U64(1))));
     assert_eq!(f3.stats.jit_frames, "native-stack");
 }
+
+#[test]
+fn native_fiber_runs_with_shared_budget_and_enforces_output_limit() {
+    let source = "async fn entry(n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + i; i += 1; }
+        return acc;
+    }";
+    let shared = Arc::new(SharedBudget::service_control(4096));
+    let mut f = frame(
+        source,
+        &[Value::U64(10_000)],
+        Options {
+            shared: Some(Arc::clone(&shared)),
+            ..Options::default()
+        },
+    );
+    let mut yields = 0u32;
+    let out = loop {
+        match f.poll(64) {
+            Poll::Yielded => {
+                yields += 1;
+                assert_eq!(f.stats.jit_frames, "native-stack");
+            }
+            other => break other,
+        }
+    };
+    assert!(yields > 0, "expected cooperative fiber yields under SharedBudget");
+    assert_eq!(out, Poll::Complete(Some(Value::U64(49_995_000))));
+    assert_eq!(f.stats.jit_frames, "native-stack");
+
+    // Shared output quota is still enforced on native fibers.
+    let print_src = "async fn entry(n:u64)->u64{
+        i:u64=0;
+        while i<n { print_u64(i); i += 1; }
+        return i;
+    }";
+    let tiny_shared = Arc::new(SharedBudget::service_control(16));
+    let mut f_print = frame(
+        print_src,
+        &[Value::U64(100)],
+        Options {
+            shared: Some(Arc::clone(&tiny_shared)),
+            ..Options::default()
+        },
+    );
+    let out_print = loop {
+        match f_print.poll(64) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out_print, Poll::Failed(Error::OutputExceeded));
+    assert_eq!(tiny_shared.failure(), Some(Fault::OutputExceeded));
+}
+
+#[test]
+fn reset_reusable_clears_suspended_native_fiber() {
+    let source = "async fn entry(n:u64)->u64{
+        i:u64=0; acc:u64=0;
+        while i<n { acc = acc + 1; i += 1; }
+        return acc;
+    }";
+    let opts = Options::default();
+    let mut f = frame(source, &[Value::U64(100_000)], opts.clone());
+    assert_eq!(f.poll(64), Poll::Yielded);
+    assert!(f.native_fiber.is_some(), "expected frame to be suspended in native_fiber");
+
+    // Resetting the reusable frame must drop the suspended fiber and run the new invocation.
+    f.reset_reusable(&[], &[Value::U64(7)], &opts).unwrap();
+    assert!(f.native_fiber.is_none());
+    let out = loop {
+        match f.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(out, Poll::Complete(Some(Value::U64(7))));
+}

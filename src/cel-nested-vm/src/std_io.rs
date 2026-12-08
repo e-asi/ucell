@@ -787,11 +787,12 @@ mod tcp_partial_write_tests {
    }
   };
   let direct = reactor.direct_tcp(handle).expect("direct tcp handle");
+  direct.set_owner(1);
   let chunk = vec![0x5Au8; 64 * 1024];
   let mut total_complete = 0usize;
   let mut partial = None;
   for _ in 0..512 {
-   match direct.try_write_raw_partial(0, &chunk, 128 * 1024) {
+   match direct.try_write_raw_partial(1, &chunk, 128 * 1024) {
     sockets::DirectWrite::Complete(n) => total_complete += n as usize,
     sockets::DirectWrite::Partial(p) => {
      partial = Some(p);

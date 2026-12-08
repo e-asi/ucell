@@ -272,13 +272,13 @@ impl DirectTcp{
  /// Attempt a non-blocking raw TCP read on the controller's worker thread.
  /// Returns `Some(bytes)` (empty on clean EOF) if completed immediately;
  /// `None` if it would block, errored, or is not eligible (fall back to Reactor).
- pub fn try_read_raw(&self,_actor_id:u64,limit:usize,brief_retry_us:u64)->Option<Vec<u8>>{
-  if limit==0||limit>MAX_BYTES{return None;}
-  if self.owner_actor_id.load(Ordering::Acquire)==0
+ pub fn try_read_raw(&self,actor_id:u64,limit:usize,brief_retry_us:u64)->Option<Vec<u8>>{
+  if limit==0||limit>MAX_BYTES||actor_id==0{return None;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire){return None;}
   let Ok(mut state)=self.inner.try_lock() else{return None;};
-  if self.owner_actor_id.load(Ordering::Acquire)==0
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
    ||state.reactor_read_busy{return None;}
@@ -329,15 +329,15 @@ impl DirectTcp{
  }
  /// Attempt a non-blocking raw TCP write on the controller's worker thread,
  /// returning `DirectWrite::Complete`, `Partial`, or `Retry`.
- pub fn try_write_raw_partial(self:&Arc<Self>,_actor_id:u64,bytes:&[u8],max_bytes:usize)->DirectWrite{
+ pub fn try_write_raw_partial(self:&Arc<Self>,actor_id:u64,bytes:&[u8],max_bytes:usize)->DirectWrite{
   let cap=max_bytes.min(MAX_BYTES);
-  if bytes.len()>cap||bytes.len()>TURN_BYTES{return DirectWrite::Retry;}
+  if actor_id==0||bytes.len()>cap||bytes.len()>TURN_BYTES{return DirectWrite::Retry;}
   if bytes.is_empty(){return DirectWrite::Complete(0);}
-  if self.owner_actor_id.load(Ordering::Acquire)==0
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire){return DirectWrite::Retry;}
   let Ok(mut state)=self.inner.try_lock() else{return DirectWrite::Retry;};
-  if self.owner_actor_id.load(Ordering::Acquire)==0
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
    ||state.reactor_write_busy
@@ -372,7 +372,7 @@ impl DirectTcp{
   /// Attempt a zero-copy non-blocking Packet4 batch read returning a shared
  /// reference to the stream buffer and `(start, len)` payload ranges.
  pub fn try_read_frames_slab(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{
-  if limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
+  if actor_id==0||limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire){return None;}
@@ -407,7 +407,7 @@ impl DirectTcp{
  /// Returns `Some(frames)` if completed immediately; `None` if it would block,
  /// errored, or is not eligible (caller must fall back to the async Reactor).
  pub fn try_read_frames(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<Vec<Vec<u8>>>>{
-  if limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
+  if actor_id==0||limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire){return None;}
@@ -441,7 +441,7 @@ impl DirectTcp{
  /// Attempt a non-blocking Packet4 batch write on the controller's worker thread,
  /// returning an explicit `DirectWrite` that binds any partial write to its caller.
  pub fn try_write_frames_partial(self:&Arc<Self>,actor_id:u64,frames:&[&[u8]],max_bytes:usize)->DirectWrite{
-  if frames.len()>MAX_FRAMES{return DirectWrite::Retry;}
+  if actor_id==0||frames.len()>MAX_FRAMES{return DirectWrite::Retry;}
   let cap=max_bytes.min(MAX_BYTES);
   let mut reported=0usize;
   for frame in frames{

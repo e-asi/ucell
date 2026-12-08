@@ -70,6 +70,35 @@ fn direct_tcp_respects_controller_ownership_and_roundtrips_packet4_slab() {
 }
 
 #[test]
+fn direct_raw_read_and_write_reject_non_owner_and_zero_actor_id() {
+    let mut reactor = Reactor::new(4, 4).unwrap();
+    let (listener, address) = listen(&mut reactor);
+    let mut peer = Peer::connect(address).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let socket = handle(request(&mut reactor, 2, Request::Accept(listener)).unwrap());
+    let direct = reactor.direct_tcp(socket).expect("plain TCP stream exposes DirectTcp");
+
+    // Unowned socket (owner == 0) must reject even actor_id == 0.
+    assert!(matches!(direct.try_write_raw_partial(0, b"nope", 64), DirectWrite::Retry));
+    assert!(direct.try_read_raw(0, 64, 0).is_none());
+
+    // Once owned by actor 42, non-owner and 0 are rejected while owner 42 succeeds.
+    direct.set_owner(42);
+    assert!(matches!(direct.try_write_raw_partial(99, b"nope", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(0, b"nope", 64), DirectWrite::Retry));
+    assert!(matches!(direct.try_write_raw_partial(42, b"hello", 64), DirectWrite::Complete(5)));
+    let mut buf = [0u8; 5];
+    peer.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+
+    peer.write_all(b"world").unwrap();
+    assert!(direct.try_read_raw(99, 64, 0).is_none());
+    assert!(direct.try_read_raw(0, 64, 0).is_none());
+    let received = direct.try_read_raw(42, 64, 50_000).expect("owner direct raw read");
+    assert_eq!(&received, b"world");
+}
+
+#[test]
 fn packet4_batch_retains_partial_tail_and_limits_complete_frames() {
     let mut buffer = StreamBuf{data: Arc::new(b"\0\0\0\x03one\0\0\0\x02tw\0\0\0\x03".to_vec()), pos: 0, end: 17};
     let mut input = io::Cursor::new(b"end");

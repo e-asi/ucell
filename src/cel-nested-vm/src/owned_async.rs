@@ -441,15 +441,15 @@ impl HelperJit{
       nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>name.as_str(),
       _=>continue,
      };
-     if let Some(&callee_idx)=index.get(name){
-      edges[i].push(callee_idx);
-     }else if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
+     if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
       let k=if celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
        HelperKind::ClockOnly
       }else{
        HelperKind::TablePoint
       };
       if k>helper_meta[i].kind{helper_meta[i].kind=k;}
+     }else if let Some(&callee_idx)=index.get(name){
+      edges[i].push(callee_idx);
      }else if is_print(name){
       helper_meta[i].has_print=true;
      }else if func.const_table(name).is_some()
@@ -781,6 +781,7 @@ impl Frame{
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
  pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
+  self.native_fiber=None;
   self.local_loop=None;
   control(options)?;
   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("reusable machine missing".into()))?;
@@ -1117,12 +1118,11 @@ impl Frame{
       if let Some((meta,compiled_arc))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment_arc(self.segment)) {
       let compiled=&*compiled_arc;
       let seg_kind=meta.kind;
-      let can_fiber=self.options.shared.is_none();
       let kind_ok=match seg_kind{
-       HelperKind::Pure=>meta.acyclic || can_fiber,
-       HelperKind::ClockOnly=>(meta.acyclic || can_fiber) && send_host.is_some(),
-       HelperKind::TablePointBounded=>send_host.is_some() && self.options.shared.is_none(),
-       HelperKind::TablePoint=>(meta.acyclic || can_fiber) && send_host.is_some(),
+       HelperKind::Pure=>true,
+       HelperKind::ClockOnly=>send_host.is_some(),
+       HelperKind::TablePointBounded=>send_host.is_some(),
+       HelperKind::TablePoint=>send_host.is_some(),
        HelperKind::Ineligible=>false,
       };
       if kind_ok {
@@ -1157,7 +1157,7 @@ impl Frame{
            ..crate::eval::Options::default()
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
-          let use_fiber=!meta.acyclic && can_fiber;
+          let use_fiber=!meta.acyclic || quantum<512;
           if use_fiber {
            if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
             Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,
@@ -2115,7 +2115,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     let kind=meta.kind;
     let side_effectful=kind==HelperKind::TablePoint;
     let non_replayable=meta.has_print || side_effectful;
-    let can_fiber=self.frame.options.shared.is_none() && budget>=64;
+    let can_fiber=budget>=64;
     let host_ok = (kind == HelperKind::Pure || self.send_host.is_some())
      && (!side_effectful || meta.acyclic || can_fiber);
     if host_ok && self.frame.check_control().is_ok() {
@@ -2146,7 +2146,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          deadline:self.frame.options.deadline,
          ..crate::eval::Options::default()
         };
-        if !meta.acyclic && can_fiber {
+        if can_fiber && (!meta.acyclic || budget<512) {
          if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
           Arc::clone(&compiled_arc),name.to_owned(),arg_vals,jit_opts,false,
          ){

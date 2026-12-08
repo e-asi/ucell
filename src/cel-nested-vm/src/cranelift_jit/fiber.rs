@@ -207,6 +207,13 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     ctx.cancel_ptr = std::ptr::null();
     ctx.cancel = None;
     ctx.resumable_host = None;
+    // Release cached Arc<SlotEntry> handles on yield so closed tables/atomics
+    // reclaim memory and resource quotas immediately while this fiber is parked.
+    ctx.cached_table = None;
+    ctx.cached_atomic = None;
+    ctx.cached_atomic_id = 0;
+    ctx.cached_atomic_closed_ptr = std::ptr::null();
+    ctx.cached_atomic_val_ptr = std::ptr::null();
 
     let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
     ctx.last_yield_fuel = ctx.fuel_used;
