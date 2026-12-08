@@ -1066,22 +1066,25 @@ impl Parser<'_> {
         let choice=Expr::Variable(format!("{PREFIX}_{id}_choice"));
         let unmatched=rows.len() as u64;
         let mut body=vec![binding(format!("{PREFIX}_{id}_choice"),Expr::UnsignedInteger(unmatched))];
-        let dispatch=if rows.len()>=9&&rows.last().is_some_and(|r|r.guard.is_none()&&r.patterns.iter().all(|p|matches!(p,ListElement::Binding(_)))&&CasePattern::repeated_names(|visit|{for p in &r.patterns{p.visit_bindings(visit);}}).is_empty()){
+        let dispatch=if rows.len()>=7&&rows.last().is_some_and(|r|r.guard.is_none()&&r.patterns.iter().all(|p|!p.constrained())&&CasePattern::repeated_names(|visit|{for p in &r.patterns{p.visit_bindings(visit);}}).is_empty()){
             (0..params.len()).filter_map(|column|{
-                let mut keys=HashSet::new();let mut signed=None;
+                let mut keys=HashSet::new();let mut domain:Option<u8>=None;
                 for row in &rows[..rows.len()-1]{
                     let ListElement::Literal(key)=&row.patterns[column]else{return None;};
-                    // Keep integer domains distinct; the backend's switch
+                    // Keep literal domains distinct; the backend's switch
                     // lowering will validate the exact parameter shape.
-                    let kind=match key{Pattern::Integer(_)=>true,Pattern::UnsignedInteger(_)=>false,_=>return None};
-                    if signed.is_some_and(|previous|previous!=kind){return None;}signed=Some(kind);
+                    let kind=match key{Pattern::Integer(_)=>0u8,Pattern::UnsignedInteger(_)=>1u8,Pattern::Atom(_)=>2u8,_=>return None};
+                    if domain.is_some_and(|previous|previous!=kind){return None;}domain=Some(kind);
                     keys.insert(key);
                 }
-                (keys.len()>=8).then_some((column,keys.len()))
+                (keys.len()>=6).then_some((column,keys.len()))
             }).max_by_key(|(_,n)|*n).map(|(column,_)|column)
         }else{None};
         let mut grouped:Vec<MatchArm>=Vec::new();
         let mut group_index=HashMap::new();
+        let mut direct_groups:Vec<(Pattern,Vec<(Expr,Vec<Statement>)>,bool)>=Vec::new();
+        let mut default_direct_body:Option<Vec<Statement>>=None;
+        let allow_direct_grouped=dispatch.is_some()&&rows.len()<=32;
         let mut selected=Vec::with_capacity(rows.len());
         let allow_direct=dispatch.is_none()&&rows.len()>=2&&rows.len()<=32;
         let mut direct_arms:Vec<(Expr,Vec<Statement>)>=Vec::new();
@@ -1114,15 +1117,23 @@ impl Parser<'_> {
             exhaustive=row.guard.is_none()&&row.patterns.iter().all(|p|!p.constrained())&&repeated.is_empty();
             let raw_cond=with_repeated(base_cond,repeated,|capture|row.collect(params,capture));
             let mut captures=Capture::bindings();row.collect(params,&mut captures);
-            let direct_cond=if allow_direct{
+            let direct_cond=if allow_direct||allow_direct_grouped{
                 Some(with_guard(raw_cond.clone(),row.guard.as_ref(),||captures.body.clone()))
             }else{None};
+            let group_exhaustive=row.guard.is_none()&&raw_cond==Expr::Boolean(true);
             let remaining=binary("==",choice.clone(),Expr::UnsignedInteger(unmatched));
             let condition=if raw_cond==Expr::Boolean(true){remaining}else{binary("&&",remaining,raw_cond)};
             let condition=with_guard(condition,row.guard.as_ref(),||captures.body.clone());
+            let mut group_slot=None;
             if let Some(column)=dispatch.filter(|_|index+1<unmatched as usize){
                 let ListElement::Literal(key)=&row.patterns[column]else{unreachable!()};
-                let group=*group_index.entry(key.clone()).or_insert_with(||{let i=grouped.len();grouped.push(MatchArm{pattern:key.clone(),body:Vec::new()});i});
+                let group=*group_index.entry(key.clone()).or_insert_with(||{
+                    let i=grouped.len();
+                    grouped.push(MatchArm{pattern:key.clone(),body:Vec::new()});
+                    if allow_direct_grouped{direct_groups.push((key.clone(),Vec::new(),false));}
+                    i
+                });
+                group_slot=Some(group);
                 select_arm(&mut grouped[group].body,&choice,condition,index);
             }else{
                 if let Some(column)=dispatch{
@@ -1132,10 +1143,43 @@ impl Parser<'_> {
                 select_arm(&mut body,&choice,condition,index);
             }
             captures.body.extend(arm_body);
-            if let Some(dcond)=direct_cond{
+            if let Some(group)=group_slot{
+                if allow_direct_grouped{
+                    let dcond=direct_cond.clone().unwrap_or(Expr::Boolean(true));
+                    if !direct_groups[group].2{
+                        direct_groups[group].1.push((dcond,captures.body.clone()));
+                        if group_exhaustive{direct_groups[group].2=true;}
+                    }
+                }
+            }else if allow_direct_grouped&&index+1==unmatched as usize{
+                default_direct_body=Some(captures.body.clone());
+            }else if let Some(dcond)=direct_cond{
                 direct_arms.push((dcond,captures.body.clone()));
             }
             selected.push(MatchArm{pattern:if exhaustive{Pattern::Wildcard}else{Pattern::UnsignedInteger(index as u64)},body:captures.body});
+        }
+        if let Some(column)=dispatch{
+            if allow_direct_grouped&&!direct_groups.is_empty()&&direct_groups.iter().all(|(_,_,ex)|*ex){
+                if let Some(def_body)=default_direct_body{
+                    let mut arms=Vec::with_capacity(direct_groups.len()+1);
+                    for (pat,mut sub_arms,_) in direct_groups{
+                        let mut tail_body=sub_arms.pop().unwrap().1;
+                        for (cond,then_body) in sub_arms.into_iter().rev(){
+                            let expr=Expr::Case{
+                                scrutinee:Box::new(cond),
+                                arms:vec![
+                                    MatchArm{pattern:Pattern::Bool(true),body:then_body},
+                                    MatchArm{pattern:Pattern::Bool(false),body:tail_body},
+                                ],
+                            };
+                            tail_body=vec![Statement::Expr(expr)];
+                        }
+                        arms.push(MatchArm{pattern:pat,body:tail_body});
+                    }
+                    arms.push(MatchArm{pattern:Pattern::Wildcard,body:def_body});
+                    return Ok(Expr::Case{scrutinee:Box::new(Expr::Variable(params[column].clone())),arms});
+                }
+            }
         }
         if allow_direct&&exhaustive&&direct_arms.len()>=2{
             let mut tail_body=direct_arms.pop().unwrap().1;

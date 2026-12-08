@@ -27,6 +27,110 @@ fn unpack_cursor(packed: u64) -> (usize, usize) {
     ((packed >> 32) as usize, (packed as u32) as usize)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct ScalarMapHeader {
+    pub ptr: *const [u64; 2],
+    pub len: u64,
+}
+
+pub(super) struct ScalarTable {
+    pub table: OrderedTable<u64, u64>,
+    pub flat: [[u64; 2]; 8],
+    pub flat_len: u64,
+}
+
+impl PartialEq for ScalarTable {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.table == other.table
+    }
+}
+
+impl Clone for ScalarTable {
+    fn clone(&self) -> Self {
+        Self {
+            table: self.table.clone(),
+            flat: self.flat,
+            flat_len: self.flat_len,
+        }
+    }
+}
+
+impl std::ops::Deref for ScalarTable {
+    type Target = OrderedTable<u64, u64>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
+}
+
+impl std::ops::DerefMut for ScalarTable {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.table
+    }
+}
+
+impl ScalarTable {
+    pub(super) fn new() -> Self {
+        Self {
+            table: OrderedTable::new(),
+            flat: [[0; 2]; 8],
+            flat_len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn update_flat_existing(&mut self, key: u64, val: u64) {
+        if self.flat_len <= 8 {
+            let n = self.flat_len as usize;
+            for i in 0..n {
+                if self.flat[i][0] == key {
+                    self.flat[i][1] = val;
+                    return;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn upsert_flat(&mut self, key: u64, val: u64) {
+        if self.flat_len <= 8 {
+            let n = self.flat_len as usize;
+            for i in 0..n {
+                if self.flat[i][0] == key {
+                    self.flat[i][1] = val;
+                    return;
+                }
+            }
+            if n < 8 {
+                self.flat[n] = [key, val];
+                self.flat_len = (n + 1) as u64;
+            } else {
+                self.flat_len = u64::MAX;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_flat(&mut self) {
+        let n = self.table.len();
+        if n <= 8 {
+            let mut i = 0usize;
+            for slot in &self.table.entries {
+                if let Some((k, v)) = *slot {
+                    self.flat[i] = [k, v];
+                    i += 1;
+                }
+            }
+            self.flat_len = i as u64;
+        } else {
+            self.flat_len = u64::MAX;
+        }
+    }
+}
+
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize, FastBuildHasher>,
@@ -184,7 +288,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
-        entries: Arc<OrderedTable<u64, u64>>,
+        entries: Arc<ScalarTable>,
     },
     Multi {
         key_slots: usize,
@@ -208,6 +312,19 @@ impl JitMap {
             Self::Scalar { entries, .. } => entries.len(),
             Self::Multi { entries, .. } => entries.len(),
             Self::Host { entries, .. } => entries.len(),
+        }
+    }
+    #[inline]
+    pub(super) fn scalar_header(&self) -> ScalarMapHeader {
+        match self {
+            Self::Scalar { entries, .. } => ScalarMapHeader {
+                ptr: entries.flat.as_ptr(),
+                len: entries.flat_len,
+            },
+            _ => ScalarMapHeader {
+                ptr: std::ptr::null(),
+                len: u64::MAX,
+            },
         }
     }
     pub(super) fn is_unique(&self) -> bool {
@@ -420,11 +537,10 @@ pub(super) extern "C" fn jit_map_new(
     max_len: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let id = ctx.maps.len() as u64;
     let map = if key_slots == 1 && val_slots == 1 {
         JitMap::Scalar {
             max_len: max_len as usize,
-            entries: Arc::new(OrderedTable::new()),
+            entries: Arc::new(ScalarTable::new()),
         }
     } else {
         JitMap::Multi {
@@ -434,8 +550,7 @@ pub(super) extern "C" fn jit_map_new(
             entries: Arc::new(OrderedTable::new()),
         }
     };
-    ctx.maps.push(map);
-    id
+    ctx.push_map(map)
 }
 
 pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
@@ -457,12 +572,12 @@ fn ensure_writable(ctx: &mut JitContext, idx: usize, moved: u8) -> Option<usize>
         if !map.is_unique() {
             let detached = budgeted_clone(ctx, idx)?;
             ctx.maps[idx] = detached;
+            ctx.sync_map_header(idx);
         }
         Some(idx)
     } else {
         let cloned = budgeted_clone(ctx, idx)?;
-        let new_id = ctx.maps.len();
-        ctx.maps.push(cloned);
+        let new_id = ctx.push_map(cloned) as usize;
         Some(new_id)
     }
 }
@@ -473,9 +588,7 @@ pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let id = ctx.maps.len() as u64;
-    ctx.maps.push(cloned);
-    id
+    ctx.push_map(cloned)
 }
 
 pub(super) extern "C" fn jit_map_len(ctx: *mut JitContext, handle: u64) -> u64 {
@@ -498,24 +611,28 @@ pub(super) extern "C" fn jit_map_put1(
             if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
                 if let Some(existing) = entries.get_mut(&key) {
                     *existing = val;
+                    entries.update_flat_existing(key, val);
                     return target_idx as u64;
                 }
                 if entries.len() >= *max_len {
                     ctx.fault = FAULT_INVALID_VALUE;
                     return 0;
                 }
-                if !entries.reserve_slots(entries.entries.len() + 1, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                let next_len = entries.entries.len() + 1;
+                if !entries.reserve_slots(next_len, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
                     ctx.fault = FAULT_MEMORY;
                     return 0;
                 }
             }
             entries.insert(key, val);
+            entries.upsert_flat(key, val);
         }
         JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
     }
+    ctx.sync_map_header(target_idx);
     target_idx as u64
 }
 
@@ -577,12 +694,18 @@ pub(super) extern "C" fn jit_map_remove1(
     let ctx = unsafe { &mut *ctx };
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let removed = match &mut ctx.maps[target_idx] {
-        JitMap::Scalar { entries, .. } => Arc::get_mut(entries).expect("unique Arc").remove(&key),
+        JitMap::Scalar { entries, .. } => {
+            let st = Arc::get_mut(entries).expect("unique Arc");
+            let r = st.remove(&key);
+            st.sync_flat();
+            r
+        }
         JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
     };
+    ctx.sync_map_header(target_idx);
     match removed {
         Some(v) => {
             ctx.wide_tmp[0] = 1;
@@ -711,10 +834,12 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
     if matches!(ctx.maps.get(li), Some(JitMap::Host { .. })) {
         let Some(m) = materialize_host(ctx, li) else { return 0; };
         ctx.maps[li] = m;
+        ctx.sync_map_header(li);
     }
     if matches!(ctx.maps.get(ri), Some(JitMap::Host { .. })) {
         let Some(m) = materialize_host(ctx, ri) else { return 0; };
         ctx.maps[ri] = m;
+        ctx.sync_map_header(ri);
     }
     match (ctx.maps.get(li), ctx.maps.get(ri)) {
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {

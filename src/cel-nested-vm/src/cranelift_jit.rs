@@ -143,6 +143,8 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) vec_caps: Vec<u64>,
     pub(in crate::cranelift_jit) vec_caps_ptr: *const u64,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
+    pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
+    pub(in crate::cranelift_jit) map_scalar_headers_ptr: *const map::ScalarMapHeader,
     pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
     pub(in crate::cranelift_jit) heap_inline_ptr: *mut [u64; 4],
     pub(in crate::cranelift_jit) heap_meta_ptr: *mut u8,
@@ -218,6 +220,22 @@ impl Drop for JitContext<'_> {
 
 impl JitContext<'_> {
     #[inline]
+    pub(in crate::cranelift_jit) fn push_map(&mut self, map: map::JitMap) -> u64 {
+        let id = self.maps.len() as u64;
+        let hdr = map.scalar_header();
+        self.maps.push(map);
+        self.map_scalar_headers.push(hdr);
+        self.map_scalar_headers_ptr = self.map_scalar_headers.as_ptr();
+        id
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn sync_map_header(&mut self, idx: usize) {
+        if let Some(hdr) = self.map_scalar_headers.get_mut(idx) {
+            *hdr = self.maps[idx].scalar_header();
+        }
+    }
+
     pub(super) fn sync_pure_heap_bytes(&mut self) {
         let delta = self.heap_cells_len.saturating_sub(self.heap_pure_base_len);
         let cons_delta = self.cons_bytes_len.saturating_sub(self.cons_bytes_base);
@@ -257,6 +275,7 @@ pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_hea
 pub(super) const OFF_BINARY_CAPS_PTR: i32 = offset_of!(JitContext, binary_caps_ptr) as i32;
 pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
 pub(super) const OFF_VEC_CAPS_PTR: i32 = offset_of!(JitContext, vec_caps_ptr) as i32;
+pub(super) const OFF_MAP_SCALAR_HEADERS_PTR: i32 = offset_of!(JitContext, map_scalar_headers_ptr) as i32;
 pub(super) const OFF_HEAP_INLINE_PTR: i32 = offset_of!(JitContext, heap_inline_ptr) as i32;
 pub(super) const OFF_HEAP_META_PTR: i32 = offset_of!(JitContext, heap_meta_ptr) as i32;
 pub(super) const OFF_HEAP_CELLS_LEN: i32 = offset_of!(JitContext, heap_cells_len) as i32;
@@ -907,10 +926,13 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             let Some(mut rebuilt) = map::budgeted_clone(ctx, slots[0] as usize) else { return false; };
             // Keys are immutable. Detach only values, preserving the copied index and order.
             let ok = match &mut rebuilt {
-                map::JitMap::Scalar { entries, .. } => std::sync::Arc::get_mut(entries)
-                    .expect("budgeted_clone returns unique Rc")
-                    .entries.iter_mut().flatten()
-                    .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value))),
+                map::JitMap::Scalar { entries, .. } => {
+                    let st = std::sync::Arc::get_mut(entries).expect("budgeted_clone returns unique Rc");
+                    let ok = st.entries.iter_mut().flatten()
+                        .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value)));
+                    st.sync_flat();
+                    ok
+                }
                 map::JitMap::Multi { entries, .. } => std::sync::Arc::get_mut(entries)
                     .expect("budgeted_clone returns unique Rc")
                     .entries.iter_mut().flatten()
@@ -918,8 +940,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                 map::JitMap::Host { .. } => unreachable!("budgeted_clone materializes Host maps"),
             };
             if !ok { return false; }
-            let new_h = ctx.maps.len() as u64;
-            ctx.maps.push(rebuilt);
+            let new_h = ctx.push_map(rebuilt);
             slots[0] = new_h;
             true
         }
@@ -2048,6 +2069,8 @@ impl CompiledProgram {
             vec_caps: pooled_vec_caps,
             vec_caps_ptr: init_vec_caps_ptr,
             maps: Vec::new(),
+            map_scalar_headers: Vec::new(),
+            map_scalar_headers_ptr: std::ptr::null(),
             heap_cells: init_heap_cells,
             heap_inline_ptr: init_heap_inline_ptr,
             heap_meta_ptr: init_heap_meta_ptr,
@@ -2325,8 +2348,7 @@ fn encode_entry_value(
                 materialize_host_map(ctx, k_shape, v_shape, k_slots, v_slots, max_len, entries)?
             };
             // Encoding the values may already have appended their nested maps.
-            out.push(ctx.maps.len() as u64);
-            ctx.maps.push(map);
+            out.push(ctx.push_map(map));
             Some(())
         }
         (ValueShape::Struct { .. }, Value::Record(vals)) if is_heap_carrier(shape) => {
@@ -2432,7 +2454,7 @@ fn materialize_host_map(
     entries: &celc_mir::ordered_map::OrderedMap,
 ) -> Option<map::JitMap> {
     if k_slots == 1 && v_slots == 1 {
-        let mut hm = map::OrderedTable::new();
+        let mut hm = map::ScalarTable::new();
         if !hm.reserve_slots(entries.len(), 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
             ctx.fault = FAULT_MEMORY;
             return None;
@@ -2456,6 +2478,7 @@ fn materialize_host_map(
             };
             hm.insert(k_slot, v_slot);
         }
+        hm.sync_flat();
         Some(map::JitMap::Scalar { max_len, entries: std::sync::Arc::new(hm) })
     } else {
         let mut hm = map::OrderedTable::new();
