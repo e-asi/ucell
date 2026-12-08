@@ -858,13 +858,36 @@ impl Scanner{
  /// no bindings to statements after its exit; loop exits are saved
  /// separately and conservatively merged at the enclosing loop exit.
  fn statements(&mut self,body:&[Statement])->bool{
-  for statement in body{
+  self.statements_with_tail(body,None)
+ }
+ fn statements_with_tail(&mut self,body:&[Statement],tail:Option<&Statement>)->bool{
+  for (index,statement) in body.iter().enumerate(){
    if self.fuel==0{
     self.diagnose("OwnershipAnalysisLimit",
      "ownership CFG traversal exceeded the per-function safety budget");
     return false;
    }
    self.fuel-=1;
+   if let Statement::Let{name,ty,value}=statement{
+    if name.starts_with(celc_parser::list_patterns::PREFIX)
+     && param_is_strictly_readonly_with_tail(name,&body[index+1..],tail)
+    {
+     let roots=self.borrow_roots(value);
+     let inferred=self.expr(value,false);
+     let borrowed=inferred==Kind::Borrow;
+     let declared=ty.as_ref().map(|ty|Self::ty(ty,&self.types)).unwrap_or(inferred);
+     let kind=if borrowed{Kind::Borrow}else{declared};
+     if self.bindings.contains_key(name){
+      self.diagnose("DuplicateBinding",
+       format!("shadowing requires an explicit scope: {name}"));
+     }
+     self.bindings.insert(name.clone(),Binding{
+      kind:kind.clone(),moved:false,moved_fields:HashSet::new(),
+      borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
+     });
+     continue;
+    }
+   }
    if !self.statement(statement){return false;}
   }
   true
@@ -1068,8 +1091,8 @@ impl Scanner{
        });
       }
      }
-     let continues=if let (Some(consume),Some((Statement::Expr(value),prefix)))=(consume,arm.body.split_last()){
-      let continues=self.statements(prefix);
+     let continues=if let (Some(consume),Some((last@Statement::Expr(value),prefix)))=(consume,arm.body.split_last()){
+      let continues=self.statements_with_tail(prefix,Some(last));
       if continues{
        let kind=self.expr(value,consume);
        if kind==Kind::Borrow{self.diagnose("EscapingBorrow","case branches cannot yield borrowed references");}
@@ -1142,6 +1165,8 @@ fn is_readonly_builtin(name:&str)->bool{
   "map_get"|"map_has"|"map_is_empty"|"map_keys"|"map_values"|"map_entries"|
   "binary_concat"|"binary_slice"|"binary_len"|"binary_is_empty"|"binary_eq"|
   celc_parser::list_patterns::MATCH_INDEXED_ITEM|celc_parser::list_patterns::MATCH_INDEXED_TAIL|
+  celc_parser::list_patterns::MATCH_SHAPE|celc_parser::list_patterns::MATCH_EQUAL|
+  celc_parser::list_patterns::MATCH_SUBJECT|
   "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty")
  {
   return true;
@@ -1171,6 +1196,9 @@ fn is_readonly_builtin(name:&str)->bool{
 }
 
 fn param_is_strictly_readonly(param:&str,body:&[Statement])->bool{
+ param_is_strictly_readonly_with_tail(param,body,None)
+}
+fn param_is_strictly_readonly_with_tail(param:&str,body:&[Statement],tail:Option<&Statement>)->bool{
  struct Probe<'a>{param:&'a str,read:bool,consumed:bool}
  impl Probe<'_>{
   fn stmt(&mut self,s:&Statement){
@@ -1247,6 +1275,7 @@ fn param_is_strictly_readonly(param:&str,body:&[Statement])->bool{
  }
  let mut probe=Probe{param,read:false,consumed:false};
  for s in body{probe.stmt(s);}
+ if let Some(s)=tail{probe.stmt(s);}
  probe.read&&!probe.consumed
 }
 
@@ -1994,5 +2023,23 @@ mod tests{
    }
   "#).unwrap();
   assert!(check(&whole_after_partial).iter().any(|e|e.code=="UseAfterMove"));
+ }
+ #[test]
+ fn map_pattern_in_loop_does_not_move_map(){
+  let ast=parse(r#"
+   fn main()->i64{
+    m:Map<String,i64>=#{"k1"=>10,"k2"=>20};
+    k="k2";
+    acc=0;
+    i=0;
+    while i<10{
+     acc=acc+case m of #{k:=v}->v;_->0 end;
+     i=i+1;
+    }
+    return acc;
+   }
+  "#).unwrap();
+  let errors=check(&ast);
+  assert!(errors.is_empty(),"{errors:?}");
  }
 }

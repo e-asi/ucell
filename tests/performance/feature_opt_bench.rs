@@ -96,16 +96,14 @@ fn bench_wait_registry(threads: usize, ops_per_thread: u64, sharded_timers: bool
     if sharded_timers {
         registry.enable_sharded_timers(threads.max(2));
     }
-    let code = Arc::new(CodeImage::new(1, [0u8; 32], 1, ()));
-    let task: Arc<dyn Runnable> = Arc::new(NoopTask);
     let barrier = Arc::new(Barrier::new(threads));
 
     let start = Instant::now();
     thread::scope(|s| {
         for tid in 0..threads {
             let registry = Arc::clone(&registry);
-            let code = Arc::clone(&code);
-            let task = Arc::clone(&task);
+            let code = Arc::new(CodeImage::new(1, [0u8; 32], 1, ()));
+            let task: Arc<dyn Runnable> = Arc::new(NoopTask);
             let barrier = Arc::clone(&barrier);
             s.spawn(move || {
                 let base = (tid as u64) * 1_000_000 + 1;
@@ -519,16 +517,16 @@ fn main() -> i64 {
         const_range_ns / lit_range_ns
     );
 
-    // 9. P2 + Phase 3: Direct variable Map pattern #{k := v}, Zero-field struct, Trait generic method where
+    // 9. P2 + Phase 3: Direct variable Map pattern #{k := v} (read-only in loop!), Zero-field struct, Trait generic method where
     bench_compiled(
         "p2_direct_var_map_pattern (100k)",
         r#"
 fn main() -> i64 {
+    m: Map<String, i64> = #{"k1" => 10, "k2" => 20};
     k = "k2";
     acc = 0;
     i = 0;
     while i < 100000 {
-        m: Map<String, i64> = #{"k1" => 10, "k2" => 20};
         acc = acc + case m of #{k := v} -> v; _ -> 0 end;
         i = i + 1;
     }
