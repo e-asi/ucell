@@ -794,8 +794,13 @@ impl Parser<'_> {
             self.expect("{")?;
             let mut entries = Vec::new();
             while !self.eat("}") {
-                let Some(key) = literal_key(self.expression(3)?) else {
-                    return self.fail("Map pattern key must be a literal");
+                let raw = self.expression(3)?;
+                let key = if let Some(lit) = literal_key(raw.clone()) {
+                    lit
+                } else if let Expr::Group(inner) = raw {
+                    *inner
+                } else {
+                    return self.fail("Map pattern key must be a literal or parenthesized expression `(key)`");
                 };
                 if entries.iter().any(|(old, _)| old == &key) { return self.fail("duplicate Map pattern key"); }
                 self.expect(":=")?;

@@ -1560,3 +1560,31 @@ fn main() -> Result<i64, String> {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::Ok(Box::new(Value::I64(42)))));
 }
+
+#[test]
+fn map_pattern_supports_dynamic_parenthesized_expression_keys() {
+    let source = r#"
+fn lookup(m: Map<String, i64>, k: String) -> i64 {
+    case m of
+        #{(k) := v} -> v;
+        _ -> 0
+    end
+}
+fn main() -> i64 {
+    m: Map<String, i64> = #{"alpha" => 20, "beta" => 22};
+    k1: String = "alpha";
+    k2: String = "beta";
+    k3: String = "missing";
+    a = lookup(clone(m), k1);
+    b = case m of
+        #{(k3) := v} -> v;
+        #{(k2) := v} -> v;
+        _ -> 0
+    end;
+    return a + b;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
