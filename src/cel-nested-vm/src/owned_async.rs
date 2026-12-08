@@ -1937,9 +1937,6 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    };
    ms
   };
-  if ms>86_400_000{
-   return Err(Fault::InvalidValue("sleep_ms duration exceeds 24h".into()));
-  }
   if ms==0{
    let checked=self.frame.check_control();
    self.budget(checked)?;

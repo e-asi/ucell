@@ -1408,7 +1408,6 @@ impl ScheduledActor{
      if let Some((target_type,handler,unwrap))=local_handle.resolve_direct_receive(&request.callee){
       let selected=parse_ref_value(&request.arguments[0])?;
       let Value::U64(milliseconds)=request.arguments[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
-      if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
       let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
       if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
        let last=state.last_direct_ref.as_ref().unwrap();
@@ -1481,7 +1480,7 @@ impl ScheduledActor{
   }
   if request.callee==celc_async_mir::builtins::SLEEP_MS{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
-   if request.result_shape.is_some()||*milliseconds>86_400_000{return Err(invalid("sleep_ms requires a void return and duration <= 24h"));}
+   if request.result_shape.is_some(){return Err(invalid("sleep_ms requires a void return"));}
    if *milliseconds==0{
     if state.core.current_deadline().is_some_and(|d|Instant::now()>=d){return Err(Fault::DeadlineExceeded);}
     state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e))?;
@@ -1494,7 +1493,7 @@ impl ScheduledActor{
   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready});
   let (ticket,source,business_io)=if request.callee==celc_async_mir::builtins::SLEEP_MS{
    let [Value::U64(milliseconds)]=request.arguments.as_slice() else{return Err(invalid("sleep_ms expects u64"));};
-   if request.result_shape.is_some()||*milliseconds>86_400_000{return Err(invalid("sleep_ms requires a void return and duration <= 24h"));}
+   if request.result_shape.is_some(){return Err(invalid("sleep_ms requires a void return"));}
    let at=now.checked_add(Duration::from_millis(*milliseconds)).ok_or_else(||invalid("timer overflow"))?;
    let ticket=self.env.waits.register_timer(id,Arc::clone(&image),runnable,at,state.core.current_deadline());
    (ticket,WaitSource::Timer(id),false)
@@ -1983,7 +1982,6 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let selected=parse_ref_value(reference)?;
   let Value::U64(milliseconds)=timeout else{return Err(invalid("receive timeout requires u64 milliseconds"));};
   let milliseconds=*milliseconds;
-  if milliseconds>86_400_000{return Err(invalid("receive timeout exceeds 24 hours"));}
   let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
   {
    let mut slot_ref=self.last_direct_ref.borrow_mut();
@@ -2440,7 +2438,6 @@ impl Effect{
   if let Some(at)=self.operation_deadline{return Ok(at);}
   let Some(base)=celc_async_mir::builtins::timeout_base(&self.request.callee).map(str::to_owned)else{let at=self.deadline().unwrap_or(self.created);self.operation_deadline=Some(at);return Ok(at);};
   let Some(Value::U64(milliseconds))=self.request.arguments.pop()else{return Err(invalid("operation timeout requires milliseconds"));};
-  if milliseconds>86_400_000{return Err(invalid("operation timeout exceeds 24 hours"));}
   let at=self.created.checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("operation timeout overflow"))?;
   self.request.callee=base;let at=self.deadline().map_or(at,|deadline|at.min(deadline));self.operation_deadline=Some(at);Ok(at)
  }
@@ -2495,8 +2492,8 @@ impl Effect{
    (None,None)=>Ok(Vec::new()),_=>Err(invalid("effect reply type mismatch")),
   };
   match encoded{
-   Ok(bytes) if bytes.len()<=1024*1024=>Ok(self.reply(WaitEvent::Rpc(bytes))),
-   Ok(_)=>Err((invalid("effect reply exceeds 1 MiB"),self,reply)),Err(error)=>Err((error,self,reply)),
+   Ok(bytes)=>Ok(self.reply(WaitEvent::Rpc(bytes))),
+   Err(error)=>Err((error,self,reply)),
   }
  }
  /// Encode a claimed mailbox value without copying or consuming its payload.
@@ -2507,8 +2504,8 @@ impl Effect{
   let encoded=self.request.result_shape.as_deref().ok_or_else(||invalid("receive needs a value result"))
    .and_then(|shape|value_wire::encode(shape,reply).map_err(|error|invalid(error.0)));
   match encoded{
-   Ok(bytes) if bytes.len()<=1024*1024=>Ok(self.reply(WaitEvent::Rpc(bytes))),
-   Ok(_)=>Err((invalid("receive reply exceeds 1 MiB"),self)),Err(fault)=>Err((fault,self)),
+   Ok(bytes)=>Ok(self.reply(WaitEvent::Rpc(bytes))),
+   Err(fault)=>Err((fault,self)),
   }
  }
 }

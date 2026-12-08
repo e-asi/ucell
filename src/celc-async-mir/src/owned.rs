@@ -66,7 +66,7 @@ impl OwnedProgram{
  pub fn entry(&self)->&OwnedPlan{&self.functions[&self.entry]}
  pub fn functions(&self)->&BTreeMap<String,Arc<OwnedPlan>>{&self.functions}
  pub fn verify(&self)->Result<()>{
-  if self.functions.is_empty()||self.functions.len()>128||!self.functions.contains_key(&self.entry){return fail("async program needs an entry and at most 128 functions");}
+  if self.functions.is_empty()||!self.functions.contains_key(&self.entry){return fail("async program needs an entry function");}
   let mut segments=0usize;let mut operations=0usize;
   for (name,plan) in &self.functions{
    if name!=plan.name(){return fail("async program name mismatch");}plan.verify()?;
@@ -82,7 +82,7 @@ impl OwnedProgram{
     }
    }
   }
-  if segments>4096||operations>65_536{return fail("async program exceeds 4096 segments or 65536 MIR operations");}
+  let _=(segments,operations);
   if celc_mir::borrow_shadow::shadow_enabled(){
    let report=check_program_shadow(self);
    celc_mir::borrow_shadow::emit_shadow_report_if_enabled("async-owned",&report);
@@ -115,7 +115,7 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
     if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||external.contains(callee.as_str()){continue;}
     if !source.get(callee.as_str()).is_some_and(|function|function.is_async){return fail("internal await must target a concrete async function");}
     if selected.insert(callee.clone()){
-     if selected.len()>128{return fail("async program exceeds 128 reachable functions");}queue.push_back(callee.clone());
+     queue.push_back(callee.clone());
     }
    }
   }

@@ -80,7 +80,6 @@ impl super::State{
    self.watches.entries.remove(&id);result(job.effect,Some(Value::Bool(true)),job.permit,ready);return Ok(());
   }
   let Value::U64(timeout)=args[1] else{return fail(invalid("DOWN timeout requires u64 milliseconds"),job)};
-  if timeout>86_400_000{return fail(invalid("DOWN timeout exceeds 24 hours"),job);}
   let Some(at)=Instant::now().checked_add(Duration::from_millis(timeout)) else{return fail(invalid("DOWN timeout overflow"),job)};
   entry.waiting.store(true,Ordering::Release);let guard=WaitGuard(Arc::clone(&entry.waiting));
   self.watches.waiting.push(Waiting{caller:job.caller,id,target,at,effect:job.effect,permit:job.permit,_guard:guard});Ok(())

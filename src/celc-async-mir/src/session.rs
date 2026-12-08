@@ -144,9 +144,7 @@ impl Program {
                 }
             }
         }
-        if segment_count > 4096 || operation_count > 65_536 {
-            return fail("async Shell program exceeds 4096 segments or 65536 MIR operations");
-        }
+        let _ = (segment_count, operation_count);
         Ok(())
     }
 }

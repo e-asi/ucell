@@ -193,11 +193,6 @@ pub fn lower_actor_vm_plan(program: &Program, actor_name: &str, version: u32)
         Item::Actor(actor) if actor.name == actor_name => Some(actor), _ => None,
     }).ok_or_else(|| CodegenError("Actor VM declaration missing".into()))?;
     source_name(&actor.name)?;
-    if contract.state.len() > 64 || contract.handlers.len() > 128
-        || contract.handlers.iter().any(|handler| contract.state.len() + handler.arguments.len() > 128)
-    {
-        return fail("Actor VM exceeds 64 state fields, 128 handlers or 128 inputs");
-    }
     let helpers=celc_mir::helpers::reachable(program,&actor.handlers).map_err(|error|CodegenError(error.message))?;
     let mut selected_items=vec![Item::Actor(actor.clone())];
     selected_items.extend(helpers.iter().cloned().map(Item::Function));
@@ -237,7 +232,6 @@ pub fn lower_actor_vm_plan(program: &Program, actor_name: &str, version: u32)
         .map(|error| format!("{}: {}", error.code, error.message)));
     if !diagnostics.is_empty() { return fail(diagnostics.join("\n")); }
     let functions = nested::lower_vm_with_captures(&rewritten, &captures).map_err(|error| CodegenError(error.0))?;
-    if functions.len()>1024{return fail("Actor VM call program exceeds 1024 functions");}
     if functions.iter().flat_map(|function| &function.blocks).flat_map(|block| &block.operations)
         .any(|operation| matches!(operation, Op::Call { name,.. }|Op::CallUnit { name,.. } if !rewrite.helpers.contains(name)))
     {

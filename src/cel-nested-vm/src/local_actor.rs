@@ -95,7 +95,6 @@ impl Catalog{
    }
    plans.insert(name.clone(),Arc::clone(plan));
   }
-  if plans.len()>128{return Err(invalid("Shell Actor catalog exceeds 128 types; reset the session"));}
   let mut operations=self.operations.clone();
   operations.retain(|_,operation|!is_shell_task(&operation.operation.actor));
   for (name,operation) in &next.operations{
@@ -760,8 +759,8 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
   Kind::ChildInfo=>return match owner.child_info(job.caller,*slot,actor_type){Ok(info)=>{result(job.effect,Some(info),job.permit,ready);Ok(())},Err(fault)=>Err((fault,job.effect))},
   Kind::ChildReady=>{
    let Some(Value::U64(timeout))=arguments.next() else{return Err((invalid("child_ready expects timeout milliseconds"),job.effect));};
-   if timeout>86_400_000{return Err((invalid("child_ready timeout exceeds 24 hours"),job.effect));}
-   children.push(ChildWait{caller:job.caller,child:*slot,actor_type,effect:job.effect,permit:job.permit,at:Instant::now()+Duration::from_millis(timeout),restart:false});return Ok(());
+   let Some(at)=Instant::now().checked_add(Duration::from_millis(timeout)) else{return Err((invalid("child_ready timeout overflow"),job.effect));};
+   children.push(ChildWait{caller:job.caller,child:*slot,actor_type,effect:job.effect,permit:job.permit,at,restart:false});return Ok(());
   },
   Kind::TerminateChild=>return match owner.terminate_child(job.caller,*slot,actor_type){
    Ok(stopped)=>{result(job.effect,Some(Value::Bool(stopped)),job.permit,ready);Ok(())},Err(fault)=>Err((fault,job.effect)),

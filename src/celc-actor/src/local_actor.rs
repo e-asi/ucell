@@ -699,7 +699,6 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
  let callable=if deferred||ready{program.clone()}else{celc_async_mir::callables::prepare(program).map_err(|e|CodegenError(e.0))?};let program=&callable;
  let expanded=if previous.is_some(){program.clone()}else{crate::select::expand_with_shell_entry(program,shell_entry)?};let program=&expanded;
  let actors=program.items.iter().filter_map(|item|match item{Item::Actor(actor)=>Some((actor.name.clone(),actor.clone())),_=>None}).collect::<BTreeMap<_,_>>();
- if actors.len()>128{return fail("local Actor source exceeds 128 Actor types");}
  let rewrite=Rewrite{actors,trusted_operations:previous.map(|p|p.operations.keys().cloned().collect()).unwrap_or_default(),trusted_types:previous.map(|p|p.generated_types.clone()).unwrap_or_default()};let mut result=program.clone();
  let prior_types=previous.map(|p|p.generated_types.clone()).unwrap_or_default();
  let original_types=program.types.iter().map(|t|match t{TypeDecl::Struct(s)=>s.name.clone(),TypeDecl::Enum(e)=>e.name.clone()}).collect::<std::collections::BTreeSet<_>>();

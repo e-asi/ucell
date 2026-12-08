@@ -14,7 +14,6 @@ use celc_mir::{owned_boundary,value_wire};
 use super::{CodegenError,Result};
 
 const MAGIC:&[u8;8]=b"CELSUM01";
-const MAX_TYPED_BYTES:usize=8192;
 fn error(message:impl Into<String>)->CodegenError{CodegenError(message.into())}
 fn type_shape(ty:&Type,definitions:&[TypeDecl])->Result<ValueShape>{
  let shape=ValueShape::parse_with_defs(ty,definitions).map_err(|e|error(format!("Actor recursive field type: {}",e.0)))?;
@@ -45,8 +44,7 @@ fn scoped_name(name:&str)->Result<()>{
 fn shape_descriptor(shape:&ValueShape)->Result<String>{
  let descriptor=if shape.contains_heap(){value_wire::descriptor(shape).map_err(|e|error(e.0))?}
  else{shape.descriptor().map_err(|e|error(e.0))?};
- let limit=if shape.contains_heap(){value_wire::MAX_DESCRIPTOR_BYTES}else{MAX_TYPED_BYTES-12};
- if descriptor.len()>limit{return Err(error("Actor type descriptor exceeds its carrier limit"));}Ok(descriptor)
+ Ok(descriptor)
 }
 fn admit_metadata(name:&str,shape:Option<&ValueShape>,bytes:&mut usize)->Result<()>{
  let shape_bytes=shape.map(shape_descriptor).transpose()?.map_or(0,|descriptor|descriptor.len());
@@ -78,7 +76,6 @@ pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
  let dlen=u16::try_from(d.len()).map_err(|_|error("Actor type descriptor too long"))?;
  let len=u16::try_from(data.len()).map_err(|_|error("Actor inline value too large"))?;
  let total=MAGIC.len()+2+2+d.len()+data.len();
- if total>MAX_TYPED_BYTES{return Err(error("Actor typed argument too large"));}
  let mut out=Vec::with_capacity(total);
  out.extend_from_slice(MAGIC);
  out.extend_from_slice(&dlen.to_le_bytes());
@@ -109,7 +106,7 @@ pub fn decode_typed(shape:&ValueShape,carrier:&WireValue)->Result<InlineValue>{
    Err(error("Actor scalar carrier kind mismatch"))
   }
   (_,WireValue::Bytes(bytes))=>{
-   if bytes.len()<12||bytes.len()>MAX_TYPED_BYTES||&bytes[..8]!=MAGIC{
+   if bytes.len()<12||&bytes[..8]!=MAGIC{
     return Err(error("invalid Actor tagged carrier header"));
    }
    let dlen=u16::from_le_bytes([bytes[8],bytes[9]]) as usize;
@@ -199,9 +196,6 @@ impl ActorTypeContract{
   if !actor.params.is_empty()||!actor.upgrades.is_empty(){
    return Err(error("recursive Actor contract requires no constructor or upgrade block yet"));
   }
-  if actor.state.len()>4096||actor.handlers.len()>4096{
-   return Err(error("too many Actor contract fields or handlers"));
-  }
   let mut hasher=Sha256::new();
   hasher.update(b"cel.Actor.type_id.v1\0");
   hasher.update(program.module.as_deref().unwrap_or("").as_bytes());
@@ -261,9 +255,6 @@ impl ActorTypeContract{
    )?;
    if id==0||!ids.insert(id)||!names.insert(handler.name.clone()){
     return Err(error("duplicate or invalid Actor Handler ID/name"));
-   }
-   if handler.params.len()>64{
-    return Err(error("Actor Handler exceeds 64 arguments"));
    }
    let mut params=Vec::new();
    let mut wire_args=Vec::new();

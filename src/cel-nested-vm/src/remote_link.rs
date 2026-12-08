@@ -62,7 +62,6 @@ impl super::State{
   if operation.kind==Kind::ReceiveRemoteExit{
    if let Err(fault)=owner.validate_actor(job.caller,actor_type){return fail(fault,job);}
    let [Value::U64(timeout)]=args else{return fail(invalid("receive_remote_exit expects timeout milliseconds"),job)};
-   if *timeout>86_400_000{return fail(invalid("remote exit timeout exceeds 24 hours"),job);}
    let flag=self.links.waiting_flags.entry(job.caller).or_insert_with(||Arc::new(AtomicBool::new(false)));
    if flag.swap(true,Ordering::AcqRel){return fail(invalid("Actor already has a remote-exit waiter"),job);}
    let guard=Guard(Arc::clone(flag));let at=Instant::now()+Duration::from_millis(*timeout);

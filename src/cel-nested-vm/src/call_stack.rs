@@ -56,7 +56,7 @@ pub struct DynamicModule{
 }
 impl DynamicModule{
  pub fn compile(functions:Vec<Function>)->Result<Self,Fault>{
-  if functions.is_empty()||functions.len()>1024{return Err(invalid("dynamic module exceeds 1..=1024 functions"));}
+  if functions.is_empty(){return Err(invalid("dynamic module requires at least one function"));}
   let map:HashMap<String,Arc<Function>>=functions.into_iter().map(|f|(f.name.clone(),Arc::new(f))).collect();
   let functions=Arc::new(map);
   let reserved=nested::intrinsic_signatures();
@@ -244,7 +244,7 @@ impl Machine{
  }
  pub(crate) fn prepare_functions(function:Arc<Function>,functions:Arc<HashMap<String,Arc<Function>>>,output:bool)->Result<Prepared,Fault>{
   let _profile=crate::perf::Span::new(crate::perf::Stage::MachineVerify);
-  if functions.is_empty()||functions.len()>1024{return Err(invalid("call program exceeds 1..=1024 functions"));}
+  if functions.is_empty(){return Err(invalid("call program requires at least one function"));}
   if functions.get(&function.name).is_none_or(|registered|registered.as_ref()!=function.as_ref()){
    return Err(invalid("call entry differs from its registered function"));
   }

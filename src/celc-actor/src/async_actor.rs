@@ -76,7 +76,6 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
  let actor=program.items.iter().find_map(|item|match item{Item::Actor(actor) if actor.name==actor_name=>Some(actor),_=>None})
   .ok_or_else(||CodegenError("async Actor missing".into()))?;
  if actor.name=="state"||actor.name.starts_with("__cel_actor_"){return fail("reserved async Actor name");}
- if contract.state.len()>24||contract.handlers.len()>128{return fail("async Actor exceeds 24 state fields or 128 Handlers");}
  let helpers=celc_mir::helpers::reachable(program,&actor.handlers).map_err(|error|CodegenError(error.message))?;
  let mut rewrite=Rewrite::new(actor,&program.types,&helpers)?;rewrite.enable_async();
  let state=contract.state.iter().map(|field|{

@@ -159,7 +159,6 @@ impl State{
    let args=&job.effect.request().arguments;
    let selected=match reference(&args[0]){Ok(reference)=>reference,Err(fault)=>return fail(fault,job)};
    let Value::U64(milliseconds)=args[1] else{return fail(invalid("receive timeout requires u64 milliseconds"),job);};
-   if milliseconds>86_400_000{return fail(invalid("receive timeout exceeds 24 hours"),job);}
    let Some(at)=Instant::now().checked_add(Duration::from_millis(milliseconds)) else{return fail(invalid("receive timeout overflow"),job);};
    self.receives.push(Receive{caller:job.caller,reference:selected,actor,handler,at,effect:job.effect,permit:job.permit,unwrap:operation.kind==Kind::ReceiveValue});return Ok(());
   }
@@ -177,7 +176,7 @@ impl State{
    let selected=match reference(&arguments[1]){Ok(reference)=>reference,Err(fault)=>return fail(fault,job)};
    if let Err(fault)=self.room(slot){return fail(fault,job);}
    let payload=ok(arguments.into_iter().nth(2).unwrap());
-   let count=match crate::eval::logical_value_bytes(&payload){Ok(count) if count<=MESSAGE_BYTES=>count,_=>return fail(invalid("post payload exceeds 1 MiB"),job)};
+   let count=match crate::eval::logical_value_bytes(&payload){Ok(count)=>count,Err(fault)=>return fail(fault,job)};
    let bytes=match self.reserve(slot,count){Ok(bytes)=>bytes,Err(fault)=>return fail(fault,job)};
    let message=Message{actor,handler,value:payload,arrived:Instant::now(),_bytes:bytes};
    let inbox=self.inbox(slot);
@@ -236,9 +235,9 @@ impl State{
    let mut bytes=request.bytes.take().unwrap();
    let payload=match payload{Ok(value)=>ok(value),Err(fault)=>err_payload(format!("{fault:?}"))};
    let (payload,actual)=match crate::eval::logical_value_bytes(&payload){
-    Ok(actual) if actual<=MESSAGE_BYTES&&actual<=bytes.count=>(payload,actual),
-    _=>{
-     let error=err_payload("reply exceeds 1 MiB".into());
+    Ok(actual)=>(payload,actual),
+    Err(_)=>{
+     let error=err_payload("reply size overflow".into());
      let actual=crate::eval::logical_value_bytes(&error).unwrap_or(bytes.count).min(bytes.count);
      (error,actual)
     },

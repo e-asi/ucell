@@ -139,41 +139,27 @@ impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).
 // One atomic reservation covers both direct and ordinary admission. The
 // existing nested-VM capacity includes an active turn; bytes only count
 // queued arguments. Unbounded actors carry no quota allocation or RMW.
-const MAILBOX_BYTES_LIMIT:usize=8*1024*1024;
-const MAILBOX_SLOT:u64=1<<24;
-const MAILBOX_BYTES_MASK:u64=MAILBOX_SLOT-1;
 pub(crate) struct MailboxQuota{capacity:usize,used:AtomicU64}
-pub(crate) struct MailboxReservation{quota:Arc<MailboxQuota>,bytes:usize}
+pub(crate) struct MailboxReservation{quota:Arc<MailboxQuota>}
 impl MailboxQuota{
  fn new(capacity:usize)->Self{Self{capacity,used:AtomicU64::new(0)}}
- pub(crate) fn count(&self)->usize{(self.used.load(Ordering::Acquire)/MAILBOX_SLOT) as usize}
- fn reserve(self:&Arc<Self>,bytes:usize)->Result<MailboxReservation,Fault>{
-  if bytes>MAILBOX_BYTES_LIMIT{return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
-  let amount=MAILBOX_SLOT+bytes as u64;
+ pub(crate) fn count(&self)->usize{self.used.load(Ordering::Acquire) as usize}
+ fn reserve(self:&Arc<Self>,_bytes:usize)->Result<MailboxReservation,Fault>{
   self.used.try_update(Ordering::AcqRel,Ordering::Acquire,|used|{
-   if used/MAILBOX_SLOT>=self.capacity as u64||
-    (used&MAILBOX_BYTES_MASK)+bytes as u64>MAILBOX_BYTES_LIMIT as u64{return None;}
-   used.checked_add(amount)
-  }).map_err(|_|invalid("async Actor mailbox is full or exceeds 8 MiB logical arguments"))?;
-  Ok(MailboxReservation{quota:Arc::clone(self),bytes})
+   if used>=self.capacity as u64{return None;}
+   used.checked_add(1)
+  }).map_err(|_|invalid("async Actor mailbox is full"))?;
+  Ok(MailboxReservation{quota:Arc::clone(self)})
  }
- pub(crate) fn reserve_values(self:&Arc<Self>,args:&[Value])->Result<MailboxReservation,Fault>{
-  let mut bytes=0usize;
-  for value in args{
-   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
-    .ok_or_else(||invalid("mailbox size overflow"))?;
-   if bytes>MAILBOX_BYTES_LIMIT{return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
-  }
-  self.reserve(bytes)
+ pub(crate) fn reserve_values(self:&Arc<Self>,_args:&[Value])->Result<MailboxReservation,Fault>{
+  self.reserve(0)
  }
 }
 impl MailboxReservation{
- fn start(&mut self){
-  if self.bytes!=0{self.quota.used.fetch_sub(self.bytes as u64,Ordering::AcqRel);self.bytes=0;}
- }
+ fn start(&mut self){}
 }
 impl Drop for MailboxReservation{
- fn drop(&mut self){self.quota.used.fetch_sub(MAILBOX_SLOT+self.bytes as u64,Ordering::AcqRel);}
+ fn drop(&mut self){self.quota.used.fetch_sub(1,Ordering::AcqRel);}
 }
 pub(crate) struct Queued{call:VmActorCall,direct_args:Option<owned_async::DirectArgs>,bytes:usize,options:owned_async::Options,report:Option<Arc<Mutex<CallReport>>>,reservation:Option<MailboxReservation>}
 impl Queued {
@@ -635,7 +621,6 @@ impl Actor{
     }
     bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
    }
-   if self.capacity>0&&self.queued_bytes.checked_add(bytes).is_none_or(|total|total>8*1024*1024){return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
@@ -678,7 +663,6 @@ impl Actor{
     }
     bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
    }
-   if self.capacity>0&&self.queued_bytes.checked_add(bytes).is_none_or(|total|total>8*1024*1024){return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
@@ -719,7 +703,6 @@ impl Actor{
     }
     bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
    }
-   if self.capacity>0&&self.queued_bytes.checked_add(bytes).is_none_or(|total|total>8*1024*1024){return Err(invalid("async mailbox exceeds 8 MiB logical arguments"));}
    Ok(bytes)
   })();
   let bytes=match admitted{Ok(ok)=>ok,Err(fault)=>return Err(Rejected{fault,arguments})};
@@ -737,7 +720,7 @@ impl Actor{
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
-  let bytes=reservation.as_ref().map_or(0,|slot|slot.bytes);
+  let bytes=0;
   self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,Vec::new()),direct_args:Some(arguments),bytes,options,report:None,reservation});
   self.queued_bytes+=bytes;
   Ok(())
