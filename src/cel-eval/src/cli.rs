@@ -163,7 +163,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
     "--service-status-ms"=>{
      if result.runtime.service_status_interval.is_some(){return Err("duplicate --service-status-ms".into());}index+=1;
      let ms=args.get(index).ok_or("--service-status-ms requires 100..60000")?.parse::<u64>().map_err(|_|"invalid service status interval")?;
-     if !(100..=60000).contains(&ms){return Err("service status interval must be 100..60000 ms".into());}
+     if ms<100{return Err("service status interval must be >= 100 ms".into());}
      result.runtime.service_status_interval=Some(Duration::from_millis(ms));
     },
     "--control-handler"|"--request-timeout-ms"=>{

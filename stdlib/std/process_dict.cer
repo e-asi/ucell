@@ -1,6 +1,6 @@
 //! Actor 私有的进程字典。当前 Actor 的 Handler 可以跨回合读写同一个字典。
 //! 键和值为 Binary。可用 `std_table:key` 编码复合键，用 `std_term` 编解码动态值。
-//! 每个 Actor 最多 4096 项、键值载荷合计 1 MiB。键上限 4 KiB，单值上限 512 KiB。
+//! 每个 Actor 独立的键值存储，受宿主内存与执行预算约束。
 //! 字典按需分配。Actor 退出时释放，新的 Actor 从空字典开始。
 //! 字典保存在 Actor 的运行时内存中。已完成的字典操作立即生效。
 module std_process_dict.

@@ -387,7 +387,7 @@ if let Some(actor)=current.and_then(|id|state.actors.get(&id)){actor.stop_with_r
  }
 }
 fn validate_intensity(limit:u64,window:u64)->Result<(),Fault>{
- if !(1..=1000).contains(&limit)||!(1..=86_400_000).contains(&window){Err(invalid("supervision requires restart limit 1..=1000 and window 1..=86400000 ms"))}else{Ok(())}
+ if limit==0||window==0{Err(invalid("supervision requires positive restart limit and window"))}else{Ok(())}
 }
 fn prune(history:&mut VecDeque<Instant>,window:Duration,now:Instant){while history.front().is_some_and(|at|now.saturating_duration_since(*at)>=window){history.pop_front();}}
 fn check_restart_budget(state:&mut ServiceState,parent:u64,replace:&[u64],now:Instant)->Result<(),Fault>{
@@ -438,5 +438,5 @@ fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,ret
  }
 }
 fn validate_name(name:&str)->Result<(),Fault>{
- if name.is_empty()||name.len()>128||name.chars().any(char::is_control){Err(invalid("Actor name must contain 1..=128 UTF-8 bytes without control characters"))}else{Ok(())}
+ if name.is_empty()||name.chars().any(char::is_control){Err(invalid("Actor name must be non-empty UTF-8 without control characters"))}else{Ok(())}
 }

@@ -62,8 +62,7 @@ fn stop_workers(workers: Vec<ActorRef<MeasureWorker>>) -> void {
 
 /// 并发采样的墙钟窗口从发出第一条请求到收齐回复，单条耗时由执行回调的 Actor 采集。
 fn tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u64, String>>) -> Result<Stats, String> {
-    if workers == 0 orelse workers > 32 orelse iterations == 0 orelse iterations > 1000
-        orelse timeout_ms == 0 orelse timeout_ms > 86400000 -> begin return Err("parallel benchmark settings out of range"); end end
+    if workers == 0 orelse iterations == 0 orelse timeout_ms == 0 -> begin return Err("parallel benchmark settings must be positive"); end end
     pool: Vec<ActorRef<MeasureWorker>> = vec_with_capacity(workers);
     while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)); }
     defer { stop_workers(clone(pool)); }

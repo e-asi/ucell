@@ -595,7 +595,7 @@ impl CacheTable {
             return 0;
         }
         let now = self.now_ms();
-        let max_scans = budget.saturating_mul(4).clamp(64, 4096);
+        let max_scans = budget.saturating_mul(4).max(64);
         let mut scanned = 0usize;
         let mut removed = 0usize;
         let total_shards = self.shards.len();

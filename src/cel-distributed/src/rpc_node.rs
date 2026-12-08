@@ -40,7 +40,7 @@ impl Config{
   }
   if self.local_dev&&self.cookie_env.is_some()||!shell&&!self.local_dev&&self.cookie_env.is_none(){return Err("select exactly one of --local-dev or --cookie-env".into());}
   if self.cookie_env.as_ref().is_some_and(|name|name.is_empty()||name.len()>128||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')){return Err("invalid cookie environment variable name".into());}
-  if self.setup_timeout<Duration::from_millis(1)||self.setup_timeout>Duration::from_secs(60){return Err("node setup timeout must be 1..=60000 ms".into());}
+  if self.setup_timeout<Duration::from_millis(1){return Err("node setup timeout must be >= 1 ms".into());}
   // Constructors only validate; they do not resolve names or open sockets.
   DiscoveryClient::with_timeout(self.discovery,self.setup_timeout).map_err(|e|e.to_string())?;
   if let Some(address)=self.peer_discovery{DiscoveryClient::for_queries(address,self.setup_timeout).map_err(|e|e.to_string())?;}

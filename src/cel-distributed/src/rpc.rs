@@ -33,7 +33,7 @@ const DEFAULT_CALL_RESERVE:usize=4*1024;
 const CAPACITY:usize=128;
 // Reserve a bounded ingress slot for each advertised request frame.
 // The independent 8MiB payload budget is unchanged.
-fn incoming_capacity(config:&CreditConfig,peers:usize)->usize{(config.frames as usize*peers).clamp(1,64*16)}
+fn incoming_capacity(config:&CreditConfig,peers:usize)->usize{(config.frames as usize).saturating_mul(peers).max(1)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport,Schema,Timeout,NotSent,DeliveryUnknown,Thread}
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"remote RPC: {self:?}")}}
@@ -421,7 +421,7 @@ impl ReceiveShard{
  /// receive credit until it is replied to or dropped.
  /// Cooperative single-peer endpoints return one request at a time.
  pub fn receive_batch_timeout(&self,timeout:Duration,output:&mut Vec<Incoming>,limit:usize)->Result<usize,Error>{
-  if timeout>Duration::from_secs(60)||!(1..=64).contains(&limit){return Err(Error::Limit);}
+  if limit==0{return Err(Error::Limit);}
   output.clear();
   // Keep cooperative socket polling on the single-peer path.
   if limit==1||self.handle.shared.drivers[0].eligible{

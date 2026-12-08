@@ -80,6 +80,6 @@ chacha20_poly1305_encrypt(key: Binary, iv: Binary, plaintext: Binary, aad: Binar
 chacha20_poly1305_decrypt(key: Binary, iv: Binary, ciphertext: Binary, aad: Binary, tag: Binary): Result<Binary, String> ->
     std::crypto::aead_decrypt("chacha20_poly1305", key, iv, ciphertext, aad, tag).
 
-/// PBKDF2-HMAC 密钥派生（迭代上限 200,000，输出上限 1024 字节），对应 Erlang `crypto:pbkdf2_hmac/5`。
+/// PBKDF2-HMAC 密钥派生（要求正迭代次数与正输出长度），对应 Erlang `crypto:pbkdf2_hmac/5`。
 pbkdf2_hmac(algo: String, password: Binary, salt: Binary, iterations: u64, key_len: u64): Result<Binary, String> ->
     std::crypto::pbkdf2(algo, password, salt, iterations, key_len).

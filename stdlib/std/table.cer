@@ -105,10 +105,9 @@ get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String> ->
 put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String> ->
     std::table::put_many(table, keys, values).
 
-/// 将任意 Term 变体编码为不超过 4096 字节的键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
+/// 将任意 Term 变体编码为二进制键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
 key(value: std_term::Term): Result<Binary, String> ->
-    encoded = std_term:term_to_binary(value)?,
-    if len(encoded) <= 4096 -> Ok(encoded); _ -> Err("encoded table key exceeds 4096 bytes") end.
+    std_term:term_to_binary(value).
 
 /// 编码完整 Term，成功后一次替换目标条目。
 put_term(table: u64, key: Binary, value: std_term::Term): Result<bool, String> ->

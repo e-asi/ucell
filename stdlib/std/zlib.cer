@@ -6,7 +6,7 @@ export_all.
 compress(data: Binary): Result<Binary, String> ->
     std::zlib::compress(data).
 
-/// RFC 1950 zlib 解压（校验 Adler-32 并受 512KiB 展开上限保护），对应 Erlang `zlib:uncompress/1`。
+/// RFC 1950 zlib 解压（校验 Adler-32 并受配置化的 codec 字节预算保护），对应 Erlang `zlib:uncompress/1`。
 uncompress(data: Binary): Result<Binary, String> ->
     std::zlib::uncompress(data).
 

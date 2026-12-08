@@ -115,7 +115,7 @@ impl VmAsyncService{
     pub fn poll_reactor(
         &self,operations:&OperationTable,now:Instant,max:usize
     )->ReactorPoll{
-        let limit=max.min(4096);
+        let limit=max;
         ReactorPoll{
             completions:self.owner.waits.drain_confirmed_io(operations,limit),
             expired:self.owner.waits.expire_due(now,limit),

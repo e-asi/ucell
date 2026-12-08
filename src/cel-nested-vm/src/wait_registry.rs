@@ -612,7 +612,7 @@ impl WaitRegistry{
   &self,operations:&OperationTable,max:usize
  )->Vec<(OpToken,Result<Wake,WaitError>)>{
   let mut delivered=Vec::new();
-  for _ in 0..max.min(4096){
+  for _ in 0..max{
    let Some((token,completion))=operations.try_take_ready_async() else{
     break;
    };

@@ -28,11 +28,11 @@ impl TimerDriver {
         poll: impl Fn() -> bool + Send + 'static,
     ) -> io::Result<Self> {
         if !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&tick)
-            || !(1..=4096).contains(&limit)
+            || limit == 0
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "clock tick must be 1ms..=1s, sweep limit 1..=4096",
+                "clock tick must be 1ms..=1s, sweep limit must be positive",
             ));
         }
         let stop = Arc::new(AtomicBool::new(false));
