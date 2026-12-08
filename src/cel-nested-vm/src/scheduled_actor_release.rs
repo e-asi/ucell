@@ -110,7 +110,7 @@ impl Service{
 }
 impl CatalogUpgrade{
  pub fn queue(mut targets:Vec<CatalogUpdate>,timeout:Duration)->Result<Self,Fault>{
-  if targets.is_empty()||targets.len()>16||timeout<Duration::from_millis(1)||timeout>Duration::from_secs(3600){return Err(invalid("publication needs 1..16 VM groups and a 1ms..1h drain deadline"));}
+  if targets.is_empty()||timeout<Duration::from_millis(1){return Err(invalid("publication needs at least 1 VM group and a positive drain deadline"));}
   targets.sort_by_key(|target|target.service.owner.domain);
   if targets.windows(2).any(|pair|pair[0].service.owner.domain==pair[1].service.owner.domain){return Err(invalid("duplicate VM publication target"));}
   let migrations=targets.iter().map(|target|target.expected.prepare_publication(&target.next)).collect::<Result<Vec<_>,_>>()?;

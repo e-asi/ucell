@@ -46,9 +46,8 @@ impl State{
   node.bind_export_context(binding.address,root.id()).map_err(|e|invalid(e.to_string()))?;self.exports.insert(address,root);Ok(())
  }
  fn signal(&mut self,owner:&Owner,caller:u64,event:rpc::MonitorEvent){
-  let full=self.signals.get(&caller).is_some_and(|queue|queue.len()>=64)||self.signals.values().map(|queue|queue.len()).sum::<usize>()>=1024;
-  if owner.remote_link_exit(caller,&event,full){
-   let queue=self.signals.entry(caller).or_insert_with(||Arc::new(RefMailbox::new(64)));
+  if owner.remote_link_exit(caller,&event,false){
+   let queue=self.signals.entry(caller).or_insert_with(||Arc::new(RefMailbox::new(usize::MAX)));
    if queue.try_send(key(),event.clone()).is_err(){owner.remote_link_exit(caller,&event,true);}
   }
  }
@@ -82,7 +81,6 @@ impl super::State{
    result(job.effect,Some(Value::Bool(removed)),job.permit,ready);return Ok(());
   }
   if known.is_some(){result(job.effect,Some(Value::Bool(false)),job.permit,ready);return Ok(());}
-  if self.links.links.len()>=1024||self.links.links.iter().filter(|link|link.caller.id()==job.caller).count()>=64{return fail(invalid("remote link capacity reached"),job);}
   let caller=match owner.remote_link_actor(job.caller){Ok(caller)=>caller,Err(fault)=>return fail(fault,job)};
   let timeout=job.effect.deadline().map_or(Duration::from_secs(30),|at|at.saturating_duration_since(Instant::now())).min(Duration::from_secs(60));
   if timeout<Duration::from_millis(1){return fail(Fault::DeadlineExceeded,job);}
@@ -99,11 +97,8 @@ impl super::State{
    let claim=link.monitor.try_claim().unwrap_or_default();
    if let Some(claim)=claim{
     let event=claim.event().clone();claim.commit();
-    // Temporarily outside the links vector borrow, preserving bounded queue
-    // ownership even when this exit immediately stops its local observer.
-    let full=self.links.signals.get(&link.caller.id()).is_some_and(|queue|queue.len()>=64)||self.links.signals.values().map(|queue|queue.len()).sum::<usize>()>=1024;
-    if owner.remote_link_exit(link.caller.id(),&event,full){
-     let queue=self.links.signals.entry(link.caller.id()).or_insert_with(||Arc::new(RefMailbox::new(64)));
+    if owner.remote_link_exit(link.caller.id(),&event,false){
+     let queue=self.links.signals.entry(link.caller.id()).or_insert_with(||Arc::new(RefMailbox::new(usize::MAX)));
      if queue.try_send(key(),event.clone()).is_err(){owner.remote_link_exit(link.caller.id(),&event,true);}
     }
     if let Some(mut publication)=link.publication.take(){

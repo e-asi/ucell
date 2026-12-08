@@ -832,10 +832,6 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
             if let Some(cell) = ctx.pdict_cell {
                 let dict_ref = cell.borrow();
                 let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
-                if key.len() > 4096 {
-                    drop(dict_ref);
-                    return Some(finish_result_opt_small_bytes(ctx, Err("expected Binary up to 4096 bytes".into())));
-                }
                 let found_handle = match dict_ref.as_deref().and_then(|d| d.get_ref(key)) {
                     None => {
                         drop(dict_ref);
@@ -1402,12 +1398,8 @@ pub(super) extern "C" fn jit_pdict_get_bytes(
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            if klen > 4096 {
-                Err("expected Binary up to 4096 bytes".into())
-            } else {
-                let dict_ref = cell.borrow();
-                Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).cloned())
-            }
+            let dict_ref = cell.borrow();
+            Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).cloned())
         } else {
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
@@ -1784,20 +1776,16 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            if klen > 4096 {
-                Err("expected Binary up to 4096 bytes".into())
-            } else {
-                let dict_ref = cell.borrow();
-                Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
-                    let s = b.as_slice();
-                    if s.len() == 8 {
-                        let arr: [u8; 8] = s.try_into().unwrap();
-                        Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
-                    } else {
-                        None
-                    }
-                }))
-            }
+            let dict_ref = cell.borrow();
+            Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
+                let s = b.as_slice();
+                if s.len() == 8 {
+                    let arr: [u8; 8] = s.try_into().unwrap();
+                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                } else {
+                    None
+                }
+            }))
         } else {
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;

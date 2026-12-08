@@ -228,7 +228,7 @@ fn run(event:NativeAsyncEvent,frame:ByteSpan)->Result<Outcome,String>{
   (instance,state,words)
  }else{return Err("unsupported LLVM async event".into());};
  let mut answer=0u64;
- let mut effects=[0u64;64];
+ let mut effects=vec![0u64;EFFECTS.iter().map(|e|e.argument_types.len()).max().unwrap_or(0)];
  let mut next=0u32;
  let mut ordinal=0u32;
  let mut count=0u32;
@@ -243,7 +243,7 @@ fn run(event:NativeAsyncEvent,frame:ByteSpan)->Result<Outcome,String>{
    let meta=EFFECTS.iter().find(|e|
     e.state==state&&e.ordinal==ordinal&&e.next_state==next
    ).ok_or_else(||"invalid LLVM effect transition".to_string())?;
-   if count as usize!=meta.argument_types.len()||count>64{
+   if count as usize!=meta.argument_types.len(){
     return Err("invalid LLVM effect argument count".into());
    }
    let mut arguments=Vec::new();

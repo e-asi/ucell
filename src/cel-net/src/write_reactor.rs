@@ -17,7 +17,6 @@ use cel_runtime::ActorRef;
 
 const WAKE:Token=Token(0);
 const MAX_EVENT_BATCH:usize=1024;
-const MAX_WRITE:usize=1024*1024;
 const MAX_BYTES_PER_TURN:usize=256*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct ConnectionId(pub u64);
@@ -101,7 +100,6 @@ struct Shared{
  cancel_epoch:AtomicU64,
  ids:AtomicU64,
  ops:Arc<OperationTable>,
- max_write:usize,
 }
 #[derive(Clone)]
 pub struct WriteHandle{shared:Arc<Shared>}
@@ -152,7 +150,6 @@ impl WriteHandle{
   &self,id:ConnectionId,bytes:Vec<u8>,pin:ImagePin
  )->Result<WriteReceipt,SubmitError>{
   if pin.reason()!=RetainReason::NativeIo{return Err(SubmitError::InvalidPinReason);}
-  if bytes.len()>self.shared.max_write{return Err(SubmitError::InvalidCapacity);}
   let token=self.shared.ops.begin_pinned(bytes,pin).map_err(SubmitError::Operation)?;
   let (tx,rx)=mpsc::sync_channel(1);
   if let Err(error)=self.admit(Command::Write(id,token,CompletionSink::Receipt(tx))){
@@ -173,7 +170,6 @@ impl WriteHandle{
   if pin.reason()!=RetainReason::NativeIo{
    return Err(SubmitError::InvalidPinReason);
   }
-  if bytes.len()>self.shared.max_write{return Err(SubmitError::InvalidCapacity);}
   let callback_pin=pin.reclassify(RetainReason::Callback);
   let token=self.shared.ops.begin_pinned(bytes,pin)
    .map_err(SubmitError::Operation)?;
@@ -229,7 +225,7 @@ impl TcpWriteReactor{
    commands:Mutex::new(Some(tx)),waker,
    stopped:AtomicBool::new(false),cancel_epoch:AtomicU64::new(0),
    ids:AtomicU64::new(1),
-   ops:Arc::new(OperationTable::new(max_ops)),max_write:MAX_WRITE,
+   ops:Arc::new(OperationTable::new(max_ops)),
   });
   let worker_shared=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,rx,worker_shared,max_connections));

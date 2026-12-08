@@ -90,9 +90,6 @@ pub fn aead_encrypt(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Value> {
-    if key.len() > 64 || plaintext.len() > MAX_BYTES || aad.len() > MAX_BYTES {
-        return Err("binary exceeds limit".into());
-    }
     let alg = aead_algorithm(cipher)?;
     if key.len() != alg.key_len() {
         return Err(format!("invalid key length {} for {cipher} (expected {})", key.len(), alg.key_len()));
@@ -119,9 +116,6 @@ pub fn aead_decrypt(
     aad: &[u8],
     tag: &[u8],
 ) -> Result<Vec<u8>> {
-    if key.len() > 64 || ciphertext.len() > MAX_BYTES || aad.len() > MAX_BYTES {
-        return Err("binary exceeds limit".into());
-    }
     let alg = aead_algorithm(cipher)?;
     if key.len() != alg.key_len() {
         return Err(format!("invalid key length {} for {cipher} (expected {})", key.len(), alg.key_len()));
@@ -144,10 +138,7 @@ pub fn aead_decrypt(
     Ok(plain.to_vec())
 }
 
-const MAX_PBKDF2_ITERS: u64 = 200_000;
-const MAX_PBKDF2_KEY_LEN: u64 = 1024;
-
-/// Bounded PBKDF2-HMAC key derivation aligned with Erlang `crypto:pbkdf2_hmac/5`.
+/// PBKDF2-HMAC key derivation aligned with Erlang `crypto:pbkdf2_hmac/5`.
 pub fn pbkdf2_hmac(
     algo: &str,
     password: &[u8],
@@ -155,14 +146,13 @@ pub fn pbkdf2_hmac(
     iterations: u64,
     key_len: u64,
 ) -> Result<Vec<u8>> {
-    if password.len() > MAX_BYTES || salt.len() > MAX_BYTES {
-        return Err("binary exceeds codec byte limit".into());
-    }
-    if iterations == 0 || iterations > MAX_PBKDF2_ITERS {
-        return Err(format!("pbkdf2 iterations must be in 1..={MAX_PBKDF2_ITERS}"));
-    }
-    if key_len == 0 || key_len > MAX_PBKDF2_KEY_LEN {
-        return Err(format!("pbkdf2 key_len must be in 1..={MAX_PBKDF2_KEY_LEN}"));
+    let iters = u32::try_from(iterations)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or("pbkdf2 iterations must be in 1..=u32::MAX")?;
+    let out_len = usize::try_from(key_len).map_err(|_| "invalid pbkdf2 key_len")?;
+    if out_len == 0 {
+        return Err("pbkdf2 key_len must be positive".into());
     }
     let alg = match algo {
         "sha256" => pbkdf2::PBKDF2_HMAC_SHA256,
@@ -171,8 +161,7 @@ pub fn pbkdf2_hmac(
         "sha1" => pbkdf2::PBKDF2_HMAC_SHA1,
         _ => return Err(format!("unsupported pbkdf2 algorithm '{algo}'")),
     };
-    let iters = NonZeroU32::new(iterations as u32).ok_or("invalid pbkdf2 iterations")?;
-    let mut out = vec![0u8; key_len as usize];
+    let mut out = vec![0u8; out_len];
     pbkdf2::derive(alg, iters, salt, password, &mut out);
     Ok(out)
 }

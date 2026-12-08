@@ -278,9 +278,6 @@ pub fn lower(function:&Function)->Result<FunctionMir>{
  lower_plan(&plan)
 }
 pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
- if plan.states.len()>4096||plan.slots.len()>4096{
-  return fail("async MIR exceeds frame slot/state limits");
- }
  let slots=plan.slots.iter().map(|s|(s.id,s.name.clone(),s.ty,s.introduced_in))
   .collect::<Vec<_>>();
  let names=slots.iter().map(|(id,name,ty,_)|(name.clone(),(*id,*ty)))
@@ -373,9 +370,6 @@ pub fn lower_plan(plan:&ContinuationPlan)->Result<FunctionMir>{
 /// Validate *arbitrary* typed MIR before code generation. Optimization
 /// passes and hand-built IR must never bypass definite initialization,
 /// return typing or scalar operator semantics.
-const MAX_ACTIONS_PER_STATE:usize=1024;
-/// Conservatively bound native work emitted for any single resumable
-/// state. A finite nested conditional must not bypass the same cap.
 fn action_nodes(actions:&[Action],depth:usize)->Result<usize>{
  let _ = depth;
  let mut count=0usize;
@@ -390,14 +384,11 @@ fn action_nodes(actions:&[Action],depth:usize)->Result<usize>{
     .and_then(|n|n.checked_add(false_count))
     .ok_or_else(||Error("async conditional work count overflow".into()))?;
   }
-  if count>MAX_ACTIONS_PER_STATE{
-   return fail("async state exceeds maximum native action budget");
-  }
  }
  Ok(count)
 }
 pub fn verify(ir:&FunctionMir)->Result<()>{
- if ir.states.is_empty()||ir.states.len()>4096||ir.slots.len()>4096{
+ if ir.states.is_empty(){
   return fail("invalid async MIR state/slot bounds");
  }
  if ir.parameter_count>ir.slots.len(){return fail("async parameter count exceeds frame slots");}
@@ -417,7 +408,7 @@ pub fn verify(ir:&FunctionMir)->Result<()>{
   value:&Expression,slots:&HashMap<u32,(FrameType,u32)>,
   initialized:&HashSet<u32>,depth:usize
  )->Result<FrameType>{
-  if depth>128{return fail("typed async expression nesting limit exceeded");}
+  let _ = depth;
   match value{
    Expression::I64(_)=>Ok(FrameType::I64),
    Expression::U64(_)=>Ok(FrameType::U64),
@@ -621,7 +612,7 @@ pub fn fingerprint(ir:&FunctionMir)->Result<[u8;32]>{
   ty(hash,expr.ty);expression(hash,&expr.expression)
  }
  fn digest_action(hash:&mut Sha256,op:&Action,depth:usize)->Result<()>{
-  if depth>32{return fail("async if fingerprint nesting exceeded");}
+  let _ = depth;
   match op{
    Action::Assign{slot,value}=>{
     hash.update([1]);word(hash,*slot);typed(hash,value)?;
@@ -733,17 +724,17 @@ mod tests{
   assert_ne!(fingerprint(&ir).unwrap(),[0u8;32]);
  }
  #[test]
- fn verifier_bounds_large_finite_native_branch_work(){
+ fn verifier_accepts_large_finite_native_branch_work(){
   let ast=celc_parser::parse(
    "async fn Work(n:i64)->i64 { x:i64=n; return x; }"
   ).unwrap();
   let celc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
   let mut ir=lower(f).unwrap();
   let value=TypedExpr{ty:FrameType::I64,expression:Expression::I64(1)};
-  ir.states[0].actions.splice(1..1,(0..MAX_ACTIONS_PER_STATE+1).map(|_|
+  ir.states[0].actions.splice(1..1,(0..1025).map(|_|
    Action::Assign{slot:2,value:value.clone()}
   ));
-  assert!(verify(&ir).is_err());
+  assert!(verify(&ir).is_ok());
  }
  #[test]
  fn rejects_new_local_inside_unmerged_async_branch(){

@@ -67,18 +67,12 @@ fn offset_slot(position:&mut usize,kind:&ValueShape)->Result<Slot>{
  let offset=*position;
  *position=position.checked_add(size)
   .ok_or_else(||CodegenError("stackless frame layout overflow".into()))?;
- if *position>MAX_STACKLESS_FRAME_BYTES{
-  return fail("stackless native frame exceeds 128 KiB");
- }
  Ok(Slot{offset,kind:kind.clone()})
 }
 impl FrameLayout{
  pub fn for_function(f:&Function)->Result<Self>{
   if !f.recoverable{
    return fail("native resumable profile requires a recoverable Actor function");
-  }
-  if f.kinds.len()>MAX_STACKLESS_REGISTERS{
-   return fail("native resumable frame exceeds 2,048 SSA registers");
   }
   let mut bytes=FRAME_HEADER_SIZE;
   let mut registers=Vec::new();

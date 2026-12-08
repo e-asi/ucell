@@ -8,7 +8,7 @@
 | --- | --- |
 | `new() -> Result<u64, String>` | 创建一把空闲锁，返回本运行域的句柄。创建 Actor 退出时关闭。 |
 | `try_lock(handle) -> Result<bool, String>` | 立即尝试。取得锁返回 `Ok(true)`。其他回合持锁或已有等待者时返回 `Ok(false)`。 |
-| `lock_timeout(handle, timeout_ms) -> Result<bool, String>` | 最多等待指定的毫秒数。取得锁返回 `Ok(true)`，等待到期返回 `Ok(false)`。接受 0 到 86,400,000，0 等价于尝试一次。外层调用取消和执行期限照常生效。 |
+| `lock_timeout(handle, timeout_ms) -> Result<bool, String>` | 最多等待指定的毫秒数。取得锁返回 `Ok(true)`，等待到期返回 `Ok(false)`。0 等价于尝试一次。外层调用取消和执行期限照常生效。 |
 | `unlock(handle) -> Result<bool, String>` | 当前持有回合可以释放锁并唤醒下一位等待者，成功返回 `Ok(true)`。其他回合或已经释放的锁返回 `Err`。 |
 | `close(handle) -> Result<bool, String>` | 创建 Actor 可以关闭锁，使句柄别名失效，仍在队列中等待的回合收到 `Err`。首次关闭返回 `Ok(true)`，重复关闭返回 `Ok(false)`，其他 Actor 关闭仍存活的锁返回 `Err`。 |
 

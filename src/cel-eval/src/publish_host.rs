@@ -20,7 +20,6 @@ impl Installed{
    if command.action==Action::Abort&&reply.phase==Phase::Released||matches!(command.action,Action::Commit|Action::Release)&&reply.phase!=Phase::Released{return Err("terminal release decision conflicts".into());}return Ok(reply.clone());
   }
   if self.agent.is_none(){
-   if self.history.len()>=64{return Err("release history capacity reached; explicit host lifecycle required".into());}
    if !matches!(command.action,Action::Drain|Action::Prepare|Action::Abort){return Err("release transaction was not begun".into());}
    let groups=self.groups.as_ref().ok_or("groups unavailable")?;
    // Abort-before-Drain is a tombstone, without reading or executing a new candidate.
@@ -112,7 +111,7 @@ pub(super) fn run(config:config::Node,check:bool)->Result<()>{
        }
       }
       if let Err(error)=send_release(incoming,reply){emit("control_reply_failed",&[("message",error)])?;}},Err(error)=>reject(incoming,&error)}},
-    IncomingKind::Call=>{if calls.len()>=64{reject(incoming,"business inflight capacity reached");}else{match installed.admit(&node,&incoming){Ok(call)=>calls.push((incoming,call,None)),Err(error)=>reject(incoming,&error)}}},
+    IncomingKind::Call=>{match installed.admit(&node,&incoming){Ok(call)=>calls.push((incoming,call,None)),Err(error)=>reject(incoming,&error)}},
     _=>reject(incoming,"this service exports fixed entry instances only"),
    }
   }

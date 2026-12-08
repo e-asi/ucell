@@ -186,7 +186,7 @@ replace_all(subject: Binary, pattern: Binary, replacement: Binary): Result<Binar
 copy(subject: Binary, count: u64): Result<Binary, String>
 ```
 
-重复拼接 `count` 份二进制（受 512KiB 上限约束），对应 Erlang `binary:copy/2`。
+重复拼接 `count` 份二进制（受配置化的 codec 字节预算约束），对应 Erlang `binary:copy/2`。
 
 ### `std_binary:part/3`
 

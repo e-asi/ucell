@@ -15,8 +15,6 @@ fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Erro
   if book.members.get(name).is_some_and(HashSet::is_empty){book.members.remove(name);}return Ok(changed);
  }
  if book.members.get(name).is_some_and(|members|members.contains(&binding.address)){return Ok(false);}
- if (!book.members.contains_key(name)&&book.members.len()>=64)||book.members.get(name).is_some_and(|members|members.len()>=128)
-  ||book.members.values().map(HashSet::len).sum::<usize>()>=1024{return Err(Error::Full);}
  book.members.entry(name.into()).or_default().insert(binding.address);Ok(true)
 }
 fn snapshot(shared:&Shared,name:&str,actor:u128,version:u32,directory:[u8;32])->Vec<Binding>{
@@ -57,7 +55,7 @@ pub(super) fn receive(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:Pack
 }
 pub(super) fn decode_members(packet:&Packet,name:&NodeName,lease:&PeerLease)->Result<Vec<Binding>,Error>{
  if packet.body.len()<2{return Err(Error::Protocol);}let count=u16::from_le_bytes(packet.body[..2].try_into().unwrap()) as usize;
- if count>128||packet.body.len()!=2+count*16{return Err(Error::Protocol);}
+ if packet.body.len()!=2+count*16{return Err(Error::Protocol);}
  let mut seen=HashSet::new();let mut bindings=Vec::with_capacity(count);
  for item in packet.body[2..].as_chunks::<16>().0{
   let slot=u64::from_le_bytes(item[..8].try_into().unwrap());let generation=u64::from_le_bytes(item[8..].try_into().unwrap());

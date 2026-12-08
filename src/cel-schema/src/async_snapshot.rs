@@ -52,11 +52,9 @@ impl AsyncActorSnapshotContract{
   if self.actor_type_id!=schema.type_id{return Err(Error::WrongIdentity);}
   if self.schema_version!=schema.version{return Err(Error::Incompatible(0));}
   if self.message_id==0||self.qualified_handler.is_empty()||
-   self.qualified_handler.len()>1024||
    !self.qualified_handler.is_ascii()||
    !self.qualified_handler.contains('.')||
-   self.state_fields.len()!=schema.fields.len()||
-   self.argument_types.len()>64{return Err(Error::Invalid);}
+   self.state_fields.len()!=schema.fields.len(){return Err(Error::Invalid);}
   let mut ids=HashSet::new();
   for (id,kind) in &self.state_fields{
    scalar(*kind)?;
@@ -71,8 +69,7 @@ impl AsyncActorSnapshotContract{
  }
  pub fn encode(&self)->Result<Vec<u8>,Error>{
   if self.actor_type_id==0||self.schema_version==0||
-   self.message_id==0||self.state_fields.len()>256||
-   self.argument_types.len()>64{return Err(Error::Invalid);}
+   self.message_id==0{return Err(Error::Invalid);}
   let fields=self.state_fields.iter().map(|(id,kind)|{
    Ok(Value::Array(vec![Value::U64(*id as u64),
     Value::U64(scalar(*kind)?) ]))
@@ -111,7 +108,6 @@ impl AsyncActorSnapshotContract{
   let Some(Value::Array(arg_values))=fields.get(&8) else{
    return Err(Error::Invalid);
   };
-  if field_values.len()>256||arg_values.len()>64{return Err(Error::Limit);}
   let mut state_fields=Vec::with_capacity(field_values.len());
   for entry in field_values{
    let Value::Array(pair)=entry else{return Err(Error::Invalid);};
@@ -130,7 +126,7 @@ impl AsyncActorSnapshotContract{
    actor_type_id:type_id,schema_version:version,message_id,
    qualified_handler:handler.clone(),state_fields,argument_types,
   };
-  if type_id==0||handler.len()>1024||handler.is_empty()||
+  if type_id==0||handler.is_empty()||
    !handler.is_ascii()||!handler.contains('.')||
    state_fields_have_duplicates(&contract.state_fields){
    return Err(Error::Invalid);

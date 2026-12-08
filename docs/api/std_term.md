@@ -427,7 +427,7 @@ as_char(term: Term): Option<char>
 term_to_binary(value: Term): Result<Binary, String>
 ```
 
-将纯数据 Term 编码成 UCT v1，最多 512 KiB、4096 个节点和 32 层子节点。
+将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。
 
 ### `std_term:binary_to_term/1`
 

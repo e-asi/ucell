@@ -92,9 +92,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn parse_alt(&mut self, depth: usize) -> Result<(usize, Vec<usize>)> {
-        if depth > 32 {
-            return Err("regex nesting depth exceeded".into());
-        }
         let (mut start, mut ends) = self.parse_concat(depth)?;
         while self.pos < self.chars.len() && self.chars[self.pos] == '|' {
             self.pos += 1;

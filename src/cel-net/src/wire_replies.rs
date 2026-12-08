@@ -110,11 +110,6 @@ impl ReplyDecoder{
  pub fn is_poisoned(&self)->bool{self.poisoned}
  pub fn feed(&mut self,bytes:&[u8])->Result<Vec<WireReply>,Error>{
   if self.poisoned{return Err(Error::Poisoned);}
-  if bytes.len()>64*1024{
-   self.poisoned=true;
-   self.expected=None;self.prefix_used=0;self.frame.clear();
-   return Err(Error::TooLarge);
-  }
   match self.consume(bytes){
    Ok(replies)=>Ok(replies),
    Err(e)=>{
@@ -141,7 +136,6 @@ impl ReplyDecoder{
    let take=(expected-self.frame.len()).min(input.len());
    self.frame.extend_from_slice(&input[..take]);input=&input[take..];
    if self.frame.len()==expected{
-    if done.len()>=4096{return Err(Error::TooManyReplies);}
     done.push(decode(&self.frame)?);
     self.frame.clear();self.expected=None;
    }

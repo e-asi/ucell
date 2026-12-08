@@ -39,7 +39,7 @@ fn main() -> Result<i64, String> {
 
 ## 限额和生命周期
 
-无参数 new() 创建按需增长的 ETS 表。需要配额时使用 new(max_entries,max_bytes)，两个参数均为正数。同域各表可分别配置容量。无参数建表按实际用量计入内存统计，声明配额统计只累计显式容量。同域最多有 4,096 个表、原子量和锁句柄。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。单键最大 4,096 字节，单值最大 512 KiB。每批最多 256 个键，批量写入的键值合计、批量读取的返回载荷各限 512 KiB。
+无参数 new() 创建按需增长的 ETS 表。需要配额时使用 new(max_entries,max_bytes)，两个参数均为正数。同域各表可分别配置容量。无参数建表按实际用量计入内存统计，声明配额统计只累计显式容量。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。键长、值长与批量大小不再设置人为固定上限，由表自身配额与宿主内存约束决定。
 
 持有句柄的最后一个变量离开作用域时，表仍归创建 Actor 所有。表行只保存字节，不会为编码进去的整数句柄维持任何资源的生命期。当前接口供同一运行域使用，表由创建者负责关闭。单键接口提供独立的原子操作，批量操作不提供整表快照或跨键事务。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
 
@@ -153,7 +153,7 @@ update_counter(table: u64, key: Binary, delta: i64): Result<i64, String>
 get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String>
 ```
 
-按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。
+按输入顺序返回各键的独立快照。
 
 ### `std_table:put_many/3`
 
@@ -161,7 +161,7 @@ get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String>
 put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String>
 ```
 
-按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。
+按顺序写入，返回已写入的前缀长度。遇到表配额停止。
 
 ### `std_table:key/1`
 
@@ -169,7 +169,7 @@ put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String
 key(value: std_term::Term): Result<Binary, String>
 ```
 
-将任意 Term 变体编码为不超过 4096 字节的键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
+将任意 Term 变体编码为二进制键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
 
 ### `std_table:put_term/3`
 

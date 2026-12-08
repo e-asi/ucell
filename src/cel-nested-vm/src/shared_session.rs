@@ -104,7 +104,6 @@ impl Backend {
         match parts.as_slice(){[Value::U64(domain),Value::U64(id)]if *domain==self.service.domain()=>Ok(*id),_=>Err(Error::InvalidValue("Shared reference belongs to a different session".into()))}
     }
     fn request(&mut self,operation:&Operation,mut arguments:Vec<Value>,options:&Options)->Result<EffectResult,Error>{
-        if self.replies.len()>=128{return Ok(effect(err("Shared reply capacity reached")))}
         let id=self.identity(&arguments.remove(0))?;
         let Some(cell)=self.cells.get(&id).filter(|cell|cell.name==operation.actor&&!cell.actor.is_closed())else{return Ok(effect(err("Shared cell is closed")))};
         let handler=operation.handler.ok_or_else(||Error::InvalidPlan("missing Shared handler".into()))?;

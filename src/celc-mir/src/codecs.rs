@@ -32,7 +32,7 @@ impl Guard<'_>{
   loop{match self.bytes.get(self.at){Some(b'"')=>{self.at+=1;return std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_|"invalid JSON UTF-8".into());},Some(b'\\')=>self.at+=2,Some(_)=>self.at+=1,None=>return Err("unterminated JSON string".into())}}
  }
  fn value(&mut self,depth:usize)->Result<Json>{
-  self.space();self.nodes+=1;if depth>max_codec_depth()||self.nodes>max_codec_nodes(){return Err("JSON exceeds depth 32 or 65536 nodes".into());}
+  self.space();self.nodes+=1;if depth>max_codec_depth()||self.nodes>max_codec_nodes(){return Err("JSON exceeds configured depth or node limit".into());}
   let value=match self.bytes.get(self.at){
    Some(b'{')=>{self.at+=1;self.space();let mut values=serde_json::Map::new();if self.bytes.get(self.at)==Some(&b'}'){self.at+=1;return Ok(Json::Object(values));}
     loop{self.space();let key:String=serde_json::from_str(self.string()?).map_err(|error|error.to_string())?;if values.contains_key(&key){return Err("duplicate JSON object key".into());}self.space();if self.bytes.get(self.at)!=Some(&b':'){return Err("JSON object needs ':'".into());}self.at+=1;let value=self.value(depth+1)?;values.insert(key,value);self.space();match self.bytes.get(self.at){Some(b'}')=>{self.at+=1;break;},Some(b',')=>self.at+=1,_=>return Err("JSON object needs ',' or '}'".into())}}Json::Object(values)
@@ -51,7 +51,7 @@ struct Bounded(Vec<u8>);
 impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>max_codec_bytes()){return Err(io::Error::other("encoded value exceeds codec byte limit"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
 fn check_json_limits(value:&Json,depth:usize,nodes:&mut usize)->Result<()>{
  *nodes+=1;
- if depth>max_codec_depth()||*nodes>max_codec_nodes(){return Err("JSON exceeds depth 32 or 65536 nodes".into());}
+ if depth>max_codec_depth()||*nodes>max_codec_nodes(){return Err("JSON exceeds configured depth or node limit".into());}
  match value{
   Json::Array(items)=>{for item in items{check_json_limits(item,depth+1,nodes)?;}}
   Json::Object(map)=>{for v in map.values(){check_json_limits(v,depth+1,nodes)?;}}
@@ -149,7 +149,7 @@ impl<'a> CanonicalParser<'a>{
  fn value(&mut self,depth:usize)->Result<()>{
   self.space();
   self.nodes+=1;
-  if depth>self.max_depth||self.nodes>self.max_nodes{return Err("JSON exceeds depth 32 or 65536 nodes".into());}
+  if depth>self.max_depth||self.nodes>self.max_nodes{return Err("JSON exceeds configured depth or node limit".into());}
   match self.bytes.get(self.at){
    Some(b'{')=>{
     self.at+=1;
@@ -353,7 +353,6 @@ fn text(value:&Value)->Result<&str>{if let Value::Text(text)=value{if text.len()
 fn bytes(value:&Value)->Result<&[u8]>{if let Value::Bytes(bytes)=value{if bytes.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}Ok(bytes)}else{Err("expected Binary".into())}}
 fn success(value:Result<Value>)->Value{match value{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error)))}}
 fn some(value:Option<Value>)->Value{value.map(|value|Value::Some(Box::new(value))).unwrap_or(Value::None)}
-const MAX_CONFIG_KEYS:usize=4096;
 const MAX_CONFIG_NAME:usize=192;
 fn config_name(name:&str)->bool{!name.is_empty()&&name.len()<=MAX_CONFIG_NAME&&name.bytes().all(|byte|byte.is_ascii_alphanumeric()||matches!(byte,b'_'|b'-'|b'.'))}
 fn config_unescape(body:&str)->Result<String>{
@@ -390,13 +389,12 @@ pub fn parse_config(input:&str)->Result<Json>{
   if !config_name(key){return Err(format!("configuration line {number}: invalid key"));}
   let full=format!("{prefix}{key}");
   if values.contains_key(&full){return Err(format!("duplicate configuration key '{full}'"));}
-  if values.len()>=MAX_CONFIG_KEYS{return Err("configuration exceeds 4096 keys".into());}
   values.insert(full,Json::String(config_value(line[split+1..].trim())?));
  }
  Ok(Json::Object(values))
 }
 pub fn merge_config(base:&Json,overlay:&Json,depth:usize)->Result<Json>{
- if depth>max_codec_depth(){return Err("configuration nesting exceeds depth 32".into());}
+ if depth>max_codec_depth(){return Err("configuration nesting exceeds configured depth limit".into());}
  match(base,overlay){
   (Json::Object(base),Json::Object(overlay))=>{
    let mut out=base.clone();
@@ -817,13 +815,11 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    Ok(success(result))},
   (ValueBuiltin::ConfigKeys,[value])=>{
    let Json::Object(entries)=document(value)? else{return Err("configuration keys need an object".into());};
-   if entries.len()>MAX_CONFIG_KEYS{return Err("configuration exceeds 4096 keys".into());}
    Ok(success(Ok(Value::Vector{elements:entries.keys().map(|key|Value::Text(key.clone())).collect(),capacity:entries.len()})))},
   (ValueBuiltin::ConfigSet,[value,path,replacement])=>{
    let Json::Object(mut entries)=document(value)? else{return Err("configuration set needs an object".into());};
    let path=text(path)?;
    if !config_name(path){return Err(format!("invalid configuration key '{path}'"));}
-   if entries.len()>=MAX_CONFIG_KEYS&&!entries.contains_key(path){return Err("configuration exceeds 4096 keys".into());}
    entries.insert(path.into(),Json::String(text(replacement)?.into()));
    Ok(success(json(Json::Object(entries))))},
   (ValueBuiltin::HttpParseHead,[value])=>Ok(success(crate::http::parse_head(bytes(value)?).and_then(json))),

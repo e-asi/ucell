@@ -76,8 +76,7 @@ pub fn verify(plan: &Plan) -> Result<()> {
     }
     let entry = plan.functions.iter().find(|function| function.name == plan.entry)
         .ok_or_else(|| super::Error("session entry function is missing".into()))?;
-    // Bound all allocations for side-table validation before indexing it.
-    if entry.blocks.is_empty() || entry.blocks.len() > 4096 || plan.returns.len() > entry.blocks.len() {
+    if entry.blocks.is_empty() || plan.returns.len() > entry.blocks.len() {
         return super::fail("invalid session return table size");
     }
     for function in &plan.functions { super::verify(function, &signatures)?; }

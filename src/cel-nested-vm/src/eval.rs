@@ -268,8 +268,8 @@ impl Program{
   Self::prepare(functions,None)
  }
  fn prepare(functions:Vec<Function>,retained:Option<(&str,&HashMap<usize,Vec<Reg>>)>) -> Result<Self,Error>{
-  if functions.is_empty()||functions.len()>4096{
-   return Err(Error::InvalidPlan("ordinary program needs 1..=4096 functions".into()));
+  if functions.is_empty(){
+   return Err(Error::InvalidPlan("ordinary program needs at least 1 function".into()));
   }
   let mut signatures=nested::intrinsic_signatures();
   let mut function_ids=HashMap::with_capacity(functions.len());

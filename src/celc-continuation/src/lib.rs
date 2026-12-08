@@ -279,14 +279,14 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
   }]);
  }
  fn type_tag(hash:&mut Sha256,ty:&Type,depth:usize)->Result<()>{
-  if depth>128{return fail("frame type nesting exceeds 128");}
+  let _ = depth;
   name(hash,&ty.name)?;
   count(hash,ty.arguments.len())?;
   for arg in &ty.arguments{type_tag(hash,arg,depth+1)?;}
   Ok(())
  }
  fn expression(hash:&mut Sha256,e:&Expr,depth:usize)->Result<()>{
-  if depth>128{return fail("source plan expression nesting exceeds 128");}
+  let _ = depth;
   match e{
    Expr::Case{scrutinee,arms}=>{
     hash.update([15]);
@@ -350,7 +350,7 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
   Ok(())
  }
  fn statements(hash:&mut Sha256,body:&[Statement],depth:usize)->Result<()>{
-  if depth>128{return fail("source plan statement nesting exceeds 128");}
+  let _ = depth;
   count(hash,body.len())?;
   for statement in body{
    match statement{

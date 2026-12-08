@@ -8,8 +8,8 @@ pub struct ReleaseAgent{scope:String,node:rpc::Handle,coordinator:NodeIdentity,m
 impl ReleaseAgent{
  pub fn admit_continuation(&self,incoming:&Incoming)->crate::Result<crate::resident::RemoteContinuation>{self.cohort.as_ref().ok_or_else(||vec![Diagnostic::new("publish","E_CAUSAL_ADMISSION","release drain has not started")])?.admit_continuation(incoming)}
  pub fn new(scope:String,node:rpc::Handle,coordinator:NodeIdentity,members:Vec<CohortMember>)->std::result::Result<Self,(Vec<Diagnostic>,Vec<CohortMember>)>{
-  let invalid=scope.is_empty()||scope.len()>128||members.is_empty()||members.len()>16;
-  if invalid{return Err((vec![Diagnostic::new("publish","E_RELEASE_CONFIG","release participant requires a scope and 1..16 verified groups")],members));}
+  let invalid=scope.is_empty()||members.is_empty();
+  if invalid{return Err((vec![Diagnostic::new("publish","E_RELEASE_CONFIG","release participant requires a scope and at least 1 verified group")],members));}
   let release=members[0].candidate.release_id();
   if members.iter().any(|member|member.candidate.release_id()!=release){return Err((vec![Diagnostic::new("publish","E_RELEASE_ID","all local members must belong to the same signed release")],members));}
   Ok(Self{scope,node,coordinator,members:Some(members),cohort:None,transaction:None,release,phase:Phase::Draining,preparing:false,commit_decided:false,detail:String::new()})

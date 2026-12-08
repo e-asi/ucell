@@ -4,7 +4,7 @@ impl Handle{
  /// Local administrator ACL, independent of Cookie node admission.
  pub fn allow_release_coordinator(&self,peer:NodeName,allow:bool)->Result<(),Error>{
   let mut allowed=lock(&self.shared.release_peers);
-  if allow{if !self.shared.peers.contains_key(&peer)||allowed.len()>=16&&!allowed.contains(&peer){return Err(Error::Limit);}allowed.insert(peer);}else{allowed.remove(&peer);}Ok(())
+  if allow{if !self.shared.peers.contains_key(&peer){return Err(Error::Limit);}allowed.insert(peer);}else{allowed.remove(&peer);}Ok(())
  }
  pub fn release_command(&self,peer:&NodeName,scope:&str,command:Command,timeout:Duration)->Result<Pending,Error>{
   if !valid_name(scope){return Err(Error::Protocol);}let target=self.shared.peers.get(peer).ok_or(Error::PeerMissing)?;let lease=Arc::clone(&lock(&target.state).lease);

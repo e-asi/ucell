@@ -87,7 +87,7 @@ pub struct VmAsyncService{
 }
 impl VmAsyncService{
     pub fn attach(vm:&Vm,capacity:usize)->Result<Self,VmAsyncError>{
-        if capacity==0||capacity>65_536{
+        if capacity==0{
             return Err(VmAsyncError::InvalidCapacity);
         }
         let scheduler=vm.scheduler_handle();

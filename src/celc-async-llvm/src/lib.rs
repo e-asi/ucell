@@ -297,7 +297,6 @@ impl<'a> Emitter<'a>{
     self.line("ret i32 2");
    }
    Exit::Await{arguments,request_ordinal,next_state,..}=>{
-    if arguments.len()>64{return fail("more than 64 LLVM async effect arguments");}
     for (index,arg) in arguments.iter().enumerate(){
      let (raw,kind)=self.typed(arg)?;
      let word=self.as_i64(&raw,kind)?;

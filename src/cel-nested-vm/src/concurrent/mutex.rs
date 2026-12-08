@@ -229,14 +229,7 @@ impl Waiters {
                 match state.can_lock(&scope) {
                     Ok(false) if milliseconds > 0 => {
                         let until = started.checked_add(Duration::from_millis(milliseconds)).unwrap();
-                        if state.queue.len() >= 4096 {
-                            state.sweep(started);
-                        }
-                        if state.queue.len() >= 4096 {
-                            state.respond(effect, Err("mutex wait queue is full".into()));
-                        } else {
-                            state.enqueue(Waiter { effect, until });
-                        }
+                        state.enqueue(Waiter { effect, until });
                     }
                     Ok(true)
                         if milliseconds > 0

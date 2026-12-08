@@ -65,7 +65,6 @@ pub fn string_escape(input: &str, pos: &mut usize, escape: char) -> Result<char,
 pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
  #[derive(Clone,Copy)]
  enum Mode{Code(usize),Quoted(&'static [u8],bool)}
- const MAX_NESTING: usize = usize::MAX;
  let bytes=input.as_bytes();
  let mut stack=vec![Mode::Code(1)];
  let mut pos=start;
@@ -93,7 +92,6 @@ pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
     }else if tail[0]==b'\''{
      stack.push(Mode::Quoted(b"'",false));pos+=1;
     }else if tail[0]==b'{'{
-     if depth>=MAX_NESTING{return Err("string interpolation nesting exceeds 64");}
      *stack.last_mut().unwrap()=Mode::Code(depth+1);pos+=1;
     }else if tail[0]==b'}'{
      if depth==1{
@@ -111,7 +109,6 @@ pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
     }else{pos+=1;}
    }
   }
-  if stack.len()>MAX_NESTING{return Err("string interpolation nesting exceeds 64");}
  }
  Err("unterminated ${...} string interpolation")
 }

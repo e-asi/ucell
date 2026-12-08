@@ -84,12 +84,7 @@ pub(super) fn find_flat_module_file(root: &Path, module: &str) -> Result<Option<
     let target_name = format!("{module}.cer");
     let mut stack = vec![root.to_path_buf()];
     let mut found: Vec<PathBuf> = Vec::new();
-    let mut visited_dirs = 0usize;
     while let Some(dir) = stack.pop() {
-        visited_dirs += 1;
-        if visited_dirs > 256 {
-            break;
-        }
         let Ok(entries) = fs::read_dir(&dir) else { continue; };
         for entry in entries.flatten() {
             let path = entry.path();

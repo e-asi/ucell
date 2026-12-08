@@ -37,19 +37,18 @@ impl Options{
 }
 struct Descriptor{key:String,source:String,actor:String,limit:usize,handlers:Vec<String>,io:bool,initializer:Option<String>}
 fn descriptors(bytes:&[u8])->Result<Vec<Descriptor>,Vec<Diagnostic>>{
- if bytes.len()>8192||!bytes.is_ascii(){return Err(error("E_SPAWN_DESCRIPTOR","invalid spawn descriptor"));}
+ if !bytes.is_ascii(){return Err(error("E_SPAWN_DESCRIPTOR","invalid spawn descriptor"));}
  let text=std::str::from_utf8(bytes).unwrap();let mut lines=text.lines();
  if lines.next()!=Some("CEL-SOURCE-SPAWN-1"){return Err(error("E_SPAWN_DESCRIPTOR","unsupported spawn descriptor version"));}
  let mut entries=vec![];let mut names=BTreeSet::new();
  for line in lines{
   if line.is_empty(){continue;}let fields=line.split('|').collect::<Vec<_>>();
-  if fields.len()!=7||!identifier(fields[0])||fields[0].len()>96||!identifier(fields[2])||!names.insert(fields[0].to_string()){return Err(error("E_SPAWN_DESCRIPTOR","invalid or duplicate entry descriptor"));}
+  if fields.len()!=7||!identifier(fields[0])||!identifier(fields[2])||!names.insert(fields[0].to_string()){return Err(error("E_SPAWN_DESCRIPTOR","invalid or duplicate entry descriptor"));}
   let limit=fields[3].parse::<usize>().map_err(|_|error("E_SPAWN_DESCRIPTOR","invalid entry capacity"))?;
   let handlers=fields[4].split(',').map(str::to_string).collect::<Vec<_>>();
-  if !(1..=64).contains(&limit)||handlers.is_empty()||handlers.len()>128||handlers.iter().any(|name|!identifier(name))
+  if limit==0||handlers.is_empty()||handlers.iter().any(|name|!identifier(name))
    ||!matches!(fields[5],"no-io"|"io")||!(fields[6]=="-"||identifier(fields[6])){return Err(error("E_SPAWN_DESCRIPTOR","invalid entry permissions/handlers/capacity"));}
   entries.push(Descriptor{key:fields[0].into(),source:fields[1].into(),actor:fields[2].into(),limit,handlers,io:fields[5]=="io",initializer:(fields[6]!="-").then(||fields[6].into())});
-  if entries.len()>4096{return Err(error("E_SPAWN_LIMIT","too many signed spawn entries"));}
  }if entries.is_empty(){return Err(error("E_SPAWN_DESCRIPTOR","empty spawn descriptor"));}Ok(entries)
 }
 pub(crate) fn deployment_sources(bytes: &[u8]) -> Result<Vec<String>, Vec<Diagnostic>> {

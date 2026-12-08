@@ -63,17 +63,11 @@ fn handshake_info(path: &str, selected: &str, headers: &HeaderMap) -> Result<Vec
 
 fn protocol_list<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Vec<&'a str>, String> {
     let mut protocols = Vec::new();
-    let mut length = 0;
     for name in names {
-        length += name.len();
-        if protocols.len() == 32
-            || length > 4096
-            || protocols.contains(&name)
+        if protocols.contains(&name)
             || HeaderName::from_bytes(name.as_bytes()).is_err()
         {
-            return Err(
-                "expected up to 32 distinct WebSocket subprotocol tokens within 4096 bytes".into(),
-            );
+            return Err("expected distinct valid WebSocket subprotocol tokens".into());
         }
         protocols.push(name);
     }
@@ -82,9 +76,6 @@ fn protocol_list<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Vec<&'a
 
 fn protocols_from_values(values: &[Value]) -> Result<Vec<&str>, String> {
     let mut names = Vec::new();
-    if values.len() > 32 {
-        return Err("too many WebSocket subprotocols".into());
-    }
     for value in values {
         let Value::Text(name) = value else {
             return Err("expected a WebSocket subprotocol name".into());

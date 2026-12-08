@@ -119,7 +119,7 @@ impl Plan{
   let handler=self.root.contract().handlers.iter().find(|handler|handler.name==name)
    .or_else(||name.parse::<u32>().ok().and_then(|id|self.root.contract().handlers.iter().find(|handler|handler.id==id)))
    .ok_or_else(||error("request","E_HANDLER","unknown Handler"))?;
-  if arguments.len()>64||arguments.len()!=handler.arguments.len(){return Err(error("request","E_ARGUMENTS","request argument count differs from Handler"));}
+  if arguments.len()!=handler.arguments.len(){return Err(error("request","E_ARGUMENTS","request argument count differs from Handler"));}
   let arguments=arguments.iter().zip(&handler.arguments).map(|(value,field)|crate::asynchronous::constant_expression(value,&field.shape)).collect::<Result<Vec<_>>>()?;
   Ok(Request{handler:handler.id,arguments,result:handler.output.clone()})
  }

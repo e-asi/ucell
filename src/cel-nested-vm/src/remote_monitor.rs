@@ -36,7 +36,7 @@ impl super::State{
   let target=if node{Target::Node}else{Target::Remote(catalog.plans[&operation.actor].contract().actor_type_id)};
   let args=job.effect.request().arguments.as_slice();
   if matches!(operation.kind,Kind::MonitorNode|Kind::MonitorRemote){
-   if self.watches.entries.len()>=1024||self.watches.entries.values().filter(|entry|entry.caller==job.caller).count()>=64||self.watches.next==u64::MAX{
+   if self.watches.next==u64::MAX{
     return fail(invalid("monitor capacity reached"),job);
    }
    let monitor=if node{

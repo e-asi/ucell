@@ -24,12 +24,12 @@ impl Handle{
   self.update_exports_for_owners_with(&owners,updates,apply)
  }
  pub fn update_exports_for_owners_with<T,E>(&self,required:&BTreeSet<u64>,updates:Vec<ExportUpdate>,apply:impl FnOnce()->Result<T,E>)->Result<(Vec<Binding>,T),ExportUpdateError<E>>{
-  if required.is_empty()||required.len()>4096||required.contains(&0)||updates.len()>128{return Err(ExportUpdateError::Directory(Error::Schema));}
+  if required.is_empty()||required.contains(&0){return Err(ExportUpdateError::Directory(Error::Schema));}
   let mut exports=lock(&self.shared.exports);
   if self.is_closed(){return Err(ExportUpdateError::Directory(Error::Closed));}
   let mut seen=std::collections::HashSet::new();let mut names=vec![];
   for update in &updates{
-   if !required.contains(&update.owner)||update.version<=update.expected.version||update.handlers.is_empty()||update.handlers.len()>128||update.handlers.contains(&0)||!seen.insert(update.expected.address){return Err(ExportUpdateError::Directory(Error::Schema));}
+   if !required.contains(&update.owner)||update.version<=update.expected.version||update.handlers.is_empty()||update.handlers.contains(&0)||!seen.insert(update.expected.address){return Err(ExportUpdateError::Directory(Error::Schema));}
    let(name,export)=exports.iter().find(|(_,export)|export.binding==update.expected).ok_or(ExportUpdateError::Directory(Error::StaleBinding))?;
    if export.owner!=Some(update.owner)||export.handlers!=update.handlers{return Err(ExportUpdateError::Directory(Error::Schema));}
    names.push(name.clone());

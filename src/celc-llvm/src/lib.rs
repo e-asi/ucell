@@ -401,7 +401,7 @@ impl Emitter{
 /// FFI input and output cells use i64 bit patterns (bool is 0/1).
 /// Error paths return 3 instead of trapping the entire Host.
 pub fn emit_actor_core(ir:&MirFunction,state_fields:usize)->Result<String>{
- if state_fields>ir.parameter_slots.len()||state_fields>256{
+ if state_fields>ir.parameter_slots.len(){
   return fail("invalid Actor state parameter count");
  }
  if ir.blocks.iter().flat_map(|b|b.instructions.iter())

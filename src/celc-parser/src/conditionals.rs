@@ -2,8 +2,6 @@
 use super::{macros, syntax_boundaries, Diagnostic, Kind, MacroDefinitions, Token};
 use std::{borrow::Cow, collections::HashSet, ops::Range};
 
-const MAX_DEPTH: usize = usize::MAX;
-
 pub struct ConditionalError {
     pub diagnostic: Diagnostic,
     pub incomplete: bool,
@@ -105,9 +103,6 @@ pub fn select_conditionals<'a>(
                 let span = token.span.start..remaining[count - 1].span.end;
                 match directive {
                     Directive::IfDefined | Directive::IfNotDefined => {
-                        if branches.len() == MAX_DEPTH {
-                            return Err(ConditionalError::new(span, "conditional directives exceed 64 nesting levels", false));
-                        }
                         let defined = macros::builtin(name) || names.contains(name);
                         let matches = defined == matches!(directive, Directive::IfDefined);
                         branches.push(Branch { span, parent_active: active, matches, saw_else: false });

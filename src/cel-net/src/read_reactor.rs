@@ -25,8 +25,6 @@ const MAX_ACCEPT_PER_TURN:usize=128;
 // unbounded peers starves read and write work on the same poll thread.
 const _:()=assert!(MAX_ACCEPT_PER_TURN>0&&MAX_ACCEPT_PER_TURN<=1024);
 const MAX_SEND_BYTES:usize=cel_wire::MAX_FRAME+4;
-const MAX_OUTBOUND_BYTES:usize=32*1024*1024;
-const MAX_PER_CONNECTION_OUTBOUND:usize=4*1024*1024;
 const WRITE_BUDGET:usize=256*1024;
 const MAX_COMMAND_PER_TURN:usize=256;
 const HALF_CLOSE_DRAIN_GRACE:Duration=Duration::from_secs(2);
@@ -77,9 +75,7 @@ struct Shared{
  stopped:AtomicBool,
  waker:Arc<Waker>,
  outbound_bytes:AtomicUsize,
- outbound_budget:usize,
  per_connection_bytes:Mutex<HashMap<u64,usize>>,
- per_connection_budget:usize,
 }
 #[derive(Clone)]
 pub struct ReadHandle{shared:Arc<Shared>}
@@ -91,19 +87,17 @@ impl ReadHandle{
   let size=bytes.len();
   self.shared.outbound_bytes.try_update(
    Ordering::AcqRel,Ordering::Acquire,
-   |used|used.checked_add(size).filter(|sum|*sum<=self.shared.outbound_budget)
+   |used|used.checked_add(size)
   ).map_err(|_|ReadError::OutboundBudget)?;
-  // A single peer must not monopolize all available output bytes.
-  // This map contains only connections with outstanding reservations.
   let per_connection={
    let mut budgets=self.shared.per_connection_bytes.lock()
     .unwrap_or_else(|error|error.into_inner());
    let current=budgets.get(&connection).copied().unwrap_or(0);
    match current.checked_add(size){
-    Some(total) if total<=self.shared.per_connection_budget=>{
+    Some(total)=>{
      budgets.insert(connection,total);Ok(())
     }
-    _=>Err(ReadError::ConnectionBudget)
+    None=>Err(ReadError::ConnectionBudget)
    }
   };
   if let Err(error)=per_connection{
@@ -280,9 +274,8 @@ impl TcpReadReactor{
   let (tx,rx)=mpsc::sync_channel(command_capacity);
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),waker,
-   outbound_bytes:AtomicUsize::new(0),outbound_budget:MAX_OUTBOUND_BYTES,
+   outbound_bytes:AtomicUsize::new(0),
    per_connection_bytes:Mutex::new(HashMap::new()),
-   per_connection_budget:MAX_PER_CONNECTION_OUTBOUND,
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,

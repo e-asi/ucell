@@ -46,9 +46,6 @@ pub fn format(bounds: &[TraitBound]) -> String {
         .join("+")
 }
 pub fn parse(source: &str) -> Result<Vec<TraitBound>, String> {
-    if source.len() > 8192 {
-        return Err("constraint spelling exceeds 8192 bytes".into());
-    }
     let tokens = tokenize(source).map_err(|e| format!("{e:?}"))?;
     let mut p = Parser::new(tokens);
     let result = p.constraint_list().map_err(|e| e.message)?;
@@ -62,18 +59,15 @@ impl Parser<'_> {
         let mut bounds = vec![];
         loop {
             let name = self.qualified_name()?;
-            if bounds.iter().any(|b: &TraitBound| b.name == name) || bounds.len() >= 8 {
-                return self.fail("duplicate trait constraint or more than 8 constraints");
+            if bounds.iter().any(|b: &TraitBound| b.name == name) {
+                return self.fail("duplicate trait constraint");
             }
             let mut equalities = vec![];
             if self.eat("<") {
                 loop {
                     let name = self.name()?;
-                    if equalities.iter().any(|p: &Parameter| p.name == name)
-                        || equalities.len() >= 32
-                    {
-                        return self
-                            .fail("duplicate associated equality or more than 32 equalities");
+                    if equalities.iter().any(|p: &Parameter| p.name == name) {
+                        return self.fail("duplicate associated equality");
                     }
                     self.expect("=")?;
                     let ty = self.ty()?;

@@ -456,7 +456,7 @@ fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
  if json{
   let (encoded,rendered_status)=match encode_report(&result){
    Ok(encoded)=>(encoded,status),Err(())=>(String::from(
-    "{\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"output\",\"code\":\"E_JSON_LIMIT\",\"message\":\"structured result exceeds 8 MiB\"}],\"checkedOnly\":false,\"resultType\":null,\"stats\":null}"),1),
+    "{\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"output\",\"code\":\"E_JSON_LIMIT\",\"message\":\"structured result exceeds output capacity\"}],\"checkedOnly\":false,\"resultType\":null,\"stats\":null}"),1),
   };
   if writeln!(io::stdout().lock(),"{encoded}").is_err(){return 1;}
   return rendered_status;
@@ -489,7 +489,6 @@ fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
  }
  status
 }
-const MAX_JSON_BYTES: usize = usize::MAX;
 pub(crate) fn quote_json(value:&str)->std::result::Result<String,()>{let mut json=Json::new();json.string(value)?;Ok(json.text)}
 pub(crate) fn json_result(shape:&ValueShape,value:&Value)->std::result::Result<String,String>{
  let mut json=Json::new();
@@ -500,7 +499,7 @@ struct Json{text:String}
 impl Json{
  fn new()->Self{Self{text:String::new()}}
  fn raw(&mut self,value:&str)->std::result::Result<(),()>{
-  if self.text.len().checked_add(value.len()).is_none_or(|length|length>MAX_JSON_BYTES){return Err(());}
+  if self.text.len().checked_add(value.len()).is_none(){return Err(());}
   self.text.push_str(value);Ok(())
  }
  fn string(&mut self,value:&str)->std::result::Result<(),()>{

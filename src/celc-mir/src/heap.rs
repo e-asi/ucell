@@ -92,9 +92,7 @@ pub fn needed(p: &Program) -> bool {
 /// a different payload schema with an identical outer byte carrier.
 pub fn identity(t: &Type, p: &Program) -> Result<String> {
     fn visit(t: &Type, p: &Program, seen: &mut HashSet<String>, depth: usize) -> Result<String> {
-        if depth > 32 || seen.len() > 4096 {
-            return fail("Heap payload schema exceeds its graph budget");
-        }
+        let _ = depth;
         if matches!(
             t.name.as_str(),
             "Fn" | "Shared"

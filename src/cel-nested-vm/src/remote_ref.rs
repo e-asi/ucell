@@ -149,7 +149,7 @@ impl State{
    bindings.into_iter().map(|binding|{let id=known.get(&binding).copied();(binding,id)}).collect::<Vec<_>>()
   };
   let count=actions.iter().filter(|(_,id)|id.is_none()).count();
-  if self.imports.len()+count>4096||self.next_import.checked_add(count as u64).is_none(){return Err("remote import capacity reached".into());}
+  if self.next_import.checked_add(count as u64).is_none(){return Err("remote import capacity reached".into());}
   let mut values=Vec::with_capacity(actions.len());
   for(binding,id)in actions{
    let id=if let Some(id)=id{id}else{let id=self.next_import;self.next_import+=1;self.imports.insert(id,binding);id};

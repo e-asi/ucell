@@ -56,16 +56,16 @@ fn decode_effect(bytes:&[u8],request_id:u64)->Result<AwaitRequest,String>{
  let Some(Value::Array(arguments))=map.get(&2) else{
   return Err("effect arguments must be Array".into());
  };
- if request_id==0||callee.is_empty()||callee.len()>256||arguments.len()>64{
-  return Err("native effect identifier, callee or arity invalid".into());
+ if request_id==0||callee.is_empty(){
+  return Err("native effect identifier or callee invalid".into());
  }
  Ok(AwaitRequest{request_id,callee:callee.clone(),arguments:arguments.clone()})
 }
 /// Canonical encoding expected by this extension for one described effect.
 /// A guest may not execute its external effects while generating this record.
 pub fn effect_payload(callee:&str,arguments:Vec<Value>)->Result<Vec<u8>,String>{
- if callee.is_empty()||callee.len()>256||arguments.len()>64{
-  return Err("invalid effect callee or argument count".into());
+ if callee.is_empty(){
+  return Err("invalid effect callee".into());
  }
  cel_schema::encode(&Value::Record(BTreeMap::from([
   (1,Value::Text(callee.to_string())),

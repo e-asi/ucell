@@ -13,7 +13,6 @@ use super::CodegenError;
 
 type Result<T> = std::result::Result<T, CodegenError>;
 const PREFIX: &str = "__cel_actor_";
-const MAX_DEPTH: usize = usize::MAX;
 fn fail<T>(reason: impl Into<String>) -> Result<T> { Err(CodegenError(reason.into())) }
 fn source_name(name: &str) -> Result<()> {
     if name == "state" || name.starts_with(PREFIX) {
@@ -65,7 +64,7 @@ impl Rewrite {
     /// inserting clones into assignment/mutation receivers so ordinary MIR
     /// Field/Index rebuilding writes back to the same private state root.
     fn expr(&self, expression: &Expr, place: bool, depth: usize) -> Result<Expr> {
-        if depth > MAX_DEPTH { return fail("Actor VM expression nesting exceeds 64"); }
+        let _ = depth;
         if let Expr::Comprehension { qualifiers, .. } = expression {
             for qualifier in qualifiers {
                 match qualifier {
@@ -147,7 +146,7 @@ impl Rewrite {
         }
     }
     pub(crate) fn body(&self, statements: &[Statement], depth: usize) -> Result<Vec<Statement>> {
-        if depth > MAX_DEPTH { return fail("Actor VM statement nesting exceeds 64"); }
+        let _ = depth;
         statements.iter().map(|statement| Ok(match statement {
             Statement::Let { name, ty, value } => {
                 source_name(name)?;

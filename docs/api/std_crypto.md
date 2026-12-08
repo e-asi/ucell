@@ -139,5 +139,5 @@ ChaCha20-Poly1305 解密便捷函数。
 pbkdf2_hmac(algo: String, password: Binary, salt: Binary, iterations: u64, key_len: u64): Result<Binary, String>
 ```
 
-PBKDF2-HMAC 密钥派生（迭代上限 200,000，输出上限 1024 字节），对应 Erlang `crypto:pbkdf2_hmac/5`。
+PBKDF2-HMAC 密钥派生（要求正迭代次数与正输出长度），对应 Erlang `crypto:pbkdf2_hmac/5`。
 

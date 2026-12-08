@@ -58,7 +58,7 @@ impl Reactor{
 
 impl Exchanges{
  pub(crate) fn new(capacity:usize)->io::Result<Self>{
-  if capacity==0||capacity>128{return Err(io::Error::new(io::ErrorKind::InvalidInput,"TCP exchange capacity must be 1..=128"));}
+  if capacity==0{return Err(io::Error::new(io::ErrorKind::InvalidInput,"TCP exchange capacity must be positive"));}
   Ok(Self{capacity,next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()})
  }
  pub(crate) fn submit(&mut self,registry:&Registry,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{

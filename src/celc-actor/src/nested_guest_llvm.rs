@@ -605,12 +605,6 @@ pub fn lower_actor_plan(
  let actor=program.items.iter().find_map(|item|match item{
   Item::Actor(actor) if actor.name==actor_name=>Some(actor),_=>None,
  }).ok_or_else(||CodegenError("Actor declaration missing".into()))?;
- if contract.state.len()>64||contract.handlers.len()>128||
-   contract.handlers.iter().any(|handler|
-    contract.state.len()+handler.arguments.len()>128
-   ){
-  return fail("resumable Actor exceeds supported native schema budgets");
- }
  let native=source_functions(actor)?;
  let names=contract.state.iter().map(|field|
   format!("__cel_actor_field_{}",field.name)

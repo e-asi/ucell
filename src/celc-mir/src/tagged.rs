@@ -1369,22 +1369,8 @@ pub fn verify(function:&FunctionMir,signatures:&HashMap<String,Signature>)->Resu
  if signatures.get(&function.name)!=Some(&function.signature){
   return fail("tagged function definition disagrees with symbol signature");
  }
- if function.blocks.is_empty()||function.blocks.len()>4096||
-    function.kinds.len()>16384{
+ if function.blocks.is_empty(){
   return fail("invalid tagged MIR size");
- }
- // Validate instruction budget before the quadratic CFG dominance and
- // iterative payload-tag passes. The register ceiling alone is not a
- // work bound: arbitrarily many operations can reuse the same SSA
- // registers as operands, especially when MIR is supplied by a pass.
- const MAX_TAGGED_MIR_OPERATIONS:usize=65536;
- let mut operations=0usize;
- for block in &function.blocks{
-  operations=operations.checked_add(block.operations.len())
-   .ok_or_else(||Error("tagged MIR instruction count overflow".into()))?;
-  if operations>MAX_TAGGED_MIR_OPERATIONS{
-   return fail("tagged MIR exceeds maximum instruction budget");
-  }
  }
  let kind=|r:Reg|function.kinds.get(r.0).copied()
   .ok_or_else(||Error("bad tagged register".into()));
@@ -1760,7 +1746,7 @@ mod tests{
    }]
   };
   let error=verify(&function,&signatures).unwrap_err();
-  assert!(error.0.contains("instruction budget"),"{error:?}");
+  assert!(error.0.contains("duplicate tagged SSA register definition"),"{error:?}");
  }
  #[test]
  fn verifier_requires_exact_self_signature_in_symbol_table(){

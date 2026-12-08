@@ -52,7 +52,7 @@ pub struct RemoteMailboxRouter{
 impl RemoteMailboxRouter{
  pub fn new(local:NodeIdentity,capacity:usize)->Result<Self,Error>{
   local.validate().map_err(|_|Error::InvalidIdentity)?;
-  if capacity==0||capacity>65_536{return Err(Error::Capacity);}
+  if capacity==0{return Err(Error::Capacity);}
   Ok(Self{local,capacity,routes:Mutex::new(HashMap::new())})
  }
  pub fn local(&self)->&NodeIdentity{&self.local}

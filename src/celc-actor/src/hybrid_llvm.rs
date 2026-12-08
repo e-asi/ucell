@@ -31,9 +31,9 @@ pub fn generate(
  let sync=actor.handlers.iter().filter(|h|!h.is_async).count();
  let async_names=actor.handlers.iter().filter(|h|h.is_async)
   .map(|h|h.name.clone()).collect::<Vec<_>>();
- if sync==0||async_names.is_empty()||async_names.len()>64{
+ if sync==0||async_names.is_empty(){
   return Err(CodegenError(
-   "hybrid LLVM Actor requires >=1 sync and between 1 and 64 async Handlers".into()
+   "hybrid LLVM Actor requires >=1 sync and >=1 async Handler".into()
   ));
  }
  // The synchronous core only sees synchronous handlers. The async

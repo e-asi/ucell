@@ -18,7 +18,7 @@ RFC 1950 zlib 压缩（含头与 Adler-32 尾），对应 Erlang `zlib:compress/
 uncompress(data: Binary): Result<Binary, String>
 ```
 
-RFC 1950 zlib 解压（校验 Adler-32 并受 512KiB 展开上限保护），对应 Erlang `zlib:uncompress/1`。
+RFC 1950 zlib 解压（校验 Adler-32 并受配置化的 codec 字节预算保护），对应 Erlang `zlib:uncompress/1`。
 
 ### `std_zlib:gzip/1`
 

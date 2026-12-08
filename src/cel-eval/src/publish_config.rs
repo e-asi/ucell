@@ -36,7 +36,7 @@ impl Fields{
   let setup=Duration::from_millis(self.number("setup_ms",30000,60000)?);let minimum=self.number("minimum_counter",1,u64::MAX)?;
   let bundle=self.file("bundle")?;let mut trusted=vec![];let mut keys=BTreeSet::new();
   for value in self.many("trust"){let(id,file)=value.split_once('|').ok_or("trust requires ID|PUBFILE")?;if !identifier(id)||!keys.insert(id.to_string()){return Err("invalid or duplicate trust ID".into());}trusted.push((id.into(),self.base.join(file)));}
-  if trusted.is_empty()||trusted.len()>16{return Err("requires 1..16 trust keys".into());}
+  if trusted.is_empty(){return Err("requires at least 1 trust key".into());}
   Ok(Common{node,discovery,listen,advertise,cookie_env,setup,bundle,trusted,minimum})
  }
 }
@@ -47,13 +47,13 @@ impl Node{
   let coordinator_discovery=fields.optional("coordinator_discovery")?.map(|value|value.parse::<SocketAddr>().map_err(|_|"invalid coordinator_discovery")).transpose()?.unwrap_or(common.discovery);
   DiscoveryClient::for_queries(coordinator_discovery,common.setup).map_err(|error|error.to_string())?;
   let scope=fields.one("scope")?;if !valid(&scope){return Err("invalid scope".into());}let candidate=fields.file("candidate")?;
-  let mut entries=vec![];let mut keys=BTreeSet::new();let mut exports=BTreeSet::new();let mut total=0;
+  let mut entries=vec![];let mut keys=BTreeSet::new();let mut exports=BTreeSet::new();
   for value in fields.many("entry"){let parts=value.split('|').collect::<Vec<_>>();if parts.len()!=3||!identifier(parts[0])||!valid(parts[1]){return Err("entry requires ENTRY|EXPORT|INSTANCES".into());}
-   let instances=parts[2].parse::<usize>().map_err(|_|"invalid instances")?;if instances==0||instances>64||!keys.insert(parts[0].to_string()){return Err("invalid instances or duplicate entry".into());}
+   let instances=parts[2].parse::<usize>().map_err(|_|"invalid instances")?;if instances==0||!keys.insert(parts[0].to_string()){return Err("invalid instances or duplicate entry".into());}
    for index in 0..instances{let name=if instances==1{parts[1].to_string()}else{format!("{}.{}",parts[1],index+1)};if !valid(&name)||!exports.insert(name){return Err("duplicate or overlong generated export".into());}}
-   total+=instances;entries.push(Entry{key:parts[0].into(),export:parts[1].into(),instances});
+   entries.push(Entry{key:parts[0].into(),export:parts[1].into(),instances});
   }
-  if entries.is_empty()||entries.len()>4096||total>65536{return Err("requires at least 1 entry".into());}
+  if entries.is_empty(){return Err("requires at least 1 entry".into());}
   let exit_after=fields.optional("exit_after_releases")?.map(|value|value.parse::<u64>().map_err(|_|"invalid exit_after_releases")).transpose()?;if exit_after==Some(0){return Err("exit_after_releases must be positive".into());}
   fields.finish()?;Ok(Self{common,coordinator,coordinator_discovery,scope,candidate,entries,exit_after})
  }
@@ -64,7 +64,7 @@ impl Batch{
   for value in fields.many("participant"){let parts=value.split('|').collect::<Vec<_>>();if parts.len()!=3||!valid(parts[1]){return Err("participant requires NODE|SCOPE|DISCOVERY".into());}
    let node=NodeName::parse(parts[0]).map_err(|error|error.to_string())?;let discovery=parts[2].parse::<SocketAddr>().map_err(|_|"invalid participant discovery")?;DiscoveryClient::for_queries(discovery,common.setup).map_err(|error|error.to_string())?;
    if node.as_str()==common.node||!names.insert(node.clone()){return Err("duplicate or self participant".into());}participants.push(Participant{node,scope:parts[1].into(),discovery});
-  }if participants.is_empty()||participants.len()>16{return Err("requires 1..16 distinct participant nodes".into());}
+  }if participants.is_empty(){return Err("requires at least 1 distinct participant node".into());}
   let drain=Duration::from_millis(fields.number("drain_ms",30000,3600000)?);let request=Duration::from_millis(fields.number("request_ms",1000,60000)?);let total=Duration::from_millis(fields.number("total_ms",60000,86400000)?);
   if total<drain+request{return Err("total_ms must cover drain_ms + request_ms".into());}fields.finish()?;Ok(Self{common,participants,drain,request,total})
  }

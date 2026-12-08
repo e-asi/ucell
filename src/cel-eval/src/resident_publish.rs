@@ -19,7 +19,7 @@ impl Plan{
  /// Compile signed source without changing the live Actor or directory.
  /// Trust keys and entry selection come from the administrator, not packets.
  pub fn prepare_signed_publication(&self,bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,entry:&str,minimum_counter:u64)->Result<PreparedPublication>{
-  if minimum_counter==0||trusted.is_empty()||trusted.len()>16{return Err(error("publish","E_PUBLISH_TRUST","positive counter floor and 1..16 trusted keys required"));}
+  if minimum_counter==0||trusted.is_empty(){return Err(error("publish","E_PUBLISH_TRUST","positive counter floor and at least 1 trusted key required"));}
   let schema=self.contract().version.checked_add(1).ok_or_else(||error("publish","E_PUBLISH_VERSION","Schema version exhausted"))?;
   let options=crate::spawn::Options{allow:BTreeSet::from([entry.into()]),minimum_counter,..Default::default()};
   let mut catalog=crate::spawn::Catalog::empty();

@@ -37,7 +37,7 @@ impl Registry {
         predicates: &[WherePredicate],
         program: &Program,
     ) -> Result<()> {
-        if params.len() != bs.len() || predicates.len() > 32 {
+        if params.len() != bs.len() {
             return fail("invalid where/generic constraint count");
         }
         for bound in bs {

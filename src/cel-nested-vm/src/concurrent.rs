@@ -622,9 +622,6 @@ impl Registry {
         ordered: bool,
         key: &[u8],
     ) -> Result<Option<cel_table::SmallBytes>, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -646,9 +643,6 @@ impl Registry {
         key: &[u8],
         little: bool,
     ) -> Result<Option<Option<u64>>, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -680,8 +674,8 @@ impl Registry {
         let reclaim::ManagedTable::Set(t) = &entry.table else {
             return Ok(Err("closed, foreign or incorrect shared resource handle".into()));
         };
-        let max_page = limit.min(256) as usize;
-        match t.scan_small_for_each(cursor, max_page, 2 * 1024 * 1024, visit)? {
+        let max_page = usize::try_from(limit).unwrap_or(usize::MAX);
+        match t.scan_small_for_each(cursor, max_page, usize::MAX, visit)? {
             Ok(pair) => Ok(Ok(pair)),
             Err(e) => Ok(Err(format!("{e:?}"))),
         }
@@ -696,12 +690,6 @@ impl Registry {
         val: &[u8],
         if_absent: bool,
     ) -> Result<bool, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
-        if val.len() > 512 * 1024 {
-            return Err("expected Binary up to 524288 bytes".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -727,9 +715,6 @@ impl Registry {
         ordered: bool,
         key: &[u8],
     ) -> Result<bool, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -770,9 +755,6 @@ impl Registry {
         cursor: u64,
         limit: u64,
     ) -> Result<(u64, Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>), String> {
-        if limit > 1024 {
-            return Err("invalid table scan limit".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -781,7 +763,7 @@ impl Registry {
         };
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, false)?;
-        t.scan_small(cursor, limit as usize, 512 * 1024).map_err(table::message)
+        t.scan_small(cursor, usize::try_from(limit).unwrap_or(usize::MAX), usize::MAX).map_err(table::message)
     }
 
     #[inline]
@@ -806,9 +788,6 @@ impl Registry {
         owner: u64,
         key: &[u8],
     ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -821,9 +800,6 @@ impl Registry {
     }
 
     pub(crate) fn table_get_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<Option<cel_table::SmallBytes>, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let module = if ordered { "ordered_set_table" } else { "table" };
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
@@ -851,9 +827,6 @@ impl Registry {
         cursor: u64,
         limit: u64,
     ) -> Result<(u64, Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>), String> {
-        if limit > 1024 {
-            return Err("invalid table scan limit".into());
-        }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -865,7 +838,7 @@ impl Registry {
         };
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, false)?;
-        t.scan_small(cursor, limit as usize, 512 * 1024).map_err(table::message)
+        t.scan_small(cursor, usize::try_from(limit).unwrap_or(usize::MAX), usize::MAX).map_err(table::message)
     }
 
     pub(crate) fn ordered_table_first_raw(
@@ -893,9 +866,6 @@ impl Registry {
         id: u64,
         key: &[u8],
     ) -> Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -918,9 +888,6 @@ impl Registry {
         end: &[u8],
         limit: u64,
     ) -> Result<Vec<(cel_table::SmallBytes, cel_table::SmallBytes)>, String> {
-        if start.len() > 4096 || end.len() > 4096 || limit > 256 {
-            return Err("invalid ordered_set_table arguments or batch size".into());
-        }
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -932,16 +899,10 @@ impl Registry {
         };
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, false)?;
-        t.range_small(start, end, limit as usize, 512 * 1024).map_err(table::message)
+        t.range_small(start, end, usize::try_from(limit).unwrap_or(usize::MAX), usize::MAX).map_err(table::message)
     }
 
     pub(crate) fn table_put_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8], val: &[u8], if_absent: bool) -> Result<bool, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
-        if val.len() > 512 * 1024 {
-            return Err("expected Binary up to 524288 bytes".into());
-        }
         let module = if ordered { "ordered_set_table" } else { "table" };
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
@@ -968,9 +929,6 @@ impl Registry {
     }
 
     pub(crate) fn table_remove_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<bool, String> {
-        if key.len() > 4096 {
-            return Err("expected Binary up to 4096 bytes".into());
-        }
         let module = if ordered { "ordered_set_table" } else { "table" };
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());

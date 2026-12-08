@@ -177,7 +177,7 @@ pub fn split(
   if kind!=Kind::Bool{
    return Err(error("conditional post-await patch requires bool result"));
   }
-  if true_arm.len()!=false_arm.len()||true_arm.len()>64{
+  if true_arm.len()!=false_arm.len(){
    return Err(error("conditional state patch arms must cover same fields"));
   }
   // Each arm may mention independent fields in a different order.
