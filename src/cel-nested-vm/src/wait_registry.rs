@@ -23,9 +23,8 @@ const MIN_SHARDS:usize=16;
 const MAX_SHARDS:usize=1<<SHARD_BITS;
 const MAX_LOCAL_SEQ:u64=u64::MAX>>SHARD_BITS;
 
-fn adaptive_shard_count()->usize{
- let cores=std::thread::available_parallelism().map(usize::from).unwrap_or(4);
- cores.saturating_mul(2).next_power_of_two().clamp(MIN_SHARDS,MAX_SHARDS)
+fn shard_count_for_workers(workers:usize)->usize{
+ workers.max(1).saturating_mul(2).next_power_of_two().clamp(MIN_SHARDS,MAX_SHARDS)
 }
 
 const MAX_CAPACITY:usize=1_048_576;
@@ -392,7 +391,7 @@ impl WaitRegistry{
      reply_budget==0||reply_budget>MAX_READY_BYTES{
    return Err(WaitError::InvalidCapacity);
   }
-  let shard_count=adaptive_shard_count();
+  let shard_count=shard_count_for_workers(scheduler.worker_count());
   let base_quota=capacity/shard_count;
   let rem=capacity%shard_count;
   let shards=(0..shard_count).map(|i|WaitShard::new(base_quota+usize::from(i<rem))).collect::<Vec<_>>().into_boxed_slice();

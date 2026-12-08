@@ -79,9 +79,8 @@ pub enum ObserverResource {
 }
 struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 struct Budget{inflight:usize,business:usize,bytes:usize,actors:HashMap<u64,usize>}
-fn adaptive_socket_shards()->usize{
- let cores=thread::available_parallelism().map(usize::from).unwrap_or(4);
- cores.saturating_mul(2).next_power_of_two().clamp(16,256)
+fn socket_shards_for_workers(workers:usize)->usize{
+ workers.max(1).saturating_mul(2).next_power_of_two().clamp(16,256)
 }
 #[derive(Default)]
 struct FastU64Hasher(u64);
@@ -96,8 +95,8 @@ struct DirectSocketShard{
 }
 struct DirectSocketTable{shards:Box<[DirectSocketShard]>,shard_mask:usize}
 impl DirectSocketTable{
- fn new()->Self{
-  let count=adaptive_socket_shards();
+ fn new(workers:usize)->Self{
+  let count=socket_shards_for_workers(workers);
   let shards=(0..count).map(|_|DirectSocketShard{map:RwLock::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
   Self{shards,shard_mask:count-1}
  }
@@ -227,7 +226,7 @@ impl Handle{
 }
 pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
- pub(crate) fn start(mut config:Config,process:crate::process::Context)->io::Result<Self>{
+ pub(crate) fn start(mut config:Config,process:crate::process::Context,workers:usize)->io::Result<Self>{
   if config.max_inflight==0||config.file_workers==0||
    config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES||config.request_budget==0||config.max_sockets==0{
    return Err(input("invalid standard I/O capacities"));
@@ -240,7 +239,7 @@ impl Driver{
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);
   let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
-   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
+   budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
   let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,pool,queries))?;
   Ok(Self{handle,thread:Some(thread)})

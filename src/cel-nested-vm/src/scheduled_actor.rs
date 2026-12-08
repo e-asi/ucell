@@ -349,7 +349,7 @@ impl Service{
  }
  /// Explicitly enable filesystem and raw TCP standard-library effects.
  pub fn attach_with_io(vm:&Vm,config:Config,io:crate::std_io::Config)->Result<Self,Error>{
-  let io=crate::std_io::Driver::start(io,config.process.clone()).map_err(|error|Error::Io(error.to_string()))?;
+  let io=crate::std_io::Driver::start(io,config.process.clone(),vm.scheduler_handle().worker_count()).map_err(|error|Error::Io(error.to_string()))?;
   Self::attach_inner(vm,config,Some(io))
  }
  pub fn attach_local(vm:&Vm,config:Config,catalog:Arc<crate::local_actor::Catalog>,mailbox:usize,io:Option<crate::std_io::Config>)->Result<Self,Error>{
