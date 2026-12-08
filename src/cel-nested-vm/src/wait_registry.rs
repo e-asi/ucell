@@ -182,6 +182,9 @@ pub(crate) struct Sweep {
  jobs: Vec<Arc<dyn Runnable>>,
 }
 #[repr(align(64))]
+struct CachePadded<T>(T);
+
+#[repr(align(64))]
 struct WaitShard{
  state:Mutex<State>,
 }
@@ -238,10 +241,12 @@ pub struct WaitRegistry{
  shard_mask:usize,
  shards:Box<[WaitShard]>,
  rebalance:Mutex<()>,
- reply_bytes:AtomicUsize,
  closed:AtomicBool,
  sharded_timers:OnceLock<Arc<ShardedTimerService>>,
  pub(crate) clock:Arc<crate::wait_timer::Clock>,
+ // Isolated on its own 64B cache line so RPC reply_bytes updates never
+ // invalidate the read-only shard_mask / shards pointer line on other cores.
+ reply_bytes:CachePadded<AtomicUsize>,
 }
 impl Drop for WaitRegistry { fn drop(&mut self) { self.clock.notify(false); } }
 impl WaitRegistry{
@@ -301,11 +306,11 @@ impl WaitRegistry{
 
  fn try_reserve_reply_bytes(&self,bytes:usize)->bool{
   if bytes==0{return true;}
-  let mut cur=self.reply_bytes.load(Ordering::Acquire);
+  let mut cur=self.reply_bytes.0.load(Ordering::Acquire);
   loop{
    let Some(next)=cur.checked_add(bytes) else{return false;};
    if next>self.reply_budget{return false;}
-   match self.reply_bytes.compare_exchange_weak(cur,next,Ordering::AcqRel,Ordering::Acquire){
+   match self.reply_bytes.0.compare_exchange_weak(cur,next,Ordering::AcqRel,Ordering::Acquire){
     Ok(_)=>return true,
     Err(actual)=>cur=actual,
    }
@@ -395,7 +400,7 @@ impl WaitRegistry{
   let base_quota=capacity/shard_count;
   let rem=capacity%shard_count;
   let shards=(0..shard_count).map(|i|WaitShard::new(base_quota+usize::from(i<rem))).collect::<Vec<_>>().into_boxed_slice();
-  Ok(Self{scheduler,capacity,reply_budget,shard_mask:shard_count-1,shards,rebalance:Mutex::new(()),reply_bytes:AtomicUsize::new(0),closed:AtomicBool::new(false),sharded_timers:OnceLock::new(),clock:Arc::default()})
+  Ok(Self{scheduler,capacity,reply_budget,shard_mask:shard_count-1,shards,rebalance:Mutex::new(()),closed:AtomicBool::new(false),sharded_timers:OnceLock::new(),clock:Arc::default(),reply_bytes:CachePadded(AtomicUsize::new(0))})
  }
  /// Schedule the initial slice using the SAME scheduler as subsequent
  /// wakeups. The caller must provide its own single-admission token.
@@ -488,7 +493,7 @@ impl WaitRegistry{
  pub fn discard(&self,ticket:WaitTicket)->bool{
   let removed=lock(&self.shard(self.shard_of_ticket(ticket)).state).remove(ticket);
   if let Some((_,sharded_id,freed_bytes))=removed{
-   if freed_bytes>0{self.reply_bytes.fetch_sub(freed_bytes,Ordering::AcqRel);}
+   if freed_bytes>0{self.reply_bytes.0.fetch_sub(freed_bytes,Ordering::AcqRel);}
    self.cancel_sharded(sharded_id);
    true
   }else{
@@ -868,7 +873,7 @@ impl WaitRegistry{
    }
    s.remove(ticket)?
   };
-  if freed_bytes>0{self.reply_bytes.fetch_sub(freed_bytes,Ordering::AcqRel);}
+  if freed_bytes>0{self.reply_bytes.0.fetch_sub(freed_bytes,Ordering::AcqRel);}
   self.cancel_sharded(sharded_id);
   let Registration{source,code,phase,..}=entry;
   let Phase::Ready{event,..}=phase else{unreachable!()};
