@@ -10,11 +10,43 @@ use std::num::NonZeroU64;
 mod registrations;
 use registrations::Registrations;
 use crate::timing_wheel::{TimerHandle,TimingWheel};
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::sync::{Arc,Mutex,MutexGuard,OnceLock,Weak};
 use std::time::Instant;
 use cel_code_lifetime::CodeImage;
 use cel_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
 use cel_scheduler::{Runnable,SchedulerHandle};
+use cel_timer::sharded::{ShardedTimerId,ShardedTimerService};
+
+const SHARD_BITS:u32=4;
+const SHARD_COUNT:usize=1<<SHARD_BITS;
+const SHARD_MASK:usize=SHARD_COUNT-1;
+const MAX_LOCAL_SEQ:u64=u64::MAX>>SHARD_BITS;
+
+#[inline]
+fn shard_of_ticket(ticket:WaitTicket)->usize{(ticket.0 as usize)&SHARD_MASK}
+
+#[inline]
+fn shard_of_source(source:&WaitSource)->usize{
+ match source{
+  WaitSource::Timer(id)=>{
+   let h=id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+   ((h^(h>>32)) as usize)&SHARD_MASK
+  }
+  WaitSource::Rpc(id)=>{
+   let lo=*id as u64;
+   let hi=(*id>>64) as u64;
+   let h=(lo^hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+   ((h^(h>>32)) as usize)&SHARD_MASK
+  }
+  WaitSource::Io(op)=>{
+   use std::hash::{Hash,Hasher};
+   let mut hasher=std::collections::hash_map::DefaultHasher::new();
+   op.hash(&mut hasher);
+   (hasher.finish() as usize)&SHARD_MASK
+  }
+ }
+}
 
 const MAX_CAPACITY:usize=1_048_576;
 const MAX_RPC_BYTES:usize=1024*1024;
@@ -77,15 +109,24 @@ pub struct WaitDelivery{
  /// Carry the original code pin through event consumption.
  pub code:Arc<CodeImage>,
 }
-pub(crate) struct ImageRebind<'a>{state:MutexGuard<'a,State>,updates:Vec<(WaitTicket,Arc<CodeImage>)>}
-impl ImageRebind<'_>{pub(crate) fn apply(&mut self){for(ticket,image)in &self.updates{self.state.entries.get_mut(ticket).unwrap().code=Arc::clone(image);}}}
+pub(crate) struct ImageRebind<'a>{shards:Vec<(usize,MutexGuard<'a,State>)>,updates:Vec<(WaitTicket,Arc<CodeImage>)>}
+impl ImageRebind<'_>{
+ pub(crate) fn apply(&mut self){
+  for(ticket,image)in &self.updates{
+   let idx=shard_of_ticket(*ticket);
+   let (_,state)=self.shards.iter_mut().find(|(s,_)|*s==idx).expect("locked shard for rebind");
+   state.entries.get_mut(ticket).unwrap().code=Arc::clone(image);
+  }
+ }
+}
 enum Phase{Pending,Ready{event:WaitEvent,notified:bool}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RpcEffectPhase{Unclaimed,Claimed,Submitting}
 struct Registration{
  source:WaitSource,code:Arc<CodeImage>,
  runnable:Arc<dyn Runnable>,deadline:Option<Instant>,
- wheel_handle:Option<TimerHandle>,deadline_wins:bool,
+ wheel_handle:Option<TimerHandle>,sharded_timer:Option<ShardedTimerId>,
+ deadline_wins:bool,
  phase:Phase,
  rpc_effect:RpcEffectPhase,
 }
@@ -126,47 +167,160 @@ pub(crate) struct Sweep {
  fired: Vec<NonZeroU64>,
  jobs: Vec<Arc<dyn Runnable>>,
 }
+#[repr(align(64))]
+struct WaitShard{
+ state:Mutex<State>,
+}
+
+impl WaitShard{
+ fn new()->Self{
+  Self{state:Mutex::new(State{
+   next:1,entries:Registrations::default(),sources:Sources::default(),ready:0,
+   wheel:TimingWheel::new(),clock_armed_until:None,reply_bytes:0,closed:false,
+  })}
+ }
+}
+
 impl State{
  fn compact_timers(&mut self) {
   self.wheel.compact_if_sparse(|id, handle| {
    self.entries.get_mut(&WaitTicket(id.get())).expect("live timer registration").wheel_handle=Some(handle);
   });
  }
- fn remove(&mut self, ticket: WaitTicket) -> Option<Registration> {
+ fn remove(&mut self, ticket: WaitTicket) -> Option<(Registration, Option<ShardedTimerId>, usize)> {
   let mut entry = self.entries.remove(ticket)?;
-  Self::disarm_entry(&mut self.wheel,&mut entry);
+  let sharded_id = Self::disarm_entry(&mut self.wheel,&mut entry);
   self.sources.remove(&entry.source);
+  let mut freed_bytes = 0;
   if let Phase::Ready{event,..}=&entry.phase {
    self.ready-=1;
-   self.reply_bytes-=event.reply_bytes();
+   freed_bytes=event.reply_bytes();
+   self.reply_bytes-=freed_bytes;
   }
   self.compact_timers();
-  Some(entry)
+  Some((entry, sharded_id, freed_bytes))
  }
  #[inline]
- fn disarm_entry(wheel:&mut TimingWheel<NonZeroU64>,entry:&mut Registration){
+ fn disarm_entry(wheel:&mut TimingWheel<NonZeroU64>,entry:&mut Registration)->Option<ShardedTimerId>{
   if let Some(h)=entry.wheel_handle.take(){wheel.remove(h);}
+  entry.sharded_timer.take()
  }
  #[inline]
- fn mark_ready(&mut self,ticket:WaitTicket,event:WaitEvent){
+ fn mark_ready(&mut self,ticket:WaitTicket,event:WaitEvent)->Option<ShardedTimerId>{
   if let Some(entry)=self.entries.get_mut(&ticket){
-   Self::disarm_entry(&mut self.wheel,entry);
+   let sharded_id=Self::disarm_entry(&mut self.wheel,entry);
    self.ready += 1;
    entry.phase=Phase::Ready{event,notified:false};
    self.compact_timers();
+   sharded_id
+  }else{
+   None
   }
  }
 }
 pub struct WaitRegistry{
  scheduler:SchedulerHandle,capacity:usize,
- reply_budget:usize,state:Mutex<State>,pub(crate) clock:Arc<crate::wait_timer::Clock>,
+ reply_budget:usize,
+ shards:Box<[WaitShard]>,
+ registered:AtomicUsize,
+ reply_bytes:AtomicUsize,
+ closed:AtomicBool,
+ sharded_timers:OnceLock<(Arc<ShardedTimerService>,Weak<WaitRegistry>)>,
+ pub(crate) clock:Arc<crate::wait_timer::Clock>,
 }
 impl Drop for WaitRegistry { fn drop(&mut self) { self.clock.notify(false); } }
 impl WaitRegistry{
+ #[inline]
+ fn shard(&self,idx:usize)->&WaitShard{&self.shards[idx]}
+
+ #[inline]
+ fn cancel_sharded(&self,id:Option<ShardedTimerId>){
+  if let (Some(tid),Some((svc,_)))=(id,self.sharded_timers.get()){
+   svc.cancel(tid);
+  }
+ }
+
+ fn try_reserve_capacity(&self)->bool{
+  let mut cur=self.registered.load(Ordering::Acquire);
+  loop{
+   if cur>=self.capacity{return false;}
+   match self.registered.compare_exchange_weak(cur,cur+1,Ordering::AcqRel,Ordering::Acquire){
+    Ok(_)=>return true,
+    Err(next)=>cur=next,
+   }
+  }
+ }
+
+ fn try_reserve_reply_bytes(&self,bytes:usize)->bool{
+  if bytes==0{return true;}
+  let mut cur=self.reply_bytes.load(Ordering::Acquire);
+  loop{
+   let Some(next)=cur.checked_add(bytes) else{return false;};
+   if next>self.reply_budget{return false;}
+   match self.reply_bytes.compare_exchange_weak(cur,next,Ordering::AcqRel,Ordering::Acquire){
+    Ok(_)=>return true,
+    Err(actual)=>cur=actual,
+   }
+  }
+ }
+
+ /// Attach a multi-worker `ShardedTimerService` so timer/deadline expiration
+ /// scales across cores without contending on the single `cel-await-clock` thread.
+ pub fn enable_sharded_timers(self:&Arc<Self>,workers:usize){
+  let worker_count=workers.clamp(1,SHARD_COUNT);
+  let _=self.sharded_timers.get_or_init(||{
+   let svc=Arc::new(ShardedTimerService::start(worker_count,self.capacity));
+   (svc,Arc::downgrade(self))
+  });
+ }
+
+ /// Expire a single ticket triggered by a `ShardedTimerService` worker.
+ fn expire_ticket(&self,ticket:WaitTicket){
+  let shard_idx=shard_of_ticket(ticket);
+  let task={
+   let mut s=lock(&self.shard(shard_idx).state);
+   let (wheel_handle,task)={
+    let Some(entry)=s.entries.get_mut(&ticket) else{return;};
+    if !matches!(entry.phase,Phase::Pending) || entry.wheel_handle.is_none(){
+     return;
+    }
+    let h=entry.wheel_handle.take();
+    entry.sharded_timer=None;
+    let event=if entry.deadline_wins{WaitEvent::Deadline}else{WaitEvent::Timer};
+    entry.phase=Phase::Ready{event,notified:true};
+    (h,Arc::clone(&entry.runnable))
+   };
+   if let Some(h)=wheel_handle{s.wheel.remove(h);}
+   s.ready+=1;
+   s.compact_timers();
+   task
+  };
+  if !self.scheduler.enqueue(task){
+   let mut s=lock(&self.shard(shard_idx).state);
+   if let Some(e)=s.entries.get_mut(&ticket){
+    if let Phase::Ready{notified,..}=&mut e.phase{*notified=false;}
+   }
+  }
+ }
+
  pub(crate) fn prepare_image_rebind(&self,updates:Vec<(WaitTicket,Arc<CodeImage>,Arc<CodeImage>)>)->Result<ImageRebind<'_>,WaitError>{
-  let state=lock(&self.state);if state.closed{return Err(WaitError::Closed);}
-  for(ticket,old,_)in &updates{let entry=state.entries.get(ticket).ok_or(WaitError::UnknownTicket)?;if matches!(entry.source,WaitSource::Io(_))||!Arc::ptr_eq(&entry.code,old){return Err(WaitError::WrongImage);}}
-  Ok(ImageRebind{state,updates:updates.into_iter().map(|(ticket,_,next)|(ticket,next)).collect()})
+  if self.closed.load(Ordering::Acquire){return Err(WaitError::Closed);}
+  let mut indices:Vec<usize>=updates.iter().map(|(t,_,_)|shard_of_ticket(*t)).collect();
+  indices.sort_unstable();
+  indices.dedup();
+  let mut guards=Vec::with_capacity(indices.len());
+  for idx in indices{
+   let g=lock(&self.shard(idx).state);
+   if g.closed{return Err(WaitError::Closed);}
+   guards.push((idx,g));
+  }
+  for(ticket,old,_)in &updates{
+   let idx=shard_of_ticket(*ticket);
+   let (_,state)=guards.iter().find(|(s,_)|*s==idx).expect("locked shard");
+   let entry=state.entries.get(ticket).ok_or(WaitError::UnknownTicket)?;
+   if matches!(entry.source,WaitSource::Io(_))||!Arc::ptr_eq(&entry.code,old){return Err(WaitError::WrongImage);}
+  }
+  Ok(ImageRebind{shards:guards,updates:updates.into_iter().map(|(ticket,_,next)|(ticket,next)).collect()})
  }
  pub fn new(scheduler:SchedulerHandle,capacity:usize)->Result<Self,WaitError>{
   Self::with_reply_budget(scheduler,capacity,DEFAULT_READY_BYTES)
@@ -181,10 +335,8 @@ impl WaitRegistry{
      reply_budget==0||reply_budget>MAX_READY_BYTES{
    return Err(WaitError::InvalidCapacity);
   }
-  Ok(Self{scheduler,capacity,reply_budget,clock:Arc::default(),state:Mutex::new(State{
-   next:1,entries:Registrations::default(),sources:Sources::default(),ready:0,
-   wheel:TimingWheel::new(),clock_armed_until:None,reply_bytes:0,closed:false,
-  })})
+  let shards=(0..SHARD_COUNT).map(|_|WaitShard::new()).collect::<Vec<_>>().into_boxed_slice();
+  Ok(Self{scheduler,capacity,reply_budget,shards,registered:AtomicUsize::new(0),reply_bytes:AtomicUsize::new(0),closed:AtomicBool::new(false),sharded_timers:OnceLock::new(),clock:Arc::default()})
  }
  /// Schedule the initial slice using the SAME scheduler as subsequent
  /// wakeups. The caller must provide its own single-admission token.
@@ -201,12 +353,17 @@ impl WaitRegistry{
   &self,source:WaitSource,code:Arc<CodeImage>,runnable:Arc<dyn Runnable>,
   deadline:Option<Instant>,timer_at:Option<Instant>
  )->Result<WaitTicket,WaitError>{
-  let mut s=lock(&self.state);
+  let shard_idx=shard_of_source(&source);
+  let mut s=lock(&self.shard(shard_idx).state);
   if s.closed{return Err(WaitError::Closed);}
   if s.sources.get(&source).is_some(){return Err(WaitError::DuplicateSource);}
-  if s.entries.len()>=self.capacity{return Err(WaitError::Full);}
-  let ticket=WaitTicket(s.next);
-  s.next=s.next.checked_add(1).ok_or(WaitError::SequenceExhausted)?;
+  if !self.try_reserve_capacity(){return Err(WaitError::Full);}
+  if s.next>MAX_LOCAL_SEQ{
+   self.registered.fetch_sub(1,Ordering::AcqRel);
+   return Err(WaitError::SequenceExhausted);
+  }
+  let ticket=WaitTicket((s.next<<SHARD_BITS)|(shard_idx as u64));
+  s.next+=1;
   s.sources.insert(source,ticket);
   // AUD-02: Register a single effective timer node for min(timer_at, deadline).
   // Earliest instant wins deterministically (even under delayed sweep in the same ms slot);
@@ -218,14 +375,28 @@ impl WaitRegistry{
    (None,None)=>None,
   };
   let mut wake_clock=false;
+  let mut sharded_timer=None;
   let wheel_handle=effective.map(|(at,_)|{
-   let earlier = s.clock_armed_until.is_none_or(|armed| at < armed);
    let handle = s.wheel.insert(at,NonZeroU64::new(ticket.0).expect("nonzero wait ticket"));
-   if earlier { s.clock_armed_until = Some(at); wake_clock = true; }
+   if let Some((svc,weak))=self.sharded_timers.get(){
+    let delay=at.saturating_duration_since(Instant::now());
+    let weak=Weak::clone(weak);
+    match svc.schedule_on(shard_idx,delay,move||{if let Some(reg)=weak.upgrade(){reg.expire_ticket(ticket);}}){
+     Ok(tid)=>{sharded_timer=Some(tid);}
+     Err(_)=>{
+      let earlier = s.clock_armed_until.is_none_or(|armed| at < armed);
+      if earlier { s.clock_armed_until = Some(at); wake_clock = true; }
+     }
+    }
+   }else{
+    let earlier = s.clock_armed_until.is_none_or(|armed| at < armed);
+    if earlier { s.clock_armed_until = Some(at); wake_clock = true; }
+   }
    handle
   });
   s.entries.insert(ticket,Registration{
-   source,code,runnable,deadline,wheel_handle,deadline_wins:effective.is_some_and(|(_,is_deadline)|is_deadline),
+   source,code,runnable,deadline,wheel_handle,sharded_timer,
+   deadline_wins:effective.is_some_and(|(_,is_deadline)|is_deadline),
    phase:Phase::Pending,rpc_effect:RpcEffectPhase::Unclaimed,
   });
   drop(s);
@@ -242,18 +413,26 @@ impl WaitRegistry{
  /// Retire an owner's wait without enqueueing work. Drop code/task pins
  /// outside the registry lock. Exact tickets cannot affect replacement waits.
  pub fn discard(&self,ticket:WaitTicket)->bool{
-  let removed=lock(&self.state).remove(ticket);
-  removed.is_some()
+  let removed=lock(&self.shard(shard_of_ticket(ticket)).state).remove(ticket);
+  if let Some((_,sharded_id,freed_bytes))=removed{
+   self.registered.fetch_sub(1,Ordering::AcqRel);
+   if freed_bytes>0{self.reply_bytes.fetch_sub(freed_bytes,Ordering::AcqRel);}
+   self.cancel_sharded(sharded_id);
+   true
+  }else{
+   false
+  }
  }
  fn ticket_for(&self,source:WaitSource)->Result<WaitTicket,WaitError>{
-  lock(&self.state).sources.get(&source).copied()
+  lock(&self.shard(shard_of_source(&source)).state).sources.get(&source).copied()
    .ok_or(WaitError::UnknownSource)
  }
  /// Reserve a notification under the index lock but enqueue outside it.
  /// Failure retains the ready event and makes retry_wake available.
  fn schedule(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
+  let shard_idx=shard_of_ticket(ticket);
   let task={
-   let mut s=lock(&self.state);
+   let mut s=lock(&self.shard(shard_idx).state);
    let e=s.entries.get_mut(&ticket).ok_or(WaitError::UnknownTicket)?;
    match &mut e.phase{
     Phase::Pending=>return Err(WaitError::AlreadySignalled),
@@ -264,7 +443,7 @@ impl WaitRegistry{
    }
   };
   if self.scheduler.enqueue(task){return Ok(Wake::Scheduled);}
-  let mut s=lock(&self.state);
+  let mut s=lock(&self.shard(shard_idx).state);
   if let Some(e)=s.entries.get_mut(&ticket){
    if let Phase::Ready{notified,..}=&mut e.phase{
     *notified=false;
@@ -273,19 +452,19 @@ impl WaitRegistry{
   Ok(Wake::Deferred)
  }
  fn signal(&self,ticket:WaitTicket,event:WaitEvent)->Result<Wake,WaitError>{
-  {
-   let mut s=lock(&self.state);
+  let shard_idx=shard_of_ticket(ticket);
+  let sharded_id={
+   let mut s=lock(&self.shard(shard_idx).state);
    let existing=s.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
    if !matches!(&existing.phase,Phase::Pending){
     return Err(WaitError::AlreadySignalled);
    }
    let incoming=event.reply_bytes();
-   let updated=s.reply_bytes.checked_add(incoming)
-    .ok_or(WaitError::BufferFull)?;
-   if updated>self.reply_budget{return Err(WaitError::BufferFull);}
-   s.mark_ready(ticket,event);
-   s.reply_bytes=updated;
-  }
+   if !self.try_reserve_reply_bytes(incoming){return Err(WaitError::BufferFull);}
+   s.reply_bytes+=incoming;
+   s.mark_ready(ticket,event)
+  };
+  self.cancel_sharded(sharded_id);
   self.schedule(ticket)
  }
  /// Unpinned completion shortcut; use only after the OS has ACKed
@@ -304,7 +483,7 @@ impl WaitRegistry{
  )->Result<Wake,WaitError>{
   let ticket=self.ticket_for(WaitSource::Io(op))?;
   {
-   let state=lock(&self.state);
+   let state=lock(&self.shard(shard_of_ticket(ticket)).state);
    let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
    if entry.code.version!=confirmed.image_version()||
       entry.code.release_id!=confirmed.image_release_id(){
@@ -376,8 +555,9 @@ impl WaitRegistry{
   // Resolve the correlation and commit the reply under the SAME lock.
   // Resolving a ticket under a separate lock can race with removal and
   // re-registration of the same source, even when the old ticket was valid.
-  let ticket={
-   let mut state=lock(&self.state);
+  let shard_idx=shard_of_source(&WaitSource::Rpc(id));
+  let (ticket,task,sharded_id)={
+   let mut state=lock(&self.shard(shard_idx).state);
    let Some(&ticket)=state.sources.get(&WaitSource::Rpc(id)) else{
     return Err((WaitError::UnknownSource,event));
    };
@@ -391,27 +571,25 @@ impl WaitRegistry{
     return Err((WaitError::AlreadySignalled,event));
    }
    if existing.deadline.is_some_and(|deadline| Instant::now()>=deadline){
-    state.mark_ready(ticket,WaitEvent::Deadline);
+    let sharded_id=state.mark_ready(ticket,WaitEvent::Deadline);
     drop(state);
+    self.cancel_sharded(sharded_id);
     let _=self.schedule(ticket);
     return Err((WaitError::AlreadySignalled,event));
    }
-   let Some(updated)=state.reply_bytes.checked_add(bytes) else{
-    return Err((WaitError::BufferFull,event));
-   };
-   if updated>self.reply_budget{return Err((WaitError::BufferFull,event));}
-   state.mark_ready(ticket,event);
-   state.reply_bytes=updated;
+   if !self.try_reserve_reply_bytes(bytes){return Err((WaitError::BufferFull,event));}
+   let sharded_id=state.mark_ready(ticket,event);
+   state.reply_bytes+=bytes;
    let task=if let Some(entry)=state.entries.get_mut(&ticket){
     if let Phase::Ready{notified,..}=&mut entry.phase{*notified=true;}
     Some(Arc::clone(&entry.runnable))
    }else{None};
-   (ticket,task)
+   (ticket,task,sharded_id)
   };
-  let (ticket,task)=ticket;
+  self.cancel_sharded(sharded_id);
   let Some(task)=task else{return Ok(Wake::Scheduled);};
   if self.scheduler.enqueue(task){return Ok(Wake::Scheduled);}
-  let mut s=lock(&self.state);
+  let mut s=lock(&self.shard(shard_idx).state);
   if let Some(e)=s.entries.get_mut(&ticket){
    if let Phase::Ready{notified,..}=&mut e.phase{*notified=false;}
   }
@@ -423,16 +601,17 @@ impl WaitRegistry{
   self.try_complete_rpc_owned(id,data).map_err(|(error,_)|error)
  }
  pub(crate) fn fail_rpc(&self,ticket:WaitTicket,id:u128,fault:crate::Fault)->Result<Wake,WaitError>{
-  {
-   let mut state=lock(&self.state);
+  let sharded_id={
+   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
    let event={
     let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
     if entry.source!=WaitSource::Rpc(id){return Err(WaitError::UnknownSource);}
     if !matches!(&entry.phase,Phase::Pending){return Err(WaitError::AlreadySignalled);}
     if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Failed(fault)}
    };
-   state.mark_ready(ticket,event);
-  }
+   state.mark_ready(ticket,event)
+  };
+  self.cancel_sharded(sharded_id);
   self.schedule(ticket)
  }
  pub fn fire_timer(&self,id:u64)->Result<Wake,WaitError>{
@@ -446,15 +625,16 @@ impl WaitRegistry{
  /// Host cleanup must preserve an already-elapsed deadline even if the
  /// clock driver has not processed it yet.
  pub(crate) fn cancel_or_expire(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
-  {
-   let mut state=lock(&self.state);
+  let sharded_id={
+   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
    let event={
     let entry=state.entries.get(&ticket).ok_or(WaitError::UnknownTicket)?;
     if !matches!(&entry.phase,Phase::Pending){return Err(WaitError::AlreadySignalled);}
     if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Cancelled}
    };
-   state.mark_ready(ticket,event);
-  }
+   state.mark_ready(ticket,event)
+  };
+  self.cancel_sharded(sharded_id);
   self.schedule(ticket)
  }
  pub fn retry_wake(&self,ticket:WaitTicket)->Result<Wake,WaitError>{
@@ -467,7 +647,7 @@ impl WaitRegistry{
  /// it is NOT proof that a remote side effect has been transmitted, nor
  /// does it make a subsequent cancellation revoke an already-owned intent.
  pub fn claim_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
-  let mut state=lock(&self.state);
+  let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
   if entry.source!=WaitSource::Rpc(id) ||
      !matches!(&entry.phase,Phase::Pending) ||
@@ -485,7 +665,7 @@ impl WaitRegistry{
  /// accepted submission as potentially externally executed even if a
  /// later cancellation wins or the transport reports an uncertain error.
  pub fn begin_rpc_effect_submission(&self,ticket:WaitTicket,id:u128)->bool{
-  let mut state=lock(&self.state);
+  let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
   let Some(entry)=state.entries.get_mut(&ticket) else{return false;};
   if entry.source!=WaitSource::Rpc(id) ||
      !matches!(&entry.phase,Phase::Pending) ||
@@ -501,8 +681,8 @@ impl WaitRegistry{
  /// exactly one transition wins. The caller must discard the unsent intent.
  /// Once Submitting, this returns false: remote execution is uncertain.
  pub fn cancel_unsubmitted_rpc_effect(&self,ticket:WaitTicket,id:u128)->bool{
-  {
-   let mut state=lock(&self.state);
+  let sharded_id={
+   let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
    let event={
     let Some(entry)=state.entries.get(&ticket) else{return false;};
     if entry.source!=WaitSource::Rpc(id) ||
@@ -512,8 +692,9 @@ impl WaitRegistry{
     }
     if entry.deadline.is_some_and(|at|Instant::now()>=at){WaitEvent::Deadline}else{WaitEvent::Cancelled}
    };
-   state.mark_ready(ticket,event);
-  }
+   state.mark_ready(ticket,event)
+  };
+  self.cancel_sharded(sharded_id);
   let _=self.schedule(ticket);
   true
  }
@@ -521,21 +702,30 @@ impl WaitRegistry{
  /// submission. A timeout, cancellation or reply that has already
  /// won the registry race must not cause a late Host send.
  pub fn is_pending(&self,ticket:WaitTicket)->bool{
-  let state=lock(&self.state);
+  let state=lock(&self.shard(shard_of_ticket(ticket)).state);
   matches!(state.entries.get(&ticket),
    Some(Registration{phase:Phase::Pending,deadline,..})
     if deadline.is_none_or(|at| Instant::now()<at))
  }
- pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.state).entries.get(&ticket).and_then(|entry|entry.deadline)}
+ pub(crate) fn deadline(&self,ticket:WaitTicket)->Option<Instant>{lock(&self.shard(shard_of_ticket(ticket)).state).entries.get(&ticket).and_then(|entry|entry.deadline)}
  #[allow(dead_code)]
  pub(crate) fn next_due(&self)->Option<Instant>{
-  lock(&self.state).wheel.next_due()
+  self.shards.iter().filter_map(|shard|lock(&shard.state).wheel.next_due()).min()
  }
  pub(crate) fn next_due_and_arm(&self,next_poll:Option<Instant>)->Option<Instant>{
-  let mut state=lock(&self.state);
-  let due=state.wheel.next_due();
-  state.clock_armed_until=due.into_iter().chain(next_poll).min();
-  due
+  if self.sharded_timers.get().is_some(){
+   return None;
+  }
+  let mut earliest:Option<Instant>=None;
+  for shard in &self.shards{
+   let mut state=lock(&shard.state);
+   let due=state.wheel.next_due();
+   state.clock_armed_until=due.into_iter().chain(next_poll).min();
+   if let Some(at)=due{
+    earliest=Some(earliest.map_or(at,|cur|cur.min(at)));
+   }
+  }
+  earliest
  }
  /// Expire at most `limit` due timing-wheel entries in one bounded sweep;
  /// return the number of waits transitioned.
@@ -544,28 +734,38 @@ impl WaitRegistry{
  }
  pub(crate) fn expire_batch(&self, now:Instant, limit:usize, sweep:&mut Sweep)->usize {
   sweep.fired.clear();
-  {
-   let mut state=lock(&self.state);
-   state.wheel.expire_due(now,limit,&mut sweep.fired);
-   for id in &sweep.fired {
+  let mut remaining=limit;
+  let mut cancelled_sharded=Vec::new();
+  for shard in &self.shards{
+   if remaining==0{break;}
+   let start=sweep.fired.len();
+   let mut state=lock(&shard.state);
+   state.wheel.expire_due(now,remaining,&mut sweep.fired);
+   let added=sweep.fired.len()-start;
+   if added==0{continue;}
+   for id in &sweep.fired[start..]{
     let entry=state.entries.get_mut(&WaitTicket(id.get())).expect("armed timer has a registration");
     debug_assert!(matches!(entry.phase,Phase::Pending));
     entry.wheel_handle=None;
+    if let Some(tid)=entry.sharded_timer.take(){cancelled_sharded.push(tid);}
     let event=if entry.deadline_wins { WaitEvent::Deadline } else { WaitEvent::Timer };
     entry.phase=Phase::Ready{event,notified:true};
     sweep.jobs.push(Arc::clone(&entry.runnable));
    }
-   state.ready+=sweep.fired.len();
+   state.ready+=added;
    state.compact_timers();
+   remaining-=added;
+  }
+  for tid in cancelled_sharded{
+   self.cancel_sharded(Some(tid));
   }
   let count=sweep.fired.len();
-  if !self.scheduler.enqueue_batch(&mut sweep.jobs) {
-   {
-    let mut state=lock(&self.state);
-    for id in &sweep.fired {
-     if let Some(Registration{phase:Phase::Ready{notified,..},..})=state.entries.get_mut(&WaitTicket(id.get())) {
-      *notified=false;
-     }
+  if count>0 && !self.scheduler.enqueue_batch(&mut sweep.jobs) {
+   for id in &sweep.fired {
+    let ticket=WaitTicket(id.get());
+    let mut state=lock(&self.shard(shard_of_ticket(ticket)).state);
+    if let Some(Registration{phase:Phase::Ready{notified,..},..})=state.entries.get_mut(&ticket) {
+     *notified=false;
     }
    }
    sweep.jobs.clear();
@@ -575,13 +775,16 @@ impl WaitRegistry{
  /// Remove a signalled wait and transfer its CodeImage pin to caller.
  /// The task itself must independently hold any native code pin it uses.
  pub fn take_ready(&self,ticket:WaitTicket)->Option<WaitDelivery>{
-  let entry={
-   let mut s=lock(&self.state);
+  let (entry,sharded_id,freed_bytes)={
+   let mut s=lock(&self.shard(shard_of_ticket(ticket)).state);
    if !matches!(&s.entries.get(&ticket)?.phase,Phase::Ready{..}){
     return None;
    }
    s.remove(ticket)?
   };
+  self.registered.fetch_sub(1,Ordering::AcqRel);
+  if freed_bytes>0{self.reply_bytes.fetch_sub(freed_bytes,Ordering::AcqRel);}
+  self.cancel_sharded(sharded_id);
   let Registration{source,code,phase,..}=entry;
   let Phase::Ready{event,..}=phase else{unreachable!()};
   Some(WaitDelivery{ticket,source,event,code})
@@ -592,23 +795,28 @@ impl WaitRegistry{
  /// close and reply admission update the same state under one mutex.
  /// Scheduler notification happens outside that mutex.
  pub fn close(&self)->usize{
-  let ids={
-   let mut s=lock(&self.state);
-   if s.closed{return 0;}
+  if self.closed.swap(true,Ordering::AcqRel){return 0;}
+  let mut ids=Vec::new();
+  let mut cancelled_sharded=Vec::new();
+  for shard in &self.shards{
+   let mut s=lock(&shard.state);
+   if s.closed{continue;}
    s.closed=true;
    // Closure makes every pending wait Ready below. Clear the wheel immediately.
    s.wheel.clear();
-   let mut ids=Vec::new();
    for (id,entry) in s.entries.iter_mut(){
     entry.wheel_handle=None;
+    if let Some(tid)=entry.sharded_timer.take(){cancelled_sharded.push(tid);}
     if matches!(&entry.phase,Phase::Pending){
      entry.phase=Phase::Ready{event:WaitEvent::Cancelled,notified:false};
      ids.push(id);
     }
    }
    s.ready=s.entries.len();
-   ids
-  };
+  }
+  for tid in cancelled_sharded{
+   self.cancel_sharded(Some(tid));
+  }
   let transitioned=ids.len();
   for id in ids{
    // A failed enqueue retains the cancelled Ready event for retry.
@@ -617,15 +825,30 @@ impl WaitRegistry{
   transitioned
  }
  pub fn stats(&self)->WaitStats{
-  self.stats_locked(&lock(&self.state))
- }
- pub fn try_stats(&self)->Option<WaitStats>{Some(self.stats_locked(&*self.state.try_lock().ok()?))}
- fn stats_locked(&self,s:&State)->WaitStats{
-  WaitStats{
-   registered:s.entries.len(),pending:s.entries.len()-s.ready,ready:s.ready,
-   deadline_entries:s.wheel.len(),closed:s.closed,
-   reply_bytes:s.reply_bytes,reply_budget:self.reply_budget,
+  let mut out=WaitStats{closed:self.closed.load(Ordering::Acquire),reply_budget:self.reply_budget,..Default::default()};
+  for shard in &self.shards{
+   let s=lock(&shard.state);
+   out.registered+=s.entries.len();
+   out.pending+=s.entries.len()-s.ready;
+   out.ready+=s.ready;
+   out.deadline_entries+=s.wheel.len();
+   out.reply_bytes+=s.reply_bytes;
+   out.closed|=s.closed;
   }
+  out
+ }
+ pub fn try_stats(&self)->Option<WaitStats>{
+  let mut out=WaitStats{closed:self.closed.load(Ordering::Acquire),reply_budget:self.reply_budget,..Default::default()};
+  for shard in &self.shards{
+   let s=shard.state.try_lock().ok()?;
+   out.registered+=s.entries.len();
+   out.pending+=s.entries.len()-s.ready;
+   out.ready+=s.ready;
+   out.deadline_entries+=s.wheel.len();
+   out.reply_bytes+=s.reply_bytes;
+   out.closed|=s.closed;
+  }
+  Some(out)
  }
 }
 
@@ -1424,6 +1647,43 @@ mod tests{
   assert_eq!(registry.take_ready(t1).unwrap().event,WaitEvent::Timer);
   assert_eq!(registry.take_ready(t2).unwrap().event,WaitEvent::Deadline);
   assert_eq!(registry.take_ready(t3).unwrap().event,WaitEvent::Deadline);
+  scheduler.shutdown();
+ }
+
+ #[test]
+ fn sharded_timers_fire_and_cancel_concurrently_across_shards(){
+  let mut scheduler=Scheduler::new(4,256);
+  let registry=Arc::new(WaitRegistry::new(scheduler.handle(),512).unwrap());
+  registry.enable_sharded_timers(4);
+  let fired=CountJob::new();
+  let mut handles=Vec::new();
+  for worker in 0..4u64{
+   let reg=Arc::clone(&registry);
+   let job=fired.clone();
+   handles.push(thread::spawn(move||{
+    let mut keep=Vec::new();
+    for i in 0..32u64{
+     let id=worker*1000+i;
+     let at=Instant::now()+Duration::from_millis(5+(i%8));
+     let ticket=reg.register_timer(id,image(),job.clone(),at,None).unwrap();
+     if i%2==0{
+      keep.push(ticket);
+     }else{
+      assert!(reg.discard(ticket));
+     }
+    }
+    keep
+   }));
+  }
+  let tickets:Vec<WaitTicket>=handles.into_iter().flat_map(|h|h.join().unwrap()).collect();
+  assert_eq!(tickets.len(),64);
+  wait_count(&fired,64);
+  for ticket in tickets{
+   assert_eq!(registry.take_ready(ticket).unwrap().event,WaitEvent::Timer);
+  }
+  let stats=registry.stats();
+  assert_eq!(stats.registered,0);
+  assert_eq!(stats.deadline_entries,0);
   scheduler.shutdown();
  }
 }

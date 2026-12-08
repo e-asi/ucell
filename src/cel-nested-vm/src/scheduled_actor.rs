@@ -388,6 +388,8 @@ impl Service{
   let scheduler=vm.scheduler_handle();
   let wait_capacity=config.max_actors.clamp(1024,1_048_576);
   let waits=Arc::new(WaitRegistry::new(scheduler.clone(),wait_capacity).map_err(Error::Registry)?);
+  let timer_workers=scheduler.worker_count();
+  if timer_workers>1{waits.enable_sharded_timers(timer_workers);}
   let process=config.process.clone();
   let concurrent=Arc::new(crate::concurrent::Registry::default());
   let waiters=Arc::clone(&concurrent);
