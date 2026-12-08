@@ -404,7 +404,11 @@ impl Parser<'_>{
    if !self.eat(","){break;}
   }
   self.expect("}")?;
-  if fields.is_empty(){return self.fail("struct requires at least one field");}
+  if fields.is_empty(){
+   let unit="__cel_unit".to_owned();
+   fields.push(Parameter{name:unit.clone(),ty:Type{name:"bool".into(),arguments:Vec::new()}});
+   defaults.push((unit,Some(Expr::Boolean(false))));
+  }
   self.struct_defaults.insert(name.clone(),defaults);
   Ok(StructDecl{name,type_params,type_bounds,where_clause,fields,public})
  }
@@ -2584,7 +2588,6 @@ mod tests{
    "struct Point{x:i64,x:u64}",
    "enum Choice{Empty,Empty}",
    "fn main(){p=Point{x:1,x:2};}",
-   "struct Point{}",
    "enum Choice{}",
    
    "enum Choice{Value(i64,bool)}",

@@ -480,9 +480,11 @@ pub fn lower(p: &Program) -> Result<Program> {
             for v in &own_type_bounds {
                 method.type_bounds.push(requirements::substitute_bound(v.as_deref(), &b)?);
             }
+            let own_where = std::mem::take(&mut method.where_clause);
             method.where_clause = i
                 .where_clause
                 .iter()
+                .chain(own_where.iter())
                 .map(|v| {
                     Ok(celc_parser::WherePredicate {
                         ty: substitute(&v.ty, &b)?,

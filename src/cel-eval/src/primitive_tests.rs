@@ -1730,3 +1730,73 @@ async fn main() -> i64 {
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
 }
+
+#[test]
+fn turbofish_generic_calls_and_fn_ref_specialize_explicitly() {
+    let source = r#"
+fn id<T>(x: T) -> T { return x; }
+fn make_none<T>() -> Option<T> { return None; }
+
+fn main() -> i64 {
+    a = id::<i64>(20);
+    f = fn_ref(id::<i64>);
+    b = f(22);
+    none_val = make_none::<i64>();
+    c = case none_val of
+        Some(v) -> v;
+        None -> 0
+    end;
+    return a + b + c;
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn zero_field_structs_work_in_values_and_patterns() {
+    let source = r#"
+struct Marker {}
+fn inspect(m: Marker) -> i64 {
+    return case m of
+        Marker {} -> 42
+    end;
+}
+fn main() -> i64 {
+    m = Marker {};
+    return inspect(m);
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn trait_generic_methods_support_independent_where_clauses() {
+    let source = r#"
+struct Runner { seed: i64 }
+trait Score {
+    fn score(self: Self) -> i64;
+}
+impl Score for i64 {
+    fn score(self: Self) -> i64 { return self; }
+}
+trait Combine {
+    fn combine<U>(self: Self, item: U) -> i64 where U: Score;
+}
+impl Combine for Runner {
+    fn combine<U>(self: Self, item: U) -> i64 where U: Score {
+        return self.seed + Score::score(item);
+    }
+}
+fn main() -> i64 {
+    r = Runner { seed: 10 };
+    return Combine::combine(r, 32);
+}
+"#;
+    let exec = run(source);
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::I64(42)));
+}

@@ -33,15 +33,17 @@ impl Parser<'_> {
             }
             self.eat("fn");
             let method = self.name()?;
-            let (m_type_params, m_type_bounds) = self.generic_params()?;
+            let (mut m_type_params, mut m_type_bounds) = self.generic_params()?;
             let params = self.params()?;
             let output = self.return_type()?;
+            let m_where = self.where_clause(&m_type_params, &mut m_type_bounds)?;
             let previous = self.type_scope.clone();
             self.type_scope.push(("Self".into(), Some(name.clone())));
             self.type_scope
                 .extend(m_type_params.iter().cloned().zip(m_type_bounds.iter().cloned()));
             let previous_where = self.where_scope.clone();
             self.where_scope.extend(where_clause.clone());
+            self.where_scope.extend(m_where.clone());
             let (has_default, body) = if self.eat(";") {
                 (false, vec![])
             } else {
@@ -59,9 +61,9 @@ impl Parser<'_> {
                 has_default,
                 function: Function {
                     name: method,
-                    type_params: m_type_params,
+                    type_params: std::mem::take(&mut m_type_params),
                     type_bounds: m_type_bounds,
-                    where_clause: vec![],
+                    where_clause: m_where,
                     is_async: false,
                     public: true,
                     message_id: None,
@@ -129,7 +131,7 @@ impl Parser<'_> {
             let is_async = self.eat("async");
             self.eat("fn");
             let f = self.function_with_receiver(true, is_async, false, inherent,false)?;
-            if !f.where_clause.is_empty() {
+            if !f.where_clause.is_empty() && f.type_params.is_empty() {
                 return self
                     .fail("impl methods inherit impl where constraints");
             }

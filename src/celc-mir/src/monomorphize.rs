@@ -411,8 +411,15 @@ fn contains_generic_call(body:&[Statement],templates:&HashMap<String,Function>)-
    Expr::Case{scrutinee,arms}=>expr(scrutinee,templates)||
     arms.iter().any(|arm|contains_generic_call(&arm.body,templates)),
    Expr::Call{callee,arguments}=>{
-    matches!(callee.as_ref(),Expr::Variable(name) if templates.contains_key(name)||name=="fn_ref"&&matches!(arguments.first(),Some(Expr::Variable(target))if templates.contains_key(target)))||
-    expr(callee,templates)||arguments.iter().any(|a|expr(a,templates))
+    let is_template_ref = |node: &Expr| match node {
+     Expr::Variable(target) => templates.contains_key(target),
+     Expr::Typed { expression, .. } => matches!(expression.as_ref(), Expr::Variable(target) if templates.contains_key(target)),
+     _ => false,
+    };
+    is_template_ref(callee)
+     || (matches!(callee.as_ref(), Expr::Variable(name) if name == "fn_ref")
+      && arguments.first().is_some_and(is_template_ref))
+     || expr(callee,templates)||arguments.iter().any(|a|expr(a,templates))
    }
    Expr::Binary{left,right,..}=>expr(left,templates)||expr(right,templates),
    Expr::Unary{operand,..}|Expr::Group(operand)=>expr(operand,templates),
@@ -620,7 +627,14 @@ impl State{
      let receiver=self.infer(base,locals)?;
      return self.traits.inherent_return(&receiver,name);
     }}
-    let Expr::Variable(name)=callee.as_ref() else{return None;};
+    let (name, explicit_type_args): (&String, &[Type]) = match callee.as_ref() {
+     Expr::Variable(name) => (name, &[]),
+     Expr::Typed { ty, expression } => match expression.as_ref() {
+      Expr::Variable(name) if self.templates.contains_key(name) => (name, ty.arguments.as_slice()),
+      _ => return None,
+     },
+     _ => return None,
+    };
     if name==list_patterns::MATCH_EQUAL{return Some("bool".into());}
     if name==list_patterns::MATCH_SHAPE{return self.infer(arguments.first()?,locals);}
     if let Some(ty)=self.infer_sequence_pattern(name,arguments,locals){return Some(ty);}
@@ -631,7 +645,32 @@ impl State{
     }
     if name==LINKED_BUILD{return self.infer_list_link(arguments,locals);}
     if name==list_patterns::LINKED_SKIP{return self.infer(arguments.first()?,locals);}
-    if name=="fn_ref"{if let Some(Expr::Variable(target))=arguments.first(){if let Some((params,out))=self.signatures.get(target){if arguments.len()-1<=params.len(){return type_name(&Type{name:"Fn".into(),arguments:params.iter().skip(arguments.len()-1).cloned().chain(std::iter::once(out.clone().unwrap_or_else(||typ(VOID_TYPE)))).collect()}).ok();}}}}
+    if name=="fn_ref"{
+     if let Some(Expr::Variable(target))=arguments.first(){if let Some((params,out))=self.signatures.get(target){if arguments.len()-1<=params.len(){return type_name(&Type{name:"Fn".into(),arguments:params.iter().skip(arguments.len()-1).cloned().chain(std::iter::once(out.clone().unwrap_or_else(||typ(VOID_TYPE)))).collect()}).ok();}}}
+     if let Some(Expr::Typed{ty,expression})=arguments.first(){
+      if let Expr::Variable(target)=expression.as_ref(){
+       if let Some(template)=self.templates.get(target){
+        if ty.arguments.len()==template.type_params.len()&&arguments.len()-1<=template.params.len(){
+         let variables:HashSet<String>=template.type_params.iter().cloned().collect();
+         let mut bindings=HashMap::new();
+         for (param,arg) in template.type_params.iter().zip(&ty.arguments){
+          if let Ok(actual)=type_name(arg){bindings.insert(param.clone(),actual);}
+         }
+         let mut fn_args=Vec::new();
+         for p in template.params.iter().skip(arguments.len()-1){
+          fn_args.push(resolved_hint(&p.ty,&variables,&bindings)?);
+         }
+         let out=match &template.output{
+          Some(t)=>resolved_hint(t,&variables,&bindings)?,
+          None=>VOID_TYPE.into(),
+         };
+         fn_args.push(out);
+         return Some(format!("Fn<{}>",fn_args.join(",")));
+        }
+       }
+      }
+     }
+    }
     if name=="clone"&&arguments.len()==1{return self.infer(&arguments[0],locals);}
     if let Some(payload)=self.shared_payload(name,arguments,locals,None){return Some(match name.as_str(){
      "shared_new"=>format!("Result<Shared<{payload}>,String>"),
@@ -663,6 +702,16 @@ impl State{
      return self.infer(&arguments[0],locals).and_then(|ty|
       concrete(&ty).ok().map(|_|format!("Option<{ty}>"))
      );
+    }
+    if let Some(template)=self.templates.get(name){
+     if !explicit_type_args.is_empty()&&explicit_type_args.len()==template.type_params.len(){
+      let variables:HashSet<String>=template.type_params.iter().cloned().collect();
+      let mut bindings=HashMap::new();
+      for (param,arg) in template.type_params.iter().zip(explicit_type_args){
+       if let Ok(actual)=type_name(arg){bindings.insert(param.clone(),actual);}
+      }
+      return template.output.as_ref().and_then(|out|resolved_hint(out,&variables,&bindings));
+     }
     }
     self.signatures.get(name).and_then(|(_,output)|
      output.as_ref().and_then(|t|type_name(t).ok())
@@ -771,7 +820,7 @@ impl State{
   }
   Some(expected.into())
  }
- fn request(&mut self,name:&str,arguments:&[Expr],
+ fn request_with_args(&mut self,name:&str,explicit_type_args:&[Type],arguments:&[Expr],
   locals:&HashMap<String,String>,expected:Option<&str>)->Result<String>{
   let function=self.templates.get(name).ok_or_else(||
    Error(format!("unknown generic function: {name}"))
@@ -782,6 +831,14 @@ impl State{
   let mut bindings=HashMap::<String,String>::new();
   let variables=function.type_params.iter().cloned()
    .collect::<HashSet<_>>();
+  if !explicit_type_args.is_empty(){
+   if explicit_type_args.len()!=function.type_params.len(){
+    return fail(format!("generic {name} type argument count mismatch"));
+   }
+   for (param,arg) in function.type_params.iter().zip(explicit_type_args){
+    bindings.insert(param.clone(),type_name(arg)?);
+   }
+  }
   // Expected result types, including Option<T> / Result<T,E>, can
   // constrain complete type variables before integer literal inference.
   if let (Some(result),Some(expected))=(&function.output,expected){
@@ -890,12 +947,16 @@ impl State{
   let inputs=template.params.iter().skip(captures.len()).map(|p|scope[&p.name].as_str()).collect::<Vec<_>>();
   Some(format!("Fn<{}>",inputs.into_iter().chain(std::iter::once(output.as_str())).collect::<Vec<_>>().join(",")))
  }
- fn reference(&mut self,name:&str,captures:&[Expr],locals:&HashMap<String,String>,expected:Option<&str>)->Result<Expr>{
+ fn reference(&mut self,name:&str,explicit_type_args:&[Type],captures:&[Expr],locals:&HashMap<String,String>,expected:Option<&str>)->Result<Expr>{
   let f=self.templates[name].clone();
   if captures.len()>f.params.len(){return fail("generic fn_ref has too many captures");}
   let wanted=expected.map(concrete).transpose()?.filter(|t|t.name=="Fn");
   if wanted.as_ref().is_some_and(|t|t.arguments.len()!=f.params.len()-captures.len()+1){return fail("generic fn_ref signature arity mismatch");}
   let variables=f.type_params.iter().cloned().collect::<HashSet<_>>();let mut bindings=HashMap::new();
+  if !explicit_type_args.is_empty(){
+   if explicit_type_args.len()!=f.type_params.len(){return fail(format!("generic {name} type argument count mismatch"));}
+   for(param,arg)in f.type_params.iter().zip(explicit_type_args){bindings.insert(param.clone(),type_name(arg)?);}
+  }
   if let Some(wanted)=&wanted{
    for(formal,actual)in f.params[captures.len()..].iter().map(|p|&p.ty).chain(std::iter::once(f.output.as_ref().unwrap_or(&Type{name:VOID_TYPE.into(),arguments:vec![]}))).zip(&wanted.arguments){bind_formal(formal,&type_name(actual)?,&variables,&mut bindings)?;}
   }
@@ -907,7 +968,7 @@ impl State{
    let mut name=format!("__cel_generic_ref_arg{i}");while scope.contains_key(&name){name.push('_');}scope.insert(name.clone(),ty);args.push(Expr::Variable(name));
   }
   let output=f.output.as_ref().and_then(|t|resolved_hint(t,&variables,&bindings));
-  let generated=self.request(name,&args,&scope,output.as_deref())?;
+  let generated=self.request_with_args(name,explicit_type_args,&args,&scope,output.as_deref())?;
   let params=self.signatures[&generated].0.clone();let mut arguments=vec![Expr::Variable(generated)];
   for(i,e)in captures.iter().enumerate(){arguments.push(self.expr(e,locals,Some(&type_name(&params[i])?))?);}
   Ok(Expr::Call{callee:Box::new(Expr::Variable("fn_ref".into())),arguments})
@@ -1083,11 +1144,23 @@ impl State{
     if matches!(callee.as_ref(),Expr::Variable(n)if n=="fn_ref"){
      if let Some(Expr::Variable(target))=arguments.first(){if self.templates.contains_key(target){
       let inferred=if expected.is_none(){self.lambda_hint(expr,locals,None)}else{None};
-      return self.reference(target,&arguments[1..],locals,expected.or(inferred.as_deref()));
+      return self.reference(target,&[],&arguments[1..],locals,expected.or(inferred.as_deref()));
      }}
+     if let Some(Expr::Typed{ty,expression})=arguments.first(){
+      if let Expr::Variable(target)=expression.as_ref(){
+       if self.templates.contains_key(target){
+        return self.reference(target,&ty.arguments,&arguments[1..],locals,expected);
+       }
+      }
+     }
     }
-    let call_name=match callee.as_ref(){
-     Expr::Variable(name)=>Some(name.as_str()),_=>None
+    let (call_name,explicit_type_args):(Option<&str>,&[Type])=match callee.as_ref(){
+     Expr::Variable(name)=>(Some(name.as_str()),&[]),
+     Expr::Typed{ty,expression}=>match expression.as_ref(){
+      Expr::Variable(name) if self.templates.contains_key(name)=>(Some(name.as_str()),ty.arguments.as_slice()),
+      _ =>(None,&[]),
+     },
+     _ =>(None,&[]),
     };
     let inferred_list=if call_name==Some(LINKED_BUILD)&&expected.is_none(){
      Some(self.infer_list_link(arguments,locals).ok_or_else(||Error(
@@ -1108,6 +1181,14 @@ impl State{
     if let Some(template)=&template{
      let variables=template.type_params.iter().cloned()
       .collect::<HashSet<_>>();
+     if !explicit_type_args.is_empty(){
+      if explicit_type_args.len()!=template.type_params.len(){
+       return fail(format!("generic {} type argument count mismatch",template.name));
+      }
+      for (param,arg) in template.type_params.iter().zip(explicit_type_args){
+       hints.insert(param.clone(),type_name(arg)?);
+      }
+     }
      if let (Some(expected),Some(output))=(expected,&template.output){
       bind_formal(output,expected,&variables,&mut hints)?;
      }
@@ -1197,7 +1278,11 @@ impl State{
     }
     let rewritten_callee=match callee.as_ref(){
      Expr::Variable(name) if template.is_some()=>
-      Expr::Variable(self.request(name,&args,locals,expected)?),
+      Expr::Variable(self.request_with_args(name,explicit_type_args,&args,locals,expected)?),
+     Expr::Typed{expression,..} if template.is_some()=>{
+      let Expr::Variable(name)=expression.as_ref() else{unreachable!()};
+      Expr::Variable(self.request_with_args(name,explicit_type_args,&args,locals,expected)?)
+     }
      other=>self.expr(other,locals,None)?,
     };
     Expr::Call{callee:Box::new(rewritten_callee),arguments:args}

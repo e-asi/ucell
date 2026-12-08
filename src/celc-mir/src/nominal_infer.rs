@@ -127,11 +127,13 @@ impl State{
    return Ok(Some(self.expr(&Expr::Call{callee:Box::new(Expr::Variable(target)),arguments:arguments.clone()},locals,expected)?));
   }}}
   if let Expr::Typed{ty,expression}=e{
+   if self.templates.contains_key(&ty.name){return Ok(None);}
    self.validate_concrete(ty)?;
    if self.actors.contains_key(&ty.name){return Ok(Some(e.clone()));}
    return Ok(Some(self.expr(expression,locals,Some(&type_name(ty)?))?));
   }
   if let Expr::Call{callee,arguments}=e{if let Expr::Typed{ty,expression}=callee.as_ref(){
+   if self.templates.contains_key(&ty.name){return Ok(None);}
    if self.actors.contains_key(&ty.name){let signature=self.actor_signature(callee).ok_or_else(||Error("unknown generic Actor handler".into()))?;
     if arguments.len()!=signature.0.len(){return fail("generic Actor message argument count mismatch");}
     return Ok(Some(Expr::Call{callee:callee.clone(),arguments:arguments.iter().zip(&signature.0).map(|(e,t)|self.expr(e,locals,Some(&type_name(t)?))).collect::<Result<_>>()?}));
