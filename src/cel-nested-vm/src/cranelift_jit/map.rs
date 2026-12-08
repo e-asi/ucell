@@ -71,20 +71,42 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         self.index.len()
     }
 
+    #[inline]
     pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        if self.entries.len() <= 8 {
+            for slot in &self.entries {
+                if let Some((k, v)) = slot {
+                    if Borrow::<Q>::borrow(&*k) == key {
+                        return Some(v);
+                    }
+                }
+            }
+            return None;
+        }
         let &pos = self.index.get(key)?;
         self.entries.get(pos)?.as_ref().map(|(_, v)| v)
     }
 
+    #[inline]
     fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        if self.entries.len() <= 8 {
+            for slot in &mut self.entries {
+                if let Some((k, v)) = slot {
+                    if Borrow::<Q>::borrow(&*k) == key {
+                        return Some(v);
+                    }
+                }
+            }
+            return None;
+        }
         let &pos = self.index.get(key)?;
         self.entries.get_mut(pos)?.as_mut().map(|(_, value)| value)
     }

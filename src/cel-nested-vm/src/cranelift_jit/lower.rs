@@ -1473,14 +1473,13 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
         for op in &block.operations {
             match op {
                 Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => {}
-                Op::Len { .. } | Op::Equal { .. } | Op::Test { .. } => {}
-                Op::Index { dest, index, .. } => {
-                    if tainted.contains(index) || !func.kinds[dest.0].is_copy_value() {
-                        if celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
-                            return false;
-                        }
-                    }
-                }
+                Op::Len { .. }
+                | Op::Capacity { .. }
+                | Op::Equal { .. }
+                | Op::Test { .. }
+                | Op::TextQuery { .. }
+                | Op::MapGet { .. }
+                | Op::Index { .. } => {}
                 Op::Extract { dest, .. } => {
                     if !func.kinds[dest.0].is_copy_value()
                         && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r))
@@ -1536,10 +1535,13 @@ fn find_elided_clones(
     let op_is_readonly_on = |op: &Op, set: &std::collections::HashSet<Reg>| -> bool {
         match op {
             Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => true,
-            Op::Len { .. } | Op::Equal { .. } | Op::Test { .. } => true,
-            Op::Index { dest, index, .. } => {
-                !set.contains(index) && func.kinds[dest.0].is_copy_value()
-            }
+            Op::Len { .. }
+            | Op::Capacity { .. }
+            | Op::Equal { .. }
+            | Op::Test { .. }
+            | Op::TextQuery { .. }
+            | Op::MapGet { .. }
+            | Op::Index { .. } => true,
             Op::Extract { dest, .. } => func.kinds[dest.0].is_copy_value(),
             Op::Call { name, args, .. } => {
                 if let Some(callee) = functions.get(name.as_str()) {
@@ -1557,10 +1559,21 @@ fn find_elided_clones(
     let mut elided = std::collections::HashSet::new();
     for (def_b, block) in func.blocks.iter().enumerate() {
         for op in &block.operations {
-            let Op::Clone { dest, source } = op else { continue; };
-            if func.kinds[source.0].is_copy_value() {
-                continue;
-            }
+            let (dest, source) = match op {
+                Op::Clone { dest, source } if !func.kinds[source.0].is_copy_value() => (dest, source),
+                Op::Index { dest, source, .. }
+                    if matches!(
+                        func.kinds[source.0],
+                        ValueShape::Vector(_)
+                            | ValueShape::Array(_, _)
+                            | ValueShape::Slice(_)
+                            | ValueShape::Map(_)
+                    ) && !func.kinds[dest.0].is_copy_value() =>
+                {
+                    (dest, source)
+                }
+                _ => continue,
+            };
             // 1. Collect all non-copy registers derived from `dest`.
             let mut tainted = std::collections::HashSet::new();
             tainted.insert(*dest);
@@ -4738,12 +4751,14 @@ pub(super) fn compile_function(
                                 view: eph_view.or(sv_view).or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0])))),
                                 guarded: guarded_indices.contains_key(dest),
                                 same_elem_base: None,
+                                elide_clone: elided_clones.contains(dest),
                             }
                         }
                         Op::WithIndex { dest, source, index, .. } => super::ops::IndexRead {
                             view: None,
                             guarded: guarded_indices.contains_key(dest),
                             same_elem_base: loaded_elem.get(&(*source, *index)).copied(),
+                            elide_clone: false,
                         },
                         _ => Default::default(),
                     };

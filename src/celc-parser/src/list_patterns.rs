@@ -1252,9 +1252,68 @@ impl Parser<'_> {
                 }
             }
         }
+        fn map_key_id(expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Atom(s) => Some(format!("a:{s}")),
+                Expr::Integer(n) => Some(format!("i:{n}")),
+                Expr::UnsignedInteger(n) => Some(format!("u:{n}")),
+                Expr::String(s) => Some(format!("s:{s}")),
+                Expr::Char(c) => Some(format!("c:{}", *c as u32)),
+                Expr::Boolean(b) => Some(format!("b:{b}")),
+                _ => None,
+            }
+        }
         let mut selected = Vec::new();
         let mut direct_arms: Vec<DirectArm> = Vec::new();
         let allow_direct = arms.len() >= 2 && arms.len() <= 32;
+        let mut map_prefix: Vec<Statement> = Vec::new();
+        let mut map_cache: HashMap<String, String> = HashMap::new();
+        let mut map_checked_var: Option<String> = None;
+        if allow_direct
+            && arms.iter().any(|a| matches!(a.pattern, CasePattern::Aggregate(ListElement::Map(_))))
+            && arms.iter().all(|a| matches!(
+                a.pattern,
+                CasePattern::Aggregate(ListElement::Map(_)) | CasePattern::Ordinary(Pattern::Wildcard)
+            ))
+            && arms.iter().any(|a| matches!(a.pattern, CasePattern::Ordinary(Pattern::Wildcard)) && a.guard.is_none())
+        {
+            let mut key_counts: HashMap<String, (usize, Expr)> = HashMap::new();
+            let mut key_order: Vec<String> = Vec::new();
+            for arm in &arms {
+                if let CasePattern::Aggregate(ListElement::Map(map)) = &arm.pattern {
+                    for (key, _) in &map.entries {
+                        if let Some(kid) = map_key_id(key) {
+                            let entry = key_counts.entry(kid.clone()).or_insert_with(|| {
+                                key_order.push(kid.clone());
+                                (0, key.clone())
+                            });
+                            entry.0 += 1;
+                        }
+                    }
+                }
+            }
+            let hoisted: Vec<(String, Expr)> = key_order
+                .into_iter()
+                .filter_map(|kid| {
+                    let (count, expr) = key_counts.remove(&kid)?;
+                    (count >= 2).then_some((kid, expr))
+                })
+                .take(8)
+                .collect();
+            if !hoisted.is_empty() {
+                let checked = format!("{PREFIX}_{id}_map_checked");
+                map_prefix.push(binding(
+                    checked.clone(),
+                    call(MATCH_SHAPE, vec![Expr::Variable(original.clone()), Expr::String("Map".into())]),
+                ));
+                for (kidx, (kid, key_expr)) in hoisted.into_iter().enumerate() {
+                    let kvar = format!("{PREFIX}_{id}_map_k{kidx}");
+                    map_prefix.push(binding(kvar.clone(), map_value(&key_expr, &checked)));
+                    map_cache.insert(kid, kvar);
+                }
+                map_checked_var = Some(checked);
+            }
+        }
         let mut exhaustive = false;
         let mut binary_coverage = BinaryCoverage::default();
         let mut distinct = HashSet::new();
@@ -1288,11 +1347,77 @@ impl Parser<'_> {
                         }
                         exhaustive = binary_coverage.complete();
                     }
-                    let subject = value.probe(Expr::Variable(original.clone()));
-                    let test = test_element(value, subject.clone()).expect("aggregate test");
-                    let cond = with_repeated(test, repeated, |capture| capture.element(value, subject.clone()));
-                    captures.element(value, subject);
-                    cond
+                    if let (ListElement::Map(map), Some(checked_map)) = (value, map_checked_var.as_deref()) {
+                        let mut sizes = PatternSizes::collect("test", |visit| value.visit_names(visit));
+                        let mut test = Expr::Boolean(true);
+                        for (eidx, (key, pat)) in map.entries.iter().enumerate() {
+                            let opt_expr = map_key_id(key)
+                                .and_then(|kid| map_cache.get(&kid))
+                                .map(|v| call("clone", vec![Expr::Variable(v.clone())]))
+                                .unwrap_or_else(|| map_value(key, checked_map));
+                            let payload = format!("{PREFIX}_{}_map_value_{eidx}", map.id);
+                            let entry_test = if let Some(inner) = test_member(pat, Expr::Variable(payload.clone()), &mut sizes) {
+                                Expr::Case {
+                                    scrutinee: Box::new(opt_expr),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant { name: "Some".into(), binding: Some(payload) },
+                                            body: vec![Statement::Expr(inner)],
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant { name: "None".into(), binding: None },
+                                            body: vec![Statement::Expr(Expr::Boolean(false))],
+                                        },
+                                    ],
+                                }
+                            } else if map_key_id(key).and_then(|kid| map_cache.get(&kid)).is_some() {
+                                Expr::Case {
+                                    scrutinee: Box::new(opt_expr),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant { name: "Some".into(), binding: Some("_".into()) },
+                                            body: vec![Statement::Expr(Expr::Boolean(true))],
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant { name: "None".into(), binding: None },
+                                            body: vec![Statement::Expr(Expr::Boolean(false))],
+                                        },
+                                    ],
+                                }
+                            } else {
+                                call("map_has", vec![Expr::Variable(checked_map.to_owned()), key.clone()])
+                            };
+                            test = if test == Expr::Boolean(true) { entry_test } else { binary("&&", test, entry_test) };
+                        }
+                        let test = sizes.predicate(test);
+                        let cond = with_repeated(test, repeated, |cap| {
+                            for (key, pat) in &map.entries {
+                                if cap.repeated.is_some() || pat.binds() {
+                                    let opt_expr = map_key_id(key)
+                                        .and_then(|kid| map_cache.get(&kid))
+                                        .map(|v| call("clone", vec![Expr::Variable(v.clone())]))
+                                        .unwrap_or_else(|| map_value(key, checked_map));
+                                    cap.member(pat, call(MATCH_UNWRAP, vec![opt_expr]));
+                                }
+                            }
+                        });
+                        for (key, pat) in &map.entries {
+                            if pat.binds() {
+                                let opt_expr = map_key_id(key)
+                                    .and_then(|kid| map_cache.get(&kid))
+                                    .map(|v| call("clone", vec![Expr::Variable(v.clone())]))
+                                    .unwrap_or_else(|| map_value(key, checked_map));
+                                captures.member(pat, call(MATCH_UNWRAP, vec![opt_expr]));
+                            }
+                        }
+                        cond
+                    } else {
+                        let subject = value.probe(Expr::Variable(original.clone()));
+                        let test = test_element(value, subject.clone()).expect("aggregate test");
+                        let cond = with_repeated(test, repeated, |capture| capture.element(value, subject.clone()));
+                        captures.element(value, subject);
+                        cond
+                    }
                 }
                 _ => return self.fail("case requires patterns of the same subject type or a wildcard"),
             };
@@ -1356,7 +1481,9 @@ impl Parser<'_> {
                 tail_body = vec![Statement::Expr(expr)];
             }
             if let Some(Statement::Expr(root_expr)) = tail_body.pop() {
-                return Ok(scoped(vec![body.remove(0)], root_expr));
+                let mut prefix_stmts = vec![body.remove(0)];
+                prefix_stmts.extend(map_prefix);
+                return Ok(scoped(prefix_stmts, root_expr));
             }
         }
         Ok(scoped(body, Expr::Case { scrutinee: Box::new(choice), arms: selected }))
@@ -1426,6 +1553,11 @@ impl Parser<'_> {
                 if i < used.len() && !used[i] { used[i] = true; true } else { false }
             }))
         };
+        let bucket_len_dispatch = !unique_len_dispatch
+            && exhaustive
+            && cutoff <= 4
+            && arms.len() <= 16
+            && arms.iter().all(|a| a.pattern.repeated().is_empty());
         if unique_len_dispatch {
             let mut arm_bodies: Vec<Option<Vec<Statement>>> = arms.into_iter().map(|CaseArm { pattern, body, .. }| {
                 let mut bindings = Vec::new();
@@ -1444,6 +1576,72 @@ impl Parser<'_> {
                     body: arm_bodies[idx].take().unwrap(),
                 }
             }).collect();
+            let len_scrutinee = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)]);
+            body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(len_scrutinee), arms: direct_arms }));
+        } else if bucket_len_dispatch {
+            let mut direct_arms = Vec::with_capacity(cutoff + 1);
+            for length in 0..=cutoff {
+                let mut bucket: Vec<&CaseArm> = Vec::new();
+                for arm in &arms {
+                    let matches_len = match &arm.pattern {
+                        CasePattern::List(list) => list.matches_length(length),
+                        CasePattern::Ordinary(Pattern::Wildcard) => true,
+                        _ => false,
+                    };
+                    if !matches_len { continue; }
+                    bucket.push(arm);
+                    let unconditional = arm.guard.is_none()
+                        && match &arm.pattern {
+                            CasePattern::List(list) => !list.constrained(),
+                            CasePattern::Ordinary(Pattern::Wildcard) => true,
+                            _ => false,
+                        };
+                    if unconditional { break; }
+                }
+                let build_arm_body = |arm: &CaseArm| -> Vec<Statement> {
+                    let mut stmts = Vec::new();
+                    if let CasePattern::List(list) = &arm.pattern {
+                        let mut capture = Capture::bindings();
+                        capture.list(list, &scanned);
+                        stmts = capture.body;
+                    }
+                    stmts.extend(arm.body.iter().cloned());
+                    stmts
+                };
+                let last = bucket.pop().expect("exhaustive bucket has unconditional tail");
+                let mut tail_body = build_arm_body(last);
+                for arm in bucket.into_iter().rev() {
+                    let mut elem_cond = Expr::Boolean(true);
+                    let mut cap_body = Vec::new();
+                    if let CasePattern::List(list) = &arm.pattern {
+                        let mut sizes = PatternSizes::collect("test", |visit| list.visit_names(visit));
+                        for (pos, el) in list.heads.iter().enumerate() {
+                            if let Some(t) = test_member(el, call(SEQUENCE_ITEM, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(pos as u64)]), &mut sizes) {
+                                elem_cond = if elem_cond == Expr::Boolean(true) { t } else { binary("&&", elem_cond, t) };
+                            }
+                        }
+                        elem_cond = sizes.predicate(elem_cond);
+                        let mut capture = Capture::bindings();
+                        capture.list(list, &scanned);
+                        cap_body = capture.body;
+                    }
+                    let cond = with_guard(elem_cond, arm.guard.as_ref(), || cap_body.clone());
+                    let mut then_body = cap_body;
+                    then_body.extend(arm.body.iter().cloned());
+                    let expr = Expr::Case {
+                        scrutinee: Box::new(cond),
+                        arms: vec![
+                            MatchArm { pattern: Pattern::Bool(true), body: then_body },
+                            MatchArm { pattern: Pattern::Bool(false), body: tail_body },
+                        ],
+                    };
+                    tail_body = vec![Statement::Expr(expr)];
+                }
+                direct_arms.push(MatchArm {
+                    pattern: if length == cutoff { Pattern::Wildcard } else { Pattern::UnsignedInteger(length as u64) },
+                    body: tail_body,
+                });
+            }
             let len_scrutinee = call(SEQUENCE_LEN, vec![Expr::Variable(scanned.clone()), Expr::UnsignedInteger(cutoff as u64)]);
             body.push(Statement::Expr(Expr::Case { scrutinee: Box::new(len_scrutinee), arms: direct_arms }));
         } else {
@@ -1803,10 +2001,16 @@ impl<'a> Capture<'a> {
                 }
             }
             ListElement::Map(map) => {
-                let name = format!("{PREFIX}_{}_{phase}_map", map.id);
-                self.body.push(binding(name.clone(), subject));
-                for (key, pattern) in &map.entries {
-                    self.member(pattern, call(MATCH_UNWRAP, vec![map_value(key, &name)]));
+                let any_needed = self.repeated.is_some()
+                    || map.entries.iter().any(|(_, pattern)| pattern.binds());
+                if any_needed {
+                    let name = format!("{PREFIX}_{}_{phase}_map", map.id);
+                    self.body.push(binding(name.clone(), subject));
+                    for (key, pattern) in &map.entries {
+                        if self.repeated.is_some() || pattern.binds() {
+                            self.member(pattern, call(MATCH_UNWRAP, vec![map_value(key, &name)]));
+                        }
+                    }
                 }
             }
             ListElement::Variant(variant) => {

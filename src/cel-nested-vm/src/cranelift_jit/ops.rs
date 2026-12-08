@@ -244,6 +244,7 @@ pub(super) struct IndexRead {
     pub view: Option<(ClifVal, ClifVal)>,
     pub guarded: bool,
     pub same_elem_base: Option<Reg>,
+    pub elide_clone: bool,
 }
 
 /// Lower a non-Call, non-Phi MIR operation, writing its defined register(s) into `regs`.
@@ -1053,7 +1054,7 @@ fn lower_single_op(
                     let word = load_slot(builder, ctx_ptr, OFF_VEC_TMP, slot as i32 * 8);
                     entry.push(unpack_slot_from_i64(builder, word, ty));
                 }
-                if needs_deep_clone(value) {
+                if !index_read.elide_clone && needs_deep_clone(value) {
                     let cloned = lower_clone_value(builder, value, &entry[1..], ctx_ptr, fault_block, helpers, clone_shapes)?;
                     entry.truncate(1);
                     entry.extend(cloned);
@@ -1093,7 +1094,7 @@ fn lower_single_op(
                         let raw = builder.ins().load(types::I64, MemFlags::trusted(), address, 8 * i as i32);
                         out.push(unpack_slot_from_i64(builder, raw, ty));
                     }
-                    if needs_deep_clone(elem) {
+                    if !index_read.elide_clone && needs_deep_clone(elem) {
                         let cloned = lower_clone_value(
                             builder,
                             elem,

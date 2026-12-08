@@ -189,11 +189,20 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
    let target=self.ty(ty)?;
    if let Expr::Call{callee,arguments}=expression.as_ref(){
     if matches!(callee.as_ref(),Expr::Variable(name) if name==list_patterns::MATCH_EQUAL){
+     let lowered_args:Vec<Expr>=arguments.iter().map(|arg|self.expr(arg)).collect::<Result<_>>()?;
+     if target.arguments.is_empty() && lowered_args.len()==2 {
+      if matches!(target.name.as_str(),"i8"|"i16"|"i32"|"i64"|"i128"|"u8"|"u16"|"u32"|"u64"|"u128"|"bool"|"char"|"atom"){
+       return Ok(Expr::Binary{operator:"==".into(),left:Box::new(lowered_args[0].clone()),right:Box::new(lowered_args[1].clone())});
+      }
+      if target.name=="String"{
+       return Ok(Expr::Call{callee:Box::new(Expr::Variable("str_eq".into())),arguments:lowered_args});
+      }
+     }
      let name=format!("__cel_heap_match_{}",instance_name(&target)?);
      if self.comparisons.insert(name.clone(),target.clone()).is_some_and(|old|old!=target){
       return fail("pattern comparison type identity collision");
      }
-     return Ok(Expr::Call{callee:Box::new(Expr::Variable(name)),arguments:arguments.iter().map(|arg|self.expr(arg)).collect::<Result<_>>()?});
+     return Ok(Expr::Call{callee:Box::new(Expr::Variable(name)),arguments:lowered_args});
     }
    }
    return self.expr(&rename_owner(expression,&ty.name,&target.name));
