@@ -2275,6 +2275,32 @@ fn encode_sequence(ctx: &mut JitContext, elem: &ValueShape, elements: &[Value]) 
             let Value::Bool(v) = item else { return None };
             data.push(u64::from(*v));
         },
+        ValueShape::Char => for item in elements {
+            let Value::Char(v) = item else { return None };
+            data.push(u64::from(*v as u32));
+        },
+        ValueShape::Float(FloatKind::F64) => for item in elements {
+            let Value::Float(FloatValue::F64(bits)) = item else { return None };
+            data.push(*bits);
+        },
+        ValueShape::Float(FloatKind::F32) => for item in elements {
+            let Value::Float(FloatValue::F32(bits)) = item else { return None };
+            data.push(u64::from(*bits));
+        },
+        ValueShape::Atom => for item in elements {
+            let Value::Atom(atom) = item else { return None };
+            data.push(atom.raw());
+        },
+        ValueShape::Narrow(kind) if kind.signed() => for item in elements {
+            let Value::I64(v) = item else { return None };
+            if !kind.contains(i128::from(*v)) { return None; }
+            data.push(*v as u64);
+        },
+        ValueShape::Narrow(kind) => for item in elements {
+            let Value::U64(v) = item else { return None };
+            if !kind.contains(i128::from(*v)) { return None; }
+            data.push(*v);
+        },
         _ => for item in elements { encode_entry_value(ctx, elem, item, &mut data)?; },
     }
     Some((width, data))
@@ -2548,6 +2574,24 @@ fn decode_entry_value(
                 ValueShape::U64 => words.iter().copied().map(Value::U64).collect(),
                 ValueShape::I64 => words.iter().map(|&n| Value::I64(n as i64)).collect(),
                 ValueShape::Bool => words.iter().map(|&n| Value::Bool(n != 0)).collect(),
+                ValueShape::Float(FloatKind::F64) => words.iter().map(|&n| Value::Float(FloatValue::F64(n))).collect(),
+                ValueShape::Float(FloatKind::F32) => words.iter().map(|&n| Value::Float(FloatValue::F32(n as u32))).collect(),
+                ValueShape::Char => {
+                    let mut result = Vec::with_capacity(vlen);
+                    for &n in words {
+                        result.push(Value::Char(char::from_u32(u32::try_from(n).ok()?)?));
+                    }
+                    result
+                }
+                ValueShape::Atom => {
+                    let mut result = Vec::with_capacity(vlen);
+                    for &n in words {
+                        result.push(Value::Atom(lookup_atom(n)?));
+                    }
+                    result
+                }
+                ValueShape::Narrow(kind) if kind.signed() => words.iter().map(|&n| Value::I64(n as i64)).collect(),
+                ValueShape::Narrow(_) => words.iter().copied().map(Value::U64).collect(),
                 _ => {
                     let mut result = Vec::with_capacity(vlen);
                     for child in words.chunks_exact(v.elem_slots) {
