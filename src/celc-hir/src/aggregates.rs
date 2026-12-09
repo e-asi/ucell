@@ -173,7 +173,7 @@ impl AggregateTypes{
  )->Result<TypeInfo,Diagnostic>{
   let scalar=|size,align,copy|Ok(TypeInfo{layout:InlineLayout{size,align,depth:0},copy});
   match (ty.name.as_str(),ty.arguments.as_slice()){
-   ("i64"|"u64"|"f64",[])=>scalar(8,8,true),("f32",[])=>scalar(4,4,true),("bool",[])=>scalar(1,1,true),
+   ("i64"|"u64"|"f64"|"atom",[])=>scalar(8,8,true),("f32",[])=>scalar(4,4,true),("bool",[])=>scalar(1,1,true),
    ("i128"|"u128",[])=>scalar(16,8,true),("char",[])=>scalar(4,4,true),
    (name,[]) if NarrowInt::from_name(name).is_some()=>{
     let bytes=(NarrowInt::from_name(name).unwrap().bits()/8) as usize;scalar(bytes,bytes,true)
@@ -182,7 +182,7 @@ impl AggregateTypes{
     let elements=args.iter().map(|element|self.layout_type(element,invalid,visiting,cache)).collect::<Result<Vec<_>,_>>()?;
     Ok(TypeInfo{layout:tuple_layout(elements.iter().map(|element|element.layout))?,copy:elements.iter().all(|element|element.copy)})
    },
-   ("String"|"string"|"Text"|"Binary"|"atom",[])=>scalar(8,8,false),
+   ("String"|"string"|"Text"|"Binary",[])=>scalar(8,8,false),
    ("Owned",[_])=>scalar(8,8,false),
    ("Map",[key,value])=>{
     if !map_key(key){return Err(err("MapKeyType","Map keys must be i64, u64, bool, atom or String"));}
@@ -249,7 +249,7 @@ impl AggregateTypes{
   fn inner(types:&AggregateTypes,ty:&Type,depth:usize)->Option<InlineLayout>{
    if depth>value_limits::max_type_depth().unwrap_or(value_limits::DEFAULT_MAX_TYPE_DEPTH){return None;}
    match (ty.name.as_str(),ty.arguments.as_slice()){
-    ("i64"|"u64"|"f64",[])=>Some(InlineLayout{size:8,align:8,depth:0}),
+    ("i64"|"u64"|"f64"|"atom",[])=>Some(InlineLayout{size:8,align:8,depth:0}),
     ("f32"|"char",[])=>Some(InlineLayout{size:4,align:4,depth:0}),
     ("i128"|"u128",[])=>Some(InlineLayout{size:16,align:8,depth:0}),
     (name,[]) if NarrowInt::from_name(name).is_some()=>{

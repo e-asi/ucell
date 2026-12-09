@@ -311,6 +311,125 @@ impl Session {
     }
     pub fn modules(&self) -> Vec<&str> { self.modules.as_ref().map_or_else(Vec::new, |modules| modules.modules()) }
     pub fn module_imports(&self) -> &[String] { self.modules.as_ref().map_or(&[], |modules| modules.imports()) }
+    pub fn completion_candidates(&self, token: &str) -> Vec<String> {
+        let mut results: BTreeSet<String> = BTreeSet::new();
+        // Legacy :command completions
+        if let Some(cmd_prefix) = token.strip_prefix(':') {
+            const LEGACY_CMDS: &[&str] = &[
+                "abort", "begin", "bindings", "definitions", "drop ", "end", "eval ",
+                "exports ", "help", "load ", "modules", "purge ", "quit", "reload", "reset",
+            ];
+            for cmd in LEGACY_CMDS {
+                if cmd.starts_with(cmd_prefix) {
+                    results.insert(format!(":{cmd}"));
+                }
+            }
+            return results.into_iter().collect();
+        }
+        // Qualified module:func, module::func, or module.func completions
+        let split_qual = if let Some((m, f)) = token.rsplit_once("::") {
+            Some((m, "::", f))
+        } else if let Some((m, f)) = token.rsplit_once(':') {
+            Some((m, ":", f))
+        } else if let Some((m, f)) = token.rsplit_once('.') {
+            Some((m, ".", f))
+        } else {
+            None
+        };
+        if let Some((mod_part, sep, fn_prefix)) = split_qual {
+            if !mod_part.is_empty() {
+                // If user typed `std.` or `std.ma`, also suggest `std.<module>` names
+                if sep == "." && mod_part == "std" {
+                    for std_mod in celc_project::standard_module_names() {
+                        if let Some(rest) = std_mod.strip_prefix("std.") {
+                            if rest.starts_with(fn_prefix) {
+                                results.insert((*std_mod).to_owned());
+                            }
+                        }
+                    }
+                    for loaded in self.modules() {
+                        if let Some(rest) = loaded.strip_prefix("std.") {
+                            if rest.starts_with(fn_prefix) {
+                                results.insert(loaded.to_owned());
+                            }
+                        }
+                    }
+                }
+                let lookup_mod = mod_part.replace("::", ".");
+                if let Some(snapshot) = &self.modules {
+                    for func in snapshot.exported_functions(&lookup_mod) {
+                        if func.starts_with(fn_prefix) {
+                            results.insert(format!("{mod_part}{sep}{func}"));
+                        }
+                    }
+                }
+                for func in celc_project::standard_module_exports(&lookup_mod) {
+                    if func.starts_with(fn_prefix) {
+                        results.insert(format!("{mod_part}{sep}{func}"));
+                    }
+                }
+                // Built-in namespace helpers (vec:, map:, str:, binary:)
+                let builtin_ns: &[&str] = match lookup_mod.as_str() {
+                    "vec" => &["new", "push", "pop", "get", "set", "len", "clear", "slice", "clone"],
+                    "map" => &["new", "put", "get", "remove", "contains", "keys", "values", "len", "clear"],
+                    "str" => &["len", "concat", "slice", "contains", "starts_with", "ends_with", "trim", "split", "clone"],
+                    _ => &[],
+                };
+                for func in builtin_ns {
+                    if func.starts_with(fn_prefix) {
+                        results.insert(format!("{mod_part}{sep}{func}"));
+                    }
+                }
+                return results.into_iter().collect();
+            }
+        }
+        // Top-level identifier completions: shell commands, bindings, definitions, modules, builtins
+        const SHELL_CMDS: &[&str] = &[
+            "apply(", "bindings()", "definitions()", "drop(", "eval(", "help()",
+            "load(", "modules()", "node()", "nodes()", "quit()", "reload()", "reset()",
+            "setcookie(", "vec_new()", "vec_push(", "map_new()", "len(", "clone(",
+            "println(", "print(",
+        ];
+        for cmd in SHELL_CMDS {
+            if cmd.starts_with(token) {
+                results.insert((*cmd).to_owned());
+            }
+        }
+        for (name, _) in self.bindings() {
+            if name.starts_with(token) {
+                results.insert(name.to_owned());
+            }
+        }
+        for def in self.definitions() {
+            let name = def
+                .strip_prefix("fn ")
+                .or_else(|| def.strip_prefix("struct "))
+                .or_else(|| def.strip_prefix("enum "))
+                .or_else(|| def.strip_prefix("actor "))
+                .or_else(|| def.strip_prefix("type "))
+                .or_else(|| def.strip_prefix("trait "))
+                .unwrap_or(def);
+            if name.starts_with(token) {
+                results.insert(name.to_owned());
+            }
+        }
+        for m in self.modules() {
+            if m.starts_with(token) {
+                results.insert(m.to_owned());
+            }
+        }
+        for m in celc_project::standard_module_names() {
+            if m.starts_with(token) {
+                results.insert((*m).to_owned());
+            }
+        }
+        for ns in ["vec", "map", "str"] {
+            if ns.starts_with(token) {
+                results.insert(ns.to_owned());
+            }
+        }
+        results.into_iter().collect()
+    }
     /// Source-facing type names for reports. Stored types keep their canonical
     /// nominal identity and are never rewritten from this display projection.
     pub fn display_shape(&self, shape: &ValueShape) -> ValueShape {
@@ -976,11 +1095,247 @@ fn is_term_expr(expr: &Expr, shapes: &BTreeMap<String, ValueShape>) -> bool {
     }
 }
 
-fn encode_term_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExprKind {
+    I64,
+    U64,
+    Wide,
+    Float,
+    Bool,
+    String,
+    Atom,
+    Char,
+    Binary,
+    Tuple,
+    Array,
+    Map,
+    Term,
+    Other(String),
+}
+
+fn shape_to_expr_kind(shape: &ValueShape) -> Option<ExprKind> {
+    if crate::code_server::term::is_term_shape(shape) {
+        return Some(ExprKind::Term);
+    }
+    Some(match shape {
+        ValueShape::I64 => ExprKind::I64,
+        ValueShape::U64 => ExprKind::U64,
+        ValueShape::Wide(_) => ExprKind::Wide,
+        ValueShape::Float(_) => ExprKind::Float,
+        ValueShape::Bool => ExprKind::Bool,
+        ValueShape::Text | ValueShape::HeapText => ExprKind::String,
+        ValueShape::Atom => ExprKind::Atom,
+        ValueShape::Char => ExprKind::Char,
+        ValueShape::Binary => ExprKind::Binary,
+        ValueShape::Struct { name, .. } => {
+            if shape.is_tuple() {
+                ExprKind::Tuple
+            } else {
+                ExprKind::Other(name.clone())
+            }
+        }
+        ValueShape::Array(..) | ValueShape::Vector(_) | ValueShape::Slice(_) => ExprKind::Array,
+        ValueShape::Map(_) => ExprKind::Map,
+        _ => return None,
+    })
+}
+
+fn infer_expr_kind(expr: &Expr, shapes: &BTreeMap<String, ValueShape>) -> Option<ExprKind> {
+    if is_term_expr(expr, shapes) {
+        return Some(ExprKind::Term);
+    }
+    match expr {
+        Expr::Integer(_) => Some(ExprKind::I64),
+        Expr::UnsignedInteger(_) => Some(ExprKind::U64),
+        Expr::WideInteger(_) => Some(ExprKind::Wide),
+        Expr::Float(_) => Some(ExprKind::Float),
+        Expr::Boolean(_) => Some(ExprKind::Bool),
+        Expr::String(_) => Some(ExprKind::String),
+        Expr::Atom(_) => Some(ExprKind::Atom),
+        Expr::Char(_) => Some(ExprKind::Char),
+        Expr::BinaryLiteral(_) => Some(ExprKind::Binary),
+        Expr::Group(inner) => infer_expr_kind(inner, shapes),
+        Expr::Unary { operator, operand } if operator == "-" || operator == "+" => {
+            infer_expr_kind(operand, shapes)
+        }
+        Expr::Unary { operator, .. } if operator == "not" || operator == "!" => Some(ExprKind::Bool),
+        Expr::Record { name, .. } => {
+            if name == celc_parser::TUPLE_TYPE {
+                Some(ExprKind::Tuple)
+            } else {
+                Some(ExprKind::Other(name.clone()))
+            }
+        }
+        Expr::Array(_) => Some(ExprKind::Array),
+        Expr::MapLiteral(_) => Some(ExprKind::Map),
+        Expr::Variable(name) => shapes.get(name).and_then(shape_to_expr_kind),
+        _ => None,
+    }
+}
+
+fn is_heterogeneous<'a>(
+    exprs: impl Iterator<Item = &'a Expr>,
+    shapes: &BTreeMap<String, ValueShape>,
+) -> bool {
+    let mut first: Option<ExprKind> = None;
+    for expr in exprs {
+        if let Some(kind) = infer_expr_kind(expr, shapes) {
+            match &first {
+                None => first = Some(kind),
+                Some(prev) if *prev != kind => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn unwrap_ok_term(call: Expr, seq: &mut usize) -> Expr {
+    let ok_var = format!("__cel_shell_term_ok_{}", *seq);
+    *seq += 1;
+    Expr::Case {
+        scrutinee: Box::new(call),
+        arms: vec![
+            celc_parser::MatchArm {
+                pattern: celc_parser::Pattern::Variant {
+                    name: "Ok".into(),
+                    binding: Some(ok_var.clone()),
+                },
+                body: vec![Statement::Expr(Expr::Variable(ok_var))],
+            },
+            celc_parser::MatchArm {
+                pattern: celc_parser::Pattern::Wildcard,
+                body: vec![Statement::Expr(Expr::Call {
+                    callee: Box::new(Expr::Field {
+                        base: Box::new(Expr::Variable("std_term".into())),
+                        name: "nil".into(),
+                    }),
+                    arguments: Vec::new(),
+                })],
+            },
+        ],
+    }
+}
+
+fn build_term_seq(
+    empty_fn: &str,
+    push_fn: &str,
+    items: Vec<Expr>,
+    shapes: &BTreeMap<String, ValueShape>,
+    seq: &mut usize,
+) -> Expr {
+    let mut acc = Expr::Call {
+        callee: Box::new(Expr::Field {
+            base: Box::new(Expr::Variable("std_term".into())),
+            name: empty_fn.into(),
+        }),
+        arguments: Vec::new(),
+    };
+    if items.is_empty() {
+        return acc;
+    }
+    let mut body = Vec::with_capacity(items.len() + 2);
+    let mut cur = format!("__cel_shell_term_acc_{}", *seq);
+    *seq += 1;
+    body.push(Statement::Let {
+        name: cur.clone(),
+        ty: None,
+        value: acc,
+    });
+    for item in items {
+        let encoded = encode_term_arg(item, shapes, seq);
+        let next = format!("__cel_shell_term_acc_{}", *seq);
+        *seq += 1;
+        let pushed = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(Expr::Variable("std_term".into())),
+                name: push_fn.into(),
+            }),
+            arguments: vec![Expr::Variable(cur), encoded],
+        };
+        body.push(Statement::Let {
+            name: next.clone(),
+            ty: None,
+            value: unwrap_ok_term(pushed, seq),
+        });
+        cur = next;
+    }
+    body.push(Statement::Expr(Expr::Variable(cur)));
+    acc = Expr::Case {
+        scrutinee: Box::new(Expr::Boolean(true)),
+        arms: vec![celc_parser::MatchArm {
+            pattern: celc_parser::Pattern::Wildcard,
+            body,
+        }],
+    };
+    acc
+}
+
+fn build_term_map(
+    entries: Vec<(Expr, Expr)>,
+    shapes: &BTreeMap<String, ValueShape>,
+    seq: &mut usize,
+) -> Expr {
+    let empty = Expr::Call {
+        callee: Box::new(Expr::Field {
+            base: Box::new(Expr::Variable("std_term".into())),
+            name: "empty_map".into(),
+        }),
+        arguments: Vec::new(),
+    };
+    if entries.is_empty() {
+        return empty;
+    }
+    let mut body = Vec::with_capacity(entries.len() + 2);
+    let mut cur = format!("__cel_shell_term_map_{}", *seq);
+    *seq += 1;
+    body.push(Statement::Let {
+        name: cur.clone(),
+        ty: None,
+        value: empty,
+    });
+    for (k, v) in entries {
+        let encoded = encode_term_arg(v, shapes, seq);
+        let next = format!("__cel_shell_term_map_{}", *seq);
+        *seq += 1;
+        let put = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(Expr::Variable("std_term".into())),
+                name: "put".into(),
+            }),
+            arguments: vec![Expr::Variable(cur), k, encoded],
+        };
+        body.push(Statement::Let {
+            name: next.clone(),
+            ty: None,
+            value: unwrap_ok_term(put, seq),
+        });
+        cur = next;
+    }
+    body.push(Statement::Expr(Expr::Variable(cur)));
+    Expr::Case {
+        scrutinee: Box::new(Expr::Boolean(true)),
+        arms: vec![celc_parser::MatchArm {
+            pattern: celc_parser::Pattern::Wildcard,
+            body,
+        }],
+    }
+}
+
+fn encode_term_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>, seq: &mut usize) -> Expr {
     if is_term_expr(&arg, shapes) {
         return arg;
     }
     match arg {
+        Expr::Group(inner) => encode_term_arg(*inner, shapes, seq),
+        Expr::Unary { operator, operand } if operator == "-" || operator == "+" => {
+            let ctor = match operand.as_ref() {
+                Expr::Float(_) => "float",
+                Expr::WideInteger(_) => "i128",
+                _ => "int",
+            };
+            term_wrap(ctor, Expr::Unary { operator, operand })
+        }
         Expr::Integer(_) => term_wrap("int", arg),
         Expr::UnsignedInteger(_) => term_wrap("uint", arg),
         Expr::WideInteger(_) => term_wrap("i128", arg),
@@ -990,6 +1345,18 @@ fn encode_term_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
         Expr::Atom(_) => term_wrap("atom", arg),
         Expr::Char(_) => term_wrap("char", arg),
         Expr::BinaryLiteral(_) => term_wrap("bin", arg),
+        Expr::Record { name, fields } if name == celc_parser::TUPLE_TYPE => {
+            let items = fields.into_iter().map(|(_, v)| v).collect();
+            build_term_seq("empty_tuple", "tuple_push", items, shapes, seq)
+        }
+        Expr::Array(items) => build_term_seq("empty_list", "push", items, shapes, seq),
+        Expr::MapLiteral(entries)
+            if entries
+                .iter()
+                .all(|(k, _)| matches!(infer_expr_kind(k, shapes), Some(ExprKind::Atom))) =>
+        {
+            build_term_map(entries, shapes, seq)
+        }
         Expr::Variable(ref name) => match shapes.get(name) {
             Some(ValueShape::HeapText | ValueShape::Text) => term_wrap("str", clone_if_var(arg)),
             Some(ValueShape::U64) => term_wrap("uint", arg),
@@ -1002,6 +1369,39 @@ fn encode_term_arg(arg: Expr, shapes: &BTreeMap<String, ValueShape>) -> Expr {
             _ => term_wrap("int", arg),
         },
         other => term_wrap("int", other),
+    }
+}
+
+fn build_vec_term_expr(
+    items: Vec<Expr>,
+    shapes: &BTreeMap<String, ValueShape>,
+    seq: &mut usize,
+) -> Expr {
+    let tmp = format!("__cel_shell_het_vec_{}", *seq);
+    *seq += 1;
+    let mut body = Vec::with_capacity(items.len() + 2);
+    body.push(Statement::Let {
+        name: tmp.clone(),
+        ty: Some(vec_term_type()),
+        value: Expr::Call {
+            callee: Box::new(Expr::Variable("vec_new".into())),
+            arguments: Vec::new(),
+        },
+    });
+    for item in items {
+        let encoded = encode_term_arg(item, shapes, seq);
+        body.push(Statement::Expr(Expr::Call {
+            callee: Box::new(Expr::Variable("vec_push".into())),
+            arguments: vec![Expr::Variable(tmp.clone()), encoded],
+        }));
+    }
+    body.push(Statement::Expr(Expr::Variable(tmp)));
+    Expr::Case {
+        scrutinee: Box::new(Expr::Boolean(true)),
+        arms: vec![celc_parser::MatchArm {
+            pattern: celc_parser::Pattern::Wildcard,
+            body,
+        }],
     }
 }
 
@@ -1024,7 +1424,7 @@ fn build_apply_expr(
         },
     });
     for arg in args {
-        let encoded = encode_term_arg(arg, shapes);
+        let encoded = encode_term_arg(arg, shapes, seq);
         body.push(Statement::Expr(Expr::Call {
             callee: Box::new(Expr::Variable("vec_push".into())),
             arguments: vec![Expr::Variable(tmp.clone()), encoded],
@@ -1111,6 +1511,26 @@ fn rewrite_dyn_expr(
 ) {
     match expr {
         Expr::Call { callee, arguments } => {
+            if let Expr::Variable(name) = callee.as_ref() {
+                if name == "apply"
+                    && arguments.len() == 3
+                    && !shadowed.contains("apply")
+                    && matches!(arguments[2], Expr::Array(_))
+                {
+                    *used_term = true;
+                    let mut drained = std::mem::take(arguments).into_iter();
+                    let mut m = drained.next().unwrap();
+                    let mut f = drained.next().unwrap();
+                    let Expr::Array(mut items) = drained.next().unwrap() else { unreachable!() };
+                    rewrite_dyn_expr(&mut m, atom_bindings, shapes, shadowed, seq, used_term);
+                    rewrite_dyn_expr(&mut f, atom_bindings, shapes, shadowed, seq, used_term);
+                    for item in &mut items {
+                        rewrite_dyn_expr(item, atom_bindings, shapes, shadowed, seq, used_term);
+                    }
+                    *expr = build_apply_expr(m, f, items, shapes, seq);
+                    return;
+                }
+            }
             for arg in arguments.iter_mut() {
                 rewrite_dyn_expr(arg, atom_bindings, shapes, shadowed, seq, used_term);
             }
@@ -1122,14 +1542,6 @@ fn rewrite_dyn_expr(
                 }
                 if name == "apply" && arguments.len() == 3 && !shadowed.contains("apply") {
                     *used_term = true;
-                    if matches!(arguments[2], Expr::Array(_)) {
-                        let mut drained = std::mem::take(arguments).into_iter();
-                        let m = drained.next().unwrap();
-                        let f = drained.next().unwrap();
-                        let Expr::Array(items) = drained.next().unwrap() else { unreachable!() };
-                        *expr = build_apply_expr(m, f, items, shapes, seq);
-                        return;
-                    }
                     *callee = Box::new(Expr::Variable("std::code::apply".into()));
                     return;
                 }
@@ -1172,15 +1584,43 @@ fn rewrite_dyn_expr(
                 rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
             }
         }
-        Expr::Array(items) | Expr::BinaryLiteral(items) => {
+        Expr::Array(items) => {
+            if is_heterogeneous(items.iter(), shapes) {
+                *used_term = true;
+                let mut taken = std::mem::take(items);
+                for item in &mut taken {
+                    if !matches!(item, Expr::Array(_) | Expr::MapLiteral(_)) {
+                        rewrite_dyn_expr(item, atom_bindings, shapes, shadowed, seq, used_term);
+                    }
+                }
+                *expr = build_vec_term_expr(taken, shapes, seq);
+            } else {
+                for item in items {
+                    rewrite_dyn_expr(item, atom_bindings, shapes, shadowed, seq, used_term);
+                }
+            }
+        }
+        Expr::BinaryLiteral(items) => {
             for item in items {
                 rewrite_dyn_expr(item, atom_bindings, shapes, shadowed, seq, used_term);
             }
         }
         Expr::MapLiteral(entries) => {
-            for (k, v) in entries {
-                rewrite_dyn_expr(k, atom_bindings, shapes, shadowed, seq, used_term);
-                rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
+            if is_heterogeneous(entries.iter().map(|(_, v)| v), shapes) {
+                *used_term = true;
+                for (k, v) in entries.iter_mut() {
+                    rewrite_dyn_expr(k, atom_bindings, shapes, shadowed, seq, used_term);
+                    if !matches!(v, Expr::Array(_) | Expr::MapLiteral(_)) {
+                        rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
+                    }
+                    let owned = std::mem::replace(v, Expr::Boolean(false));
+                    *v = encode_term_arg(owned, shapes, seq);
+                }
+            } else {
+                for (k, v) in entries {
+                    rewrite_dyn_expr(k, atom_bindings, shapes, shadowed, seq, used_term);
+                    rewrite_dyn_expr(v, atom_bindings, shapes, shadowed, seq, used_term);
+                }
             }
         }
         Expr::Slice { base, start, end } => {

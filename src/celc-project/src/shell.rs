@@ -251,6 +251,23 @@ impl Snapshot {
         modules
     }
 
+    pub fn exported_functions(&self, module: &str) -> Vec<&str> {
+        let canonical = crate::canonical_standard_name(module).unwrap_or(module);
+        self.functions
+            .get(canonical)
+            .or_else(|| self.functions.get(module))
+            .map(|exports| {
+                let mut names: Vec<&str> = exports
+                    .iter()
+                    .filter(|(_, export)| export.public)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                names.sort_unstable();
+                names
+            })
+            .unwrap_or_default()
+    }
+
     pub fn root(&self) -> &Path { &self.root }
 
     pub fn display_type(&self, linked: &str) -> Option<String> { self.display_types.get(linked).cloned() }

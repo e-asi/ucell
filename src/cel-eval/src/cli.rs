@@ -6,6 +6,8 @@ use crate::{Diagnostic,Execution,Mode,Options,Runtime,ActorEntry,MAX_SOURCE_BYTE
 use celc_mir::sum_layout::{Value,ValueShape};
 #[path="resident_cli.rs"]
 mod resident;
+#[path="shell_line_editor.rs"]
+mod shell_line_editor;
 #[path="shell_cli.rs"]
 mod shell;
 #[path="node_cli.rs"]

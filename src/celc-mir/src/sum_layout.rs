@@ -875,8 +875,8 @@ impl ValueShape{
  /// image ABI still owns a name buffer; do not elide native retains.
  pub fn is_copy_value(&self)->bool{
   match self{
-   Self::Text|Self::HeapText|Self::Atom|Self::Vector(_)|Self::Slice(_)|Self::Map(_)|Self::Binary=>false,
-   Self::I64|Self::U64|Self::Narrow(_)|Self::Wide(_)|Self::Float(_)|Self::Bool|Self::Char=>true,
+   Self::Text|Self::HeapText|Self::Vector(_)|Self::Slice(_)|Self::Map(_)|Self::Binary=>false,
+   Self::I64|Self::U64|Self::Narrow(_)|Self::Wide(_)|Self::Float(_)|Self::Bool|Self::Char|Self::Atom=>true,
    Self::Option(child)|Self::Array(child,_)=>child.is_copy_value(),
    Self::Result(a,b)=>a.is_copy_value()&&b.is_copy_value(),
    Self::Struct{name,fields}=>!name.starts_with(crate::owned_boundary::CARRIER_PREFIX)&&fields.iter().all(|(_,s)|s.is_copy_value()),
@@ -979,6 +979,11 @@ impl ValueShape{
   }
    if !self.contains_heap(){return self.validate_inline_value(value,true);}
   match (self,value){
+   (Self::Array(element,length),Value::Array(values))=>{
+    if *length!=values.len(){return bad("array value length mismatch");}
+    for value in values{element.validate_laid_out_value(value)?;}
+    Ok(())
+   },
    (Self::Slice(element),Value::Slice(values))=>{
     if values.len()>self.sequence_capacity_verified()?{return bad("Slice exceeds its item or byte quota");}
     for value in values{element.validate_laid_out_value(value)?;}
@@ -1037,6 +1042,10 @@ impl ValueShape{
  pub fn validate_built_value(&self,value:&Value)->Result<()>{
   if !self.contains_heap(){return self.validate_value(value);}
   match (self,value){
+   (Self::Array(_,length),Value::Array(values))=>{
+    if *length!=values.len(){return bad("array value length mismatch");}
+    Ok(())
+   },
    (Self::Slice(_),Value::Slice(values))=>{
     if values.len()>self.sequence_capacity_verified()?{return bad("Slice exceeds its item or byte quota");}
     Ok(())

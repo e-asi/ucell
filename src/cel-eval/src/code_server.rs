@@ -14,7 +14,7 @@ use celc_mir::{
 use celc_parser::Item;
 use celc_project::code_path::{self, CodePath};
 #[path = "code_term.rs"]
-mod term;
+pub(crate) mod term;
 #[cfg(test)]
 #[path = "code_server_tests.rs"]
 mod tests;

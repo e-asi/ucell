@@ -253,6 +253,14 @@ pub fn needs_codec_for_return(shape: Option<&ValueShape>) -> bool {
     }
 }
 
+pub(crate) fn unpack_heap_term_for_shape(cell: &Value, term_shape: &ValueShape) -> Result<Value, String> {
+    let flavor = TermFlavor {
+        term_shape: Some(term_shape),
+        codec: OnceLock::new(),
+    };
+    unpack_heap_term(cell, &flavor)
+}
+
 fn unpack_heap_term(cell: &Value, flavor: &TermFlavor<'_>) -> Result<Value, String> {
     let inner = match cell {
         Value::Record(fields) if fields.len() == 1 => &fields[0],

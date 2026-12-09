@@ -174,6 +174,108 @@ pub(crate) fn standard_aliases(canonical: &str) -> &'static [&'static str] {
     }
 }
 
+pub fn standard_module_names() -> &'static [&'static str] {
+    &[
+        "std.application", "std.atomic", "std.bag_table", "std.base64", "std.bigint",
+        "std.binary", "std.cache_table", "std.calendar", "std.code", "std.config",
+        "std.crypto", "std.debug", "std.decimal", "std.distributed", "std.dns",
+        "std.duplicate_bag_table", "std.filename", "std.fs", "std.gen_server",
+        "std.glock", "std.hex", "std.http", "std.http1", "std.http2", "std.http3",
+        "std.io", "std.json", "std.list", "std.lists", "std.logger", "std.maps",
+        "std.math", "std.mutex", "std.node_message", "std.observer", "std.option",
+        "std.ordered_set_table", "std.ordsets", "std.pg", "std.process_dict",
+        "std.proplists", "std.queue", "std.rand", "std.re", "std.result", "std.set",
+        "std.sets", "std.stack", "std.string", "std.supervisor", "std.table",
+        "std.tcp", "std.term", "std.test", "std.time", "std.timer", "std.tls",
+        "std.tree", "std.uri_string", "std.utTc", "std.ws", "std.zip", "std.zlib",
+        "std.zset_table",
+        "base64", "binary", "calendar", "crypto", "filename", "json", "lists",
+        "logger", "maps", "observer", "ordsets", "pg", "proplists", "queue",
+        "rand", "re", "sets", "string", "timer", "uri_string", "utTc", "zip", "zlib",
+    ]
+}
+
+pub fn standard_module_exports(module: &str) -> Vec<String> {
+    let Some(source) = standard_module(module) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(pos) = rest.find("export") {
+        let after = &rest[pos + 6..];
+        let trimmed = after.trim_start();
+        if let Some(bracket) = trimmed.strip_prefix('[') {
+            if let Some(end) = bracket.find(']') {
+                for entry in bracket[..end].split(',') {
+                    let item = entry.trim();
+                    if let Some((fn_name, _arity)) = item.split_once('/') {
+                        let fn_name = fn_name.trim();
+                        if !fn_name.is_empty()
+                            && fn_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            names.push(fn_name.to_owned());
+                        }
+                    }
+                }
+                rest = &bracket[end + 1..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    // Also handle `export_all.` and `pub fn` modules
+    let export_all = source.lines().any(|l| {
+        let t = l.trim();
+        t == "export_all." || t == "export_all;"
+    });
+    if names.is_empty() || export_all {
+        for line in source.lines() {
+            if line.starts_with(char::is_whitespace) || line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            let cand = if let Some(after) = line.strip_prefix("pub fn ") {
+                Some(after)
+            } else if export_all {
+                if let Some(after) = line.strip_prefix("fn ") {
+                    Some(after)
+                } else if let Some(after) = line.strip_prefix("async fn ") {
+                    Some(after)
+                } else if line.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                    // Erlang/Cel arrow style: `name<T>(...)` or `name(...)`
+                    Some(line)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(s) = cand {
+                let ident_len = s
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                if ident_len > 0 {
+                    let ident = &s[..ident_len];
+                    let after_ident = &s[ident_len..];
+                    if (after_ident.starts_with('(') || after_ident.starts_with('<'))
+                        && !matches!(
+                            ident,
+                            "module" | "import" | "export" | "export_all" | "struct" | "enum"
+                                | "type" | "trait" | "impl" | "actor" | "const" | "if" | "while"
+                                | "for" | "case" | "match"
+                        )
+                    {
+                        names.push(ident.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 pub const OBSERVER_ASSET_NAME:&str="std.observer_assets";
 pub const OBSERVER_ASSET_SOURCE:&str=include_str!(concat!(env!("OUT_DIR"),"/observer_assets.cer"));
 fn standard_module(name: &str) -> Option<&'static str> {

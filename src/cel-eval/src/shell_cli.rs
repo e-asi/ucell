@@ -175,6 +175,9 @@ fn plain_response(result: std::result::Result<Execution, Vec<Diagnostic>>, raw_s
     output.flush()?; errors.flush()
 }
 fn display_value(writer:&mut Json,shape:&ValueShape,raw_shape:&ValueShape,value:&Value)->std::result::Result<(),()>{
+    if crate::code_server::term::is_term_shape(raw_shape) || crate::code_server::term::is_term_shape(shape) {
+        return display_term(writer, raw_shape, value);
+    }
     if let ValueShape::Enum { name, variants } = shape {
         if name.strip_prefix(LINKED_LIST).is_some_and(|suffix| suffix.starts_with('<')) {
             let Some((_, Some(ValueShape::Struct { fields, .. }))) = variants.get(1) else { return Err(()); };
@@ -197,12 +200,153 @@ fn display_value(writer:&mut Json,shape:&ValueShape,raw_shape:&ValueShape,value:
         Value::U64(value)=>writer.raw(&value.to_string()),
         Value::Float(value)=>writer.raw(&value.to_string()),
         Value::Wide(value)=>writer.raw(&value.to_string()),
+        Value::Bool(value)=>writer.raw(if *value { "true" } else { "false" }),
+        Value::Text(text)=>writer.string(text),
         Value::Atom(name)=>display_quoted(writer, name.chars()),
         Value::Char(character)=>{
             writer.raw("c")?;
             display_quoted(writer, std::iter::once(*character))
         }
+        Value::Bytes(bytes)=>display_bytes(writer, bytes.as_slice()),
+        Value::Array(items)|Value::Slice(items)=>{
+            let elem_shape = match shape {
+                ValueShape::Array(inner, _) | ValueShape::Slice(inner) | ValueShape::Vector(inner) => inner.as_ref(),
+                _ => shape,
+            };
+            let raw_elem = match raw_shape {
+                ValueShape::Array(inner, _) | ValueShape::Slice(inner) | ValueShape::Vector(inner) => inner.as_ref(),
+                _ => raw_shape,
+            };
+            display_sequence(writer, elem_shape, raw_elem, items)
+        }
+        Value::Vector { elements, .. }=>{
+            let elem_shape = match shape {
+                ValueShape::Vector(inner) | ValueShape::Array(inner, _) | ValueShape::Slice(inner) => inner.as_ref(),
+                _ => shape,
+            };
+            let raw_elem = match raw_shape {
+                ValueShape::Vector(inner) | ValueShape::Array(inner, _) | ValueShape::Slice(inner) => inner.as_ref(),
+                _ => raw_shape,
+            };
+            display_sequence(writer, elem_shape, raw_elem, elements.as_slice())
+        }
+        Value::Map(entries)=>{
+            let (key_shape, val_shape) = map_entry_shapes(shape).unwrap_or((shape, shape));
+            let (raw_key, raw_val) = map_entry_shapes(raw_shape).unwrap_or((raw_shape, raw_shape));
+            writer.raw("#{")?;
+            for (index, (k, v)) in entries.iter().enumerate() {
+                if index != 0 { writer.raw(", ")?; }
+                display_value(writer, key_shape, raw_key, k)?;
+                writer.raw(" => ")?;
+                display_value(writer, val_shape, raw_val, v)?;
+            }
+            writer.raw("}")
+        }
+        Value::None=>writer.raw("None"),
+        Value::Some(inner)=>{
+            let (s, rs) = match (shape, raw_shape) {
+                (ValueShape::Option(a), ValueShape::Option(b)) => (a.as_ref(), b.as_ref()),
+                _ => (shape, raw_shape),
+            };
+            writer.raw("Some(")?;
+            display_value(writer, s, rs, inner)?;
+            writer.raw(")")
+        }
+        Value::Ok(inner)=>{
+            let (s, rs) = match (shape, raw_shape) {
+                (ValueShape::Result(a, _), ValueShape::Result(b, _)) => (a.as_ref(), b.as_ref()),
+                _ => (shape, raw_shape),
+            };
+            writer.raw("Ok(")?;
+            display_value(writer, s, rs, inner)?;
+            writer.raw(")")
+        }
+        Value::Err(inner)=>{
+            let (s, rs) = match (shape, raw_shape) {
+                (ValueShape::Result(_, a), ValueShape::Result(_, b)) => (a.as_ref(), b.as_ref()),
+                _ => (shape, raw_shape),
+            };
+            writer.raw("Err(")?;
+            display_value(writer, s, rs, inner)?;
+            writer.raw(")")
+        }
         _=>writer.value(shape,value),
+    }
+}
+fn map_entry_shapes(shape: &ValueShape) -> Option<(&ValueShape, &ValueShape)> {
+    let ValueShape::Map(entry) = shape else { return None; };
+    let ValueShape::Struct { fields, .. } = entry.as_ref() else { return None; };
+    let (_, key_shape) = fields.first()?;
+    let (_, val_shape) = fields.get(1)?;
+    Some((key_shape, val_shape))
+}
+fn display_sequence(
+    writer: &mut Json, elem_shape: &ValueShape, raw_elem: &ValueShape, items: &[Value],
+) -> std::result::Result<(), ()> {
+    writer.raw("[")?;
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 { writer.raw(", ")?; }
+        display_value(writer, elem_shape, raw_elem, item)?;
+    }
+    writer.raw("]")
+}
+fn display_bytes(writer: &mut Json, bytes: &[u8]) -> std::result::Result<(), ()> {
+    writer.raw("<<")?;
+    for (index, byte) in bytes.iter().enumerate() {
+        if index != 0 { writer.raw(", ")?; }
+        writer.raw(&byte.to_string())?;
+    }
+    writer.raw(">>")
+}
+fn display_term(writer: &mut Json, raw_shape: &ValueShape, value: &Value) -> std::result::Result<(), ()> {
+    use crate::code_server::term as ct;
+    let Value::Variant { tag, payload } = value else {
+        return writer.value(raw_shape, value);
+    };
+    match (*tag, payload.as_deref()) {
+        (ct::TAG_NIL, None) => writer.raw("nil"),
+        (ct::TAG_BOOL, Some(Value::Bool(b))) => writer.raw(if *b { "true" } else { "false" }),
+        (ct::TAG_INT | ct::TAG_I8 | ct::TAG_I16 | ct::TAG_I32, Some(Value::I64(n))) => writer.raw(&n.to_string()),
+        (ct::TAG_UINT | ct::TAG_U8 | ct::TAG_U16 | ct::TAG_U32, Some(Value::U64(n))) => writer.raw(&n.to_string()),
+        (ct::TAG_I128 | ct::TAG_U128, Some(Value::Wide(w))) => writer.raw(&w.to_string()),
+        (ct::TAG_FLOAT | ct::TAG_F32, Some(Value::Float(f))) => writer.raw(&f.to_string()),
+        (ct::TAG_ATOM, Some(Value::Atom(name))) => display_quoted(writer, name.chars()),
+        (ct::TAG_STR, Some(Value::Text(text))) => writer.string(text),
+        (ct::TAG_BIN, Some(Value::Bytes(bytes))) => display_bytes(writer, bytes.as_slice()),
+        (ct::TAG_CHAR, Some(Value::Char(ch))) => {
+            writer.raw("c")?;
+            display_quoted(writer, std::iter::once(*ch))
+        }
+        (ct::TAG_LIST, Some(Value::Vector { elements, .. })) => {
+            writer.raw("[")?;
+            for (index, cell) in elements.as_slice().iter().enumerate() {
+                if index != 0 { writer.raw(", ")?; }
+                let unpacked = ct::unpack_heap_term_for_shape(cell, raw_shape).map_err(|_| ())?;
+                display_term(writer, raw_shape, &unpacked)?;
+            }
+            writer.raw("]")
+        }
+        (ct::TAG_TUPLE, Some(Value::Vector { elements, .. })) => {
+            writer.raw("{")?;
+            for (index, cell) in elements.as_slice().iter().enumerate() {
+                if index != 0 { writer.raw(", ")?; }
+                let unpacked = ct::unpack_heap_term_for_shape(cell, raw_shape).map_err(|_| ())?;
+                display_term(writer, raw_shape, &unpacked)?;
+            }
+            writer.raw("}")
+        }
+        (ct::TAG_MAP, Some(Value::Map(entries))) => {
+            writer.raw("#{")?;
+            for (index, (k, v)) in entries.iter().enumerate() {
+                if index != 0 { writer.raw(", ")?; }
+                display_value(writer, &ValueShape::Atom, &ValueShape::Atom, k)?;
+                writer.raw(" => ")?;
+                let unpacked = ct::unpack_heap_term_for_shape(v, raw_shape).map_err(|_| ())?;
+                display_term(writer, raw_shape, &unpacked)?;
+            }
+            writer.raw("}")
+        }
+        _ => writer.value(raw_shape, value),
     }
 }
 fn display_list(
@@ -355,7 +499,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
     }
     let stdin = io::stdin();
     let interactive = stdin.is_terminal() && !parsed.json;
-    let mut input = stdin.lock();
+    let mut editor = super::shell_line_editor::LineEditor::new();
     if (interactive || parsed.json) && !event("ready", if session.check_only() { "Shell static check session" } else { "cel Shell; help() for commands" }, parsed.json) { return 1; }
     let mut pending = String::new();
     let mut legacy_block = false;
@@ -364,20 +508,45 @@ pub(super) fn run(parsed: Arguments) -> i32 {
     let mut sequence = 1u64;
     let mut failed = false;
     loop {
-        if interactive {
-            let mut prompt = io::stderr().lock();
-            if write_prompt(&mut prompt, sequence, node_name, legacy_block || !pending.is_empty()).is_err() { return 1; }
-        }
-        let line = match read_line(&mut input) {
-            Ok(Some(line)) => line,
-            Ok(None) => {
-                if legacy_block || !pending.is_empty() {
-                    response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
-                    return 1;
+        let line = if interactive {
+            let mut prompt_buf = Vec::new();
+            if write_prompt(&mut prompt_buf, sequence, node_name, legacy_block || !pending.is_empty()).is_err() { return 1; }
+            let prompt_str = String::from_utf8_lossy(&prompt_buf);
+            match editor.read_line(&prompt_str, |tok| session.completion_candidates(tok)) {
+                Ok(super::shell_line_editor::ReadOutcome::Line(line)) => {
+                    editor.push_history(&line);
+                    line
                 }
-                return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                Ok(super::shell_line_editor::ReadOutcome::Interrupted) => {
+                    if legacy_block || !pending.is_empty() {
+                        pending.clear();
+                        legacy_block = false;
+                        grouped = false;
+                    }
+                    continue;
+                }
+                Ok(super::shell_line_editor::ReadOutcome::Eof) => {
+                    if legacy_block || !pending.is_empty() {
+                        response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
+                        return 1;
+                    }
+                    return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                }
+                Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error.to_string())]), parsed.json, None); return 1; }
             }
-            Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error)]), parsed.json, None); return 1; }
+        } else {
+            let mut input = stdin.lock();
+            match read_line(&mut input) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    if legacy_block || !pending.is_empty() {
+                        response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
+                        return 1;
+                    }
+                    return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                }
+                Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error)]), parsed.json, None); return 1; }
+            }
         };
         let trimmed = line.trim();
         let top_level = !legacy_block && pending.is_empty();
@@ -673,6 +842,53 @@ mod tests {
         let printed = session.submit("std.debug.print_stacktrace().").expect("call std.debug.print_stacktrace()");
         let out = String::from_utf8_lossy(&printed.outcome.output);
         assert!(out.contains("__cel_shell_entry"), "got stdout: {out:?}");
+    }
+
+    #[test]
+    fn native_shell_display_atom_arrays_heterogeneous_containers_and_completions() {
+        use crate::shell::{Config, Session};
+        let mut session = Session::new(Config::default()).expect("session");
+        let render_expr = |session: &mut Session, expr: &str| -> String {
+            let (exec, raw_shape) = session.submit_with_shape(expr).unwrap_or_else(|e| panic!("{expr} failed: {e:?}"));
+            assert!(exec.outcome.error.is_none(), "{expr} runtime error: {:?}", exec.outcome.error);
+            let shape = exec.result_type.expect("result shape");
+            let value = exec.outcome.reply.expect("result value");
+            let mut writer = super::Json::new();
+            super::display_value(&mut writer, &shape, raw_shape.as_ref().unwrap_or(&shape), &value).expect("display");
+            writer.text
+        };
+
+        // 1. Native formatting for homogeneous arrays & maps
+        assert_eq!(render_expr(&mut session, "[1, 1, 2, 3]."), "[1, 1, 2, 3]");
+        assert_eq!(render_expr(&mut session, "#{1 => 1, 2 => 3, 3 => 1}."), "#{1 => 1, 2 => 3, 3 => 1}");
+
+        // 2. Atom arrays
+        assert_eq!(render_expr(&mut session, "['df']."), "['df']");
+        assert_eq!(render_expr(&mut session, "['ok', 'err']."), "['ok', 'err']");
+
+        // 3. Homogeneous arrays remain native Array (not Vec<Term>), zero overhead
+        let (hom_exec, _) = session.submit_with_shape("[1, 2, 3].").unwrap();
+        assert!(matches!(hom_exec.result_type, Some(celc_mir::sum_layout::ValueShape::Array(_, 3))));
+        let (hom_map, _) = session.submit_with_shape("#{1 => 10, 2 => 20}.").unwrap();
+        assert!(matches!(hom_map.result_type, Some(celc_mir::sum_layout::ValueShape::Map(_))));
+        assert!(matches!(hom_map.outcome.reply, Some(celc_mir::sum_layout::Value::Map(ref m)) if matches!(m.iter().next(), Some((_, celc_mir::sum_layout::Value::I64(10))))));
+
+        // 4. Heterogeneous arrays & maps auto-promote to Term and render natively
+        assert_eq!(render_expr(&mut session, r#"[1, 1, 2, "3"]."#), r#"[1, 1, 2, "3"]"#);
+        assert_eq!(render_expr(&mut session, r#"[1, 'ok', true, "hi"]."#), r#"[1, 'ok', true, "hi"]"#);
+        assert_eq!(render_expr(&mut session, r#"#{1 => 1, 2 => "432", 3 => {1, 1}}."#), r#"#{1 => 1, 2 => "432", 3 => {1, 1}}"#);
+
+        // 5. Tab completion candidates for modules, module functions, commands, bindings
+        session.submit("my_val = 42.").unwrap();
+        let top = session.completion_candidates("my_");
+        assert!(top.contains(&"my_val".to_owned()), "got: {top:?}");
+        let std_mods = session.completion_candidates("std.ma");
+        assert!(std_mods.contains(&"std.math".to_owned()), "got: {std_mods:?}");
+        assert!(std_mods.contains(&"std.maps".to_owned()), "got: {std_mods:?}");
+        let list_fns = session.completion_candidates("std.lists:");
+        assert!(list_fns.iter().any(|c| c.starts_with("std.lists:")), "got: {list_fns:?}");
+        let legacy_cmds = session.completion_candidates(":he");
+        assert_eq!(legacy_cmds, vec![":help".to_owned()]);
     }
 }
 
