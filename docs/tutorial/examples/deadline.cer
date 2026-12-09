@@ -1,0 +1,10 @@
+deadline_after(now_ms: u64, delay_ms: u64): u64 ->
+    now_ms + delay_ms.
+
+is_due(now_ms: u64, due_ms: u64): bool ->
+    now_ms >= due_ms.
+
+main(): bool ->
+    due_ms = deadline_after(1000, 250),
+    std_io:println_u64(due_ms),
+    is_due(1250, due_ms).

@@ -1,0 +1,40 @@
+struct Task {
+    id: u64,
+    due_ms: u64
+}
+
+deadline_after(now_ms: u64, delay_ms: u64): u64 ->
+    now_ms + delay_ms.
+
+is_due(now_ms: u64, due_ms: u64): bool ->
+    now_ms >= due_ms.
+
+ready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->
+    ids: Vec<u64> = vec:new(),
+    for task in tasks {
+        if is_due(now_ms, task.due_ms) ->
+            vec:push(ids, task.id)
+        end
+    },
+    ids.
+
+actor Scheduler {
+    state { tasks: Vec<Task> = vec:new() }
+
+    Schedule(id: u64, now_ms: u64, delay_ms: u64): u64 ->
+        due_ms = deadline_after(now_ms, delay_ms),
+        vec:push(state.tasks, Task { id: id, due_ms: due_ms }),
+        due_ms.
+
+    Ready(now_ms: u64): Vec<u64> ->
+        ready_ids(clone(state.tasks), now_ms).
+}
+
+main(): Vec<u64> ->
+    scheduler = spawn(Scheduler),
+    call(scheduler, Scheduler::Schedule(1, 1000, 250)),
+    call(scheduler, Scheduler::Schedule(2, 1000, 500)),
+    call(scheduler, Scheduler::Schedule(3, 1100, 150)),
+    ids = call(scheduler, Scheduler::Ready(1250)),
+    stop(scheduler, Scheduler),
+    ids.

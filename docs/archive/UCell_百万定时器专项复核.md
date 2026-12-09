@@ -24,7 +24,7 @@
 
 真实同刻到期场景给全部条目设置同一个未来截止时间，由时钟线程自然唤醒。自截止时刻计至 Runnable 执行，三轮的 P99 分别为 63.656、67.264、65.130 ms。此项衡量突发排队与调度。2 ms 短定时器的 P99 衡量远期等待共存且没有积压时的唤醒延迟。
 
-同进程复用另外测了三次，每次连续十轮。每轮保留同一个长期定时器，重复使用其余 999,999 个来源 ID，填满后全部取消，再校验旧票据不能取消下一轮的新等待。三次共完成 29,999,970 对注册与取消。第十轮回收到只剩一个等待时，三次工作集为 43.4、43.8、43.9 MiB，其中包括基准复用的百万票据缓冲区。三次进程峰值为 264.9–266.9 MiB。[连续十轮的原始记录](../target/timer-scale/119e79d8dad34b2293d50473bc4881e5/results.jsonl)
+同进程复用另外测了三次，每次连续十轮。每轮保留同一个长期定时器，重复使用其余 999,999 个来源 ID，填满后全部取消，再校验旧票据不能取消下一轮的新等待。三次共完成 29,999,970 对注册与取消。第十轮回收到只剩一个等待时，三次工作集为 43.4、43.8、43.9 MiB，其中包括基准复用的百万票据缓冲区。三次进程峰值为 264.9–266.9 MiB。[连续十轮的原始记录](../../target/timer-scale/119e79d8dad34b2293d50473bc4881e5/results.jsonl)
 
 ## 空闲 CPU 与宿主回调
 
@@ -47,7 +47,7 @@
 - 时钟线程等待最早截止时间，只在有进程或互斥锁维护工作时继续按周期轮询。插入更早的定时器或停止服务会唤醒线程。Windows 使用可中断的高精度等待，系统不支持时回退到普通等待。每次唤醒后重新核对单调时间。[Windows 高精度等待对象](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) · [Windows 相对到期时间](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-setwaitabletimer)
 - 回归覆盖亚毫秒边界、相同截止时刻的超时优先级、延后扫描、失效句柄、压缩后的 FIFO 和取消、多线程取消与到期竞争、投递被拒、维护轮询期间再次通知，以及宿主回调取消后的析构重入。高并发竞态用例为 8,192 笔等待分别绑定可核验执行次数的任务。
 
-本轮全工作区测试通过 2,228 项，忽略 2 项。另有 91 个独立 CLI 进程的集成检查、76 个标准库测试以及全工作区严格 Clippy 检查通过。四个时钟与调度竞态测试各重复运行 20 次，80 次执行全部通过。[工作区回归](../target/timer-final-workspace.log) · [重复竞态检查](../target/timer-final-races.log) · [CLI 集成](../target/timer-final-dynamic.log) · [标准库](../target/timer-stdlib-verified.log) · [Clippy](../target/timer-clippy-verified.log)
+本轮全工作区测试通过 2,228 项，忽略 2 项。另有 91 个独立 CLI 进程的集成检查、76 个标准库测试以及全工作区严格 Clippy 检查通过。四个时钟与调度竞态测试各重复运行 20 次，80 次执行全部通过。[工作区回归](../../target/timer-final-workspace.log) · [重复竞态检查](../../target/timer-final-races.log) · [CLI 集成](../../target/timer-final-dynamic.log) · [标准库](../../target/timer-stdlib-verified.log) · [Clippy](../../target/timer-clippy-verified.log)
 
 ## 复现
 
@@ -59,6 +59,6 @@ pwsh -NoProfile -File tests/performance/timer-scale-windows.ps1 -Workloads same 
 pwsh -NoProfile -File tests/performance/timer-scale-windows.ps1 -Workloads churn
 ```
 
-[负载与断言源码](../tests/performance/timers/timer_scale.rs) · [Windows 复测脚本](../tests/performance/timer-scale-windows.ps1) · [本机优化前原始记录](../target/timer-review-before.jsonl) · [本机优化后 18 轮原始记录](../target/timer-scale/396220cc09044e9295b9cc1d2fdb53fc/results.jsonl) · [10 秒独立进程观测](../target/timer-long-idle.log)
+[负载与断言源码](../../tests/performance/timers/timer_scale.rs) · [Windows 复测脚本](../../tests/performance/timer-scale-windows.ps1) · [本机优化前原始记录](../../target/timer-review-before.jsonl) · [本机优化后 18 轮原始记录](../../target/timer-scale/396220cc09044e9295b9cc1d2fdb53fc/results.jsonl) · [10 秒独立进程观测](../../target/timer-long-idle.log)
 
 Linux x86-64 上的定时服务和调度器已做交叉编译检查。本文的时延和内存数值均来自上述 Windows 机器。

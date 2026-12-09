@@ -1,0 +1,36 @@
+# 测试与性能验收
+
+## 验证哪个层次
+
+| 范围 | 仓库入口 | 关键验收 |
+| --- | --- | --- |
+| Rust 单元及集成 | `cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=1` | 前端、值语义、邮箱、调度、资源、升级和协议组件。 |
+| [.cer 标准库](../../tests/stdlib/) | `cel test tests/stdlib --json` | 可运行语法、集合、编解码、共享资源、OTP 封装。 |
+| [系统原语](../../src/celc-project/tests/system_api_docs.rs) | `cargo test --locked -p celc-project --test system_api_docs` | 参考签名与注册表一致，宿主值 ABI 符号可查。 |
+| Windows 语言动态执行 | `pwsh -File tests/integration/dynamic-checks-windows.ps1` | 源程序、Shell、异步、Ref、常驻 Actor 和输出。 |
+| 原生编译／输出 | Windows 用 `tests/integration/compiler-native-windows.ps1`、`stdout-checks-windows.ps1`，Linux 使用对应 `*-linux.sh`。 | LLVM IR 发射、目标链接、原生退出值、stdout 和故障。 |
+| 升级和 ABI | [Windows 总门禁](../../tests/gate-windows.ps1)及 [CI](../../.github/workflows/runtime-s0.yml) | 原生和受管 Actor 入口、签名迁移、原生异步和检查点。 |
+| 网络服务 | [TCP 服务](../../examples/tcp-service/README.md) · [HTTP 服务](../../examples/http-service/README.md) · [协调版本场景](../../examples/publish-batch/README.md) | 实际连接、TLS、请求失败、进程关闭与协议兼容。 |
+
+测试运行在真实的平台工具链上。Windows 原生场景需要 clang 和 MSVC 链接环境，可以用 `CEL_CLANG` 指定 clang。构建任务导致本机页面文件或磁盘紧张时，可用 `-j 2` 降低 Cargo 构建并行度。测试的 `--test-threads=1` 控制测试进程内线程，与编译并行度不同。
+
+## 核对文档中的例子
+
+1. 从该文档指定的目录运行命令，模块例子的文件名和模块声明匹配。
+2. 用 `--check` 验证前端，在实际运行时同时核对语言结果、stdout 和退出码。Actor 常驻例子还要验证第二次调用看到先前已提交的状态。
+3. 涉及不同执行路径的例子设置 `CEL_BACKEND_OBSERVABILITY=1`，确认 `backend` 与帧方式。检查模式成功后，原生发布仍需实际链接和运行。
+4. 网络和发布分别验证预检与真实运行。未执行真实 I/O 的结果只能作为配置或前端证据。
+5. 收集当前源码的提交、平台、工具链、命令和结果。固定输出的原生示例还需要区分 LF、CRLF 和平台退出状态。
+
+## 性能与复现
+
+从[性能目录](../../tests/performance/README.md)选择具体负载。着重报告工作发生在哪一条路径，以及计时是否包含编译、排队、网络、业务处理和观测开销。
+
+| 常用入口 | 建议记录 |
+| --- | --- |
+| [多发送者→单邮箱](../../tests/performance/actor-hot-room.py) | Worker、发送速率、处理完成吞吐、Probe 采样数、P50/P99、排队和窗口。 |
+| [共享表与定时器](../../tests/performance/run-table-timer.ps1) | 表类型、数据规模、热点比例、读写组合、取消或到期负载、内存增量。 |
+| [Web Observer](../../tests/performance/README.md#web-observer) | 观测开关、采样窗口、Actor 和表规模，以及观测开启时业务负载。 |
+| [CRUD 历史配对](../../tests/performance/measure/README.md) | 版本、实际后端、预热、各操作口径和原始样本。使用历史 `--fuel` 的脚本要在对应旧基线复现，或先按当前 CLI 调整参数。 |
+
+CI 的 Actor 性能冒烟用于发现功能和粗粒度回归。判断吞吐与尾延迟的变化应在固定机器、相同目标和实际并发下对照并保存原始样本。逻辑内存和 OS 工作集各自记录，`fuelUsed` 仅来自执行报告的工作量计数。不同版本的历史结果在发布时标明各自适用范围。[CI 性能门禁](../../.github/workflows/actor-runtime-perf-smoke.yml)

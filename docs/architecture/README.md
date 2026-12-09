@@ -1,13 +1,15 @@
-# 架构与实现
+# 系统设计与实现
 
-普通源码由 `cel` 或 Shell 交给 `cel-eval`。编译器完成词法、语法和类型检查并生成 Typed MIR，VM 执行 MIR。原生构建另外经过 LLVM 生成平台产物。系统层负责 Actor 生命周期、异步调度、文件、传输和节点发现。
+从源码到业务执行有两条可交付路径。受管入口把链接后的程序降级为 MIR，使用内嵌 Cranelift 执行，并由宿主处理 Actor、I/O、取消和资源。独立 AOT 将同步可支持的程序降级为 LLVM IR，再由目标平台工具链链接。受管系统也可显式启用 LLVM 检查点段，运行时仍负责 Actor 生命周期。
 
-| 主题 | 建议从这里读 |
+| 设计问题 | 入口 |
 | --- | --- |
-| 编译器 | [类型化异步 MIR](compiler/类型化异步MIR.md) · [所有权流分析](compiler/所有权流分析-P0.md) · [LLVM 构建目标](compiler/原生LLVM构建目标.md) |
-| VM、Actor 与异步 | [运行时原型决策](架构决策-0001-运行时原型.md) · [监视与监督](runtime/Actor生命周期监视与监督.md) · [原生 ABI](runtime/原生ABI-v1.md) |
-| 系统 I/O 与服务 | [异步文件与 TCP](services/标准库异步文件与TCP.md) · [.cer 的 TCP 服务](services/持久TCP与cer服务.md) · [连接与停机](services/启动参数连接控制权与优雅停机.md) |
-| 网络与节点 | [节点发现](network/分布式节点与发现.md) · [节点间 TCP](network/节点跨机TCP与地址发现.md) · [底层通信协议](../基础设施实现/网络通信/Actor通信-总览.md) |
-| 打包与热更新 | [常驻服务签名源码发布](release/签名热发布与远程目录切换.md) · [预编译 Actor ARB](release/原生ARB打包.md) · [ARB 包格式](release/ARB包格式-暂行.md) · [热升级安全点](release/热升级安全点.md) |
+| 源码如何成为可运行程序，模块、类型与编译缓存怎么工作 | [编译与制品设计](compiler-design.md) |
+| 哪个入口选哪个执行器，错误和状态有哪些共同约束 | [执行器共同约束与后端契约](执行器共同约束与后端契约.md) |
+| 值怎样移动和释放，Actor 怎样轮转、等待、恢复和提交 | [运行时、调度与资源](runtime-design.md) |
+| 共享数据怎样存取，动态代码怎样加载，如何采集运行状态 | [共享数据、代码服务与观测](data-services.md) |
+| I/O 怎样从 VM 交给宿主，节点如何发现、认证和传输 | [I/O 与节点通信](io-distribution.md) |
+| 更新如何安全切换，崩溃怎样判断日志和外部效果 | [发布、升级与持久化](release-durability.md) |
+| 如何集成 C ABI、自定义原生实现和宿主驱动 | [宿主集成与原生扩展](../embedding/README.md) |
 
-按实现查找 Rust package 见[系统源码索引](../../src/README.md)。各主题目录保留详细设计与当时的实现边界。
+[源码目录图](../../src/README.md)用于找到具体 crate。[工程档案](../archive/README.md)索引阶段性架构决策、原型、逐项落地记录和历史性能证据。阅读历史实现记录时用记录中的版本对应源码。

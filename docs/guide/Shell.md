@@ -409,7 +409,7 @@ Shell 在顶层接受整块 `-ifdef(NAME).` 或 `-ifndef(NAME).`，可用 `-else
 
 ## 会话命令
 
-命令以独立调用为一条提交，可加分号。`load`、`drop`、`setcookie` 的参数使用字符串字面量。会话中有同名定义时，可用 `user_default::help()` 这类限定调用访问会话命令。
+命令以独立调用为一条提交，通常用点结束。`load`、`drop`、`setcookie` 的参数使用字符串字面量。会话中有同名定义时，可用 `user_default::help().` 访问会话命令。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -417,7 +417,7 @@ Shell 在顶层接受整块 `-ifdef(NAME).` 或 `-ifndef(NAME).`，可用 `-else
 | `bindings()` | 查看会话中的绑定名及类型 |
 | `definitions()` | 查看已保存的函数、类型和其他声明 |
 | `drop("name")` | 删除一个已保存的绑定 |
-| `reset()` | 清空绑定、定义、模块快照、本地 Actor、回复邮箱和 Shared 资源 |
+| `reset()` | 清空绑定、定义、模块快照、本地 Actor、回复邮箱和会话资源 |
 | `load("app.math")` | 从模块根载入指定模块，并检查依赖 |
 | `modules()` | 查看显式加载的模块及全部已加载依赖 |
 | `reload()` | 重新读取并检查已加载模块和依赖，检查成功后整体替换 |
@@ -426,6 +426,11 @@ Shell 在顶层接受整块 `-ifdef(NAME).` 或 `-ifndef(NAME).`，可用 `-else
 | `node()` | 显示本地节点名 |
 | `nodes()` | 返回实际连接的可见节点列表 |
 | `setcookie("…")` | 为命名会话设置节点握手共享密钥 |
+| `:eval EXPR` | 通过驻留代码服务求值片段。 |
+| `:exports MODULE` | 查询动态模块导出。 |
+| `:purge MODULE` | 请求软清除可释放的旧代码。 |
+
+兼容形式有 `:help`、`:bindings`、`:definitions`、`:modules`、`:reset`、`:quit`、`:reload`、`:load MODULE`、`:drop NAME`、`:abort`，以及由 `:begin` / `:end` 分隔的交互块。命令识别见[会话入口](../../src/cel-eval/src/shell_cli.rs)。
 
 ## 加载和重载模块
 
@@ -436,11 +441,11 @@ cel shell --module-root examples/shell/modules
 ```
 
 ```text
-load("app.math")
-app.math.twice(21)
-modules()
-reload()
-quit()
+load("app.math").
+app.math.twice(21).
+modules().
+reload().
+quit().
 ```
 
 模块根默认是当前目录。`load` 根据模块声明和依赖关系加载快照，`reload()` 只有在重新检查通过后才替换快照。可用 `modules()` 确认直接加载项和间接依赖。模块中改变类型时，仍在使用旧类型的绑定可能阻止重载，可先用 `drop("name")` 清理相应绑定。模块调用也可写进会话函数。[完整模块会话](../../examples/shell/README.md)
@@ -465,7 +470,7 @@ Get-Content -Raw examples/shell/session.txt | cel shell --check --json
 
 - 普通模式输出结果和诊断。`--json` 使用逐行 JSON，包含会话事件及带请求 ID 的提交响应。一次执行的 `print` 输出在响应的 `stdout` 中。
 - `--check` 执行语法、类型和编译检查，维护后续检查所需的符号状态。其检查结果无法验证运行时效果。
-- `--timeout-ms N` 指定单次提交的期限，默认 30 秒。可保存 64 个绑定和 128 个定义，单行和多行提交均有 64 KiB 源码限制。
-- `--allow-io` 授权需要文件和网络 I/O 的会话代码。`--io-root DIR` 限定文件 I/O 的根路径。
+- `--timeout-ms N` 指定单次提交的期限，默认 30 秒。输入行、当前多行提交及累计会话源码按实际的源码预算检查。入口共用的源码字节上限见[词法器](../../src/celc-lexer/src/lib.rs)。
+- 文件与网络 I/O 的 CLI 权限通过 [run 或 serve](cli.md#通用运行选项)配置。Shell 入口拒绝 `--allow-io` 与 `--io-root`。
 
 [会话脚本和嵌入示例](../../examples/shell/README.md)

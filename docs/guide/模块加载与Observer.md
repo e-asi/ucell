@@ -4,23 +4,23 @@
 
 `cel run FILE.cer` 和 `cel serve FILE.cer` 默认搜索入口文件的目录。`run-project` 使用项目根目录。`shell` 使用 `--module-root DIR`，默认为当前目录。模块名 `domain.math` 对应目录中的 `domain/math.cer`。
 
-```console
-cel run main.cer -pa lib -pz vendor
-cel run-project . main -pa lib
-cel shell --module-root src -pz vendor
+```powershell
+$env:CEL_CODE_PATH = 'lib;vendor'
+cel run main.cer
+cel shell --module-root src
 ```
 
-搜索顺序为最后一次指定的 `-pa` 优先，其后是入口目录，再按顺序搜索 `-pz` 和环境变量 `CEL_CODE_PATH` 中的目录。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号。命中第一个文件后即校验其声明和依赖，错误会指出该文件。随包标准库使用保留名称。使用 `.cpl` 时，包内模块优先于外部目录。
+命令行可通过 `CEL_CODE_PATH` 或兼容的 `UCELL_CODE_PATH` 在入口目录之后追加搜索目录。Windows 用分号分隔，Linux 用冒号。命中候选后校验其声明和依赖。随包标准库使用保留名称，`.cpl` 的包内模块优先解析。当前帮助中的 `-pa`、`-pz` 未被实际参数分支识别，详见 [CLI 说明](cli.md#通用运行选项)。Rust 宿主和运行中的代码服务可以通过代码路径接口调整优先级。
 
 源码中的 `peer:calc(3)` 或 `domain::math::identity(8)` 会自动查找相应模块。程序启动时链接静态引用，Shell 在提交时解析首次引用。Shell 也支持 `load("peer").`、`reload().` 和 `modules().`。
 
 ## 部署编译模块与查询编译信息
 
-`cel compile` 默认把每个模块写入项目的 `cbin` 目录。部署时可以只复制依赖的 `.ccm` 文件。点分模块 `domain.math` 的产物是 `domain.math.ccm`。搜索每个目录时先查 `domain/math.cer`，再查 `domain.math.ccm`。目录之间仍遵循 `-pa` 和 `-pz` 的优先级。
+`cel compile` 默认把每个模块写入项目的 `cbin` 目录。模块搜索可加载 `.ccm`。点分模块 `domain.math` 的产物是 `domain.math.ccm`。搜索一个目录时先查 `domain/math.cer`，再查 `domain.math.ccm`。部署时还要提供所有运行入口所需的模块及依赖。
 
 ```console
-cel compile . --out-dir ebin --debug-info --deterministic
-cel shell -pa ebin
+cel compile . --out-dir cbin --debug-info --deterministic
+cel shell --module-root cbin
 ```
 
 每个编译模块自动导出 `module_info/0` 和 `module_info/1`。`module_info/0` 直接返回以 `atom` 为键的原生 `Term` 键值列表（`[{key, value}, ...]`），`module_info/1` 按 `atom` 键返回对应 `Term` 值，无需经过 JSON 解析。在 Shell 中可以逐项查询。
@@ -38,7 +38,7 @@ domain::math::module_info('debug_info').
 | `exports` | 对外可调用的函数，以 `[名称, 参数个数]` 表示，包含编译器导出的两个查询函数以及可用的位置默认参数简写 |
 | `functions` | 编译时的函数签名，包含模块内私有函数 |
 | `actors` | 本模块声明的 Actor 类型名 |
-| `compile` | UCM 编译组件和版本、格式版本、源码 FNV-1a 校验值、调试和确定性设置；普通构建另含源码位置 |
+| `compile` | 模块编译组件和版本、格式版本、源码 FNV-1a 校验值、调试和确定性设置。普通构建另含源码位置。 |
 | `debug_info` | 开启 `--debug-info` 后，按 `名称/参数个数` 查询函数声明的行列 |
 
 查询不存在的键返回 `Term::Nil`。显式定义占用的 `module_info/0` 或 `module_info/1` 会收到编译错误。旧版 UCM 可以加载，其反射由当前链接器从模块内容生成。直接运行源码或源码包时，`compile.input` 为 `cer`。
@@ -47,11 +47,11 @@ domain::math::module_info('debug_info').
 | --- | --- |
 | `-o DIR`、`--out-dir DIR` | 指定产物目录，相对路径从项目根目录解析 |
 | `--debug-info` | 写入函数声明行列，供调试工具查询 |
-| `--deterministic` | 省略构建源码路径。相同源码和编译设置在不同项目根目录可生成字节相同的 UCM |
+| `--deterministic` | 省略构建源码路径。相同源码和编译设置在不同项目根目录可生成字节相同的 CCM |
 | `--force` | 重编命中缓存的模块 |
 | `-v`、`--verbose` | 在标准错误中逐模块列出产物路径，可与 `--json` 同用 |
 
-`cel compile --help` 可查看命令行用法。切换调试或确定性选项会使旧产物缓存失效。UCM 当前仍包含源码，便于 VM 重新链接；关闭调试信息仅省略行列索引。
+`cel compile --help` 可查看用法。切换调试或确定性选项会使命中条件变化。CCM 包含源码以便 VM 重新链接。关闭调试信息时省略行列索引。
 
 ## 在运行中的 VM 加载模块
 
@@ -75,7 +75,7 @@ fn main() -> Result<Term, String> {
 }
 ```
 
-已加载模块的 `apply` 直接将目标函数帧压入当前 Actor 的调用栈执行，与静态函数调用一样共享当前 Actor 的燃料片与调度公平性；仅首次未加载的模块才会挂起等待代码服务线程加载。标准库短名别名（如 `'filename'`）在模块加载后同样直达快照缓存。新版本热重载对后续动态调用即时生效，入口启动时已链接的调用继续使用其代码镜像。运行中 Actor 的代码和状态升级使用项目已有的发布/升级接口。
+已加载模块的 `apply` 可把目标函数加入当前执行帧，共用当前 Actor 的时间片。首次加载时会挂起等待代码服务。新版本热重载用于后续动态调用，先前已链接的调用继续持有原代码映像。运行中 Actor 的代码和状态升级见[发布与热更新](../deployment/hot-update.md)。
 
 ## 启动浏览器监控
 
@@ -99,7 +99,7 @@ cel run dist/app.cpl --observer 127.0.0.1:8080
 
 打开 stderr 打印的完整链接。端口 `0` 会选择空闲端口。页面通过同一端口的 HTTP 加载并连接 WebSocket。访问凭据位于 URL 的 `#` 后，浏览器在建立连接后用它鉴权。进程退出时监控随之关闭。跨机器访问可使用受控网络，或通过支持 WebSocket 的 HTTPS 反向代理访问。
 
-构建 cel 时，前端 HTML、CSS 和 JavaScript 被编入只导出 `page()` 的 `std.observer_assets` 模块。`pack` 和 `escriptize` 均把这份 `.cer` 源码写入 `.cpl`。服务启动时读取模块中的字符串常量并复用页面字节。源码运行以及旧包使用 VM 内置资源。发布只需分发 cel 运行时和应用包。
+构建 Cel 时，Observer 前端资源被编入 `std.observer_assets`。`pack` 与 `escriptize` 把该模块保存进各自的便携包。服务读取包内资源时复用页面字节，源码运行或缺少该模块的旧包使用 VM 内置资源。
 
 ## 监控指标与分页
 

@@ -1,0 +1,26 @@
+struct Task {
+    id: u64,
+    due_ms: u64
+}
+
+deadline_after(now_ms: u64, delay_ms: u64): u64 ->
+    now_ms + delay_ms.
+
+is_due(now_ms: u64, due_ms: u64): bool ->
+    now_ms >= due_ms.
+
+ready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->
+    ids: Vec<u64> = vec:new(),
+    for task in tasks {
+        if is_due(now_ms, task.due_ms) ->
+            vec:push(ids, task.id)
+        end
+    },
+    ids.
+
+main(): Vec<u64> ->
+    tasks: Vec<Task> = vec:new(),
+    vec:push(tasks, Task { id: 1, due_ms: deadline_after(1000, 250) }),
+    vec:push(tasks, Task { id: 2, due_ms: deadline_after(1000, 500) }),
+    vec:push(tasks, Task { id: 3, due_ms: deadline_after(1100, 150) }),
+    ready_ids(tasks, 1250).

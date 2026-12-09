@@ -1,0 +1,8 @@
+now_ms = 1000.
+delay_ms = 250.
+due_ms = now_ms + delay_ms.
+due_ms.
+now_ms >= due_ms.
+now_ms = 1250.
+now_ms >= due_ms.
+quit().

@@ -2,13 +2,13 @@
 
 cel 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`），兼具 **Erlang 风格简洁语法 / 模块工程 / OTP 并发容错** 与 **静态类型检查 / Tier 1 内嵌 Cranelift JIT / LLVM 原生 AOT**。
 
-对外提供统一主可执行文件 **`cel`**（集成编译器前端、VM、Tier 1 Cranelift JIT、项目依赖管理、打包发布、签名热更新、API 文档生成与交互式 Shell）；`cel-noded` 提供分布式节点发现，旧 `celc` 保留用于底层 `emit-mir` / `emit-llvm` 调试。当前工作区版本为 **1.0.0-rc.1**。[发布范围与验收](docs/release/1.0范围冻结.md)
+对外提供统一主可执行文件 **`cel`**，用于源码执行、项目依赖、打包发布、签名热更新、API 文档生成与交互式 Shell。`cel-noded` 提供分布式节点发现，`celc` 还提供底层调试入口。当前工作区版本为 **1.0.0-rc.1**。[文档总入口](docs/README.md) · [命令行参考](docs/guide/cli.md)
 
 ## 核心特性
 
 - **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**字节对齐二进制段语法**（`<<Magic:16/big, Len:16/big, Body:Len/binary, Rest/binary>>`、`CowBinary` 零拷贝切片与 Appendable Binary 原地追加）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器推导式、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
 - **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码。MIR 与字节码解释器供显式对照测试，`cel build` 可生成 LLVM 原生 AOT 可执行文件；网络层支持 `std::net::tcp_write_vectored` 零拷贝向量写（`writev`/`WSASend`）。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
-- **统一工程、4 种构建产物与内置测试**：支持 `cel.config`（兼容 `rebar.config`）与 `uMakefile`（兼容 `Emakefile`），内置 `cel get-deps`（Git / 本地路径依赖与 `cel.lock`）、`cel test` 并行单元测试、标准库别名去重与函数级 Tree-Shaking，以及原生 AOT、增量 `cbin/*.ccm`、单文件 `.cpl`、`escriptize`（`.cps`）和 Ed25519 签名热更包 `.arb`。
+- **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps`、原生 AOT 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
 - **Rust NIF 原生扩展（`cel-nif`）**：在 `cel.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
 - **64 个内置标准库模块（841 个导出函数，含 OTP 抽象层与 Erlang 高频模块）**：涵盖 `lists`/`maps`/`proplists`/`sets`/`ordsets`/`queue`/`filename`/`calendar`/`uri_string`/`zlib`/`zip`/`base64`/`crypto`（含 AEAD/PBKDF2）/`re`/`timer`/`rand`/`logger`/`pg`/`std_term` 以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，支持短名与 `std_*` 别名免 `import` 直调，配套 `cel doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
 
@@ -38,8 +38,8 @@ cargo build --locked -p cel -p cel-noded
 # 3. 测试、运行、热更新与 API 文档生成
 .\target\debug\cel.exe test tests/stdlib            # 并行运行 .cer 单元测试（支持 --filter / --allow-io / --json）
 .\target\debug\cel.exe run-project examples/otp-demo main --json
-.\target\debug\cel.exe run dist/my_app.cpl
-.\target\debug\cel.exe upgrade my_app --key <private-key-file> --batch <batch.conf>
+.\target\debug\cel.exe run my_app/dist/my_app.cpl
+.\target\debug\cel.exe release my_app --check --json
 .\target\debug\cel.exe doc stdlib/std --out docs/api
 ```
 
@@ -48,19 +48,17 @@ Actor 工程热发布时，在工程根目录提供与节点一致的 [metadata/
 ### 交互式 Shell
 
 ```text
-1> n = 21;
-2> if n > 0 -> n * 2; _ -> 0 end
+1> n = 21.
+2> if n > 0 -> n * 2; _ -> 0 end.
 42
-3> std_math:clamp(n, 0, 10)
+3> std_math:clamp(n, 0, 10).
 10
-4> quit()
+4> quit().
 ```
 
 ### 资源预算与 Actor 调度
 
-VM 用**执行能量（ATP）**估算并限制单次运行的工作量。运行源码时可用 `--fuel` 设定额度（默认 10,000,000），额度不足时返回 `E_FUEL`。耗时和内存分别由 `--timeout-ms` 和 `--memory-bytes` 限制。
-
-Actor 调度使用可续跑的时间片；时间片用完后，就绪 Actor 排回队尾轮转执行。取消和 deadline 在安全点响应。
+受管运行可以用 `--timeout-ms`、`--memory-bytes`、`--max-depth` 和 `--output-bytes` 设置执行限制。Actor 时间片到期后让出 Worker，后续可以从原位置继续。取消和期限在安全点响应。执行报告中的 `fuelUsed` 表示工作量统计。[运行时设计](docs/architecture/runtime-design.md)
 
 ## 仓库结构
 
@@ -71,7 +69,7 @@ Actor 调度使用可续跑的时间片；时间片用完后，就绪 Actor 排�
 | [docs/api/](docs/api/README.md) | 由 `cel doc` 自动生成的标准库 API 参考文档 |
 | [tests/](tests/README.md) | 功能、语法、端到端回归和四语言性能对照 |
 | [examples/](examples/README.md) | 可运行的 `.cer` 示例（含 `otp-demo`、`rust-nif`、HTTP/TCP、热更新与 Rust 嵌入） |
-| [docs/](docs/README.md) | 语言参考、Shell 指南、系统设计、开发路线图及工程记录 |
+| [docs/](docs/README.md) | 工具链、语言参考、Actor 服务、标准库、部署、宿主、系统设计和验收 |
 | [include/](include/) | 对外的 C ABI 头文件 |
 | [scripts/](scripts/) | 发布打包工具 |
 

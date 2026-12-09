@@ -1,14 +1,20 @@
-# cel 文档
+# Cel 文档
 
-| 主题 | 文档 |
+Cel 是一门静态类型的 Actor 语言。源码使用 `.cer`，工具链的主入口是 `cel`，节点发现由 `cel-noded` 提供。
+
+第一次使用 Cel？从[《Cel 趣学指南》](tutorial/README.md)开始，一步步做一个定时任务服务。
+
+| 想做什么 | 从哪里读 |
 | --- | --- |
-| 编写 `.cer` | [.cer 语言参考](language/语言参考.md) · [标准库 API 文档](api/README.md) · [标准库概览](../stdlib/README.md) · [语法审计与常见写法](language/语法审计.md) · [Ref 与选择性接收](language/Ref与选择性接收.md) · [Actor 数据所有权与 GC](language/Actor数据所有权与回收.md) · [Term 二进制格式](language/Term二进制格式.md) |
-| 封装系统能力与宿主集成 | [.cer 系统原语 API](runtime-api/system-primitives.md) · [Rust 运行时与 C ABI](runtime-api/README.md) |
-| 使用交互式 Shell | [Shell 语法与命令](guide/Shell.md) · [快速开始](../README.md#快速开始) · [可运行示例](../examples/README.md) |
-| 近期演进与规划 | [下一阶段需求规划（M1–M5 落地总览）](下一阶段需求规划.md) · [管道、函数体、匿名函数和状态迁移](language/语法待办.md) |
-| 理解系统实现 | [架构与源码](architecture/README.md) · [基础设施实现](基础设施实现/README.md) |
-| 测试与发布 | [功能和性能验证](../tests/README.md) · [发布打包指南（Windows / Linux）](release/发布打包指南.md) · [1.0 发布范围](release/1.0范围冻结.md) · [Windows 候选包](release/Windows候选包.md) |
-| 开发计划与进度 | [开发路线图与验收台账](开发路线图.md) |
-| 查阅历史 | [工程记录](工程记录/README.md) |
+| 安装、创建项目、检查和调试代码 | [快速开始与工程工具](guide/README.md) · [完整命令行参考](guide/cli.md) · [Shell](guide/Shell.md) |
+| 核对语法和程序行为 | [语言参考索引](language/README.md) · [.cer 语言参考](language/语言参考.md) · [类型、所有权与挂起](language/语义契约.md) |
+| 写 Actor、网络服务或多节点程序 | [Actor 与服务开发](services/README.md) · [Actor、监督与请求](services/actor.md) · [网络、服务与节点](services/network.md) |
+| 查标准库签名和资源语义 | [标准库 API](api/README.md) · [标准库使用约定](api/使用约定.md) · [系统原语](runtime-api/system-primitives.md) |
+| 选择构建产物、部署或热更新 | [构建与部署](deployment/README.md) · [签名发布与热更新](deployment/hot-update.md) |
+| 嵌入 Rust、对接 C ABI 或编写 NIF | [宿主集成与原生扩展](embedding/README.md) |
+| 理解编译器和运行时的设计 | [系统设计索引](architecture/README.md) |
+| 跑回归、验证发布或复现基准 | [测试与性能验收](validation/README.md) |
 
-语言和 CLI 的现行用法以[语言参考](language/语言参考.md)、[标准库 API 文档](api/README.md)与 [Shell 指南](guide/Shell.md)为准。协议约束、所有权、调度和实现决策见对应技术文档。工程记录保存按日期整理的改动和复现证据，其中的语法对应当时的版本。
+调用签名、语法规则和运行时契约分别在对应入口集中维护。教程式步骤链接到这些参考页。各执行目标的能力差异见[后端契约](architecture/执行器共同约束与后端契约.md)。源代码位置、测试入口及配置含义随正文列出。
+
+带日期的设计决策、旧计划和采样记录见[工程档案](archive/README.md)。历史命令、字段和阈值对应其记录的版本。

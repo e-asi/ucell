@@ -8,11 +8,11 @@
 - 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
 - 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `cel run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
 - TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
-- 纯值操作不需要 I/O 授权。类型、燃料和内存限制按执行配置生效。
+- 纯值操作不需要 I/O 授权。类型、布局和逻辑内存限制按执行配置生效。
 
 ## Cranelift JIT 支持范围
 
-手册中的 238 个 `std::...` 签名分属以下三类。超时变体单独计入。
+手册中的 `std::...` 签名分属以下三类。超时变体作为独立接口。
 
 | 类别 | 数量 | 执行方式 |
 | --- | ---: | --- |
@@ -59,7 +59,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## TCP、TLS 和 DNS
 
-监听与直连地址使用 `IP:port`，IPv6 地址用方括号。文件和网络传输的实现上限为 512 KiB，宿主可以设置更低的上限。分隔符、长度前缀与已读的后续字节由同一 socket 驱动维护。
+监听与直连地址使用 `IP:port`，IPv6 地址用方括号。操作最大长度由调用预算、宿主 `max_bytes` 和帧或平台表示共同决定。分隔符、长度前缀与已读的后续字节由 socket 驱动维护。[驱动配置](../../src/cel-nested-vm/src/std_io.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -99,7 +99,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## UTF-8 和二进制
 
-编解码和字节拼接受 512 KiB 的值限额约束。Hex 编码每个输入字节产生两个字符，因此单次可编码的输入最多 256 KiB。具体 VM 配置可施加更低的内存和输出限额。
+编解码和拼接遵循对应的长度、表示和资源约束。Hex 编码每个输入字节产生两个字符。大值操作使用[值与 codec 配置](../language/语义契约.md#值布局与资源预算)及执行内存预算。
 
 | 签名 | 行为 |
 | --- | --- |
@@ -122,7 +122,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## JSON
 
-解析限制为 512 KiB 文本、32 层和 65,536 个值节点。`Json` 内部布局由运行时管理。
+JSON 文本、嵌套深度与节点规模使用编解码、类型深度和 wire 节点预算。`Json` 的内部布局由运行时管理。[JSON 编解码](../../src/celc-mir/src/codecs.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -149,7 +149,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## 配置
 
-解析输入最多 512 KiB，配置键最多 4,096 个，单个键最长 192 字节。节名和键均受 ASCII 字符规则约束。
+解析输入受 codec 字节预算限制。源节名与键最长 192 字节，使用相应的 ASCII 名称规则。重复的完整键报错。[解析实现](../../src/celc-mir/src/codecs.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -165,20 +165,23 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## HTTP/1.x 报文
 
-头部解析上限为 16 KiB 和 100 个头字段。完整报文解析上限为 64 KiB。解析头部可报告 `chunked`，调用者从连接读完分块后可单独解码。完整请求和响应解析使用已知长度，头部解析会拒绝同时出现的 Transfer-Encoding 和 Content-Length。
+HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `UCELL_HTTP_MAX_HEADER_BYTES` 和 `UCELL_HTTP_MAX_HEADERS` 在首次使用时配置。完整报文解析的实现上限为 64 MiB。限量头部函数接收本次字节预算。头部解析可报告 `chunked`，调用者收齐分块后可单独解码。完整请求和响应解析使用已知长度，头部解析拒绝同时出现的 Transfer-Encoding 和 Content-Length。[实现](../../src/celc-mir/src/http.rs)
 
 | 签名 | 行为 |
 | --- | --- |
 | `std::http::parse_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 请求起始行和头部，可在正文到达前调用。 |
+| `std::http::max_header_bytes() -> u64` | 读取当前进程的 HTTP/1 默认头部字节预算。 |
+| `std::http::parse_head_limited(data: Binary, max_bytes: u64) -> Result<Json, String>` | 按调用者给出的字节预算解析请求头。 |
 | `std::http::parse_request(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 请求，返回消费字节数，正文表示为 Hex。 |
 | `std::http::parse_response_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 响应状态行和头部，报告长度和传输编码。 |
+| `std::http::parse_response_head_limited(data: Binary, max_bytes: u64) -> Result<Json, String>` | 按调用者给出的字节预算解析响应头。 |
 | `std::http::parse_response(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 响应，返回消费字节数，正文表示为 Hex。 |
 | `std::http::build_response(status: u64, headers: Json, body: Binary) -> Result<Binary, String>` | 按状态码、头字段和正文构造 HTTP/1.1 响应，并生成长度与连接头。 |
 | `std::http::build_request(method: String, target: String, host: String, headers: Json, body: Binary) -> Result<Binary, String>` | 按方法、目标路径、Host、头字段和正文构造 HTTP/1.1 请求。自动生成 Host 和 Content-Length。 |
 | `std::http::chunk_size(line: Binary) -> Result<u64, String>` | 按十六进制解释 HTTP 分块长度行，忽略分块扩展。 |
 | `std::http::decode_chunked(data: Binary, max_bytes: u64) -> Result<Binary, String>` | 解码完整 chunked 正文，校验终止块、尾字段与解码字节上限。 |
 | `std::http::header(message: Json, name: String) -> Option<String>` | 按不区分 ASCII 大小写的名字读取已解析报文的头字段。 |
-| `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 KiB 的正文编码为完整分块正文，包含终止块。 |
+| `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 MiB 的正文编码为分块正文，包含终止块。 |
 
 ## 文件与网络超时变体
 
@@ -334,7 +337,7 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 - [异步文件与 TCP](../architecture/services/标准库异步文件与TCP.md) · [持久 TCP](../architecture/services/持久TCP与cer服务.md) · [TLS](../architecture/services/TLS服务端.md) · [操作级超时](../architecture/services/操作级超时多路等待与监督连接池.md) · [控制权与停机](../architecture/services/启动参数连接控制权与优雅停机.md)
 - [JSON、文本和 DNS 限额](../architecture/services/文本帧JSON与DNS.md) · [HTTP/1.1 与配置](../architecture/services/服务配置与HTTP协议.md)
-- [语言参考](../language/语言参考.md) 说明集合原语、Actor 操作、`Heap<T>`、`Shared<T>` 和其他语言级接口。上表覆盖 `std::...` 两张编译器注册表。
+- [语言参考](../language/语言参考.md)说明集合原语、Actor 操作、`Heap<T>` 和其他语言级接口。此页对应 `std::...` 的两张编译器注册表。
 
 ### 新增原语或封装
 
@@ -391,8 +394,8 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | 原子累加已有的 8 字节大端 i64，返回新值。缺失、长度错误和溢出返回 Err。 |
 | `std::table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | 原子创建 i64 计数器，键已存在时返回 false。 |
 | `std::table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | 读取 i64 快照，缺少键时返回 None，长度错误返回 Err。 |
-| `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。 |
-| `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。 |
+| `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，返回值受逻辑内存及集合的表示预算约束。 |
+| `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 两个向量长度须相同。按顺序写入，遇到容量或字节配额时停止，返回已写入前缀长度。 |
 
 ## 压缩与归档（zlib / zip）
 
@@ -599,7 +602,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
 | `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
 | `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
-| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 同步动态调用导出函数（无需 `await`）；已加载模块直接压入当前 Actor 调用栈并共享其燃料片，支持字面量列表实参 `[20, 22]`。 |
+| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 动态调用导出函数。已加载模块可进入当前 Actor 调用路径，首次加载可能挂起。支持字面量列表实参 `[20, 22]`。 |
 | `std::code::function_exported(module: String, function: String, arity: u64) -> Result<bool, String>` | 查询已加载模块是否导出指定名称与参数个数的函数。 |
 | `std::code::exports(module: String) -> Result<Vec<String>, String>` | 返回已加载模块的导出函数列表（`name/arity`）。 |
 | `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |

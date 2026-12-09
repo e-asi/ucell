@@ -29,7 +29,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:4050/shutdown
 .\APP.exe
 ```
 
-构建完成后复制 `APP.exe` 和应用自己的数据文件到目标机，直接运行。目标机提供相应的 Windows x64 和 Microsoft Visual C++ 运行库。LLVM 中间文件保留在构建机，原生值库按需静态链接进 `APP.exe`。原生产物采用进程的标准输出和退出码；依赖 VM 的燃料、取消和 JSON 报告时使用 `cel run`。`celc build`、`celc build-project` 使用同一编译路径。
+构建完成后复制 `APP.exe` 和应用自己的数据文件到目标机，直接运行。目标机提供对应的 Windows x64 和运行库。原生值库按需要静态链接进 `APP.exe`。原生产物使用进程的标准输出和退出码。需要受管执行的期限、取消和 JSON 报告时使用 `cel run`。`celc build` 和 `celc build-project` 使用同一编译路径。
 
 `cel.exe run --help` 查看服务和签名更新参数。`cel-noded.exe --help` 查看节点发现参数。启用 TLS 时，在服务配置中填写部署方自己的证书和私钥路径。
 
