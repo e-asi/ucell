@@ -96,6 +96,140 @@ pub(crate) struct AlignedAtomicUsize(pub(crate) AtomicUsize);
 #[repr(align(64))]
 pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
 
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & 7;
+}
+#[inline(always)]
+fn thread_stripe() -> usize {
+    THREAD_STRIPE.try_with(|&s| s).unwrap_or(0)
+}
+
+pub(crate) struct StripedRwLock<T> {
+    readers: [AlignedAtomicUsize; 8],
+    writer: std::sync::atomic::AtomicBool,
+    write_mutex: std::sync::Mutex<()>,
+    data: std::cell::UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Send for StripedRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for StripedRwLock<T> {}
+
+pub(crate) struct StripedReadGuard<'a, T> {
+    lock: &'a StripedRwLock<T>,
+    slot: usize,
+}
+
+impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for StripedReadGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) struct StripedWriteGuard<'a, T> {
+    lock: &'a StripedRwLock<T>,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<T> std::ops::Deref for StripedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for StripedWriteGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for StripedWriteGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.writer.store(false, Ordering::Release);
+    }
+}
+
+impl<T> StripedRwLock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            readers: [const { AlignedAtomicUsize(AtomicUsize::new(0)) }; 8],
+            writer: std::sync::atomic::AtomicBool::new(false),
+            write_mutex: std::sync::Mutex::new(()),
+            data: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
+        let slot = thread_stripe();
+        loop {
+            while self.writer.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
+            if !self.writer.load(Ordering::SeqCst) {
+                return StripedReadGuard { lock: self, slot };
+            }
+            self.readers[slot].0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+
+    #[inline]
+    pub(crate) fn try_read(&self) -> Option<StripedReadGuard<'_, T>> {
+        if self.writer.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = thread_stripe();
+        self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
+        if !self.writer.load(Ordering::SeqCst) {
+            return Some(StripedReadGuard { lock: self, slot });
+        }
+        self.readers[slot].0.fetch_sub(1, Ordering::Release);
+        None
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> StripedWriteGuard<'_, T> {
+        let guard = self.write_mutex.lock().unwrap_or_else(|p| p.into_inner());
+        self.writer.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        for r in &self.readers {
+            while r.0.load(Ordering::Acquire) != 0 {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        StripedWriteGuard { lock: self, _guard: guard }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+}
+
+#[repr(align(64))]
+pub(crate) struct StripedShard<T>(pub(crate) StripedRwLock<T>);
+
+
 pub(crate) const ROW_LEASE_CHUNK: usize = 64;
 pub(crate) const BYTE_LEASE_CHUNK: usize = 64 * 1024;
 

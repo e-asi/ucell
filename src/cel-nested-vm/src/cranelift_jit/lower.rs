@@ -3036,6 +3036,7 @@ pub(super) fn compile_function(
     };
 
     let mut selected = dispatch_skipped;
+    let mut threaded_targets = vec![false; func.blocks.len()];
     let mut rpo_pos: Vec<usize> = vec![usize::MAX; func.blocks.len()];
     for (pos, &b) in rpo.iter().enumerate() {
         rpo_pos[b] = pos;
@@ -4090,6 +4091,7 @@ pub(super) fn compile_function(
                         let base_name = name.strip_prefix("__cel_mono_").unwrap_or(name);
                         let list_fn = base_name
                             .strip_prefix("std_list::")
+                            .or_else(|| base_name.strip_prefix("std_list__"))
                             .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"));
                         if let Some(lf) = list_fn {
                             if lf.starts_with("pattern_is_cons") && args.len() == 1 {
@@ -4115,17 +4117,28 @@ pub(super) fn compile_function(
                                     continue;
                                 }
                             }
-                            if lf.starts_with("pattern_tail")
+                            let is_pattern_tail = lf.starts_with("pattern_tail");
+                            let is_read_pattern_tail = lf.starts_with("read_pattern_tail");
+                            if (is_pattern_tail || is_read_pattern_tail)
                                 && args.len() == 1
                                 && !needs_deep_clone(&func.kinds[dest.0])
                             {
                                 let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                                     .ok_or("unsupported list pattern_tail dest shape")?;
                                 let n_slots = dest_layout.slots.len();
-                                if n_slots <= 4 && regs[args[0].0].len() >= 2 {
-                                    let tag = regs[args[0].0][0];
+                                let arg_ok = if is_read_pattern_tail {
+                                    regs[args[0].0].len() == 1
+                                } else {
+                                    regs[args[0].0].len() >= 2
+                                };
+                                if n_slots <= 4 && arg_ok {
                                     let handle = *regs[args[0].0].last().unwrap();
-                                    let is_cons = builder.ins().icmp_imm(IntCC::NotEqual, tag, 0);
+                                    let is_cons = if is_read_pattern_tail {
+                                        builder.ins().iconst(types::I8, 1)
+                                    } else {
+                                        let tag = regs[args[0].0][0];
+                                        builder.ins().icmp_imm(IntCC::NotEqual, tag, 0)
+                                    };
                                     let fast_blk = builder.create_block();
                                     let slow_blk = builder.create_block();
                                     builder.set_cold_block(slow_blk);
@@ -5225,7 +5238,8 @@ pub(super) fn compile_function(
                         }
                     }
                     if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, target.0, &const_ints, None) {
-                        builder.ins().jump(mir_blocks[threaded], &[]);
+                        threaded_targets[threaded] = true;
+                            builder.ins().jump(mir_blocks[threaded], &[]);
                         continue;
                     }
                 }
@@ -5297,6 +5311,7 @@ pub(super) fn compile_function(
                     let chosen = if c != 0 { *yes } else { *no };
                     if !copies.contains_key(&(b_idx, chosen.0)) {
                         if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, chosen.0, &const_ints, None) {
+                            threaded_targets[threaded] = true;
                             builder.ins().jump(mir_blocks[threaded], &[]);
                             continue;
                         }
@@ -5312,13 +5327,26 @@ pub(super) fn compile_function(
                     }
                     _ => false,
                 };
-                if !join_needs_copy {
+                if !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
                     if let Some((join, args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
                         &needs_safepoint, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
                         selected[yes.0] = true;
                         selected[no.0] = true;
                         builder.ins().jump(mir_blocks[join.0], &args);
                         continue;
+                    }
+                    if let Some((join, args, interior)) = super::branches::select_diamond(
+                        func, b_idx, *yes, *no, &predecessors, &needs_safepoint, &costs,
+                        &block_phis, &copies, &threaded_targets, &safe_midpoint_ops, &mut const_ints,
+                        &mut builder, cond, &mut regs, fault_block,
+                    ) {
+                        if !split_loops.contains_key(&join.0) {
+                            for b in interior {
+                                selected[b] = true;
+                            }
+                            builder.ins().jump(mir_blocks[join.0], &args);
+                            continue;
+                        }
                     }
                 }
                 let yes_copy = copies.contains_key(&(b_idx, yes.0));
@@ -5368,7 +5396,7 @@ pub(super) fn compile_function(
                             const_ints[r.0] = prev_alias_const.unwrap();
                         }
                         if let Some(threaded) = res {
-                            (mir_blocks[threaded], Vec::new())
+                            { threaded_targets[threaded] = true; (mir_blocks[threaded], Vec::new()) }
                         } else {
                             (mir_blocks[yes.0], emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?)
                         }
@@ -5387,7 +5415,7 @@ pub(super) fn compile_function(
                             const_ints[r.0] = prev_alias_const.unwrap();
                         }
                         if let Some(threaded) = res {
-                            (mir_blocks[threaded], Vec::new())
+                            { threaded_targets[threaded] = true; (mir_blocks[threaded], Vec::new()) }
                         } else {
                             (mir_blocks[no.0], emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?)
                         }

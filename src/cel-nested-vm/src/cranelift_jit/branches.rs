@@ -254,6 +254,424 @@ pub(super) fn select_increment(
     Some((join, args))
 }
 
+
+/// If-convert a small, pure/guarded scalar diamond or branch chain (e.g. `case`
+/// literals, `if` chains, guarded comparisons) into branchless `select` (`cmov`).
+pub(super) fn select_diamond(
+    f: &Function,
+    root_idx: usize,
+    yes: MirBlock,
+    no: MirBlock,
+    predecessors: &[usize],
+    safepoints: &[bool],
+    costs: &[u64],
+    block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+    copies: &std::collections::HashMap<(usize, usize), HashSet<Reg>>,
+    threaded_targets: &[bool],
+    safe_ops: &HashSet<Reg>,
+    const_ints: &mut [Option<u64>],
+    builder: &mut FunctionBuilder,
+    root_cond: ClifVal,
+    regs: &mut [Vec<ClifVal>],
+    fault: Block,
+) -> Option<(MirBlock, Vec<ClifVal>, Vec<usize>)> {
+    use celc_mir::nested::Unary;
+    use celc_parser::bitwise::Bitwise;
+    use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+
+    if yes == no {
+        return None;
+    }
+
+    let find_join = |start: MirBlock| -> Option<MirBlock> {
+        let mut cur = start;
+        for _ in 0..16 {
+            if predecessors[cur.0] != 1 {
+                return Some(cur);
+            }
+            match f.blocks[cur.0].exit.as_ref()? {
+                Exit::Jump(next) => cur = *next,
+                Exit::Branch { yes: y, .. } => cur = *y,
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let join = find_join(yes).or_else(|| find_join(no))?;
+    if join.0 == root_idx || block_phis[join.0].is_empty() {
+        return None;
+    }
+
+    enum RegionNode {
+        Leaf { pred_block: MirBlock },
+        Jump { block: usize, next: Box<RegionNode> },
+        Branch { block: usize, cond_reg: Reg, yes: Box<RegionNode>, no: Box<RegionNode> },
+    }
+
+    let is_scalar_int = |s: &ValueShape| matches!(s, ValueShape::I64 | ValueShape::U64);
+    let is_scalar_cmp = |s: &ValueShape| {
+        matches!(s, ValueShape::I64 | ValueShape::U64 | ValueShape::Bool | ValueShape::Narrow(_) | ValueShape::Float(_))
+    };
+
+    let op_admissible = |op: &Op, local_consts: &std::collections::HashMap<Reg, u64>| -> bool {
+        match op {
+            Op::Const { dest, value } => {
+                matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
+                    && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_))
+            }
+            Op::Clone { source, .. } => is_scalar_cmp(&f.kinds[source.0]),
+            Op::Equal { left, .. } => is_scalar_cmp(&f.kinds[left.0]),
+            Op::Unary { op: u_op, value, .. } => {
+                let s = &f.kinds[value.0];
+                match u_op {
+                    Unary::Not => matches!(s, ValueShape::Bool),
+                    Unary::BitNot => is_scalar_int(s),
+                    Unary::Neg => matches!(s, ValueShape::Float(_)),
+                    _ => false,
+                }
+            }
+            Op::Binary { op: b_op, left, right, .. } => {
+                let s = &f.kinds[left.0];
+                if is_scalar_int(s) {
+                    match b_op {
+                        Binary::Bits(Bitwise::And | Bitwise::Or | Bitwise::Xor)
+                        | Binary::NotEqual
+                        | Binary::Less
+                        | Binary::LessEqual
+                        | Binary::Greater
+                        | Binary::GreaterEqual => true,
+                        Binary::Bits(Bitwise::Left | Bitwise::Right) => {
+                            let shift = const_ints[right.0].or_else(|| local_consts.get(right).copied());
+                            shift.is_some_and(|v| v < 64)
+                        }
+                        Binary::Add | Binary::Subtract => true,
+                        _ => false,
+                    }
+                } else if matches!(s, ValueShape::Float(_)) {
+                    matches!(
+                        b_op,
+                        Binary::Add
+                            | Binary::Subtract
+                            | Binary::Multiply
+                            | Binary::Divide
+                            | Binary::NotEqual
+                            | Binary::Less
+                            | Binary::LessEqual
+                            | Binary::Greater
+                            | Binary::GreaterEqual
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    let mut interior: Vec<usize> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut local_consts: std::collections::HashMap<Reg, u64> = std::collections::HashMap::new();
+    let mut leaf_preds: Vec<MirBlock> = Vec::new();
+
+    fn build_node(
+        f: &Function,
+        join: MirBlock,
+        parent_blk: usize,
+        target: MirBlock,
+        predecessors: &[usize],
+        safepoints: &[bool],
+        costs: &[u64],
+        block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+        copies: &std::collections::HashMap<(usize, usize), HashSet<Reg>>,
+        threaded_targets: &[bool],
+        interior: &mut Vec<usize>,
+        seen: &mut HashSet<usize>,
+        local_consts: &mut std::collections::HashMap<Reg, u64>,
+        leaf_preds: &mut Vec<MirBlock>,
+        op_admissible: &dyn Fn(&Op, &std::collections::HashMap<Reg, u64>) -> bool,
+    ) -> Option<RegionNode> {
+        if target == join {
+            if copies.contains_key(&(parent_blk, join.0)) {
+                return None;
+            }
+            leaf_preds.push(MirBlock(parent_blk));
+            return Some(RegionNode::Leaf { pred_block: MirBlock(parent_blk) });
+        }
+        let b = target.0;
+        if interior.len() >= 12
+            || !seen.insert(b)
+            || predecessors[b] != 1
+            || safepoints[b]
+            || costs[b] != 0
+            || !block_phis[b].is_empty()
+            || copies.contains_key(&(parent_blk, b))
+            || threaded_targets[b]
+        {
+            return None;
+        }
+        let blk = &f.blocks[b];
+        if blk.operations.len() > 16 {
+            return None;
+        }
+        for op in &blk.operations {
+            if !op_admissible(op, local_consts) {
+                return None;
+            }
+            if let Op::Const { dest, value } = op {
+                match value {
+                    Value::I64(v) => { local_consts.insert(*dest, *v as u64); }
+                    Value::U64(v) => { local_consts.insert(*dest, *v); }
+                    Value::Bool(v) => { local_consts.insert(*dest, u64::from(*v)); }
+                    _ => {}
+                }
+            }
+        }
+        interior.push(b);
+        match blk.exit.as_ref()? {
+            Exit::Jump(next) => {
+                let child = build_node(
+                    f, join, b, *next, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    interior, seen, local_consts, leaf_preds, op_admissible,
+                )?;
+                Some(RegionNode::Jump { block: b, next: Box::new(child) })
+            }
+            Exit::Branch { condition, yes, no } => {
+                let y = build_node(
+                    f, join, b, *yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    interior, seen, local_consts, leaf_preds, op_admissible,
+                )?;
+                let n = build_node(
+                    f, join, b, *no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    interior, seen, local_consts, leaf_preds, op_admissible,
+                )?;
+                Some(RegionNode::Branch { block: b, cond_reg: *condition, yes: Box::new(y), no: Box::new(n) })
+            }
+            _ => None,
+        }
+    }
+
+    let yes_node = build_node(
+        f, join, root_idx, yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+        &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &op_admissible,
+    )?;
+    let no_node = build_node(
+        f, join, root_idx, no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+        &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &op_admissible,
+    )?;
+
+    if interior.is_empty() {
+        return None;
+    }
+
+    let join_ops = &f.blocks[join.0].operations;
+    for op in join_ops {
+        let Op::Phi { dest, sources } = op else { break };
+        if !is_scalar_cmp(&f.kinds[dest.0]) {
+            return None;
+        }
+        for &pred in &leaf_preds {
+            if !sources.iter().any(|(b, _)| *b == pred) {
+                return None;
+            }
+        }
+    }
+
+    fn emit_block_ops(
+        f: &Function,
+        b: usize,
+        taken: ClifVal,
+        safe_ops: &HashSet<Reg>,
+        const_ints: &mut [Option<u64>],
+        builder: &mut FunctionBuilder,
+        regs: &mut [Vec<ClifVal>],
+        any_ov: &mut Option<ClifVal>,
+    ) {
+        for op in &f.blocks[b].operations {
+            match op {
+                Op::Const { dest, value } => {
+                    let v = match value {
+                        Value::I64(x) => { const_ints[dest.0] = Some(*x as u64); builder.ins().iconst(types::I64, *x) }
+                        Value::U64(x) => { const_ints[dest.0] = Some(*x); builder.ins().iconst(types::I64, *x as i64) }
+                        Value::Bool(x) => { const_ints[dest.0] = Some(u64::from(*x)); builder.ins().iconst(types::I8, i64::from(*x)) }
+                        _ => unreachable!(),
+                    };
+                    regs[dest.0] = vec![v];
+                }
+                Op::Clone { dest, source } => {
+                    regs[dest.0] = regs[source.0].clone();
+                }
+                Op::Equal { dest, left, right } => {
+                    let a = regs[left.0][0];
+                    let b = regs[right.0][0];
+                    let eq = if matches!(f.kinds[left.0], ValueShape::Float(_)) {
+                        builder.ins().fcmp(FloatCC::Equal, a, b)
+                    } else {
+                        builder.ins().icmp(IntCC::Equal, a, b)
+                    };
+                    regs[dest.0] = vec![eq];
+                }
+                Op::Unary { dest, op: u_op, value } => {
+                    let v = regs[value.0][0];
+                    let out = match u_op {
+                        Unary::Not => builder.ins().bxor_imm(v, 1),
+                        Unary::BitNot => builder.ins().bnot(v),
+                        Unary::Neg => builder.ins().fneg(v),
+                        _ => unreachable!(),
+                    };
+                    regs[dest.0] = vec![out];
+                }
+                Op::Binary { dest, op: b_op, left, right } => {
+                    let a = regs[left.0][0];
+                    let b_val = regs[right.0][0];
+                    let s = &f.kinds[left.0];
+                    let out = if matches!(s, ValueShape::Float(_)) {
+                        match b_op {
+                            Binary::Add => builder.ins().fadd(a, b_val),
+                            Binary::Subtract => builder.ins().fsub(a, b_val),
+                            Binary::Multiply => builder.ins().fmul(a, b_val),
+                            Binary::Divide => builder.ins().fdiv(a, b_val),
+                            Binary::NotEqual => builder.ins().fcmp(FloatCC::NotEqual, a, b_val),
+                            Binary::Less => builder.ins().fcmp(FloatCC::LessThan, a, b_val),
+                            Binary::LessEqual => builder.ins().fcmp(FloatCC::LessThanOrEqual, a, b_val),
+                            Binary::Greater => builder.ins().fcmp(FloatCC::GreaterThan, a, b_val),
+                            Binary::GreaterEqual => builder.ins().fcmp(FloatCC::GreaterThanOrEqual, a, b_val),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let signed = *s == ValueShape::I64;
+                        match b_op {
+                            Binary::Bits(Bitwise::And) => builder.ins().band(a, b_val),
+                            Binary::Bits(Bitwise::Or) => builder.ins().bor(a, b_val),
+                            Binary::Bits(Bitwise::Xor) => builder.ins().bxor(a, b_val),
+                            Binary::Bits(Bitwise::Left) => builder.ins().ishl(a, b_val),
+                            Binary::Bits(Bitwise::Right) => if signed { builder.ins().sshr(a, b_val) } else { builder.ins().ushr(a, b_val) },
+                            Binary::NotEqual => builder.ins().icmp(IntCC::NotEqual, a, b_val),
+                            Binary::Less => builder.ins().icmp(if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan }, a, b_val),
+                            Binary::LessEqual => builder.ins().icmp(if signed { IntCC::SignedLessThanOrEqual } else { IntCC::UnsignedLessThanOrEqual }, a, b_val),
+                            Binary::Greater => builder.ins().icmp(if signed { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan }, a, b_val),
+                            Binary::GreaterEqual => builder.ins().icmp(if signed { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual }, a, b_val),
+                            Binary::Add => {
+                                if safe_ops.contains(dest) {
+                                    builder.ins().iadd(a, b_val)
+                                } else {
+                                    let (res, ov) = if signed {
+                                        builder.ins().sadd_overflow(a, b_val)
+                                    } else {
+                                        builder.ins().uadd_overflow(a, b_val)
+                                    };
+                                    let bad = builder.ins().band(taken, ov);
+                                    *any_ov = Some(match *any_ov {
+                                        Some(prev) => builder.ins().bor(prev, bad),
+                                        None => bad,
+                                    });
+                                    res
+                                }
+                            }
+                            Binary::Subtract => {
+                                if safe_ops.contains(dest) {
+                                    builder.ins().isub(a, b_val)
+                                } else {
+                                    let (res, ov) = if signed {
+                                        builder.ins().ssub_overflow(a, b_val)
+                                    } else {
+                                        builder.ins().usub_overflow(a, b_val)
+                                    };
+                                    let bad = builder.ins().band(taken, ov);
+                                    *any_ov = Some(match *any_ov {
+                                        Some(prev) => builder.ins().bor(prev, bad),
+                                        None => bad,
+                                    });
+                                    res
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    regs[dest.0] = vec![out];
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn emit_region(
+        f: &Function,
+        node: &RegionNode,
+        taken: ClifVal,
+        safe_ops: &HashSet<Reg>,
+        const_ints: &mut [Option<u64>],
+        builder: &mut FunctionBuilder,
+        regs: &mut [Vec<ClifVal>],
+        any_ov: &mut Option<ClifVal>,
+    ) {
+        match node {
+            RegionNode::Leaf { .. } => {}
+            RegionNode::Jump { block, next } => {
+                emit_block_ops(f, *block, taken, safe_ops, const_ints, builder, regs, any_ov);
+                emit_region(f, next, taken, safe_ops, const_ints, builder, regs, any_ov);
+            }
+            RegionNode::Branch { block, cond_reg, yes, no } => {
+                emit_block_ops(f, *block, taken, safe_ops, const_ints, builder, regs, any_ov);
+                let c = regs[cond_reg.0][0];
+                let taken_yes = builder.ins().band(taken, c);
+                let not_c = builder.ins().bxor_imm(c, 1);
+                let taken_no = builder.ins().band(taken, not_c);
+                emit_region(f, yes, taken_yes, safe_ops, const_ints, builder, regs, any_ov);
+                emit_region(f, no, taken_no, safe_ops, const_ints, builder, regs, any_ov);
+            }
+        }
+    }
+
+    let taken_yes = root_cond;
+    let taken_no = builder.ins().bxor_imm(root_cond, 1);
+    let mut any_ov: Option<ClifVal> = None;
+    emit_region(f, &yes_node, taken_yes, safe_ops, const_ints, builder, regs, &mut any_ov);
+    emit_region(f, &no_node, taken_no, safe_ops, const_ints, builder, regs, &mut any_ov);
+    if let Some(bad) = any_ov {
+        trap_if(builder, bad, fault, FAULT_ARITHMETIC);
+    }
+
+    fn eval_phi(
+        node: &RegionNode,
+        sources: &[(MirBlock, Reg)],
+        builder: &mut FunctionBuilder,
+        regs: &[Vec<ClifVal>],
+    ) -> ClifVal {
+        match node {
+            RegionNode::Leaf { pred_block } => {
+                let r = sources.iter().find(|(b, _)| *b == *pred_block).unwrap().1;
+                regs[r.0][0]
+            }
+            RegionNode::Jump { next, .. } => eval_phi(next, sources, builder, regs),
+            RegionNode::Branch { cond_reg, yes, no, .. } => {
+                let vy = eval_phi(yes, sources, builder, regs);
+                let vn = eval_phi(no, sources, builder, regs);
+                if vy == vn {
+                    vy
+                } else {
+                    let c = regs[cond_reg.0][0];
+                    builder.ins().select(c, vy, vn)
+                }
+            }
+        }
+    }
+
+    let mut args = Vec::new();
+    for op in join_ops {
+        let Op::Phi { sources, .. } = op else { break };
+        let vy = eval_phi(&yes_node, sources, builder, regs);
+        let vn = eval_phi(&no_node, sources, builder, regs);
+        args.push(if vy == vn {
+            vy
+        } else {
+            builder.ins().select(root_cond, vy, vn)
+        });
+    }
+
+    Some((join, args, interior))
+}
+
 /// O(1) open-addressing hash table mapping sparse 64-bit integer keys to
 /// compact dense arm indices `0..targets.len()` (or `default_idx` on miss)
 /// for Cranelift `br_table` lowering of large dynamic `case`/multi-clause BSTs.

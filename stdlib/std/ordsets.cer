@@ -47,8 +47,13 @@ add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
 
 /// 删除指定元素，对应 Erlang `ordsets:del_element/2`。
 del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
+    n = len(s),
+    if n > 0 andalso s[0] == elem ->
+        _ = vec_remove(s, 0),
+        return s;
+    end,
     lo: u64 = 0,
-    hi: u64 = len(s),
+    hi: u64 = n,
     while lo < hi {
         mid = lo + (hi - lo) / 2;
         if s[mid] == elem ->
