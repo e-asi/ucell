@@ -393,6 +393,30 @@ async fn v2_rich_views_sorting_detail_state_trace_filter_and_stop_actor() {
         .iter()
         .any(|f| f[0] == "label" && f[1] == "\"alpha\""));
     assert!(detail["relations"].is_object());
+    for (section, key) in [
+        ("overview", "groups"),
+        ("messages", "queue"),
+        ("dictionary", "pdict"),
+        ("stack", "rows"),
+        ("state", "state"),
+    ] {
+        let part = request_view(
+            &mut ws,
+            &json!({"v":2,"view":"detail","actor":id1.to_string(),"section":section}),
+        )
+        .await;
+        assert_eq!(part[key], detail[key]);
+        for preview in ["state", "queue", "pdict"] {
+            assert_eq!(part.get(preview).is_some(), key == preview);
+        }
+        assert_eq!(part.get("relations").is_some(), section == "overview");
+    }
+    let load = request_view(&mut ws, &json!({"v":2,"view":"load","cursor":"1"})).await;
+    let clocks = load["schedulerCpu"]["threads"].as_array().unwrap();
+    assert_eq!(clocks.len(), 2);
+    assert_eq!(load["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(load["rows"][0]["cells"][0], 1);
+    assert_eq!(&load["rows"][0]["cpu"], &clocks[1]);
 
     // 6. Names & tree views respond cleanly
     let names_view = request_view(&mut ws, &json!({"v":2,"view":"names"})).await;

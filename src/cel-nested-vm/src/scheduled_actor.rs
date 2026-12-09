@@ -769,16 +769,16 @@ impl Runnable for WakeActor{
 impl ScheduledActor{
  fn diagnostic(&self)->ActorDiagnostic{
   match self.state.try_lock(){
-   Ok(state)=>self.diagnostic_locked(Some(&state)),
-   Err(std::sync::TryLockError::Poisoned(error))=>self.diagnostic_locked(Some(&error.into_inner())),
-   Err(std::sync::TryLockError::WouldBlock)=>self.diagnostic_locked(None),
+   Ok(state)=>self.diagnostic_locked(Some(&state),true),
+   Err(std::sync::TryLockError::Poisoned(error))=>self.diagnostic_locked(Some(&error.into_inner()),true),
+   Err(std::sync::TryLockError::WouldBlock)=>self.diagnostic_locked(None,true),
   }
  }
- fn diagnostic_locked(&self,state:Option<&State>)->ActorDiagnostic{
+ fn diagnostic_locked(&self,state:Option<&State>,include_stack:bool)->ActorDiagnostic{
   let mut diagnostic=ActorDiagnostic{directory_hash:None,turn_id:None,id:self.id,actor_type:self.actor_type,status:"busy",pending:None,handler:None,code_version:None,schema_version:None,release:None,deadline_ms:None,stack:vec![]};
   let Some(state)=state else{return diagnostic};
   let pending=self.pending_locked(state);
-  let image=state.core.code_image();let(handler,stack)=state.core.diagnostic_stack();
+  let image=state.core.code_image();let(handler,stack)=state.core.diagnostic_stack(include_stack);
   diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some(){"waiting"}else if pending>0{"runnable"}else{"idle"};
   diagnostic.pending=Some(pending);diagnostic.handler=handler;diagnostic.stack=stack;
   diagnostic.turn_id=state.core.current_turn_id();

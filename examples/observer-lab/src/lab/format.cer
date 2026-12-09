@@ -1,0 +1,5 @@
+module lab.format;
+
+pub fn number(value: u64) -> String {
+    return std::json::stringify(std::json::unsigned(value));
+}

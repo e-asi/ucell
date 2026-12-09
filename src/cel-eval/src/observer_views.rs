@@ -1,9 +1,16 @@
 //! One WebSocket request samples exactly one visible view. IDs travel as strings.
 use super::{cursor, hex, host, json, list_page, utf8_preview, Handle, Json, Modules, Names, SocketAddr, PAGE};
-use cel_nested_vm::scheduled_actor::observer::{ObserverResource, TraceSession};
+use cel_nested_vm::scheduled_actor::observer::{ActorDetailSection, ObserverResource, TraceSession};
 type Response = Result<Option<Json>, &'static str>;
 fn group(title: &str, fields: Json) -> Json {
     json!({"title":title,"fields":fields})
+}
+fn budget_field(label: &str, bytes: usize) -> Json {
+    if bytes == usize::MAX {
+        json!([label, "无上限"])
+    } else {
+        json!([label, bytes, "B"])
+    }
 }
 fn page(mut records: Vec<(u64, Json)>) -> Json {
     let more = records.len() > PAGE;
@@ -94,6 +101,20 @@ pub(super) async fn sample(
                 .iter()
                 .map(|w| w.0)
                 .fold(injector, usize::saturating_add);
+            let pct = |used: usize, lim: usize| -> String {
+                if lim == 0 {
+                    format!("{used} / {lim}")
+                } else {
+                    format!("{used} / {lim} ({} % used)", used.saturating_mul(100) / lim)
+                }
+            };
+            let atom_cnt = celc_mir::atom::atom_count();
+            let atom_lim = celc_mir::atom::configured_limit();
+            data["statusBar"] = json!({
+                "processes": s.actors,
+                "tables": s.tables,
+                "domain": domain.to_string()
+            });
             data["groups"] = json!([
                 group(
                     "System and Architecture · 系统与架构",
@@ -152,22 +173,15 @@ pub(super) async fn sample(
                 group(
                     "System statistics / limit · 资源与上限",
                     json!([
-                        ["Actors", format!("{} / {}", s.actors, max)],
+                        ["Actors", pct(s.actors, max)],
                         ["注册名 / 监督组", format!("{} / {}", life.names, life.groups)],
-                        [
-                            "Atoms",
-                            format!(
-                                "{} / {}",
-                                celc_mir::atom::atom_count(),
-                                celc_mir::atom::configured_limit()
-                            )
-                        ],
+                        ["Atoms", pct(atom_cnt, atom_lim)],
                         ["共享表", s.tables],
                         [
                             "I/O 句柄",
-                            io.as_ref().map(|x| format!("{} / {}", x.0.sockets, x.4))
+                            io.as_ref().map(|x| pct(x.0.sockets, x.4))
                         ],
-                        ["回复内存预算", s.waits.reply_budget, "B"]
+                        budget_field("回复内存预算", s.waits.reply_budget)
                     ])
                 )
             ]);
@@ -181,6 +195,19 @@ pub(super) async fn sample(
                 .iter()
                 .map(|w| w.0)
                 .fold(injector, usize::saturating_add);
+            let io = available!(h.io());
+            data["memorySeries"] = json!({
+                "rss": host.rss,
+                "peak": host.peak,
+                "commit": host.commit,
+                "atoms": celc_mir::atom::atom_name_bytes(),
+                "waits": summary.waits.reply_bytes,
+                "io": io.as_ref().map(|x| x.0.request_bytes)
+            });
+            data["ioSeries"] = json!({
+                "read": host.read,
+                "write": host.write
+            });
             data["charts"] = json!([
                 ["cpu", "进程 CPU", "%", host.cpu_us, "cpu"],
                 ["queue", "调度队列", "项", queue],
@@ -191,7 +218,8 @@ pub(super) async fn sample(
                 ["waits", "待唤醒等待项", "项", summary.waits.pending]
             ]);
             let start = after.unwrap_or(0).min(usize::MAX as u64) as usize;
-            let cpu = available!(h.worker_cpu_micros(start, PAGE));
+            let (sampled_at_ms, cpu) = available!(h.scheduler_cpu());
+            data["schedulerCpu"] = json!({"atMs": sampled_at_ms, "threads": cpu});
             data["rows"] = json!(workers
                 .iter()
                 .enumerate()
@@ -200,7 +228,7 @@ pub(super) async fn sample(
                 .map(|(i, (n, idle))| json!({
                     "cells": [i, if *idle { "parked" } else { "awake" }, n],
                     "status": if *idle { "parked" } else { "awake" },
-                    "cpu": cpu.get(i - start).copied().flatten()
+                    "cpu": cpu.get(i).copied().flatten()
                 }))
                 .collect::<Vec<_>>());
             let end = after.unwrap_or(0).saturating_add(PAGE as u64);
@@ -237,6 +265,18 @@ pub(super) async fn sample(
                 .saturating_add(io_bytes)
                 .saturating_add(page_table_bytes);
             let other_rss = host.rss.unwrap_or(known).saturating_sub(known);
+            data["allocators"] = json!([
+                ["process", host.rss, host.commit, host.peak],
+                ["tables_page", page_table_bytes, Json::Null, Json::Null],
+                ["atoms", atom_bytes, Json::Null, Json::Null],
+                [
+                    "replies",
+                    reply_bytes,
+                    (waits.reply_budget != usize::MAX).then_some(waits.reply_budget),
+                    Json::Null
+                ],
+                ["io", io.as_ref().map(|x| x.0.request_bytes), io.as_ref().map(|x| x.3), Json::Null]
+            ]);
             data["breakdown"] = json!([
                 ["共享表载荷(本页)", page_table_bytes, "#167491"],
                 ["Atom 名称", atom_bytes, "#2a9d8f"],
@@ -265,7 +305,7 @@ pub(super) async fn sample(
                     "VM 内存归属",
                     json!([
                         ["等待回复", waits.reply_bytes, "B"],
-                        ["回复预算", waits.reply_budget, "B"],
+                        budget_field("回复预算", waits.reply_budget),
                         ["I/O 预留", io.as_ref().map(|x| x.0.request_bytes), "B"],
                         ["Atom 名称载荷", celc_mir::atom::atom_name_bytes(), "B"],
                         ["共享表数量", data["total"]]
@@ -407,95 +447,116 @@ pub(super) async fn sample(
         }
         Some("actors" | "tables" | "rows") => return list_page(h, q, names),
         Some("detail") => {
+            use ActorDetailSection::*;
             let id = ident(q, "actor")?;
-            let full = available!(h.detail_full(id)?);
+            let section = match q["section"].as_str() {
+                Some("overview") => Some(Overview),
+                Some("messages") => Some(Messages),
+                Some("dictionary") => Some(Dictionary),
+                Some("stack") => Some(Stack),
+                Some("state") => Some(State),
+                Some(_) => return Err("Unknown Actor detail section"),
+                None => None,
+            };
+            let includes = |item| section.is_none_or(|section| section == item);
+            let full = available!(h.detail_section(id, section)?);
             let a = &full.diagnostic;
-            let rel = &full.relations;
-            let stats = (!full.stats.jit_unaccounted).then_some(full.stats);
-            let reg_label = if rel.registered_names.is_empty() {
-                Json::Null
-            } else {
-                json!(rel.registered_names.join(", "))
-            };
-            let mailbox_cap = if full.mailbox.0 == 0 {
-                format!("{} B / 无上限", full.mailbox.1)
-            } else {
-                format!("{} B / {} 条上限", full.mailbox.1, full.mailbox.0)
-            };
-            data["groups"] = json!([
-                group(
-                    "进程信息",
-                    json!([
-                        ["Actor ID", id.to_string()],
-                        ["注册名", reg_label],
-                        ["类型", full.name.as_ref()],
-                        ["状态", a.status],
-                        ["待处理消息", a.pending],
-                        ["邮箱缓冲", mailbox_cap],
-                        ["进程字典", format!("{} 项 / {} B", full.pdict_entries, full.pdict_bytes)],
-                        ["当前处理函数", a.handler],
-                        ["调用序号", a.turn_id.map(|n| n.to_string())],
-                        ["当前 / 最近燃料", stats.map(|s| s.fuel_used)],
-                        ["该调用内存峰值", stats.map(|s| s.peak_memory_bytes), "B"],
-                        ["代码版本", a.code_version],
-                        ["状态模式版本", a.schema_version],
-                        ["距截止", a.deadline_ms, "ms"]
-                    ])
-                ),
-                group(
-                    "生命周期与监督关系",
-                    json!([
-                        ["Trap Exit", rel.trap_exit],
-                        ["待处理退出信号", rel.exit_signals],
-                        ["监督者 ID", rel.supervisor.map(|s| s.to_string())],
-                        ["受监管子项", rel.children.len()],
-                        ["Links 数量", rel.links.len()],
-                        ["Monitors（监控他人）", rel.monitors_out.len()],
-                        ["Monitored By（被监控）", rel.monitored_by.len()]
-                    ])
-                )
-            ]);
-            data["relations"] = json!({
-                "supervisor": rel.supervisor.map(|s| s.to_string()),
-                "links": rel.links.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
-                "monitorsOut": rel.monitors_out.iter().map(|(r, t)| json!([r.to_string(), t.to_string()])).collect::<Vec<_>>(),
-                "monitoredBy": rel.monitored_by.iter().map(|(r, o)| json!([r.to_string(), o.to_string()])).collect::<Vec<_>>(),
-                "children": rel.children.iter().map(|(spec, cur, phase)| json!([spec.to_string(), cur.map(|c| c.to_string()), phase])).collect::<Vec<_>>()
-            });
-            data["state"] = json!(full
-                .state_preview
-                .into_iter()
-                .map(|(k, v)| json!([k, v]))
-                .collect::<Vec<_>>());
-            data["pdict"] = json!(full
-                .pdict
-                .into_iter()
-                .map(|(k, kl, v, vl)| {
-                    let mut kh = hex(&k);
-                    if k.len() < kl { kh.push('…'); }
-                    let mut vh = hex(&v);
-                    if v.len() < vl { vh.push('…'); }
-                    json!({
-                        "keyHex": kh,
-                        "keyText": utf8_preview(&k, kl),
-                        "keyLen": kl,
-                        "valHex": vh,
-                        "valText": utf8_preview(&v, vl),
-                        "valLen": vl
+            if includes(Overview) {
+                let rel = &full.relations;
+                let stats = (!full.stats.jit_unaccounted).then_some(full.stats);
+                let reg_label = if rel.registered_names.is_empty() {
+                    Json::Null
+                } else {
+                    json!(rel.registered_names.join(", "))
+                };
+                let mailbox_cap = if full.mailbox.0 == 0 {
+                    format!("{} B / 无上限", full.mailbox.1)
+                } else {
+                    format!("{} B / {} 条上限", full.mailbox.1, full.mailbox.0)
+                };
+                data["groups"] = json!([
+                    group(
+                        "进程信息",
+                        json!([
+                            ["Actor ID", id.to_string()],
+                            ["注册名", reg_label],
+                            ["类型", full.name.as_ref()],
+                            ["状态", a.status],
+                            ["待处理消息", a.pending],
+                            ["邮箱缓冲", mailbox_cap],
+                            ["进程字典", format!("{} 项 / {} B", full.pdict_entries, full.pdict_bytes)],
+                            ["当前处理函数", a.handler],
+                            ["调用序号", a.turn_id.map(|n| n.to_string())],
+                            ["当前 / 最近燃料", stats.map(|s| s.fuel_used)],
+                            ["该调用内存峰值", stats.map(|s| s.peak_memory_bytes), "B"],
+                            ["代码版本", a.code_version],
+                            ["状态模式版本", a.schema_version],
+                            ["距截止", a.deadline_ms, "ms"]
+                        ])
+                    ),
+                    group(
+                        "生命周期与监督关系",
+                        json!([
+                            ["Trap Exit", rel.trap_exit],
+                            ["待处理退出信号", rel.exit_signals],
+                            ["监督者 ID", rel.supervisor.map(|s| s.to_string())],
+                            ["受监管子项", rel.children.len()],
+                            ["Links 数量", rel.links.len()],
+                            ["Monitors（监控他人）", rel.monitors_out.len()],
+                            ["Monitored By（被监控）", rel.monitored_by.len()]
+                        ])
+                    )
+                ]);
+                data["relations"] = json!({
+                    "supervisor": rel.supervisor.map(|s| s.to_string()),
+                    "links": rel.links.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                    "monitorsOut": rel.monitors_out.iter().map(|(r, t)| json!([r.to_string(), t.to_string()])).collect::<Vec<_>>(),
+                    "monitoredBy": rel.monitored_by.iter().map(|(r, o)| json!([r.to_string(), o.to_string()])).collect::<Vec<_>>(),
+                    "children": rel.children.iter().map(|(spec, cur, phase)| json!([spec.to_string(), cur.map(|c| c.to_string()), phase])).collect::<Vec<_>>()
+                });
+            }
+            if includes(State) {
+                data["state"] = json!(full
+                    .state_preview
+                    .into_iter()
+                    .map(|(k, v)| json!([k, v]))
+                    .collect::<Vec<_>>());
+            }
+            if includes(Dictionary) {
+                data["pdict"] = json!(full
+                    .pdict
+                    .into_iter()
+                    .map(|(k, kl, v, vl)| {
+                        let mut kh = hex(&k);
+                        if k.len() < kl { kh.push('…'); }
+                        let mut vh = hex(&v);
+                        if v.len() < vl { vh.push('…'); }
+                        json!({
+                            "keyHex": kh,
+                            "keyText": utf8_preview(&k, kl),
+                            "keyLen": kl,
+                            "valHex": vh,
+                            "valText": utf8_preview(&v, vl),
+                            "valLen": vl
+                        })
                     })
-                })
-                .collect::<Vec<_>>());
-            data["queue"] = json!(full
-                .queue
-                .into_iter()
-                .map(|(hid, hname, bytes)| json!([hid, hname, bytes]))
-                .collect::<Vec<_>>());
-            data["rows"] = json!(a
-                .stack
-                .iter()
-                .take(PAGE)
-                .map(|f| json!({"cells":[f.function,f.file,f.line,f.column,f.waiting_for]}))
-                .collect::<Vec<_>>());
+                    .collect::<Vec<_>>());
+            }
+            if includes(Messages) {
+                data["queue"] = json!(full
+                    .queue
+                    .into_iter()
+                    .map(|(hid, hname, bytes)| json!([hid, hname, bytes]))
+                    .collect::<Vec<_>>());
+            }
+            if includes(Stack) {
+                data["rows"] = json!(a
+                    .stack
+                    .iter()
+                    .take(PAGE)
+                    .map(|f| json!({"cells":[f.function,f.file,f.line,f.column,f.waiting_for]}))
+                    .collect::<Vec<_>>());
+            }
         }
         Some(view @ ("ports" | "sockets")) => {
             let after = cursor(q)?;

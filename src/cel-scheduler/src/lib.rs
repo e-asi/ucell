@@ -159,8 +159,14 @@ impl SchedulerHandle{
   (external_len,workers)
  }
  pub fn worker_cpu_micros(&self,start:usize,limit:usize)->Vec<Option<u64>>{
-  if self.shared.is_stopped(){return Vec::new();}
-  self.shared.observer_clocks.get().into_iter().flatten().skip(start).take(limit.min(65)).map(observer_clock::Clock::micros).collect()
+  self.worker_cpu_clocks().skip(start).take(limit.min(65)).map(observer_clock::Clock::micros).collect()
+ }
+ /// Read the optional cumulative CPU clock of every worker in scheduler order.
+ pub fn observer_worker_cpu_micros(&self)->Vec<Option<u64>>{
+  self.worker_cpu_clocks().map(observer_clock::Clock::micros).collect()
+ }
+ fn worker_cpu_clocks(&self)->impl Iterator<Item=&observer_clock::Clock>{
+  self.shared.observer_clocks.get().filter(|_|!self.shared.is_stopped()).into_iter().flatten()
  }
  pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
  /// Scheduler identity is the shared scheduling domain, not the number

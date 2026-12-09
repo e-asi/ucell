@@ -121,7 +121,7 @@ pub struct Runtime{
  /// Explicitly share the finite invocation's fuel across local Actors.
  pub async_snippet:bool,pub actor:Option<ActorEntry>,pub io:Option<cel_nested_vm::std_io::Config>,
  pub check_only:bool,
- pub max_actors:usize,pub mailbox_capacity:usize,
+ pub max_actors:usize,pub mailbox_capacity:usize,pub schedulers:usize,
  pub node:Option<cel_distributed::rpc_node::Config>,
  pub process:cel_nested_vm::process::Context,
  /// One-shot managed execution bounds draining after a shutdown request.
@@ -129,7 +129,7 @@ pub struct Runtime{
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
  pub native:Option<cel_nested_vm::native_segments::Config>,
 }
-impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:262_144,mailbox_capacity:0,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:262_144,mailbox_capacity:0,schedulers:1,node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}

@@ -598,9 +598,10 @@ impl Actor{
  pub(crate) fn at_handler_boundary(&self)->bool{self.current.is_none()}
  pub fn statistics(&self)->crate::eval::Stats{self.current.as_ref().map_or(self.last_stats,|active|active.frame.statistics())}
  pub(crate) fn current_turn_id(&self)->Option<u64>{self.current.as_ref().map(|active|active.turn.as_ref().map_or_else(||active.frame.turn_id(),|turn|turn.invocation))}
- pub(crate) fn diagnostic_stack(&self)->(Option<String>,Vec<owned_async::FrameLocation>){
+ pub(crate) fn diagnostic_stack(&self,include_stack:bool)->(Option<String>,Vec<owned_async::FrameLocation>){
   self.current.as_ref().map_or((None,vec![]),|active|(
-   self.plan.signature(active.call.handler_id).map(|handler|handler.name.clone()),active.frame.diagnostic_stack()))
+   self.plan.signature(active.call.handler_id).map(|handler|handler.name.clone()),
+   if include_stack{active.frame.diagnostic_stack()}else{Vec::new()}))
  }
  pub(crate) fn current_deadline(&self)->Option<Instant>{self.current.as_ref().and_then(|active|active.frame.deadline())}
  pub(crate) fn current_options(&self)->Option<owned_async::Options>{self.current.as_ref().map(|active|active.frame.execution_options())}

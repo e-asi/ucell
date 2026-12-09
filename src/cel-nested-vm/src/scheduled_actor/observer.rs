@@ -61,6 +61,15 @@ pub struct ActorDetail {
     pub relations: ActorRelations,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActorDetailSection {
+    Overview,
+    Messages,
+    Dictionary,
+    Stack,
+    State,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorSort {
     Id,
@@ -147,26 +156,42 @@ impl Handle {
         )))
     }
     pub fn detail_full(&self, id: u64) -> Result<Option<ActorDetail>, &'static str> {
+        self.detail_section(id, None)
+    }
+    pub fn detail_section(
+        &self,
+        id: u64,
+        section: Option<ActorDetailSection>,
+    ) -> Result<Option<ActorDetail>, &'static str> {
+        use ActorDetailSection::*;
+        let includes = |item| section.is_none_or(|section| section == item);
+        let overview = includes(Overview);
         let o = self.0.upgrade().ok_or("VM stopped")?;
         let (actor, relations) = {
             let Ok(s) = o.state.try_lock() else {
                 return Ok(None);
             };
             let actor = s.actors.get(&id).cloned().ok_or("Actor 已退出")?;
-            let relations = s.life.observer_actor_relations(id);
+            let relations = if overview {
+                s.life.observer_actor_relations(id)
+            } else {
+                ActorRelations::default()
+            };
             (actor, relations)
         };
         let Ok(s) = actor.state.try_lock() else {
             return Ok(None);
         };
-        let diagnostic = actor.diagnostic_locked(Some(&s));
+        let stack = includes(Stack);
+        let diagnostic = actor.diagnostic_locked((overview || stack).then_some(&*s), stack);
         let name = s.core.observer_name();
-        let queue = s.core.observer_queue_named(48);
-        let state_preview = s.core.observer_state_preview(48);
+        let queue = if includes(Messages) { s.core.observer_queue_named(48) } else { Vec::new() };
+        let state_preview = if includes(State) { s.core.observer_state_preview(48) } else { Vec::new() };
+        let dictionary = includes(Dictionary);
         let (pdict_entries, pdict_bytes, pdict) = s
             .process_dict
             .as_deref()
-            .map_or((0, 0, Vec::new()), |d| d.observer_preview(48));
+            .map_or((0, 0, Vec::new()), |d| d.observer_preview(if dictionary { 48 } else { 0 }));
         let mailbox = s.core.observer_mailbox();
         let stats = s.core.statistics();
         Ok(Some(ActorDetail {
@@ -224,6 +249,12 @@ impl Handle {
     }
     pub fn worker_cpu_micros(&self, start: usize, limit: usize) -> Option<Vec<Option<u64>>> {
         Some(self.0.upgrade()?.scheduler.worker_cpu_micros(start, limit))
+    }
+    pub fn scheduler_cpu(&self) -> Option<(u64, Vec<Option<u64>>)> {
+        let owner = self.0.upgrade()?;
+        let workers = owner.scheduler.observer_worker_cpu_micros();
+        let sampled_at_ms = owner.config.process.uptime().as_millis() as u64;
+        Some((sampled_at_ms, workers))
     }
     pub fn scheduler(&self) -> Option<(usize, Vec<(usize, bool)>)> {
         Some(self.0.upgrade()?.scheduler.observer_workers())

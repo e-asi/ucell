@@ -212,7 +212,7 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  if let Some(error)=control(){outcome.error=Some(error);return Ok(Execution{outcome,result_type:prepared.result,checked_only:false});}
  let node=runtime.node.as_ref().map(|config|config.start().map_err(|e|error("node","E_NODE_START",format!("node {} -> {} via discovery {}: {e}",config.name,config.peer,config.discovery)))).transpose()?;
  let node_diagnostics=runtime.service_status_interval.and_then(|_|node.as_ref().zip(runtime.node.as_ref()).map(|(node,config)|crate::node_status::Source::new(node,config,"")));
- let mut vm=Vm::new(1,4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
+ let mut vm=Vm::new(runtime.schedulers.max(1),4096).map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
  let shared=if prepared.service.is_some(){
   Some(Arc::new(owned_async::SharedBudget::service_control(options.max_output_bytes)))
  }else{

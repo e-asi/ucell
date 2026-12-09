@@ -53,6 +53,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
 Options: --memory-bytes N --output-bytes N --max-depth N
   --max-atoms N              process-wide Atom name limit (default 1048576)
   --max-actors N --mailbox-capacity N   local Actor group limits (262144/unbounded)
+  --schedulers N            scheduler worker threads (default 1)
   -pa DIR / -pz DIR        prepend / append a module search directory (repeatable)
   --observer IP:PORT       serve the live VM Observer over HTTP and WebSocket
   --service                trusted long-running run/run-project entry
@@ -255,7 +256,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       _=>unreachable!(),
      }
     },
-    "--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
+    "--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--schedulers"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
      index+=1;
      let number=args.get(index).ok_or_else(||format!("{value} requires a positive integer"))?
       .parse::<u64>().map_err(|_|format!("{value} requires a positive integer"))?;
@@ -270,6 +271,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       "--max-depth"=>result.options.max_depth=usize::try_from(number).map_err(|_|"depth limit is too large")?,
       "--max-actors"=>result.runtime.max_actors=usize::try_from(number).map_err(|_|"Actor limit is too large")?,
       "--mailbox-capacity"=>result.runtime.mailbox_capacity=usize::try_from(number).map_err(|_|"mailbox limit is too large")?,
+      "--schedulers"=>result.runtime.schedulers=usize::try_from(number).map_err(|_|"scheduler count is too large")?,
       "--node-timeout-ms"=>node_timeout=Some(number),
       "--node-heartbeat-ms"=>heartbeat=Some(number),
       "--node-dead-ms"=>node_dead=Some(number),

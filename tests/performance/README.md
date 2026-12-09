@@ -37,6 +37,8 @@ JSONL 保存工具链、提交、逐轮吞吐、发送/收齐耗时和探针原�
 
 ## Web Observer
 
+交互验收使用 [Observer 验收台](../../examples/observer-lab/README.md)。一键启动真实 Actor、监督树、共享表、网络连接和验收终端，也可切换压力档。
+
 从仓库根目录运行。参数依次为真实 Actor 数和 Set 行数。程序分别报告 Actor 翻页和并发覆盖写入期间的 Set 翻页 P50、P99，以及遇锁次数。
 
 ```powershell
