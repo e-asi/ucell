@@ -260,6 +260,13 @@ fn has_return(statement:&Statement)->bool{
   _=>false,
  }
 }
+fn verify_segment_calls(function:&Function,helpers:&[ast::Function])->Result<()>{
+ if function.blocks.iter().any(|block|block.operations.iter().any(|op|
+  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
+  return fail("async calls must target concrete ordinary helpers or captured print");
+ }
+ Ok(())
+}
 fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>,body:Vec<Statement>,index:usize,helpers:&[ast::Function],segment_spans:Option<ast::FunctionSpans>)->Result<Function>{
  let function=ast::Function{name:format!("{PREFIX}segment{index}"),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
   is_async:false,public:false,message_id:None,params,output,body};
@@ -270,11 +277,54 @@ fn compile_segment(types:Vec<TypeDecl>,params:Vec<Parameter>,output:Option<Type>
  let program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types,items,spans};
  let lowered=nested::lower(&program).map_err(|error|Error(format!("Owned async segment {index}: {}",error.0)))?;
  let function=lowered.into_iter().find(|function|function.name==name).ok_or_else(||Error("missing Owned async segment".into()))?;
- if function.blocks.iter().any(|block|block.operations.iter().any(|op|
-  matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helpers.iter().any(|helper|&helper.name==name)))){
-  return fail("async calls must target concrete ordinary helpers or captured print");
- }
+ verify_segment_calls(&function,helpers)?;
  Ok(function)
+}
+pub(super) fn compile_segments(
+ types:Vec<TypeDecl>,
+ seg_fns:Vec<ast::Function>,
+ helpers:&[ast::Function],
+ source_spans:Option<&ast::FunctionSpans>,
+ helper_spans:&HashMap<String,ast::FunctionSpans>,
+)->Result<(Vec<Function>,Vec<Function>)>{
+ let seg_names:Vec<String>=seg_fns.iter().map(|f|f.name.clone()).collect();
+ let helper_names:Vec<&str>=helpers.iter().map(|h|h.name.as_str()).collect();
+ let mut spans=HashMap::with_capacity(seg_names.len()+helpers.len());
+ for h in helpers{
+  if let Some(s)=helper_spans.get(&h.name){spans.insert(h.name.clone(),s.clone());}
+ }
+ if let Some(s)=source_spans{
+  for name in &seg_names{spans.insert(name.clone(),s.clone());}
+ }
+ let mut items=Vec::with_capacity(seg_fns.len()+helpers.len());
+ items.extend(seg_fns.iter().cloned().map(Item::Function));
+ items.extend(helpers.iter().cloned().map(Item::Function));
+ let program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:types.clone(),items,spans};
+ let lowered=match nested::lower(&program){
+  Ok(lowered)=>lowered,
+  Err(_)=>{
+   // Fall back to per-segment lowering on error to preserve exact segment diagnostics.
+   for (index,f) in seg_fns.into_iter().enumerate(){
+    compile_segment(types.clone(),f.params,f.output,f.body,index,helpers,source_spans.cloned())?;
+   }
+   let helper_prog=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types,
+    items:helpers.iter().cloned().map(Item::Function).collect(),spans:helper_spans.clone()};
+   nested::lower(&helper_prog).map_err(|error|Error(error.0))?;
+   return fail("Owned async batch lowering failed");
+  }
+ };
+ let mut by_name:HashMap<String,Function>=lowered.into_iter().map(|f|(f.name.clone(),f)).collect();
+ let mut seg_mir=Vec::with_capacity(seg_names.len());
+ for name in seg_names{
+  let function=by_name.remove(&name).ok_or_else(||Error("missing Owned async segment".into()))?;
+  verify_segment_calls(&function,helpers)?;
+  seg_mir.push(function);
+ }
+ let mut helper_mir=Vec::with_capacity(helper_names.len());
+ for name in helper_names{
+  if let Some(function)=by_name.remove(name){helper_mir.push(function);}
+ }
+ Ok((seg_mir,helper_mir))
 }
 /// Lower an already concrete program. Await callees must have declared exact
 /// signatures; the host receives an intent and supplies the typed reply. This
@@ -317,26 +367,27 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
  let parameters=source.params.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;
  let result=source.output.as_ref().map(|ty|shape(ty,&program.types)).transpose()?;
  let helpers=celc_mir::helpers::reachable(program,std::slice::from_ref(source)).map_err(|error|Error(error.message))?;
- let helper_mir=if helpers.is_empty(){Vec::new()}else{
-  nested::lower(&Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:None,imports:Vec::new(),types:program.types.clone(),
-   items:helpers.iter().cloned().map(Item::Function).collect(),spans:program.spans.clone()}).map_err(|error|Error(error.0))?
- };
  if inline && !source.body.iter().any(crate::control::statement_await) {
   // All exits, including '?' and returns inside loops, now have the source result ABI.
   // Ordinary MIR can preserve the complete loop and perform its normal fuel checks.
-  if let Ok(function)=compile_segment(program.types.clone(),source.params.clone(),source.output.clone(),
-   source.body.clone(),0,&helpers,program.spans.get(&source.name).cloned()){
+  let seg_fn=ast::Function{name:format!("{PREFIX}segment0"),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
+   is_async:false,public:false,message_id:None,params:source.params.clone(),output:source.output.clone(),body:source.body.clone()};
+  if let Ok((mut segs,helper_mir))=compile_segments(program.types.clone(),vec![seg_fn],&helpers,program.spans.get(&source.name),&program.spans){
+   let function=segs.pop().unwrap();
    let plan=OwnedPlan{name:source.name.clone(),parameters,result,
     segments:vec![Segment{function,exit:SegmentExit::Complete,await_loc:None}],helpers:helper_mir};
    plan.verify()?;return Ok(plan);
   }
  }
- if crate::control::needed(source){return control_lower::lower(program,source,parameters,result,&helpers,helper_mir,inline);}
+ if crate::control::needed(source){return control_lower::lower(program,source,parameters,result,&helpers,inline);}
  let source_spans=program.spans.get(&source.name).cloned();
  let mut await_calls:HashMap<String,VecDeque<nested::SourceLoc>>=HashMap::new();
  if let Some(s)=&source_spans{for (callee,loc) in &s.calls{await_calls.entry(callee.clone()).or_default().push_back(*loc);}}
  let mut names=source.params.iter().map(|p|p.name.clone()).collect::<HashSet<_>>();
- let mut visible=source.params.clone();let mut params=visible.clone();let mut body=Vec::new();let mut segments=Vec::new();
+ let mut visible=source.params.clone();let mut params=visible.clone();let mut body=Vec::new();
+ let mut all_types=program.types.clone();
+ let mut seg_fns=Vec::new();
+ let mut seg_meta=Vec::new();
  for statement in &source.body{
   let (call,binding,return_await)=match statement{
    Statement::Let{name,ty,value}=>{
@@ -375,26 +426,32 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
    let name=format!("slot{index}");fields.push(Parameter{name:name.clone(),ty:param.ty.clone()});values.push((name,Expr::Variable(param.name.clone())));
   }
   if fields.is_empty(){fields.push(Parameter{name:"unit".into(),ty:Type{name:"bool".into(),arguments:Vec::new()}});values.push(("unit".into(),Expr::Boolean(false)));}
-  let frame_name=format!("{PREFIX}frame{}",segments.len());
-  let mut types=program.types.clone();types.push(TypeDecl::Struct(ast::StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:frame_name.clone(),fields,public:false}));
+  let seg_index=seg_fns.len();
+  let frame_name=format!("{PREFIX}frame{seg_index}");
+  all_types.push(TypeDecl::Struct(ast::StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:frame_name.clone(),fields,public:false}));
   let frame_ty=Type{name:frame_name.clone(),arguments:Vec::new()};
-  shape(&frame_ty,&types).map_err(|e|Error(format!("Owned async boundary layout failed: {}",e.0)))?;
+  shape(&frame_ty,&all_types).map_err(|e|Error(format!("Owned async boundary layout failed: {}",e.0)))?;
   body.push(Statement::Return(Some(Expr::Record{name:frame_name,fields:values})));
-  let lowered=compile_segment(types,params,Some(frame_ty),std::mem::take(&mut body),segments.len(),&helpers,source_spans.clone())?;
+  seg_fns.push(ast::Function{name:format!("{PREFIX}segment{seg_index}"),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
+   is_async:false,public:false,message_id:None,params,output:Some(frame_ty),body:std::mem::take(&mut body)});
   let arguments=target.params.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;
   let carry=visible.iter().map(|p|shape(&p.ty,&program.types)).collect::<Result<Vec<_>>>()?;
   let bind_result=binding.as_ref().is_some_and(|binding|binding.name!="_");
-  let next=segments.len()+1;
+  let next=seg_index+1;
   let await_loc=await_calls.get_mut(&callee).and_then(VecDeque::pop_front);
-  segments.push(Segment{function:lowered,exit:SegmentExit::Await{callee,arguments,result:awaited.map(Arc::new),carry,bind_result,next},await_loc});
+  seg_meta.push((SegmentExit::Await{callee,arguments,result:awaited.map(Arc::new),carry,bind_result,next},await_loc));
   if let Some(binding)=binding.filter(|binding|binding.name!="_"){visible.push(binding);}
   params=visible.clone();
   if return_await{
    body.push(Statement::Return(source.output.as_ref().map(|_|Expr::Variable(format!("{PREFIX}reply")))));
   }
  }
- let final_function=compile_segment(program.types.clone(),params,source.output.clone(),body,segments.len(),&helpers,source_spans)?;
- segments.push(Segment{function:final_function,exit:SegmentExit::Complete,await_loc:None});
+ let final_index=seg_fns.len();
+ seg_fns.push(ast::Function{name:format!("{PREFIX}segment{final_index}"),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],
+  is_async:false,public:false,message_id:None,params,output:source.output.clone(),body});
+ seg_meta.push((SegmentExit::Complete,None));
+ let (seg_mir,helper_mir)=compile_segments(all_types,seg_fns,&helpers,source_spans.as_ref(),&program.spans)?;
+ let segments=seg_mir.into_iter().zip(seg_meta).map(|(function,(exit,await_loc))|Segment{function,exit,await_loc}).collect();
  let plan=OwnedPlan{name:source.name.clone(),parameters,result,segments,helpers:helper_mir};plan.verify()?;Ok(plan)
 }
 
