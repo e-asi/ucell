@@ -476,8 +476,18 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
             }
             _ => None,
         };
+        let mut host_text_key_done = false;
         let cost = if let Some((k_shape, v_shape, k_val, v_val)) = host_pair {
-            let ks = super::encode_pure_scalar(&k_shape, &k_val)?;
+            let ks = if k_shape == celc_mir::sum_layout::ValueShape::HeapText {
+                let celc_mir::sum_layout::Value::Text(s) = k_val else { return None; };
+                if !check_mem(ctx, s.capacity()) { return None; }
+                let id = ctx.texts.len() as u64;
+                ctx.texts.push(s);
+                host_text_key_done = true;
+                id
+            } else {
+                super::encode_pure_scalar(&k_shape, &k_val)?
+            };
             let mut vs = Vec::with_capacity(4);
             super::encode_entry_value(ctx, &v_shape, &v_val, &mut vs)?;
             ctx.vec_tmp[0] = ks;
@@ -507,7 +517,7 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
         if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
             return None;
         }
-        if text_key != 0 {
+        if text_key != 0 && !host_text_key_done {
             let id = usize::try_from(ctx.vec_tmp[0]).ok()?;
             match ctx.map_strings.get_index(id)? {
                 MapString::Const(_, const_handle) => {
@@ -765,6 +775,112 @@ pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u6
             return 0;
         }
         ctx.wide_tmp[0] = out[0];
+        return 1;
+    }
+    0
+}
+
+pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, text_handle: u64) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let host_fallback = match ctx.maps.get(handle as usize) {
+        Some(JitMap::Host { val_shape, val_slots: 1, entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            match entries.get_text(key_str) {
+                Some(v) => {
+                    if let Some(slot) = super::encode_pure_scalar(val_shape, v) {
+                        ctx.wide_tmp[0] = slot;
+                        return 1;
+                    }
+                    Some((val_shape.clone(), v.clone()))
+                }
+                None => {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+            }
+        }
+        Some(JitMap::Scalar { entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
+                ctx.wide_tmp[0] = 0;
+                return 0;
+            };
+            match entries.get(&(key_id as u64)) {
+                Some(&v) => {
+                    ctx.wide_tmp[0] = v;
+                    return 1;
+                }
+                None => {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+            }
+        }
+        _ => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    };
+    if let Some((val_shape, val)) = host_fallback {
+        let mut out = Vec::with_capacity(1);
+        if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+            if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+            return 0;
+        }
+        ctx.wide_tmp[0] = out[0];
+        return 1;
+    }
+    0
+}
+
+pub(super) extern "C" fn jit_map_get_text_tmp(ctx: *mut JitContext, handle: u64, text_handle: u64) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let host_found = match ctx.maps.get(handle as usize) {
+        Some(JitMap::Host { val_shape, key_slots: 1, entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            match entries.get_text(key_str) {
+                Some(v) => Some((val_shape.clone(), v.clone())),
+                None => return 0,
+            }
+        }
+        Some(JitMap::Multi { key_slots: 1, entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
+                return 0;
+            };
+            let key_slot = [key_id as u64];
+            return match entries.get(&key_slot[..]) {
+                Some(v) => {
+                    ctx.vec_tmp[..v.len()].copy_from_slice(v);
+                    1
+                }
+                None => 0,
+            };
+        }
+        _ => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    };
+    if let Some((val_shape, val)) = host_found {
+        let mut out = Vec::with_capacity(4);
+        if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+            if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+            return 0;
+        }
+        ctx.vec_tmp[..out.len()].copy_from_slice(&out);
         return 1;
     }
     0

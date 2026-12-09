@@ -1002,10 +1002,17 @@ impl ValueShape{
     let (key_shape,value_shape)=self.map_parts()?;
     if entries.len()>max_container_items()||(!entries.is_empty()&&entries.len().checked_mul(entry.layout_size_align_verified().0)
       .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Map exceeds its item or byte quota");}
-    let mut seen=std::collections::HashSet::new();
-    for (key,value) in entries{
-     key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
-     if !seen.insert(map_key(key)?){return bad("Map logical value contains duplicate keys");}
+    if entries.has_unique_keys(){
+     for (key,value) in entries{
+      key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
+      map_key(key)?;
+     }
+    }else{
+     let mut seen=std::collections::HashSet::with_capacity_and_hasher(entries.len(),crate::const_table::FastBuildHasher::default());
+     for (key,value) in entries{
+      key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
+      if !seen.insert(map_key(key)?){return bad("Map logical value contains duplicate keys");}
+     }
     }
     Ok(())
    },

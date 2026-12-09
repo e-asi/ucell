@@ -1659,6 +1659,8 @@ impl CompiledProgram {
         builder.symbol("cel_jit_map_at", map::jit_map_at as *const u8);
         builder.symbol("cel_jit_map_put1", map::jit_map_put1 as *const u8);
         builder.symbol("cel_jit_map_get1", map::jit_map_get1 as *const u8);
+        builder.symbol("cel_jit_map_get_text1", map::jit_map_get_text1 as *const u8);
+        builder.symbol("cel_jit_map_get_text_tmp", map::jit_map_get_text_tmp as *const u8);
         builder.symbol("cel_jit_map_remove1", map::jit_map_remove1 as *const u8);
         builder.symbol("cel_jit_map_put_tmp", map::jit_map_put_tmp as *const u8);
         builder.symbol("cel_jit_map_get_tmp", map::jit_map_get_tmp as *const u8);
@@ -2129,8 +2131,11 @@ impl CompiledProgram {
         let mut encoded = Vec::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
             // Invalid host values need the same diagnostics as interpreted entry calls.
-            if let Err(error) = shape.validate_value(val) {
-                return entry_error(Error::InvalidValue(error.0));
+            // Internal VM callers (charge_entry_copy == false) already validated arguments.
+            if charge_entry_copy {
+                if let Err(error) = shape.validate_value(val) {
+                    return entry_error(Error::InvalidValue(error.0));
+                }
             }
             let (size, work) = match crate::eval::entry_copy_cost(val, shape) {
                 Ok(cost) => cost,
@@ -2362,7 +2367,7 @@ fn encode_entry_value(
             let k_slots = ShapeLayout::of(k_shape)?.slots.len();
             let v_slots = ShapeLayout::of(v_shape)?.slots.len();
             let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
-            let map = if !entries.is_empty() && k_slots == 1 && *k_shape != ValueShape::HeapText {
+            let map = if !entries.is_empty() && k_slots == 1 {
                 map::JitMap::Host {
                     key_shape: k_shape.clone(),
                     val_shape: v_shape.clone(),

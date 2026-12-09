@@ -140,6 +140,11 @@ impl Invocation{
   let _=tx.send(Ok(wire));
   Self{receiver,report:Arc::new(Mutex::new(report))}
  }
+ pub(crate) fn failed(fault:Fault,report:CallReport)->Self{
+  let (tx,receiver)=mpsc::channel();
+  let _=tx.send(Err(fault));
+  Self{receiver,report:Arc::new(Mutex::new(report))}
+ }
 }
 pub(crate) struct LocalInvocation{pub receiver:mpsc::Receiver<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
 impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
@@ -728,6 +733,18 @@ impl Actor{
  /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
  pub(crate) fn plan_uses_wait_any(&self)->bool{self.plan.uses_wait_any}
  pub(crate) fn is_sync_leaf(&self,handler:u32)->bool{self.plan.sync_local_handlers.contains(&handler)}
+ pub(crate) fn is_inline_host_eligible(&self,handler:u32)->bool{
+  if self.plan.sync_local_handlers.contains(&handler){return true;}
+  let Some(exe)=self.plan.handlers.get(&handler) else{return false;};
+  if !owned_async::Frame::is_single_segment_complete(exe){return false;}
+  use celc_mir::nested::Op;
+  exe.program().entry().segments()[0].function.blocks.iter().all(|block|
+   block.operations.iter().all(|op|match op{
+    Op::Call{name,..}|Op::CallUnit{name,..}=>celc_async_mir::owned::table_point_callee(name).is_some(),
+    _=>true,
+   })
+  )
+ }
  pub(crate) fn try_call_callback(
   &mut self,
   handler:u32,
@@ -803,6 +820,51 @@ impl Actor{
    timing:None,
   };
   Some(Invocation::completed(wire,report))
+ }
+ pub(crate) fn take_cached_burst(&mut self)->Option<FastBurst>{
+  self.cached_burst.take().map(|b|*b)
+ }
+ pub(crate) fn put_cached_burst(&mut self,burst:Option<FastBurst>){
+  if let Some(b)=burst{self.cached_burst=Some(Box::new(b));}
+ }
+ pub(crate) fn try_inline_local_sync_wire_reply(
+  &mut self,handler:u32,args:&[Value],opts:&owned_async::Options,budget:u32,
+  send_host:Option<&dyn owned_async::DirectSendHost>,
+ )->Result<Option<(Invocation,bool,bool)>,Fault>{
+  let eligible=self.plan.sync_local_handlers.contains(&handler)
+   ||(send_host.is_some()&&self.is_inline_host_eligible(handler));
+  if !eligible||!self.can_fast_direct(){return Ok(None);}
+  let out_shape=self.plan.signature(handler).and_then(|s|s.output.as_ref()).cloned();
+  match self.try_run_local_sync_with_host(handler,args,opts,budget,send_host)?{
+   SyncLocalOutcome::Completed(Ok(reply_opt))=>{
+    let wire=match (out_shape.as_ref(),reply_opt){
+     (Some(shape),Some(val))=>match encode_typed(shape,&val){
+      Ok(w)=>w,
+      Err(e)=>return Ok(Some((Invocation::failed(invalid(e.0),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
+     },
+     (None,None)=>WireValue::Record(Default::default()),
+     _=>return Ok(Some((Invocation::failed(invalid("async Actor reply mismatch"),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
+    };
+    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None};
+    Ok(Some((Invocation::completed(wire,report),false,false)))
+   }
+   SyncLocalOutcome::Completed(Err(fault))=>{
+    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None};
+    Ok(Some((Invocation::failed(fault,report),true,false)))
+   }
+   SyncLocalOutcome::Yielded{handler_id,frame,revision,reservation}=>{
+    let (sender,receiver)=mpsc::channel();
+    let report=Arc::new(Mutex::new(CallReport::default()));
+    self.current=Some(Box::new(Active{
+     call:VmActorCall::new(handler_id,Vec::new(),sender),
+     frame,revision,original:None,failure:None,report:Some(Arc::clone(&report)),turn:None,log_offset:0,_reservation:reservation,
+     #[cfg(feature="actor-profile")] timing:None,
+    }));
+    self.flush_hot_state();
+    Ok(Some((Invocation{receiver,report},false,true)))
+   }
+   SyncLocalOutcome::Fallback=>Ok(None),
+  }
  }
  pub(crate) fn can_fast_direct(&self)->bool{
   self.queue.is_empty()&&self.can_reuse_direct_frame()
@@ -1280,11 +1342,23 @@ impl Actor{
    options:&owned_async::Options,
    budget:u32,
   )->Result<SyncLocalOutcome,Fault>{
+   self.try_run_local_sync_with_host(handler_id,arguments,options,budget,None)
+  }
+  pub(crate) fn try_run_local_sync_with_host(
+   &mut self,
+   handler_id:u32,
+   arguments:&[Value],
+   options:&owned_async::Options,
+   budget:u32,
+   send_host:Option<&dyn owned_async::DirectSendHost>,
+  )->Result<SyncLocalOutcome,Fault>{
    if options.deadline.is_some_and(|d|std::time::Instant::now()>=d){
     return Err(Fault::DeadlineExceeded);
    }
+   let eligible=self.plan.sync_local_handlers.contains(&handler_id)
+    ||(send_host.is_some()&&self.is_inline_host_eligible(handler_id));
    if !self.can_fast_direct()
-    ||!self.plan.sync_local_handlers.contains(&handler_id)
+    ||!eligible
     ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
     return Ok(SyncLocalOutcome::Fallback);
    }
@@ -1328,7 +1402,7 @@ impl Actor{
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();
     let b=self.cached_burst.as_mut().unwrap();
-    if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget){
+    if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
     }else{
      // The reusable machine clones each value directly from the original
@@ -1358,7 +1432,7 @@ impl Actor{
     step
    }else{
     self.remember_options(options);
-    self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None)
+    self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,send_host)
    };
    match step{
     owned_async::Poll::Complete(reply)=>{

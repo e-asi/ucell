@@ -116,7 +116,7 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   let approx=self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
    handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
   }))).map_err(|_|Fault::Cancelled)?;
-  if approx>=8192{
+  if approx>=4096{
    self.congested=true;
   }
   if self.target.env.trace.is_enabled(){for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}}
@@ -907,6 +907,35 @@ impl ScheduledActor{
     let cancel=Arc::new(AtomicBool::new(false));
     return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
    }
+   if state.core.is_sync_local_handler(handler){
+    match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,None){
+     Ok(Some((invocation,failed,yielded)))=>{
+      self.env.trace.record(self.id,"admit",Some(handler));
+      if failed{self.close_failed_turn(&mut state);}
+      if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
+      let cancel=Arc::new(AtomicBool::new(false));
+      return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+     }
+     Ok(None)=>{}
+     Err(fault)=>return Err(Rejected{fault,arguments}),
+    }
+   }else if state.core.is_inline_host_eligible(handler){
+    let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take());
+    let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
+    if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
+    state.process_dict=send_ctx.take_process_dict();
+    match inline_res{
+     Ok(Some((invocation,failed,yielded)))=>{
+      self.env.trace.record(self.id,"admit",Some(handler));
+      if failed{self.close_failed_turn(&mut state);}
+      if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
+      let cancel=Arc::new(AtomicBool::new(false));
+      return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+     }
+     Ok(None)=>{}
+     Err(fault)=>return Err(Rejected{fault,arguments}),
+    }
+   }
   }
   let key=if pending{match fresh(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
@@ -923,7 +952,13 @@ impl ScheduledActor{
    state.core.try_call_reported(handler,arguments,options.clone())?
   };
   self.env.trace.record(self.id,"admit",Some(handler));
-  if state.wait.is_none(){self.schedule(&mut state);}
+  let run_inline=key.is_none()&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()
+   &&state.core.pending()==1
+   &&!self.env.process.requested()
+   &&!self.env.gate.pauses_shell_type(self.actor_type)
+   &&!self.env.gate.pause_release_mailbox.load(Ordering::Acquire)
+   &&state.core.is_inline_host_eligible(handler);
+  self.schedule_admitted(state,1024,run_inline,1);
   Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false})
  }
  /// Trusted host admission for work descended from an already accepted call.
@@ -2277,7 +2312,7 @@ impl ScheduledActor{
   let slice=budget as u32;
   let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
-  let mut burst:Option<crate::async_actor::FastBurst>=None;
+  let mut burst:Option<crate::async_actor::FastBurst>=state.core.take_cached_burst();
   let mut notify_local=false;
   let mut popped_direct=0usize;
   // Bound the aggregate work of a burst, not just each individual Handler.
@@ -2409,7 +2444,7 @@ impl ScheduledActor{
    if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
    if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
   }
-  drop(burst);
+  state.core.put_cached_burst(burst);
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!inbox_empty);

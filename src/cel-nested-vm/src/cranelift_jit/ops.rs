@@ -982,9 +982,30 @@ fn lower_single_op(
         }
         Op::MapGet { dest, source, key } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
-            let opt_vals = if v_layout.slots.len() == 1 {
+            let opt_vals = if *k_shape == ValueShape::HeapText {
+                let handle = regs[source.0][0];
+                let text_key = regs[key.0][0];
+                if v_layout.slots.len() == 1 {
+                    let call = builder.ins().call(helpers.map_get_text1, &[ctx_ptr, handle, text_key]);
+                    let tag = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                    vec![tag, val]
+                } else {
+                    let call = builder.ins().call(helpers.map_get_text_tmp, &[ctx_ptr, handle, text_key]);
+                    let tag = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
+                    vals.push(tag);
+                    for i in 0..v_layout.slots.len() {
+                        let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                        vals.push(raw);
+                    }
+                    vals
+                }
+            } else if v_layout.slots.len() == 1 {
+                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                 let handle = regs[source.0][0];
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
@@ -1052,6 +1073,7 @@ fn lower_single_op(
                 builder.seal_block(merge_blk);
                 vec![merge_tag, merge_val]
             } else {
+                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 let call = builder
                     .ins()

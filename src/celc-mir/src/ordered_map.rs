@@ -1,5 +1,10 @@
 //! Insertion-ordered map storage. The hash slots point into the entry array;
 //! they are private runtime state and never appear in a value encoding.
+//!
+//! Entries are stored in a 16-way persistent radix tree (`EntryTree`) and the
+//! hash/order index is held behind `Arc<Index>`. Unique owners mutate in place
+//! without copying; updating an existing key on a shared (snapshot-retained)
+//! map path-copies only O(log_16 N) tree nodes and shares the index untouched.
 use crate::sum_layout::{map_key, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -8,12 +13,279 @@ use std::sync::{Arc, OnceLock};
 pub const SMALL_MAP_LIMIT: usize = 8;
 const EMPTY: u32 = 0;
 const DELETED: u32 = u32::MAX;
+const RADIX_BITS: u32 = 4;
+const RADIX_SIZE: usize = 1 << RADIX_BITS;
+const RADIX_MASK: usize = RADIX_SIZE - 1;
 type Entry = (Value, Value);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
+enum EntryNode {
+    Leaf(Vec<Option<Entry>>),
+    Branch(Vec<Arc<EntryNode>>),
+}
+
+impl EntryNode {
+    fn storage_bytes(&self) -> usize {
+        match self {
+            EntryNode::Leaf(items) => {
+                std::mem::size_of::<EntryNode>()
+                    + items.capacity() * std::mem::size_of::<Option<Entry>>()
+            }
+            EntryNode::Branch(children) => {
+                std::mem::size_of::<EntryNode>()
+                    + children.capacity() * std::mem::size_of::<Arc<EntryNode>>()
+                    + children.iter().map(|c| c.storage_bytes()).sum::<usize>()
+            }
+        }
+    }
+
+    fn push_at(&mut self, index: usize, shift: u32, value: Option<Entry>) {
+        match self {
+            EntryNode::Leaf(items) => {
+                debug_assert_eq!(shift, 0);
+                debug_assert_eq!(items.len(), index & RADIX_MASK);
+                items.push(value);
+            }
+            EntryNode::Branch(children) => {
+                let sub = (index >> shift) & RADIX_MASK;
+                let next_shift = shift - RADIX_BITS;
+                if sub == children.len() {
+                    let mut child = if next_shift == 0 {
+                        EntryNode::Leaf(Vec::with_capacity(RADIX_SIZE))
+                    } else {
+                        EntryNode::Branch(Vec::with_capacity(4))
+                    };
+                    child.push_at(index, next_shift, value);
+                    children.push(Arc::new(child));
+                } else {
+                    Arc::make_mut(&mut children[sub]).push_at(index, next_shift, value);
+                }
+            }
+        }
+    }
+
+    fn collect_values_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Value>) {
+        match self {
+            EntryNode::Leaf(items) => {
+                for entry in items.iter_mut() {
+                    if let Some((_, value)) = entry.as_mut() {
+                        out.push(value);
+                    }
+                }
+            }
+            EntryNode::Branch(children) => {
+                for child in children.iter_mut() {
+                    Arc::make_mut(child).collect_values_mut(out);
+                }
+            }
+        }
+    }
+
+    fn collect_some(&self, out: &mut Vec<Entry>) {
+        match self {
+            EntryNode::Leaf(items) => {
+                for entry in items {
+                    if let Some(pair) = entry {
+                        out.push(pair.clone());
+                    }
+                }
+            }
+            EntryNode::Branch(children) => {
+                for child in children {
+                    child.collect_some(out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EntryTree {
+    root: Arc<EntryNode>,
+    len: usize,
+    shift: u32,
+}
+
+impl Default for EntryTree {
+    fn default() -> Self {
+        Self {
+            root: Arc::new(EntryNode::Leaf(Vec::new())),
+            len: 0,
+            shift: 0,
+        }
+    }
+}
+
+impl EntryTree {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Option<Entry>> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node: &EntryNode = &self.root;
+        let mut shift = self.shift;
+        loop {
+            match node {
+                EntryNode::Leaf(items) => return items.get(index & RADIX_MASK),
+                EntryNode::Branch(children) => {
+                    let sub = (index >> shift) & RADIX_MASK;
+                    node = children.get(sub)?;
+                    shift -= RADIX_BITS;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> Option<&mut Option<Entry>> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node: &mut EntryNode = Arc::make_mut(&mut self.root);
+        let mut shift = self.shift;
+        loop {
+            match node {
+                EntryNode::Leaf(items) => return items.get_mut(index & RADIX_MASK),
+                EntryNode::Branch(children) => {
+                    let sub = (index >> shift) & RADIX_MASK;
+                    node = Arc::make_mut(children.get_mut(sub)?);
+                    shift -= RADIX_BITS;
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, value: Option<Entry>) {
+        let index = self.len;
+        let capacity = RADIX_SIZE << self.shift;
+        if index == capacity {
+            let old_root = Arc::clone(&self.root);
+            let mut branch = Vec::with_capacity(4);
+            branch.push(old_root);
+            self.root = Arc::new(EntryNode::Branch(branch));
+            self.shift += RADIX_BITS;
+        }
+        let shift = self.shift;
+        Arc::make_mut(&mut self.root).push_at(index, shift, value);
+        self.len += 1;
+    }
+
+    fn remove_small(&mut self, index: usize) -> Option<Entry> {
+        debug_assert_eq!(self.shift, 0);
+        let EntryNode::Leaf(items) = Arc::make_mut(&mut self.root) else {
+            unreachable!("small map is always a single leaf");
+        };
+        let removed = items.remove(index);
+        self.len = items.len();
+        removed
+    }
+
+    fn from_entries(entries: Vec<Entry>) -> Self {
+        let len = entries.len();
+        if len <= RADIX_SIZE {
+            return Self {
+                root: Arc::new(EntryNode::Leaf(entries.into_iter().map(Some).collect())),
+                len,
+                shift: 0,
+            };
+        }
+        let mut level: Vec<Arc<EntryNode>> = Vec::with_capacity(len.div_ceil(RADIX_SIZE));
+        let mut iter = entries.into_iter();
+        loop {
+            let chunk: Vec<Option<Entry>> = iter.by_ref().take(RADIX_SIZE).map(Some).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            level.push(Arc::new(EntryNode::Leaf(chunk)));
+        }
+        let mut shift = 0u32;
+        while level.len() > 1 {
+            shift += RADIX_BITS;
+            let mut next = Vec::with_capacity(level.len().div_ceil(RADIX_SIZE));
+            let mut liter = level.into_iter();
+            loop {
+                let chunk: Vec<Arc<EntryNode>> = liter.by_ref().take(RADIX_SIZE).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                next.push(Arc::new(EntryNode::Branch(chunk)));
+            }
+            level = next;
+        }
+        Self {
+            root: level.into_iter().next().unwrap(),
+            len,
+            shift,
+        }
+    }
+
+    fn compact_from(&self) -> Vec<Entry> {
+        let mut out = Vec::with_capacity(self.len);
+        self.root.collect_some(&mut out);
+        out
+    }
+
+    fn storage_bytes(&self) -> usize {
+        self.root.storage_bytes()
+    }
+
+    fn will_allocate_on_push(&self) -> bool {
+        if self.len == (RADIX_SIZE << self.shift) {
+            return true;
+        }
+        if (self.len & RADIX_MASK) == 0 && self.len > 0 {
+            return true;
+        }
+        let mut node = self.root.as_ref();
+        let mut shift = self.shift;
+        let idx = self.len;
+        while shift > 0 {
+            match node {
+                EntryNode::Branch(children) => {
+                    let child_idx = (idx >> shift) & RADIX_MASK;
+                    match children.get(child_idx) {
+                        Some(child) => {
+                            node = child.as_ref();
+                            shift -= RADIX_BITS;
+                        }
+                        None => return true,
+                    }
+                }
+                EntryNode::Leaf(_) => return true,
+            }
+        }
+        match node {
+            EntryNode::Leaf(items) => items.len() == items.capacity(),
+            EntryNode::Branch(_) => true,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct OrderedMapInner {
-    entries: Vec<Option<Entry>>,
-    index: Option<Box<Index>>,
+    entries: EntryTree,
+    index: Option<Arc<Index>>,
+    unique_keys: bool,
+}
+
+impl Default for OrderedMapInner {
+    fn default() -> Self {
+        Self {
+            entries: EntryTree::default(),
+            index: None,
+            unique_keys: true,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -25,7 +297,7 @@ pub struct OrderedMap {
 struct Index {
     slots: Vec<u32>,
     // Fenwick tree of occupied entries, used only for ordinal access after
-    // deletion. Ordered iteration itself walks the entry array directly.
+    // deletion. Ordered iteration itself walks the entry tree directly.
     order: Vec<u32>,
     len: usize,
 }
@@ -61,6 +333,11 @@ impl OrderedMap {
             .is_none_or(|arc| Arc::strong_count(arc) == 1)
     }
 
+    #[inline]
+    pub fn has_unique_keys(&self) -> bool {
+        self.inner_ref().is_none_or(|inner| inner.unique_keys)
+    }
+
     pub fn len(&self) -> usize {
         self.inner_ref().map_or(0, |inner| {
             inner
@@ -78,7 +355,7 @@ impl OrderedMap {
         let Some(inner) = self.inner_ref() else {
             return 0;
         };
-        inner.entries.capacity() * std::mem::size_of::<Option<Entry>>()
+        inner.entries.storage_bytes()
             + inner.index.as_ref().map_or(0, |index| {
                 std::mem::size_of::<Index>()
                     + (index.slots.capacity() + index.order.capacity()) * std::mem::size_of::<u32>()
@@ -90,13 +367,13 @@ impl OrderedMap {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        let slice = match self.inner.as_mut() {
-            Some(arc) => Arc::make_mut(arc).entries.as_mut_slice(),
-            None => &mut [],
-        };
-        slice
-            .iter_mut()
-            .filter_map(|entry| entry.as_mut().map(|(_, value)| value))
+        let mut out = Vec::new();
+        if let Some(arc) = self.inner.as_mut() {
+            let inner = Arc::make_mut(arc);
+            out.reserve(inner.entries.len());
+            Arc::make_mut(&mut inner.entries.root).collect_values_mut(&mut out);
+        }
+        out.into_iter()
     }
 
     pub fn at(&self, ordinal: usize) -> Option<&Entry> {
@@ -104,12 +381,11 @@ impl OrderedMap {
         if ordinal >= self.len() {
             return None;
         }
-        match &inner.index {
-            Some(index) if index.len != inner.entries.len() => {
-                inner.entries[index.position(ordinal)].as_ref()
-            }
-            _ => inner.entries[ordinal].as_ref(),
-        }
+        let pos = match &inner.index {
+            Some(index) if index.len != inner.entries.len() => index.position(ordinal),
+            _ => ordinal,
+        };
+        inner.entries.get(pos)?.as_ref()
     }
 
     pub fn get(&self, key: &Value) -> Option<&Value> {
@@ -117,17 +393,23 @@ impl OrderedMap {
         inner
             .probe(key)
             .0
-            .map(|position| &inner.entries[position].as_ref().unwrap().1)
+            .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1)
     }
 
     /// Preflight cost for the actual lookup.
+    pub fn get_text(&self, key: &str) -> Option<&Value> {
+        let inner = self.inner_ref()?;
+        let position = inner.probe_text(key)?;
+        Some(&inner.entries.get(position).unwrap().as_ref().unwrap().1)
+    }
+
     pub fn lookup_work(&self, key: &Value) -> (Option<&Value>, usize) {
         let Some(inner) = self.inner_ref() else {
             return (None, 0);
         };
         let (position, _, probes) = inner.probe(key);
         (
-            position.map(|position| &inner.entries[position].as_ref().unwrap().1),
+            position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
             probes,
         )
     }
@@ -154,14 +436,14 @@ impl OrderedMap {
         let allocates = shared
             || (inserting
                 && position.is_none()
-                && (inner.entries.len() == inner.entries.capacity()
+                && (inner.entries.will_allocate_on_push()
                     || inner
                         .index
                         .as_ref()
                         .is_some_and(|index| index.order.len() == index.order.capacity())))
             || rebuild;
         UpdateWork {
-            value: position.map(|position| &inner.entries[position].as_ref().unwrap().1),
+            value: position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
             position,
             slot,
             probes,
@@ -210,7 +492,7 @@ impl OrderedMap {
 impl OrderedMapInner {
     fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, mut slot: usize) {
         if let Some(position) = position {
-            self.entries[position].as_mut().unwrap().1 = value;
+            self.entries.get_mut(position).unwrap().as_mut().unwrap().1 = value;
             return;
         }
         if self.index.as_ref().is_some_and(|index| self.entries.len() * 2 >= index.slots.len()) {
@@ -220,8 +502,9 @@ impl OrderedMapInner {
         let position = self.entries.len();
         self.entries.push(Some((key, value)));
         if let Some(index) = &mut self.index {
-            index.slots[slot] = position as u32 + 1;
-            index.append();
+            let idx = Arc::make_mut(index);
+            idx.slots[slot] = position as u32 + 1;
+            idx.append();
         } else if self.entries.len() > SMALL_MAP_LIMIT {
             self.rebuild();
         }
@@ -230,11 +513,12 @@ impl OrderedMapInner {
     fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
         let position = position?;
         let removed = if let Some(index) = &mut self.index {
-            index.slots[slot] = DELETED;
-            index.remove(position);
-            self.entries[position].take()
+            let idx = Arc::make_mut(index);
+            idx.slots[slot] = DELETED;
+            idx.remove(position);
+            self.entries.get_mut(position).unwrap().take()
         } else {
-            self.entries.remove(position)
+            self.entries.remove_small(position)
         };
         if self.index.is_some() && self.index.as_ref().unwrap().len * 2 <= self.entries.len() {
             self.rebuild();
@@ -246,12 +530,14 @@ impl OrderedMapInner {
     /// and the number of slots visited.
     fn probe(&self, key: &Value) -> (Option<usize>, usize, usize) {
         let Some(index) = &self.index else {
-            let position = self
-                .entries
+            let EntryNode::Leaf(items) = self.entries.root.as_ref() else {
+                unreachable!("unindexed small map is always a single leaf");
+            };
+            let position = items
                 .iter()
                 .filter_map(Option::as_ref)
                 .position(|(candidate, _)| candidate == key);
-            return (position, 0, position.map_or(self.entries.len(), |position| position + 1));
+            return (position, 0, position.map_or(items.len(), |position| position + 1));
         };
         let mask = index.slots.len() - 1;
         let mut slot = hash(key) as usize & mask;
@@ -264,7 +550,7 @@ impl OrderedMapInner {
                 }
                 entry => {
                     let position = entry as usize - 1;
-                    if &self.entries[position].as_ref().unwrap().0 == key {
+                    if &self.entries.get(position).unwrap().as_ref().unwrap().0 == key {
                         return (Some(position), slot, probes);
                     }
                 }
@@ -274,17 +560,46 @@ impl OrderedMapInner {
         unreachable!("map index has an empty slot")
     }
 
+    fn probe_text(&self, key: &str) -> Option<usize> {
+        let Some(index) = &self.index else {
+            let EntryNode::Leaf(items) = self.entries.root.as_ref() else {
+                unreachable!("unindexed small map is always a single leaf");
+            };
+            return items
+                .iter()
+                .filter_map(Option::as_ref)
+                .position(|(candidate, _)| matches!(candidate, Value::Text(t) if t == key));
+        };
+        let mask = index.slots.len() - 1;
+        let mut slot = hash_map_key(crate::sum_layout::MapKey::Text(key)) as usize & mask;
+        for _ in 0..index.slots.len() {
+            match index.slots[slot] {
+                EMPTY => return None,
+                DELETED => {}
+                entry => {
+                    let position = entry as usize - 1;
+                    if matches!(&self.entries.get(position).unwrap().as_ref().unwrap().0, Value::Text(t) if t == key) {
+                        return Some(position);
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
     fn rebuild(&mut self) {
-        self.entries.retain(Option::is_some);
-        let len = self.entries.len();
+        let compacted = self.entries.compact_from();
+        let len = compacted.len();
+        self.entries = EntryTree::from_entries(compacted);
         if len <= SMALL_MAP_LIMIT {
             self.index = None;
             return;
         }
         let mut slots = vec![EMPTY; (len * 4).next_power_of_two()];
         let mask = slots.len() - 1;
-        for (position, entry) in self.entries.iter().enumerate() {
-            let (key, _) = entry.as_ref().unwrap();
+        for position in 0..len {
+            let (key, _) = self.entries.get(position).unwrap().as_ref().unwrap();
             let mut slot = hash(key) as usize & mask;
             while slots[slot] != EMPTY {
                 slot = (slot + 1) & mask;
@@ -292,7 +607,7 @@ impl OrderedMapInner {
             slots[slot] = position as u32 + 1;
         }
         let order = (1..=len).map(|position| low_bit(position) as u32).collect();
-        self.index = Some(Box::new(Index { slots, order, len }));
+        self.index = Some(Arc::new(Index { slots, order, len }));
     }
 }
 
@@ -344,30 +659,32 @@ fn low_bit(position: usize) -> usize {
     position.isolate_lowest_one()
 }
 
-fn hash(key: &Value) -> u64 {
+fn hash_map_key(key: crate::sum_layout::MapKey<'_>) -> u64 {
     static HASHER: OnceLock<RandomState> = OnceLock::new();
-    let key = map_key(key).expect("indexed Map key has been validated");
     HASHER.get_or_init(RandomState::new).hash_one(key)
+}
+
+fn hash(key: &Value) -> u64 {
+    let key = map_key(key).expect("indexed Map key has been validated");
+    hash_map_key(key)
 }
 
 impl FromIterator<Entry> for OrderedMap {
     fn from_iter<T: IntoIterator<Item = Entry>>(entries: T) -> Self {
         // Decoders validate duplicates and types after constructing the
         // logical value. Keep malformed entries available for that check.
-        let mut inner = OrderedMapInner {
-            entries: entries.into_iter().map(Some).collect(),
-            index: None,
-        };
-        if inner.entries.is_empty() {
+        let collected: Vec<Entry> = entries.into_iter().collect();
+        if collected.is_empty() {
             return Self { inner: None };
         }
-        if inner.entries.len() > SMALL_MAP_LIMIT
-            && inner
-                .entries
-                .iter()
-                .filter_map(Option::as_ref)
-                .all(|(key, _)| map_key(key).is_ok())
-        {
+        let can_index = collected.len() > SMALL_MAP_LIMIT
+            && collected.iter().all(|(key, _)| map_key(key).is_ok());
+        let mut inner = OrderedMapInner {
+            entries: EntryTree::from_entries(collected),
+            index: None,
+            unique_keys: false,
+        };
+        if can_index {
             inner.rebuild();
         }
         Self {
@@ -400,16 +717,110 @@ impl std::fmt::Debug for OrderedMap {
     }
 }
 
-pub type MapIter<'a> =
-    std::iter::FilterMap<std::slice::Iter<'a, Option<Entry>>, fn(&Option<Entry>) -> Option<&Entry>>;
+pub struct MapIter<'a> {
+    stack: [(&'a [Arc<EntryNode>], usize); 8],
+    depth: u8,
+    leaf: &'a [Option<Entry>],
+    leaf_idx: usize,
+}
+
+impl<'a> MapIter<'a> {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            stack: [(&[], 0); 8],
+            depth: 0,
+            leaf: &[],
+            leaf_idx: 0,
+        }
+    }
+
+    #[inline]
+    fn from_root(mut node: &'a EntryNode) -> Self {
+        let mut stack: [(&'a [Arc<EntryNode>], usize); 8] = [(&[], 0); 8];
+        let mut depth = 0u8;
+        loop {
+            match node {
+                EntryNode::Leaf(items) => {
+                    return Self {
+                        stack,
+                        depth,
+                        leaf: items.as_slice(),
+                        leaf_idx: 0,
+                    };
+                }
+                EntryNode::Branch(children) => {
+                    if children.is_empty() {
+                        return Self::empty();
+                    }
+                    stack[depth as usize] = (children.as_slice(), 1);
+                    depth += 1;
+                    node = &children[0];
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for MapIter<'a> {
+    type Item = &'a Entry;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while self.leaf_idx < self.leaf.len() {
+                let item = &self.leaf[self.leaf_idx];
+                self.leaf_idx += 1;
+                if let Some(entry) = item.as_ref() {
+                    return Some(entry);
+                }
+            }
+            let next_node = loop {
+                if self.depth == 0 {
+                    return None;
+                }
+                let top = (self.depth - 1) as usize;
+                let (children, idx) = &mut self.stack[top];
+                if *idx < children.len() {
+                    let child = &children[*idx];
+                    *idx += 1;
+                    break child.as_ref();
+                }
+                self.depth -= 1;
+            };
+            let mut node = next_node;
+            loop {
+                match node {
+                    EntryNode::Leaf(items) => {
+                        self.leaf = items.as_slice();
+                        self.leaf_idx = 0;
+                        break;
+                    }
+                    EntryNode::Branch(children) => {
+                        if children.is_empty() {
+                            self.leaf = &[];
+                            self.leaf_idx = 0;
+                            break;
+                        }
+                        self.stack[self.depth as usize] = (children.as_slice(), 1);
+                        self.depth += 1;
+                        node = &children[0];
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl<'a> IntoIterator for &'a OrderedMap {
     type Item = &'a Entry;
     type IntoIter = MapIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let slice = self.inner_ref().map_or(&[][..], |inner| inner.entries.as_slice());
-        slice.iter().filter_map(Option::as_ref)
+        match self.inner_ref() {
+            Some(inner) if !inner.entries.is_empty() => MapIter::from_root(&inner.entries.root),
+            _ => MapIter::empty(),
+        }
     }
 }
 
@@ -462,12 +873,7 @@ mod tests {
         for key in (0..32).step_by(2) {
             map.remove(&Value::U64(key));
         }
-        let dense = OrderedMap {
-            inner: Some(Arc::new(OrderedMapInner {
-                entries: map.iter().cloned().map(Some).collect(),
-                index: None,
-            })),
-        };
+        let dense: OrderedMap = map.iter().cloned().collect();
         assert!(map.inner_ref().unwrap().index.is_some());
         let logical = Value::Map(map);
         let encoded = value_wire::encode(&shape, &logical).unwrap();

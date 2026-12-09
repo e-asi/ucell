@@ -697,10 +697,80 @@ pub(super) fn pair_follows(
     false
 }
 
+#[inline]
+fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> Option<u64> {
+    if idx >= ctx.binaries.len() {
+        return None;
+    }
+    sync_binary_len(ctx, idx);
+    let len = ctx.binaries[idx].len();
+    let Some(total) = len.checked_add(extra.len()) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return Some(0);
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return Some(0);
+    }
+    match &mut ctx.binaries[idx] {
+        CowBinary::Inline { len: ilen, buf } if total <= INLINE_BIN_CAP => {
+            buf[*ilen as usize..total].copy_from_slice(extra);
+            *ilen = total as u8;
+            ctx.binary_headers[idx].ptr = buf.as_ptr();
+            ctx.binary_headers[idx].len = total as u64;
+            return Some(idx as u64);
+        }
+        CowBinary::Inline { len: ilen, buf } => {
+            let mut owned = Vec::with_capacity(total.max(128));
+            owned.extend_from_slice(&buf[..*ilen as usize]);
+            owned.extend_from_slice(extra);
+            let cap = owned.capacity();
+            if !check_alloc(ctx, cap) {
+                return Some(0);
+            }
+            let ptr = owned.as_ptr();
+            ctx.binaries[idx] = CowBinary::Shared {
+                data: SharedBytes::new(owned),
+                start: 0,
+                end: total,
+            };
+            ctx.binary_headers[idx] = super::vec::VecHeader { ptr, len: total as u64 };
+            ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
+            return Some(idx as u64);
+        }
+        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+            let vec = unsafe { &mut *data.get() };
+            if vec.len() == *end {
+                let old_cap = vec.capacity();
+                if total > old_cap {
+                    let grow = old_cap.max(128).max(extra.len());
+                    vec.reserve(grow);
+                }
+                vec.extend_from_slice(extra);
+                let new_cap = vec.capacity();
+                let new_ptr = vec.as_ptr();
+                *end = total;
+                if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
+                    return Some(0);
+                }
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
+                ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
+                return Some(idx as u64);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *raw };
     if (a | b) <= 255 {
-        return append_bytes_persistent(ctx, handle as usize, &[a as u8, b as u8]);
+        let pair = [a as u8, b as u8];
+        if let Some(res) = try_append_bytes_in_place(ctx, handle as usize, &pair) {
+            return res;
+        }
+        return append_bytes_persistent(ctx, handle as usize, &pair);
     }
     let h1 = jit_binary_push(raw, handle, a, 0, 1);
     if unsafe { (*raw).fault } == 0 {
@@ -714,12 +784,27 @@ pub(super) extern "C" fn jit_binary_concat(
     ctx: *mut JitContext,
     left: u64,
     right: u64,
-    _moved: u8,
+    moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let l_idx = left as usize;
     let r_idx = right as usize;
     sync_binary_len(ctx, r_idx);
+    if moved != 0 && l_idx != r_idx {
+        if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
+            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, &rbuf[..rlen as usize]) {
+                return res;
+            }
+        } else if let Some(r_view) = ctx.binaries.get(r_idx).cloned() {
+            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, r_view.as_slice()) {
+                return res;
+            }
+            return append_bytes_persistent(ctx, l_idx, r_view.as_slice());
+        } else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    }
     let Some(r_view) = ctx.binaries.get(r_idx).cloned() else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;

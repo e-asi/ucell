@@ -13,31 +13,33 @@ prepare:
   %starts = add i64 %last, 1
   %first = load i8, ptr %needle, align 1
   %byte = zext i8 %first to i32
-  %first_start = call ptr @memchr(ptr %text, i32 %byte, i64 %starts)
-  %absent = icmp eq ptr %first_start, null
+  %single = icmp eq i64 %size, 1
+  %text_addr = ptrtoint ptr %text to i64
+  %tail_needle = getelementptr i8, ptr %needle, i64 1
+  %tail_len = sub i64 %size, 1
+  br label %search
+search:
+  %pos = phi i64 [ 0, %prepare ], [ %next, %advance ]
+  %scan_ptr = getelementptr i8, ptr %text, i64 %pos
+  %rem = sub i64 %starts, %pos
+  %hit = call ptr @memchr(ptr %scan_ptr, i32 %byte, i64 %rem)
+  %absent = icmp eq ptr %hit, null
   br i1 %absent, label %missing, label %found_byte
 found_byte:
-  %text_addr = ptrtoint ptr %text to i64
-  %address = ptrtoint ptr %first_start to i64
-  %first_offset = sub i64 %address, %text_addr
-  %single = icmp eq i64 %size, 1
-  br i1 %single, label %single_match, label %compare
-single_match:
-  ret i64 %first_offset
+  %address = ptrtoint ptr %hit to i64
+  %offset = sub i64 %address, %text_addr
+  br i1 %single, label %match, label %compare
 compare:
-  ; Search a dense run in the same loop, without a library call for every
-  ; repeated first byte. The first memchr skips impossible leading offsets.
-  %position = phi i64 [ %first_offset, %found_byte ], [ %next, %advance ]
-  %candidate = getelementptr i8, ptr %text, i64 %position
-  %equal = call i32 @memcmp(ptr %candidate, ptr %needle, i64 %size)
+  %tail_cand = getelementptr i8, ptr %hit, i64 1
+  %equal = call i32 @memcmp(ptr %tail_cand, ptr %tail_needle, i64 %tail_len)
   %matches = icmp eq i32 %equal, 0
   br i1 %matches, label %match, label %advance
 advance:
-  %next = add i64 %position, 1
+  %next = add i64 %offset, 1
   %more = icmp ult i64 %next, %starts
-  br i1 %more, label %compare, label %missing
+  br i1 %more, label %search, label %missing
 match:
-  ret i64 %position
+  ret i64 %offset
 missing:
   ret i64 -1
 }

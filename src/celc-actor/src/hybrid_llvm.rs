@@ -67,7 +67,7 @@ mod __cel_native_async_handlers {
   CEL_ASYNC_MAGIC,CEL_ASYNC_MAJOR,CEL_ASYNC_MINOR,
   ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,
  };
- use cel_schema::{Value,encode,decode,MAX_BYTES};
+ use cel_schema::{Value,encode,decode};
 "#);
  for (index,name) in async_names.iter().enumerate(){
   let project=actor_llvm::generate(program,actor_name,name,version,root)
@@ -142,7 +142,7 @@ mod __cel_native_async_handlers {
  // routing decision depends on a mutable code pointer or Actor state.
  native_dispatch.push_str(r#"
  fn route(frame:ByteSpan,event:NativeAsyncEvent)->Result<(usize,Vec<u8>),()>{
-  if frame.len==0||frame.len>MAX_BYTES||frame.ptr.is_null(){return Err(());}
+  if frame.len==0||frame.ptr.is_null(){return Err(());}
   let bytes=unsafe{std::slice::from_raw_parts(frame.ptr,frame.len)};
   let Value::Record(mut fields)=decode(bytes).map_err(|_|())? else{return Err(());};
   match event.kind{

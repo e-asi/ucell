@@ -264,7 +264,7 @@ pub struct Frame{
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
  native_fiber:Option<Box<ActiveNativeFiber>>,
- direct_jit:Option<Option<Arc<crate::cranelift_jit::CompiledProgram>>>,
+ direct_jit:Option<Option<(HelperKind,Arc<crate::cranelift_jit::CompiledProgram>)>>,
  direct_params:Vec<Value>,
 }
 struct ActiveNativeFiber{
@@ -795,7 +795,7 @@ impl Frame{
  /// A reused frame runs the next message under that message's own options
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
  pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
- pub(crate) fn try_run_pure_acyclic_jit_direct(&mut self,state:&[Value],args:&[Value],options:&Options,budget:u32)->Option<Poll>{
+ pub(crate) fn try_run_pure_acyclic_jit_direct(&mut self,state:&[Value],args:&[Value],options:&Options,budget:u32,send_host:Option<&dyn DirectSendHost>)->Option<Poll>{
   #[cfg(test)]
   if self.generic_jit_only{return None;}
   if self.strict_audit||self.trace_terminal||budget<64{return None;}
@@ -805,11 +805,13 @@ impl Frame{
    let resolved=self.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.plan.name()))
     .and_then(|hj|hj.compiled_segment_arc(0))
-    .filter(|(meta,_)|meta.kind==HelperKind::Pure&&meta.acyclic&&!meta.has_print)
-    .map(|(_,c)|c);
+    .filter(|(meta,_)|matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointBounded)&&!meta.has_print)
+    .map(|(meta,c)|(meta.kind,c));
    self.direct_jit=Some(resolved);
   }
-  let compiled=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let side_effectful=*seg_kind==HelperKind::TablePointBounded;
+  if side_effectful&&send_host.is_none(){return None;}
   let seg_name=self.plan.segments()[0].function.name.as_str();
   self.direct_params.clear();
   self.direct_params.reserve(state.len()+args.len());
@@ -823,8 +825,10 @@ impl Frame{
    deadline:options.deadline,
    ..crate::eval::Options::default()
   };
+  let host_arg=if side_effectful{send_host}else{None};
+  let quantum_limit=(!side_effectful).then_some(u64::from(budget));
   let outcome=compiled.run_with_host(
-   seg_name,&self.direct_params,&jit_opts,None,false,Some(u64::from(budget)),
+   seg_name,&self.direct_params,&jit_opts,host_arg,false,quantum_limit,
    ||crate::eval::Outcome{
     reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
     error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
@@ -832,7 +836,33 @@ impl Frame{
   );
   self.direct_params.clear();
   let outcome=outcome?;
-  if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+  if let Some(err)=outcome.error{
+   if side_effectful{
+    self.stats=crate::eval::Stats{
+     fuel_used:outcome.stats.fuel_used.max(1),
+     steps:outcome.stats.fuel_used,
+     max_depth:outcome.stats.max_depth.max(1),
+     peak_memory_bytes:outcome.stats.peak_memory_bytes,
+     backend:"cranelift-jit",
+     jit_frames:"native-stack",
+     ..Default::default()
+    };
+    let mapped=match err{
+     crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+     crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+     crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+     crate::eval::Error::Cancelled=>Error::Cancelled,
+     crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+     crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+     crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+     crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+     crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+    };
+    return Some(Poll::Failed(mapped));
+   }
+   return None;
+  }
+  if !outcome.output.is_empty(){return None;}
   self.stats=crate::eval::Stats{
    fuel_used:outcome.stats.fuel_used.max(1),
    steps:outcome.stats.fuel_used,
