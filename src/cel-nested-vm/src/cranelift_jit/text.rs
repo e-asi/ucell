@@ -11,10 +11,21 @@ use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 pub(super) const CONST_TEXT_TAG: u64 = 1u64 << 63;
 
 pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a str> {
+    if handle == ctx.text_fast_handle {
+        let slice = unsafe { std::slice::from_raw_parts(ctx.text_fast_ptr, ctx.text_fast_len as usize) };
+        return Some(unsafe { std::str::from_utf8_unchecked(slice) });
+    }
     resolve_string(ctx, handle).map(String::as_str)
 }
 
-pub(super) fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String> {
+pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(usize, usize)> {
+    if handle == ctx.text_fast_handle {
+        return Some((ctx.text_fast_len as usize, ctx.text_fast_cap as usize));
+    }
+    resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
+}
+
+fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String> {
     if (handle & CONST_TEXT_TAG) != 0 {
         let idx = (handle & !CONST_TEXT_TAG) as usize;
         if ctx.const_texts.is_null() {
@@ -61,6 +72,9 @@ pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u6
     if (handle & CONST_TEXT_TAG) != 0 {
         return handle;
     }
+    if handle == ctx.text_fast_handle {
+        ctx.sync_text_fast();
+    }
     let Some(cloned) = ctx.texts.get(handle as usize).cloned() else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -100,6 +114,7 @@ pub(super) extern "C" fn jit_text_concat(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    ctx.sync_text_fast();
     let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { max_heap_bytes() };
     if moved != 0 && left & CONST_TEXT_TAG == 0 && left != right {
         let idx = left as usize;
@@ -150,6 +165,7 @@ pub(super) extern "C" fn jit_text_concat(
 /// The low `count` bytes in little-endian order must be a complete UTF-8 string.
 pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left: u64, word: u64, count: u8) -> u64 {
     let ctx = unsafe { &mut *raw };
+    ctx.sync_text_fast();
     let bytes = word.to_le_bytes();
     let Some(prefix) = bytes.get(..usize::from(count)) else {
         ctx.fault = FAULT_INVALID_VALUE;
@@ -166,6 +182,12 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         if !check_mem(ctx, text.capacity()) { return 0; }
         let handle = ctx.texts.len() as u64;
         ctx.texts.push(text);
+        if let Some(dst) = ctx.texts.get_mut(handle as usize) {
+            ctx.text_fast_handle = handle;
+            ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
+            ctx.text_fast_len = dst.len() as u64;
+            ctx.text_fast_cap = dst.capacity().min(max_heap_bytes()) as u64;
+        }
         return handle;
     }
     let index = left as usize;
@@ -187,6 +209,12 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         dst.push_str(suffix);
         let extra = dst.capacity() - capacity;
         if extra != 0 && !check_mem(ctx, extra) { return 0; }
+    }
+    if let Some(dst) = ctx.texts.get_mut(index) {
+        ctx.text_fast_handle = left;
+        ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
+        ctx.text_fast_len = dst.len() as u64;
+        ctx.text_fast_cap = dst.capacity().min(max_heap_bytes()) as u64;
     }
     left
 }

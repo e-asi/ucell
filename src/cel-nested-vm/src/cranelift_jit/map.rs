@@ -574,10 +574,15 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
             const_ref = Some((s.as_str(), handle));
             s.as_str()
         }
-        KeySource::Text(handle) => match ctx.texts.get(handle as usize) {
-            Some(s) => s.as_str(),
-            None => { ctx.fault = FAULT_INVALID_VALUE; return None; }
-        },
+        KeySource::Text(handle) => {
+            if handle == ctx.text_fast_handle {
+                ctx.sync_text_fast();
+            }
+            match ctx.texts.get(handle as usize) {
+                Some(s) => s.as_str(),
+                None => { ctx.fault = FAULT_INVALID_VALUE; return None; }
+            }
+        }
     };
     if let Some(index) = ctx.map_strings.get_index_of(key) {
         return Some(index as u64);
@@ -612,6 +617,9 @@ pub(super) const KEY_CACHE_SIZE: usize = 8;
 
 pub(super) extern "C" fn jit_map_string_key(ctx: *mut JitContext, text: u64, insert: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if text == ctx.text_fast_handle {
+        ctx.sync_text_fast();
+    }
     let index = text as usize % KEY_CACHE_SIZE;
     if let Some((source, interned)) = ctx.string_key_cache[index] {
         if source == text {

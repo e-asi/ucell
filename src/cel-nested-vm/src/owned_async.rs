@@ -266,7 +266,6 @@ pub struct Frame{
  deadline_check_countdown:u8,
  native_fiber:Option<Box<ActiveNativeFiber>>,
  direct_jit:Option<Option<(HelperKind,Arc<crate::cranelift_jit::CompiledProgram>)>>,
- direct_params:Vec<Value>,
 }
 struct ActiveNativeFiber{
  session:crate::cranelift_jit::fiber::NativeFiberSession,
@@ -767,7 +766,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,direct_params:Vec::new(),#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -814,10 +813,6 @@ impl Frame{
   let side_effectful=*seg_kind==HelperKind::TablePointBounded;
   if side_effectful&&send_host.is_none(){return None;}
   let seg_name=self.plan.segments()[0].function.name.as_str();
-  self.direct_params.clear();
-  self.direct_params.reserve(state.len()+args.len());
-  self.direct_params.extend(state.iter().cloned());
-  self.direct_params.extend(args.iter().cloned());
   let jit_opts=crate::eval::Options{
    max_depth:options.max_depth,
    max_memory_bytes:options.max_memory_bytes,
@@ -828,14 +823,13 @@ impl Frame{
   };
   let host_arg=if side_effectful{send_host}else{None};
   let quantum_limit=(!side_effectful).then_some(u64::from(budget));
-  let outcome=compiled.run_with_host(
-   seg_name,&self.direct_params,&jit_opts,host_arg,false,quantum_limit,
+  let outcome=compiled.run_with_host_split(
+   seg_name,state,args,&jit_opts,host_arg,false,quantum_limit,
    ||crate::eval::Outcome{
     reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
     error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
    },
   );
-  self.direct_params.clear();
   let outcome=outcome?;
   if let Some(err)=outcome.error{
    if side_effectful{

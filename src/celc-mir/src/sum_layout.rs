@@ -967,6 +967,7 @@ impl ValueShape{
  // The enclosing layout checked every branch, including inactive payloads.
  // Only walk the runtime value here. Every live container still checks its own quotas.
  fn validate_laid_out_value(&self,value:&Value)->Result<()>{
+  if matches!((self,value),(Self::I64,Value::I64(_))|(Self::U64,Value::U64(_)|Value::Owned(_))|(Self::Bool,Value::Bool(_))){return Ok(());}
   match (self,value){
    (Self::Option(_),Value::None)=>return Ok(()),
    (Self::Option(child),Value::Some(value))|
@@ -1008,9 +1009,20 @@ impl ValueShape{
     if entries.len()>max_container_items()||(!entries.is_empty()&&entries.len().checked_mul(entry.layout_size_align_verified().0)
       .is_none_or(|bytes|bytes>max_heap_bytes())){return bad("Map exceeds its item or byte quota");}
     if entries.has_unique_keys(){
-     for (key,value) in entries{
-      key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
-      map_key(key)?;
+     let limit = max_heap_bytes();
+     let fast_ok = match (key_shape, value_shape) {
+      (Self::HeapText, Self::U64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::U64(_) | Value::Owned(_)) if t.len() <= limit)),
+      (Self::HeapText, Self::I64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::I64(_)) if t.len() <= limit)),
+      (Self::HeapText, Self::Bool) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::Bool(_)) if t.len() <= limit)),
+      (Self::U64, Self::U64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::U64(_), Value::U64(_) | Value::Owned(_)))),
+      (Self::I64, Self::I64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::I64(_), Value::I64(_)))),
+      _ => false,
+     };
+     if !fast_ok {
+      for (key,value) in entries{
+       key_shape.validate_laid_out_value(key)?;value_shape.validate_laid_out_value(value)?;
+       map_key(key)?;
+      }
      }
     }else{
      let mut seen=std::collections::HashSet::with_capacity_and_hasher(entries.len(),crate::const_table::FastBuildHasher::default());

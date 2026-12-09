@@ -614,6 +614,18 @@ fn typed_metric(value:&Value,shape:&ValueShape)->Result<Metric,Error>{
     bytes:add(slot,entries.storage_bytes())?,
     work:1u64.saturating_add((entries.len() as u64).saturating_mul(2)),
    }),
+  (ValueShape::Map(_),Value::Map(entries))
+   if shape.map_parts().is_ok_and(|(key,value)|matches!(key,ValueShape::HeapText|ValueShape::Text)&&fixed_scalar(value))=>{
+    let mut bytes=add(slot,entries.storage_bytes())?;
+    let mut work=1u64.saturating_add((entries.len() as u64).saturating_mul(2));
+    for (k,_) in entries{
+     if let Value::Text(text)=k{
+      bytes=add(bytes,text.capacity())?;
+      work=work_add(work,text.len() as u64)?;
+     }
+    }
+    Ok(Metric{bytes,work})
+   },
   _=>metric(value),
  }
 }

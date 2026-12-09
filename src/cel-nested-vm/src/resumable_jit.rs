@@ -506,7 +506,11 @@ fn std_list_site(
     let Op::Call { name, args, dest } = op else { return None };
     let is_cons = name.starts_with("__cel_mono___cel_mod_3_std_4_list__cons__") && args.len() == 2;
     let is_uncons = !is_cons && name.starts_with("__cel_mono___cel_mod_3_std_4_list__uncons__") && args.len() == 1;
-    if !is_cons && !is_uncons {
+    let is_read_pattern_tail = !is_cons
+        && !is_uncons
+        && name.starts_with("__cel_mono___cel_mod_3_std_4_list__read_pattern_tail__")
+        && args.len() == 1;
+    if !is_cons && !is_uncons && !is_read_pattern_tail {
         return None;
     }
     let helpers = helpers?;
@@ -582,6 +586,46 @@ fn std_list_site(
                 other => other,
             };
             m.store(dest, wrapped)
+        }), false))
+    } else if is_read_pattern_tail {
+        let carrier_reg = args[0];
+        let list_shape = function.kinds.get(dest.0)?;
+        let _elem_shape = verify_std_list_shape(list_shape)?;
+        let ValueShape::Struct { fields: carrier_fields, .. } = function.kinds.get(carrier_reg.0)? else {
+            return None;
+        };
+        if carrier_fields.len() != 1 || carrier_fields[0].1 != ValueShape::Binary {
+            return None;
+        }
+        if sig.parameters[0] != ValueShape::Binary
+            || sig.result.as_ref() != Some(&ValueShape::Result(Box::new(list_shape.clone()), Box::new(ValueShape::HeapText)))
+        {
+            return None;
+        }
+        let move_carrier = (move_mask & 1) != 0;
+        Some(runtime_op(op, Box::new(move |m| {
+            let unboxed = if move_carrier {
+                let Value::Record(mut carrier) = m.take_return(carrier_reg)? else {
+                    return Err(Fault::InvalidPlan("std_list Heap carrier must be Record".into()));
+                };
+                let bytes = carrier
+                    .pop()
+                    .ok_or_else(|| Fault::InvalidPlan("std_list Heap carrier missing field".into()))?;
+                prepared.execute_lazy_owned(bytes).map_err(Fault::InvalidValue)?
+            } else {
+                let Value::Record(carrier) = m.read_ref(carrier_reg)? else {
+                    return Err(Fault::InvalidPlan("std_list Heap carrier must be Record".into()));
+                };
+                let bytes = carrier
+                    .first()
+                    .ok_or_else(|| Fault::InvalidPlan("std_list Heap carrier missing field".into()))?;
+                prepared.execute_lazy(&[bytes]).map_err(Fault::InvalidValue)?
+            };
+            match unboxed {
+                Value::Ok(rest) => m.store(dest, *rest),
+                Value::Err(_) => Err(Fault::ExplicitTrap),
+                _ => Err(Fault::InvalidPlan("std_list heap_unbox returned non-Result".into())),
+            }
         }), false))
     } else {
         let list_reg = args[0];

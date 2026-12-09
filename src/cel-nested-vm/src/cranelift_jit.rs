@@ -170,6 +170,10 @@ pub(super) struct JitContext<'a> {
     pub const_texts: *const Vec<String>,
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
+    pub(in crate::cranelift_jit) text_fast_handle: u64,
+    pub(in crate::cranelift_jit) text_fast_ptr: *mut u8,
+    pub(in crate::cranelift_jit) text_fast_len: u64,
+    pub(in crate::cranelift_jit) text_fast_cap: u64,
     // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
     map_strings: indexmap::IndexSet<map::MapString<'a>>,
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
@@ -242,6 +246,19 @@ impl JitContext<'_> {
         }
     }
 
+    #[inline]
+    pub(in crate::cranelift_jit) fn sync_text_fast(&mut self) {
+        let handle = self.text_fast_handle;
+        if handle != u64::MAX {
+            self.text_fast_handle = u64::MAX;
+            if let Some(dst) = self.texts.get_mut(handle as usize) {
+                unsafe {
+                    dst.as_mut_vec().set_len(self.text_fast_len as usize);
+                }
+            }
+        }
+    }
+
     pub(super) fn sync_pure_heap_bytes(&mut self) {
         let delta = self.heap_cells_len.saturating_sub(self.heap_pure_base_len);
         let cons_delta = self.cons_bytes_len.saturating_sub(self.cons_bytes_base);
@@ -296,6 +313,10 @@ pub(super) const OFF_SCRATCH_VEC_SLOTS: i32 = offset_of!(JitContext, scratch_vec
 pub(super) const OFF_HOST_CELLS_PTR: i32 = offset_of!(JitContext, host_cells_ptr) as i32;
 pub(super) const OFF_HOST_CELLS_LEN: i32 = offset_of!(JitContext, host_cells_len) as i32;
 pub(super) const OFF_HOST_CELLS_CAP: i32 = offset_of!(JitContext, host_cells_cap) as i32;
+pub(super) const OFF_TEXT_FAST_HANDLE: i32 = offset_of!(JitContext, text_fast_handle) as i32;
+pub(super) const OFF_TEXT_FAST_PTR: i32 = offset_of!(JitContext, text_fast_ptr) as i32;
+pub(super) const OFF_TEXT_FAST_LEN: i32 = offset_of!(JitContext, text_fast_len) as i32;
+pub(super) const OFF_TEXT_FAST_CAP: i32 = offset_of!(JitContext, text_fast_cap) as i32;
 
 pub(super) const WIDE_OP_ADD: u32 = 0;
 pub(super) const WIDE_OP_SUB: u32 = 1;
@@ -622,6 +643,45 @@ impl SlotBuffer for Vec<u64> {
 impl SlotBuffer for ArenaVec<u64> {
     fn push(&mut self, word: u64) { ArenaVec::push(self, word); }
 }
+
+struct StackSlotBuf {
+    inline: [u64; 16],
+    len: usize,
+    spill: Vec<u64>,
+}
+
+impl StackSlotBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [0; 16], len: 0, spill: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for StackSlotBuf {
+    type Target = [u64];
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        if self.spill.is_empty() { &self.inline[..self.len] } else { &self.spill }
+    }
+}
+
+impl SlotBuffer for StackSlotBuf {
+    #[inline]
+    fn push(&mut self, word: u64) {
+        if self.spill.is_empty() && self.len < 16 {
+            self.inline[self.len] = word;
+            self.len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.reserve(self.len + 1);
+                self.spill.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.spill.push(word);
+        }
+    }
+}
+
+static DUMMY_DEADLINE: OnceLock<Instant> = OnceLock::new();
 
 /// Encode a `Value` into flattened `u64` ABI slots (for entry arguments).
 pub(super) fn encode_value(shape: &ValueShape, value: &Value, out: &mut impl SlotBuffer) -> Option<()> {
@@ -1845,6 +1905,32 @@ impl CompiledProgram {
         self.run_with_hosts(entry, parameters, options, table_point_host, None, charge_entry_copy, quantum_limit, run_stackless)
     }
 
+    pub(crate) fn run_with_host_split(
+        &self,
+        entry: &str,
+        state: &[Value],
+        args: &[Value],
+        options: &Options,
+        table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        charge_entry_copy: bool,
+        quantum_limit: Option<u64>,
+        run_stackless: impl FnOnce() -> Outcome,
+    ) -> Option<Outcome> {
+        let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
+        self.run_with_hosts_inner(
+            entry,
+            state,
+            args,
+            options,
+            table_point_host,
+            None,
+            charge_entry_copy,
+            quantum_limit,
+            None,
+            available_stack,
+        )
+    }
+
     pub(super) fn run_inside_fiber(
         &self,
         entry: &str,
@@ -1869,6 +1955,7 @@ impl CompiledProgram {
         self.run_with_hosts_inner(
             entry,
             parameters,
+            &[],
             &turn_opts,
             table_point_host,
             None,
@@ -1900,6 +1987,7 @@ impl CompiledProgram {
         self.run_with_hosts_inner(
             entry,
             parameters,
+            &[],
             options,
             table_point_host,
             resumable_host,
@@ -1914,6 +2002,7 @@ impl CompiledProgram {
         &self,
         entry: &str,
         parameters: &[Value],
+        params_tail: &[Value],
         options: &Options,
         table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
         resumable_host: Option<&dyn ResumableCalleeHost>,
@@ -1932,7 +2021,7 @@ impl CompiledProgram {
         let entry_error = |error| Some(make_outcome(
             None, Stats { backend: "cranelift-jit", ..Stats::default() }, Some(error),
         ));
-        if parameters.len() != info.param_shapes.len() {
+        if parameters.len() + params_tail.len() != info.param_shapes.len() {
             return entry_error(Error::InvalidValue("entry parameter count mismatch".into()));
         }
 
@@ -2065,7 +2154,7 @@ impl CompiledProgram {
             slice_granted: initial_slice,
             cancel_ptr: effective_cancel_ptr,
             has_deadline: options.deadline.is_some(),
-            deadline: options.deadline.unwrap_or_else(Instant::now),
+            deadline: options.deadline.unwrap_or_else(|| *DUMMY_DEADLINE.get_or_init(Instant::now)),
             arg_slots,
             ret_slots,
             wide_tmp: [0; 2],
@@ -2110,6 +2199,10 @@ impl CompiledProgram {
             const_texts: &self.const_texts,
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
+            text_fast_handle: u64::MAX,
+            text_fast_ptr: std::ptr::null_mut(),
+            text_fast_len: 0,
+            text_fast_cap: 0,
             map_strings: indexmap::IndexSet::new(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
@@ -2140,8 +2233,8 @@ impl CompiledProgram {
             last_yield_fuel: 0,
             in_fiber: fiber_cfg.is_some(),
         };
-        let mut encoded = Vec::new();
-        for (shape, val) in info.param_shapes.iter().zip(parameters.iter()) {
+        let mut encoded = StackSlotBuf::new();
+        for (shape, val) in info.param_shapes.iter().zip(parameters.iter().chain(params_tail.iter())) {
             // Invalid host values need the same diagnostics as interpreted entry calls.
             // Internal VM callers (charge_entry_copy == false) already validated arguments.
             if charge_entry_copy {
@@ -2188,6 +2281,7 @@ impl CompiledProgram {
         ctx.scalar_next_depth = ctx.max_depth;
         ctx.scalar_peak_bytes = ctx.heap_bytes;
         let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
+        ctx.sync_text_fast();
         ctx.sync_pure_heap_bytes();
         if status == 0 && ctx.fault == FAULT_NONE {
             ctx.heap_bytes += info.frame_bytes;
@@ -2197,9 +2291,13 @@ impl CompiledProgram {
                 !matches!(shape, ValueShape::I64 | ValueShape::U64 | ValueShape::Wide(_)
                     | ValueShape::Narrow(_) | ValueShape::Float(_) | ValueShape::Char
                     | ValueShape::Bool | ValueShape::Atom)) {
-                vec::sync_all_vec_lens(&mut ctx);
-            if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
-                    ctx.fault = fault;
+                if !ctx.vecs.is_empty() {
+                    vec::sync_all_vec_lens(&mut ctx);
+                }
+                if self.carrier_abi || shape.contains_heap() {
+                    if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
+                        ctx.fault = fault;
+                    }
                 }
             }
         }

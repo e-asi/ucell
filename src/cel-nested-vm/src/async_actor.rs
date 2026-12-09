@@ -130,7 +130,7 @@ pub struct CallReport{
 /// Replaces full wire encoding on local enqueue/reply paths when no `Owned<T>`
 /// boundary carrier freezing is required.
 pub(crate) fn validate_local_value(shape:&celc_mir::sum_layout::ValueShape,value:&Value)->Result<(),Fault>{
- shape.validate_value(value).map_err(|e|invalid(e.0))
+ shape.validate_verified_value(value).map_err(|e|invalid(e.0))
 }
 pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,report:Arc<Mutex<CallReport>>}
 impl Invocation{

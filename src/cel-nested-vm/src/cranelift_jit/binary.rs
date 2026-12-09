@@ -797,16 +797,13 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
 }
 
 #[inline(always)]
-fn push_inline_n(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
-    let n = bytes.len();
+fn push_inline_buf(ctx: &mut JitContext, buf: [u8; INLINE_BIN_CAP], n: usize) -> Option<u64> {
     debug_assert!(n <= INLINE_BIN_CAP);
-    let mut buf = [0u8; INLINE_BIN_CAP];
-    buf[..n].copy_from_slice(bytes);
     let view = CowBinary::Inline { len: n as u8, buf };
     let id = ctx.binaries.len();
     if id < ctx.binaries.capacity()
-        && ctx.binary_headers.len() < ctx.binary_headers.capacity()
-        && ctx.binary_caps.len() < ctx.binary_caps.capacity()
+        && id < ctx.binary_headers.capacity()
+        && id < ctx.binary_caps.capacity()
         && ctx.heap_cells_len == ctx.heap_pure_base_len
         && ctx.cons_bytes_len == ctx.cons_bytes_base
     {
@@ -816,16 +813,31 @@ fn push_inline_n(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
             return None;
         }
         ctx.heap_bytes = next;
-        ctx.binaries.push(view);
-        let ptr = match &ctx.binaries[id] {
-            CowBinary::Inline { buf, .. } => buf.as_ptr(),
-            _ => unreachable!(),
-        };
-        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: n as u64 });
-        ctx.binary_caps.push(0);
+        unsafe {
+            let bin_slot = ctx.binaries.as_mut_ptr().add(id);
+            bin_slot.write(view);
+            ctx.binaries.set_len(id + 1);
+            let ptr = match &*bin_slot {
+                CowBinary::Inline { buf, .. } => buf.as_ptr(),
+                _ => std::hint::unreachable_unchecked(),
+            };
+            ctx.binary_headers.as_mut_ptr().add(id).write(super::vec::VecHeader { ptr, len: n as u64 });
+            ctx.binary_headers.set_len(id + 1);
+            ctx.binary_caps.as_mut_ptr().add(id).write(0);
+            ctx.binary_caps.set_len(id + 1);
+        }
         return Some(id as u64);
     }
     push_view(ctx, view)
+}
+
+#[inline(always)]
+fn push_inline_n(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
+    let n = bytes.len();
+    debug_assert!(n <= INLINE_BIN_CAP);
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..n].copy_from_slice(bytes);
+    push_inline_buf(ctx, buf, n)
 }
 
 pub(super) extern "C" fn jit_binary_from_u64(
@@ -842,8 +854,9 @@ pub(super) extern "C" fn jit_binary_from_u64(
         return 0;
     }
     let len = (len_and_bad & 0x7f) as usize;
-    let bytes = packed.to_le_bytes();
-    push_inline_n(ctx, &bytes[..len]).unwrap_or(0)
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..8].copy_from_slice(&packed.to_le_bytes());
+    push_inline_buf(ctx, buf, len).unwrap_or(0)
 }
 
 pub(super) extern "C" fn jit_binary_from_u64_concat(

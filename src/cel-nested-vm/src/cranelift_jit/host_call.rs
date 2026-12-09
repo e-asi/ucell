@@ -461,6 +461,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         }
         _ => {}
     }
+    ctx.sync_text_fast();
     super::vec::sync_all_vec_lens(ctx);
     let invalid = FAULT_INVALID_VALUE as u8;
     if !matches!(call.target, Target::ResumableBridge { .. }) {
