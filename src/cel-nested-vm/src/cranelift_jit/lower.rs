@@ -41,6 +41,9 @@ pub(super) struct RuntimeHelperIds {
     pub binary_clone: FuncId,
     pub binary_push: FuncId,
     pub binary_push_pair: FuncId,
+    pub binary_from_u64: FuncId,
+    pub binary_from_u64_concat: FuncId,
+    pub binary_push_u64: FuncId,
     pub dispatch_lookup: FuncId,
     pub dispatch_lookup_params: FuncId,
     pub binary_concat: FuncId,
@@ -125,6 +128,9 @@ pub(super) struct RuntimeHelperRefs {
     pub binary_clone: FuncRef,
     pub binary_push: FuncRef,
     pub binary_push_pair: FuncRef,
+    pub binary_from_u64: FuncRef,
+    pub binary_from_u64_concat: FuncRef,
+    pub binary_push_u64: FuncRef,
     pub dispatch_lookup: FuncRef,
     pub dispatch_lookup_params: FuncRef,
     pub binary_concat: FuncRef,
@@ -236,6 +242,12 @@ impl RuntimeHelperIds {
             )?,
             binary_push_pair: decl(module, "cel_jit_binary_push_pair",
                 &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64])?,
+            binary_from_u64: decl(module, "cel_jit_binary_from_u64",
+                &[ptr_ty, types::I64, types::I8], &[types::I64])?,
+            binary_from_u64_concat: decl(module, "cel_jit_binary_from_u64_concat",
+                &[ptr_ty, types::I64, types::I8, types::I64], &[types::I64])?,
+            binary_push_u64: decl(module, "cel_jit_binary_push_u64",
+                &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64])?,
             dispatch_lookup: decl(module, "cel_jit_dispatch_lookup",
                 &[ptr_ty, types::I64], &[types::I32])?,
             dispatch_lookup_params: decl(module, "cel_jit_dispatch_lookup_params",
@@ -544,6 +556,9 @@ impl RuntimeHelperIds {
             binary_clone: module.declare_func_in_func(self.binary_clone, func),
             binary_push: module.declare_func_in_func(self.binary_push, func),
             binary_push_pair: module.declare_func_in_func(self.binary_push_pair, func),
+            binary_from_u64: module.declare_func_in_func(self.binary_from_u64, func),
+            binary_from_u64_concat: module.declare_func_in_func(self.binary_from_u64_concat, func),
+            binary_push_u64: module.declare_func_in_func(self.binary_push_u64, func),
             dispatch_lookup: module.declare_func_in_func(self.dispatch_lookup, func),
             dispatch_lookup_params: module.declare_func_in_func(self.dispatch_lookup_params, func),
             binary_concat: module.declare_func_in_func(self.binary_concat, func),
@@ -3264,7 +3279,96 @@ pub(super) fn compile_function(
         if costs[b_idx] != 0 && !split_loops.contains_key(&b_idx) {
             charge_block(&mut builder, ctx_ptr, costs[b_idx], helpers.safepoint, fault_block);
         }
-        let mut pending_byte = None;
+        struct PendingBinary {
+            reg: Reg,
+            base: Option<ClifVal>,
+            bytes: Vec<ClifVal>,
+        }
+        let pack_pending_bytes = |builder: &mut FunctionBuilder, bytes: &[ClifVal]| -> (ClifVal, ClifVal) {
+            let mut packed = builder.ins().band_imm(bytes[0], 0xff);
+            let mut or_all = bytes[0];
+            for (idx, &b) in bytes.iter().enumerate().skip(1) {
+                or_all = builder.ins().bor(or_all, b);
+                let masked = builder.ins().band_imm(b, 0xff);
+                let shifted = builder.ins().ishl_imm(masked, (idx * 8) as i64);
+                packed = builder.ins().bor(packed, shifted);
+            }
+            let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, or_all, 255);
+            let bad_bit = builder.ins().ishl_imm(bad, 7);
+            let len_const = builder.ins().iconst(types::I8, bytes.len() as i64);
+            let len_and_bad = builder.ins().bor(len_const, bad_bit);
+            (packed, len_and_bad)
+        };
+        let flush_pending_binary = |builder: &mut FunctionBuilder,
+                                     pending: &mut Option<PendingBinary>,
+                                     regs: &mut [Vec<ClifVal>]| {
+            let Some(pb) = pending.take() else { return; };
+            let out_h = match (pb.base, pb.bytes.len()) {
+                (None, 0) => {
+                    let call = builder.ins().call(helpers.binary_new, &[ctx_ptr]);
+                    let h = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    h
+                }
+                (None, _) => {
+                    let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
+                    let call = builder.ins().call(helpers.binary_from_u64, &[ctx_ptr, packed, len_and_bad]);
+                    let h = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    h
+                }
+                (Some(h), k) => {
+                    let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let byte_ok = builder.ins().icmp_imm(IntCC::UnsignedLessThan, len_and_bad, 0x80);
+                    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARY_HEADERS_PTR);
+                    let hdr_off = builder.ins().ishl_imm(h, 4);
+                    let hdr = builder.ins().iadd(hdrs, hdr_off);
+                    let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARY_CAPS_PTR);
+                    let cap_off = builder.ins().ishl_imm(h, 3);
+                    let cap_addr = builder.ins().iadd(caps, cap_off);
+                    let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    let next_len = builder.ins().iadd_imm(len, k as i64);
+                    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, next_len, cap);
+                    let can_fast = builder.ins().band(byte_ok, has_cap);
+                    let fast_blk = builder.create_block();
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    let done_blk = builder.create_block();
+                    builder.append_block_param(done_blk, types::I64);
+                    builder.ins().brif(can_fast, fast_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(fast_blk);
+                    let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                    let dst = builder.ins().iadd(data_ptr, len);
+                    match k {
+                        1 => { builder.ins().istore8(MemFlags::trusted(), pb.bytes[0], dst, 0); }
+                        2 => { builder.ins().istore16(MemFlags::trusted(), packed, dst, 0); }
+                        4 => { builder.ins().istore32(MemFlags::trusted(), packed, dst, 0); }
+                        8 => { builder.ins().store(MemFlags::trusted(), packed, dst, 0); }
+                        _ => {
+                            for (i, &b) in pb.bytes.iter().enumerate() {
+                                builder.ins().istore8(MemFlags::trusted(), b, dst, i as i32);
+                            }
+                        }
+                    }
+                    builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                    builder.ins().jump(done_blk, &[h]);
+
+                    builder.switch_to_block(slow_blk);
+                    let call = builder.ins().call(helpers.binary_push_u64, &[ctx_ptr, h, packed, len_and_bad]);
+                    let slow_h = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    builder.ins().jump(done_blk, &[slow_h]);
+
+                    builder.switch_to_block(done_blk);
+                    builder.block_params(done_blk)[0]
+                }
+            };
+            regs[pb.reg.0] = vec![out_h];
+        };
+        let mut pending_bin: Option<PendingBinary> = None;
         let mut appended_len = None;
         let mut admitted_leaf_bytes = None;
         let mut loaded_elem: HashMap<(Reg, Reg), Reg> = HashMap::new();
@@ -3272,6 +3376,45 @@ pub(super) fn compile_function(
         let dispatch_plan = dispatch_plans.get(&b_idx);
         let op_limit = dispatch_plan.map_or(mir_block.operations.len(), |p| p.keep_ops);
         for (op_idx, op) in mir_block.operations[..op_limit].iter().enumerate() {
+            if let Some(pb) = pending_bin.as_ref() {
+                let keep_pending = match op {
+                    Op::BinaryPush { source, value, .. } => {
+                        *source == pb.reg
+                            && pb.bytes.len() < 8
+                            && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
+                            && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
+                    }
+                    Op::BinaryConcat { left, right, .. } => {
+                        *left == pb.reg
+                            && *right != pb.reg
+                            && pb.base.is_none()
+                            && !pb.bytes.is_empty()
+                            && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
+                    }
+                    Op::Const { .. } => true,
+                    Op::Binary { op: bin_op, left, right, .. }
+                        if *left != pb.reg && *right != pb.reg =>
+                    {
+                        match bin_op {
+                            celc_mir::nested::Binary::Bits(b) if !b.is_shift() => true,
+                            celc_mir::nested::Binary::Bits(_) => {
+                                const_ints[right.0].is_some_and(|n| n < 64)
+                            }
+                            celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
+                                func.kinds[left.0] == ValueShape::U64
+                                    && const_ints[right.0].is_some_and(|n| n != 0)
+                            }
+                            _ => false,
+                        }
+                    }
+                    Op::Unary { value, .. }
+                        if *value != pb.reg && func.kinds[value.0] == ValueShape::U64 => true,
+                    _ => false,
+                };
+                if !keep_pending {
+                    flush_pending_binary(&mut builder, &mut pending_bin, &mut regs);
+                }
+            }
             if matches!(op, Op::Call { .. } | Op::CallUnit { .. }) {
                 loaded_elem.clear();
             }
@@ -3438,10 +3581,44 @@ pub(super) fn compile_function(
                     appended_len = Some((*dest, builder.block_params(done_blk)[0]));
                     regs[dest.0] = vec![handle];
                 }
-                Op::BinaryPush { dest, source, value } if pending_byte.is_some() => {
-                    let first = pending_byte.take().unwrap();
-                    let handle = regs[source.0][0];
-                    let call = builder.ins().call(helpers.binary_push_pair, &[ctx_ptr, handle, first, regs[value.0][0]]);
+                Op::BinaryNew { dest } => {
+                    pending_bin = Some(PendingBinary {
+                        reg: *dest,
+                        base: None,
+                        bytes: Vec::with_capacity(8),
+                    });
+                }
+                Op::BinaryPush { dest, source, value }
+                    if pending_bin.as_ref().is_some_and(|pb| pb.reg == *source && pb.bytes.len() < 8)
+                        && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
+                        && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
+                {
+                    let pb = pending_bin.as_mut().unwrap();
+                    pb.bytes.push(regs[value.0][0]);
+                    pb.reg = *dest;
+                }
+                Op::BinaryPush { dest, source, value }
+                    if pending_bin.is_none()
+                        && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
+                        && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
+                {
+                    pending_bin = Some(PendingBinary {
+                        reg: *dest,
+                        base: Some(regs[source.0][0]),
+                        bytes: vec![regs[value.0][0]],
+                    });
+                }
+                Op::BinaryConcat { dest, left, right }
+                    if pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
+                        && *right != *left
+                        && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
+                {
+                    let pb = pending_bin.take().unwrap();
+                    let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &pb.bytes);
+                    let call = builder.ins().call(
+                        helpers.binary_from_u64_concat,
+                        &[ctx_ptr, packed, len_and_bad, regs[right.0][0]],
+                    );
                     let new_handle = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     regs[dest.0] = vec![new_handle];
@@ -4874,6 +5051,7 @@ pub(super) fn compile_function(
             }
         }
 
+        flush_pending_binary(&mut builder, &mut pending_bin, &mut regs);
         let emit_phi_args = |builder: &mut FunctionBuilder,
                              target: usize,
                              regs: &[Vec<ClifVal>],

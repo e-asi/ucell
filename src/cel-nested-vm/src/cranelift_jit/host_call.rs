@@ -682,11 +682,11 @@ fn finish_result_opt_small_bytes(
             ctx.ret_slots[2] = 0;
         }
         Ok(Some(bytes)) => {
-            let slice = bytes.as_slice();
-            if slice.len() > 23 && !super::map::check_mem(ctx, slice.len()) {
+            let len = bytes.len();
+            if len > 23 && !super::map::check_mem(ctx, len) {
                 return FAULT_MEMORY as u8;
             }
-            let Some(handle) = super::binary::push_slice(ctx, slice) else {
+            let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
@@ -730,10 +730,10 @@ fn finish_result_opt_pair(
             if extra > 0 && !super::map::check_mem(ctx, extra) {
                 return FAULT_MEMORY as u8;
             }
-            let Some(kh) = super::binary::push_slice(ctx, ks.as_slice()) else {
+            let Some(kh) = super::binary::push_small_bytes(ctx, ks) else {
                 return FAULT_MEMORY as u8;
             };
-            let Some(vh) = super::binary::push_slice(ctx, vs.as_slice()) else {
+            let Some(vh) = super::binary::push_small_bytes(ctx, vs) else {
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
@@ -1320,11 +1320,11 @@ fn write_result_opt_small_bytes_unmetered(
             ctx.ret_slots[2] = 0;
         }
         Ok(Some(bytes)) => {
-            let slice = bytes.as_slice();
-            if slice.len() > 23 && !super::map::check_mem(ctx, slice.len()) {
+            let len = bytes.len();
+            if len > 23 && !super::map::check_mem(ctx, len) {
                 return FAULT_MEMORY as u8;
             }
-            let Some(handle) = super::binary::push_slice(ctx, slice) else {
+            let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
@@ -1364,10 +1364,10 @@ fn write_result_opt_pair_unmetered(
             if extra > 0 && !super::map::check_mem(ctx, extra) {
                 return FAULT_MEMORY as u8;
             }
-            let Some(kh) = super::binary::push_slice(ctx, ks.as_slice()) else {
+            let Some(kh) = super::binary::push_small_bytes(ctx, ks) else {
                 return FAULT_MEMORY as u8;
             };
-            let Some(vh) = super::binary::push_slice(ctx, vs.as_slice()) else {
+            let Some(vh) = super::binary::push_small_bytes(ctx, vs) else {
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;

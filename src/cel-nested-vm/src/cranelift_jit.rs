@@ -186,6 +186,7 @@ pub(super) struct JitContext<'a> {
     scalar_peak_bytes: usize,
     pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
     pub(in crate::cranelift_jit) cached_table: Option<crate::concurrent::TableSlot>,
+    pub(in crate::cranelift_jit) table_slot_cell: Option<&'a std::cell::RefCell<Option<crate::concurrent::TableSlot>>>,
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
     pub(in crate::cranelift_jit) cached_atomic: Option<crate::concurrent::TableSlot>,
@@ -213,6 +214,11 @@ pub(super) const OFF_CACHED_ATOMIC_VAL_PTR: i32 = offset_of!(JitContext, cached_
 pub(super) const OFF_CALL_REM_DEPTH: i32 = offset_of!(JitContext, call_rem_depth) as i32;
 impl Drop for JitContext<'_> {
     fn drop(&mut self) {
+        if let Some(cell) = self.table_slot_cell {
+            if let Some(slot) = self.cached_table.take() {
+                *cell.borrow_mut() = Some(slot);
+            }
+        }
         binary::recycle_buffers(&mut self.binaries, &mut self.binary_headers, &mut self.binary_caps);
         vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps);
     }
@@ -1623,6 +1629,9 @@ impl CompiledProgram {
         builder.symbol("cel_jit_binary_clone", binary::jit_binary_clone as *const u8);
         builder.symbol("cel_jit_binary_push", binary::jit_binary_push as *const u8);
         builder.symbol("cel_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
+        builder.symbol("cel_jit_binary_from_u64", binary::jit_binary_from_u64 as *const u8);
+        builder.symbol("cel_jit_binary_from_u64_concat", binary::jit_binary_from_u64_concat as *const u8);
+        builder.symbol("cel_jit_binary_push_u64", binary::jit_binary_push_u64 as *const u8);
         builder.symbol("cel_jit_dispatch_lookup", branches::jit_dispatch_lookup as *const u8);
         builder.symbol("cel_jit_dispatch_lookup_params", branches::jit_dispatch_lookup_params as *const u8);
         builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
@@ -1999,6 +2008,8 @@ impl CompiledProgram {
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
         let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
         let table_reg_owner = table_point_host.and_then(|h| h.table_registry_owner());
+        let table_slot_cell = table_point_host.and_then(|h| h.table_slot_cell());
+        let init_cached_table = table_slot_cell.and_then(|c| c.borrow_mut().take());
         let init_binary_headers_ptr = if init_binary_headers.capacity() > 0 {
             init_binary_headers.as_ptr()
         } else {
@@ -2110,7 +2121,8 @@ impl CompiledProgram {
             scalar_next_depth: 0,
             scalar_peak_bytes: 0,
             table_point_host,
-            cached_table: None,
+            cached_table: init_cached_table,
+            table_slot_cell,
             pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
             table_registry: table_reg_owner,
             cached_atomic: None,

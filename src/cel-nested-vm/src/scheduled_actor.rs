@@ -299,7 +299,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
+   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -671,7 +671,7 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
-struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
@@ -920,10 +920,11 @@ impl ScheduledActor{
      Err(fault)=>return Err(Rejected{fault,arguments}),
     }
    }else if state.core.is_inline_host_eligible(handler){
-    let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take());
+    let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take());
     let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
     if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
     state.process_dict=send_ctx.take_process_dict();
+    state.cached_table=send_ctx.take_cached_table();
     match inline_res{
      Ok(Some((invocation,failed,yielded)))=>{
       self.env.trace.record(self.id,"admit",Some(handler));
@@ -1111,6 +1112,7 @@ impl ScheduledActor{
   self.direct_inbox.close();
   state.deferred_host=None;
   state.process_dict=None;
+  state.cached_table=None;
   // Retire published messages immediately, including their reservations.
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
@@ -1736,7 +1738,7 @@ struct InlineRecvCache{
 }
 struct InlineSendCtx<'a>{
  actor:&'a ScheduledActor,
- owner:Option<Arc<Owner>>,
+ owner:std::cell::OnceCell<Option<Arc<Owner>>>,
  local:Option<&'a crate::local_actor::Handle>,
  io:Option<&'a crate::std_io::Handle>,
  uses_wait_any:bool,
@@ -1744,6 +1746,7 @@ struct InlineSendCtx<'a>{
  // an unconsumed reply at a suspension/slice boundary in the cold Actor state.
  last_direct_ref:std::cell::RefCell<Option<CompletedDirectRef>>,
  process_dict:std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+ cached_table:std::cell::RefCell<Option<crate::concurrent::TableSlot>>,
  created_resources:std::cell::Cell<bool>,
  cache:std::cell::RefCell<InlineSendCache>,
  call_cache:std::cell::RefCell<InlineSendCache>,
@@ -1753,15 +1756,16 @@ struct InlineSendCtx<'a>{
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
 }
 impl<'a> InlineSendCtx<'a>{
- fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>)->Self{
+ fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>)->Self{
   Self{
    actor,
-   owner:actor.owner.upgrade(),
+   owner:std::cell::OnceCell::new(),
    local:actor.env.local.get(),
    io:actor.env.io.as_ref(),
    uses_wait_any,
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
    process_dict:std::cell::RefCell::new(process_dict),
+   cached_table:std::cell::RefCell::new(cached_table),
    created_resources:std::cell::Cell::new(false),
    cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
    call_cache:std::cell::RefCell::new(InlineSendCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,slot:u64::MAX,target:None}),
@@ -1770,6 +1774,10 @@ impl<'a> InlineSendCtx<'a>{
    direct_tcp:std::cell::RefCell::new(None),
    pending_inline_call:std::cell::Cell::new(None),
   }
+ }
+ #[inline]
+ fn owner(&self)->Option<&Arc<Owner>>{
+  self.owner.get_or_init(||self.actor.owner.upgrade()).as_ref()
  }
  fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<cel_net::sockets::DirectTcp>>{
   if let Some((cached,direct))=self.direct_tcp.borrow().as_ref(){
@@ -1783,6 +1791,7 @@ impl<'a> InlineSendCtx<'a>{
  fn put_last_ref(&self,val:Option<Box<CompletedDirectRef>>){*self.last_direct_ref.borrow_mut()=val.map(|value| *value);}
  fn take_process_dict(&self)->Option<Box<crate::process_dict::Dictionary>>{self.process_dict.borrow_mut().take()}
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
+ fn take_cached_table(&self)->Option<crate::concurrent::TableSlot>{self.cached_table.borrow_mut().take()}
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn code_apply_prepare(&self,args:&[&Value],result:Option<&celc_mir::sum_layout::ValueShape>)->crate::scheduled_actor::code::DynamicApplyPlan{
@@ -1875,6 +1884,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn pdict_cell(&self)->Option<&std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>{
   Some(&self.process_dict)
  }
+ fn table_slot_cell(&self)->Option<&std::cell::RefCell<Option<crate::concurrent::TableSlot>>>{
+  Some(&self.cached_table)
+ }
  fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{
   Some((self.actor.id,&self.actor.env.concurrent))
  }
@@ -1882,7 +1894,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  // source slice. Every element still checks closure, quota and admission.
  fn bind_scalar_send(&self,callee:&str,domain:u64,slot:u64,options:&Options)->Result<Option<crate::owned_async::BoundScalarSend<'_>>,Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
-  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){return Ok(None);}
   let (actor_type,handler)=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
@@ -1898,7 +1910,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
-  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   let opts=if options.same_detached_limits(&owner.config.frame)&&owner.config.service.is_none(){
    None
@@ -1933,7 +1945,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn request_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
-  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
    return Ok(InlineOpOutcome::Suspend);
   }
@@ -2034,7 +2046,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn receive_inline(&self,callee:&str,reference:&Value,timeout:&Value,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
-  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
    return Ok(InlineOpOutcome::Suspend);
   }
@@ -2119,7 +2131,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn call_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
-  let Some(owner)=self.owner.as_ref() else{return Err(Fault::Cancelled);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
    return Ok(InlineOpOutcome::Suspend);
   }
@@ -2310,7 +2322,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true);}
   let slice=budget as u32;
-  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take()));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=state.core.take_cached_burst();
   let mut notify_local=false;
@@ -2443,6 +2455,7 @@ impl ScheduledActor{
    if ctx.created_resources.get(){state.owns_resources=true;}
    if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
    if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
+   if let Some(slot)=ctx.take_cached_table(){state.cached_table=Some(slot);}
   }
   state.core.put_cached_burst(burst);
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};

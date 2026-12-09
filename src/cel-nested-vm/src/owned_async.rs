@@ -190,6 +190,7 @@ pub(crate) trait DirectSendHost{
  fn ordered_table_range_raw(&self,_id:u64,_start:&[u8],_end:&[u8],_limit:u64)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}
  fn pdict_cell(&self)->Option<&std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>{None}
+ fn table_slot_cell(&self)->Option<&std::cell::RefCell<Option<crate::concurrent::TableSlot>>>{None}
  fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{None}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{

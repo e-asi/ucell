@@ -91,6 +91,13 @@ pub enum CowBinary {
         start: usize,
         end: usize,
     },
+    /// Zero-copy view of an immutable `Arc<[u8]>` (e.g. `cel_table::SmallBytes::Heap`)
+    /// returned from shared tables without allocating or copying payload bytes.
+    ArcSlice {
+        data: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
 }
 
 // SAFETY: `PinnedSlice` pointers refer exclusively to immutable buffers kept alive by
@@ -148,6 +155,9 @@ impl CowBinary {
             Self::External { data, start, end } if *start == 0 && *end == data.len() => {
                 data.clone()
             }
+            Self::ArcSlice { data, start, end } if *start == 0 && *end == data.len() => {
+                celc_mir::sum_layout::SharedBytes::from(Arc::clone(data))
+            }
             _ => celc_mir::sum_layout::SharedBytes::from(self.as_slice()),
         }
     }
@@ -165,6 +175,7 @@ impl CowBinary {
                 }
             }
             Self::External { data, start, end } => &data.as_slice()[*start..*end],
+            Self::ArcSlice { data, start, end } => &data[*start..*end],
         }
     }
 
@@ -175,6 +186,7 @@ impl CowBinary {
             Self::Shared { start, end, .. } => end - start,
             Self::PinnedSlice { len, .. } => *len,
             Self::External { start, end, .. } => end - start,
+            Self::ArcSlice { start, end, .. } => end - start,
         }
     }
 
@@ -186,6 +198,7 @@ impl CowBinary {
             Self::Shared { data, .. } => unsafe { (&*data.get()).capacity() },
             Self::PinnedSlice { len, .. } => *len,
             Self::External { start, end, .. } => end - start,
+            Self::ArcSlice { start, end, .. } => end - start,
         }
     }
 
@@ -214,6 +227,11 @@ impl CowBinary {
             }),
             Self::External { data, start: base, .. } => Some(Self::External {
                 data: data.clone(),
+                start: *base + start,
+                end: *base + end,
+            }),
+            Self::ArcSlice { data, start: base, .. } => Some(Self::ArcSlice {
+                data: Arc::clone(data),
                 start: *base + start,
                 end: *base + end,
             }),
@@ -450,6 +468,21 @@ pub(super) fn push_slice(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
 }
 
 #[inline]
+pub(super) fn push_small_bytes(ctx: &mut JitContext, bytes: cel_table::SmallBytes) -> Option<u64> {
+    match bytes.into_heap_arc() {
+        Ok(arc) => {
+            let len = arc.len();
+            if len <= INLINE_BIN_CAP {
+                push_slice(ctx, &arc)
+            } else {
+                push_view(ctx, CowBinary::ArcSlice { data: arc, start: 0, end: len })
+            }
+        }
+        Err(inline) => push_slice(ctx, inline.as_slice()),
+    }
+}
+
+#[inline]
 pub(super) fn push_buffer(ctx: &mut JitContext, bytes: Vec<u8>) -> Option<u64> {
     push_view(ctx, CowBinary::from_vec(bytes))
 }
@@ -513,7 +546,7 @@ pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> 
             let (ptr, len) = pin_shared_binary(ctx, idx);
             push_pinned_slice(ctx, ptr, len).unwrap_or(0)
         }
-        Some(CowBinary::Inline { .. } | CowBinary::External { .. }) => {
+        Some(CowBinary::Inline { .. } | CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
             let view = ctx.binaries[idx].clone();
             push_view(ctx, view).unwrap_or(0)
         }
@@ -763,6 +796,128 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
     None
 }
 
+#[inline(always)]
+fn push_inline_n(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
+    let n = bytes.len();
+    debug_assert!(n <= INLINE_BIN_CAP);
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..n].copy_from_slice(bytes);
+    let view = CowBinary::Inline { len: n as u8, buf };
+    let id = ctx.binaries.len();
+    if id < ctx.binaries.capacity()
+        && ctx.binary_headers.len() < ctx.binary_headers.capacity()
+        && ctx.binary_caps.len() < ctx.binary_caps.capacity()
+        && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
+    {
+        let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
+        if next > ctx.max_memory_bytes {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes = next;
+        ctx.binaries.push(view);
+        let ptr = match &ctx.binaries[id] {
+            CowBinary::Inline { buf, .. } => buf.as_ptr(),
+            _ => unreachable!(),
+        };
+        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: n as u64 });
+        ctx.binary_caps.push(0);
+        return Some(id as u64);
+    }
+    push_view(ctx, view)
+}
+
+pub(super) extern "C" fn jit_binary_from_u64(
+    raw: *mut JitContext,
+    packed: u64,
+    len_and_bad: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+            return 0;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let bytes = packed.to_le_bytes();
+    push_inline_n(ctx, &bytes[..len]).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_from_u64_concat(
+    raw: *mut JitContext,
+    packed: u64,
+    len_and_bad: u8,
+    right: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+            return 0;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let r_idx = right as usize;
+    sync_binary_len(ctx, r_idx);
+    let prefix = packed.to_le_bytes();
+    if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
+        let total = len + rlen as usize;
+        if total <= INLINE_BIN_CAP {
+            let mut combined = [0u8; INLINE_BIN_CAP];
+            combined[..len].copy_from_slice(&prefix[..len]);
+            combined[len..total].copy_from_slice(&rbuf[..rlen as usize]);
+            return push_inline_n(ctx, &combined[..total]).unwrap_or(0);
+        }
+    }
+    let Some(r_len) = ctx.binaries.get(r_idx).map(CowBinary::len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(total) = len.checked_add(r_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let mut owned = Vec::with_capacity(total.max(128));
+    owned.extend_from_slice(&prefix[..len]);
+    owned.extend_from_slice(ctx.binaries[r_idx].as_slice());
+    let cap = owned.capacity();
+    if !check_alloc(ctx, cap) {
+        return 0;
+    }
+    push_view(ctx, CowBinary::Shared {
+        data: SharedBytes::new(owned),
+        start: 0,
+        end: total,
+    }).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_push_u64(
+    raw: *mut JitContext,
+    handle: u64,
+    packed: u64,
+    len_and_bad: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let bytes = packed.to_le_bytes();
+    if let Some(res) = try_append_bytes_in_place(ctx, handle as usize, &bytes[..len]) {
+        return res;
+    }
+    append_bytes_persistent(ctx, handle as usize, &bytes[..len])
+}
+
 pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *raw };
     if (a | b) <= 255 {
@@ -875,7 +1030,7 @@ pub(super) extern "C" fn jit_binary_slice(
             }
             push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
         }
-        Some(CowBinary::External { .. }) => {
+        Some(CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
             let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;

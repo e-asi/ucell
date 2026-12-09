@@ -119,6 +119,14 @@ impl SmallBytes {
     }
 
     #[inline]
+    pub fn into_heap_arc(self) -> Result<Arc<[u8]>, Self> {
+        match self.0 {
+            Repr::Heap(bytes) => Ok(bytes),
+            Repr::Inline { .. } => Err(self),
+        }
+    }
+
+    #[inline]
     pub fn to_vec(&self) -> Vec<u8> {
         self.as_slice().to_vec()
     }
