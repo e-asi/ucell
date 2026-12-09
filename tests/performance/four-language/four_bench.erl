@@ -20,7 +20,15 @@ kernel("list_recursion") -> fun list_recursion/2;
 kernel("owned_recursion") -> fun list_recursion/2;
 kernel("bitmix") -> fun bitmix/2;
 kernel("ok_path") -> fun ok_path/2;
-kernel("error_path") -> fun error_path/2.
+kernel("error_path") -> fun error_path/2;
+kernel("binary_match") -> fun binary_match/2;
+kernel("binary_construct") -> fun binary_construct/2;
+kernel("binary_append_byte") -> fun binary_append_byte/2;
+kernel("binary_append_chunk") -> fun binary_append_chunk/2;
+kernel(Name) -> scalar_kernel(Name).
+
+-include("scalar_kernels.hrl").
+-include("binary_kernels.hrl").
 
 integer_branch(N, Seed) -> integer_branch(N, Seed, 0).
 integer_branch(0, _, Total) -> Total;

@@ -84,6 +84,94 @@ fn vector(size: u64) -> Result<Batch, String> {
         traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
 }
 
+struct BenchRecord { id: u64, value: u64, generation: u64 }
+
+fn record_digest(row: BenchRecord) -> u64 {
+    return row.id + 3 * row.value + 11 * row.generation;
+}
+
+fn records_insert(records: Vec<BenchRecord>, size: u64) -> Vec<BenchRecord> {
+    out = records;
+    id: u64 = 1;
+    while id <= size {
+        vec_push(out, BenchRecord { id: id, value: 2 * id, generation: 0 });
+        id += 1;
+    }
+    return out;
+}
+
+fn records_read(records: Vec<BenchRecord>) -> u64 {
+    total: u64 = 0;
+    i: u64 = 0;
+    while i < len(records) {
+        total += record_digest(records[i]);
+        i += 1;
+    }
+    return total;
+}
+
+fn records_update(records: Vec<BenchRecord>) -> Vec<BenchRecord> {
+    out = records;
+    i: u64 = 0;
+    while i < len(out) {
+        row = out[i];
+        row.value += 5;
+        row.generation += 1;
+        out[i] = row;
+        i += 1;
+    }
+    return out;
+}
+
+fn records_walk(records: Vec<BenchRecord>) -> u64 {
+    total: u64 = 0;
+    for row in records { total += record_digest(row); }
+    return total;
+}
+
+fn records_delete(records: Vec<BenchRecord>) -> Vec<BenchRecord> {
+    out = records;
+    while len(out) > 0 { _ = vec_pop(out); }
+    return out;
+}
+
+fn record_vector(size: u64) -> Result<Batch, String> {
+    empty: Vec<BenchRecord> = vec_with_capacity(size);
+    start = std_time:monotonic_ns();
+    filled = records_insert(empty, size);
+    insert_ns = std_time:monotonic_ns() - start;
+
+    reading = clone(filled);
+    start = std_time:monotonic_ns();
+    read_sum = records_read(reading);
+    read_ns = std_time:monotonic_ns() - start;
+    assert(len(filled) == size andalso read_sum == 7 * sum_keys(size));
+
+    start = std_time:monotonic_ns();
+    updated = records_update(filled);
+    update_ns = std_time:monotonic_ns() - start;
+
+    traversal = clone(updated);
+    start = std_time:monotonic_ns();
+    walk_sum = records_walk(traversal);
+    traverse_ns = std_time:monotonic_ns() - start;
+    assert(walk_sum == 7 * sum_keys(size) + 26 * size);
+    assert(len(updated) == size);
+    i: u64 = 0;
+    while i < size {
+        row = updated[i];
+        assert(row.id == i + 1 andalso row.value == 2 * (i + 1) + 5 andalso row.generation == 1);
+        i += 1;
+    }
+
+    start = std_time:monotonic_ns();
+    final_records = records_delete(updated);
+    delete_ns = std_time:monotonic_ns() - start;
+    assert(len(final_records) == 0);
+    return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
+}
+
 fn keyed_read(entries: std_list::List<{u64, u64}>, key: u64) -> u64 {
     tail = entries;
     while true {
@@ -541,6 +629,7 @@ fn process_dictionary(size: u64) -> Result<Batch, String> {
 fn sample(kind: String, size: u64) -> Result<Batch, String> {
     return case kind of
         "vector" -> vector(size);
+        "struct" -> record_vector(size);
         "list" -> linked_list(size);
         "map" -> hash_map(size);
         "set" -> hash_set(size);

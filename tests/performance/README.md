@@ -2,6 +2,20 @@
 
 这些 PowerShell 脚本从仓库根目录执行。Rust 侧测量程序由 Cargo 构建为 Release。部分对照需要 Erlang 的 `erl` 和 `erlc`。
 
+## 统一入口
+
+从仓库根目录运行。默认执行四语言矩阵并复测 VM 后端。驱动按顺序执行选中的套件，每次创建新结果目录，在 `run.json` 登记命令和退出状态。每个子任务的标准输出和错误输出单独保留。
+
+```sh
+node tests/performance/run.cjs --quick
+node tests/performance/run.cjs --suite language --with-native
+node tests/performance/run.cjs --suite actors --suite network
+node tests/performance/run.cjs --suite containers --suite tables --suite timers
+node tests/performance/run.cjs --suite all --output target/performance-full
+```
+
+可选套件为 `language`、`actors`、`network`、`containers`、`tables`、`timers` 和 `handlers`。Linux x86-64 可运行全部入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用下面的入口，无需 PowerShell 或 Python。热点邮箱、私有 Erlang 分布节点和百万定时器跨运行时对照由统一入口在 Linux 上启动。仓库的 Windows 专项脚本仍可单独运行。
+
 ## 单节点 Actor：多发送者打同一个邮箱
 
 在 Linux 从仓库根目录运行，需要 Python 3、Cargo 和 Erlang/OTP 29。默认取 9 轮正式结果的中位数，可用 `--otp-bin` 指定 OTP 29 的 `bin` 目录。先编译 Cel Release 和 Erlang fixture，再按轮换顺序逐个进程运行；第 0 轮是预检，不计入汇总。
@@ -126,12 +140,14 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 ## 四语言基准
 
-入口构建 Rust、Erlang、cel 和 C++ 的实现，并依次运行，避免四种运行时互相争用 CPU。Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
+入口构建 Rust、Erlang、cel 和 C++ 的实现，并依次运行，避免四种运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
 
 ```powershell
 node tests/performance/four-language/run.cjs
 node tests/performance/four-language/run.cjs --quick
 node tests/performance/four-language/run.cjs --with-native
+node tests/performance/four-language/run.cjs --list
+node tests/performance/four-language/run.cjs --group operators --group branches --group binary
 node tests/performance/four-language/run.cjs --case indexed_update --case map_updates --seed 83
 node tests/performance/four-language/run.cjs --case tcp_echo --samples 100 --output target/four-language-tcp
 node tests/performance/four-language/run.cjs --baseline target/four-language-previous
@@ -139,6 +155,9 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 
 | 计时口径 | 场景 | 同一份工作定义 |
 | --- | --- | --- |
+| 进程内 | `--group operators` | 整数加减乘除和余数、按位与/或/异或/取反、左右移位、六种关系比较、短路与/或及取反、浮点四则/取负/比较分别计时 |
+| 进程内 | `--group branches` | 高可预测、交替和混合条件分支、条件链、字面量 case、带 guard 的 case、Option 解构和多子句分派 |
+| 进程内 | `--group binary` | 协议包匹配、混合段构造、逐字节追加和 4 字节块追加 |
 | 进程内 | `integer_branch`、`float_accumulate` | 有数据依赖的整数分支，以及浮点累加和比较 |
 | 进程内 | `insertion_sort`、`binary_search` | 插入排序的完整有序结果，以及二分查找的命中和未命中 |
 | 进程内 | `filter_map`、`indexed_update`、`map_updates` | 构建和筛选集合、对每个下标更新一次、Map 插入/覆盖/删除/查找 |
@@ -153,11 +172,15 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 
 进程内场景使用同一组规模、起始种子和每轮调用数。计时包含场景内的数据构建、计算和结果摘要，并由驱动用参考算法校验每一轮摘要。各语言使用自己的容器，例如 Rust/C++ 的动态数组和哈希表、Erlang 的 `array` 与 `maps`、cel 的 `Vec` 与 `Map`，所以集合结果同时反映实现和容器。端到端场景计时包含进程创建、运行和退出，重复使用同一份文件，TCP 服务在计时前启动。
 
-默认每个进程内场景三档规模，每档预热 2 轮、测量 7 轮、每轮 16 次调用。`--quick` 跑各场景的最小档，预热 1 轮、测量 3 轮。`--case` 可重复传入，`--batch`、`--warmup`、`--samples` 和 `--seed` 可覆盖相应参数。端到端场景每轮启动一次进程。至少 20 轮输出 p95，至少 100 轮输出 p99，均针对测量轮次。
+独立运算符和分支用例每次调用执行 1,024、8,192 或 32,768 次迭代。每组输入生成与校验口径保持一致，记录的耗时包含循环、更新输入及累积校验值的成本。编译器可以采用等效的无分支指令或向量化实现。
+
+二进制用例每次处理 128、512 或 2,048 个包或追加操作。匹配用例先构建四个输入包，循环交替处理两个有效包和两个无效包，后者分别使用错误的类型字节和长度字段。构造用例混合固定字节、16 位小端字段和二进制段。两种追加用例分别构建每次增长 1 字节和 4 字节的缓冲，最后校验完整字节摘要。Rust/C++ 使用各自的动态字节缓冲，Cel/Erlang 使用二进制段语法。四个新二进制用例走 VM、Erlang、Rust 和 C++，其 Cel LLVM 列留空。
+
+默认每个进程内场景三档规模，每档预热 2 轮、测量 7 轮、每轮 16 次调用。`--quick` 跑各场景的最小档，预热 1 轮、测量 3 轮。`--case` 和 `--group` 可重复传入，选择结果取并集。`--batch`、`--warmup`、`--samples` 和 `--seed` 可覆盖相应参数。端到端场景每轮启动一次进程。至少 20 轮输出 p95，至少 100 轮输出 p99，均针对测量轮次。
 
 结果保存在 `target/four-language-*`。`comparison.csv` 按场景并排给出四种实现的中位数，`samples.csv` 保留每轮原始计时和校验值，`summary.csv` 汇总范围、每单位开销及 cel 的燃料和逻辑内存峰值，`environment.json` 记录工具、机器、种子及文件哈希。[四种实现与驱动](four-language/)
 
-`--with-native` 给进程内场景增加 `cel_native_us`。它把同一个 `.cer` 内核库用 LLVM 和 `-O3` 编译，再与 C++ 共用计时驱动和同一批种子。该列测量的是编译完成后的原生函数调用。端到端场景继续按原来的 CLI 与进程口径测量。内核库用到 `Heap` 等原生原语时，驱动构建并链接 Release 值运行库。可用 `CEL_VALUE_RUNTIME_LIBRARY` 显式指定旧库，复现历史配置。`environment.json` 保存实际链接的静态库路径及哈希。`list_recursion` 的运行时间包含 Heap 载荷的编解码，比较历史结果时需核对运行库的构建配置。
+`--with-native` 给支持原生后端的进程内场景增加 `cel_native_us`。它把同一个 `.cer` 内核库用 LLVM 和 `-O3` 编译，再与 C++ 共用计时驱动和同一批种子。该列测量的是编译完成后的原生函数调用。端到端场景继续按原来的 CLI 与进程口径测量。内核库用到 `Heap` 等原生原语时，驱动构建并链接 Release 值运行库。可用 `CEL_VALUE_RUNTIME_LIBRARY` 显式指定旧库，复现历史配置。`environment.json` 保存实际链接的静态库路径及哈希。`list_recursion` 的运行时间包含 Heap 载荷的编解码，比较历史结果时需核对运行库的构建配置。
 
 `list_recursion` 每轮构建并遍历一条 64 节点的链，重复 `n / 64 + 1` 轮（整数除法）。例如 2,048 档实际创建 2,112 个节点。该组规模改变的是建链次数，测量链长增长时的开销需要单独改变链长。
 
@@ -192,7 +215,7 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 Windows 脚本以单个 Actor、一条在途请求测量整数分支 Handler。cel 分别使用 VM、签名 stackless 原生和签名同步原生 Handler，Erlang 使用常驻进程与邮箱。每条回复和完成计数都会校验。两条原生路径都会切换到第二个签名版本，检查同一个 Actor 地址、累积状态及切换前提交的回复。
 
 ```powershell
-pwsh -File tests/performance/hosted/run-windows.ps1 -Items 8192 -Calls 1024
+pwsh -File tests/performance/hosted/run-windows.ps1 -SkipSync -Items 8192 -Calls 1024
 ```
 
 在 PowerShell 中可对同一批签名包比较调度片大小。`-BeforeStackless` 接收上一轮的结果目录，从中加载原来的 `worker-v1.arb` 和 `worker-v2.arb`，使用同一个宿主复测。

@@ -46,11 +46,12 @@ fn guest(g: Arc<cel_nested_vm::scheduled_actor::ScheduledActor>) -> SendCall {
                 (r.stats.backend, r.stats.jit_frames, r.stats.jit_unaccounted),
                 ("cranelift-jit", "resumable", false)
             );
+            let timing = r.timing.expect("reported Actor request timestamps");
             (
                 x,
-                r.started.unwrap(),
-                r.replied.unwrap(),
-                Some(r.enqueued.unwrap()),
+                timing.dequeued.unwrap(),
+                timing.reply_ready.unwrap(),
+                Some(timing.enqueued),
             )
         })
     })
@@ -84,6 +85,8 @@ fn native(handle: &tokio::runtime::Handle, quantum: u64) -> SendCall {
 #[path = "layers.rs"]
 mod layers;
 fn main() {
+    #[cfg(guest)]
+    cel_nested_vm::perf::request::enable();
     #[cfg(guest)]
     if std::env::args().nth(1).as_deref() == Some("layer") {
         return layers::layer(&std::env::args().nth(2).unwrap());

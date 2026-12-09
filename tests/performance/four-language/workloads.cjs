@@ -155,4 +155,6 @@ const processCases = [
     { name: 'tcp_echo', size: Buffer.byteLength(echoPayload), unit: 'request_bytes', expected: Buffer.byteLength(echoPayload) },
 ];
 
+micro.push(...require('./scalar-workloads.cjs'), ...require('./binary-workloads.cjs')(mix));
+
 module.exports = { micro, processCases, fileFixture, echoPayload, mix };

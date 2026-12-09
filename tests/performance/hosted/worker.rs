@@ -17,6 +17,8 @@ use celc_mir::sum_layout::Value;
 mod common;
 use common::{answers, measure, KEY, TARGET, TIMEOUT, WARMUP};
 
+const STACKLESS_MODULE: &str = if cfg!(windows) { "native/actor-stackless.dll" } else { "native/actor-stackless.so" };
+
 const SOURCE: &str = include_str!("worker.cer");
 const QUANTUM: usize = 16_384;
 
@@ -45,7 +47,7 @@ fn load(
     // are loaded here. The signed metadata and layout are verified by the host.
     unsafe {
         prepare_signed_stackless(
-            &bytes, &trust, version as u64, TARGET, "native/actor-stackless.dll",
+            &bytes, &trust, version as u64, TARGET, STACKLESS_MODULE,
             version as u64, "Worker", plan, cache,
         )
     }

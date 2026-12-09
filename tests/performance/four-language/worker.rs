@@ -142,7 +142,16 @@ fn main() {
     {
         use cel_nested_vm::eval::{Engine, Options, Program};
         use celc_mir::sum_layout::Value;
-        let source = celc_parser::parse(include_str!("kernels.cer")).unwrap();
+        let binary_case = args.get(1).is_some_and(|name| matches!(
+            name.as_str(), "binary_match" | "binary_construct" | "binary_append_byte" | "binary_append_chunk"
+        ));
+        let mut source_text = String::from(include_str!("kernels.cer"));
+        if binary_case && args[0] != "emit-library-llvm" {
+            source_text.push_str(include_str!("binary_kernels.cer"));
+        } else {
+            source_text.push_str(include_str!("scalar_kernels.cer"));
+        }
+        let source = celc_parser::parse(&source_text).unwrap();
         if let [command, output] = args.as_slice() {
             if command == "emit-library-llvm" {
                 let ir = celc_llvm::nested_llvm::emit_library_ir(&source).unwrap();

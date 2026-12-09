@@ -12,9 +12,9 @@ try {
     }
     if (Test-Path -LiteralPath $OutputDirectory) { throw 'Choose a new output directory.' }
     $output = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
-    $erl = (Get-Command erl -CommandType Application).Source
-    $erlc = (Get-Command erlc -CommandType Application).Source
-    $clang = (Get-Command clang -CommandType Application).Source
+    $erl = (Get-Command erl -CommandType Application | Select-Object -First 1).Source
+    $erlc = (Get-Command erlc -CommandType Application | Select-Object -First 1).Source
+    $clang = (Get-Command clang -CommandType Application | Select-Object -First 1).Source
     $events = cargo build --locked --release -p cel --message-format=json
     if ($LASTEXITCODE -ne 0) { throw 'Release VM build failed' }
     $events = $events | ConvertFrom-Json
@@ -27,14 +27,22 @@ try {
         '--extern'
         "$crate=$($files[0])"
     }
-    $vmLibrary = $libraryFlags[1].Split('=', 2)[1]
-    $dependencyDir = Split-Path -Parent $vmLibrary
-    $vmBench = Join-Path $output 'cel-bench.exe'
-    $nativeBench = Join-Path $output 'cel-native-bench.exe'
+    $dependencyFlags = @(
+        $events | Where-Object reason -eq 'compiler-artifact' |
+            ForEach-Object { $_.filenames } | Where-Object { $_ -match '\.(rlib|rmeta|so|dll|dylib)$' } |
+            ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique |
+            ForEach-Object { '-L'; "dependency=$_" }
+        $events | Where-Object reason -eq 'build-script-executed' |
+            ForEach-Object { $_.linked_paths } | Sort-Object -Unique |
+            ForEach-Object { '-L'; $_ }
+    )
+    $exe = if ($IsWindows) { '.exe' } else { '' }
+    $vmBench = Join-Path $output "cel-bench$exe"
+    $nativeBench = Join-Path $output "cel-native-bench$exe"
     $nativeIr = Join-Path $output 'cel-native.ll'
-    $rustBench = Join-Path $output 'rust-bench.exe'
+    $rustBench = Join-Path $output "rust-bench$exe"
     $sources = Join-Path $PSScriptRoot 'collections'
-    rustc --edition=2021 -O -C lto=thin -C codegen-units=1 -L "dependency=$dependencyDir" @libraryFlags (Join-Path $sources 'cel_bench.rs') -o $vmBench
+    rustc --edition=2021 -O -C lto=thin -C codegen-units=1 @dependencyFlags @libraryFlags (Join-Path $sources 'cel_bench.rs') -o $vmBench
     if ($LASTEXITCODE -ne 0) { throw 'VM benchmark build failed' }
     & $vmBench $nativeIr
     if ($LASTEXITCODE -ne 0) { throw 'Native benchmark IR generation failed' }
@@ -101,8 +109,8 @@ try {
     $summary | Export-Csv -NoTypeInformation (Join-Path $output 'summary.csv')
     @{
         timestampUtc = [DateTime]::UtcNow.ToString('o')
-        cpu = (Get-CimInstance Win32_Processor).Name
-        os = (Get-CimInstance Win32_OperatingSystem).Caption
+        cpu = if ($IsWindows) { (Get-CimInstance Win32_Processor).Name } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+        os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         rustc = (rustc --version | Out-String).Trim()
         clang = (& $clang --version | Select-Object -First 1)
         erlang = (& $erl -noshell +S 1:1 -eval 'io:format("OTP ~s, ~s, ~p", [erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor)]),halt().' | Out-String).Trim()

@@ -25,13 +25,15 @@ if(fs.readdirSync(out).length)throw Error('Choose an empty results directory');
 const source = path.join(bin,'source-current');
 const workload=crypto.createHash('sha256')
   .update(fs.readFileSync(path.join(source,'tests/performance/hosted/worker.cer'),'utf8').replaceAll('\r\n','\n')).digest('hex');
-const metadata={suite,workload,quick:!!o.quick,started:new Date(),build};
+// The benchmark asserts that the resumable frame is actually used.
+const guestEnv={...process.env,CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT:'0'};
+const metadata={suite,workload,quick:!!o.quick,started:new Date(),build,actorNativeJit:false};
 function recordStatus(status){
   fs.writeFileSync(path.join(out,'run.json'),JSON.stringify({...metadata,status},null,2)+'\n');
 }
 recordStatus('running');
 const exe=n=>path.join(bin,n+ext);
-const invoke=(name,args,cwd=root)=>execFileSync(exe(name),args,{cwd,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024});
+const invoke=(name,args,cwd=root)=>execFileSync(exe(name),args,{cwd,env:guestEnv,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024});
 const counters=new Map();
 function layers(){
   const modes=['ordinary','one','cap','frame','actor','rust'];
@@ -78,7 +80,7 @@ async function mixedRound(repeat,w,engine,single){
   const quantum=guest?4096:engine==='tokio8'?8:256;
   const args=beam?['-noshell','+S',w+':'+w,'-pa',path.join(bin,engine),'-s','handler_bench','main','-extra',bg]:
     [w,quantum,bg,engine];
-  const child=spawn(prog,args.map(String),{cwd:guest?source:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const child=spawn(prog,args.map(String),{cwd:guest?source:root,env:guest?guestEnv:process.env,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let stderr='';child.stderr.on('data',chunk=>stderr+=chunk);
   const closed=new Promise(resolve=>{child.once('error',e=>{stderr+=e.message;resolve(-1)});child.once('close',resolve)});
   const timeout=setTimeout(()=>child.kill(),35000);

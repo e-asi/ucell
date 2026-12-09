@@ -1,5 +1,6 @@
 -module(paired_crud).
 -export([main/0]).
+-record(bench_record, {id, value, generation = 0}).
 
 main() ->
     [Kind, Repetitions, Size] = init:get_plain_arguments(),
@@ -19,6 +20,7 @@ main() ->
     halt(0).
 
 workload("vector") -> fun vector/1;
+workload("struct") -> fun record_vector/1;
 workload("list") -> fun keyed_list/1;
 workload("map") -> fun hash_map/1;
 workload("set") -> fun(N) -> set(N, sets) end;
@@ -48,6 +50,40 @@ vector(N) ->
     {T, ExpectedUpdated} = timed(fun() -> array:foldl(fun(_, V, Sum) -> Sum + V end, 0, Updated) end),
     Reverse = lists:reverse(Ids),
     {D, Final} = timed(fun() -> lists:foldl(fun(K, A) -> array:resize(K - 1, A) end, Updated, Reverse) end),
+    0 = array:size(Final),
+    full(I, R, U, T, D).
+
+record_digest(#bench_record{id = Id, value = Value, generation = Generation}) ->
+    Id + 3 * Value + 11 * Generation.
+
+record_vector(N) ->
+    Ids = lists:seq(1, N),
+    ExpectedRead = 7 * expected(N),
+    ExpectedWalk = ExpectedRead + 26 * N,
+    Empty = array:new(),
+    {I, Filled} = timed(fun() ->
+        lists:foldl(fun(Id, A) -> array:set(Id - 1, #bench_record{id = Id, value = 2 * Id}, A) end, Empty, Ids)
+    end),
+    {R, ExpectedRead} = timed(fun() ->
+        lists:foldl(fun(Id, Sum) -> Sum + record_digest(array:get(Id - 1, Filled)) end, 0, Ids)
+    end),
+    N = array:size(Filled),
+    {U, Updated} = timed(fun() ->
+        lists:foldl(fun(Id, A) ->
+            Row = #bench_record{value = V, generation = G} = array:get(Id - 1, A),
+            array:set(Id - 1, Row#bench_record{value = V + 5, generation = G + 1}, A)
+        end, Filled, Ids)
+    end),
+    {T, ExpectedWalk} = timed(fun() ->
+        array:foldl(fun(_, Row, Sum) -> Sum + record_digest(Row) end, 0, Updated)
+    end),
+    N = array:size(Updated),
+    lists:foreach(fun(Id) ->
+        ExpectedValue = 2 * Id + 5,
+        #bench_record{id = Id, value = ExpectedValue, generation = 1} = array:get(Id - 1, Updated)
+    end, Ids),
+    Reverse = lists:reverse(Ids),
+    {D, Final} = timed(fun() -> lists:foldl(fun(Id, A) -> array:resize(Id - 1, A) end, Updated, Reverse) end),
     0 = array:size(Final),
     full(I, R, U, T, D).
 

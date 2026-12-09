@@ -5,6 +5,11 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
+#[path = "binary_kernels.rs"]
+mod binary_kernels;
+#[path = "scalar_kernels.rs"]
+mod scalar_kernels;
+
 fn item(i: u64, seed: u64) -> u64 {
     (i * 73 + seed * 29 + (i % 13) * 11) % 257
 }
@@ -320,7 +325,11 @@ pub fn kernel(name: &str) -> fn(u64, u64) -> u64 {
         "bitmix" => bitmix,
         "ok_path" => ok_path,
         "error_path" => error_path,
-        _ => panic!("unknown kernel {name}"),
+        "binary_match" => binary_kernels::binary_match,
+        "binary_construct" => binary_kernels::binary_construct,
+        "binary_append_byte" => binary_kernels::binary_append_byte,
+        "binary_append_chunk" => binary_kernels::binary_append_chunk,
+        _ => scalar_kernels::kernel(name).unwrap_or_else(|| panic!("unknown kernel {name}")),
     }
 }
 

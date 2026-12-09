@@ -56,6 +56,50 @@ fn vector(n: u64) -> Timings {
     full(i, r, u, t, d)
 }
 
+struct BenchRecord {
+    id: u64,
+    value: u64,
+    generation: u64,
+}
+
+fn record_digest(row: &BenchRecord) -> u64 {
+    row.id + 3 * row.value + 11 * row.generation
+}
+
+fn record_vector(n: u64) -> Timings {
+    let mut records = Vec::with_capacity(n as usize);
+    let (i, ()) = measure(&mut records, |records| {
+        for id in 1..=n {
+            records.push(BenchRecord { id, value: 2 * id, generation: 0 });
+        }
+    });
+    let (r, read) = measure(&mut records, |records| {
+        (0..n as usize).map(|index| record_digest(&records[index])).sum::<u64>()
+    });
+    assert_eq!(records.len(), n as usize);
+    assert_eq!(read, 7 * expected(n));
+    let (u, ()) = measure(&mut records, |records| {
+        for row in records {
+            row.value += 5;
+            row.generation += 1;
+        }
+    });
+    let (t, traversed) = measure(&mut records, |records| records.iter().map(record_digest).sum::<u64>());
+    assert_eq!(traversed, 7 * expected(n) + 26 * n);
+    assert_eq!(records.len(), n as usize);
+    for (index, row) in records.iter().enumerate() {
+        let id = index as u64 + 1;
+        assert_eq!((row.id, row.value, row.generation), (id, 2 * id + 5, 1));
+    }
+    let (d, ()) = measure(&mut records, |records| {
+        for _ in 0..n {
+            let _ = black_box(records.pop());
+        }
+    });
+    assert!(records.is_empty());
+    full(i, r, u, t, d)
+}
+
 type Link = Option<Box<Node>>;
 
 struct Node {
@@ -400,6 +444,7 @@ fn main() {
     assert!((1..=10000).contains(&repetitions) && (1..=65536).contains(&size));
     let job: fn(u64) -> Timings = match kind.as_str() {
         "vector" => vector,
+        "struct" => record_vector,
         "list" => linked_list,
         "map" => hash_map,
         "set" => |n| {

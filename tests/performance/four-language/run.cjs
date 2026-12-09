@@ -26,20 +26,22 @@ function run(executable, args, cwd = root, timeout = 180_000) {
 }
 
 function options(args) {
-    const config = { quick: false, withNative: false, cases: [] };
+    const config = { quick: false, withNative: false, cases: [], groups: [] };
     while (args.length) {
         const flag = args.shift();
         if (flag === '--quick') config.quick = true;
+        else if (flag === '--list') config.list = true;
         else if (flag === '--with-native') config.withNative = true;
         else if (flag === '--baseline') {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error('--baseline needs a directory');
             config.baseline = path.resolve(value);
         }
-        else if (['--case', '--output', '--samples', '--warmup', '--batch', '--seed'].includes(flag)) {
+        else if (['--case', '--group', '--output', '--samples', '--warmup', '--batch', '--seed'].includes(flag)) {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value`);
             if (flag === '--case') config.cases.push(value);
+            else if (flag === '--group') config.groups.push(value);
             else if (flag === '--output') config.output = path.resolve(value);
             else {
                 const number = Number(value);
@@ -53,6 +55,9 @@ function options(args) {
     }
     for (const name of config.cases) {
         if (![...micro, ...processCases].some(workload => workload.name === name)) throw new Error(`unknown case ${name}`);
+    }
+    for (const group of config.groups) {
+        if (!micro.some(workload => workload.group === group)) throw new Error(`unknown group ${group}`);
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     config.output ??= path.join(root, 'target', `four-language-${stamp}`);
@@ -226,7 +231,7 @@ function compareBaseline(before, after) {
             const column = `${language}_us`;
             const past = Number(previous?.[column]);
             const current = Number(row[column]);
-            compared[`${language}_pct`] = Number.isFinite(past) && past > 0 && Number.isFinite(current)
+            compared[`${language}_pct`] = Number.isFinite(past) && past > 0 && Number.isFinite(current) && current > 0
                 ? Number((((current - past) / past) * 100).toFixed(1))
                 : null;
         }
@@ -236,13 +241,19 @@ function compareBaseline(before, after) {
 
 function main() {
     const config = options(process.argv.slice(2));
-    const selected = workload => config.cases.length === 0 || config.cases.includes(workload.name);
+    const selected = workload => (!config.cases.length && !config.groups.length)
+        || config.cases.includes(workload.name) || config.groups.includes(workload.group);
+    if (config.list) {
+        for (const workload of [...micro, ...processCases].filter(selected)) {
+            console.log(`${workload.name}\t${workload.group ?? (workload.sizes ? 'kernel' : 'process')}`);
+        }
+        return;
+    }
     const kernels = micro.filter(selected);
     const processes = processCases.filter(selected);
     fs.mkdirSync(path.dirname(config.output), { recursive: true });
     fs.mkdirSync(config.output);
-    const workers = build(config.output, kernels.length !== 0, config.withNative);
-    const kernelBackends = workers.cel_native ? [...languages, 'cel_native'] : languages;
+    const workers = build(config.output, kernels.length !== 0, config.withNative && kernels.some(w => w.native !== false));
     const rows = [];
     let offset = 0;
     function add(profile, workload, size, language, sample, invocations, elapsed, digest, fuel = null, peak = null, backend = null, metered = null) {
@@ -253,6 +264,7 @@ function main() {
     }
 
     for (const workload of kernels) {
+        const kernelBackends = workers.cel_native && workload.native !== false ? [...languages, 'cel_native'] : languages;
         for (const size of config.quick ? workload.sizes.slice(0, 1) : workload.sizes) {
             if (workload.powerOfTwo && (size & (size - 1)) !== 0)
                 throw new Error(`${workload.name} requires power-of-two sizes, got ${size}`);
@@ -348,7 +360,7 @@ function main() {
         console.log(`Compared ${delta.length} rows against ${config.baseline} (${moved.length} moved >=5%)`);
     }
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|rs)$/.test(name));
+    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|hrl|inc|rs)$/.test(name));
     const { nativeValueRuntime, ...executables } = workers;
     const metadata = {
         timestamp_utc: new Date().toISOString(), host: { os: os.version(), arch: os.arch(), cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },

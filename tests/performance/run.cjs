@@ -1,0 +1,227 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { parseArgs } = require('node:util');
+
+const root = path.resolve(__dirname, '../..');
+const { values: options } = parseArgs({ options: {
+    suite: { type: 'string', multiple: true },
+    output: { type: 'string' },
+    quick: { type: 'boolean' },
+    'with-native': { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' },
+} });
+const suites = { language, actors, network, containers, tables, timers, handlers };
+if (options.help) {
+    console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--with-native] [--output DIR]');
+    console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
+    process.exit(0);
+}
+const requested = options.suite ?? ['language'];
+for (const suite of requested) {
+    if (suite !== 'all' && !Object.hasOwn(suites, suite)) throw Error(`unknown suite ${suite}`);
+}
+const selected = requested.includes('all') ? Object.keys(suites) : [...new Set(requested)];
+const output = path.resolve(options.output ?? path.join(root, 'target', 'performance-' + new Date().toISOString().replace(/[:.]/g, '-')));
+fs.mkdirSync(path.dirname(output), { recursive: true });
+fs.mkdirSync(output); // Keep every run in its own directory.
+const stamp = name => path.join(output, name);
+const script = name => path.join(__dirname, name);
+const manifest = { started: new Date(), options, selected, runs: [] };
+const quick = Boolean(options.quick);
+const workers = 4;
+const width = `${workers}:${workers}`;
+const trials = quick ? 1 : 3;
+const duration = quick ? 200 : 2000;
+const warmup = quick ? 50 : 300;
+const timed = ['--duration-ms', duration, '--warmup-ms', warmup, '--trials', trials];
+const suffix = process.platform === 'win32' ? '.exe' : '';
+let target;
+
+function run(name, command, args, timeout = 900_000) {
+    const stdout = stamp(name + '.stdout');
+    const stderr = stamp(name + '.stderr');
+    const record = { name, command, args, stdout, stderr, started: new Date() };
+    console.log(`Running ${name}`);
+    const out = fs.openSync(stdout, 'w');
+    const err = fs.openSync(stderr, 'w');
+    try {
+        const result = spawnSync(command, args.map(String), {
+            cwd: root, timeout, stdio: ['ignore', out, err],
+            windowsHide: true,
+        });
+        Object.assign(record, { finished: new Date(), status: result.status, signal: result.signal, error: result.error?.message });
+        manifest.runs.push(record);
+        fs.writeFileSync(stamp('run.json'), JSON.stringify(manifest, null, 2) + '\n');
+        if (result.error || result.status !== 0) {
+            throw Error(`${name} failed (${result.error?.message ?? result.status ?? result.signal}). See ${stderr}`);
+        }
+    } finally {
+        fs.closeSync(out);
+        fs.closeSync(err);
+    }
+    return stdout;
+}
+
+function cargoTarget() {
+    if (!target) {
+        const metadata = run('cargo-metadata', 'cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1']);
+        target = JSON.parse(fs.readFileSync(metadata)).target_directory;
+    }
+    return target;
+}
+
+function example(name) {
+    return path.join(cargoTarget(), 'release', 'examples', name + suffix);
+}
+
+function buildExamples(label, packages, names) {
+    run(label, 'cargo', ['build', '--locked', '--release',
+        ...packages.flatMap(pkg => ['-p', pkg]), ...names.flatMap(name => ['--example', name])]);
+}
+
+function compileBeam(label, modules) {
+    const beam = stamp(label);
+    fs.mkdirSync(beam);
+    run(label + '-build', 'erlc', ['-o', beam, ...modules.map(name => script(`erlang/${name}.erl`))]);
+    return beam;
+}
+
+function erlang(name, beam, module, entry, args = [], flags = []) {
+    run(name, 'erl', ['-noshell', '+S', width, ...flags, '-pa', beam, '-s', module, entry, '-extra', ...args]);
+}
+
+function pwsh(name, file, args, timeout) {
+    run(name, 'pwsh', ['-NoLogo', '-NoProfile', '-File', script(file), ...args], timeout);
+}
+
+// Keep paths literal when invoking a PowerShell script with an array parameter.
+function psLiteral(value) {
+    return "'" + String(value).replaceAll("'", "''") + "'";
+}
+
+function language() {
+    const dir = stamp('four-language');
+    run('four-language', process.execPath, [script('four-language/run.cjs'), '--output', dir,
+        ...(quick ? ['--quick'] : []), ...(options['with-native'] ? ['--with-native'] : [])]);
+    run('vm-engines', process.execPath, [script('four-language/vm-engines.cjs'), dir]);
+}
+
+function actors() {
+    const cases = [
+        ['p0_p2_bench', 'p0_p2_compare', ['--million', quick ? 10000 : 1000000]],
+        ['p1_bench', 'p1_compare', []],
+        ['actor_scale_bench', 'scale_compare', []],
+    ];
+    buildExamples('actors-build', ['cel-eval', 'cel-distributed'],
+        ['actor_bench', 'rust_actor_bench', ...cases.map(([name]) => name)]);
+    const beam = compileBeam('actors-beam', [...cases.map(([, name]) => name), 'compare_erlang', 'compare_gen_server']);
+    for (let trial = 1; trial <= trials; trial++) {
+        for (const [name, module, args] of cases) {
+            const cel = () => run(`${name}-cel-${trial}`, example(name), ['--workers', workers, ...args]);
+            const otp = () => erlang(`${name}-otp-${trial}`, beam, module, 'main', args, ['+P', '2000000']);
+            for (const measure of trial % 2 ? [cel, otp] : [otp, cel]) measure();
+        }
+    }
+    run('counter-cel-local', example('actor_bench'), ['--local-only', 1, ...timed]);
+    run('counter-rust', example('rust_actor_bench'), timed);
+    for (const module of ['compare_erlang', 'compare_gen_server'])
+        erlang(`counter-${module}-local`, beam, module, 'local', timed);
+    if (process.platform === 'linux') {
+        for (const [name, args] of [['bulk', []], ['ping', ['--ping']], ['paced', ['--pace-chunk', 1250]]]) {
+            run(`room-${name}`, 'python3', [script('actor-hot-room.py'), '--workers', workers,
+                '--queue', 'both', '--rounds', quick ? 1 : 9, '--output', stamp(`room-${name}.jsonl`), ...args]);
+        }
+    }
+}
+
+function network() {
+    buildExamples('network-build', ['cel-distributed', 'cel-eval'],
+        ['rpc_bench', 'shared_tcp_bench', 'socket_cost', 'actor_bench']);
+    const beam = compileBeam('network-beam', ['compare_erlang', 'compare_gen_server']);
+    run('rpc-cel', example('rpc_bench'), timed);
+    for (const language of ['rust', 'erlang'])
+        run(`shared-tcp-${language}`, example('shared_tcp_bench'), ['--language', language, '--erl', 'erl', '--beam-dir', beam, ...timed]);
+    run('socket-cost', example('socket_cost'), []);
+    pwsh('actor-wait', 'actor-wait-comparison.ps1', ['-Executable', example('actor_bench'),
+        '-DurationMs', duration, '-WarmupMs', warmup, '-Trials', trials, '-OutputDirectory', stamp('actor-wait')]);
+    if (process.platform === 'linux') {
+        for (const module of ['compare_erlang', 'compare_gen_server'])
+            run(`counter-${module}-remote`, 'python3', [script('erlang-dist.py'), module, beam, ...timed]);
+    }
+}
+
+function containers() {
+    run('containers-build', 'cargo', ['build', '--locked', '--release', '-p', 'cel']);
+    const cel = path.join(cargoTarget(), 'release', 'cel' + suffix);
+    for (const size of quick ? [64] : [64, 256, 1024]) {
+        pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',
+            '-Size', size, '-Trials', quick ? 1 : 6, '-Repetitions', quick ? 2 : 24,
+            '-Schedulers', 1, '-Output', stamp(`crud-${size}.ndjson`)]);
+    }
+    pwsh('paired-containers', 'measure/run-paired.ps1', ['-Cel', cel,
+        '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
+        '-Schedulers', 1, '-Output', stamp('paired-containers.ndjson')]);
+    pwsh('collection-comparison', 'collection-comparison-windows.ps1', ['-OutputDirectory', stamp('collection')]);
+    run('retained-map', process.execPath, [script('retained-map.mjs'), stamp('retained-map.jsonl')]);
+}
+
+function tables() {
+    const driver = '& ' + psLiteral(script('ets-comparison-windows.ps1'));
+    const counts = quick ? '1024' : '100000,1000000,10000000';
+    run('ets-comparison', 'pwsh', ['-NoLogo', '-NoProfile', '-Command',
+        `${driver} -Counts ${counts} -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials 1 -ResultsRoot ${psLiteral(stamp('ets'))}`], 1_800_000);
+    run('ets-actor-set', 'pwsh', ['-NoLogo', '-NoProfile', '-Command',
+        `${driver} -ActorSetOnly -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials ${quick ? 1 : 5} -ResultsRoot ${psLiteral(stamp('ets-set'))}`]);
+}
+
+function timers() {
+    buildExamples('timers-build', ['cel-eval', 'cel-timer'],
+        ['million_timer_bench', 'timer_scale', 't26b_per_worker_bench']);
+    const count = quick ? 1024 : 1000000;
+    if (process.platform === 'linux') {
+        const beam = compileBeam('timers-beam', ['timer_compare']);
+        for (let trial = 1; trial <= trials; trial++) {
+            for (const mode of ['long', 'zero', 'spread']) {
+                const cel = () => run(`timer-${mode}-cel-${trial}`, example('million_timer_bench'), [mode, count, workers]);
+                const otp = () => erlang(`timer-${mode}-otp-${trial}`, beam, 'timer_compare', 'main', [mode, count]);
+                for (const measure of trial % 2 ? [cel, otp] : [otp, cel]) measure();
+            }
+        }
+    }
+    for (const [label, mode, producers] of [
+        ['same', 'same', 1], ['spread', 'spread', 1], ['concurrent', 'spread', workers],
+        ['burst', 'burst', 1], ['callbacks', 'callbacks', 1], ['host-burst', 'host-burst', 1], ['churn', 'churn', 1],
+    ]) {
+        for (let trial = 1; trial <= trials; trial++)
+            run(`timer-scale-${label}-${trial}`, example('timer_scale'), [mode, '--count', count, '--producers', producers]);
+    }
+    run('timer-per-worker', example('t26b_per_worker_bench'), []);
+}
+
+function handlers() {
+    buildExamples('vm-control-build', ['cel-eval'], ['vm_control_bench', 'feature_opt_bench']);
+    run('vm-control', example('vm_control_bench'), []);
+    run('feature-opt', example('feature_opt_bench'), []);
+    pwsh('hosted-stackless', 'hosted/run-windows.ps1', ['-SkipSync', '-SchedulerBudgets', quick ? 4096 : 16,
+        '-Items', quick ? 512 : 8192, '-Calls', quick ? 100 : 1024, '-OutputDirectory', stamp('hosted')]);
+    run('handler-build', process.execPath, [script('handler-jit/build.mjs'), '--out', stamp('handler-bin')]);
+    run('handler-jit', process.execPath, [script('handler-jit/run.mjs'), '--bin', stamp('handler-bin'),
+        '--out', stamp('handler-jit'), ...(quick ? ['--quick'] : [])]);
+}
+
+const failed = [];
+for (const suite of selected) {
+    try {
+        suites[suite]();
+    } catch (error) {
+        failed.push({ suite, error: error.message });
+        console.error(error.message);
+    }
+}
+Object.assign(manifest, { finished: new Date(), failed });
+fs.writeFileSync(stamp('run.json'), JSON.stringify(manifest, null, 2) + '\n');
+console.log(`Results: ${output}`);
+process.exitCode = failed.length ? 1 : 0;

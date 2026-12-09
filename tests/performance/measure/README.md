@@ -22,7 +22,7 @@
 - `erlang/` 保留 eUtils `measure` 的 56 个原始 Erlang 源文件，包含 `utTc.erl`、数据结构、队列、系统信息和 profiler。依赖第三方 NIF 或 eUtils 其他模块的源例沿用各自的依赖。`erlang/eglock/` 另带原 eGLock、NIF 源码、构建配置和 `tcGL` 自测。
 - `run-paired.ps1` 用相同的大小、轮次和四次预热运行双方，按轮交替启动顺序。八个共同负载覆盖向量与 `array`、Map、Set、FIFO、共享表与 ETS、原子量、单键锁和带重复键的批量锁。每条 NDJSON 记录表示一次运行。`batches_per_second` 是每秒完成的批次，一个批次执行 `size` 个项目所定义的操作。
 
-在仓库根目录运行。需要 `pwsh`、`erl` 和 `erlc`。两个锁用例还需要原 NIF 构建用的 `rebar3`、`eNpc` 和 C++20 工具链。生成的 BEAM、NIF 和构建日志位于 `target/measure-paired`。
+在仓库根目录运行。需要 `pwsh`、`erl` 和 `erlc`。两个锁用例需要 C++20 工具链。Linux 使用 OTP 的 `erl_nif.h` 直接构建 NIF，Windows 使用 `rebar3` 和 `eNpc`。生成的 BEAM、NIF 和构建日志位于 `target/measure-paired`。
 
 ```powershell
 cargo build --release --locked --bin cel
@@ -33,8 +33,6 @@ cargo build --release --locked --bin cel
 
 可通过 `-Cases` 选用例、`-Cel` 选二进制、`-Schedulers` 指定 Erlang 调度器数。在支持进程亲和性的环境中，可用 `-CpuMask` 让两个子进程继承同一组 CPU。若短批次的延迟读数为零，增大 `-Size` 再比较百分位。
 
-Cel 的执行预算可通过 `-Fuel` 指定，配对脚本默认使用 `400000000`。在更大的字典或二次复杂度用例中，预算不足会返回 `E_FUEL`，可按用例提高预算。
-
 计时结果以纳秒表示，覆盖回调分派和实际挂起时间。正式采样排除预热与排序。短操作先合并成批次，同机测量空回调可了解本次运行的计时开销。
 
 ## 数据结构逐项基准
@@ -44,6 +42,7 @@ Cel 的执行预算可通过 `-Fuel` 指定，配对脚本默认使用 `40000000
 | `-Cases` | Cel | Erlang | Rust | 阶段与说明 |
 | --- | --- | --- | --- | --- |
 | `vector` | `Vec` | `array` | `Vec` | 五项。尾部弹出或缩短数组。 |
+| `struct` | `Vec<BenchRecord>` | `array` 中的 Erlang record | `Vec<BenchRecord>` | 五项。构造并插入三字段记录、按下标读字段、原位修改值和代数、顺序遍历、从尾部删除记录。C++ 另有 `std::vector<Record>` 对照。 |
 | `list` | `List<{key,value}>` | 键值链表 | 单向键值链表 | 五项。按键线性查找、替换和删除。 |
 | `map` | `Map` | `maps` | `HashMap` | 五项。覆盖同一批已存在的键。 |
 | `set`、`ordset` | `std_sets`、`std_ordsets` | `sets`、`ordsets` | `HashSet`、`BTreeSet` | 增、查、遍历、删。查询成员资格。 |
@@ -59,27 +58,28 @@ Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。阶段时钟经由�
 
 向量和 Map 的热循环放在独立函数内，由外层围绕整个阶段取时钟。扫描共享表和枚举进程字典时，拿到记录后也由独立函数遍历解码。这样能让编译器对容器循环使用专用路径，同时保持原有的 API 访问次数和校验。
 
-`-WithRust` 用 `rustc -O -C target-cpu=native` 构建标准库基线。三端各预热四次，按轮轮换顺序。Rust 直接访问本地容器，共享表每笔读写获取读写锁，哈希表分页遍历在同一读锁下完成。不同实现的分配、值语义和运行时调用成本都体现在结果中。
+`-WithRust` 用 `rustc -O -C target-cpu=native` 构建标准库基线。`-WithCpp` 为 `struct` 增加 C++20 原生基线，可与 `-WithRust` 一起启用。各端预热四次，按轮轮换顺序。Rust 直接访问本地容器，共享表每笔读写获取读写锁，哈希表分页遍历在同一读锁下完成。不同实现的分配、值语义和运行时调用成本都体现在结果中。
 
 ```powershell
 ./tests/performance/measure/run-paired.ps1 -PerOperation -WithRust -Repetitions 24 -Size 64 -Trials 6 -Output target/measure-crud.ndjson
 ./tests/performance/measure/run-paired.ps1 -PerOperation -Cases list,map,process_dict -Repetitions 10 -Size 32
+./tests/performance/measure/run-paired.ps1 -PerOperation -WithRust -WithCpp -Cases struct -Repetitions 24 -Size 1024 -Trials 6 -Output target/struct-crud.ndjson
 ```
 
 ### 登记可复核的 CRUD 基线（T0.6）
 
-用 PowerShell 7.4 或更高版本运行。以下命令关闭小函数内联，登记 vector 和 map 的同版本对照。省略 `-Cases` 可选取全部 11 类。
+用 PowerShell 7.4 或更高版本运行。以下命令关闭小函数内联，登记 vector 和 map 的同版本对照。省略 `-Cases` 可选取全部 12 类。
 
 ```powershell
 $env:CEL_MIR_INLINE = '0'
 $env:CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT = '0'
-./tests/performance/measure/register-baseline.ps1 -Directory target/t06-control -Cases vector,map -Fuel 800000000
+./tests/performance/measure/register-baseline.ps1 -Directory target/t06-control -Cases vector,map
 ```
 
 每次使用一个新目录。脚本通过 Cargo 的构建消息定位本次 release 产物，登记提交、相对提交有变动的构建及负载输入的 SHA-256、二进制 SHA-256、工具链、CPU、亲和性和 OTP 调度器数。默认对 64、256、1024 项各跑 6 个独立 trial，每个运行时每轮先预热 4 次，再采 24 个批次。工作负载自带结果断言。
 
 托管 Actor 默认走可恢复帧。只有显式设置 `CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT=1` 才会尝试实验性的整段原生执行和辅助函数直调。该路径在 Actor 循环的计量回归中未通过，仅供专项验证；普通同步函数的原生 JIT 不受这个开关影响。
 
-在本轮工作区，1024 项 Map 的默认路径完成预热和 24 个批次共用约 5.61 亿 fuel。上例为三个规模统一提供 8 亿 fuel；使用脚本默认的 4 亿时，该用例会报告 `E_FUEL`。
+
 
 `phases.ndjson` 保留逐阶段数据。`summary.json` 先在每轮内将各阶段每项耗时相加，再给出跨轮中位数和范围。只有各阶段收齐且复核输入及二进制未变化，`manifest.json` 才会标记为 `complete`。中断的目录可用于诊断，重跑时另选目录。比较候选配置时保持相同用例、规模和硬件设置，按实验要求设置开关；基线数据本身不能说明某项优化的收益。

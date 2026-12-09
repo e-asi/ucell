@@ -24,7 +24,7 @@ const beam = fs.mkdtempSync(path.join(os.tmpdir(), 'ucell-map-'));
 const erl = ['+S', '1:1', '-noshell', '-pa', beam];
 const env = {ERL_CRASH_DUMP: path.join(beam, 'erl_crash.dump')};
 try {
-    const artifacts = run('cargo', ['test', '--release', '--locked', '--offline', '-p', 'celc-mir',
+    const artifacts = run('cargo', ['test', '--release', '--locked', '-p', 'celc-mir',
         '--test', 'retained_map', '--no-run', '--message-format=json']).split(/\r?\n/).map(JSON.parse);
     const found = artifacts.filter(a => a.reason === 'compiler-artifact' && a.target.name === 'retained_map' && a.executable);
     if (found.length !== 1) throw Error('expected one freshly resolved Cargo test executable');

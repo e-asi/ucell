@@ -12,6 +12,7 @@ param(
     [string]$ResultsRoot = 'artifacts/performance'
 )
 $ErrorActionPreference = 'Stop'
+$exe = if ($IsWindows) { '.exe' } else { '' }
 if ($RequireFaster) { $ActorSetOnly = $true }
 
 function Invoke-Ets($mode, $kind, $count, $workers) {
@@ -51,7 +52,7 @@ function Invoke-cel($mode, $kind, $count, $workers) {
     $memory = [ordered]@{}
     switch ($mode) {
         native {
-            $lines = @(& "$examples/table_scale.exe" $kind --count $count --actors $workers | ConvertFrom-Json)
+            $lines = @(& "$examples/table_scale$exe" $kind --count $count --actors $workers | ConvertFrom-Json)
             if ($LASTEXITCODE -or $lines[-1].phase -ne 'Drop') { throw "cel native $kind failed" }
             $memory.base = $lines[0].baseline_rss
             $memory.full = $lines[1].rss
@@ -59,24 +60,24 @@ function Invoke-cel($mode, $kind, $count, $workers) {
         }
         managed {
             if ($kind -eq 'cache-plain') { $kind = 'cache' }
-            $stages = @(& "$examples/managed_table_crud.exe" $kind --count $count --actors $workers | ConvertFrom-Json)
+            $stages = @(& "$examples/managed_table_crud$exe" $kind --count $count --actors $workers | ConvertFrom-Json)
             if ($LASTEXITCODE) { throw "cel managed $kind failed" }
             $memory.base = $stages[0].baseline_rss
             $memory.full = $stages[0].rss
         }
         batch {
-            $line = & "$examples/managed_table_scale.exe" --count $count | ConvertFrom-Json
+            $line = & "$examples/managed_table_scale$exe" --count $count | ConvertFrom-Json
             if ($LASTEXITCODE -or $line.rows -ne $count) { throw 'cel batch failed' }
             $memory.base = $line.baseline_rss
             $memory.full = $line.full_rss
             $stages = @(@{phase='Insert'; mops=$count / $line.put_seconds / 1e6})
         }
         hot {
-            $stages = @(& "$examples/ets_table_bench.exe" --hot-bag $count --json | ConvertFrom-Json)
+            $stages = @(& "$examples/ets_table_bench$exe" --hot-bag $count --json | ConvertFrom-Json)
             if ($LASTEXITCODE) { throw 'cel hot bag failed' }
         }
         ops {
-            $stages = @(& "$examples/ets_table_bench.exe" --paired-ops $count | ConvertFrom-Json)
+            $stages = @(& "$examples/ets_table_bench$exe" --paired-ops $count | ConvertFrom-Json)
             if ($LASTEXITCODE) { throw 'cel ETS operation checks failed' }
         }
     }
@@ -121,8 +122,8 @@ function Median($values) {
 $oldTmp, $oldTemp, $oldDump = $env:TMP, $env:TEMP, $env:ERL_CRASH_DUMP
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
-    $erl = (Get-Command erl.exe -ErrorAction SilentlyContinue).Source
-    $erlc = (Get-Command erlc.exe -ErrorAction SilentlyContinue).Source
+    $erl = (Get-Command erl -ErrorAction SilentlyContinue).Source
+    $erlc = (Get-Command erlc -ErrorAction SilentlyContinue).Source
     $withEts = $false
     $version = $null
     $target = [IO.Path]::GetFullPath('target', (Get-Location).Path)
@@ -154,8 +155,8 @@ try {
     cargo build --locked --release --target-dir $target -p cel-eval --example managed_table_crud @extraExamples
     if ($LASTEXITCODE) { throw 'Cargo build failed' }
     [ordered]@{utc=[datetime]::UtcNow.ToString('o'); erlang=$version; rust=(rustc -V); os=[Environment]::OSVersion.VersionString;
-        cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim();
-        managed_exe_sha256=(Get-FileHash -LiteralPath "$examples/managed_table_crud.exe" -Algorithm SHA256).Hash;
+        cpu=if ($IsWindows) { (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim() } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() };
+        managed_exe_sha256=(Get-FileHash -LiteralPath "$examples/managed_table_crud$exe" -Algorithm SHA256).Hash;
         ets_source_sha256=(Get-FileHash -LiteralPath "$PSScriptRoot/erlang/ets_compare.erl" -Algorithm SHA256).Hash;
         with_ets=$withEts; actor_set_only=[bool]$ActorSetOnly; ordered_and_actor_set=[bool]$OrderedAndActorSet; counts=$Counts; actors=$Actors; managed_count=$ManagedCount; hot_count=$HotCount; trials=$Trials} |
         ConvertTo-Json | Set-Content -LiteralPath "$run/environment.json"
@@ -183,7 +184,7 @@ try {
         Measure-Case batch set ($Counts | Measure-Object -Maximum).Maximum 1 $trial ($order++)
         Measure-Case hot bag $HotCount 1 $trial ($order++)
         Measure-Case ops set $ManagedCount 1 $trial ($order++)
-        & "$examples/redis_table_bench.exe" > "$run/redis-standalone-$trial.txt"
+        & "$examples/redis_table_bench$exe" > "$run/redis-standalone-$trial.txt"
         if ($LASTEXITCODE) { throw 'cel Redis microbenchmark failed' }
     }
     $samples = @(Get-Content -LiteralPath $raw | ForEach-Object { $_ | ConvertFrom-Json })

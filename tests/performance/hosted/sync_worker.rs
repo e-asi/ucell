@@ -13,6 +13,8 @@ use cel_schema::{Field, Kind, Schema, Value, decode};
 mod common;
 use common::{answers, measure, KEY, TARGET, TIMEOUT, WARMUP};
 
+const SYNC_MODULE: &str = if cfg!(windows) { "native/actor.dll" } else { "native/actor.so" };
+
 fn schema(version: u32) -> Schema {
     let digest = Sha256::digest(b"cel.Actor.type_id.v1\0\0Worker");
     Schema {
@@ -44,7 +46,7 @@ fn main() {
     let releases = ReleaseManager::open(Path::new(cache), trust, TARGET.into(), 1, 4).unwrap();
     let prepare = |path, version| {
         let bytes = std::fs::read(path).unwrap();
-        releases.prepare(&bytes, "native/actor.dll", u64::from(version), schema(version)).unwrap()
+        releases.prepare(&bytes, SYNC_MODULE, u64::from(version), schema(version)).unwrap()
     };
     let previous = prepare(v1, 1);
     let next = prepare(v2, 2);

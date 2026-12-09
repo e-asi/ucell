@@ -1,13 +1,12 @@
 #requires -Version 7.4
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [ValidateSet('vector','list','map','set','ordset','queue','stack','table','ordered_table','atomic','process_dict')]
-    [string[]]$Cases = @('vector','list','map','set','ordset','queue','stack','table','ordered_table','atomic','process_dict'),
+    [ValidateSet('vector','struct','list','map','set','ordset','queue','stack','table','ordered_table','atomic','process_dict')]
+    [string[]]$Cases = @('vector','struct','list','map','set','ordset','queue','stack','table','ordered_table','atomic','process_dict'),
     [ValidateRange(1,65536)][int[]]$Sizes = @(64,256,1024),
     [ValidateRange(1,10000)][int]$Repetitions = 24,
     [ValidateRange(1,100)][int]$Trials = 6,
     [ValidateRange(1,64)][int]$Schedulers = 2,
-    [ValidateRange(1,[long]::MaxValue)][long]$Fuel = 400000000,
     [long]$CpuMask = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -61,7 +60,7 @@ try {
         logicalProcessorsAvailable = [Environment]::ProcessorCount; parentAffinityMask = $affinity
         requestedCpuMask = $CpuMask; otp = ($otp -join ' ').Trim(); schedulers = $Schedulers
         sizes = $Sizes; cases = $Cases; trials = $Trials; batches = $Repetitions; warmups = 4
-        fuel = $Fuel; mirInline = $env:CEL_MIR_INLINE
+        mirInline = $env:CEL_MIR_INLINE
         experimentalActorNativeJit = ($env:CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT -ceq '1'); observability = 1
         metric = 'sum of phase wall_ns / (size * batches) per trial, then median and range'
         status = 'incomplete'
@@ -70,7 +69,7 @@ try {
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath
     $summary = foreach ($size in $Sizes) {
         $rows = @(& (Join-Path $PSScriptRoot 'run-paired.ps1') -PerOperation -Cel $cel -Cases $Cases -Size $size `
-            -Repetitions $Repetitions -Trials $Trials -Schedulers $Schedulers -Fuel $Fuel -CpuMask $CpuMask -Output $raw |
+            -Repetitions $Repetitions -Trials $Trials -Schedulers $Schedulers -CpuMask $CpuMask -Output $raw |
             ForEach-Object { $_ | ConvertFrom-Json })
         foreach ($case in $Cases) {
             $expected = switch ($case) {

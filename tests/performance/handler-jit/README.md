@@ -51,7 +51,7 @@ node "$bench/run.mjs" --bin "$work/bin" --out "$work/full"
 node "$bench/analyze.mjs" "$work/full"
 ```
 
-单跑可加 `--suite layers`、`--suite prepare`、`--suite mixed` 或 `--suite single`。每次选择新的空输出目录。每个构建从当前工作区复制编译输入，包含未提交的运行时源码，仅在临时副本中加入邮箱时间戳和诊断单片入口。编译、可执行文件和原始样本均写入指定的输出盘。构建目录中的 `build.json` 记录 Git HEAD、实际源码摘要、工具版本和二进制摘要。测量目录中的 `run.json` 记录负载摘要、机器和完成状态。做独立 A/B 时可在两份工作区分别运行同一入口。
+单跑可加 `--suite layers`、`--suite prepare`、`--suite mixed` 或 `--suite single`。每次选择新的空输出目录。每个构建从当前工作区复制编译输入，包含未提交的运行时源码，用 `actor-profile` 功能启用运行时提供的请求时间戳。编译、可执行文件和原始样本均写入指定的输出盘。构建目录中的 `build.json` 记录 Git HEAD、实际源码摘要、工具版本和二进制摘要。测量驱动对 Cel 子进程设置 `CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT=0`，保留可恢复 JIT 的比较口径。测量目录中的 `run.json` 记录负载摘要、构建环境和完成状态。做独立 A/B 时可在两份工作区分别运行同一入口。
 
 混合场景启动时，Guest 服务端先在标准输出打印 `budget,<请求值>,<实际生效值>`，再打印端口。驱动校验两者相等，任何静默钳制都会让整轮失败，而不是把错误的步数标签写进样本。
 

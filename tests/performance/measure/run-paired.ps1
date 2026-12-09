@@ -6,22 +6,22 @@ param(
     [ValidateRange(1, 65536)][int]$Size = 32,
     [ValidateRange(1, 100)][int]$Trials = 3,
     [ValidateRange(1, 64)][int]$Schedulers = 2,
-    [long]$Fuel = 400000000,
     [Int64]$CpuMask = 0,
     [string]$Output,
-    [switch]$WithRust
+    [switch]$WithRust,
+    [switch]$WithCpp
 )
 $ErrorActionPreference = 'Stop'
 # Inspect native exit codes below so Cel's JSON diagnostic survives a failing run.
 $PSNativeCommandUseErrorActionPreference = $false
-if ($Fuel -lt 1) { throw 'Fuel must be positive' }
 if ($WithRust -and -not $PerOperation) { throw '-WithRust requires -PerOperation' }
 $available = if ($PerOperation) {
-    @('vector', 'list', 'map', 'set', 'ordset', 'queue', 'stack', 'table', 'ordered_table', 'atomic', 'process_dict')
+    @('vector', 'struct', 'list', 'map', 'set', 'ordset', 'queue', 'stack', 'table', 'ordered_table', 'atomic', 'process_dict')
 } else {
     @('vector', 'map', 'set', 'queue', 'table', 'atomic', 'glock', 'glock_batch')
 }
 if (-not $Cases) { $Cases = $available }
+if ($WithCpp -and (!$PerOperation -or $Cases -notcontains 'struct')) { throw '-WithCpp requires the per-operation struct workload' }
 foreach ($caseName in $Cases) {
     if ($caseName -cnotin $available) { throw "Unknown case '$caseName' for this benchmark mode" }
 }
@@ -52,6 +52,14 @@ if ($WithRust) {
     if ($LASTEXITCODE -ne 0) { throw 'Rust benchmark compilation failed' }
 }
 
+if ($WithCpp) {
+    $cxx = if ($env:CXX) { $env:CXX } else { 'clang++' }
+    $suffix = if ($IsWindows) { '.exe' } else { '' }
+    $cppCrud = Join-Path $work "cpp-struct-crud$suffix"
+    & $cxx -std=c++20 -O3 -march=native (Join-Path $PSScriptRoot 'struct_crud.cpp') -o $cppCrud
+    if ($LASTEXITCODE -ne 0) { throw 'C++ struct benchmark compilation failed' }
+}
+
 $codePaths = @('-pa', $beam)
 if ($Cases -contains 'glock' -or $Cases -contains 'glock_batch') {
     $source = Join-Path $PSScriptRoot 'erlang/eglock'
@@ -60,17 +68,31 @@ if ($Cases -contains 'glock' -or $Cases -contains 'glock_batch') {
     foreach ($item in @('src', 'c_src', 'LICENSE', 'rebar.config')) {
         Copy-Item -LiteralPath (Join-Path $source $item) -Destination $eglock -Recurse -Force
     }
-    Push-Location $eglock
-    try {
-        $buildLog = & rebar3 compile 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($buildLog -join [Environment]::NewLine) }
-        $buildLog | Set-Content -LiteralPath (Join-Path $work 'eglock-build.log') -Encoding utf8
-    } finally { Pop-Location }
-    # On a fresh Windows build rebar3 may create its private directory before
-    # the compile hook produces the DLL. Use the app's actual sibling priv.
-    $appEbin = Join-Path $eglock 'ebin'
-    New-Item -ItemType Directory -Path $appEbin -Force | Out-Null
-    Copy-Item -Path (Join-Path $eglock '_build/default/lib/eGLock/ebin/*') -Destination $appEbin -Force
+    if ($IsLinux) {
+        $otpRoot = & $erl +S 1:1 -noshell -eval 'io:put_chars(code:root_dir()),halt().'
+        if ($LASTEXITCODE) { throw 'Could not locate Erlang headers' }
+        $headers = Join-Path $otpRoot 'usr/include'
+        if (!(Test-Path (Join-Path $headers 'erl_nif.h'))) { throw "Missing erl_nif.h under $headers" }
+        $cxx = if ($env:CXX) { $env:CXX } else { 'c++' }
+        $priv = (New-Item -ItemType Directory -Path "$eglock/priv" -Force).FullName
+        $appEbin = (New-Item -ItemType Directory -Path "$eglock/ebin" -Force).FullName
+        & $cxx -std=c++20 -O3 -fPIC -shared -I $headers "$eglock/c_src/eNifLock/eNifLock.cc" -o "$priv/eNifLock.so"
+        if ($LASTEXITCODE) { throw 'eGLock NIF build failed' }
+        & $erlc -o $appEbin "$eglock/src/eGLock.erl" "$eglock/src/eNifLock.erl"
+        if ($LASTEXITCODE) { throw 'eGLock Erlang build failed' }
+    } else {
+        Push-Location $eglock
+        try {
+            $buildLog = & rebar3 compile 2>&1
+            if ($LASTEXITCODE -ne 0) { throw ($buildLog -join [Environment]::NewLine) }
+            $buildLog | Set-Content -LiteralPath (Join-Path $work 'eglock-build.log') -Encoding utf8
+        } finally { Pop-Location }
+        # On a fresh Windows build rebar3 may create its private directory before
+        # the compile hook produces the DLL. Use the app's actual sibling priv.
+        $appEbin = Join-Path $eglock 'ebin'
+        New-Item -ItemType Directory -Path $appEbin -Force | Out-Null
+        Copy-Item -Path (Join-Path $eglock '_build/default/lib/eGLock/ebin/*') -Destination $appEbin -Force
+    }
     $codePaths += @('-pa', $appEbin)
 }
 
@@ -102,7 +124,7 @@ function Format-Stats($stats, [string]$runtime, [string]$caseName, [int]$trial, 
 
 function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
     if ($runtime -eq 'cel') {
-        $raw = & $Cel run-project $PSScriptRoot $celEntry --json --fuel $Fuel -- $caseName $Repetitions $Size
+        $raw = & $Cel run-project $PSScriptRoot $celEntry --json -- $caseName $Repetitions $Size
         $status = $LASTEXITCODE
         $packet = ($raw -join "`n") | ConvertFrom-Json
         if ($status -ne 0 -or -not $packet.ok -or $packet.result.value.variant -ne 'Ok') {
@@ -118,6 +140,8 @@ function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
     } else {
         if ($runtime -eq 'otp') {
             $raw = & $erl +S "${Schedulers}:$Schedulers" -noshell @codePaths -s $erlEntry main -extra $caseName $Repetitions $Size
+        } elseif ($runtime -eq 'cpp') {
+            $raw = & $cppCrud $Repetitions $Size
         } else {
             $raw = & $rustCrud $caseName $Repetitions $Size
         }
@@ -136,10 +160,12 @@ Push-Location $work
 try {
     if ($CpuMask -ne 0) { $process.ProcessorAffinity = [IntPtr]$CpuMask }
     [Environment]::SetEnvironmentVariable('CEL_BACKEND_OBSERVABILITY', '1')
-    $runtimes = if ($WithRust) { @('cel', 'otp', 'rust') } else { @('cel', 'otp') }
+    $baseRuntimes = if ($WithRust) { @('cel', 'otp', 'rust') } else { @('cel', 'otp') }
     for ($trial = 1; $trial -le $Trials; $trial++) {
-        $order = for ($i = 0; $i -lt $runtimes.Count; $i++) { $runtimes[($trial + $i - 1) % $runtimes.Count] }
         foreach ($caseName in $Cases) {
+            $runtimes = $baseRuntimes
+            if ($WithCpp -and $caseName -eq 'struct') { $runtimes = $baseRuntimes + 'cpp' }
+            $order = for ($i = 0; $i -lt $runtimes.Count; $i++) { $runtimes[($trial + $i - 1) % $runtimes.Count] }
             foreach ($runtime in $order) {
                 $line = Run-Case $runtime $caseName $trial
                 if ($Output) { Add-Content -LiteralPath $Output -Value $line -Encoding utf8 }
