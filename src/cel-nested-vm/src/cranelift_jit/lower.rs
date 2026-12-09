@@ -3276,7 +3276,7 @@ pub(super) fn compile_function(
     ctx: &mut Context,
     func: &Function,
     func_id: FuncId,
-    trampoline_id: FuncId,
+    trampoline_id: Option<FuncId>,
     internal_ids: &HashMap<String, FuncId>,
     functions: &HashMap<&str, &Function>,
     bridged_callees: &std::collections::HashSet<&str>,
@@ -3300,7 +3300,7 @@ pub(super) fn compile_function(
     // Keep ownership of the ABI register throughout this tree.
     let fuel = if recursive_frames && fuel_register::ENABLED { Counter::Pinned } else { Counter::Local };
     let helpers = helper_ids.declare_in_func(module, &mut ctx.func, fuel);
-    let trampoline = module.declare_func_in_func(trampoline_id, &mut ctx.func);
+    let trampoline = trampoline_id.map(|tid| module.declare_func_in_func(tid, &mut ctx.func));
     let grow = MeteredImport::new(module.declare_func_in_func(helper_ids.grow_stack, &mut ctx.func), fuel);
     let vector_plan = VectorPlan::build(func, None);
     let views = super::sequence_views::index_views(func, functions);
@@ -3501,7 +3501,7 @@ pub(super) fn compile_function(
     let return_abi = ReturnAbi::of(func);
     let guards_depth = !callee_refs.is_empty();
     if guards_depth {
-        guard_stack(&mut builder, &params, trampoline, grow, return_abi, fault_block);
+        guard_stack(&mut builder, &params, trampoline.expect("trampoline for non-leaf"), grow, return_abi, fault_block);
     }
     let direct = direct_arguments(func)?;
     let mut cursor = 0;

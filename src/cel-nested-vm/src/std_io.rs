@@ -235,13 +235,12 @@ impl Driver{
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
   let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?
    .with_max_queued_writes(config.max_queued_writes);
-  let pool=EffectExecutor::new(config.file_workers,config.max_inflight).map_err(input)?;
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);
   let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
    budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
-  let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,pool,queries))?;
+  let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,queries))?;
   Ok(Self{handle,thread:Some(thread)})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
@@ -463,8 +462,9 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
-fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,pool:EffectExecutor,queries:Receiver<ObserverQuery>){
- let dns=match EffectExecutor::new(2,shared.config.max_inflight){Ok(pool)=>pool,Err(_)=>{Handle{shared:Arc::clone(&shared)}.close();return;}};
+fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,queries:Receiver<ObserverQuery>){
+ let mut pool:Option<EffectExecutor>=None;
+ let mut dns:Option<EffectExecutor>=None;
  let (sender,completed)=mpsc::sync_channel::<BlockingDone>(shared.config.max_inflight);
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
  let mut active=active::Subscriptions::default();
@@ -578,7 +578,23 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
     let callee=job.effect.request().callee.clone();let arguments=job.effect.take_arguments();
     let deadline=job.deadline;let cancel=Arc::new(AtomicBool::new(false));let signal=Arc::clone(&cancel);
     let state=Arc::clone(&shared);let completed=sender.clone();let permit=job.permit.clone();
-    let selected=if callee==builtins::DNS_RESOLVE{dns.handle()}else{pool.handle()};
+    let selected=if callee==builtins::DNS_RESOLVE{
+     if dns.is_none(){
+      match EffectExecutor::new(2,shared.config.max_inflight){
+       Ok(exec)=>dns=Some(exec),
+       Err(error)=>{if let Some(reply)=complete(job,Err(error.into())){replies.push_back(reply);}continue;}
+      }
+     }
+     dns.as_ref().unwrap().handle()
+    }else{
+     if pool.is_none(){
+      match EffectExecutor::new(shared.config.file_workers,shared.config.max_inflight){
+       Ok(exec)=>pool=Some(exec),
+       Err(error)=>{if let Some(reply)=complete(job,Err(error.into())){replies.push_back(reply);}continue;}
+      }
+     }
+     pool.as_ref().unwrap().handle()
+    };
     blocking.insert(id,Blocking{job,cancel});
     let accepted=selected.try_submit(move||{
      let result=if signal.load(Ordering::Acquire)||state.closed.load(Ordering::Acquire)||Instant::now()>=deadline{Err("operation timed out or cancelled before execution".into())}
@@ -589,13 +605,15 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
   }
-  if !hot_turn{
+  if !blocking.is_empty(){
    for _ in 0..shared.config.max_inflight{match completed.try_recv(){
     Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
      let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
      if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
     },Err(_)=>break,
    }}
+  }
+  if !hot_turn{
    let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
    for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
    let expired=network.iter().filter(|(_,job)|Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
@@ -603,6 +621,8 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
    let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
    for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
    protocols.poll(&mut replies);
+  }
+  if !replies.is_empty(){
    for _ in 0..replies.len(){
     if let Some(deferred)=replies.pop_front().unwrap().try_publish(&shared){replies.push_back(deferred);}
    }
@@ -681,8 +701,8 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,po
  drop(sockets);shared.direct_sockets.clear();shared.sockets.store(0,Ordering::Release);
  // A blocked filesystem syscall retains its closure/buffer on its worker;
  // it cannot delay VM shutdown or free data still used by that syscall.
- pool.shutdown_detached();
- dns.shutdown_detached();
+ if let Some(pool)=pool{pool.shutdown_detached();}
+ if let Some(dns)=dns{dns.shutdown_detached();}
 }
 fn resolve(arguments:Vec<Value>)->io::Result<Value>{
  let mut args=arguments.into_iter();let(Some(Value::Text(host)),Some(Value::U64(port)))=(args.next(),args.next())else{return Err(input("invalid DNS arguments"))};

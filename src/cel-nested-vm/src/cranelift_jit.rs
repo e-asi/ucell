@@ -1660,21 +1660,26 @@ impl CompiledProgram {
             }
         }
 
-        let mut flag_builder = settings::builder();
-        flag_builder
-            .set("opt_level", "speed")
-            .map_err(|e| format!("cranelift flag error: {e}"))?;
-        flag_builder
-            .set("use_colocated_libcalls", "false")
-            .map_err(|e| format!("cranelift flag error: {e}"))?;
-        if fuel_register::ENABLED {
-            flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
-        }
-        let isa_builder =
-            cranelift_native::builder().map_err(|e| format!("cranelift host ISA error: {e}"))?;
-        let isa = isa_builder
-            .finish(settings::Flags::new(flag_builder))
-            .map_err(|e| format!("cranelift ISA finish error: {e}"))?;
+        static HOST_ISA: std::sync::OnceLock<Result<Arc<dyn cranelift_codegen::isa::TargetIsa>, String>> = std::sync::OnceLock::new();
+        let isa = HOST_ISA
+            .get_or_init(|| {
+                let mut flag_builder = settings::builder();
+                flag_builder
+                    .set("opt_level", "speed")
+                    .map_err(|e| format!("cranelift flag error: {e}"))?;
+                flag_builder
+                    .set("use_colocated_libcalls", "false")
+                    .map_err(|e| format!("cranelift flag error: {e}"))?;
+                if fuel_register::ENABLED {
+                    flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
+                }
+                let isa_builder = cranelift_native::builder()
+                    .map_err(|e| format!("cranelift host ISA error: {e}"))?;
+                isa_builder
+                    .finish(settings::Flags::new(flag_builder))
+                    .map_err(|e| format!("cranelift ISA finish error: {e}"))
+            })
+            .clone()?;
 
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("cel_jit_safepoint", jit_safepoint as *const u8);
@@ -1804,7 +1809,13 @@ impl CompiledProgram {
         for &name in &names {
             let func = by_name[name];
             let id = internal_ids[name];
-            let tramp_id = lower::compile_trampoline(module, &mut ctx, func, id)?;
+            let needs_trampoline = name == root.name.as_str()
+                || edges.get(name).is_some_and(|e| !e.is_empty());
+            let tramp_id = if needs_trampoline {
+                Some(lower::compile_trampoline(module, &mut ctx, func, id)?)
+            } else {
+                None
+            };
             let frame_bytes = lower::compile_function(
                 module,
                 &mut ctx,
@@ -1825,10 +1836,11 @@ impl CompiledProgram {
             frame_sizes.insert(name, frame_bytes);
             // Both ABIs use one slot per carrier, but only the host ABI retains
             // VM values. Publish each entry from its matching specialization.
-            if has_carrier_abi(func) != carrier_abi {
-                continue;
+            if let Some(tramp_id) = tramp_id {
+                if has_carrier_abi(func) == carrier_abi {
+                    trampoline_ids.push((name.to_string(), tramp_id, func));
+                }
             }
-            trampoline_ids.push((name.to_string(), tramp_id, func));
         }
 
         module
