@@ -96,10 +96,11 @@ impl VmActorReply{
         match &self.sender{
             ReplyChannel::Wire(sender)=>{
                 #[cfg(windows)]
-                let same_cpu=self.caller_cpu.is_some_and(|cpu|cpu==cel_scheduler::current_cpu());
+                let notify=self.caller_cpu.is_some_and(|cpu|cpu==cel_scheduler::current_cpu());
+                #[cfg(not(windows))]
+                let notify=true;
                 let sent=sender.send(value);
-                #[cfg(windows)]
-                if same_cpu&&sent.is_ok(){cel_scheduler::host_reply_sent_on_caller_cpu();}
+                if notify&&sent.is_ok(){cel_scheduler::host_reply_sent_on_caller_cpu();}
                 sent
             },
             ReplyChannel::Local(sender)=>{

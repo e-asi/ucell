@@ -301,7 +301,7 @@ impl<T> MpscInbox<T> {
     fn push_unbounded_chain_with(&self, values: impl ExactSizeIterator<Item=T>, after_exchange: impl FnOnce()) -> Result<usize, PushError> {
         debug_assert_eq!(self.capacity, 0);
         let count = values.len();
-        debug_assert!((1..=8).contains(&count));
+        debug_assert!((1..=64).contains(&count));
         if self.closed.load(Ordering::Acquire) { return Err(PushError::Closed); }
         let recycle = self.ensure_initialized();
 

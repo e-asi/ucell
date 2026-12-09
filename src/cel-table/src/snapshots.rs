@@ -110,8 +110,9 @@ impl SnapshotTable {
     /// Allocate the shard headers. Storage for rows is allocated on demand.
     pub fn new(shards: usize, entries: usize, max_bytes: usize) -> Self {
         assert!(shards > 0);
-        if shards == POOLED_SHARDS {
-            if let Some(pooled) = shard_pool().try_lock().ok().and_then(|mut g| g.pop()) {
+        if shards == POOLED_SHARDS || shards == 1 {
+            let pool_ref = if shards == 1 { single_shard_pool() } else { shard_pool() };
+            if let Some(pooled) = pool_ref.try_lock().ok().and_then(|mut g| g.pop()) {
                 return Self {
                     shards: pooled.shards,
                     shard_hash: pooled.shard_hash,
@@ -831,13 +832,20 @@ fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
     POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
 }
 
+fn single_shard_pool() -> &'static Mutex<Vec<PooledShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
 impl Drop for SnapshotTable {
     fn drop(&mut self) {
-        if self.shards.len() != POOLED_SHARDS {
-            return;
-        }
+        let pool_ref = match self.shards.len() {
+            POOLED_SHARDS => shard_pool(),
+            1 => single_shard_pool(),
+            _ => return,
+        };
         // Only recycle if pool has room; avoid contending on drop.
-        let Ok(pool) = shard_pool().try_lock() else {
+        let Ok(pool) = pool_ref.try_lock() else {
             return;
         };
         if pool.len() >= MAX_POOLED_TABLES {
@@ -863,7 +871,7 @@ impl Drop for SnapshotTable {
             shard_live: std::mem::take(&mut self.shard_live),
             revisions: std::mem::take(&mut self.revisions),
         };
-        if let Ok(mut pool) = shard_pool().try_lock() {
+        if let Ok(mut pool) = pool_ref.try_lock() {
             if pool.len() < MAX_POOLED_TABLES {
                 pool.push(pooled);
             }

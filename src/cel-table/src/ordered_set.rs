@@ -79,7 +79,36 @@ fn partition(index: &[Arc<Partition>], key: &[u8]) -> usize {
 /// Ordered snapshots with lock-free table-wide quotas and monotonic CAS revisions.
 /// Point operations hold the directory read lock and one partition lock.
 /// Structural changes take the directory write lock, then adjust accounting.
+static NEXT_ORDERED_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+const WALK_PREFETCH: usize = 64;
+const WALK_MAX_CACHED_ROW_BYTES: usize = 256;
+
+struct WalkCache {
+    table_id: u64,
+    epoch: u64,
+    pos: usize,
+    entries: Vec<(SmallBytes, Row)>,
+}
+
+impl WalkCache {
+    const fn new() -> Self {
+        Self {
+            table_id: 0,
+            epoch: 0,
+            pos: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static NEXT_WALK_CACHE: std::cell::RefCell<WalkCache> = const { std::cell::RefCell::new(WalkCache::new()) };
+}
+
 pub struct OrderedSetTable {
+    table_id: u64,
+    mutation_epoch: AtomicU64,
     root: Arc<Partition>,
     has_split: AtomicBool,
     index: AlignedShard<Vec<Arc<Partition>>>,
@@ -94,6 +123,8 @@ impl OrderedSetTable {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let root = Arc::new(Partition::new(SmallBytes::new(), Tree::new(), 0));
         Self {
+            table_id: NEXT_ORDERED_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            mutation_epoch: AtomicU64::new(0),
             index: AlignedShard(RwLock::new(vec![Arc::clone(&root)])),
             root,
             has_split: AtomicBool::new(false),
@@ -103,6 +134,10 @@ impl OrderedSetTable {
             max_bytes,
             revision: AtomicU64::new(0),
         }
+    }
+    #[inline(always)]
+    fn bump_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
     pub fn limits(&self) -> (usize, usize) {
         (self.max_entries, self.max_bytes)
@@ -256,6 +291,7 @@ impl OrderedSetTable {
                 page = &idx_ref[partition(idx_ref, owned_key.as_deref().unwrap())];
                 pt_guard = write(&page.state.0);
             }
+            self.bump_epoch();
             let PartitionTree {
                 tree,
                 payload_bytes,
@@ -379,6 +415,10 @@ impl OrderedSetTable {
         if pt.tree.len() <= SPLIT_ROWS {
             return;
         }
+        self.bump_epoch();
+        if false {
+            return;
+        }
         let pivot = pt.tree.keys().nth(pt.tree.len() / 2).unwrap().clone();
         let right = pt.tree.split_off(pivot.as_slice());
         let right_bytes: usize = right.iter().map(|(k, v)| k.len() + v.bytes.len()).sum();
@@ -425,6 +465,7 @@ impl OrderedSetTable {
         let Some(removed) = pt.tree.remove_entry(key) else {
             return false;
         };
+        self.bump_epoch();
         let bytes = removed.0.len() + removed.1.bytes.len();
         pt.payload_bytes -= bytes;
         let live_rows = pt.tree.len();
@@ -455,6 +496,7 @@ impl OrderedSetTable {
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
         let idx = read(&self.index.0);
         let mut pt = write(&idx[partition(&idx, key)].state.0);
+        self.bump_epoch();
         let row = pt.tree.get_mut(key).ok_or(Error::InvalidCounter)?;
         let next = row.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
         row.version = self.next_version()?;
@@ -470,6 +512,7 @@ impl OrderedSetTable {
     pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
         let mut idx = write(&self.index.0);
         let mut root_pt = write(&self.root.state.0);
+        self.bump_epoch();
         let old_root_tree = std::mem::take(&mut root_pt.tree);
         let mut rows = old_root_tree.len();
         root_pt.payload_bytes = 0;
@@ -559,6 +602,67 @@ impl OrderedSetTable {
         self.neighbor(None, true)
     }
     pub fn next(&self, key: &[u8]) -> Option<KeyedRow> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = NEXT_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                Some((k.to_boxed(), v.clone()))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.next_refill(key)
+    }
+
+    fn next_refill(&self, key: &[u8]) -> Option<KeyedRow> {
+        let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<KeyedRow> {
+            let mut iter = tree.range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded));
+            let first = iter.next()?;
+            let result = (first.0.to_boxed(), first.1.clone());
+            if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
+                NEXT_WALK_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.table_id = self.table_id;
+                    cache.epoch = epoch;
+                    cache.pos = 0;
+                    cache.entries.clear();
+                    cache.entries.push((first.0.clone(), first.1.clone()));
+                    for (k, v) in iter.take(WALK_PREFETCH - 1) {
+                        if k.len() + v.bytes.len() > WALK_MAX_CACHED_ROW_BYTES {
+                            break;
+                        }
+                        cache.entries.push((k.clone(), v.clone()));
+                    }
+                });
+            }
+            Some(result)
+        };
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                let epoch = self.mutation_epoch.load(Ordering::Acquire);
+                return fill_from_tree(&pt.tree, epoch);
+            }
+        }
+        {
+            let idx = read(&self.index.0);
+            let i = partition(&idx, key);
+            let pt = read(&idx[i].state.0);
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            let found = fill_from_tree(&pt.tree, epoch);
+            if found.is_some() || i + 1 == idx.len() {
+                return found;
+            }
+        }
         self.neighbor(Some(key), false)
     }
     pub fn prev(&self, key: &[u8]) -> Option<KeyedRow> {
@@ -732,6 +836,7 @@ impl OrderedSetTable {
             return 0;
         }
         let mut idx = write(&self.index.0);
+        self.bump_epoch();
         let begin = partition(&idx, start);
         let last = partition(&idx, end);
         let mut removed = Vec::new();

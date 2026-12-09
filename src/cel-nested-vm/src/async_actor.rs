@@ -133,7 +133,14 @@ pub(crate) fn validate_local_value(shape:&celc_mir::sum_layout::ValueShape,value
  shape.validate_value(value).map_err(|e|invalid(e.0))
 }
 pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,report:Arc<Mutex<CallReport>>}
-impl Invocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
+impl Invocation{
+ pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}
+ pub(crate) fn completed(wire:WireValue,report:CallReport)->Self{
+  let (tx,receiver)=mpsc::channel();
+  let _=tx.send(Ok(wire));
+  Self{receiver,report:Arc::new(Mutex::new(report))}
+ }
+}
 pub(crate) struct LocalInvocation{pub receiver:mpsc::Receiver<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
 impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
 // One atomic reservation covers both direct and ordinary admission. The
@@ -170,6 +177,19 @@ impl MailboxQuota{
    else{invalid("async Actor mailbox byte budget exceeded")}
   })?;
   Ok(MailboxReservation{quota:Arc::clone(self),bytes})
+ }
+ pub(crate) fn check_sync_admit(&self,values:&[Value])->Result<(),Fault>{
+  let mut bytes=0usize;
+  for value in values{
+   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?).ok_or_else(||invalid("mailbox size overflow"))?;
+  }
+  let current=self.used.load(Ordering::Acquire);
+  let count=(current>>MAILBOX_COUNT_SHIFT) as usize;
+  let used=(current&MAILBOX_BYTES_MASK) as usize;
+  if count>=self.capacity||used.saturating_add(bytes)>self.max_bytes{
+   return Err(invalid("Actor mailbox backpressure limit reached"));
+  }
+  Ok(())
  }
  pub(crate) fn reserve_values(self:&Arc<Self>,args:&[Value])->Result<MailboxReservation,Fault>{
   let mut bytes=0usize;
@@ -769,6 +789,21 @@ impl Actor{
   self.last_stats=out.1;
   Some(out)
  }
+ pub(crate) fn try_inline_scalar_wire_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
+  ->Option<Invocation>{
+  if self.plan.signature(handler)?.output.is_none(){return None;}
+  let (val,stats)=self.try_inline_scalar_reply(handler,args,opts)?;
+  let out_shape=self.plan.signature(handler)?.output.as_ref()?;
+  let wire=encode_typed(out_shape,&val).ok()?;
+  self.record_unreported_stats();
+  let report=CallReport{
+   stats,
+   output:Vec::new(),
+   #[cfg(feature="actor-profile")]
+   timing:None,
+  };
+  Some(Invocation::completed(wire,report))
+ }
  pub(crate) fn can_fast_direct(&self)->bool{
   self.queue.is_empty()&&self.can_reuse_direct_frame()
  }
@@ -1270,7 +1305,7 @@ impl Actor{
    if !owned_async::Frame::is_single_segment_complete(plan){
     return Ok(SyncLocalOutcome::Fallback);
    }
-   let mut reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments)).transpose()?;
+   if let Some(q)=self.mailbox_quota.as_ref(){q.check_sync_admit(arguments)?;}
    let has_output=signature.output.is_some();
    let state_len=self.plan.contract.state.len();
    if self.hot_state.is_none(){
@@ -1289,15 +1324,20 @@ impl Actor{
     self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
    }
    let reuse_hit=self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
+   let mut direct_step=None;
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();
     let b=self.cached_burst.as_mut().unwrap();
-    // The reusable machine clones each value directly from the original
-    // payload once. Do not construct a second owned argument container.
-    b.frame.adopt_options(options);
-    if b.frame.reset_reusable(&hot.values,arguments,options).is_err(){
-     self.cached_burst=None;
-     return Ok(SyncLocalOutcome::Fallback);
+    if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget){
+     direct_step=Some(step);
+    }else{
+     // The reusable machine clones each value directly from the original
+     // payload once. Do not construct a second owned argument container.
+     b.frame.adopt_options(options);
+     if b.frame.reset_reusable(&hot.values,arguments,options).is_err(){
+      self.cached_burst=None;
+      return Ok(SyncLocalOutcome::Fallback);
+     }
     }
    }else{
     let hot=self.hot_state.as_ref().unwrap();
@@ -1313,15 +1353,44 @@ impl Actor{
     frame.set_reusable(true);
     self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false}));
    }
-   if let Some(slot)=reservation.as_mut(){slot.start();}
-   self.remember_options(options);
-   let step=self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None);
+   let was_direct=direct_step.is_some();
+   let step=if let Some(step)=direct_step{
+    step
+   }else{
+    self.remember_options(options);
+    self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,None)
+   };
    match step{
     owned_async::Poll::Complete(reply)=>{
      let frame=&self.cached_burst.as_ref().unwrap().frame;
-     self.last_stats=frame.statistics();self.collect_unreported_output(frame);self.record_unreported_stats();
+     self.last_stats=frame.statistics();
+     if !was_direct{self.collect_unreported_output(frame);}
+     self.record_unreported_stats();
      match reply{
       Some(Value::Record(mut values))=>{
+       if has_output&&state_len==1&&values.len()==2{
+        let mut it=values.into_iter();
+        let ret=it.next();
+        let st=it.next().unwrap();
+        let valid=self.validate_scalar_hot_values(std::slice::from_ref(&st));
+        if let Err(error)=valid{
+         self.last_failure=Some(Box::new(error.clone()));
+         return Ok(SyncLocalOutcome::Completed(Err(error)));
+        }
+        if let Some(hot)=self.hot_state.as_deref_mut(){
+         if hot.values.len()==1{
+          if hot.deferred_revisions!=0&&!hot.dirty{
+           let prev=std::mem::replace(&mut hot.values[0],st);
+           hot.previous=Some(vec![prev]);
+          }else{
+           hot.values[0]=st;
+          }
+          hot.dirty=true;
+          return Ok(SyncLocalOutcome::Completed(Ok(ret)));
+         }
+        }
+        return Ok(SyncLocalOutcome::Completed(Err(invalid("Actor hot state mismatch"))));
+       }
        let ret=if has_output{
         if values.is_empty(){
          let err=invalid("async Actor reply missing");
@@ -1352,6 +1421,8 @@ impl Actor{
      let mut b=self.cached_burst.take().unwrap();
      b.frame.set_reusable(false);
      let rev=self.hot_state.as_ref().unwrap().revision;
+     let mut reservation=self.mailbox_quota.as_ref().map(|q|q.reserve(0)).transpose()?;
+     if let Some(slot)=reservation.as_mut(){slot.start();}
      Ok(SyncLocalOutcome::Yielded{handler_id,frame:b.frame,revision:rev,reservation})
     }
     owned_async::Poll::Failed(error)=>{

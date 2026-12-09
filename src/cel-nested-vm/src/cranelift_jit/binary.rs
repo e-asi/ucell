@@ -84,6 +84,13 @@ pub enum CowBinary {
         ptr: *const u8,
         len: usize,
     },
+    /// Zero-copy view of an immutable `celc_mir::sum_layout::SharedBytes` passed across
+    /// Actor/host boundaries without copying large payloads.
+    External {
+        data: celc_mir::sum_layout::SharedBytes,
+        start: usize,
+        end: usize,
+    },
 }
 
 // SAFETY: `PinnedSlice` pointers refer exclusively to immutable buffers kept alive by
@@ -120,6 +127,32 @@ impl CowBinary {
     }
 
     #[inline]
+    pub fn from_shared(bytes: &celc_mir::sum_layout::SharedBytes) -> Self {
+        let slice = bytes.as_slice();
+        if slice.len() <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..slice.len()].copy_from_slice(slice);
+            Self::Inline { len: slice.len() as u8, buf }
+        } else {
+            Self::External {
+                data: bytes.clone(),
+                start: 0,
+                end: slice.len(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_shared_bytes(&self) -> celc_mir::sum_layout::SharedBytes {
+        match self {
+            Self::External { data, start, end } if *start == 0 && *end == data.len() => {
+                data.clone()
+            }
+            _ => celc_mir::sum_layout::SharedBytes::from(self.as_slice()),
+        }
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline { len, buf } => &buf[..*len as usize],
@@ -131,6 +164,7 @@ impl CowBinary {
                     unsafe { std::slice::from_raw_parts(*ptr, *len) }
                 }
             }
+            Self::External { data, start, end } => &data.as_slice()[*start..*end],
         }
     }
 
@@ -140,6 +174,7 @@ impl CowBinary {
             Self::Inline { len, .. } => *len as usize,
             Self::Shared { start, end, .. } => end - start,
             Self::PinnedSlice { len, .. } => *len,
+            Self::External { start, end, .. } => end - start,
         }
     }
 
@@ -150,6 +185,7 @@ impl CowBinary {
             Self::Inline { .. } => INLINE_BIN_CAP,
             Self::Shared { data, .. } => unsafe { (&*data.get()).capacity() },
             Self::PinnedSlice { len, .. } => *len,
+            Self::External { start, end, .. } => end - start,
         }
     }
 
@@ -172,6 +208,11 @@ impl CowBinary {
             Self::Inline { .. } => unreachable!("sub_len > INLINE_BIN_CAP"),
             Self::PinnedSlice { .. } => unreachable!(),
             Self::Shared { data, start: base, .. } => Some(Self::Shared {
+                data: data.clone(),
+                start: *base + start,
+                end: *base + end,
+            }),
+            Self::External { data, start: base, .. } => Some(Self::External {
                 data: data.clone(),
                 start: *base + start,
                 end: *base + end,
@@ -472,7 +513,7 @@ pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> 
             let (ptr, len) = pin_shared_binary(ctx, idx);
             push_pinned_slice(ctx, ptr, len).unwrap_or(0)
         }
-        Some(CowBinary::Inline { .. }) => {
+        Some(CowBinary::Inline { .. } | CowBinary::External { .. }) => {
             let view = ctx.binaries[idx].clone();
             push_view(ctx, view).unwrap_or(0)
         }
@@ -748,6 +789,20 @@ pub(super) extern "C" fn jit_binary_slice(
                 return handle;
             }
             push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
+        }
+        Some(CowBinary::External { .. }) => {
+            let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            if moved != 0 {
+                let slice = view.as_slice();
+                let hdr = super::vec::VecHeader { ptr: slice.as_ptr(), len: slice.len() as u64 };
+                ctx.binaries[idx] = view;
+                ctx.binary_headers[idx] = hdr;
+                return handle;
+            }
+            push_view(ctx, view).unwrap_or(0)
         }
         Some(CowBinary::Inline { .. }) => {
             if moved != 0 {

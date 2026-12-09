@@ -264,6 +264,8 @@ pub struct Frame{
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
  native_fiber:Option<Box<ActiveNativeFiber>>,
+ direct_jit:Option<Option<Arc<crate::cranelift_jit::CompiledProgram>>>,
+ direct_params:Vec<Value>,
 }
 struct ActiveNativeFiber{
  session:crate::cranelift_jit::fiber::NativeFiberSession,
@@ -764,7 +766,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,direct_params:Vec::new(),#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -793,6 +795,55 @@ impl Frame{
  /// A reused frame runs the next message under that message's own options
  /// (inherited quota/deadline), exactly like a freshly constructed frame.
  pub(crate) fn adopt_options(&mut self,options:&Options){self.options=options.clone();}
+ pub(crate) fn try_run_pure_acyclic_jit_direct(&mut self,state:&[Value],args:&[Value],options:&Options,budget:u32)->Option<Poll>{
+  #[cfg(test)]
+  if self.generic_jit_only{return None;}
+  if self.strict_audit||self.trace_terminal||budget<64{return None;}
+  if !self.parents.is_empty()||self.plan.segments().len()!=1||!matches!(self.plan.segments()[0].exit,SegmentExit::Complete){return None;}
+  if control(options).is_err(){return None;}
+  if self.direct_jit.is_none(){
+   let resolved=self.executable.as_ref()
+    .and_then(|exe|exe.helper_jits.get(self.plan.name()))
+    .and_then(|hj|hj.compiled_segment_arc(0))
+    .filter(|(meta,_)|meta.kind==HelperKind::Pure&&meta.acyclic&&!meta.has_print)
+    .map(|(_,c)|c);
+   self.direct_jit=Some(resolved);
+  }
+  let compiled=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let seg_name=self.plan.segments()[0].function.name.as_str();
+  self.direct_params.clear();
+  self.direct_params.reserve(state.len()+args.len());
+  self.direct_params.extend(state.iter().cloned());
+  self.direct_params.extend(args.iter().cloned());
+  let jit_opts=crate::eval::Options{
+   max_depth:options.max_depth,
+   max_memory_bytes:options.max_memory_bytes,
+   max_output_bytes:options.max_output_bytes,
+   cancel:None,
+   deadline:options.deadline,
+   ..crate::eval::Options::default()
+  };
+  let outcome=compiled.run_with_host(
+   seg_name,&self.direct_params,&jit_opts,None,false,Some(u64::from(budget)),
+   ||crate::eval::Outcome{
+    reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+    error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
+   },
+  );
+  self.direct_params.clear();
+  let outcome=outcome?;
+  if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+  self.stats=crate::eval::Stats{
+   fuel_used:outcome.stats.fuel_used.max(1),
+   steps:outcome.stats.fuel_used,
+   max_depth:outcome.stats.max_depth.max(1),
+   peak_memory_bytes:outcome.stats.peak_memory_bytes,
+   backend:"cranelift-jit",
+   jit_frames:"native-stack",
+   ..Default::default()
+  };
+  Some(Poll::Complete(outcome.reply))
+ }
  pub(crate) fn reset_reusable(&mut self,state:&[Value],args:&[Value],options:&Options)->Result<(),Error>{
   self.native_fiber=None;
   self.local_loop=None;
@@ -1172,7 +1223,7 @@ impl Frame{
            ..crate::eval::Options::default()
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
-          let use_fiber=!meta.acyclic;
+          let use_fiber=!meta.acyclic && seg_kind!=HelperKind::TablePointBounded;
           if use_fiber {
            if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
             Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,

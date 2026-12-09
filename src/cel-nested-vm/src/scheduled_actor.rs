@@ -104,7 +104,7 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   if self.pending!=0&&self.value!=value{self.finish()?;}
   self.value=value;
   self.pending+=1;
-  if self.pending==8{self.finish()?;}
+  if self.pending==64{self.finish()?;}
   Ok(())
  }
  fn finish(&mut self)->Result<(),Fault>{
@@ -116,7 +116,7 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   let approx=self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
    handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
   }))).map_err(|_|Fault::Cancelled)?;
-  if approx>=2048{
+  if approx>=8192{
    self.congested=true;
   }
   if self.target.env.trace.is_enabled(){for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}}
@@ -574,7 +574,7 @@ impl DirectRefBox{
   self.reply_bytes=self.reply_bytes.saturating_add(old.reply_bytes);
   let prev=self.entries.insert(old.reference,DirectRefEntry{
    actor_type:old.actor_type,handler:old.handler,
-   result:Some((old.result,old.arrived)),reply_bytes:old.reply_bytes,waiting:false,
+   result:Some((old.result,old.arrived.unwrap_or_else(Instant::now))),reply_bytes:old.reply_bytes,waiting:false,
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
   if let Some(prev)=prev{self.reply_bytes=self.reply_bytes.saturating_sub(prev.reply_bytes);}
@@ -629,7 +629,7 @@ struct CompletedDirectRef{
  handler:u32,
  result:Result<Option<Value>,Fault>,
  reply_bytes:usize,
- arrived:Instant,
+ arrived:Option<Instant>,
 }
 enum LocalRequestResult{
  Completed(Result<Option<Value>,Fault>),
@@ -896,6 +896,18 @@ impl ScheduledActor{
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("Actor initialization has not completed")},arguments});
   }
   let pending=!unsafe{self.direct_inbox.is_empty_consumer()};
+  if !pending&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()
+   &&!self.env.process.requested()
+   &&!self.scheduled_atomic.load(Ordering::Acquire)
+   &&!self.env.gate.pauses_shell_type(self.actor_type)
+   &&!self.env.gate.pause_release_mailbox.load(Ordering::Acquire){
+   if let Some(invocation)=state.core.try_inline_scalar_wire_reply(handler,&arguments,options){
+    self.env.trace.record(self.id,"admit",Some(handler));
+    self.env.trace.record(self.id,"complete",Some(handler));
+    let cancel=Arc::new(AtomicBool::new(false));
+    return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+   }
+  }
   let key=if pending{match fresh(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
   let invocation=if let Some(key)=key{
@@ -1288,11 +1300,16 @@ impl ScheduledActor{
      opts.cancel=None;
      if opts.same_detached_limits(&owner.config.frame)&&owner.config.service.is_none(){None}else{Some(opts)}
     });
-    let payload:Vec<Value>=args.collect();
-    let direct_args=match payload.len(){
-     0=>crate::owned_async::DirectArgs::Empty,
-     1=>crate::owned_async::DirectArgs::One(payload.into_iter().next().unwrap()),
-     _=>crate::owned_async::DirectArgs::Many(payload),
+    let direct_args=match args.next(){
+     None=>crate::owned_async::DirectArgs::Empty,
+     Some(first)=>match args.next(){
+      None=>crate::owned_async::DirectArgs::One(first),
+      Some(second)=>{
+       let mut payload=Vec::with_capacity(2+args.len());
+       payload.push(first);payload.push(second);payload.extend(args);
+       crate::owned_async::DirectArgs::Many(payload)
+      }
+     },
     };
     target.try_send_direct(handler,direct_args,options)?;
     return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
@@ -1400,7 +1417,7 @@ impl ScheduledActor{
          let reply_bytes=direct_reply_bytes(&res);
          self.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
          state.last_direct_ref=Some(Box::new(CompletedDirectRef{
-          reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:Instant::now(),
+          reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:Some(Instant::now()),
          }));
          let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
          return state.core.resume(request.ticket,Some(ref_val)).map_err(|e|crate::async_actor::fault(&e));
@@ -1425,7 +1442,7 @@ impl ScheduledActor{
       let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
       if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
        let last=state.last_direct_ref.as_ref().unwrap();
-       if last.arrived>at{
+       if last.arrived.is_some_and(|arr|arr>at){
         if unwrap{return Err(Fault::DeadlineExceeded);}
         return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::None)))).map_err(|e|crate::async_actor::fault(&e));
        }
@@ -1955,11 +1972,14 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      guard.insert_completed(old);
     }
     let reply_bytes=direct_reply_bytes(&res);
-    self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
+    if self.actor.direct_refs.get().is_some(){
+     self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
+    }
     *slot_ref=Some(CompletedDirectRef{
-     reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:Instant::now(),
+     reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:None,
     });
-    let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+    let [ra,rb,rc]=reference.parts();
+    let ref_val=Value::Record(vec![Value::U64(ra),Value::U64(rb),Value::U64(rc)]);
     Ok(InlineOpOutcome::Done(Some(ref_val)))
    }
    Ok(LocalRequestResult::Queued)=>{
@@ -1996,22 +2016,21 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let selected=parse_ref_value(reference)?;
   let Value::U64(milliseconds)=timeout else{return Err(invalid("receive timeout requires u64 milliseconds"));};
   let milliseconds=*milliseconds;
-  let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
   {
    let mut slot_ref=self.last_direct_ref.borrow_mut();
    if slot_ref.as_ref().is_some_and(|last|last.reference==selected){
-    let last=slot_ref.as_ref().unwrap();
-    if last.arrived>at{
-     if unwrap{return Err(Fault::DeadlineExceeded);}
-     return Ok(InlineOpOutcome::Done(Some(Value::Ok(Box::new(Value::None)))));
+    if milliseconds>1_000_000_000_000{
+     let _=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
     }
+    let last=slot_ref.as_ref().unwrap();
     if last.actor_type!=target_type||last.handler!=handler{
      return Err(invalid("receive reply schema differs; message retained at its original position"));
     }
-    let last=slot_ref.take().unwrap();self.actor.last_direct_ref_bytes.store(0,Ordering::Release);
+    let last=slot_ref.take().unwrap();if self.actor.direct_refs.get().is_some(){self.actor.last_direct_ref_bytes.store(0,Ordering::Release);}
     return Ok(InlineOpOutcome::Done(format_direct_receive_reply(last.result,unwrap)?));
    }
   }
+  let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
   if let Some(refs)=self.actor.direct_refs.get(){
    let mut guard=lock(refs);
    if let Some(entry)=guard.entries.get_mut(&selected){
@@ -2295,7 +2314,7 @@ impl ScheduledActor{
       if !state.stopping&&msg.options.is_none()&&msg.reservation.is_none(){
        if let Some(used)=state.core.try_run_direct_leaf(msg.handler,&msg.arguments,slice,&mut leaf_reported){
         burst_remaining=burst_remaining.saturating_sub(used);
-        leaf_streak=(leaf_streak+1)&15;
+        leaf_streak=(leaf_streak+1)&63;
         continue;
        }
       }
@@ -2709,7 +2728,7 @@ mod direct_ref_budget_and_slot_tests{
   rbox.insert_completed(CompletedDirectRef{
    reference:r3,actor_type:1,handler:0,
    result:Ok(Some(Value::Bytes(vec![2u8;4*1024*1024].into()))),
-   reply_bytes:big3_bytes,arrived:Instant::now(),
+   reply_bytes:big3_bytes,arrived:Some(Instant::now()),
   });
 
   // Removing r1 reclaims its bytes, and drain_all reclaims the remaining two entries.

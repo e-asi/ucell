@@ -10,8 +10,8 @@ use cel_table::zset::ZSetTable;
 use cel_table::ordered_set::OrderedSetTable;
 use cel_table::snapshots::SnapshotTable;
 
-const INLINE_BUCKETS: usize = 16;
-const INLINE_BYTES: usize = 4 * 1024;
+const INLINE_BUCKETS: usize = 128;
+const INLINE_BYTES: usize = 16 * 1024;
 // Even an empty table owns shard and revision arrays. Bound the number of
 // these allocations an Actor worker destroys during a single owner exit.
 const INLINE_TABLES: usize = 4;

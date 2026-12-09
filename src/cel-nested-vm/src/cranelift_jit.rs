@@ -2315,7 +2315,7 @@ fn encode_entry_value(
     match (shape, value) {
         (ValueShape::Binary, Value::Bytes(bytes)) => {
             if !map::check_mem(ctx, bytes.len()) { return None; }
-            out.push(binary::push_view(ctx, binary::CowBinary::from_slice(bytes))?);
+            out.push(binary::push_view(ctx, binary::CowBinary::from_shared(bytes))?);
             Some(())
         }
         (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
@@ -2558,8 +2558,9 @@ fn decode_entry_value(
             Some((Value::Record(vec![field]), 1))
         }
         ValueShape::Binary => {
-            let bytes = binary::binary_slice(ctx, *slots.first()? as usize)?.to_vec();
-            Some((Value::Bytes(bytes.into()), 1))
+            let idx = *slots.first()? as usize;
+            let bytes = ctx.binaries.get(idx)?.to_shared_bytes();
+            Some((Value::Bytes(bytes), 1))
         }
         ValueShape::Text | ValueShape::HeapText => {
             let s = text::resolve_str(ctx, *slots.first()?)?.to_owned();
