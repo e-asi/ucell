@@ -169,6 +169,35 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
 /// Proves `Add`, `Subtract`, `Multiply` cannot overflow/underflow,
 /// `ShiftLeft`/`ShiftRight` shift amount is `< 64`, and non-constant
 /// `Divide`/`Remainder` cannot divide by zero.
+pub(super) struct U64RangeInfo {
+    pub regs: Vec<Option<(u64, u64)>>,
+    pub record_fields: std::collections::HashMap<(Reg, usize), (u64, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SumPayloadRange {
+    Unset,
+    Empty,
+    Range(u64, u64),
+    Unknown,
+}
+
+impl SumPayloadRange {
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Unset, x) | (x, Self::Unset) => x,
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Range(a0, a1), Self::Range(b0, b1)) => Self::Range(a0.min(b0), a1.max(b1)),
+        }
+    }
+}
+
+fn is_u64_sum_shape(shape: &ValueShape) -> bool {
+    matches!(shape, ValueShape::Result(_, _) | ValueShape::Option(_))
+}
+
 fn scalar_leaf_return_range(f: &Function) -> Option<(u64, u64)> {
     let [blk] = f.blocks.as_slice() else { return None };
     let Some(Exit::Return(ret)) = blk.exit else { return None };
@@ -178,22 +207,181 @@ fn scalar_leaf_return_range(f: &Function) -> Option<(u64, u64)> {
     if blk.operations.iter().any(|op| matches!(op, Op::Call { .. } | Op::CallUnit { .. })) {
         return None;
     }
-    let (_, ranges) = checked_u64_range_ops_with_args(f, None, None);
-    ranges.get(ret.0).copied().flatten()
+    let (_, info) = checked_u64_range_ops_with_args(f, None, None, None);
+    info.regs.get(ret.0).copied().flatten()
+}
+
+fn sum_leaf_return_range(f: &Function) -> Option<(u64, u64)> {
+    if f.blocks.is_empty() || f.blocks.len() > 8 {
+        return None;
+    }
+    if !f.signature.result.as_ref().is_some_and(is_u64_sum_shape) {
+        return None;
+    }
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if blk.operations.iter().any(|op| matches!(op, Op::Call { .. } | Op::CallUnit { .. })) {
+            return None;
+        }
+        match blk.exit {
+            Some(Exit::Jump(t)) if t.0 > bi => {}
+            Some(Exit::Branch { yes, no, .. }) if yes.0 > bi && no.0 > bi => {}
+            Some(Exit::Return(_)) => {}
+            _ => return None,
+        }
+    }
+    let (_, _, sum_ranges) = checked_u64_range_ops_inner(f, None, None, None);
+    let mut joined = SumPayloadRange::Unset;
+    let mut saw_ret = false;
+    for blk in &f.blocks {
+        if let Some(Exit::Return(ret)) = blk.exit {
+            saw_ret = true;
+            let sr = sum_ranges.get(ret.0).copied().unwrap_or(SumPayloadRange::Unknown);
+            if sr == SumPayloadRange::Unset || sr == SumPayloadRange::Unknown {
+                return None;
+            }
+            joined = joined.join(sr);
+        }
+    }
+    if !saw_ret {
+        return None;
+    }
+    match joined {
+        SumPayloadRange::Range(lo, hi) => Some((lo, hi)),
+        _ => None,
+    }
 }
 
 pub(super) fn checked_u64_range_ops(
     f: &Function,
     functions: &std::collections::HashMap<&str, &Function>,
-) -> (HashSet<Reg>, Vec<Option<(u64, u64)>>) {
-    checked_u64_range_ops_with_args(f, None, Some(functions))
+) -> (HashSet<Reg>, U64RangeInfo) {
+    checked_u64_range_ops_with_args(f, None, None, Some(functions))
 }
 
 pub(super) fn checked_u64_range_ops_with_args(
     f: &Function,
     param_ranges: Option<&[Option<(u64, u64)>]>,
+    param_field_ranges: Option<&std::collections::HashMap<(usize, usize), (u64, u64)>>,
     functions: Option<&std::collections::HashMap<&str, &Function>>,
-) -> (HashSet<Reg>, Vec<Option<(u64, u64)>>) {
+) -> (HashSet<Reg>, U64RangeInfo) {
+    let (safe, info, _) = checked_u64_range_ops_inner(f, param_ranges, param_field_ranges, functions);
+    (safe, info)
+}
+
+fn find_pure_local_u64_vecs(f: &Function) -> Vec<Option<usize>> {
+    let n = f.kinds.len();
+    let mut alias_root: Vec<Option<usize>> = vec![None; n];
+    let mut roots: Vec<usize> = Vec::new();
+    for blk in &f.blocks {
+        for op in &blk.operations {
+            if let Op::VecNew { dest, .. } = op {
+                if matches!(&f.kinds[dest.0], ValueShape::Vector(elem) if **elem == ValueShape::U64) {
+                    alias_root[dest.0] = Some(dest.0);
+                    roots.push(dest.0);
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        return alias_root;
+    }
+    let mut invalid: HashSet<usize> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &f.blocks {
+            for op in &blk.operations {
+                match op {
+                    Op::VecPush { dest, source, .. } => {
+                        if let Some(r) = alias_root[source.0] {
+                            if alias_root[dest.0] != Some(r) {
+                                alias_root[dest.0] = Some(r);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Clone { dest, source } => {
+                        if let Some(r) = alias_root[source.0] {
+                            if alias_root[dest.0] != Some(r) {
+                                alias_root[dest.0] = Some(r);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Phi { dest, sources } => {
+                        let mut found: Option<usize> = None;
+                        let mut all_same = !sources.is_empty();
+                        for &(_, s) in sources {
+                            match (found, alias_root[s.0]) {
+                                (None, Some(r)) => found = Some(r),
+                                (Some(r0), Some(r1)) if r0 == r1 => {}
+                                _ => { all_same = false; }
+                            }
+                        }
+                        if let Some(r) = found {
+                            if all_same {
+                                if alias_root[dest.0] != Some(r) {
+                                    alias_root[dest.0] = Some(r);
+                                    changed = true;
+                                }
+                            } else {
+                                invalid.insert(r);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for blk in &f.blocks {
+        for op in &blk.operations {
+            match op {
+                Op::VecNew { .. }
+                | Op::VecPush { .. }
+                | Op::Clone { .. }
+                | Op::Phi { .. }
+                | Op::Len { .. }
+                | Op::Index { .. } => {}
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        if let Some(root) = alias_root[r.0] {
+                            invalid.insert(root);
+                        }
+                    }
+                }
+            }
+        }
+        match &blk.exit {
+            Some(Exit::Return(r)) => {
+                if let Some(root) = alias_root[r.0] { invalid.insert(root); }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values.iter()) {
+                    if let Some(root) = alias_root[r.0] { invalid.insert(root); }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !invalid.is_empty() {
+        for slot in &mut alias_root {
+            if let Some(r) = *slot {
+                if invalid.contains(&r) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    alias_root
+}
+
+fn checked_u64_range_ops_inner(
+    f: &Function,
+    param_ranges: Option<&[Option<(u64, u64)>]>,
+    param_field_ranges: Option<&std::collections::HashMap<(usize, usize), (u64, u64)>>,
+    functions: Option<&std::collections::HashMap<&str, &Function>>,
+) -> (HashSet<Reg>, U64RangeInfo, Vec<SumPayloadRange>) {
     use celc_parser::bitwise::Bitwise;
 
     let mut safe = HashSet::new();
@@ -211,10 +399,14 @@ pub(super) fn checked_u64_range_ops_with_args(
                     | Binary::Bits(Bitwise::Left | Bitwise::Right),
                 ..
             } if f.kinds[dest.0] == ValueShape::U64
-        ) || matches!(op, Op::Call { .. })
+        ) || matches!(op, Op::Call { .. } | Op::Make { .. })
     });
     if !has_interest {
-        return (safe, vec![None; n]);
+        return (
+            safe,
+            U64RangeInfo { regs: vec![None; n], record_fields: std::collections::HashMap::new() },
+            vec![SumPayloadRange::Unknown; n],
+        );
     }
 
     #[inline]
@@ -227,8 +419,45 @@ pub(super) fn checked_u64_range_ops_with_args(
         }
     }
 
+    let vec_alias_root = find_pure_local_u64_vecs(f);
+    let mut vec_elem_ranges: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    let mut record_fields: std::collections::HashMap<(Reg, usize), (u64, u64)> = std::collections::HashMap::new();
+    let mut sum_ranges: Vec<SumPayloadRange> = vec![SumPayloadRange::Unknown; n];
+
     let mut ranges: Vec<Option<(u64, u64)>> = vec![None; n];
     let mut phi_updates: Vec<u8> = vec![0; n];
+
+    if let Some(pfr) = param_field_ranges {
+        for (&(param_idx, field_idx), &rng) in pfr {
+            if let Some(&param_reg) = f.parameters.get(param_idx) {
+                record_fields.insert((param_reg, field_idx), rng);
+            }
+        }
+    }
+
+    let mut handled_sum = vec![false; n];
+    for blk in &f.blocks {
+        for op in &blk.operations {
+            match op {
+                Op::Make { dest, .. } | Op::Clone { dest, .. } | Op::Phi { dest, .. }
+                    if is_u64_sum_shape(&f.kinds[dest.0]) =>
+                {
+                    handled_sum[dest.0] = true;
+                    sum_ranges[dest.0] = SumPayloadRange::Unset;
+                }
+                Op::Call { dest, name, .. } if is_u64_sum_shape(&f.kinds[dest.0]) => {
+                    if let Some((lo, hi)) = functions
+                        .and_then(|fns| fns.get(name.as_str()).copied())
+                        .and_then(sum_leaf_return_range)
+                    {
+                        handled_sum[dest.0] = true;
+                        sum_ranges[dest.0] = SumPayloadRange::Range(lo, hi);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     // Parameters and any non-handled defining ops start at full u64 range
     // (or caller-provided bounds when analyzing an inlined leaf).
@@ -245,9 +474,17 @@ pub(super) fn checked_u64_range_ops_with_args(
                 {
                     handled_def[dest.0] = true;
                 }
+                Op::Field { dest, .. } if f.kinds[dest.0] == ValueShape::U64 => {
+                    handled_def[dest.0] = true;
+                }
+                Op::Extract { dest, source, .. }
+                    if f.kinds[dest.0] == ValueShape::U64 && handled_sum[source.0] =>
+                {
+                    handled_def[dest.0] = true;
+                }
                 Op::Index { dest, source, .. }
                     if f.kinds[dest.0] == ValueShape::U64
-                        && f.kinds[source.0] == ValueShape::Binary =>
+                        && (f.kinds[source.0] == ValueShape::Binary || vec_alias_root[source.0].is_some()) =>
                 {
                     handled_def[dest.0] = true;
                 }
@@ -302,11 +539,80 @@ pub(super) fn checked_u64_range_ops_with_args(
                             changed = true;
                         }
                     }
+                    Op::VecPush { source, value, .. } => {
+                        if let (Some(root), Some((v_lo, v_hi))) = (vec_alias_root[source.0], ranges[value.0]) {
+                            let next = match vec_elem_ranges.get(&root).copied() {
+                                None => (v_lo, v_hi),
+                                Some((o_lo, o_hi)) => (o_lo.min(v_lo), o_hi.max(v_hi)),
+                            };
+                            if vec_elem_ranges.get(&root).copied() != Some(next) {
+                                vec_elem_ranges.insert(root, next);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Record { dest, fields } => {
+                        for (fi, &f_reg) in fields.iter().enumerate() {
+                            if f.kinds[f_reg.0] == ValueShape::U64 {
+                                if let Some(r) = ranges[f_reg.0] {
+                                    if record_fields.get(&(*dest, fi)).copied() != Some(r) {
+                                        record_fields.insert((*dest, fi), r);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Field { dest, source, index } if f.kinds[dest.0] == ValueShape::U64 => {
+                        let next = record_fields.get(&(*source, *index)).copied().or(Some((0, u64::MAX)));
+                        if ranges[dest.0] != next {
+                            ranges[dest.0] = next;
+                            changed = true;
+                        }
+                    }
+                    Op::Make { dest, payload, .. } if handled_sum[dest.0] => {
+                        let next = match payload {
+                            None => SumPayloadRange::Empty,
+                            Some(p) if f.kinds[p.0] == ValueShape::U64 => match ranges[p.0] {
+                                Some((lo, hi)) => SumPayloadRange::Range(lo, hi),
+                                None => SumPayloadRange::Unset,
+                            },
+                            Some(_) => SumPayloadRange::Unknown,
+                        };
+                        if sum_ranges[dest.0] != next {
+                            sum_ranges[dest.0] = next;
+                            changed = true;
+                        }
+                    }
+                    Op::Extract { dest, source, .. }
+                        if f.kinds[dest.0] == ValueShape::U64 && handled_sum[source.0] =>
+                    {
+                        let next = match sum_ranges[source.0] {
+                            SumPayloadRange::Range(lo, hi) => Some((lo, hi)),
+                            SumPayloadRange::Unknown => Some((0, u64::MAX)),
+                            SumPayloadRange::Unset | SumPayloadRange::Empty => None,
+                        };
+                        if ranges[dest.0] != next {
+                            ranges[dest.0] = next;
+                            changed = true;
+                        }
+                    }
                     Op::Index { dest, source, .. }
                         if f.kinds[dest.0] == ValueShape::U64
                             && f.kinds[source.0] == ValueShape::Binary =>
                     {
                         let next = Some((0, 255));
+                        if ranges[dest.0] != next {
+                            ranges[dest.0] = next;
+                            changed = true;
+                        }
+                    }
+                    Op::Index { dest, source, .. }
+                        if f.kinds[dest.0] == ValueShape::U64
+                            && vec_alias_root[source.0].is_some() =>
+                    {
+                        let root = vec_alias_root[source.0].unwrap();
+                        let next = vec_elem_ranges.get(&root).copied();
                         if ranges[dest.0] != next {
                             ranges[dest.0] = next;
                             changed = true;
@@ -319,13 +625,37 @@ pub(super) fn checked_u64_range_ops_with_args(
                             changed = true;
                         }
                     }
-                    Op::Clone { dest, source }
-                        if f.kinds[dest.0] == ValueShape::U64
-                            && f.kinds[source.0] == ValueShape::U64 =>
-                    {
-                        let next = ranges[source.0];
-                        if ranges[dest.0] != next {
-                            ranges[dest.0] = next;
+                    Op::Clone { dest, source } => {
+                        if f.kinds[dest.0] == ValueShape::U64 && f.kinds[source.0] == ValueShape::U64 {
+                            let next = ranges[source.0];
+                            if ranges[dest.0] != next {
+                                ranges[dest.0] = next;
+                                changed = true;
+                            }
+                        } else if handled_sum[dest.0] {
+                            let next = sum_ranges[source.0];
+                            if sum_ranges[dest.0] != next {
+                                sum_ranges[dest.0] = next;
+                                changed = true;
+                            }
+                        } else if let ValueShape::Struct { fields, .. } = &f.kinds[dest.0] {
+                            for fi in 0..fields.len() {
+                                if let Some(&r) = record_fields.get(&(*source, fi)) {
+                                    if record_fields.get(&(*dest, fi)).copied() != Some(r) {
+                                        record_fields.insert((*dest, fi), r);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Phi { dest, sources } if handled_sum[dest.0] => {
+                        let mut joined = SumPayloadRange::Unset;
+                        for &(_, src) in sources {
+                            joined = joined.join(sum_ranges[src.0]);
+                        }
+                        if sum_ranges[dest.0] != joined {
+                            sum_ranges[dest.0] = joined;
                             changed = true;
                         }
                     }
@@ -436,7 +766,11 @@ pub(super) fn checked_u64_range_ops_with_args(
         }
     }
     if !converged {
-        return (safe, vec![None; n]);
+        return (
+            safe,
+            U64RangeInfo { regs: vec![None; n], record_fields: std::collections::HashMap::new() },
+            vec![SumPayloadRange::Unknown; n],
+        );
     }
 
     for blk in &f.blocks {
@@ -464,7 +798,7 @@ pub(super) fn checked_u64_range_ops_with_args(
             }
         }
     }
-    (safe, ranges)
+    (safe, U64RangeInfo { regs: ranges, record_fields }, sum_ranges)
 }
 
 // If-convert a pair of scalar Phi updates where just one arm increments

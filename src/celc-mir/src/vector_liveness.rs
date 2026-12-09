@@ -88,16 +88,82 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
             }
         }
     }
+    let mut const_u64: Vec<Option<u64>> = vec![None; f.kinds.len()];
+    for (r, def) in definitions.iter().enumerate() {
+        if let Some(Op::Const { value: crate::sum_layout::Value::U64(v), .. }) = def {
+            const_u64[r] = Some(*v);
+        }
+    }
     type Fact=((Reg,Reg),Reg);
     let mut facts:Vec<Option<Fact>>=vec![None;f.blocks.len()];
+    // Minimum proven sequence length on a single-predecessor branch edge: (vroot, min_len, len_reg)
+    let mut min_len_facts: Vec<Option<(Reg, u64, Reg)>> = vec![None; f.blocks.len()];
+    // Proven register equality to a constant u64 on a single-predecessor branch edge: (reg, k)
+    let mut eq_const_facts: Vec<Option<(Reg, u64)>> = vec![None; f.blocks.len()];
     let mut children=vec![Vec::new();f.blocks.len()];
     let mut roots=Vec::new();
+    let len_source = |r: Reg| -> Option<(Reg, Reg)> {
+        if let Some(Op::Len { dest, source }) = definitions[r.0] {
+            if matches!(f.kinds[source.0], ValueShape::Vector(_) | ValueShape::Binary) {
+                return Some((resolve_root(&alias, *source), *dest));
+            }
+        }
+        None
+    };
     for block in 0..f.blocks.len(){
         if block==0||predecessors[block]!=1{roots.push(block);continue;}
         let from=parent[block];
         children[from].push(block);
-        let Some(Exit::Branch{condition,yes,..})=f.blocks[from].exit else{continue;};
-        if yes.0!=block{continue;}
+        let Some(Exit::Branch{condition,yes,no})=f.blocks[from].exit else{continue;};
+        let is_yes = yes.0 == block;
+        let is_no = no.0 == block;
+        if !is_yes && !is_no { continue; }
+        // Record constant-length bounds and constant-register equalities on both yes and no edges.
+        match definitions[condition.0] {
+            Some(Op::Equal { left, right, .. }) if is_yes => {
+                if let (Some((vr, lr)), Some(k)) = (len_source(*left), const_u64[right.0]) {
+                    min_len_facts[block] = Some((vr, k, lr));
+                } else if let (Some(k), Some((vr, lr))) = (const_u64[left.0], len_source(*right)) {
+                    min_len_facts[block] = Some((vr, k, lr));
+                } else if let Some(k) = const_u64[right.0] {
+                    eq_const_facts[block] = Some((*left, k));
+                } else if let Some(k) = const_u64[left.0] {
+                    eq_const_facts[block] = Some((*right, k));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::GreaterEqual, left, right, .. }) if is_yes => {
+                if let (Some((vr, lr)), Some(k)) = (len_source(*left), const_u64[right.0]) {
+                    min_len_facts[block] = Some((vr, k, lr));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::Greater, left, right, .. }) if is_yes => {
+                if let (Some((vr, lr)), Some(k)) = (len_source(*left), const_u64[right.0]) {
+                    min_len_facts[block] = Some((vr, k.saturating_add(1), lr));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::LessEqual, left, right, .. }) if is_yes => {
+                if let (Some(k), Some((vr, lr))) = (const_u64[left.0], len_source(*right)) {
+                    min_len_facts[block] = Some((vr, k, lr));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::Less, left, right, .. }) if is_yes => {
+                if let (Some(k), Some((vr, lr))) = (const_u64[left.0], len_source(*right)) {
+                    min_len_facts[block] = Some((vr, k.saturating_add(1), lr));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::Less, left, right, .. }) if is_no => {
+                if let (Some((vr, lr)), Some(k)) = (len_source(*left), const_u64[right.0]) {
+                    min_len_facts[block] = Some((vr, k, lr));
+                }
+            }
+            Some(Op::Binary { op: nested::Binary::LessEqual, left, right, .. }) if is_no => {
+                if let (Some((vr, lr)), Some(k)) = (len_source(*left), const_u64[right.0]) {
+                    min_len_facts[block] = Some((vr, k.saturating_add(1), lr));
+                }
+            }
+            _ => {}
+        }
+        if !is_yes { continue; }
         match definitions[condition.0] {
             Some(Op::Binary{op:nested::Binary::Less,left,right,..}) => {
                 if let Some(Op::Len{source:vector,..}) = definitions[right.0] {
@@ -173,19 +239,59 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
             if matches!(definitions[right.0], Some(Op::Len { .. })))
     });
     // Avoid a second graph walk for the common case with no eligible guards.
-    if !has_rem_len && facts.iter().all(Option::is_none){return HashMap::new();}
-    enum Visit{Enter(usize),Leave(Vec<((Reg,Reg),Option<Reg>)>)}
-    let mut work:Vec<_>=roots.into_iter().rev().map(Visit::Enter).collect();
-    let mut active=HashMap::new();
-    let mut guards=HashMap::new();
-    while let Some(visit)=work.pop(){
-        match visit{
-            Visit::Enter(block)=>{
+    if !has_rem_len
+        && facts.iter().all(Option::is_none)
+        && min_len_facts.iter().all(Option::is_none)
+        && eq_const_facts.iter().all(Option::is_none)
+    {
+        return HashMap::new();
+    }
+    enum Visit {
+        Enter(usize),
+        Leave(
+            Vec<((Reg, Reg), Option<Reg>)>,
+            Vec<(Reg, Option<(u64, Reg)>)>,
+            Vec<(Reg, Option<u64>)>,
+        ),
+    }
+    let mut work: Vec<_> = roots.into_iter().rev().map(Visit::Enter).collect();
+    let mut active = HashMap::new();
+    let mut active_min_len: HashMap<Reg, (u64, Reg)> = HashMap::new();
+    let mut active_eq_const: HashMap<Reg, u64> = HashMap::new();
+    let mut slice_len_reg: HashMap<Reg, Reg> = HashMap::new();
+    for block in &f.blocks {
+        for op in &block.operations {
+            if let Op::Slice { dest, start, end, .. } = op {
+                if let Some(Op::Binary { op: nested::Binary::Add, left, right, .. }) = definitions[end.0] {
+                    if left == start {
+                        slice_len_reg.insert(*dest, *right);
+                    } else if right == start {
+                        slice_len_reg.insert(*dest, *left);
+                    }
+                }
+            }
+        }
+    }
+    let mut guards = HashMap::new();
+    while let Some(visit) = work.pop() {
+        match visit {
+            Visit::Enter(block) => {
                 let mut undos = Vec::new();
+                let mut min_undos = Vec::new();
+                let mut eq_undos = Vec::new();
                 if let Some((key, length)) = facts[block] {
                     undos.push((key, active.insert(key, length)));
                 }
-                for op in &f.blocks[block].operations{
+                if let Some((vr, k, lr)) = min_len_facts[block] {
+                    let prev = active_min_len.get(&vr).copied();
+                    if prev.map_or(true, |(pk, _)| k > pk) {
+                        min_undos.push((vr, active_min_len.insert(vr, (k, lr))));
+                    }
+                }
+                if let Some((r, k)) = eq_const_facts[block] {
+                    eq_undos.push((r, active_eq_const.insert(r, k)));
+                }
+                for op in &f.blocks[block].operations {
                     if let Op::Binary { dest, op: nested::Binary::Remainder, right, .. } = op {
                         if f.kinds[dest.0] == ValueShape::U64 {
                             if let Some(Op::Len { source: vector, .. }) = definitions[right.0] {
@@ -203,17 +309,44 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                     };
                     if let Some((dest, source, index)) = idx_access {
                         let root = resolve_root(&alias, source);
-                        if let Some(length)=active.get(&(source,index)).or_else(|| active.get(&(root,index))){
-                            guards.insert(dest,*length);
+                        if let Some(length) = active.get(&(source, index)).or_else(|| active.get(&(root, index))) {
+                            guards.insert(dest, *length);
+                        } else if let Some(k) = const_u64[index.0] {
+                            if let Some(&(min_k, len_reg)) = active_min_len.get(&source).or_else(|| active_min_len.get(&root)) {
+                                if k < min_k {
+                                    guards.insert(dest, len_reg);
+                                }
+                            } else if let Some(&len_var) = slice_len_reg.get(&source) {
+                                if let Some(&eq_k) = active_eq_const.get(&len_var) {
+                                    if k < eq_k {
+                                        guards.insert(dest, len_var);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Invalidate min_len if a shrinking mutation happens on a vector.
+                    if !matches!(op, Op::VecPush { .. } | Op::WithIndex { .. }) {
+                        if let Some(mutated) = updated_source(op) {
+                            let mroot = resolve_root(&alias, mutated);
+                            if let Some(prev) = active_min_len.remove(&mroot) {
+                                min_undos.push((mroot, Some(prev)));
+                            }
                         }
                     }
                 }
-                work.push(Visit::Leave(undos));
+                work.push(Visit::Leave(undos, min_undos, eq_undos));
                 work.extend(children[block].iter().rev().copied().map(Visit::Enter));
             }
-            Visit::Leave(undos)=>{
+            Visit::Leave(undos, min_undos, eq_undos) => {
                 for (key, previous) in undos.into_iter().rev() {
-                    if let Some(length)=previous{active.insert(key,length);}else{active.remove(&key);}
+                    if let Some(length) = previous { active.insert(key, length); } else { active.remove(&key); }
+                }
+                for (key, previous) in min_undos.into_iter().rev() {
+                    if let Some(prev) = previous { active_min_len.insert(key, prev); } else { active_min_len.remove(&key); }
+                }
+                for (key, previous) in eq_undos.into_iter().rev() {
+                    if let Some(prev) = previous { active_eq_const.insert(key, prev); } else { active_eq_const.remove(&key); }
                 }
             }
         }

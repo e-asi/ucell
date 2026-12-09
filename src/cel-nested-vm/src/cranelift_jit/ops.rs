@@ -1677,6 +1677,43 @@ fn unsigned_div_magic(d: u64) -> UnsignedDivMagic {
     }
 }
 
+pub(super) fn lower_unchecked_u64_div_rem(
+    builder: &mut FunctionBuilder,
+    op: Binary,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    rhs_const: Option<u64>,
+) -> ClifVal {
+    if let Some(d) = rhs_const.filter(|&d| d > 0) {
+        if d == 1 {
+            return if op == Binary::Divide {
+                lhs
+            } else {
+                builder.ins().iconst(types::I64, 0)
+            };
+        }
+        if d.is_power_of_two() {
+            return if op == Binary::Divide {
+                builder.ins().ushr_imm(lhs, i64::from(d.trailing_zeros()))
+            } else {
+                builder.ins().band_imm(lhs, (d - 1) as i64)
+            };
+        }
+        let q = lower_const_udiv(builder, lhs, d);
+        return if op == Binary::Divide {
+            q
+        } else {
+            let prod = builder.ins().imul_imm(q, d as i64);
+            builder.ins().isub(lhs, prod)
+        };
+    }
+    if op == Binary::Divide {
+        builder.ins().udiv(lhs, rhs)
+    } else {
+        builder.ins().urem(lhs, rhs)
+    }
+}
+
 fn lower_const_udiv(builder: &mut FunctionBuilder, lhs: ClifVal, d: u64) -> ClifVal {
     match unsigned_div_magic(d) {
         UnsignedDivMagic::Simple { multiplier, shift } => {
