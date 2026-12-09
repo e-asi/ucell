@@ -909,14 +909,85 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
     })
     .clone()
 }
+fn has_cfg_cycle(function: &Function) -> bool {
+    let n = function.blocks.len();
+    // 0 = unvisited, 1 = on current DFS stack, 2 = done
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n);
+    for start in 0..n {
+        if state[start] != 0 { continue; }
+        stack.push((start, false));
+        while let Some((b, leaving)) = stack.pop() {
+            if leaving {
+                state[b] = 2;
+                continue;
+            }
+            if state[b] == 2 { continue; }
+            if state[b] == 1 { return true; }
+            state[b] = 1;
+            stack.push((b, true));
+            match function.blocks[b].exit {
+                Some(Exit::Jump(t)) => {
+                    if state[t.0] == 1 { return true; }
+                    if state[t.0] == 0 { stack.push((t.0, false)); }
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    for t in [yes.0, no.0] {
+                        if state[t] == 1 { return true; }
+                        if state[t] == 0 { stack.push((t, false)); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn run_interpreted(sites: &[Site], flows: &[Flow], exec: &mut Execution<'_>, mut index: usize) -> u32 {
+    loop {
+        let Some(site) = sites.get(index) else {
+            return u32::MAX;
+        };
+        if site.direct() || site.reduction.is_none_or(crate::jit_fuel::Reduction::needs_budget) {
+            if exec.budget == 0 {
+                return YIELDED;
+            }
+        } else if exec.step_mode != 0 && exec.budget == 0 {
+            return YIELDED;
+        }
+        let result = match &site.action {
+            SiteAction::General(_) => invoke(exec, site),
+            SiteAction::Direct(call) => (call.entry)(exec, call.as_ref()),
+        };
+        match flows[index] {
+            Flow::Next(next) => {
+                if result != 0 {
+                    return result;
+                }
+                index = next;
+            }
+            Flow::Branch(yes, no) => {
+                if result == u32::MAX {
+                    return result;
+                }
+                index = if result != 0 { yes } else { no };
+            }
+            Flow::Stop => return result,
+            Flow::Int(_) => unreachable!("acyclic interpreted body skips Flow::Int"),
+        }
+    }
+}
+
 pub(crate) struct Body {
     pub(crate) ordinary: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
+    flows: Box<[Flow]>,
     /// Entry label and number of simultaneous Phi assignments in each block.
     starts: Vec<(usize, usize)>,
-    entry: Entry,
+    entry: Option<Entry>,
 }
 // All machine code and site data are immutable after publication. Execution
 // contexts belong to individual invocations; a borrow pins their code pages.
@@ -934,6 +1005,15 @@ impl Body {
         plan: Option<&VectorPlan>,
         actor: bool,
         helpers: Option<&HashMap<String, Arc<Function>>>,
+    ) -> Result<Self, String> {
+        Self::compile_with_mode(function, plan, actor, helpers, false)
+    }
+    fn compile_with_mode(
+        function: &Function,
+        plan: Option<&VectorPlan>,
+        actor: bool,
+        helpers: Option<&HashMap<String, Arc<Function>>>,
+        one_shot: bool,
     ) -> Result<Self, String> {
         let mut count = 0usize;
         let starts: Vec<_> = function
@@ -955,16 +1035,27 @@ impl Body {
         }
         let reductions = crate::jit_fuel::ordinary(function)
             .then(|| crate::jit_fuel::Schedule::new(function, true).costs);
+        let has_cycle = has_cfg_cycle(function);
+        let scalar_plan = if one_shot && !has_cycle {
+            None
+        } else {
+            reductions
+                .as_deref()
+                .and_then(|costs| scalar::Plan::prepare(function, costs, helpers, plan))
+        };
+        let use_jit = scalar_plan.is_some() || has_cycle;
         let mut sites = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
         for (block_id, block) in function.blocks.iter().enumerate() {
             flows.push(Flow::Next(sites.len() + 1));
             sites.push(entry_site(block_id, block, plan)?);
             for (index, op) in block.operations.iter().enumerate().skip(starts[block_id].1) {
-                if let Some((site, flow)) = scalar_site(op, function) {
-                    sites.push(site);
-                    flows.push(flow);
-                    continue;
+                if use_jit {
+                    if let Some((site, flow)) = scalar_site(op, function) {
+                        sites.push(site);
+                        flows.push(flow);
+                        continue;
+                    }
                 }
                 if let Some(site) = binary_word_site(op)
                     .or_else(|| heap_codec_site(op, function, plan, block_id, index))
@@ -1050,9 +1141,17 @@ impl Body {
             }
         }
         let sites = sites.into_boxed_slice();
-        let scalar_plan = reductions
-            .as_deref()
-            .and_then(|costs| scalar::Plan::prepare(function, costs, helpers, plan));
+        if !use_jit {
+            return Ok(Self {
+                ordinary: reductions.is_some(),
+                scalar: None,
+                _code: CodeMemory(None),
+                _sites: sites,
+                flows: flows.into_boxed_slice(),
+                starts,
+                entry: None,
+            });
+        }
         // Share one JITModule (and one executable page finalization) between the
         // generic resumable body and the optimized scalar loop kernel.
         let builder = JITBuilder::with_isa(
@@ -1256,8 +1355,9 @@ impl Body {
             scalar,
             _code: code,
             _sites: sites,
+            flows: Box::new([]),
             starts,
-            entry,
+            entry: Some(entry),
         })
     }
     #[cfg(test)]
@@ -1321,7 +1421,10 @@ impl Body {
             error: None,
             complete: None,
         };
-        let code = unsafe { (self.entry)(&mut exec, index as u32) };
+        let code = match self.entry {
+            Some(entry) => unsafe { entry(&mut exec, index as u32) },
+            None => run_interpreted(&self._sites, &self.flows, &mut exec, index),
+        };
         *budget = exec.budget;
         match code {
             YIELDED => Ok(Stop::Yielded),
@@ -1346,10 +1449,14 @@ type BodySlot = Arc<OnceLock<Result<Arc<Body>, String>>>;
 #[derive(Default)]
 pub(crate) struct Cache {
     bodies: std::sync::Mutex<HashMap<String, BodySlot>>,
+    one_shot: bool,
 }
 impl Cache {
     pub(crate) fn with_segments(_names: impl IntoIterator<Item=String>) -> Self {
         Self::default()
+    }
+    pub(crate) fn with_segments_one_shot(_names: impl IntoIterator<Item=String>, one_shot: bool) -> Self {
+        Self { bodies: std::sync::Mutex::new(HashMap::new()), one_shot }
     }
     pub(crate) fn get(&self, function: &Function, plan: Option<&VectorPlan>) -> Result<Arc<Body>, Fault> {
         self.get_with_helpers(function, plan, None)
@@ -1364,7 +1471,7 @@ impl Cache {
             .entry(function.name.clone())
             .or_default()
             .clone();
-        slot.get_or_init(|| Body::compile(function, plan, true, helpers).map(Arc::new))
+        slot.get_or_init(|| Body::compile_with_mode(function, plan, true, helpers, self.one_shot).map(Arc::new))
             .clone()
             .map_err(Fault::InvalidPlan)
     }

@@ -72,7 +72,11 @@ impl Plan{
    return Err(Fault::InvalidPlan(celc_async_mir::shared::DISABLED_MESSAGE.into()));
   }
   let initial_state=Arc::new(contract.validate_state(&contract.state_initial).map_err(|error|invalid(error.0))?);
-  let handlers:BTreeMap<u32,Arc<owned_async::Executable>>=handlers.into_iter().map(|(id,plan)|owned_async::Executable::prepare(Arc::new(plan)).map(|executable|(id,executable)).map_err(|error|fault(&error))).collect::<Result<_,_>>()?;
+  let one_shot=name=="__cel_dynamic_entry"||name==crate::scheduled_actor::SHELL_ENTRY_ACTOR;
+  let handlers:BTreeMap<u32,Arc<owned_async::Executable>>=handlers.into_iter().map(|(id,plan)|{
+   let prep=if one_shot{owned_async::Executable::prepare_one_shot(Arc::new(plan))}else{owned_async::Executable::prepare(Arc::new(plan))};
+   prep.map(|executable|(id,executable)).map_err(|error|fault(&error))
+  }).collect::<Result<_,_>>()?;
   let uses_wait_any=handlers.values().any(|exe|{
    exe.program().functions().values().any(|f|{
     f.segments().iter().any(|seg|matches!(&seg.exit,celc_async_mir::owned::SegmentExit::Await{callee,..} if callee.contains("wait_any")))

@@ -412,9 +412,10 @@ struct HelperJit{
  helper_meta:Vec<EntryMeta>,
  seg_meta:Vec<EntryMeta>,
  cache:crate::cranelift_jit::EntryCache,
+ one_shot:bool,
 }
 impl HelperJit{
- fn new(plan:Arc<OwnedPlan>)->Self{
+ fn new(plan:Arc<OwnedPlan>,one_shot:bool)->Self{
   let segments=plan.segments();
   let helpers=plan.helpers();
   let mut index=HashMap::with_capacity(helpers.len());
@@ -556,7 +557,7 @@ impl HelperJit{
   }
   let seg_count=segments.len();
   let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
-  Self{plan,seg_count,index,helper_meta,seg_meta,cache}
+  Self{plan,seg_count,index,helper_meta,seg_meta,cache,one_shot}
  }
  fn lookup(&self,callee:&str)->Option<(usize,&nested::Function)>{
   if let Some(&hi)=self.index.get(callee){
@@ -574,7 +575,7 @@ impl HelperJit{
  }
  fn compiled_segment_arc(&self,segment:usize)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
   let meta=*self.seg_meta.get(segment)?;
-  if meta.kind==HelperKind::Ineligible{return None;}
+  if meta.kind==HelperKind::Ineligible||(self.one_shot&&meta.acyclic){return None;}
   let seg_name=self.plan.segments()[segment].function.name.as_str();
   self.cache.require_arc(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
@@ -647,18 +648,24 @@ impl Frame{
 }
 impl Executable{
  pub fn prepare(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
-  // Whole native segments and ordinary native helpers do not yet share the
-  // resumable frame's accounting and yield contract. Keep them opt-in.
   let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()!=Ok("0");
-  Self::prepare_with_actor_native_jit(program,native_jit)
+  Self::prepare_inner(program,native_jit,false)
  }
+ pub(crate) fn prepare_one_shot(program:Arc<OwnedProgram>)->Result<Arc<Self>,Error>{
+  let native_jit=std::env::var("CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT").as_deref()!=Ok("0");
+  Self::prepare_inner(program,native_jit,true)
+ }
+ #[cfg(test)]
  fn prepare_with_actor_native_jit(program:Arc<OwnedProgram>,native_jit:bool)->Result<Arc<Self>,Error>{
+  Self::prepare_inner(program,native_jit,false)
+ }
+ fn prepare_inner(program:Arc<OwnedProgram>,native_jit:bool,one_shot:bool)->Result<Arc<Self>,Error>{
   program.verify().map_err(|error|Error::Plan(error.0))?;
   let mut machines=HashMap::new();
   let mut helper_jits=HashMap::new();
   for (name,plan) in program.functions(){
-   let cache=Arc::new(crate::resumable_jit::Cache::with_segments(
-    plan.segments().iter().map(|s|s.function.name.clone())));
+   let cache=Arc::new(crate::resumable_jit::Cache::with_segments_one_shot(
+    plan.segments().iter().map(|s|s.function.name.clone()),one_shot));
    let helpers=plan.helpers().iter().map(|f|(f.name.clone(),Arc::new(f.clone()))).collect::<HashMap<_,_>>();
    let mut segments=Vec::with_capacity(plan.segments().len());
    for segment in plan.segments(){
@@ -668,7 +675,7 @@ impl Executable{
     prepared.compile_into(Arc::clone(&cache))?;segments.push(prepared);
    }
    machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
-   if native_jit{helper_jits.insert(name.clone(),Arc::new(HelperJit::new(Arc::clone(plan))));}
+   if native_jit{helper_jits.insert(name.clone(),Arc::new(HelperJit::new(Arc::clone(plan),one_shot)));}
   }
   let mut e=Arc::new(Self{program,machines,helper_jits,native:None,local_loop:None});
   let fused=local_send::Plan::prepare(&e);
