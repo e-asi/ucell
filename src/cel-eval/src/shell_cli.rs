@@ -484,7 +484,7 @@ fn write_prompt(output: &mut impl Write, sequence: u64, name: Option<&str>, cont
 pub(super) fn run(parsed: Arguments) -> i32 {
     let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
         request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
-        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()) };
+        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()), schedulers: parsed.runtime.schedulers };
     let mut session = match Session::new(config) { Ok(session) => session, Err(errors) => return render(Err(errors), parsed.json) };
     let node_config = parsed.runtime.node;
     let node_name = node_config.as_ref().map(|config| config.name.as_str());

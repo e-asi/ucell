@@ -85,10 +85,10 @@ pub(super) fn check_ctx_fault(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, f
 }
 
 fn lower_map_key(builder: &mut FunctionBuilder, shape: &ValueShape, key: ClifVal, insert: bool,
-    ctx: ClifVal, fault_block: Block, helpers: &RuntimeHelperRefs) -> ClifVal {
+    ctx: ClifVal, fault_block: Block, helpers: &mut RuntimeHelperRefs<'_>) -> ClifVal {
     if *shape == ValueShape::HeapText {
         let create = builder.ins().iconst(types::I8, i64::from(insert));
-        let call = builder.ins().call(helpers.map_string_key, &[ctx, key, create]);
+        let call = helpers.call_map_string_key(builder, &[ctx, key, create]);
         let handle = builder.inst_results(call)[0];
         check_ctx_fault(builder, ctx, fault_block);
         handle
@@ -157,7 +157,7 @@ fn lower_deep_clone(
     src_vals: &[ClifVal],
     ctx_ptr: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     clone_shapes: &mut Vec<ValueShape>,
 ) -> Result<Vec<ClifVal>, String> {
     let layout = ShapeLayout::of(shape).ok_or("unsupported deep clone shape")?;
@@ -173,7 +173,7 @@ fn lower_deep_clone(
     store_slots(builder, ctx_ptr, OFF_VEC_TMP, src_vals, &layout.slots);
     let shape_id = intern_clone_shape(clone_shapes, shape);
     let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
-    builder.ins().call(helpers.deep_clone, &[ctx_ptr, sid]);
+    helpers.call_deep_clone(builder, &[ctx_ptr, sid]);
     check_ctx_fault(builder, ctx_ptr, fault_block);
     let mut out = Vec::with_capacity(layout.slots.len());
     for (i, &ty) in layout.slots.iter().enumerate() {
@@ -195,12 +195,12 @@ pub(super) fn lower_clone_value(
     src_vals: &[ClifVal],
     ctx_ptr: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     clone_shapes: &mut Vec<ValueShape>,
 ) -> Result<Vec<ClifVal>, String> {
     match shape {
         ValueShape::Binary => {
-            let call = builder.ins().call(helpers.binary_clone, &[ctx_ptr, src_vals[0]]);
+            let call = helpers.call_binary_clone(builder, &[ctx_ptr, src_vals[0]]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(vec![h])
@@ -208,7 +208,7 @@ pub(super) fn lower_clone_value(
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem)
             if !needs_deep_clone(elem) =>
         {
-            let call = builder.ins().call(helpers.vec_clone, &[ctx_ptr, src_vals[0]]);
+            let call = helpers.call_vec_clone(builder, &[ctx_ptr, src_vals[0]]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(vec![h])
@@ -218,7 +218,7 @@ pub(super) fn lower_clone_value(
                 .map_parts()
                 .is_ok_and(|(_, v)| !needs_deep_clone(v)) =>
         {
-            let call = builder.ins().call(helpers.map_clone, &[ctx_ptr, src_vals[0]]);
+            let call = helpers.call_map_clone(builder, &[ctx_ptr, src_vals[0]]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(vec![h])
@@ -256,7 +256,7 @@ pub(super) fn lower_op(
     const_ints: &[Option<u64>],
     ctx_ptr: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     moved: bool,
     const_texts: &mut Vec<String>,
     clone_shapes: &mut Vec<ValueShape>,
@@ -322,7 +322,7 @@ pub(super) fn lower_op(
                 return Ok(());
             }
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(helpers.vec_pop, &[ctx_ptr, regs[source.0][0], m_flag]);
+            let call = helpers.call_vec_pop(builder, &[ctx_ptr, regs[source.0][0], m_flag]);
             let new_h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             regs[updated.0] = vec![new_h];
@@ -346,8 +346,7 @@ pub(super) fn lower_op(
             let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
             let s_flag = builder.ins().iconst(types::I8, is_signed);
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.vec_remove,
+            let call = helpers.call_vec_remove(builder,
                 &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
             );
             let new_h = builder.inst_results(call)[0];
@@ -367,9 +366,7 @@ pub(super) fn lower_op(
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             if v_layout.slots.len() == 1 {
-                let call = builder
-                    .ins()
-                    .call(helpers.map_remove1, &[ctx_ptr, regs[source.0][0], pk, m_flag]);
+                let call = helpers.call_map_remove1(builder, &[ctx_ptr, regs[source.0][0], pk, m_flag]);
                 let new_h = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 regs[updated.0] = vec![new_h];
@@ -379,9 +376,7 @@ pub(super) fn lower_op(
                 regs[dest.0] = vec![tag, val];
             } else {
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
-                let call = builder
-                    .ins()
-                    .call(helpers.map_remove_tmp, &[ctx_ptr, regs[source.0][0], m_flag]);
+                let call = helpers.call_map_remove_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag]);
                 let new_h = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 regs[updated.0] = vec![new_h];
@@ -426,7 +421,7 @@ fn lower_single_op(
     const_ints: &[Option<u64>],
     ctx_ptr: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     moved: bool,
     const_texts: &mut Vec<String>,
     clone_shapes: &mut Vec<ValueShape>,
@@ -481,8 +476,7 @@ fn lower_single_op(
                 .ins()
                 .iconst(types::I8, i64::from(func.kinds[dest.0] == ValueShape::Text));
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.text_concat,
+            let call = helpers.call_text_concat(builder,
                 &[ctx_ptr, regs[left.0][0], regs[right.0][0], inline, m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -496,8 +490,7 @@ fn lower_single_op(
             let e_signed = builder
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[end.0], ValueShape::I64)));
-            let call = builder.ins().call(
-                helpers.text_splice,
+            let call = helpers.call_text_splice(builder,
                 &[
                     ctx_ptr,
                     regs[source.0][0],
@@ -516,8 +509,7 @@ fn lower_single_op(
             let s_flag = builder
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[length.0], ValueShape::I64)));
-            let call = builder.ins().call(
-                helpers.text_truncate,
+            let call = helpers.call_text_truncate(builder,
                 &[ctx_ptr, regs[source.0][0], regs[length.0][0], s_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -532,8 +524,7 @@ fn lower_single_op(
                 TextQuery::Find => 3,
             };
             let qv = builder.ins().iconst(types::I8, qcode);
-            let call = builder.ins().call(
-                helpers.text_query,
+            let call = helpers.call_text_query(builder,
                 &[ctx_ptr, regs[source.0][0], regs[needle.0][0], qv],
             );
             let res = builder.inst_results(call)[0];
@@ -552,7 +543,7 @@ fn lower_single_op(
                 ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem)
                     if !needs_deep_clone(elem)
             ) {
-                let call = builder.ins().call(helpers.vec_clone, &[ctx_ptr, regs[source.0][0]]);
+                let call = helpers.call_vec_clone(builder, &[ctx_ptr, regs[source.0][0]]);
                 let h = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 Ok(Some((*dest, vec![h])))
@@ -582,8 +573,7 @@ fn lower_single_op(
             let slots_val = builder.ins().iconst(types::I32, elem_slots);
             let max_val = builder.ins().iconst(types::I64, max_len);
             let s_flag = builder.ins().iconst(types::I8, is_signed);
-            let call = builder.ins().call(
-                helpers.vec_new,
+            let call = helpers.call_vec_new(builder,
                 &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -630,10 +620,10 @@ fn lower_single_op(
                 let m_flag = builder.ins().iconst(types::I8, 1);
                 if n_slots == 1 {
                     let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
-                    builder.ins().call(helpers.vec_push1, &[ctx_ptr, h, packed, m_flag]);
+                    helpers.call_vec_push1(builder, &[ctx_ptr, h, packed, m_flag]);
                 } else {
                     store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
-                    builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, h, m_flag]);
+                    helpers.call_vec_push_tmp(builder, &[ctx_ptr, h, m_flag]);
                 }
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 builder.ins().jump(done_blk, &[]);
@@ -643,10 +633,10 @@ fn lower_single_op(
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = if n_slots == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
-                builder.ins().call(helpers.vec_push1, &[ctx_ptr, regs[source.0][0], packed, m_flag])
+                helpers.call_vec_push1(builder, &[ctx_ptr, regs[source.0][0], packed, m_flag])
             } else {
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
-                builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
+                helpers.call_vec_push_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag])
             };
             let h = if moved { regs[source.0][0] } else { builder.inst_results(call)[0] };
             check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -659,14 +649,12 @@ fn lower_single_op(
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = if elem_layout.slots.len() == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
-                builder.ins().call(
-                    helpers.vec_insert1,
+                helpers.call_vec_insert1(builder,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
                 )
             } else {
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
-                builder.ins().call(
-                    helpers.vec_insert_tmp,
+                helpers.call_vec_insert_tmp(builder,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
                 )
             };
@@ -713,14 +701,12 @@ fn lower_single_op(
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = if elem_layout.slots.len() == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
-                builder.ins().call(
-                    helpers.vec_set1,
+                helpers.call_vec_set1(builder,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],
                 )
             } else {
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
-                builder.ins().call(
-                    helpers.vec_set_tmp,
+                helpers.call_vec_set_tmp(builder,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, m_flag],
                 )
             };
@@ -729,7 +715,7 @@ fn lower_single_op(
             Ok(Some((*dest, vec![h])))
         }
         Op::Capacity { dest, source } => {
-            let call = builder.ins().call(helpers.vec_cap, &[ctx_ptr, regs[source.0][0]]);
+            let call = helpers.call_vec_cap(builder, &[ctx_ptr, regs[source.0][0]]);
             Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
         }
         Op::Array { dest, elements } => {
@@ -741,19 +727,17 @@ fn lower_single_op(
             let max_val = builder.ins().iconst(types::I64, (*len).max(elements.len()) as i64);
             let cap_val = builder.ins().iconst(types::I64, elements.len() as i64);
             let s_flag = builder.ins().iconst(types::I8, 0);
-            let call = builder
-                .ins()
-                .call(helpers.vec_new, &[ctx_ptr, slots_val, max_val, cap_val, s_flag]);
+            let call = helpers.call_vec_new(builder, &[ctx_ptr, slots_val, max_val, cap_val, s_flag]);
             let mut h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             let m_flag = builder.ins().iconst(types::I8, 1);
             for el in elements {
                 let pcall = if elem_layout.slots.len() == 1 {
                     let packed = pack_slot_to_i64(builder, regs[el.0][0], elem_layout.slots[0]);
-                    builder.ins().call(helpers.vec_push1, &[ctx_ptr, h, packed, m_flag])
+                    helpers.call_vec_push1(builder, &[ctx_ptr, h, packed, m_flag])
                 } else {
                     store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[el.0], &elem_layout.slots);
-                    builder.ins().call(helpers.vec_push_tmp, &[ctx_ptr, h, m_flag])
+                    helpers.call_vec_push_tmp(builder, &[ctx_ptr, h, m_flag])
                 };
                 h = builder.inst_results(pcall)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -774,23 +758,22 @@ fn lower_single_op(
                         && !matches!(func.kinds[start.0], ValueShape::I64)
                         && !matches!(func.kinds[end.0], ValueShape::I64)
                     {
-                        builder.ins().call(
-                            helpers.binary_slice_u64_moved,
+                        helpers.call_binary_slice_u64_moved(builder,
                             &[ctx_ptr, regs[source.0][0], regs[start.0][0], regs[end.0][0]],
                         )
                     } else {
                         let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
                         let bargs = [args[0], args[1], args[2], args[3], args[4], args[5], m_flag];
-                        builder.ins().call(helpers.binary_slice, &bargs)
+                        helpers.call_binary_slice(builder, &bargs)
                     }
                 }
                 shape @ (ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)) => {
                     let shape_id = element_clone_id(builder, shape, clone_shapes)?;
                     let mut args = args.to_vec();
                     args.push(shape_id);
-                    builder.ins().call(helpers.vec_slice, &args)
+                    helpers.call_vec_slice(builder, &args)
                 }
-                ValueShape::Text | ValueShape::HeapText => builder.ins().call(helpers.text_slice, &args),
+                ValueShape::Text | ValueShape::HeapText => helpers.call_text_slice(builder, &args),
                 other => return Err(format!("unsupported Slice shape {other:?}")),
             };
             let h = builder.inst_results(call)[0];
@@ -801,7 +784,7 @@ fn lower_single_op(
             let max_len = func.kinds[dest.0].sequence_capacity().map_err(|e| e.0)? as i64;
             let max_val = builder.ins().iconst(types::I64, max_len);
             let shape_id = element_clone_id(builder, &func.kinds[source.0], clone_shapes)?;
-            let call = builder.ins().call(helpers.vec_from, &[ctx_ptr, regs[source.0][0], max_val, shape_id]);
+            let call = helpers.call_vec_from(builder, &[ctx_ptr, regs[source.0][0], max_val, shape_id]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
@@ -809,7 +792,7 @@ fn lower_single_op(
         Op::VecClear { dest, source } => {
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let reset_capacity = builder.ins().iconst(types::I8, 0);
-            let call = builder.ins().call(helpers.vec_clear, &[ctx_ptr, regs[source.0][0], m_flag, reset_capacity]);
+            let call = helpers.call_vec_clear(builder, &[ctx_ptr, regs[source.0][0], m_flag, reset_capacity]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
@@ -819,8 +802,7 @@ fn lower_single_op(
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[additional.0], ValueShape::I64)));
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.vec_reserve,
+            let call = helpers.call_vec_reserve(builder,
                 &[ctx_ptr, regs[source.0][0], regs[additional.0][0], s_flag, m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -830,8 +812,7 @@ fn lower_single_op(
         Op::VecExtend { dest, source, other } => {
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let shape_id = element_clone_id(builder, &func.kinds[other.0], clone_shapes)?;
-            let call = builder.ins().call(
-                helpers.vec_extend,
+            let call = helpers.call_vec_extend(builder,
                 &[ctx_ptr, regs[source.0][0], regs[other.0][0], m_flag, shape_id],
             );
             let h = builder.inst_results(call)[0];
@@ -843,8 +824,7 @@ fn lower_single_op(
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[length.0], ValueShape::I64)));
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.vec_truncate,
+            let call = helpers.call_vec_truncate(builder,
                 &[ctx_ptr, regs[source.0][0], regs[length.0][0], s_flag, m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -853,7 +833,7 @@ fn lower_single_op(
         }
         Op::VecReverse { dest, source } => {
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(helpers.vec_reverse, &[ctx_ptr, regs[source.0][0], m_flag]);
+            let call = helpers.call_vec_reverse(builder, &[ctx_ptr, regs[source.0][0], m_flag]);
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![h])))
@@ -866,8 +846,7 @@ fn lower_single_op(
                 .ins()
                 .iconst(types::I8, i64::from(matches!(func.kinds[right.0], ValueShape::I64)));
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.vec_swap,
+            let call = helpers.call_vec_swap(builder,
                 &[ctx_ptr, regs[source.0][0], regs[left.0][0], l_signed, regs[right.0][0], r_signed, m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -875,7 +854,7 @@ fn lower_single_op(
             Ok(Some((*dest, vec![h])))
         }
         Op::BinaryNew { dest } => {
-            let call = builder.ins().call(helpers.binary_new, &[ctx_ptr]);
+            let call = helpers.call_binary_new(builder, &[ctx_ptr]);
             let handle = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             Ok(Some((*dest, vec![handle])))
@@ -918,7 +897,7 @@ fn lower_single_op(
                 builder.switch_to_block(slow_blk);
                 let s_flag = builder.ins().iconst(types::I8, is_signed);
                 let m_flag = builder.ins().iconst(types::I8, 1);
-                let call = builder.ins().call(helpers.binary_push, &[ctx_ptr, h, val, s_flag, m_flag]);
+                let call = helpers.call_binary_push(builder, &[ctx_ptr, h, val, s_flag, m_flag]);
                 let slow_h = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 builder.ins().jump(done_blk, &[slow_h]);
@@ -929,8 +908,7 @@ fn lower_single_op(
             }
             let s_flag = builder.ins().iconst(types::I8, is_signed);
             let m_flag = builder.ins().iconst(types::I8, 0);
-            let call = builder.ins().call(
-                helpers.binary_push,
+            let call = helpers.call_binary_push(builder,
                 &[ctx_ptr, regs[source.0][0], regs[value.0][0], s_flag, m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -939,8 +917,7 @@ fn lower_single_op(
         }
         Op::BinaryConcat { dest, left, right } => {
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = builder.ins().call(
-                helpers.binary_concat,
+            let call = helpers.call_binary_concat(builder,
                 &[ctx_ptr, regs[left.0][0], regs[right.0][0], m_flag],
             );
             let h = builder.inst_results(call)[0];
@@ -956,7 +933,7 @@ fn lower_single_op(
             let ks = builder.ins().iconst(types::I32, k_slots);
             let vs = builder.ins().iconst(types::I32, v_slots);
             let ml = builder.ins().iconst(types::I64, max_len);
-            let call = builder.ins().call(helpers.map_new, &[ctx_ptr, ks, vs, ml]);
+            let call = helpers.call_map_new(builder, &[ctx_ptr, ks, vs, ml]);
             Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
         }
         Op::MapPut { dest, source, key, value } => {
@@ -966,15 +943,11 @@ fn lower_single_op(
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = if v_layout.slots.len() == 1 {
                 let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
-                builder
-                    .ins()
-                    .call(helpers.map_put1, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
+                helpers.call_map_put1(builder, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
             } else {
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &v_layout.slots);
-                builder
-                    .ins()
-                    .call(helpers.map_put_tmp, &[ctx_ptr, regs[source.0][0], m_flag])
+                helpers.call_map_put_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag])
             };
             let h = if moved { regs[source.0][0] } else { builder.inst_results(call)[0] };
             check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -987,13 +960,13 @@ fn lower_single_op(
                 let handle = regs[source.0][0];
                 let text_key = regs[key.0][0];
                 if v_layout.slots.len() == 1 {
-                    let call = builder.ins().call(helpers.map_get_text1, &[ctx_ptr, handle, text_key]);
+                    let call = helpers.call_map_get_text1(builder, &[ctx_ptr, handle, text_key]);
                     let tag = builder.inst_results(call)[0];
                     check_ctx_fault(builder, ctx_ptr, fault_block);
                     let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
                     vec![tag, val]
                 } else {
-                    let call = builder.ins().call(helpers.map_get_text_tmp, &[ctx_ptr, handle, text_key]);
+                    let call = helpers.call_map_get_text_tmp(builder, &[ctx_ptr, handle, text_key]);
                     let tag = builder.inst_results(call)[0];
                     check_ctx_fault(builder, ctx_ptr, fault_block);
                     let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
@@ -1061,9 +1034,7 @@ fn lower_single_op(
 
                 builder.switch_to_block(slow_blk);
                 builder.seal_block(slow_blk);
-                let call = builder
-                    .ins()
-                    .call(helpers.map_get1, &[ctx_ptr, handle, pk]);
+                let call = helpers.call_map_get1(builder, &[ctx_ptr, handle, pk]);
                 let slow_tag = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 let slow_val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
@@ -1075,9 +1046,7 @@ fn lower_single_op(
             } else {
                 let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
-                let call = builder
-                    .ins()
-                    .call(helpers.map_get_tmp, &[ctx_ptr, regs[source.0][0]]);
+                let call = helpers.call_map_get_tmp(builder, &[ctx_ptr, regs[source.0][0]]);
                 let tag = builder.inst_results(call)[0];
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
@@ -1115,8 +1084,8 @@ fn lower_single_op(
                 return Ok(Some((*dest, vec![len])));
             }
             let callee = match &func.kinds[source.0] {
-                ValueShape::Map(_) => helpers.map_len,
-                ValueShape::Text | ValueShape::HeapText => helpers.text_len,
+                ValueShape::Map(_) => helpers.map_len(builder.func),
+                ValueShape::Text | ValueShape::HeapText => helpers.text_len(builder.func),
                 other => return Err(format!("unsupported Len shape {other:?}")),
             };
             let call = builder.ins().call(callee, &[ctx_ptr, regs[source.0][0]]);
@@ -1127,7 +1096,7 @@ fn lower_single_op(
             if let ValueShape::Map(_) = shape {
                 let (key, value) = shape.map_parts().map_err(|e| e.0)?;
                 let is_text = builder.ins().iconst(types::I8, i64::from(*key == ValueShape::HeapText));
-                helpers.map_at.call(builder, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
+                helpers.call_map_at(builder, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
                 check_ctx_fault(builder, ctx_ptr, fault_block);
                 let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported Map entry")?;
                 let mut entry = Vec::with_capacity(layout.slots.len());
@@ -1256,8 +1225,7 @@ fn lower_single_op(
         Op::Equal { dest, left, right } => {
             let shape = &func.kinds[left.0];
             if matches!(shape, ValueShape::Binary) {
-                let call = builder.ins().call(
-                    helpers.binary_eq,
+                let call = helpers.call_binary_eq(builder,
                     &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
                 );
                 return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
@@ -1266,15 +1234,13 @@ fn lower_single_op(
                 shape,
                 ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
             ) {
-                let call = builder.ins().call(
-                    helpers.vec_eq,
+                let call = helpers.call_vec_eq(builder,
                     &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
                 );
                 return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
             }
             if matches!(shape, ValueShape::Map(_)) {
-                let call = builder.ins().call(
-                    helpers.map_eq,
+                let call = helpers.call_map_eq(builder,
                     &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
                 );
                 return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
@@ -1311,7 +1277,8 @@ fn lower_single_op(
                 return Ok(Some((*dest, out)));
             }
             if let ValueShape::Wide(kind) = shape {
-                let out = lower_wide_unary(builder, *op, *kind, &regs[value.0], ctx_ptr, fault_block, helpers.wide_op)?;
+                let wide_op = helpers.wide_op(builder.func);
+                let out = lower_wide_unary(builder, *op, *kind, &regs[value.0], ctx_ptr, fault_block, wide_op)?;
                 return Ok(Some((*dest, out)));
             }
             let out = lower_unary(builder, *op, shape, regs[value.0][0], fault_block)?;
@@ -1325,6 +1292,7 @@ fn lower_single_op(
                 return Ok(Some((*dest, vec![ne])));
             }
             if let ValueShape::Wide(kind) = shape {
+                let wide_op = helpers.wide_op(builder.func);
                 let out = lower_wide_binary(
                     builder,
                     *op,
@@ -1333,7 +1301,7 @@ fn lower_single_op(
                     &regs[right.0],
                     ctx_ptr,
                     fault_block,
-                    helpers.wide_op,
+                    wide_op,
                 )?;
                 return Ok(Some((*dest, out)));
             }
@@ -1345,8 +1313,7 @@ fn lower_single_op(
                 regs[right.0][0],
                 const_ints[right.0],
                 fault_block,
-                helpers.frem_f32,
-                helpers.frem_f64,
+                helpers,
             )?;
             Ok(Some((*dest, vec![out])))
         }
@@ -1388,7 +1355,7 @@ fn lower_equal_flat(builder: &mut FunctionBuilder, lhs: &[ClifVal], rhs: &[ClifV
 fn lower_equal(
     builder: &mut FunctionBuilder,
     ctx_ptr: ClifVal,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     shape: &ValueShape,
     lhs: &[ClifVal],
     rhs: &[ClifVal],
@@ -1404,7 +1371,7 @@ fn lower_equal(
             emit_text_eq_fast(builder, ctx_ptr, lhs[0], rhs[0], helpers)
         }
         ValueShape::Binary => {
-            let call = builder.ins().call(helpers.binary_eq, &[ctx_ptr, lhs[0], rhs[0]]);
+            let call = helpers.call_binary_eq(builder, &[ctx_ptr, lhs[0], rhs[0]]);
             builder.inst_results(call)[0]
         }
         ValueShape::Struct { fields, .. } => {
@@ -1530,14 +1497,13 @@ fn lower_binary(
     rhs: ClifVal,
     rhs_const: Option<u64>,
     fault_block: Block,
-    frem_f32: FuncRef,
-    frem_f64: FuncRef,
+    helpers: &mut RuntimeHelperRefs<'_>,
 ) -> Result<ClifVal, String> {
     match shape {
         ValueShape::I64 => lower_int_binary(builder, op, true, lhs, rhs, rhs_const, fault_block),
         ValueShape::U64 => lower_int_binary(builder, op, false, lhs, rhs, rhs_const, fault_block),
         ValueShape::Narrow(kind) => lower_narrow_binary(builder, op, *kind, lhs, rhs, fault_block),
-        ValueShape::Float(kind) => lower_float_binary(builder, op, *kind, lhs, rhs, frem_f32, frem_f64),
+        ValueShape::Float(kind) => lower_float_binary(builder, op, *kind, lhs, rhs, helpers),
         ValueShape::Char => {
             let cc = match op {
                 Binary::Less => IntCC::UnsignedLessThan,
@@ -1891,8 +1857,7 @@ fn lower_float_binary(
     kind: FloatKind,
     lhs: ClifVal,
     rhs: ClifVal,
-    frem_f32: FuncRef,
-    frem_f64: FuncRef,
+    helpers: &mut RuntimeHelperRefs<'_>,
 ) -> Result<ClifVal, String> {
     match op {
         Binary::Add => Ok(builder.ins().fadd(lhs, rhs)),
@@ -1901,8 +1866,8 @@ fn lower_float_binary(
         Binary::Divide => Ok(builder.ins().fdiv(lhs, rhs)),
         Binary::Remainder => {
             let callee = match kind {
-                FloatKind::F32 => frem_f32,
-                FloatKind::F64 => frem_f64,
+                FloatKind::F32 => helpers.frem_f32(builder.func),
+                FloatKind::F64 => helpers.frem_f64(builder.func),
             };
             let call = builder.ins().call(callee, &[lhs, rhs]);
             Ok(builder.inst_results(call)[0])
@@ -2097,7 +2062,7 @@ fn emit_text_clone_fast(
     ctx_ptr: ClifVal,
     src: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
 ) -> ClifVal {
     // Const texts have bit 63 set (signed i64 < 0) and are immutable: clone is identity.
     let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, src, 0);
@@ -2108,7 +2073,7 @@ fn emit_text_clone_fast(
     builder.ins().brif(is_const, done_blk, &[src], slow_blk, &[]);
     builder.switch_to_block(slow_blk);
     builder.seal_block(slow_blk);
-    let call = builder.ins().call(helpers.text_clone, &[ctx_ptr, src]);
+    let call = helpers.call_text_clone(builder, &[ctx_ptr, src]);
     let h = builder.inst_results(call)[0];
     check_ctx_fault(builder, ctx_ptr, fault_block);
     builder.ins().jump(done_blk, &[h]);
@@ -2122,7 +2087,7 @@ fn emit_text_eq_fast(
     ctx_ptr: ClifVal,
     lhs: ClifVal,
     rhs: ClifVal,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
 ) -> ClifVal {
     // Const texts are globally deduplicated per CompiledProgram:
     // if both handles have CONST_TEXT_TAG (bit 63 set), handle equality == string equality.
@@ -2138,7 +2103,7 @@ fn emit_text_eq_fast(
     builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
     builder.switch_to_block(slow_blk);
     builder.seal_block(slow_blk);
-    let call = builder.ins().call(helpers.text_eq, &[ctx_ptr, lhs, rhs]);
+    let call = helpers.call_text_eq(builder, &[ctx_ptr, lhs, rhs]);
     let eq = builder.inst_results(call)[0];
     builder.ins().jump(done_blk, &[eq]);
     builder.switch_to_block(done_blk);

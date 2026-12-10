@@ -27,8 +27,8 @@ fn frame_options(options: &Options, deadline: Option<Instant>) -> owned_async::O
 }
 
 impl Runtime {
-    fn new(prepared: &Prepared, options: &Options, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Self> {
-        let vm = Vm::new(1, 256).map_err(|error| runtime_error(format!("{error:?}")))?;
+    fn new(prepared: &Prepared, options: &Options, schedulers: usize, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Self> {
+        let vm = Vm::new(schedulers.max(1), 256).map_err(|error| runtime_error(format!("{error:?}")))?;
         let service = Service::attach_local(&vm, Config {
             max_actors: 64, frame: frame_options(options, None), ..Default::default()
         }, Arc::clone(prepared.catalog.as_ref().expect("Shell Actor catalog")), 64, None)
@@ -51,7 +51,7 @@ impl Runtime {
     pub(super) fn actor_types(&self) -> Vec<String> { self.service.shell_actor_types() }
     pub(super) fn align_member_ids(&self, program: &mut celc_parser::Program) { self.service.align_shell_member_ids(program); }
 
-    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
+    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, schedulers: usize, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
         let mut outcome = asynchronous::empty_outcome();
         let control = || {
             if options.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) { Some(Error::Cancelled) }
@@ -71,7 +71,7 @@ impl Runtime {
                 existing
             }
             // The new service already owns this exact catalog and entry image.
-            None=>runtime.insert(Self::new(prepared,&options,attach)?),
+            None=>runtime.insert(Self::new(prepared,&options,schedulers,attach)?),
         };
         if let Some(stopped)=control(){outcome.error=Some(stopped);return Ok(outcome);}
         let mut frame = frame_options(&options, options.deadline);

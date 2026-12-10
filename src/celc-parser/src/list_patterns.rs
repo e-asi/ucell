@@ -1968,9 +1968,80 @@ fn variant_check(subject: Expr, pattern: Pattern, success: Expr, failure: Expr) 
     ] }
 }
 
+fn collect_expr_vars(expr: &Expr, out: &mut HashSet<String>) {
+    let mut cloned = expr.clone();
+    fn walk(e: &mut Expr, out: &mut HashSet<String>) {
+        if let Expr::Variable(name) = e {
+            out.insert(name.clone());
+            return;
+        }
+        crate::ast_walk::children(e, &mut |child| walk(child, out));
+    }
+    walk(&mut cloned, out);
+}
+
+fn is_pure_guard_binding(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) | Expr::UnsignedInteger(_) | Expr::WideInteger(_)
+        | Expr::Float(_) | Expr::Boolean(_) | Expr::String(_) | Expr::Atom(_)
+        | Expr::Char(_) | Expr::Variable(_) => true,
+        Expr::Group(inner) | Expr::Typed { expression: inner, .. }
+        | Expr::Unary { operand: inner, .. } | Expr::Field { base: inner, .. } => {
+            is_pure_guard_binding(inner)
+        }
+        Expr::Binary { left, right, .. } => {
+            is_pure_guard_binding(left) && is_pure_guard_binding(right)
+        }
+        Expr::Index { base, index } => {
+            is_pure_guard_binding(base) && is_pure_guard_binding(index)
+        }
+        Expr::Slice { base, start, end } => {
+            is_pure_guard_binding(base)
+                && start.as_ref().map_or(true, |e| is_pure_guard_binding(e))
+                && end.as_ref().map_or(true, |e| is_pure_guard_binding(e))
+        }
+        Expr::Call { callee, arguments } => {
+            matches!(callee.as_ref(), Expr::Variable(name) if matches!(
+                name.as_str(),
+                CASE_BIND | MATCH_BIND | MATCH_INDEXED_ITEM | MATCH_INDEXED_TAIL | MATCH_UNWRAP | SEQUENCE_ITEM
+                | "binary_slice" | "len" | "clone" | "str_slice" | "map_get"
+            )) && arguments.iter().all(is_pure_guard_binding)
+        }
+        _ => false,
+    }
+}
+
+fn prune_guard_bindings(bindings: Vec<Statement>, guard: &Expr) -> Vec<Statement> {
+    if bindings.is_empty() {
+        return bindings;
+    }
+    let mut needed = HashSet::new();
+    collect_expr_vars(guard, &mut needed);
+    let mut kept = Vec::with_capacity(bindings.len());
+    for stmt in bindings.into_iter().rev() {
+        let keep = match &stmt {
+            Statement::Let { name, value, .. } => {
+                needed.contains(name) || !is_pure_guard_binding(value)
+            }
+            _ => true,
+        };
+        if keep {
+            if let Statement::Let { value, .. } = &stmt {
+                collect_expr_vars(value, &mut needed);
+            } else {
+                let mut cloned = vec![stmt.clone()];
+                crate::ast_walk::block(&mut cloned, &mut |e| collect_expr_vars(e, &mut needed));
+            }
+            kept.push(stmt);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 fn with_guard(condition: Expr, guard: Option<&Expr>, bindings: impl FnOnce() -> Vec<Statement>) -> Expr {
     let Some(guard) = guard else { return condition; };
-    let bindings = bindings();
+    let bindings = prune_guard_bindings(bindings(), guard);
     let guard = if bindings.is_empty() { guard.clone() } else { scoped(bindings, guard.clone()) };
     binary("&&", condition, guard)
 }

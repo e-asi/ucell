@@ -159,6 +159,8 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cons_bytes_base: u64,
     pub(in crate::cranelift_jit) scratch_vec_handle: u64,
     pub(in crate::cranelift_jit) scratch_vec_slots: u32,
+    pub(in crate::cranelift_jit) scratch_vec_handle2: u64,
+    pub(in crate::cranelift_jit) scratch_vec_slots2: u32,
     heap_cell_words: ArenaVec<u64>,
     pub(in crate::cranelift_jit) host_cells: Vec<host_heap::FastHostCell>,
     pub(in crate::cranelift_jit) host_vm_cells: std::collections::HashMap<usize, Value>,
@@ -310,6 +312,8 @@ pub(super) const OFF_CONS_BYTES_LEN: i32 = offset_of!(JitContext, cons_bytes_len
 pub(super) const OFF_CONS_BYTES_CAP: i32 = offset_of!(JitContext, cons_bytes_cap) as i32;
 pub(super) const OFF_SCRATCH_VEC_HANDLE: i32 = offset_of!(JitContext, scratch_vec_handle) as i32;
 pub(super) const OFF_SCRATCH_VEC_SLOTS: i32 = offset_of!(JitContext, scratch_vec_slots) as i32;
+pub(super) const OFF_SCRATCH_VEC_HANDLE2: i32 = offset_of!(JitContext, scratch_vec_handle2) as i32;
+pub(super) const OFF_SCRATCH_VEC_SLOTS2: i32 = offset_of!(JitContext, scratch_vec_slots2) as i32;
 pub(super) const OFF_HOST_CELLS_PTR: i32 = offset_of!(JitContext, host_cells_ptr) as i32;
 pub(super) const OFF_HOST_CELLS_LEN: i32 = offset_of!(JitContext, host_cells_len) as i32;
 pub(super) const OFF_HOST_CELLS_CAP: i32 = offset_of!(JitContext, host_cells_cap) as i32;
@@ -1682,95 +1686,117 @@ impl CompiledProgram {
             .clone()?;
 
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        builder.symbol("cel_jit_safepoint", jit_safepoint as *const u8);
-        builder.symbol("cel_jit_grow_stack", stack::grow as *const u8);
-        builder.symbol("cel_jit_codec", codecs::jit_codec as *const u8);
-        builder.symbol("cel_jit_value_codec", codecs::jit_value_codec as *const u8);
-        builder.symbol("cel_jit_frem_f32", jit_frem_f32 as *const u8);
-        builder.symbol("cel_jit_frem_f64", jit_frem_f64 as *const u8);
-        builder.symbol("cel_jit_print", jit_print as *const u8);
-        builder.symbol("cel_jit_wide_op", jit_wide_op as *const u8);
-        builder.symbol("cel_jit_binary_new", binary::jit_binary_new as *const u8);
-        builder.symbol("cel_jit_binary_clone", binary::jit_binary_clone as *const u8);
-        builder.symbol("cel_jit_binary_push", binary::jit_binary_push as *const u8);
-        builder.symbol("cel_jit_binary_push_pair", binary::jit_binary_push_pair as *const u8);
-        builder.symbol("cel_jit_binary_from_u64", binary::jit_binary_from_u64 as *const u8);
-        builder.symbol("cel_jit_binary_from_u64_concat", binary::jit_binary_from_u64_concat as *const u8);
-        builder.symbol("cel_jit_binary_push_u64", binary::jit_binary_push_u64 as *const u8);
-        builder.symbol("cel_jit_dispatch_lookup", branches::jit_dispatch_lookup as *const u8);
-        builder.symbol("cel_jit_dispatch_lookup_params", branches::jit_dispatch_lookup_params as *const u8);
-        builder.symbol("cel_jit_binary_concat", binary::jit_binary_concat as *const u8);
-        builder.symbol("cel_jit_binary_eq", binary::jit_binary_eq as *const u8);
-        builder.symbol("cel_jit_binary_slice", binary::jit_binary_slice as *const u8);
-        builder.symbol("cel_jit_binary_slice_u64_moved", binary::jit_binary_slice_u64_moved as *const u8);
-        builder.symbol("cel_jit_binary_pack_u64", binary::jit_binary_pack_u64 as *const u8);
-        builder.symbol("cel_jit_vec_new", vec::jit_vec_new as *const u8);
-        builder.symbol("cel_jit_vec_clone", vec::jit_vec_clone as *const u8);
-        builder.symbol("cel_jit_vec_len", vec::jit_vec_len as *const u8);
-        builder.symbol("cel_jit_vec_cap", vec::jit_vec_cap as *const u8);
-        builder.symbol("cel_jit_vec_push1", vec::jit_vec_push1 as *const u8);
-        builder.symbol("cel_jit_vec_push_tmp", vec::jit_vec_push_tmp as *const u8);
-        builder.symbol("cel_jit_vec_push_tmp_len", vec::jit_vec_push_tmp_len as *const u8);
-        builder.symbol("cel_jit_vec_set1", vec::jit_vec_set1 as *const u8);
-        builder.symbol("cel_jit_vec_set_tmp", vec::jit_vec_set_tmp as *const u8);
-        builder.symbol("cel_jit_vec_insert1", vec::jit_vec_insert1 as *const u8);
-        builder.symbol("cel_jit_vec_insert_tmp", vec::jit_vec_insert_tmp as *const u8);
-        builder.symbol("cel_jit_vec_eq", vec::jit_vec_eq as *const u8);
-        builder.symbol("cel_jit_vec_slice", vec::jit_vec_slice as *const u8);
-        builder.symbol("cel_jit_vec_from", vec::jit_vec_from as *const u8);
-        builder.symbol("cel_jit_vec_clear", vec::jit_vec_clear as *const u8);
-        builder.symbol("cel_jit_vec_reserve", vec::jit_vec_reserve as *const u8);
-        builder.symbol("cel_jit_vec_extend", vec::jit_vec_extend as *const u8);
-        builder.symbol("cel_jit_vec_truncate", vec::jit_vec_truncate as *const u8);
-        builder.symbol("cel_jit_vec_reverse", vec::jit_vec_reverse as *const u8);
-        builder.symbol("cel_jit_vec_swap", vec::jit_vec_swap as *const u8);
-        builder.symbol("cel_jit_vec_pop", vec::jit_vec_pop as *const u8);
-        builder.symbol("cel_jit_vec_remove", vec::jit_vec_remove as *const u8);
-        builder.symbol("cel_jit_map_new", map::jit_map_new as *const u8);
-        builder.symbol("cel_jit_map_string_key", map::jit_map_string_key as *const u8);
-        builder.symbol("cel_jit_map_clone", map::jit_map_clone as *const u8);
-        builder.symbol("cel_jit_map_len", map::jit_map_len as *const u8);
-        builder.symbol("cel_jit_map_at", map::jit_map_at as *const u8);
-        builder.symbol("cel_jit_map_put1", map::jit_map_put1 as *const u8);
-        builder.symbol("cel_jit_map_get1", map::jit_map_get1 as *const u8);
-        builder.symbol("cel_jit_map_get_text1", map::jit_map_get_text1 as *const u8);
-        builder.symbol("cel_jit_map_get_text_tmp", map::jit_map_get_text_tmp as *const u8);
-        builder.symbol("cel_jit_map_remove1", map::jit_map_remove1 as *const u8);
-        builder.symbol("cel_jit_map_put_tmp", map::jit_map_put_tmp as *const u8);
-        builder.symbol("cel_jit_map_get_tmp", map::jit_map_get_tmp as *const u8);
-        builder.symbol("cel_jit_map_remove_tmp", map::jit_map_remove_tmp as *const u8);
-        builder.symbol("cel_jit_map_eq", map::jit_map_eq as *const u8);
-        builder.symbol("cel_jit_text_clone", text::jit_text_clone as *const u8);
-        builder.symbol("cel_jit_text_len", text::jit_text_len as *const u8);
-        builder.symbol("cel_jit_text_eq", text::jit_text_eq as *const u8);
-        builder.symbol("cel_jit_text_concat", text::jit_text_concat as *const u8);
-        builder.symbol("cel_jit_text_append_word", text::jit_text_append_word as *const u8);
-        builder.symbol("cel_jit_text_slice", text::jit_text_slice as *const u8);
-        builder.symbol("cel_jit_text_splice", text::jit_text_splice as *const u8);
-        builder.symbol("cel_jit_text_truncate", text::jit_text_truncate as *const u8);
-        builder.symbol("cel_jit_text_query", text::jit_text_query as *const u8);
-        builder.symbol("cel_jit_heap_pack", heap_cells::jit_heap_pack as *const u8);
-        builder.symbol("cel_jit_heap_rewind", heap_cells::jit_heap_rewind as *const u8);
-        builder.symbol("cel_jit_host_heap", host_heap::jit_host_heap as *const u8);
-        builder.symbol("cel_jit_host_call", host_call::invoke as *const u8);
-        builder.symbol("cel_jit_pdict_get_bytes", host_call::jit_pdict_get_bytes as *const u8);
-        builder.symbol("cel_jit_pdict_put_bytes", host_call::jit_pdict_put_bytes as *const u8);
-        builder.symbol("cel_jit_pdict_erase_bytes", host_call::jit_pdict_erase_bytes as *const u8);
-        builder.symbol("cel_jit_table_get_bytes", host_call::jit_table_get_bytes as *const u8);
-        builder.symbol("cel_jit_table_put_bytes", host_call::jit_table_put_bytes as *const u8);
-        builder.symbol("cel_jit_table_remove_bytes", host_call::jit_table_remove_bytes as *const u8);
-        builder.symbol("cel_jit_ordered_next_bytes", host_call::jit_ordered_next_bytes as *const u8);
-        builder.symbol("cel_jit_atomic_u64", host_call::jit_atomic_u64 as *const u8);
-        builder.symbol("cel_jit_pdict_get_u64_bytes", host_call::jit_pdict_get_u64_bytes as *const u8);
-        builder.symbol("cel_jit_table_get_u64_bytes", host_call::jit_table_get_u64_bytes as *const u8);
-        builder.symbol("cel_jit_cons_pack", heap_cells::jit_cons_pack as *const u8);
-        builder.symbol("cel_jit_heap_unpack", heap_cells::jit_heap_unpack as *const u8);
-        builder.symbol("cel_jit_deep_clone", jit_deep_clone as *const u8);
+        builder.symbol_lookup_fn(Box::new(|name: &str| -> Option<*const u8> {
+            match name {
+                "cel_jit_safepoint" => Some(jit_safepoint as *const u8),
+                "cel_jit_grow_stack" => Some(stack::grow as *const u8),
+                "cel_jit_codec" => Some(codecs::jit_codec as *const u8),
+                "cel_jit_value_codec" => Some(codecs::jit_value_codec as *const u8),
+                "cel_jit_frem_f32" => Some(jit_frem_f32 as *const u8),
+                "cel_jit_frem_f64" => Some(jit_frem_f64 as *const u8),
+                "cel_jit_print" => Some(jit_print as *const u8),
+                "cel_jit_wide_op" => Some(jit_wide_op as *const u8),
+                "cel_jit_binary_new" => Some(binary::jit_binary_new as *const u8),
+                "cel_jit_binary_clone" => Some(binary::jit_binary_clone as *const u8),
+                "cel_jit_binary_push" => Some(binary::jit_binary_push as *const u8),
+                "cel_jit_binary_push_pair" => Some(binary::jit_binary_push_pair as *const u8),
+                "cel_jit_binary_from_u64" => Some(binary::jit_binary_from_u64 as *const u8),
+                "cel_jit_binary_from_u64_concat" => Some(binary::jit_binary_from_u64_concat as *const u8),
+                "cel_jit_binary_push_u64" => Some(binary::jit_binary_push_u64 as *const u8),
+                "cel_jit_dispatch_lookup" => Some(branches::jit_dispatch_lookup as *const u8),
+                "cel_jit_dispatch_lookup_params" => Some(branches::jit_dispatch_lookup_params as *const u8),
+                "cel_jit_binary_concat" => Some(binary::jit_binary_concat as *const u8),
+                "cel_jit_binary_eq" => Some(binary::jit_binary_eq as *const u8),
+                "cel_jit_binary_slice" => Some(binary::jit_binary_slice as *const u8),
+                "cel_jit_binary_slice_u64_moved" => Some(binary::jit_binary_slice_u64_moved as *const u8),
+                "cel_jit_binary_pack_u64" => Some(binary::jit_binary_pack_u64 as *const u8),
+                "cel_jit_vec_new" => Some(vec::jit_vec_new as *const u8),
+                "cel_jit_vec_clone" => Some(vec::jit_vec_clone as *const u8),
+                "cel_jit_vec_len" => Some(vec::jit_vec_len as *const u8),
+                "cel_jit_vec_cap" => Some(vec::jit_vec_cap as *const u8),
+                "cel_jit_vec_push1" => Some(vec::jit_vec_push1 as *const u8),
+                "cel_jit_vec_push_tmp" => Some(vec::jit_vec_push_tmp as *const u8),
+                "cel_jit_vec_push_tmp_len" => Some(vec::jit_vec_push_tmp_len as *const u8),
+                "cel_jit_vec_set1" => Some(vec::jit_vec_set1 as *const u8),
+                "cel_jit_vec_set_tmp" => Some(vec::jit_vec_set_tmp as *const u8),
+                "cel_jit_vec_insert1" => Some(vec::jit_vec_insert1 as *const u8),
+                "cel_jit_vec_insert_tmp" => Some(vec::jit_vec_insert_tmp as *const u8),
+                "cel_jit_vec_eq" => Some(vec::jit_vec_eq as *const u8),
+                "cel_jit_vec_slice" => Some(vec::jit_vec_slice as *const u8),
+                "cel_jit_vec_from" => Some(vec::jit_vec_from as *const u8),
+                "cel_jit_vec_clear" => Some(vec::jit_vec_clear as *const u8),
+                "cel_jit_vec_reserve" => Some(vec::jit_vec_reserve as *const u8),
+                "cel_jit_vec_extend" => Some(vec::jit_vec_extend as *const u8),
+                "cel_jit_vec_truncate" => Some(vec::jit_vec_truncate as *const u8),
+                "cel_jit_vec_reverse" => Some(vec::jit_vec_reverse as *const u8),
+                "cel_jit_vec_swap" => Some(vec::jit_vec_swap as *const u8),
+                "cel_jit_vec_pop" => Some(vec::jit_vec_pop as *const u8),
+                "cel_jit_vec_remove" => Some(vec::jit_vec_remove as *const u8),
+                "cel_jit_map_new" => Some(map::jit_map_new as *const u8),
+                "cel_jit_map_string_key" => Some(map::jit_map_string_key as *const u8),
+                "cel_jit_map_clone" => Some(map::jit_map_clone as *const u8),
+                "cel_jit_map_len" => Some(map::jit_map_len as *const u8),
+                "cel_jit_map_at" => Some(map::jit_map_at as *const u8),
+                "cel_jit_map_put1" => Some(map::jit_map_put1 as *const u8),
+                "cel_jit_map_get1" => Some(map::jit_map_get1 as *const u8),
+                "cel_jit_map_get_text1" => Some(map::jit_map_get_text1 as *const u8),
+                "cel_jit_map_get_text_tmp" => Some(map::jit_map_get_text_tmp as *const u8),
+                "cel_jit_map_remove1" => Some(map::jit_map_remove1 as *const u8),
+                "cel_jit_map_put_tmp" => Some(map::jit_map_put_tmp as *const u8),
+                "cel_jit_map_get_tmp" => Some(map::jit_map_get_tmp as *const u8),
+                "cel_jit_map_remove_tmp" => Some(map::jit_map_remove_tmp as *const u8),
+                "cel_jit_map_eq" => Some(map::jit_map_eq as *const u8),
+                "cel_jit_text_clone" => Some(text::jit_text_clone as *const u8),
+                "cel_jit_text_len" => Some(text::jit_text_len as *const u8),
+                "cel_jit_text_eq" => Some(text::jit_text_eq as *const u8),
+                "cel_jit_text_concat" => Some(text::jit_text_concat as *const u8),
+                "cel_jit_text_append_word" => Some(text::jit_text_append_word as *const u8),
+                "cel_jit_text_slice" => Some(text::jit_text_slice as *const u8),
+                "cel_jit_text_splice" => Some(text::jit_text_splice as *const u8),
+                "cel_jit_text_truncate" => Some(text::jit_text_truncate as *const u8),
+                "cel_jit_text_query" => Some(text::jit_text_query as *const u8),
+                "cel_jit_heap_pack" => Some(heap_cells::jit_heap_pack as *const u8),
+                "cel_jit_heap_rewind" => Some(heap_cells::jit_heap_rewind as *const u8),
+                "cel_jit_host_heap" => Some(host_heap::jit_host_heap as *const u8),
+                "cel_jit_host_call" => Some(host_call::invoke as *const u8),
+                "cel_jit_pdict_get_bytes" => Some(host_call::jit_pdict_get_bytes as *const u8),
+                "cel_jit_pdict_put_bytes" => Some(host_call::jit_pdict_put_bytes as *const u8),
+                "cel_jit_pdict_erase_bytes" => Some(host_call::jit_pdict_erase_bytes as *const u8),
+                "cel_jit_table_get_bytes" => Some(host_call::jit_table_get_bytes as *const u8),
+                "cel_jit_table_put_bytes" => Some(host_call::jit_table_put_bytes as *const u8),
+                "cel_jit_table_remove_bytes" => Some(host_call::jit_table_remove_bytes as *const u8),
+                "cel_jit_ordered_next_bytes" => Some(host_call::jit_ordered_next_bytes as *const u8),
+                "cel_jit_atomic_u64" => Some(host_call::jit_atomic_u64 as *const u8),
+                "cel_jit_pdict_get_u64_bytes" => Some(host_call::jit_pdict_get_u64_bytes as *const u8),
+                "cel_jit_table_get_u64_bytes" => Some(host_call::jit_table_get_u64_bytes as *const u8),
+                "cel_jit_cons_pack" => Some(heap_cells::jit_cons_pack as *const u8),
+                "cel_jit_heap_unpack" => Some(heap_cells::jit_heap_unpack as *const u8),
+                "cel_jit_deep_clone" => Some(jit_deep_clone as *const u8),
+                _ => None,
+            }
+        }));
         let mut memory = CodeMemory(Some(JITModule::new(builder)));
         let module = memory.0.as_mut().unwrap();
 
         let ptr_ty = module.target_config().pointer_type();
-        let helpers = lower::RuntimeHelperIds::declare(module, ptr_ty)?;
+        let mut helpers = lower::RuntimeHelperIds::new(ptr_ty);
+        let mut fn_ctx = cranelift_frontend::FunctionBuilderContext::new();
+
+        // Simplify multi-block CFGs (jump-threading boolean Phi chains, binary const-index CSE)
+        // before Cranelift lowering so inlining and bounds-check elision see tight dominator chains.
+        let mut simplified_storage: HashMap<&str, Function> = HashMap::new();
+        for (&fname, &orig) in &by_name {
+            if orig.blocks.len() >= 3 {
+                let mut cloned = orig.clone();
+                if celc_mir::simplify_cfg::simplify_acyclic_for_jit(&mut cloned) {
+                    simplified_storage.insert(fname, cloned);
+                }
+            }
+        }
+        let by_name: HashMap<&str, &Function> = by_name
+            .into_iter()
+            .map(|(k, v)| (k, simplified_storage.get(k).unwrap_or(v)))
+            .collect();
 
         // Sort eligible function names for deterministic compilation.
         let mut names: Vec<&str> = by_name.keys().copied().collect();
@@ -1826,7 +1852,8 @@ impl CompiledProgram {
                 &by_name,
                 &bridged_callees,
                 &reaches_bridge,
-                &helpers,
+                &mut helpers,
+                &mut fn_ctx,
                 &mut const_texts,
                 &mut dispatch_tables,
                 &mut clone_shapes,
@@ -2200,6 +2227,8 @@ impl CompiledProgram {
             cons_bytes_base: 16,
             scratch_vec_handle: u64::MAX,
             scratch_vec_slots: 0,
+            scratch_vec_handle2: u64::MAX,
+            scratch_vec_slots2: 0,
             heap_cell_words: ArenaVec::new_in(Arena),
             host_cells: Vec::new(),
             host_vm_cells: std::collections::HashMap::new(),

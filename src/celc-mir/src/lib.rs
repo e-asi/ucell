@@ -19,6 +19,7 @@ pub mod nested;
 pub mod heap_ownership;
 pub mod vector_liveness;
 pub mod borrow_shadow;
+pub mod simplify_cfg;
 pub mod inline;
 pub mod clone_elision;
 pub mod effect_summary;

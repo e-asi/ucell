@@ -24,10 +24,11 @@ pub struct Config {
     /// Primary module source root for automatic discovery and explicit loading.
     pub module_root: PathBuf,
     pub code_path: celc_project::code_path::CodePath,
+    pub schedulers: usize,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into() }
+        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers() }
     }
 }
 struct Binding { parameter: Parameter, shape: ValueShape }
@@ -218,12 +219,12 @@ enum SessionProgram {
 }
 impl SessionProgram {
     fn run(self, parameters: Vec<Value>, options: Options,backend:Option<&mut cel_nested_vm::shared_session::Backend>,
-        runtime: &mut Option<actors::Runtime>,attach:impl FnOnce(&cel_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<cel_nested_vm::eval::SessionOutcome> {
+        runtime: &mut Option<actors::Runtime>,schedulers:usize,attach:impl FnOnce(&cel_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<cel_nested_vm::eval::SessionOutcome> {
         Ok(match self {
             Self::Synchronous(program) => program.run(&parameters, options),
             Self::Asynchronous(program) => program.run_with_effects(&parameters, options,backend.map(|b|b as &mut dyn cel_nested_vm::async_session::Effects)),
             Self::Managed { prepared, packed, has_output } => {
-                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options,attach)?;
+                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options,schedulers,attach)?;
                 let mut bindings = Vec::new();
                 if packed && outcome.error.is_none() {
                     let Some(Value::Record(values)) = outcome.reply.take() else {
@@ -855,7 +856,7 @@ impl Session {
         self.shared=prepared.shared;
         let resource_bytes=if asynchronous{0}else{self.shared_stats().retained_bytes};
         options.max_memory_bytes=options.max_memory_bytes.saturating_sub(resource_bytes);
-        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,|service|{
+        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,self.config.schedulers,|service|{
             let names=self.code_names.clone();
             crate::code_server::attach_live(service,&self.config.code_path,Some(self.config.module_root.clone()),
                 move||names.read().unwrap_or_else(|e|e.into_inner()).clone(),None,None)

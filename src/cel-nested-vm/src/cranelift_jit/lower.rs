@@ -23,614 +23,1620 @@ use super::{
     FAULT_TRAP, OFF_ARG_SLOTS, OFF_BINARY_HEADERS_PTR, OFF_CONS_BYTES_CAP, OFF_CONS_BYTES_LEN,
     OFF_CONS_CELLS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP, OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR,
     OFF_HEAP_META_PTR, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
-    OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
+    OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_SCRATCH_VEC_HANDLE2, OFF_SCRATCH_VEC_SLOTS2, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
     OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
     OFF_STACK_FLOOR, OFF_VEC_TMP,
 };
 
-pub(super) struct RuntimeHelperIds {
-    pub safepoint: FuncId,
-    grow_stack: FuncId,
-    pub codec: FuncId,
-    pub value_codec: FuncId,
-    pub frem_f32: FuncId,
-    pub frem_f64: FuncId,
-    pub print: FuncId,
-    pub wide_op: FuncId,
-    pub binary_new: FuncId,
-    pub binary_clone: FuncId,
-    pub binary_push: FuncId,
-    pub binary_push_pair: FuncId,
-    pub binary_from_u64: FuncId,
-    pub binary_from_u64_concat: FuncId,
-    pub binary_push_u64: FuncId,
-    pub dispatch_lookup: FuncId,
-    pub dispatch_lookup_params: FuncId,
-    pub binary_concat: FuncId,
-    pub binary_eq: FuncId,
-    pub binary_slice: FuncId,
-    pub binary_slice_u64_moved: FuncId,
-    pub binary_pack_u64: FuncId,
-    pub vec_new: FuncId,
-    pub vec_clone: FuncId,
-    pub vec_len: FuncId,
-    pub vec_cap: FuncId,
-    pub vec_push1: FuncId,
-    pub vec_push_tmp: FuncId,
-    pub vec_push_tmp_len: FuncId,
-    pub vec_set1: FuncId,
-    pub vec_set_tmp: FuncId,
-    pub vec_insert1: FuncId,
-    pub vec_insert_tmp: FuncId,
-    pub vec_eq: FuncId,
-    pub vec_slice: FuncId,
-    pub vec_from: FuncId,
-    pub vec_clear: FuncId,
-    pub vec_reserve: FuncId,
-    pub vec_extend: FuncId,
-    pub vec_truncate: FuncId,
-    pub vec_reverse: FuncId,
-    pub vec_swap: FuncId,
-    pub vec_pop: FuncId,
-    pub vec_remove: FuncId,
-    pub map_new: FuncId,
-    pub map_string_key: FuncId,
-    pub map_clone: FuncId,
-    pub map_len: FuncId,
-    pub map_at: FuncId,
-    pub map_put1: FuncId,
-    pub map_get1: FuncId,
-    pub map_get_text1: FuncId,
-    pub map_get_text_tmp: FuncId,
-    pub map_remove1: FuncId,
-    pub map_put_tmp: FuncId,
-    pub map_get_tmp: FuncId,
-    pub map_remove_tmp: FuncId,
-    pub map_eq: FuncId,
-    pub text_clone: FuncId,
-    pub text_len: FuncId,
-    pub text_eq: FuncId,
-    pub text_concat: FuncId,
-    pub text_append_word: FuncId,
-    pub text_slice: FuncId,
-    pub text_splice: FuncId,
-    pub text_truncate: FuncId,
-    pub text_query: FuncId,
-    pub heap_pack: FuncId,
-    pub cons_pack: FuncId,
-    pub heap_rewind: FuncId,
-    pub host_heap: FuncId,
-    pub host_call: FuncId,
-    pub pdict_get_bytes: FuncId,
-    pub pdict_put_bytes: FuncId,
-    pub pdict_erase_bytes: FuncId,
-    pub table_get_bytes: FuncId,
-    pub table_put_bytes: FuncId,
-    pub table_remove_bytes: FuncId,
-    pub ordered_next_bytes: FuncId,
-    pub atomic_u64: FuncId,
-    pub pdict_get_u64_bytes: FuncId,
-    pub table_get_u64_bytes: FuncId,
-    pub heap_unpack: FuncId,
-    pub deep_clone: FuncId,
+fn declare_runtime_helper(module: &mut JITModule, name: &str, params: &[types::Type], rets: &[types::Type]) -> FuncId {
+    let mut sig = module.make_signature();
+    for &p in params { sig.params.push(AbiParam::new(p)); }
+    for &r in rets { sig.returns.push(AbiParam::new(r)); }
+    module.declare_function(name, Linkage::Import, &sig).expect("declare runtime helper")
 }
 
 #[allow(dead_code)]
-pub(super) struct RuntimeHelperRefs {
-    pub safepoint: MeteredImport,
-    pub codec: MeteredImport,
-    pub value_codec: MeteredImport,
-    pub frem_f32: FuncRef,
-    pub frem_f64: FuncRef,
-    pub print: FuncRef,
-    pub wide_op: FuncRef,
-    pub binary_new: FuncRef,
-    pub binary_clone: FuncRef,
-    pub binary_push: FuncRef,
-    pub binary_push_pair: FuncRef,
-    pub binary_from_u64: FuncRef,
-    pub binary_from_u64_concat: FuncRef,
-    pub binary_push_u64: FuncRef,
-    pub dispatch_lookup: FuncRef,
-    pub dispatch_lookup_params: FuncRef,
-    pub binary_concat: FuncRef,
-    pub binary_eq: FuncRef,
-    pub binary_slice: FuncRef,
-    pub binary_slice_u64_moved: FuncRef,
-    pub binary_pack_u64: FuncRef,
-    pub vec_new: FuncRef,
-    pub vec_clone: FuncRef,
-    pub vec_len: FuncRef,
-    pub vec_cap: FuncRef,
-    pub vec_push1: FuncRef,
-    pub vec_push_tmp: FuncRef,
-    pub vec_push_tmp_len: FuncRef,
-    pub vec_set1: FuncRef,
-    pub vec_set_tmp: FuncRef,
-    pub vec_insert1: FuncRef,
-    pub vec_insert_tmp: FuncRef,
-    pub vec_eq: FuncRef,
-    pub vec_slice: FuncRef,
-    pub vec_from: FuncRef,
-    pub vec_clear: FuncRef,
-    pub vec_reserve: FuncRef,
-    pub vec_extend: FuncRef,
-    pub vec_truncate: FuncRef,
-    pub vec_reverse: FuncRef,
-    pub vec_swap: FuncRef,
-    pub vec_pop: FuncRef,
-    pub vec_remove: FuncRef,
-    pub map_new: FuncRef,
-    pub map_string_key: FuncRef,
-    pub map_clone: FuncRef,
-    pub map_len: FuncRef,
-    pub map_at: MeteredImport,
-    pub map_put1: FuncRef,
-    pub map_get1: FuncRef,
-    pub map_get_text1: FuncRef,
-    pub map_get_text_tmp: FuncRef,
-    pub map_remove1: FuncRef,
-    pub map_put_tmp: FuncRef,
-    pub map_get_tmp: FuncRef,
-    pub map_remove_tmp: FuncRef,
-    pub map_eq: FuncRef,
-    pub text_clone: FuncRef,
-    pub text_len: FuncRef,
-    pub text_eq: FuncRef,
-    pub text_concat: FuncRef,
-    pub text_append_word: FuncRef,
-    pub text_slice: FuncRef,
-    pub text_splice: FuncRef,
-    pub text_truncate: FuncRef,
-    pub text_query: FuncRef,
-    pub heap_pack: FuncRef,
-    pub cons_pack: FuncRef,
-    pub heap_rewind: FuncRef,
-    pub host_heap: MeteredImport,
-    pub host_call: MeteredImport,
-    pub pdict_get_bytes: FuncRef,
-    pub pdict_put_bytes: FuncRef,
-    pub pdict_erase_bytes: FuncRef,
-    pub table_get_bytes: FuncRef,
-    pub table_put_bytes: FuncRef,
-    pub table_remove_bytes: FuncRef,
-    pub ordered_next_bytes: FuncRef,
-    pub atomic_u64: FuncRef,
-    pub pdict_get_u64_bytes: FuncRef,
-    pub table_get_u64_bytes: FuncRef,
-    pub heap_unpack: FuncRef,
-    pub deep_clone: FuncRef,
+pub(super) struct RuntimeHelperIds {
+    ptr_ty: types::Type,
+    safepoint: Option<FuncId>,
+    grow_stack: Option<FuncId>,
+    frem_f32: Option<FuncId>,
+    frem_f64: Option<FuncId>,
+    print: Option<FuncId>,
+    wide_op: Option<FuncId>,
+    binary_new: Option<FuncId>,
+    binary_clone: Option<FuncId>,
+    binary_push: Option<FuncId>,
+    binary_push_pair: Option<FuncId>,
+    binary_from_u64: Option<FuncId>,
+    binary_from_u64_concat: Option<FuncId>,
+    binary_push_u64: Option<FuncId>,
+    dispatch_lookup: Option<FuncId>,
+    dispatch_lookup_params: Option<FuncId>,
+    binary_concat: Option<FuncId>,
+    binary_eq: Option<FuncId>,
+    binary_slice: Option<FuncId>,
+    binary_slice_u64_moved: Option<FuncId>,
+    binary_pack_u64: Option<FuncId>,
+    vec_new: Option<FuncId>,
+    vec_clone: Option<FuncId>,
+    vec_len: Option<FuncId>,
+    vec_cap: Option<FuncId>,
+    vec_push1: Option<FuncId>,
+    vec_push_tmp: Option<FuncId>,
+    vec_push_tmp_len: Option<FuncId>,
+    vec_set1: Option<FuncId>,
+    vec_set_tmp: Option<FuncId>,
+    vec_insert1: Option<FuncId>,
+    vec_insert_tmp: Option<FuncId>,
+    vec_eq: Option<FuncId>,
+    vec_slice: Option<FuncId>,
+    vec_from: Option<FuncId>,
+    vec_clear: Option<FuncId>,
+    vec_reserve: Option<FuncId>,
+    vec_extend: Option<FuncId>,
+    vec_truncate: Option<FuncId>,
+    vec_reverse: Option<FuncId>,
+    vec_swap: Option<FuncId>,
+    vec_pop: Option<FuncId>,
+    vec_remove: Option<FuncId>,
+    map_string_key: Option<FuncId>,
+    map_new: Option<FuncId>,
+    map_clone: Option<FuncId>,
+    map_len: Option<FuncId>,
+    map_at: Option<FuncId>,
+    map_put1: Option<FuncId>,
+    map_get1: Option<FuncId>,
+    map_get_text1: Option<FuncId>,
+    map_get_text_tmp: Option<FuncId>,
+    map_remove1: Option<FuncId>,
+    map_put_tmp: Option<FuncId>,
+    map_get_tmp: Option<FuncId>,
+    map_remove_tmp: Option<FuncId>,
+    map_eq: Option<FuncId>,
+    text_clone: Option<FuncId>,
+    text_len: Option<FuncId>,
+    text_eq: Option<FuncId>,
+    text_append_word: Option<FuncId>,
+    text_concat: Option<FuncId>,
+    text_slice: Option<FuncId>,
+    text_splice: Option<FuncId>,
+    text_truncate: Option<FuncId>,
+    text_query: Option<FuncId>,
+    heap_pack: Option<FuncId>,
+    cons_pack: Option<FuncId>,
+    heap_rewind: Option<FuncId>,
+    host_heap: Option<FuncId>,
+    host_call: Option<FuncId>,
+    pdict_get_bytes: Option<FuncId>,
+    pdict_put_bytes: Option<FuncId>,
+    pdict_erase_bytes: Option<FuncId>,
+    table_get_bytes: Option<FuncId>,
+    table_put_bytes: Option<FuncId>,
+    table_remove_bytes: Option<FuncId>,
+    ordered_next_bytes: Option<FuncId>,
+    atomic_u64: Option<FuncId>,
+    pdict_get_u64_bytes: Option<FuncId>,
+    table_get_u64_bytes: Option<FuncId>,
+    heap_unpack: Option<FuncId>,
+    deep_clone: Option<FuncId>,
+    codec: Option<FuncId>,
+    value_codec: Option<FuncId>,
 }
 
+#[allow(dead_code)]
 impl RuntimeHelperIds {
-    pub(super) fn declare(module: &mut JITModule, ptr_ty: types::Type) -> Result<Self, String> {
-        let decl = |module: &mut JITModule,
-                    name: &str,
-                    params: &[types::Type],
-                    rets: &[types::Type]|
-         -> Result<FuncId, String> {
-            let mut sig = module.make_signature();
-            for &p in params {
-                sig.params.push(AbiParam::new(p));
-            }
-            for &r in rets {
-                sig.returns.push(AbiParam::new(r));
-            }
-            module
-                .declare_function(name, Linkage::Import, &sig)
-                .map_err(|e| format!("declare {name}: {e}"))
-        };
-        Ok(Self {
-            safepoint: decl(module, "cel_jit_safepoint", &[ptr_ty], &[types::I8])?,
-            grow_stack: decl(module, "cel_jit_grow_stack", &[ptr_ty, types::I64, ptr_ty], &[types::I32])?,
-            frem_f32: decl(module, "cel_jit_frem_f32", &[types::F32, types::F32], &[types::F32])?,
-            frem_f64: decl(module, "cel_jit_frem_f64", &[types::F64, types::F64], &[types::F64])?,
-            print: decl(module, "cel_jit_print", &[ptr_ty, types::I8, types::I64], &[])?,
-            wide_op: decl(
-                module,
-                "cel_jit_wide_op",
-                &[ptr_ty, types::I32, types::I64, types::I64, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            binary_new: decl(module, "cel_jit_binary_new", &[ptr_ty], &[types::I64])?,
-            binary_clone: decl(module, "cel_jit_binary_clone", &[ptr_ty, types::I64], &[types::I64])?,
-            binary_push: decl(
-                module,
-                "cel_jit_binary_push",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            binary_push_pair: decl(module, "cel_jit_binary_push_pair",
-                &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64])?,
-            binary_from_u64: decl(module, "cel_jit_binary_from_u64",
-                &[ptr_ty, types::I64, types::I8], &[types::I64])?,
-            binary_from_u64_concat: decl(module, "cel_jit_binary_from_u64_concat",
-                &[ptr_ty, types::I64, types::I8, types::I64], &[types::I64])?,
-            binary_push_u64: decl(module, "cel_jit_binary_push_u64",
-                &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64])?,
-            dispatch_lookup: decl(module, "cel_jit_dispatch_lookup",
-                &[ptr_ty, types::I64], &[types::I32])?,
-            dispatch_lookup_params: decl(module, "cel_jit_dispatch_lookup_params",
-                &[ptr_ty, types::I64, ptr_ty], &[types::I8])?,
-            binary_concat: decl(
-                module,
-                "cel_jit_binary_concat",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            binary_eq: decl(
-                module,
-                "cel_jit_binary_eq",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            binary_slice: decl(
-                module,
-                "cel_jit_binary_slice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            binary_slice_u64_moved: decl(
-                module,
-                "cel_jit_binary_slice_u64_moved",
-                &[ptr_ty, types::I64, types::I64, types::I64],
-                &[types::I64],
-            )?,
-            binary_pack_u64: decl(
-                module,
-                "cel_jit_binary_pack_u64",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_new: decl(
-                module,
-                "cel_jit_vec_new",
-                &[ptr_ty, types::I32, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_clone: decl(module, "cel_jit_vec_clone", &[ptr_ty, types::I64], &[types::I64])?,
-            vec_len: decl(module, "cel_jit_vec_len", &[ptr_ty, types::I64], &[types::I64])?,
-            vec_cap: decl(module, "cel_jit_vec_cap", &[ptr_ty, types::I64], &[types::I64])?,
-            vec_push1: decl(
-                module,
-                "cel_jit_vec_push1",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_push_tmp: decl(
-                module,
-                "cel_jit_vec_push_tmp",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_push_tmp_len: decl(module, "cel_jit_vec_push_tmp_len", &[ptr_ty, types::I64], &[types::I64])?,
-            vec_set1: decl(
-                module,
-                "cel_jit_vec_set1",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_set_tmp: decl(
-                module,
-                "cel_jit_vec_set_tmp",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_insert1: decl(
-                module,
-                "cel_jit_vec_insert1",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_insert_tmp: decl(
-                module,
-                "cel_jit_vec_insert_tmp",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_eq: decl(
-                module,
-                "cel_jit_vec_eq",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            vec_slice: decl(
-                module,
-                "cel_jit_vec_slice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I32],
-                &[types::I64],
-            )?,
-            vec_from: decl(
-                module,
-                "cel_jit_vec_from",
-                &[ptr_ty, types::I64, types::I64, types::I32],
-                &[types::I64],
-            )?,
-            vec_clear: decl(
-                module,
-                "cel_jit_vec_clear",
-                &[ptr_ty, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_reserve: decl(
-                module,
-                "cel_jit_vec_reserve",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_extend: decl(
-                module,
-                "cel_jit_vec_extend",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I32],
-                &[types::I64],
-            )?,
-            vec_truncate: decl(
-                module,
-                "cel_jit_vec_truncate",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_reverse: decl(
-                module,
-                "cel_jit_vec_reverse",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_swap: decl(
-                module,
-                "cel_jit_vec_swap",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            vec_pop: decl(
-                module,
-                "cel_jit_vec_pop",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            vec_remove: decl(
-                module,
-                "cel_jit_vec_remove",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            map_string_key: decl(module, "cel_jit_map_string_key", &[ptr_ty, types::I64, types::I8], &[types::I64])?,
-            map_new: decl(
-                module,
-                "cel_jit_map_new",
-                &[ptr_ty, types::I32, types::I32, types::I64],
-                &[types::I64],
-            )?,
-            map_clone: decl(module, "cel_jit_map_clone", &[ptr_ty, types::I64], &[types::I64])?,
-            map_len: decl(module, "cel_jit_map_len", &[ptr_ty, types::I64], &[types::I64])?,
-            map_at: decl(module, "cel_jit_map_at", &[ptr_ty, types::I64, types::I64, types::I8], &[])?,
-            map_put1: decl(
-                module,
-                "cel_jit_map_put1",
-                &[ptr_ty, types::I64, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            map_get1: decl(
-                module,
-                "cel_jit_map_get1",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            map_get_text1: decl(
-                module,
-                "cel_jit_map_get_text1",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            map_get_text_tmp: decl(
-                module,
-                "cel_jit_map_get_text_tmp",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            map_remove1: decl(
-                module,
-                "cel_jit_map_remove1",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            map_put_tmp: decl(
-                module,
-                "cel_jit_map_put_tmp",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            map_get_tmp: decl(
-                module,
-                "cel_jit_map_get_tmp",
-                &[ptr_ty, types::I64],
-                &[types::I8],
-            )?,
-            map_remove_tmp: decl(
-                module,
-                "cel_jit_map_remove_tmp",
-                &[ptr_ty, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            map_eq: decl(
-                module,
-                "cel_jit_map_eq",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            text_clone: decl(module, "cel_jit_text_clone", &[ptr_ty, types::I64], &[types::I64])?,
-            text_len: decl(module, "cel_jit_text_len", &[ptr_ty, types::I64], &[types::I64])?,
-            text_eq: decl(
-                module,
-                "cel_jit_text_eq",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I8],
-            )?,
-            text_append_word: decl(module, "cel_jit_text_append_word",
-                &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64])?,
-            text_concat: decl(
-                module,
-                "cel_jit_text_concat",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I8],
-                &[types::I64],
-            )?,
-            text_slice: decl(
-                module,
-                "cel_jit_text_slice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            text_splice: decl(
-                module,
-                "cel_jit_text_splice",
-                &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I64],
-                &[types::I64],
-            )?,
-            text_truncate: decl(
-                module,
-                "cel_jit_text_truncate",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I64],
-            )?,
-            text_query: decl(
-                module,
-                "cel_jit_text_query",
-                &[ptr_ty, types::I64, types::I64, types::I8],
-                &[types::I8],
-            )?,
-            heap_pack: decl(
-                module,
-                "cel_jit_heap_pack",
-                &[ptr_ty, types::I32, types::I8],
-                &[types::I64],
-            )?,
-            cons_pack: decl(
-                module,
-                "cel_jit_cons_pack",
-                &[ptr_ty, types::I64, types::I64],
-                &[types::I64],
-            )?,
-            heap_rewind: decl(
-                module,
-                "cel_jit_heap_rewind",
-                &[ptr_ty, types::I64, types::I64],
-                &[],
-            )?,
-            host_heap: decl(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8])?,
-            host_call: decl(module, "cel_jit_host_call", &[ptr_ty, types::I32], &[types::I8])?,
-            pdict_get_bytes: decl(module, "cel_jit_pdict_get_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8])?,
-            pdict_put_bytes: decl(module, "cel_jit_pdict_put_bytes", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            pdict_erase_bytes: decl(module, "cel_jit_pdict_erase_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            table_get_bytes: decl(module, "cel_jit_table_get_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            table_put_bytes: decl(module, "cel_jit_table_put_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            table_remove_bytes: decl(module, "cel_jit_table_remove_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            ordered_next_bytes: decl(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8])?,
-            atomic_u64: decl(module, "cel_jit_atomic_u64", &[ptr_ty, types::I8, types::I64, types::I64], &[types::I8])?,
-            pdict_get_u64_bytes: decl(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            table_get_u64_bytes: decl(module, "cel_jit_table_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8])?,
-            heap_unpack: decl(
-                module,
-                "cel_jit_heap_unpack",
-                &[ptr_ty, types::I64, types::I8, types::I32],
-                &[types::I8],
-            )?,
-            deep_clone: decl(
-                module,
-                "cel_jit_deep_clone",
-                &[ptr_ty, types::I32],
-                &[],
-            )?,
-            codec: decl(module, "cel_jit_codec", &[ptr_ty, types::I32, types::I64], &[types::I8])?,
-            value_codec: decl(module, "cel_jit_value_codec", &[ptr_ty, types::I32], &[types::I8])?,
-        })
-    }
-
-    fn declare_in_func(&self, module: &mut JITModule, func: &mut cranelift_codegen::ir::Function, fuel: Counter) -> RuntimeHelperRefs {
-        RuntimeHelperRefs {
-            safepoint: MeteredImport::new(module.declare_func_in_func(self.safepoint, func), fuel),
-            frem_f32: module.declare_func_in_func(self.frem_f32, func),
-            frem_f64: module.declare_func_in_func(self.frem_f64, func),
-            print: module.declare_func_in_func(self.print, func),
-            wide_op: module.declare_func_in_func(self.wide_op, func),
-            binary_new: module.declare_func_in_func(self.binary_new, func),
-            binary_clone: module.declare_func_in_func(self.binary_clone, func),
-            binary_push: module.declare_func_in_func(self.binary_push, func),
-            binary_push_pair: module.declare_func_in_func(self.binary_push_pair, func),
-            binary_from_u64: module.declare_func_in_func(self.binary_from_u64, func),
-            binary_from_u64_concat: module.declare_func_in_func(self.binary_from_u64_concat, func),
-            binary_push_u64: module.declare_func_in_func(self.binary_push_u64, func),
-            dispatch_lookup: module.declare_func_in_func(self.dispatch_lookup, func),
-            dispatch_lookup_params: module.declare_func_in_func(self.dispatch_lookup_params, func),
-            binary_concat: module.declare_func_in_func(self.binary_concat, func),
-            binary_eq: module.declare_func_in_func(self.binary_eq, func),
-            binary_slice: module.declare_func_in_func(self.binary_slice, func),
-            binary_slice_u64_moved: module.declare_func_in_func(self.binary_slice_u64_moved, func),
-            binary_pack_u64: module.declare_func_in_func(self.binary_pack_u64, func),
-            vec_new: module.declare_func_in_func(self.vec_new, func),
-            vec_clone: module.declare_func_in_func(self.vec_clone, func),
-            vec_len: module.declare_func_in_func(self.vec_len, func),
-            vec_cap: module.declare_func_in_func(self.vec_cap, func),
-            vec_push1: module.declare_func_in_func(self.vec_push1, func),
-            vec_push_tmp: module.declare_func_in_func(self.vec_push_tmp, func),
-            vec_push_tmp_len: module.declare_func_in_func(self.vec_push_tmp_len, func),
-            vec_set1: module.declare_func_in_func(self.vec_set1, func),
-            vec_set_tmp: module.declare_func_in_func(self.vec_set_tmp, func),
-            vec_insert1: module.declare_func_in_func(self.vec_insert1, func),
-            vec_insert_tmp: module.declare_func_in_func(self.vec_insert_tmp, func),
-            vec_eq: module.declare_func_in_func(self.vec_eq, func),
-            vec_slice: module.declare_func_in_func(self.vec_slice, func),
-            vec_from: module.declare_func_in_func(self.vec_from, func),
-            vec_clear: module.declare_func_in_func(self.vec_clear, func),
-            vec_reserve: module.declare_func_in_func(self.vec_reserve, func),
-            vec_extend: module.declare_func_in_func(self.vec_extend, func),
-            vec_truncate: module.declare_func_in_func(self.vec_truncate, func),
-            vec_reverse: module.declare_func_in_func(self.vec_reverse, func),
-            vec_swap: module.declare_func_in_func(self.vec_swap, func),
-            vec_pop: module.declare_func_in_func(self.vec_pop, func),
-            vec_remove: module.declare_func_in_func(self.vec_remove, func),
-            map_new: module.declare_func_in_func(self.map_new, func),
-            map_string_key: module.declare_func_in_func(self.map_string_key, func),
-            map_clone: module.declare_func_in_func(self.map_clone, func),
-            map_len: module.declare_func_in_func(self.map_len, func),
-            map_at: MeteredImport::new(module.declare_func_in_func(self.map_at, func), fuel),
-            map_put1: module.declare_func_in_func(self.map_put1, func),
-            map_get1: module.declare_func_in_func(self.map_get1, func),
-            map_get_text1: module.declare_func_in_func(self.map_get_text1, func),
-            map_get_text_tmp: module.declare_func_in_func(self.map_get_text_tmp, func),
-            map_remove1: module.declare_func_in_func(self.map_remove1, func),
-            map_put_tmp: module.declare_func_in_func(self.map_put_tmp, func),
-            map_get_tmp: module.declare_func_in_func(self.map_get_tmp, func),
-            map_remove_tmp: module.declare_func_in_func(self.map_remove_tmp, func),
-            map_eq: module.declare_func_in_func(self.map_eq, func),
-            text_clone: module.declare_func_in_func(self.text_clone, func),
-            text_len: module.declare_func_in_func(self.text_len, func),
-            text_eq: module.declare_func_in_func(self.text_eq, func),
-            text_concat: module.declare_func_in_func(self.text_concat, func),
-            text_append_word: module.declare_func_in_func(self.text_append_word, func),
-            text_slice: module.declare_func_in_func(self.text_slice, func),
-            text_splice: module.declare_func_in_func(self.text_splice, func),
-            text_truncate: module.declare_func_in_func(self.text_truncate, func),
-            text_query: module.declare_func_in_func(self.text_query, func),
-            heap_pack: module.declare_func_in_func(self.heap_pack, func),
-            cons_pack: module.declare_func_in_func(self.cons_pack, func),
-            heap_rewind: module.declare_func_in_func(self.heap_rewind, func),
-            host_heap: MeteredImport::new(module.declare_func_in_func(self.host_heap, func), fuel),
-            host_call: MeteredImport::new(module.declare_func_in_func(self.host_call, func), fuel),
-            pdict_get_bytes: module.declare_func_in_func(self.pdict_get_bytes, func),
-            pdict_put_bytes: module.declare_func_in_func(self.pdict_put_bytes, func),
-            pdict_erase_bytes: module.declare_func_in_func(self.pdict_erase_bytes, func),
-            table_get_bytes: module.declare_func_in_func(self.table_get_bytes, func),
-            table_put_bytes: module.declare_func_in_func(self.table_put_bytes, func),
-            table_remove_bytes: module.declare_func_in_func(self.table_remove_bytes, func),
-            ordered_next_bytes: module.declare_func_in_func(self.ordered_next_bytes, func),
-            atomic_u64: module.declare_func_in_func(self.atomic_u64, func),
-            pdict_get_u64_bytes: module.declare_func_in_func(self.pdict_get_u64_bytes, func),
-            table_get_u64_bytes: module.declare_func_in_func(self.table_get_u64_bytes, func),
-            heap_unpack: module.declare_func_in_func(self.heap_unpack, func),
-            deep_clone: module.declare_func_in_func(self.deep_clone, func),
-            codec: MeteredImport::new(module.declare_func_in_func(self.codec, func), fuel),
-            value_codec: MeteredImport::new(module.declare_func_in_func(self.value_codec, func), fuel),
+    pub(super) fn new(ptr_ty: types::Type) -> Self {
+        Self {
+            ptr_ty,
+            safepoint: None,
+            grow_stack: None,
+            frem_f32: None,
+            frem_f64: None,
+            print: None,
+            wide_op: None,
+            binary_new: None,
+            binary_clone: None,
+            binary_push: None,
+            binary_push_pair: None,
+            binary_from_u64: None,
+            binary_from_u64_concat: None,
+            binary_push_u64: None,
+            dispatch_lookup: None,
+            dispatch_lookup_params: None,
+            binary_concat: None,
+            binary_eq: None,
+            binary_slice: None,
+            binary_slice_u64_moved: None,
+            binary_pack_u64: None,
+            vec_new: None,
+            vec_clone: None,
+            vec_len: None,
+            vec_cap: None,
+            vec_push1: None,
+            vec_push_tmp: None,
+            vec_push_tmp_len: None,
+            vec_set1: None,
+            vec_set_tmp: None,
+            vec_insert1: None,
+            vec_insert_tmp: None,
+            vec_eq: None,
+            vec_slice: None,
+            vec_from: None,
+            vec_clear: None,
+            vec_reserve: None,
+            vec_extend: None,
+            vec_truncate: None,
+            vec_reverse: None,
+            vec_swap: None,
+            vec_pop: None,
+            vec_remove: None,
+            map_string_key: None,
+            map_new: None,
+            map_clone: None,
+            map_len: None,
+            map_at: None,
+            map_put1: None,
+            map_get1: None,
+            map_get_text1: None,
+            map_get_text_tmp: None,
+            map_remove1: None,
+            map_put_tmp: None,
+            map_get_tmp: None,
+            map_remove_tmp: None,
+            map_eq: None,
+            text_clone: None,
+            text_len: None,
+            text_eq: None,
+            text_append_word: None,
+            text_concat: None,
+            text_slice: None,
+            text_splice: None,
+            text_truncate: None,
+            text_query: None,
+            heap_pack: None,
+            cons_pack: None,
+            heap_rewind: None,
+            host_heap: None,
+            host_call: None,
+            pdict_get_bytes: None,
+            pdict_put_bytes: None,
+            pdict_erase_bytes: None,
+            table_get_bytes: None,
+            table_put_bytes: None,
+            table_remove_bytes: None,
+            ordered_next_bytes: None,
+            atomic_u64: None,
+            pdict_get_u64_bytes: None,
+            table_get_u64_bytes: None,
+            heap_unpack: None,
+            deep_clone: None,
+            codec: None,
+            value_codec: None,
         }
+    }
+    fn id_safepoint(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.safepoint.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_safepoint", &[ptr_ty], &[types::I8]))
+    }
+    fn id_grow_stack(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.grow_stack.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_grow_stack", &[ptr_ty, types::I64, ptr_ty], &[types::I32]))
+    }
+    fn id_frem_f32(&mut self, module: &mut JITModule) -> FuncId {
+        *self.frem_f32.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_frem_f32", &[types::F32, types::F32], &[types::F32]))
+    }
+    fn id_frem_f64(&mut self, module: &mut JITModule) -> FuncId {
+        *self.frem_f64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_frem_f64", &[types::F64, types::F64], &[types::F64]))
+    }
+    fn id_print(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.print.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_print", &[ptr_ty, types::I8, types::I64], &[]))
+    }
+    fn id_wide_op(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.wide_op.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_wide_op", &[ptr_ty, types::I32, types::I64, types::I64, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_binary_new(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_new", &[ptr_ty], &[types::I64]))
+    }
+    fn id_binary_clone(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_clone", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_binary_push(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_push.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_binary_push_pair(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_push_pair.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push_pair", &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64]))
+    }
+    fn id_binary_from_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_from_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_from_u64", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_binary_from_u64_concat(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_from_u64_concat.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_from_u64_concat", &[ptr_ty, types::I64, types::I8, types::I64], &[types::I64]))
+    }
+    fn id_binary_push_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_push_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push_u64", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_dispatch_lookup(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.dispatch_lookup.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_dispatch_lookup", &[ptr_ty, types::I64], &[types::I32]))
+    }
+    fn id_dispatch_lookup_params(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.dispatch_lookup_params.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_dispatch_lookup_params", &[ptr_ty, types::I64, ptr_ty], &[types::I8]))
+    }
+    fn id_binary_concat(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_concat.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_concat", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_binary_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_binary_slice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_slice", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_binary_slice_u64_moved(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_slice_u64_moved.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_slice_u64_moved", &[ptr_ty, types::I64, types::I64, types::I64], &[types::I64]))
+    }
+    fn id_binary_pack_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_pack_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_pack_u64", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_new(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_new", &[ptr_ty, types::I32, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_clone(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_clone", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_vec_len(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_len.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_len", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_vec_cap(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_cap.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_cap", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_vec_push1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_push1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_push_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_push_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push_tmp", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_push_tmp_len(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_push_tmp_len.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push_tmp_len", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_vec_set1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_set1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_set1", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_set_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_set_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_set_tmp", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_insert1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_insert1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_insert1", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_insert_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_insert_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_insert_tmp", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_vec_slice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_slice", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I32], &[types::I64]))
+    }
+    fn id_vec_from(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_from.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_from", &[ptr_ty, types::I64, types::I64, types::I32], &[types::I64]))
+    }
+    fn id_vec_clear(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_clear.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_clear", &[ptr_ty, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_reserve(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_reserve.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_reserve", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_extend(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_extend.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_extend", &[ptr_ty, types::I64, types::I64, types::I8, types::I32], &[types::I64]))
+    }
+    fn id_vec_truncate(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_truncate.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_truncate", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_reverse(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_reverse.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_reverse", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_swap(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_swap.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_swap", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_vec_pop(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_pop.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_pop", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_vec_remove(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_remove.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_remove", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_map_string_key(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_string_key.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_string_key", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_new(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_new", &[ptr_ty, types::I32, types::I32, types::I64], &[types::I64]))
+    }
+    fn id_map_clone(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_clone", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_map_len(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_len.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_len", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_map_at(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_at.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_at", &[ptr_ty, types::I64, types::I64, types::I8], &[]))
+    }
+    fn id_map_put1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_put1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_put1", &[ptr_ty, types::I64, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_get1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_get1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_get1", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_map_get_text1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_get_text1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_get_text1", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_map_get_text_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_get_text_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_get_text_tmp", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_map_remove1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_remove1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_put_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_put_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_put_tmp", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_get_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_get_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_get_tmp", &[ptr_ty, types::I64], &[types::I8]))
+    }
+    fn id_map_remove_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_remove_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove_tmp", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_text_clone(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_clone", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_text_len(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_len.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_len", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_text_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_text_append_word(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_append_word.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_append_word", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_text_concat(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_concat.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_concat", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_text_slice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_slice", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_text_splice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_splice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_splice", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I64], &[types::I64]))
+    }
+    fn id_text_truncate(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_truncate.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_truncate", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_text_query(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_query.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_query", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I8]))
+    }
+    fn id_heap_pack(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.heap_pack.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_pack", &[ptr_ty, types::I32, types::I8], &[types::I64]))
+    }
+    fn id_cons_pack(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.cons_pack.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_cons_pack", &[ptr_ty, types::I64, types::I64], &[types::I64]))
+    }
+    fn id_heap_rewind(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.heap_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_rewind", &[ptr_ty, types::I64, types::I64], &[]))
+    }
+    fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.host_heap.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8]))
+    }
+    fn id_host_call(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.host_call.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_host_call", &[ptr_ty, types::I32], &[types::I8]))
+    }
+    fn id_pdict_get_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_get_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_pdict_put_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_put_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_put_bytes", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_pdict_erase_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_erase_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_erase_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_table_get_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.table_get_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_get_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_table_put_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.table_put_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_put_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_table_remove_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.table_remove_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_remove_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_ordered_next_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.ordered_next_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_atomic_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.atomic_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_atomic_u64", &[ptr_ty, types::I8, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_pdict_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_table_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.table_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_heap_unpack(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.heap_unpack.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_unpack", &[ptr_ty, types::I64, types::I8, types::I32], &[types::I8]))
+    }
+    fn id_deep_clone(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.deep_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_deep_clone", &[ptr_ty, types::I32], &[]))
+    }
+    fn id_codec(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.codec.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_codec", &[ptr_ty, types::I32, types::I64], &[types::I8]))
+    }
+    fn id_value_codec(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.value_codec.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_value_codec", &[ptr_ty, types::I32], &[types::I8]))
+    }
+    pub(super) fn grow_stack_in_func(&mut self, module: &mut JITModule, func: &mut cranelift_codegen::ir::Function, fuel: Counter) -> MeteredImport {
+        let id = self.id_grow_stack(module);
+        MeteredImport::new(module.declare_func_in_func(id, func), fuel)
+    }
+}
+
+#[allow(dead_code)]
+pub(super) struct RuntimeHelperRefs<'a> {
+    module: &'a mut JITModule,
+    ids: &'a mut RuntimeHelperIds,
+    fuel: Counter,
+    pub safepoint: MeteredImport,
+    frem_f32: Option<FuncRef>,
+    frem_f64: Option<FuncRef>,
+    print: Option<FuncRef>,
+    wide_op: Option<FuncRef>,
+    binary_new: Option<FuncRef>,
+    binary_clone: Option<FuncRef>,
+    binary_push: Option<FuncRef>,
+    binary_push_pair: Option<FuncRef>,
+    binary_from_u64: Option<FuncRef>,
+    binary_from_u64_concat: Option<FuncRef>,
+    binary_push_u64: Option<FuncRef>,
+    dispatch_lookup: Option<FuncRef>,
+    dispatch_lookup_params: Option<FuncRef>,
+    binary_concat: Option<FuncRef>,
+    binary_eq: Option<FuncRef>,
+    binary_slice: Option<FuncRef>,
+    binary_slice_u64_moved: Option<FuncRef>,
+    binary_pack_u64: Option<FuncRef>,
+    vec_new: Option<FuncRef>,
+    vec_clone: Option<FuncRef>,
+    vec_len: Option<FuncRef>,
+    vec_cap: Option<FuncRef>,
+    vec_push1: Option<FuncRef>,
+    vec_push_tmp: Option<FuncRef>,
+    vec_push_tmp_len: Option<FuncRef>,
+    vec_set1: Option<FuncRef>,
+    vec_set_tmp: Option<FuncRef>,
+    vec_insert1: Option<FuncRef>,
+    vec_insert_tmp: Option<FuncRef>,
+    vec_eq: Option<FuncRef>,
+    vec_slice: Option<FuncRef>,
+    vec_from: Option<FuncRef>,
+    vec_clear: Option<FuncRef>,
+    vec_reserve: Option<FuncRef>,
+    vec_extend: Option<FuncRef>,
+    vec_truncate: Option<FuncRef>,
+    vec_reverse: Option<FuncRef>,
+    vec_swap: Option<FuncRef>,
+    vec_pop: Option<FuncRef>,
+    vec_remove: Option<FuncRef>,
+    map_string_key: Option<FuncRef>,
+    map_new: Option<FuncRef>,
+    map_clone: Option<FuncRef>,
+    map_len: Option<FuncRef>,
+    map_at: Option<FuncRef>,
+    map_put1: Option<FuncRef>,
+    map_get1: Option<FuncRef>,
+    map_get_text1: Option<FuncRef>,
+    map_get_text_tmp: Option<FuncRef>,
+    map_remove1: Option<FuncRef>,
+    map_put_tmp: Option<FuncRef>,
+    map_get_tmp: Option<FuncRef>,
+    map_remove_tmp: Option<FuncRef>,
+    map_eq: Option<FuncRef>,
+    text_clone: Option<FuncRef>,
+    text_len: Option<FuncRef>,
+    text_eq: Option<FuncRef>,
+    text_append_word: Option<FuncRef>,
+    text_concat: Option<FuncRef>,
+    text_slice: Option<FuncRef>,
+    text_splice: Option<FuncRef>,
+    text_truncate: Option<FuncRef>,
+    text_query: Option<FuncRef>,
+    heap_pack: Option<FuncRef>,
+    cons_pack: Option<FuncRef>,
+    heap_rewind: Option<FuncRef>,
+    host_heap: Option<FuncRef>,
+    host_call: Option<FuncRef>,
+    pdict_get_bytes: Option<FuncRef>,
+    pdict_put_bytes: Option<FuncRef>,
+    pdict_erase_bytes: Option<FuncRef>,
+    table_get_bytes: Option<FuncRef>,
+    table_put_bytes: Option<FuncRef>,
+    table_remove_bytes: Option<FuncRef>,
+    ordered_next_bytes: Option<FuncRef>,
+    atomic_u64: Option<FuncRef>,
+    pdict_get_u64_bytes: Option<FuncRef>,
+    table_get_u64_bytes: Option<FuncRef>,
+    heap_unpack: Option<FuncRef>,
+    deep_clone: Option<FuncRef>,
+    codec: Option<FuncRef>,
+    value_codec: Option<FuncRef>,
+}
+
+#[allow(dead_code)]
+impl<'a> RuntimeHelperRefs<'a> {
+    pub(super) fn new(module: &'a mut JITModule, ids: &'a mut RuntimeHelperIds, func: &mut cranelift_codegen::ir::Function, fuel: Counter) -> Self {
+        let sp_id = ids.id_safepoint(module);
+        let safepoint = MeteredImport::new(module.declare_func_in_func(sp_id, func), fuel);
+        Self {
+            module, ids, fuel, safepoint,
+            frem_f32: None,
+            frem_f64: None,
+            print: None,
+            wide_op: None,
+            binary_new: None,
+            binary_clone: None,
+            binary_push: None,
+            binary_push_pair: None,
+            binary_from_u64: None,
+            binary_from_u64_concat: None,
+            binary_push_u64: None,
+            dispatch_lookup: None,
+            dispatch_lookup_params: None,
+            binary_concat: None,
+            binary_eq: None,
+            binary_slice: None,
+            binary_slice_u64_moved: None,
+            binary_pack_u64: None,
+            vec_new: None,
+            vec_clone: None,
+            vec_len: None,
+            vec_cap: None,
+            vec_push1: None,
+            vec_push_tmp: None,
+            vec_push_tmp_len: None,
+            vec_set1: None,
+            vec_set_tmp: None,
+            vec_insert1: None,
+            vec_insert_tmp: None,
+            vec_eq: None,
+            vec_slice: None,
+            vec_from: None,
+            vec_clear: None,
+            vec_reserve: None,
+            vec_extend: None,
+            vec_truncate: None,
+            vec_reverse: None,
+            vec_swap: None,
+            vec_pop: None,
+            vec_remove: None,
+            map_string_key: None,
+            map_new: None,
+            map_clone: None,
+            map_len: None,
+            map_at: None,
+            map_put1: None,
+            map_get1: None,
+            map_get_text1: None,
+            map_get_text_tmp: None,
+            map_remove1: None,
+            map_put_tmp: None,
+            map_get_tmp: None,
+            map_remove_tmp: None,
+            map_eq: None,
+            text_clone: None,
+            text_len: None,
+            text_eq: None,
+            text_append_word: None,
+            text_concat: None,
+            text_slice: None,
+            text_splice: None,
+            text_truncate: None,
+            text_query: None,
+            heap_pack: None,
+            cons_pack: None,
+            heap_rewind: None,
+            host_heap: None,
+            host_call: None,
+            pdict_get_bytes: None,
+            pdict_put_bytes: None,
+            pdict_erase_bytes: None,
+            table_get_bytes: None,
+            table_put_bytes: None,
+            table_remove_bytes: None,
+            ordered_next_bytes: None,
+            atomic_u64: None,
+            pdict_get_u64_bytes: None,
+            table_get_u64_bytes: None,
+            heap_unpack: None,
+            deep_clone: None,
+            codec: None,
+            value_codec: None,
+        }
+    }
+    #[inline] pub(super) fn frem_f32(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.frem_f32 { return r; }
+        let id = self.ids.id_frem_f32(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.frem_f32 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_frem_f32(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.frem_f32(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn frem_f64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.frem_f64 { return r; }
+        let id = self.ids.id_frem_f64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.frem_f64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_frem_f64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.frem_f64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn print(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.print { return r; }
+        let id = self.ids.id_print(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.print = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_print(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.print(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn wide_op(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.wide_op { return r; }
+        let id = self.ids.id_wide_op(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.wide_op = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_wide_op(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.wide_op(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_new { return r; }
+        let id = self.ids.id_binary_new(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_new = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_new(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_new(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_clone { return r; }
+        let id = self.ids.id_binary_clone(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_clone = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_clone(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_clone(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_push(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_push { return r; }
+        let id = self.ids.id_binary_push(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_push = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_push(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_push(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_push_pair(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_push_pair { return r; }
+        let id = self.ids.id_binary_push_pair(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_push_pair = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_push_pair(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_push_pair(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_from_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_from_u64 { return r; }
+        let id = self.ids.id_binary_from_u64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_from_u64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_from_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_from_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_from_u64_concat(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_from_u64_concat { return r; }
+        let id = self.ids.id_binary_from_u64_concat(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_from_u64_concat = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_from_u64_concat(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_from_u64_concat(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_push_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_push_u64 { return r; }
+        let id = self.ids.id_binary_push_u64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_push_u64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_push_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_push_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn dispatch_lookup(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.dispatch_lookup { return r; }
+        let id = self.ids.id_dispatch_lookup(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.dispatch_lookup = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_dispatch_lookup(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.dispatch_lookup(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn dispatch_lookup_params(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.dispatch_lookup_params { return r; }
+        let id = self.ids.id_dispatch_lookup_params(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.dispatch_lookup_params = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_dispatch_lookup_params(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.dispatch_lookup_params(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_concat(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_concat { return r; }
+        let id = self.ids.id_binary_concat(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_concat = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_concat(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_concat(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_eq { return r; }
+        let id = self.ids.id_binary_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_slice { return r; }
+        let id = self.ids.id_binary_slice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_slice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_slice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_slice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_slice_u64_moved(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_slice_u64_moved { return r; }
+        let id = self.ids.id_binary_slice_u64_moved(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_slice_u64_moved = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_slice_u64_moved(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_slice_u64_moved(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_pack_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_pack_u64 { return r; }
+        let id = self.ids.id_binary_pack_u64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_pack_u64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_pack_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_pack_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_new { return r; }
+        let id = self.ids.id_vec_new(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_new = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_new(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_new(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_clone { return r; }
+        let id = self.ids.id_vec_clone(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_clone = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_clone(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_clone(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_len(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_len { return r; }
+        let id = self.ids.id_vec_len(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_len = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_len(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_len(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_cap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_cap { return r; }
+        let id = self.ids.id_vec_cap(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_cap = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_cap(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_cap(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_push1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_push1 { return r; }
+        let id = self.ids.id_vec_push1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_push1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_push1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_push1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_push_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_push_tmp { return r; }
+        let id = self.ids.id_vec_push_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_push_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_push_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_push_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_push_tmp_len(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_push_tmp_len { return r; }
+        let id = self.ids.id_vec_push_tmp_len(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_push_tmp_len = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_push_tmp_len(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_push_tmp_len(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_set1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_set1 { return r; }
+        let id = self.ids.id_vec_set1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_set1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_set1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_set1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_set_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_set_tmp { return r; }
+        let id = self.ids.id_vec_set_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_set_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_set_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_set_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_insert1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_insert1 { return r; }
+        let id = self.ids.id_vec_insert1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_insert1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_insert1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_insert1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_insert_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_insert_tmp { return r; }
+        let id = self.ids.id_vec_insert_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_insert_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_insert_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_insert_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_eq { return r; }
+        let id = self.ids.id_vec_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_slice { return r; }
+        let id = self.ids.id_vec_slice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_slice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_slice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_slice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_from(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_from { return r; }
+        let id = self.ids.id_vec_from(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_from = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_from(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_from(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_clear(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_clear { return r; }
+        let id = self.ids.id_vec_clear(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_clear = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_clear(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_clear(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_reserve(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_reserve { return r; }
+        let id = self.ids.id_vec_reserve(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_reserve = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_reserve(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_reserve(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_extend(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_extend { return r; }
+        let id = self.ids.id_vec_extend(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_extend = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_extend(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_extend(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_truncate(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_truncate { return r; }
+        let id = self.ids.id_vec_truncate(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_truncate = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_truncate(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_truncate(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_reverse(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_reverse { return r; }
+        let id = self.ids.id_vec_reverse(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_reverse = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_reverse(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_reverse(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_swap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_swap { return r; }
+        let id = self.ids.id_vec_swap(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_swap = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_swap(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_swap(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_pop(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_pop { return r; }
+        let id = self.ids.id_vec_pop(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_pop = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_pop(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_pop(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_remove(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_remove { return r; }
+        let id = self.ids.id_vec_remove(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_remove = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_remove(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_remove(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_string_key(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_string_key { return r; }
+        let id = self.ids.id_map_string_key(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_string_key = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_string_key(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_string_key(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_new { return r; }
+        let id = self.ids.id_map_new(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_new = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_new(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_new(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_clone { return r; }
+        let id = self.ids.id_map_clone(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_clone = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_clone(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_clone(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_len(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_len { return r; }
+        let id = self.ids.id_map_len(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_len = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_len(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_len(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_at(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_at { return r; }
+        let id = self.ids.id_map_at(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_at = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_at(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_at(builder.func);
+        MeteredImport::new(fref, self.fuel).call(builder, args)
+    }
+    #[inline] pub(super) fn map_put1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_put1 { return r; }
+        let id = self.ids.id_map_put1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_put1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_put1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_put1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_get1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_get1 { return r; }
+        let id = self.ids.id_map_get1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_get1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_get1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_get1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_get_text1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_get_text1 { return r; }
+        let id = self.ids.id_map_get_text1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_get_text1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_get_text1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_get_text1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_get_text_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_get_text_tmp { return r; }
+        let id = self.ids.id_map_get_text_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_get_text_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_get_text_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_get_text_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_remove1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_remove1 { return r; }
+        let id = self.ids.id_map_remove1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_remove1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_remove1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_remove1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_put_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_put_tmp { return r; }
+        let id = self.ids.id_map_put_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_put_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_put_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_put_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_get_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_get_tmp { return r; }
+        let id = self.ids.id_map_get_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_get_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_get_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_get_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_remove_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_remove_tmp { return r; }
+        let id = self.ids.id_map_remove_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_remove_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_remove_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_remove_tmp(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_eq { return r; }
+        let id = self.ids.id_map_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_clone { return r; }
+        let id = self.ids.id_text_clone(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_clone = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_clone(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_clone(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_len(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_len { return r; }
+        let id = self.ids.id_text_len(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_len = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_len(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_len(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_eq { return r; }
+        let id = self.ids.id_text_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_append_word(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_append_word { return r; }
+        let id = self.ids.id_text_append_word(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_append_word = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_append_word(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_append_word(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_concat(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_concat { return r; }
+        let id = self.ids.id_text_concat(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_concat = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_concat(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_concat(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_slice { return r; }
+        let id = self.ids.id_text_slice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_slice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_slice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_slice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_splice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_splice { return r; }
+        let id = self.ids.id_text_splice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_splice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_splice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_splice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_truncate(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_truncate { return r; }
+        let id = self.ids.id_text_truncate(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_truncate = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_truncate(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_truncate(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_query(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_query { return r; }
+        let id = self.ids.id_text_query(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_query = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_query(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_query(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn heap_pack(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.heap_pack { return r; }
+        let id = self.ids.id_heap_pack(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.heap_pack = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_heap_pack(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.heap_pack(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn cons_pack(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.cons_pack { return r; }
+        let id = self.ids.id_cons_pack(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.cons_pack = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_cons_pack(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.cons_pack(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn heap_rewind(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.heap_rewind { return r; }
+        let id = self.ids.id_heap_rewind(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.heap_rewind = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_heap_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.heap_rewind(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn host_heap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.host_heap { return r; }
+        let id = self.ids.id_host_heap(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.host_heap = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_host_heap(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.host_heap(builder.func);
+        MeteredImport::new(fref, self.fuel).call(builder, args)
+    }
+    #[inline] pub(super) fn host_call(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.host_call { return r; }
+        let id = self.ids.id_host_call(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.host_call = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_host_call(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.host_call(builder.func);
+        MeteredImport::new(fref, self.fuel).call(builder, args)
+    }
+    #[inline] pub(super) fn pdict_get_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_get_bytes { return r; }
+        let id = self.ids.id_pdict_get_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_get_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_get_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_get_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_put_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_put_bytes { return r; }
+        let id = self.ids.id_pdict_put_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_put_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_put_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_put_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_erase_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_erase_bytes { return r; }
+        let id = self.ids.id_pdict_erase_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_erase_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_erase_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_erase_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn table_get_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.table_get_bytes { return r; }
+        let id = self.ids.id_table_get_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.table_get_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_table_get_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.table_get_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn table_put_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.table_put_bytes { return r; }
+        let id = self.ids.id_table_put_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.table_put_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_table_put_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.table_put_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn table_remove_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.table_remove_bytes { return r; }
+        let id = self.ids.id_table_remove_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.table_remove_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_table_remove_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.table_remove_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn ordered_next_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.ordered_next_bytes { return r; }
+        let id = self.ids.id_ordered_next_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.ordered_next_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_ordered_next_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.ordered_next_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn atomic_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.atomic_u64 { return r; }
+        let id = self.ids.id_atomic_u64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.atomic_u64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_atomic_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.atomic_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_get_u64_bytes { return r; }
+        let id = self.ids.id_pdict_get_u64_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_get_u64_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_get_u64_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn table_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.table_get_u64_bytes { return r; }
+        let id = self.ids.id_table_get_u64_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.table_get_u64_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_table_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.table_get_u64_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn heap_unpack(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.heap_unpack { return r; }
+        let id = self.ids.id_heap_unpack(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.heap_unpack = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_heap_unpack(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.heap_unpack(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn deep_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.deep_clone { return r; }
+        let id = self.ids.id_deep_clone(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.deep_clone = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_deep_clone(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.deep_clone(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn codec(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.codec { return r; }
+        let id = self.ids.id_codec(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.codec = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_codec(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.codec(builder.func);
+        MeteredImport::new(fref, self.fuel).call(builder, args)
+    }
+    #[inline] pub(super) fn value_codec(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.value_codec { return r; }
+        let id = self.ids.id_value_codec(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.value_codec = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_value_codec(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.value_codec(builder.func);
+        MeteredImport::new(fref, self.fuel).call(builder, args)
     }
 }
 
@@ -988,7 +1994,7 @@ pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
         && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
 }
 
-const INLINE_BUDGET: usize = 256;
+const INLINE_BUDGET: usize = 640;
 
 fn inline_match_leaf(f: &Function) -> bool {
     if f.recoverable
@@ -999,7 +2005,7 @@ fn inline_match_leaf(f: &Function) -> bool {
             s.is_copy_value()
                 || matches!(s, ValueShape::Text | ValueShape::HeapText | ValueShape::Binary)
         })
-        || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 96
+        || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 128
     {
         return false;
     }
@@ -1123,7 +2129,89 @@ fn inline_binary_constructor_leaf(f: &Function) -> bool {
     bin_lens.get(&ret).is_some_and(|&n| n >= 1 && n <= 8)
 }
 
-fn leaf_is_alloc_free(leaf: &Function) -> bool {
+fn inline_binary_loop_leaf(f: &Function, functions: &HashMap<&str, &Function>) -> bool {
+    if f.recoverable
+        || !f.captures.is_empty()
+        || !crate::jit_fuel::ordinary(f)
+        || f.blocks.len() < 2
+        || f.blocks.len() > 6
+    {
+        return false;
+    }
+    let total_ops: usize = f.blocks.iter().map(|b| b.operations.len()).sum();
+    if total_ops > 32 {
+        return false;
+    }
+    if !f.signature.result.as_ref().is_some_and(|r| r.is_copy_value()) {
+        return false;
+    }
+    let mut has_binary_param = false;
+    for &p in &f.parameters {
+        if f.kinds[p.0] == ValueShape::Binary {
+            has_binary_param = true;
+        } else if !f.kinds[p.0].is_copy_value() {
+            return false;
+        }
+    }
+    if !has_binary_param {
+        return false;
+    }
+    for b in &f.blocks {
+        if !matches!(
+            b.exit,
+            Some(Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_) | Exit::Trap)
+        ) {
+            return false;
+        }
+        for op in &b.operations {
+            let ok = match op {
+                Op::Const { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. } => true,
+                Op::Phi { dest, sources } => {
+                    f.kinds[dest.0].is_copy_value()
+                        || (f.kinds[dest.0] == ValueShape::Binary && {
+                            let mut root: Option<Reg> = None;
+                            let mut ok_phi = true;
+                            for &(_, s) in sources {
+                                if s == *dest {
+                                    continue;
+                                }
+                                if !f.parameters.contains(&s) {
+                                    ok_phi = false;
+                                    break;
+                                }
+                                match root {
+                                    None => root = Some(s),
+                                    Some(prev) if prev == s => {}
+                                    Some(_) => {
+                                        ok_phi = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            ok_phi && root.is_some()
+                        })
+                }
+                Op::Clone { source, .. } => f.kinds[source.0].is_copy_value(),
+                Op::Len { source, .. } | Op::Index { source, .. } => {
+                    f.kinds[source.0] == ValueShape::Binary
+                }
+                Op::Call { name, .. } => {
+                    name != &f.name
+                        && functions
+                            .get(name.as_str())
+                            .is_some_and(|callee| inline_scalar_leaf(callee))
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn leaf_is_alloc_free(leaf: &Function, functions: &HashMap<&str, &Function>) -> bool {
     leaf.blocks.iter().flat_map(|b| &b.operations).all(|lop| match lop {
         Op::Const { .. } | Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
         | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. } | Op::Make { .. }
@@ -1137,15 +2225,22 @@ fn leaf_is_alloc_free(leaf: &Function) -> bool {
         Op::Slice { source, dest, .. } => {
             leaf.kinds[source.0] == ValueShape::Binary && leaf.kinds[dest.0] == ValueShape::Binary
         }
+        Op::Call { name, .. } => {
+            name != &leaf.name
+                && functions
+                    .get(name.as_str())
+                    .is_some_and(|callee| inline_scalar_leaf(callee))
+        }
         _ => false,
     })
 }
 
-fn inline_leaf_cost(leaf: &Function) -> Option<usize> {
+fn inline_leaf_cost(leaf: &Function, functions: &HashMap<&str, &Function>) -> Option<usize> {
     (inline_scalar_leaf(leaf)
         || celc_mir::nested::small_aggregate_leaf(leaf)
         || inline_match_leaf(leaf)
-        || inline_binary_constructor_leaf(leaf))
+        || inline_binary_constructor_leaf(leaf)
+        || inline_binary_loop_leaf(leaf, functions))
         .then(|| leaf.blocks.iter().map(|b| 1 + b.operations.len()).sum())
 }
 
@@ -1160,6 +2255,7 @@ fn can_cache_inline_frames(
     callees: &HashMap<String, FuncRef>,
     elided_clones: &std::collections::HashSet<Reg>,
     binary_slice_plan: &BinarySlicePlan,
+    ephemeral_packed_regs: &std::collections::HashSet<Reg>,
 ) -> bool {
     if callees.is_empty()
         || !crate::jit_fuel::ordinary(func)
@@ -1187,9 +2283,12 @@ fn can_cache_inline_frames(
                     _ => false,
                 },
                 Op::Slice { .. } => binary_slice_plan.ephemeral.contains(&(b_idx, op_idx)),
-                Op::Call { name, .. } if callees.contains_key(name) => {
+                Op::Call { dest, name, .. } if callees.contains_key(name) => {
                     if let Some(leaf) = functions.get(name.as_str()) {
-                        if inline_leaf_cost(leaf).is_some() && leaf_is_alloc_free(leaf) {
+                        if inline_leaf_cost(leaf, functions).is_some()
+                            && (leaf_is_alloc_free(leaf, functions)
+                                || ephemeral_packed_regs.contains(dest))
+                        {
                             block_has_inline_call[b_idx] = true;
                             true
                         } else {
@@ -1283,7 +2382,7 @@ fn emit_inline_const_table(
     builder: &mut FunctionBuilder,
     ctx_ptr: ClifVal,
     fault_block: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     id: u32,
     spec: super::host_call::InlineConstTable,
     raw_arg: ClifVal,
@@ -1357,7 +2456,7 @@ fn emit_inline_const_table(
             builder.switch_to_block(slow_blk);
             store_slot(builder, ctx_ptr, OFF_ARG_SLOTS, 0, key);
             let id_v = builder.ins().iconst(types::I32, i64::from(id));
-            let call = helpers.host_call.call(builder, &[ctx_ptr, id_v]);
+            let call = helpers.call_host_call(builder, &[ctx_ptr, id_v]);
             let status = builder.inst_results(call)[0];
             let slow_ok = builder.create_block();
             builder.ins().brif(status, fault_block, &[status], slow_ok, &[]);
@@ -1380,7 +2479,7 @@ fn try_emit_branchless_scalar_leaf(
     leaf_safe_ops: &std::collections::HashSet<Reg>,
     ctx: ClifVal,
     fault: Block,
-    helpers: &RuntimeHelperRefs,
+    helpers: &mut RuntimeHelperRefs<'_>,
     texts: &mut Vec<String>,
     shapes: &mut Vec<ValueShape>,
 ) -> Result<Option<Vec<ClifVal>>, String> {
@@ -1491,7 +2590,7 @@ fn try_emit_branchless_scalar_leaf(
         leaf_safe_ops: &std::collections::HashSet<Reg>,
         ctx: ClifVal,
         fault: Block,
-        helpers: &RuntimeHelperRefs,
+        helpers: &mut RuntimeHelperRefs<'_>,
         texts: &mut Vec<String>,
         shapes: &mut Vec<ValueShape>,
     ) -> Result<ClifVal, String> {
@@ -1548,8 +2647,13 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
     caller_regs: &[Vec<ClifVal>], caller_constants: &[Option<u64>],
     caller_ranges: &super::branches::U64RangeInfo,
     caller_bin_hdrs: &HashMap<Reg, (ClifVal, ClifVal)>,
+    caller_packed_bins: &HashMap<Reg, (ClifVal, usize)>,
+    functions: &HashMap<&str, &Function>,
+    caller_depth: ClifVal,
+    next_inline_var: &mut u32,
+    ephemeral_packed_out: Option<&mut Option<(ClifVal, usize)>>,
     ctx: ClifVal, fault: Block,
-    helpers: &RuntimeHelperRefs, host_calls: &mut super::host_call::Calls,
+    helpers: &mut RuntimeHelperRefs<'_>, host_calls: &mut super::host_call::Calls,
     texts: &mut Vec<String>, shapes: &mut Vec<ValueShape>,
 ) -> Result<Vec<ClifVal>, String> {
     let mut values = vec![Vec::new(); leaf.kinds.len()];
@@ -1658,10 +2762,15 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
             packed = builder.ins().bor(packed, shifted);
         }
         let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, or_all, 255);
+        if let Some(slot) = ephemeral_packed_out {
+            super::ops::trap_if(builder, bad, fault, super::FAULT_INVALID_VALUE);
+            *slot = Some((packed, bytes.len()));
+            return Ok(vec![packed]);
+        }
         let bad_bit = builder.ins().ishl_imm(bad, 7);
         let len_const = builder.ins().iconst(types::I8, bytes.len() as i64);
         let len_and_bad = builder.ins().bor(len_const, bad_bit);
-        let call = builder.ins().call(helpers.binary_from_u64, &[ctx, packed, len_and_bad]);
+        let call = helpers.call_binary_from_u64(builder, &[ctx, packed, len_and_bad]);
         let h = builder.inst_results(call)[0];
         super::ops::check_ctx_fault(builder, ctx, fault);
         return Ok(vec![h]);
@@ -1693,7 +2802,18 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
         out
     };
     let mut param_bin_hdrs: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
+    let mut param_packed_bins: HashMap<Reg, (ClifVal, usize)> = HashMap::new();
     let mut ephemeral_slices: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
+    let has_nested_scalar_call = leaf.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(op, Op::Call { name, .. } if name != &leaf.name && functions.get(name.as_str()).is_some_and(|c| inline_scalar_leaf(c)))
+    });
+    let sub_admitted_var = has_nested_scalar_call.then(|| {
+        let v = Variable::from_u32(*next_inline_var);
+        *next_inline_var += 1;
+        builder.declare_var(v, types::I64);
+        v
+    });
+    let mut sub_depth_val: Option<ClifVal> = None;
     let single = blocks.len() == 1;
     if !single { builder.ins().jump(blocks[0], &[]); }
     let leaf_guarded = celc_mir::vector_liveness::guarded_indices(leaf);
@@ -1711,13 +2831,20 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
             }
         }
         let body = &leaf.blocks[i];
-        // Forward-only leaves have exactly one charge, at entry, just as
-        // when compiled as a separately callable function.
+        if i == 0 || schedule.headers[i] {
+            charge_block(builder, ctx, schedule.costs[i], helpers.safepoint, fault);
+        }
         if i == 0 {
-            charge_block(builder, ctx, schedule.costs[0], helpers.safepoint, fault);
+            if let Some(var) = sub_admitted_var {
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.def_var(var, zero);
+                sub_depth_val = Some(builder.ins().iadd_imm(caller_depth, -1));
+            }
             for (&param, &arg) in leaf.parameters.iter().zip(args) {
                 if leaf.kinds[param.0] == ValueShape::Binary {
-                    if let Some(&pair) = caller_bin_hdrs.get(&arg) {
+                    if let Some(&packed_info) = caller_packed_bins.get(&arg) {
+                        param_packed_bins.insert(param, packed_info);
+                    } else if let Some(&pair) = caller_bin_hdrs.get(&arg) {
                         param_bin_hdrs.insert(param, pair);
                     } else {
                         let hdr = super::ops::sequence_header(builder, ctx, values[param.0][0], super::OFF_BINARY_HEADERS_PTR);
@@ -1725,6 +2852,21 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
                         let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
                         param_bin_hdrs.insert(param, (p, l));
+                    }
+                }
+            }
+            for blk in &leaf.blocks {
+                for op in &blk.operations {
+                    if let Op::Phi { dest, sources } = op {
+                        if leaf.kinds[dest.0] == ValueShape::Binary {
+                            if let Some(&(_, root)) = sources.iter().find(|&&(_, s)| s != *dest) {
+                                if let Some(&packed_info) = param_packed_bins.get(&root) {
+                                    param_packed_bins.insert(*dest, packed_info);
+                                } else if let Some(&pair) = param_bin_hdrs.get(&root) {
+                                    param_bin_hdrs.insert(*dest, pair);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1809,6 +2951,11 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
             }
             if let Op::Len { dest, source } = op {
                 if leaf.kinds[source.0] == ValueShape::Binary {
+                    if let Some(&(_, byte_len)) = param_packed_bins.get(source) {
+                        values[dest.0] = vec![builder.ins().iconst(types::I64, byte_len as i64)];
+                        constants[dest.0] = Some(byte_len as u64);
+                        continue;
+                    }
                     let (_, l) = ephemeral_slices
                         .get(source)
                         .or_else(|| param_bin_hdrs.get(source))
@@ -1827,6 +2974,40 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                 }
             }
             if let Op::Call { dest, name, args: call_args } = op {
+                if name != &leaf.name {
+                    if let Some(&sub_leaf) = functions.get(name.as_str()).filter(|c| inline_scalar_leaf(c)) {
+                        if let (Some(var), Some(s_depth)) = (sub_admitted_var, sub_depth_val) {
+                            let combined = (super::logical_frame_bytes(leaf) + super::logical_frame_bytes(sub_leaf)).max(1) as i64;
+                            let credit = builder.use_var(var);
+                            let enough = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, credit, combined);
+                            let check_blk = builder.create_block();
+                            let ready_blk = builder.create_block();
+                            builder.set_cold_block(check_blk);
+                            builder.ins().brif(enough, ready_blk, &[], check_blk, &[]);
+                            builder.switch_to_block(check_blk);
+                            enter_frame(builder, ctx, s_depth, fault, false);
+                            let ty = builder.func.dfg.value_type(ctx);
+                            let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
+                            let limit = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_MEMORY_LIMIT);
+                            let avail = builder.ins().isub(limit, live);
+                            let exceeded = builder.ins().icmp_imm(IntCC::UnsignedLessThan, avail, combined);
+                            super::ops::trap_if(builder, exceeded, fault, super::FAULT_MEMORY);
+                            let total = builder.ins().iadd_imm(live, combined);
+                            record_memory_peak(builder, ctx, total);
+                            let new_credit = builder.ins().iconst(types::I64, combined);
+                            builder.def_var(var, new_credit);
+                            builder.ins().jump(ready_blk, &[]);
+                            builder.switch_to_block(ready_blk);
+                        }
+                        values[dest.0] = emit_inline_leaf(
+                            builder, sub_leaf, call_args, &values, &constants, &leaf_range_info,
+                            &param_bin_hdrs, &param_packed_bins, functions,
+                            sub_depth_val.unwrap_or(caller_depth), next_inline_var, None,
+                            ctx, fault, helpers, host_calls, texts, shapes,
+                        )?;
+                        continue;
+                    }
+                }
                 let id = super::host_call::intern(host_calls, name, leaf, call_args, Some(*dest))?;
                 let layout = ShapeLayout::of(&leaf.kinds[dest.0]).ok_or("unsupported inline const table result")?;
                 if let Some(spec) = super::host_call::inline_const_table_spec(host_calls, id) {
@@ -1839,7 +3020,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                 let packed = pack_slot_to_i64(builder, raw_arg, arg_ty);
                 store_slot(builder, ctx, OFF_ARG_SLOTS, 0, packed);
                 let id_v = builder.ins().iconst(types::I32, i64::from(id));
-                let call = helpers.host_call.call(builder, &[ctx, id_v]);
+                let call = helpers.call_host_call(builder, &[ctx, id_v]);
                 let status = builder.inst_results(call)[0];
                 let ok_blk = builder.create_block();
                 builder.ins().brif(status, fault, &[status], ok_blk, &[]);
@@ -1856,6 +3037,26 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                 };
             } else if let Op::Clone { dest, source } = op {
                 constants[dest.0] = constants[source.0];
+            }
+            if let Op::Index { dest, source, index } = op {
+                if leaf.kinds[source.0] == ValueShape::Binary {
+                    if let Some(&(packed, byte_len)) = param_packed_bins.get(source) {
+                        let idx_val = values[index.0][0];
+                        if !leaf_guarded.contains_key(dest) {
+                            if matches!(leaf.kinds[index.0], ValueShape::I64) {
+                                let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, idx_val, 0);
+                                super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                            }
+                            let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx_val, byte_len as i64);
+                            super::ops::trap_if(builder, oob, fault, super::FAULT_INVALID_VALUE);
+                        }
+                        let shift = builder.ins().ishl_imm(idx_val, 3);
+                        let shifted = builder.ins().ushr(packed, shift);
+                        let byte = builder.ins().band_imm(shifted, 0xff);
+                        values[dest.0] = vec![byte];
+                        continue;
+                    }
+                }
             }
             let idx_read = if let Op::Index { dest, source, .. } = op {
                 let guarded = leaf_guarded.contains_key(dest);
@@ -2023,6 +3224,160 @@ fn find_local_scratch_vec(
         }
     }
     Some((b0, op0, elem_slots, max_len, aliases))
+}
+
+fn block_in_cycle(func: &Function, start: usize) -> bool {
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack = Vec::new();
+    match &func.blocks[start].exit {
+        Some(Exit::Jump(t)) => stack.push(t.0),
+        Some(Exit::Branch { yes, no, .. }) => { stack.push(yes.0); stack.push(no.0); }
+        _ => {}
+    }
+    while let Some(b) = stack.pop() {
+        if b == start {
+            return true;
+        }
+        if visited[b] {
+            continue;
+        }
+        visited[b] = true;
+        match &func.blocks[b].exit {
+            Some(Exit::Jump(t)) => stack.push(t.0),
+            Some(Exit::Branch { yes, no, .. }) => { stack.push(yes.0); stack.push(no.0); }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_extra_cached_vecs(
+    func: &Function,
+    vector_plan: Option<&VectorPlan>,
+    exclude: Option<&std::collections::HashSet<Reg>>,
+) -> Vec<(usize, usize, u32, i64, std::collections::HashSet<Reg>)> {
+    let mut found = Vec::new();
+    if func.blocks.is_empty() {
+        return found;
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Call { name, .. } | Op::CallUnit { name, .. } if name == &func.name => {
+                    return found;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (b0, block) in func.blocks.iter().enumerate() {
+        if block_in_cycle(func, b0) {
+            continue;
+        }
+        for (op0, op) in block.operations.iter().enumerate() {
+            let Op::VecNew { dest, .. } = op else { continue };
+            if exclude.is_some_and(|ex| ex.contains(dest)) {
+                continue;
+            }
+            if found.iter().any(|(_, _, _, _, al): &(usize, usize, u32, i64, std::collections::HashSet<Reg>)| al.contains(dest)) {
+                continue;
+            }
+            let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
+                continue;
+            };
+            let Some(layout) = ShapeLayout::of(elem) else { continue };
+            let elem_slots = layout.slots.len() as u32;
+            let Ok(max_len_u) = func.kinds[dest.0].sequence_capacity() else { continue };
+            let max_len = max_len_u as i64;
+            let root_reg = *dest;
+            let mut aliases = std::collections::HashSet::new();
+            aliases.insert(root_reg);
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for blk in &func.blocks {
+                    for o in &blk.operations {
+                        match o {
+                            Op::Phi { dest: pd, sources } => {
+                                if sources.iter().any(|(_, r)| aliases.contains(r)) && aliases.insert(*pd) {
+                                    changed = true;
+                                }
+                            }
+                            Op::VecPush { dest: pd, source, .. } | Op::WithIndex { dest: pd, source, .. }
+                                if aliases.contains(source) =>
+                            {
+                                if aliases.insert(*pd) {
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let mut valid = true;
+            'check: for (bi, blk) in func.blocks.iter().enumerate() {
+                for (oi, o) in blk.operations.iter().enumerate() {
+                    match o {
+                        Op::Phi { dest: pd, sources } if aliases.contains(pd) => {
+                            if !sources.iter().all(|(_, r)| aliases.contains(r)) {
+                                valid = false;
+                                break 'check;
+                            }
+                        }
+                        Op::VecPush { dest: pd, source, value } if aliases.contains(source) => {
+                            if aliases.contains(value)
+                                || !aliases.contains(pd)
+                                || !vector_plan.is_some_and(|p| p.moves_update_source(bi, oi))
+                            {
+                                valid = false;
+                                break 'check;
+                            }
+                        }
+                        Op::WithIndex { dest: pd, source, index, value } if aliases.contains(source) => {
+                            if !func.kinds[value.0].is_copy_value()
+                                || !vector_plan.is_some_and(|p| p.moves_update_source(bi, oi))
+                                || aliases.contains(index)
+                                || aliases.contains(value)
+                                || !aliases.contains(pd)
+                            {
+                                valid = false;
+                                break 'check;
+                            }
+                        }
+                        Op::Len { source, .. } if aliases.contains(source) => {}
+                        Op::Index { source, index, .. } if aliases.contains(source) => {
+                            if aliases.contains(index) {
+                                valid = false;
+                                break 'check;
+                            }
+                        }
+                        Op::VecNew { dest: pd, .. } if *pd == root_reg => {}
+                        other => {
+                            if celc_mir::nested::operand_iter(other).any(|r| aliases.contains(&r)) {
+                                valid = false;
+                                break 'check;
+                            }
+                        }
+                    }
+                }
+                match &blk.exit {
+                    Some(Exit::Return(r)) if aliases.contains(r) => { valid = false; break 'check; }
+                    Some(Exit::Branch { condition, .. }) if aliases.contains(condition) => { valid = false; break 'check; }
+                    Some(Exit::ReturnCaptured { reply, values })
+                        if reply.iter().chain(values).any(|r| aliases.contains(r)) => { valid = false; break 'check; }
+                    _ => {}
+                }
+            }
+            if valid {
+                found.push((b0, op0, elem_slots, max_len, aliases));
+                if found.len() >= 3 {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Thread jumps/branches across pure zero-cost constant-folding blocks (e.g.
@@ -2837,6 +4192,65 @@ fn find_dead_ok_results(func: &Function, live_regs: &[bool]) -> Vec<bool> {
     dead_ok
 }
 
+fn find_ephemeral_packed_binaries(
+    func: &Function,
+    functions: &HashMap<&str, &Function>,
+    callees: &HashMap<String, FuncRef>,
+    inline_budget: usize,
+) -> std::collections::HashSet<Reg> {
+    let mut total_inline_cost = 0usize;
+    let mut candidates = std::collections::HashSet::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Call { dest, name, .. } = op {
+                if callees.contains_key(name) {
+                    if let Some(leaf) = functions.get(name.as_str()) {
+                        if let Some(cost) = inline_leaf_cost(leaf, functions) {
+                            total_inline_cost = total_inline_cost.saturating_add(cost);
+                        }
+                        if inline_binary_constructor_leaf(leaf)
+                            && func.kinds[dest.0] == ValueShape::Binary
+                        {
+                            candidates.insert(*dest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() || total_inline_cost > inline_budget {
+        return std::collections::HashSet::new();
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Call { name, .. }
+                    if callees.contains_key(name)
+                        && functions
+                            .get(name.as_str())
+                            .is_some_and(|c| inline_binary_loop_leaf(c, functions)) => {}
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        candidates.remove(&r);
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                candidates.remove(r);
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    candidates.remove(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    candidates
+}
+
 fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, (Reg, Reg)> {
     use super::host_call::DirectTableOp;
     let mut cand: Vec<Option<(usize, Reg, Reg)>> = vec![None; func.kinds.len()];
@@ -3281,7 +4695,8 @@ pub(super) fn compile_function(
     functions: &HashMap<&str, &Function>,
     bridged_callees: &std::collections::HashSet<&str>,
     reaches_bridge: &std::collections::HashSet<&str>,
-    helper_ids: &RuntimeHelperIds,
+    helper_ids: &mut RuntimeHelperIds,
+    fn_ctx: &mut FunctionBuilderContext,
     const_texts: &mut Vec<String>,
     dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
     clone_shapes: &mut Vec<ValueShape>,
@@ -3299,9 +4714,8 @@ pub(super) fn compile_function(
     // Scalar recursion spends most of its time crossing guest call boundaries.
     // Keep ownership of the ABI register throughout this tree.
     let fuel = if recursive_frames && fuel_register::ENABLED { Counter::Pinned } else { Counter::Local };
-    let helpers = helper_ids.declare_in_func(module, &mut ctx.func, fuel);
     let trampoline = trampoline_id.map(|tid| module.declare_func_in_func(tid, &mut ctx.func));
-    let grow = MeteredImport::new(module.declare_func_in_func(helper_ids.grow_stack, &mut ctx.func), fuel);
+    let grow = trampoline.map(|_| helper_ids.grow_stack_in_func(module, &mut ctx.func, fuel));
     let vector_plan = VectorPlan::build(func, None);
     let views = super::sequence_views::index_views(func, functions);
     let guarded_indices = celc_mir::vector_liveness::guarded_indices(func);
@@ -3334,8 +4748,9 @@ pub(super) fn compile_function(
         None => Vec::new(),
     };
 
-    let mut fn_ctx = FunctionBuilderContext::new();
-    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
+    let mod_ptr_ty = module.target_config().pointer_type();
+    let mut helpers = RuntimeHelperRefs::new(module, helper_ids, &mut ctx.func, fuel);
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fn_ctx);
 
     // 1. Entry prologue: check and update call depth.
     let prologue = builder.create_block();
@@ -3345,6 +4760,7 @@ pub(super) fn compile_function(
     builder.append_block_param(fault_block, types::I8);
 
     let scratch_vec_info = find_local_scratch_vec(func, vector_plan.as_ref());
+    let extra_vec_infos = find_extra_cached_vecs(func, vector_plan.as_ref(), scratch_vec_info.as_ref().map(|sv| &sv.4));
     let mut jit_stats = jit_stats_enabled().then(|| JitLowerStats { scratch_vec: scratch_vec_info.is_some(), ..Default::default() });
 
     // Compute live registers (fixed-point backwards through Phis) to prune dead Phis
@@ -3356,26 +4772,34 @@ pub(super) fn compile_function(
     for block in &func.blocks {
         for op in &block.operations {
             if !matches!(op, Op::Phi { .. }) {
-                if let Some((_, _, _, _, aliases)) = &scratch_vec_info {
+                let mut handled_cached_vec = false;
+                for aliases in scratch_vec_info.iter().map(|sv| &sv.4).chain(extra_vec_infos.iter().map(|sv| &sv.4)) {
                     match op {
                         Op::VecPush { source, value, .. } if aliases.contains(source) => {
                             live_regs[value.0] = true;
-                            continue;
+                            handled_cached_vec = true;
+                            break;
                         }
                         Op::Len { source, .. } if aliases.contains(source) => {
-                            continue;
+                            handled_cached_vec = true;
+                            break;
                         }
                         Op::Index { source, index, .. } if aliases.contains(source) => {
                             live_regs[index.0] = true;
-                            continue;
+                            handled_cached_vec = true;
+                            break;
                         }
                         Op::WithIndex { source, index, value, .. } if aliases.contains(source) => {
                             live_regs[index.0] = true;
                             live_regs[value.0] = true;
-                            continue;
+                            handled_cached_vec = true;
+                            break;
                         }
                         _ => {}
                     }
+                }
+                if handled_cached_vec {
+                    continue;
                 }
                 for r in celc_mir::nested::operand_iter(op) {
                     live_regs[r.0] = true;
@@ -3475,6 +4899,10 @@ pub(super) fn compile_function(
     let (fused_get_map, fused_unpack_map) = find_fused_get_unpack_u64(func);
     let mut fused_get_is8: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
+    const INLINE_BUDGET_LIMIT: usize = 640;
+    let ephemeral_packed_regs = find_ephemeral_packed_binaries(func, functions, &callee_refs, INLINE_BUDGET_LIMIT);
+    let mut ephemeral_packed_bins: HashMap<Reg, (ClifVal, usize)> = HashMap::new();
+    let mut next_inline_var: u32 = 64;
     let (ephemeral_bin_slot0, ephemeral_bin_slot1) = if !ephemeral_pack_u64.is_empty() {
         let s0 = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
             cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
@@ -3501,7 +4929,7 @@ pub(super) fn compile_function(
     let return_abi = ReturnAbi::of(func);
     let guards_depth = !callee_refs.is_empty();
     if guards_depth {
-        guard_stack(&mut builder, &params, trampoline.expect("trampoline for non-leaf"), grow, return_abi, fault_block);
+        guard_stack(&mut builder, &params, trampoline.expect("trampoline for non-leaf"), grow.expect("grow_stack"), return_abi, fault_block);
     }
     let direct = direct_arguments(func)?;
     let mut cursor = 0;
@@ -3531,7 +4959,7 @@ pub(super) fn compile_function(
     let elided_clones = find_elided_clones(func, functions);
     let binary_slice_plan = analyze_binary_slices(func, &elided_clones);
     let cached_inline_frame = can_cache_inline_frames(
-        func, &schedule, functions, &callee_refs, &elided_clones, &binary_slice_plan,
+        func, &schedule, functions, &callee_refs, &elided_clones, &binary_slice_plan, &ephemeral_packed_regs,
     ).then(|| {
         let frame = Variable::from_u32(1);
         builder.declare_var(frame, types::I64);
@@ -3540,7 +4968,7 @@ pub(super) fn compile_function(
         frame
     });
     let local_scratch_vec = scratch_vec_info.map(|(b0, op0, slots, max_len, aliases)| {
-        let ptr_ty = module.target_config().pointer_type();
+        let ptr_ty = mod_ptr_ty;
         let sv_handle_slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             8,
@@ -3561,6 +4989,33 @@ pub(super) fn compile_function(
         builder.def_var(v_cap, zero);
         (b0, op0, slots, max_len, sv_handle_slot, v_ptr, v_len, v_cap, aliases)
     });
+    let extra_cached_vecs: Vec<_> = extra_vec_infos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (b0, op0, slots, max_len, aliases))| {
+            let ptr_ty = mod_ptr_ty;
+            let sv_handle_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let base_var = 10u32 + (idx as u32) * 3;
+            let v_ptr = Variable::from_u32(base_var);
+            let v_len = Variable::from_u32(base_var + 1);
+            let v_cap = Variable::from_u32(base_var + 2);
+            builder.declare_var(v_ptr, ptr_ty);
+            builder.declare_var(v_len, types::I64);
+            builder.declare_var(v_cap, types::I64);
+            let none = builder.ins().iconst(types::I64, -1);
+            let zero = builder.ins().iconst(types::I64, 0);
+            let zero_ptr = builder.ins().iconst(ptr_ty, 0);
+            builder.ins().stack_store(none, sv_handle_slot, 0);
+            builder.def_var(v_ptr, zero_ptr);
+            builder.def_var(v_len, zero);
+            builder.def_var(v_cap, zero);
+            (b0, op0, slots, max_len, sv_handle_slot, v_ptr, v_len, v_cap, aliases)
+        })
+        .collect();
     let readonly_list = is_readonly_list_scan(func);
     let hoisted_heap_view = (host_heap_ops.is_none() && readonly_list).then(|| {
         let pure_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
@@ -3622,10 +5077,14 @@ pub(super) fn compile_function(
                     elided_clones.contains(dest)
                 }
                 Op::WithIndex { source, .. } if func.kinds[source.0] == ValueShape::Binary => false,
-                Op::Call { name, .. } => {
+                Op::Call { dest, name, .. } => {
                     functions
                         .get(name.as_str())
-                        .is_some_and(|callee| inline_leaf_cost(callee).is_some() && leaf_is_alloc_free(callee))
+                        .is_some_and(|callee| {
+                            inline_leaf_cost(callee, functions).is_some()
+                                && (leaf_is_alloc_free(callee, functions)
+                                    || ephemeral_packed_regs.contains(dest))
+                        })
                 }
                 _ => true,
             })
@@ -3922,7 +5381,7 @@ pub(super) fn compile_function(
                 table.emit(&mut builder, ctx_ptr, regs[func.parameters[0].0][0], depth_rem, fuel);
             }
         }
-        if module.target_config().pointer_type() == types::I64 {
+        if mod_ptr_ty == types::I64 {
             if let Some(scan) = super::reverse_scan::Scan::recognize(func, b_idx, &costs, &predecessors) {
                 scan.emit(&mut builder, ctx_ptr, &mut regs, fuel);
             }
@@ -3951,19 +5410,20 @@ pub(super) fn compile_function(
             (packed, len_and_bad)
         };
         let flush_pending_binary = |builder: &mut FunctionBuilder,
+                                     helpers: &mut RuntimeHelperRefs<'_>,
                                      pending: &mut Option<PendingBinary>,
                                      regs: &mut [Vec<ClifVal>]| {
             let Some(pb) = pending.take() else { return; };
             let out_h = match (pb.base, pb.bytes.len()) {
                 (None, 0) => {
-                    let call = builder.ins().call(helpers.binary_new, &[ctx_ptr]);
+                    let call = helpers.call_binary_new(builder, &[ctx_ptr]);
                     let h = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
                     h
                 }
                 (None, _) => {
                     let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
-                    let call = builder.ins().call(helpers.binary_from_u64, &[ctx_ptr, packed, len_and_bad]);
+                    let call = helpers.call_binary_from_u64(builder, &[ctx_ptr, packed, len_and_bad]);
                     let h = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
                     h
@@ -4008,7 +5468,7 @@ pub(super) fn compile_function(
                     builder.ins().jump(done_blk, &[h]);
 
                     builder.switch_to_block(slow_blk);
-                    let call = builder.ins().call(helpers.binary_push_u64, &[ctx_ptr, h, packed, len_and_bad]);
+                    let call = helpers.call_binary_push_u64(builder, &[ctx_ptr, h, packed, len_and_bad]);
                     let slow_h = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
                     builder.ins().jump(done_blk, &[slow_h]);
@@ -4129,10 +5589,10 @@ pub(super) fn compile_function(
                         let pb = pending_bin.take().unwrap();
                         deferred_bins.insert(pb.reg, pb.bytes);
                     } else {
-                        flush_pending_binary(&mut builder, &mut pending_bin, &mut regs);
+                        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs);
         for (d_reg, d_bytes) in deferred_bins.drain() {
             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &d_bytes);
-            let call = builder.ins().call(helpers.binary_from_u64, &[ctx_ptr, packed, len_and_bad]);
+            let call = helpers.call_binary_from_u64(&mut builder, &[ctx_ptr, packed, len_and_bad]);
             let h = builder.inst_results(call)[0];
             super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
             regs[d_reg.0] = vec![h];
@@ -4153,7 +5613,7 @@ pub(super) fn compile_function(
                     for r in celc_mir::nested::operand_iter(op) {
                         if let Some(d_bytes) = deferred_bins.remove(&r) {
                             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &d_bytes);
-                            let call = builder.ins().call(helpers.binary_from_u64, &[ctx_ptr, packed, len_and_bad]);
+                            let call = helpers.call_binary_from_u64(&mut builder, &[ctx_ptr, packed, len_and_bad]);
                             let h = builder.inst_results(call)[0];
                             super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                             regs[r.0] = vec![h];
@@ -4180,11 +5640,12 @@ pub(super) fn compile_function(
                         _ => false,
                     },
                     Op::Slice { .. } => binary_slice_plan.ephemeral.contains(&(b_idx, op_idx)),
-                    Op::Call { name, .. } => functions
+                    Op::Call { dest, name, .. } => functions
                         .get(name.as_str())
                         .is_some_and(|leaf| {
-                            inline_leaf_cost(leaf).is_some_and(|c| c <= inline_budget)
-                                && leaf_is_alloc_free(leaf)
+                            inline_leaf_cost(leaf, functions).is_some_and(|c| c <= inline_budget)
+                                && (leaf_is_alloc_free(leaf, functions)
+                                    || ephemeral_packed_regs.contains(dest))
                         }),
                     _ => false,
                 };
@@ -4268,9 +5729,9 @@ pub(super) fn compile_function(
                     };
                     regs[dest.0] = vec![value];
                 }
-                Op::VecPush { dest, source, value } if local_scratch_vec.as_ref().is_some_and(|sv| sv.8.contains(source)) => {
+                Op::VecPush { dest, source, value } if local_scratch_vec.iter().chain(extra_cached_vecs.iter()).any(|sv| sv.8.contains(source)) => {
                     if let Some(st) = jit_stats.as_mut() { st.push_total += 1; st.push_inlined += 1; }
-                    let (_, _, _, _, sv_handle, sv_ptr, sv_len, sv_cap, _) = local_scratch_vec.as_ref().unwrap();
+                    let (_, _, _, _, sv_handle, sv_ptr, sv_len, sv_cap, _) = local_scratch_vec.iter().chain(extra_cached_vecs.iter()).find(|sv| sv.8.contains(source)).unwrap();
                     let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
                     let n_slots = layout.slots.len();
                     let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
@@ -4305,7 +5766,7 @@ pub(super) fn compile_function(
                     let hdr0 = builder.ins().iadd(hdrs0, hdr_off0);
                     builder.ins().store(MemFlags::trusted(), len, hdr0, 8);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
-                    let call = builder.ins().call(helpers.vec_push_tmp_len, &[ctx_ptr, h]);
+                    let call = helpers.call_vec_push_tmp_len(&mut builder, &[ctx_ptr, h]);
                     let slow_len = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     let hdrs1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
@@ -4323,12 +5784,12 @@ pub(super) fn compile_function(
                     appended_len = Some((*dest, builder.use_var(*sv_len)));
                     regs[dest.0] = vec![builder.ins().iconst(types::I64, 0)];
                 }
-                Op::Len { dest, source } if local_scratch_vec.as_ref().is_some_and(|sv| sv.8.contains(source)) => {
-                    let (_, _, _, _, _, _, sv_len, _, _) = local_scratch_vec.as_ref().unwrap();
+                Op::Len { dest, source } if local_scratch_vec.iter().chain(extra_cached_vecs.iter()).any(|sv| sv.8.contains(source)) => {
+                    let (_, _, _, _, _, _, sv_len, _, _) = local_scratch_vec.iter().chain(extra_cached_vecs.iter()).find(|sv| sv.8.contains(source)).unwrap();
                     regs[dest.0] = vec![builder.use_var(*sv_len)];
                 }
-                Op::WithIndex { dest, source, index, value } if local_scratch_vec.as_ref().is_some_and(|sv| sv.8.contains(source)) => {
-                    let (_, _, _, _, _, sv_ptr, sv_len, _, _) = local_scratch_vec.as_ref().unwrap();
+                Op::WithIndex { dest, source, index, value } if local_scratch_vec.iter().chain(extra_cached_vecs.iter()).any(|sv| sv.8.contains(source)) => {
+                    let (_, _, _, _, _, sv_ptr, sv_len, _, _) = local_scratch_vec.iter().chain(extra_cached_vecs.iter()).find(|sv| sv.8.contains(source)).unwrap();
                     let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
                     let n_slots = layout.slots.len();
                     let idx_val = regs[index.0][0];
@@ -4392,7 +5853,7 @@ pub(super) fn compile_function(
                     builder.ins().jump(done_blk, &[next_len]);
                     builder.switch_to_block(slow_blk);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
-                    let call = builder.ins().call(helpers.vec_push_tmp_len, &[ctx_ptr, handle]);
+                    let call = helpers.call_vec_push_tmp_len(&mut builder, &[ctx_ptr, handle]);
                     let slow_len = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     builder.ins().jump(done_blk, &[slow_len]);
@@ -4440,15 +5901,13 @@ pub(super) fn compile_function(
                         } else {
                             let pb = pending_bin.take().unwrap();
                             let (r_packed, r_len_bad) = pack_pending_bytes(&mut builder, &r_bytes);
-                            let r_call = builder.ins().call(
-                                helpers.binary_from_u64,
+                            let r_call = helpers.call_binary_from_u64(&mut builder,
                                 &[ctx_ptr, r_packed, r_len_bad],
                             );
                             let r_handle = builder.inst_results(r_call)[0];
                             super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &pb.bytes);
-                            let call = builder.ins().call(
-                                helpers.binary_from_u64_concat,
+                            let call = helpers.call_binary_from_u64_concat(&mut builder,
                                 &[ctx_ptr, packed, len_and_bad, r_handle],
                             );
                             let new_handle = builder.inst_results(call)[0];
@@ -4458,8 +5917,7 @@ pub(super) fn compile_function(
                     } else {
                         let pb = pending_bin.take().unwrap();
                         let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &pb.bytes);
-                        let call = builder.ins().call(
-                            helpers.binary_from_u64_concat,
+                        let call = helpers.call_binary_from_u64_concat(&mut builder,
                             &[ctx_ptr, packed, len_and_bad, regs[right.0][0]],
                         );
                         let new_handle = builder.inst_results(call)[0];
@@ -4471,7 +5929,7 @@ pub(super) fn compile_function(
                 Op::VecNew { dest, .. } if resets.get(dest).is_some_and(|src| !regs[src.0].is_empty()) => {
                     let old = regs[resets[dest].0][0];
                     let yes = builder.ins().iconst(types::I8, 1);
-                    builder.ins().call(helpers.vec_clear, &[ctx_ptr, old, yes, yes]);
+                    helpers.call_vec_clear(&mut builder, &[ctx_ptr, old, yes, yes]);
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                     regs[dest.0] = vec![old];
                 }
@@ -4498,8 +5956,7 @@ pub(super) fn compile_function(
                     let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                     let max_val = builder.ins().iconst(types::I64, *max_len);
                     let s_flag = builder.ins().iconst(types::I8, is_signed);
-                    let call = builder.ins().call(
-                        helpers.vec_new,
+                    let call = helpers.call_vec_new(&mut builder,
                         &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
                     );
                     let new_h = builder.inst_results(call)[0];
@@ -4513,6 +5970,72 @@ pub(super) fn compile_function(
                     let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                     let zero = builder.ins().iconst(types::I64, 0);
                     builder.ins().store(MemFlags::trusted(), zero, hdr, 8);
+                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                    let cap_off = builder.ins().ishl_imm(h, 3);
+                    let cap_addr = builder.ins().iadd(caps, cap_off);
+                    let cap_v = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    builder.ins().stack_store(h, *sv_handle, 0);
+                    builder.def_var(*sv_ptr, data_p);
+                    builder.def_var(*sv_len, zero);
+                    builder.def_var(*sv_cap, cap_v);
+                    regs[dest.0] = vec![h];
+                }
+                Op::VecNew { dest, capacity } if extra_cached_vecs.iter().any(|sv| sv.0 == b_idx && sv.1 == op_idx) => {
+                    let (sv_idx, (_, _, elem_slots, max_len, sv_handle, sv_ptr, sv_len, sv_cap, _)) =
+                        extra_cached_vecs.iter().enumerate().find(|(_, sv)| sv.0 == b_idx && sv.1 == op_idx).unwrap();
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let use_scratch2 = sv_idx == 0 && const_ints[capacity.0] == Some(0);
+                    let h = if use_scratch2 {
+                        let cached_h = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_SCRATCH_VEC_HANDLE2);
+                        let cached_s = builder.ins().uload32(MemFlags::trusted(), ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
+                        let has_h = builder.ins().icmp_imm(IntCC::NotEqual, cached_h, -1);
+                        let match_s = builder.ins().icmp_imm(IntCC::Equal, cached_s, i64::from(*elem_slots));
+                        let can_reuse = builder.ins().band(has_h, match_s);
+                        let reuse_blk = builder.create_block();
+                        let alloc_blk = builder.create_block();
+                        builder.set_cold_block(alloc_blk);
+                        let done_blk = builder.create_block();
+                        builder.append_block_param(done_blk, types::I64);
+                        builder.ins().brif(can_reuse, reuse_blk, &[], alloc_blk, &[]);
+                        builder.switch_to_block(reuse_blk);
+                        let sentinel = builder.ins().iconst(types::I64, -1);
+                        builder.ins().store(MemFlags::trusted(), sentinel, ctx_ptr, OFF_SCRATCH_VEC_HANDLE2);
+                        builder.ins().jump(done_blk, &[cached_h]);
+                        builder.switch_to_block(alloc_blk);
+                        let is_signed = i64::from(matches!(func.kinds[capacity.0], ValueShape::I64));
+                        let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                        let max_val = builder.ins().iconst(types::I64, *max_len);
+                        let s_flag = builder.ins().iconst(types::I8, is_signed);
+                        let call = helpers.call_vec_new(
+                            &mut builder,
+                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                        );
+                        let new_h = builder.inst_results(call)[0];
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                        builder.ins().jump(done_blk, &[new_h]);
+                        builder.switch_to_block(done_blk);
+                        builder.block_params(done_blk)[0]
+                    } else {
+                        let is_signed = i64::from(matches!(func.kinds[capacity.0], ValueShape::I64));
+                        let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                        let max_val = builder.ins().iconst(types::I64, *max_len);
+                        let s_flag = builder.ins().iconst(types::I8, is_signed);
+                        let call = helpers.call_vec_new(
+                            &mut builder,
+                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                        );
+                        let new_h = builder.inst_results(call)[0];
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                        new_h
+                    };
+                    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let hdr_off = builder.ins().ishl_imm(h, 4);
+                    let hdr = builder.ins().iadd(hdrs, hdr_off);
+                    let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    if use_scratch2 {
+                        builder.ins().store(MemFlags::trusted(), zero, hdr, 8);
+                    }
                     let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
                     let cap_off = builder.ins().ishl_imm(h, 3);
                     let cap_addr = builder.ins().iadd(caps, cap_off);
@@ -4611,7 +6134,7 @@ pub(super) fn compile_function(
 
                             builder.switch_to_block(slow_blk);
                             let op_c = builder.ins().iconst(types::I8, op_code);
-                            let call = builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, arg_val]);
+                            let call = helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val]);
                             let status = builder.inst_results(call)[0];
                             builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
 
@@ -4660,9 +6183,9 @@ pub(super) fn compile_function(
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let lflag = builder.ins().iconst(types::I8, i64::from(little));
-                                    (builder.ins().call(helpers.pdict_get_u64_bytes, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                    (helpers.call_pdict_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
                                 } else {
-                                    (builder.ins().call(helpers.pdict_get_bytes, &[ctx_ptr, kp, kl]), 2i64)
+                                    (helpers.call_pdict_get_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
                                 }
                             }
                             DirectTableOp::PdictPut => {
@@ -4670,13 +6193,13 @@ pub(super) fn compile_function(
                                 let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
-                                (builder.ins().call(helpers.pdict_put_bytes, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
+                                (helpers.call_pdict_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
                             }
                             DirectTableOp::PdictErase => {
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
-                                (builder.ins().call(helpers.pdict_erase_bytes, &[ctx_ptr, kp, kl, dflag]), 2i64)
+                                (helpers.call_pdict_erase_bytes(&mut builder, &[ctx_ptr, kp, kl, dflag]), 2i64)
                             }
                             DirectTableOp::TableGet { ordered } => {
                                 let id = regs[args[0].0][0];
@@ -4684,10 +6207,10 @@ pub(super) fn compile_function(
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let flags = u8::from(ordered) | (little << 1);
                                     let fval = builder.ins().iconst(types::I8, i64::from(flags));
-                                    (builder.ins().call(helpers.table_get_u64_bytes, &[ctx_ptr, id, kp, kl, fval]), 2i64)
+                                    (helpers.call_table_get_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fval]), 2i64)
                                 } else {
                                     let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
-                                    (builder.ins().call(helpers.table_get_bytes, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
+                                    (helpers.call_table_get_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
                                 }
                             }
                             DirectTableOp::TablePut { ordered, if_absent } => {
@@ -4696,36 +6219,36 @@ pub(super) fn compile_function(
                                 let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 let flags = (u8::from(ordered)) | (u8::from(if_absent) << 1);
                                 let fval = builder.ins().iconst(types::I8, i64::from(flags));
-                                (builder.ins().call(helpers.table_put_bytes, &[ctx_ptr, id, kp, kl, vp, vl, fval]), 2i64)
+                                (helpers.call_table_put_bytes(&mut builder, &[ctx_ptr, id, kp, kl, vp, vl, fval]), 2i64)
                             }
                             DirectTableOp::TableRemove { ordered } => {
                                 let id = regs[args[0].0][0];
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
-                                (builder.ins().call(helpers.table_remove_bytes, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
+                                (helpers.call_table_remove_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
                             }
                             DirectTableOp::OrderedNext => {
                                 let id = regs[args[0].0][0];
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                (builder.ins().call(helpers.ordered_next_bytes, &[ctx_ptr, id, kp, kl]), 2i64)
+                                (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl]), 2i64)
                             }
                             DirectTableOp::AtomicLoadU64 => {
                                 let op_c = builder.ins().iconst(types::I8, 0);
                                 let id = regs[args[0].0][0];
                                 let zero = builder.ins().iconst(types::I64, 0);
-                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, zero]), 1i64)
+                                (helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, zero]), 1i64)
                             }
                             DirectTableOp::AtomicStoreU64 => {
                                 let op_c = builder.ins().iconst(types::I8, 1);
                                 let id = regs[args[0].0][0];
                                 let val = regs[args[1].0][0];
-                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, val]), 1i64)
+                                (helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, val]), 1i64)
                             }
                             DirectTableOp::AtomicFetchAddU64 => {
                                 let op_c = builder.ins().iconst(types::I8, 2);
                                 let id = regs[args[0].0][0];
                                 let val = regs[args[1].0][0];
-                                (builder.ins().call(helpers.atomic_u64, &[ctx_ptr, op_c, id, val]), 1i64)
+                                (helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, val]), 1i64)
                             }
                         };
                         let cur_f = fuel.get(&mut builder);
@@ -4835,7 +6358,7 @@ pub(super) fn compile_function(
                                     builder.switch_to_block(slow_blk);
                                     store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, 0, key);
                                     let id_v = builder.ins().iconst(types::I32, i64::from(id));
-                                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id_v]);
+                                    let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id_v]);
                                     let status = builder.inst_results(call)[0];
                                     let slow_ok = builder.create_block();
                                     builder.ins().brif(status, fault_block, &[status], slow_ok, &[]);
@@ -4861,7 +6384,7 @@ pub(super) fn compile_function(
                         }
                     }
                     let id = builder.ins().iconst(types::I32, i64::from(id));
-                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id]);
+                    let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id]);
                     let status = builder.inst_results(call)[0];
                     let next = builder.create_block();
                     builder.ins().brif(status, fault_block, &[status], next, &[]);
@@ -4888,7 +6411,7 @@ pub(super) fn compile_function(
                     }
                     builder.ins().store(MemFlags::trusted(), next_rem, ctx_ptr, super::OFF_CALL_REM_DEPTH);
                     let id = builder.ins().iconst(types::I32, i64::from(id));
-                    let call = helpers.host_call.call(&mut builder, &[ctx_ptr, id]);
+                    let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id]);
                     let status = builder.inst_results(call)[0];
                     let next = builder.create_block();
                     builder.ins().brif(status, fault_block, &[status], next, &[]);
@@ -5264,7 +6787,7 @@ pub(super) fn compile_function(
                                             let fast_handle = builder.ins().bor(cur_bytes, cons_bit);
                                             builder.ins().jump(done_blk, &[fast_handle]);
                                             builder.switch_to_block(slow_blk);
-                                            let call = builder.ins().call(helpers.cons_pack, &[ctx_ptr, tail_head, tail_tail]);
+                                            let call = helpers.call_cons_pack(&mut builder, &[ctx_ptr, tail_head, tail_tail]);
                                             let slow_handle = builder.inst_results(call)[0];
                                             let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                             let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
@@ -5298,7 +6821,7 @@ pub(super) fn compile_function(
                                             store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[args[1].0], &tail_layout.slots);
                                             let n_slots = builder.ins().iconst(types::I32, tail_layout.slots.len() as i64);
                                             let owned_flag = builder.ins().iconst(types::I8, 0);
-                                            let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                            let call = helpers.call_heap_pack(&mut builder, &[ctx_ptr, n_slots, owned_flag]);
                                             let slow_handle = builder.inst_results(call)[0];
                                             let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                             let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
@@ -5323,17 +6846,26 @@ pub(super) fn compile_function(
                         }
                     }
                     if let Some(leaf) = functions.get(name.as_str()) {
-                        if let Some(cost) = inline_leaf_cost(leaf).filter(|&cost| cost <= inline_budget) {
+                        if let Some(cost) = inline_leaf_cost(leaf, functions).filter(|&cost| cost <= inline_budget) {
                             inline_budget -= cost;
-                            let alloc_free = leaf_is_alloc_free(leaf);
+                            let is_ephemeral_packed = ephemeral_packed_regs.contains(dest);
+                            let alloc_free = leaf_is_alloc_free(leaf, functions) || is_ephemeral_packed;
                             admit_inline_frame(&mut builder, ctx_ptr, next_rem, fault_block, leaf,
                                 previous_leaf, alloc_free.then_some(cached_inline_frame).flatten());
                             let bytes = super::logical_frame_bytes(leaf);
                             if alloc_free {
                                 admitted_leaf_bytes = Some(bytes.max(previous_leaf.unwrap_or(0)));
                             }
-                            regs[dest.0] = emit_inline_leaf(&mut builder, leaf, args, &regs, &const_ints,
-                                &u64_ranges, &entry_bin_hdrs, ctx_ptr, fault_block, &helpers, host_calls, const_texts, clone_shapes)?;
+                            let mut packed_slot: Option<(ClifVal, usize)> = None;
+                            regs[dest.0] = emit_inline_leaf(
+                                &mut builder, leaf, args, &regs, &const_ints,
+                                &u64_ranges, &entry_bin_hdrs, &ephemeral_packed_bins, functions,
+                                next_rem, &mut next_inline_var, is_ephemeral_packed.then_some(&mut packed_slot),
+                                ctx_ptr, fault_block, &mut helpers, host_calls, const_texts, clone_shapes,
+                            )?;
+                            if let Some(packed_info) = packed_slot {
+                                ephemeral_packed_bins.insert(*dest, packed_info);
+                            }
                             continue;
                         }
                     }
@@ -5391,7 +6923,7 @@ pub(super) fn compile_function(
                                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
                                     let n_slots = builder.ins().iconst(types::I32, arg_layout.slots.len() as i64);
                                     let owned_flag = builder.ins().iconst(types::I8, is_owned_imm);
-                                    let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                    let call = helpers.call_heap_pack(&mut builder, &[ctx_ptr, n_slots, owned_flag]);
                                     let slow_h = builder.inst_results(call)[0];
                                     let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                     let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
@@ -5403,7 +6935,7 @@ pub(super) fn compile_function(
                                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
                                     let n_slots = builder.ins().iconst(types::I32, arg_layout.slots.len() as i64);
                                     let owned_flag = builder.ins().iconst(types::I8, is_owned_imm);
-                                    let call = builder.ins().call(helpers.heap_pack, &[ctx_ptr, n_slots, owned_flag]);
+                                    let call = helpers.call_heap_pack(&mut builder, &[ctx_ptr, n_slots, owned_flag]);
                                     let h = builder.inst_results(call)[0];
                                     let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                     let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
@@ -5463,7 +6995,7 @@ pub(super) fn compile_function(
                                     builder.switch_to_block(slow_blk);
                                     let owned_flag = builder.ins().iconst(types::I8, expect_owned_imm);
                                     let clone_id_val = builder.ins().iconst(types::I32, i64::from(clone_id));
-                                    let call = builder.ins().call(helpers.heap_unpack, &[ctx_ptr, handle, owned_flag, clone_id_val]);
+                                    let call = helpers.call_heap_unpack(&mut builder, &[ctx_ptr, handle, owned_flag, clone_id_val]);
                                     let tag = builder.inst_results(call)[0];
                                     let mut slow_vals = Vec::with_capacity(1 + payload_slots);
                                     slow_vals.push(tag);
@@ -5476,8 +7008,7 @@ pub(super) fn compile_function(
                                 } else {
                                     let owned_flag = builder.ins().iconst(types::I8, expect_owned_imm);
                                     let clone_id_val = builder.ins().iconst(types::I32, i64::from(clone_id));
-                                    let call = builder.ins().call(
-                                        helpers.heap_unpack,
+                                    let call = helpers.call_heap_unpack(&mut builder,
                                         &[ctx_ptr, handle, owned_flag, clone_id_val],
                                     );
                                     let tag = builder.inst_results(call)[0];
@@ -5511,12 +7042,12 @@ pub(super) fn compile_function(
                                 store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
                             }
                             let op = builder.ins().iconst(types::I32, i64::from(id));
-                            helpers.host_heap.call(&mut builder, &[ctx_ptr, op])
+                            helpers.call_host_heap(&mut builder, &[ctx_ptr, op])
                         }
                         Some(super::codecs::Codec::Unary(id)) => {
                             let [arg] = args.as_slice() else { return Err("invalid codec arity".into()) };
                             let op = builder.ins().iconst(types::I32, i64::from(id));
-                            helpers.codec.call(&mut builder, &[ctx_ptr, op, regs[arg.0][0]])
+                            helpers.call_codec(&mut builder, &[ctx_ptr, op, regs[arg.0][0]])
                         }
                         Some(super::codecs::Codec::Value(
                             celc_parser::value_builtins::ValueBuiltin::BinaryPackU64
@@ -5534,7 +7065,7 @@ pub(super) fn compile_function(
                             } else {
                                 builder.ins().ireduce(types::I8, little_raw)
                             };
-                            let call = builder.ins().call(helpers.binary_pack_u64, &[ctx_ptr, word, little]);
+                            let call = helpers.call_binary_pack_u64(&mut builder, &[ctx_ptr, word, little]);
                             let handle = builder.inst_results(call)[0];
                             regs[dest.0] = vec![handle];
                             continue;
@@ -5582,7 +7113,7 @@ pub(super) fn compile_function(
                                 types::I32,
                                 i64::from(celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64 as u32),
                             );
-                            let call = helpers.value_codec.call(&mut builder, &[ctx_ptr, op_val]);
+                            let call = helpers.call_value_codec(&mut builder, &[ctx_ptr, op_val]);
                             let st_raw = builder.inst_results(call)[0];
                             let st = call_fault(&mut builder, st_raw);
                             let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
@@ -5606,14 +7137,14 @@ pub(super) fn compile_function(
                                 store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, index as i32 * 8, raw);
                             }
                             let op = builder.ins().iconst(types::I32, i64::from(op as u32));
-                            helpers.value_codec.call(&mut builder, &[ctx_ptr, op])
+                            helpers.call_value_codec(&mut builder, &[ctx_ptr, op])
                         }
                         None => {
                             let track_frame = reaches_bridge.contains(name.as_str());
                             if track_frame {
                                 let push_id = super::host_call::intern_native_frame_push(host_calls, func, b_idx, op_idx)?;
                                 let id_val = builder.ins().iconst(types::I32, i64::from(push_id));
-                                helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                                helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
                             }
                             if scalar_trees.contains(name.as_str()) {
                                 start_scalar_tree(&mut builder, ctx_ptr, next_rem);
@@ -5622,7 +7153,7 @@ pub(super) fn compile_function(
                             if track_frame {
                                 let pop_id = super::host_call::intern_native_frame_pop(host_calls)?;
                                 let id_val = builder.ins().iconst(types::I32, i64::from(pop_id));
-                                helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                                helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
                             }
                             inst
                         }
@@ -5657,7 +7188,7 @@ pub(super) fn compile_function(
                             .ok_or("unsupported print arg shape")?;
                         let packed = pack_slot_to_i64(&mut builder, regs[arg_reg.0][0], arg_layout.slots[0]);
                         let kv = builder.ins().iconst(types::I8, i64::from(pkind));
-                        builder.ins().call(helpers.print, &[ctx_ptr, kv, packed]);
+                        helpers.call_print(&mut builder, &[ctx_ptr, kv, packed]);
                         let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                         let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                         let cont = builder.create_block();
@@ -5671,7 +7202,7 @@ pub(super) fn compile_function(
                     if track_frame {
                         let push_id = super::host_call::intern_native_frame_push(host_calls, func, b_idx, op_idx)?;
                         let id_val = builder.ins().iconst(types::I32, i64::from(push_id));
-                        helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                        helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
                     }
                     if scalar_trees.contains(name.as_str()) {
                         start_scalar_tree(&mut builder, ctx_ptr, next_rem);
@@ -5680,7 +7211,7 @@ pub(super) fn compile_function(
                     if track_frame {
                         let pop_id = super::host_call::intern_native_frame_pop(host_calls)?;
                         let id_val = builder.ins().iconst(types::I32, i64::from(pop_id));
-                        helpers.host_call.call(&mut builder, &[ctx_ptr, id_val]);
+                        helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
                     }
                     let control = builder.inst_results(call)[0];
                     let st = call_fault(&mut builder, control);
@@ -5810,7 +7341,7 @@ pub(super) fn compile_function(
                                 builder.switch_to_block(slow_blk);
                                 builder.seal_block(slow_blk);
                                 let len = builder.ins().iconst(types::I8, s.len() as i64);
-                                let call = builder.ins().call(helpers.text_append_word, &[ctx_ptr, left_val, word, len]);
+                                let call = helpers.call_text_append_word(&mut builder, &[ctx_ptr, left_val, word, len]);
                                 let slow_res = builder.inst_results(call)[0];
                                 super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                                 builder.ins().jump(join_blk, &[slow_res.into()]);
@@ -5824,9 +7355,11 @@ pub(super) fn compile_function(
                     }
                     let index_read = match other {
                         Op::Index { dest, source, .. } => {
-                            let sv_view = local_scratch_vec.as_ref().and_then(|sv| {
-                                sv.8.contains(source).then(|| (builder.use_var(sv.5), builder.use_var(sv.6)))
-                            });
+                            let sv_view = local_scratch_vec
+                                .iter()
+                                .chain(extra_cached_vecs.iter())
+                                .find(|sv| sv.8.contains(source))
+                                .map(|sv| (builder.use_var(sv.5), builder.use_var(sv.6)));
                             let hoisted_view = ephemeral_bin_slices.get(source).copied()
                                 .or_else(|| entry_bin_hdrs.get(source).copied())
                                 .or(sv_view)
@@ -5913,7 +7446,7 @@ pub(super) fn compile_function(
                         &const_ints,
                         ctx_ptr,
                         fault_block,
-                        &helpers,
+                        &mut helpers,
                         moved,
                         const_texts,
                         clone_shapes,
@@ -5956,7 +7489,7 @@ pub(super) fn compile_function(
             }
         }
 
-        flush_pending_binary(&mut builder, &mut pending_bin, &mut regs);
+        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs);
         if b_idx == 0 && no_binary_alloc_after_block0 {
             let pty = builder.func.dfg.value_type(ctx_ptr);
             for op in &mir_block.operations {
@@ -5974,7 +7507,7 @@ pub(super) fn compile_function(
                 }
             }
         }
-        let emit_phi_args = |builder: &mut FunctionBuilder,
+        let mut emit_phi_args = |builder: &mut FunctionBuilder,
                              target: usize,
                              regs: &[Vec<ClifVal>],
                              clone_shapes: &mut Vec<ValueShape>|
@@ -5994,7 +7527,7 @@ pub(super) fn compile_function(
                         &regs[src.0],
                         ctx_ptr,
                         fault_block,
-                        &helpers,
+                        &mut helpers,
                         clone_shapes,
                     )?;
                     out.extend_from_slice(&cloned);
@@ -6174,12 +7707,11 @@ pub(super) fn compile_function(
                     let table = super::branches::DispatchTable::new_param(&pf.param_entries);
                     let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
                     dispatch_tables.push(table);
-                    let ptr_ty = module.target_config().pointer_type();
+                    let ptr_ty = mod_ptr_ty;
                     let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
                     let ss = dispatch_param_slots[&b_idx];
                     let out_ptr = builder.ins().stack_addr(ptr_ty, ss, 0);
-                    let call = builder.ins().call(
-                        helpers.dispatch_lookup_params,
+                    let call = helpers.call_dispatch_lookup_params(&mut builder,
                         &[tbl_ptr, regs[plan.scrutinee.0][0], out_ptr],
                     );
                     let hit = builder.inst_results(call)[0];
@@ -6202,9 +7734,9 @@ pub(super) fn compile_function(
                 let table = super::branches::DispatchTable::new(&key_to_idx, default_idx);
                 let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
                 dispatch_tables.push(table);
-                let ptr_ty = module.target_config().pointer_type();
+                let ptr_ty = mod_ptr_ty;
                 let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
-                let call = builder.ins().call(helpers.dispatch_lookup, &[tbl_ptr, regs[plan.scrutinee.0][0]]);
+                let call = helpers.call_dispatch_lookup(&mut builder, &[tbl_ptr, regs[plan.scrutinee.0][0]]);
                 let idx = builder.inst_results(call)[0];
                 let default_call = BlockCall::new(
                     mir_blocks[plan.default_block.0],
@@ -6345,13 +7877,26 @@ pub(super) fn compile_function(
                 if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
                     let saved = builder.use_var(saved_var);
                     let saved_cons = builder.use_var(saved_cons_var);
-                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved, saved_cons]);
+                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
                 }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                     builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
                     builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = extra_cached_vecs.first() {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let valid = builder.ins().icmp_imm(IntCC::NotEqual, h, -1);
+                    let save_blk = builder.create_block();
+                    let cont_blk = builder.create_block();
+                    builder.ins().brif(valid, save_blk, &[], cont_blk, &[]);
+                    builder.switch_to_block(save_blk);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE2);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
+                    builder.ins().jump(cont_blk, &[]);
+                    builder.switch_to_block(cont_blk);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -6372,13 +7917,26 @@ pub(super) fn compile_function(
                 if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
                     let saved = builder.use_var(saved_var);
                     let saved_cons = builder.use_var(saved_cons_var);
-                    builder.ins().call(helpers.heap_rewind, &[ctx_ptr, saved, saved_cons]);
+                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
                 }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                     builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
                     builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = extra_cached_vecs.first() {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let valid = builder.ins().icmp_imm(IntCC::NotEqual, h, -1);
+                    let save_blk = builder.create_block();
+                    let cont_blk = builder.create_block();
+                    builder.ins().brif(valid, save_blk, &[], cont_blk, &[]);
+                    builder.switch_to_block(save_blk);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE2);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
+                    builder.ins().jump(cont_blk, &[]);
+                    builder.switch_to_block(cont_blk);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -6395,6 +7953,7 @@ pub(super) fn compile_function(
 
     builder.seal_all_blocks();
     builder.finalize();
+    drop(helpers);
 
     // The JIT allocator normally uses the minimum function alignment (one
     // byte on x64). Respect the ISA's preferred alignment for hot callees

@@ -90,8 +90,19 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     }
     let mut const_u64: Vec<Option<u64>> = vec![None; f.kinds.len()];
     for (r, def) in definitions.iter().enumerate() {
-        if let Some(Op::Const { value: crate::sum_layout::Value::U64(v), .. }) = def {
-            const_u64[r] = Some(*v);
+        match def {
+            Some(Op::Const { value: crate::sum_layout::Value::U64(v), .. }) => const_u64[r] = Some(*v),
+            Some(Op::Const { value: crate::sum_layout::Value::I64(v), .. }) if *v >= 0 => const_u64[r] = Some(*v as u64),
+            _ => {}
+        }
+    }
+    for (r, def) in definitions.iter().enumerate() {
+        if const_u64[r].is_none() {
+            if let Some(Op::Binary { op: nested::Binary::Add, left, right, .. }) = def {
+                if let (Some(a), Some(b)) = (const_u64[left.0], const_u64[right.0]) {
+                    const_u64[r] = a.checked_add(b);
+                }
+            }
         }
     }
     type Fact=((Reg,Reg),Reg);
@@ -263,9 +274,10 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
         for op in &block.operations {
             if let Op::Slice { dest, start, end, .. } = op {
                 if let Some(Op::Binary { op: nested::Binary::Add, left, right, .. }) = definitions[end.0] {
-                    if left == start {
+                    let same = |a: Reg, b: Reg| a == b || (const_u64[a.0].is_some() && const_u64[a.0] == const_u64[b.0]);
+                    if same(*left, *start) {
                         slice_len_reg.insert(*dest, *right);
-                    } else if right == start {
+                    } else if same(*right, *start) {
                         slice_len_reg.insert(*dest, *left);
                     }
                 }
