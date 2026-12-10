@@ -2966,11 +2966,14 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                 for op in &blk.operations {
                     if let Op::Phi { dest, sources } = op {
                         if leaf.kinds[dest.0] == ValueShape::Binary {
-                            if let Some(&(_, root)) = sources.iter().find(|&&(_, s)| s != *dest) {
-                                if let Some(&packed_info) = param_packed_bins.get(&root) {
-                                    param_packed_bins.insert(*dest, packed_info);
-                                } else if let Some(&pair) = param_bin_hdrs.get(&root) {
-                                    param_bin_hdrs.insert(*dest, pair);
+                            let mut non_self = sources.iter().map(|&(_, s)| s).filter(|&s| s != *dest);
+                            if let Some(root) = non_self.next() {
+                                if non_self.all(|s| s == root) {
+                                    if let Some(&packed_info) = param_packed_bins.get(&root) {
+                                        param_packed_bins.insert(*dest, packed_info);
+                                    } else if let Some(&pair) = param_bin_hdrs.get(&root) {
+                                        param_bin_hdrs.insert(*dest, pair);
+                                    }
                                 }
                             }
                         }
@@ -2989,24 +2992,32 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         continue;
                     }
                     if let Some(&(bin, k_lo)) = leaf_u16_loads.get(&d) {
-                        if !param_packed_bins.contains_key(&bin) {
-                            let (ptr, _) = ephemeral_slices
-                                .get(&bin)
-                                .or_else(|| param_bin_hdrs.get(&bin))
-                                .or_else(|| block_bin_hdrs.get(&bin))
-                                .copied()
-                                .unwrap_or_else(|| {
-                                    let hdr = super::ops::sequence_header(builder, ctx, values[bin.0][0], super::OFF_BINARY_HEADERS_PTR);
-                                    let pty = builder.func.dfg.value_type(ctx);
-                                    let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
-                                    let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
-                                    block_bin_hdrs.insert(bin, (p, l));
-                                    (p, l)
-                                });
-                            let val = builder.ins().uload16(types::I64, MemFlags::trusted(), ptr, k_lo as i32);
+                        if let Some(&(packed, _)) = param_packed_bins.get(&bin) {
+                            let shifted = if k_lo == 0 {
+                                packed
+                            } else {
+                                builder.ins().ushr_imm(packed, (k_lo * 8) as i64)
+                            };
+                            let val = builder.ins().band_imm(shifted, 0xffff);
                             values[d.0] = vec![val];
                             continue;
                         }
+                        let (ptr, _) = ephemeral_slices
+                            .get(&bin)
+                            .or_else(|| param_bin_hdrs.get(&bin))
+                            .or_else(|| block_bin_hdrs.get(&bin))
+                            .copied()
+                            .unwrap_or_else(|| {
+                                let hdr = super::ops::sequence_header(builder, ctx, values[bin.0][0], super::OFF_BINARY_HEADERS_PTR);
+                                let pty = builder.func.dfg.value_type(ctx);
+                                let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                                let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                                block_bin_hdrs.insert(bin, (p, l));
+                                (p, l)
+                            });
+                        let val = builder.ins().uload16(types::I64, MemFlags::trusted(), ptr, k_lo as i32);
+                        values[d.0] = vec![val];
+                        continue;
                     }
                 }
             }

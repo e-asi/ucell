@@ -428,6 +428,19 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
                 None => Ok(Value::None),
             }
         }),
+        ("lookup_versioned", [key]) => with_key_ref(schema, key, |k| {
+            match table.lookup_versioned(k).map_err(err_msg)? {
+                Some((ver, r)) => Ok(Value::Some(Box::new(Value::Record(vec![
+                    Value::U64(ver),
+                    row_to_value(schema, &r)?,
+                ])))),
+                None => Ok(Value::None),
+            }
+        }),
+        ("compare_exchange", [Value::U64(expected_version), row]) => {
+            let r = value_to_row(schema, row)?;
+            Ok(Value::Bool(table.compare_exchange(*expected_version, r)))
+        }
         ("member", [key]) => with_key_ref(schema, key, |k| {
             Ok(Value::Bool(table.member(k).map_err(err_msg)?))
         }),
@@ -479,6 +492,9 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
         }),
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
+            if schema.var_count != 0 || schema.fixed_count != 4 {
+                return Err("ets insert_u64_4 requires a 4-column fixed scalar schema".into());
+            }
             Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
         }
         ("lookup_element_u64", [Value::U64(key), Value::U64(col)]) => {
@@ -551,6 +567,17 @@ pub(super) fn execute_ordered_set(
             Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
             None => Ok(Value::None),
         }),
+        ("lookup_versioned", [key]) => with_key_ref(schema, key, |k| match table.lookup_versioned(k) {
+            Some((ver, r)) => Ok(Value::Some(Box::new(Value::Record(vec![
+                Value::U64(ver),
+                row_to_value(schema, &r)?,
+            ])))),
+            None => Ok(Value::None),
+        }),
+        ("compare_exchange", [Value::U64(expected_version), row]) => {
+            let r = value_to_row(schema, row)?;
+            Ok(Value::Bool(table.compare_exchange(*expected_version, r)))
+        }
         ("member", [key]) => with_key_ref(schema, key, |k| Ok(Value::Bool(table.member(k)))),
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
@@ -611,6 +638,9 @@ pub(super) fn execute_ordered_set(
             with_key_ref(schema, end, |e| Ok(Value::U64(table.remove_range(s, e) as u64)))
         }),
         ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
+            if schema.var_count != 0 || schema.fixed_count != 4 {
+                return Err("ets insert_u64_4 requires a 4-column fixed scalar schema".into());
+            }
             Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
         }
         ("lookup_element_u64", [Value::U64(key), Value::U64(col)]) => {
@@ -954,5 +984,86 @@ mod tests {
         assert_eq!(exec(&reg, owner, "len", vec![Value::U64(set_id)]), Value::U64(7));
         assert_eq!(exec(&reg, owner, "delete_u64", vec![Value::U64(set_id), Value::U64(5)]), Value::Bool(true));
         assert_eq!(exec(&reg, owner, "len", vec![Value::U64(set_id)]), Value::U64(6));
+    }
+
+    #[test]
+    fn ets_insert_u64_4_rejects_mismatched_schema_and_supports_versioned_cas() {
+        let reg = Registry::default();
+        let owner = 1u64;
+
+        // #7: var-key or non-4-fixed schema must be rejected by insert_u64_4 (both bridge & slot fast path)
+        let Value::U64(str_key_set) = exec(&reg, owner, "new_set", vec![
+            Value::Text("string,u64".into()),
+            Value::U64(0),
+        ]) else { panic!("expected table id") };
+        let mut owns = false;
+        let err = reg.execute(
+            owner,
+            &std::sync::Weak::new(),
+            "ets",
+            "insert_u64_4",
+            &mut [
+                Value::U64(str_key_set),
+                Value::U64(1),
+                Value::U64(2),
+                Value::U64(3),
+                Value::U64(4),
+            ],
+            &mut owns,
+        );
+        assert!(err.is_err(), "insert_u64_4 must reject non-4-fixed / var-key schema");
+
+        let Value::U64(two_col_set) = exec(&reg, owner, "new_set", vec![
+            Value::Text("u64,u64".into()),
+            Value::U64(0),
+        ]) else { panic!("expected table id") };
+        let err2 = reg.execute(
+            owner,
+            &std::sync::Weak::new(),
+            "ets",
+            "insert_u64_4",
+            &mut [
+                Value::U64(two_col_set),
+                Value::U64(1),
+                Value::U64(2),
+                Value::U64(3),
+                Value::U64(4),
+            ],
+            &mut owns,
+        );
+        assert!(err2.is_err(), "insert_u64_4 must reject 2-column schema");
+
+        // #8: lookup_versioned + compare_exchange on both EtsSet and EtsOrderedSet
+        for ctor in ["new_set", "new_ordered_set"] {
+            let Value::U64(tid) = exec(&reg, owner, ctor, vec![
+                Value::Text("u64,i64".into()),
+                Value::U64(0),
+            ]) else { panic!("expected table id") };
+            let r1 = Value::Record(vec![Value::U64(42), Value::I64(10)]);
+            assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(tid), r1.clone()]), Value::Bool(true));
+
+            let Value::Some(boxed) = exec(&reg, owner, "lookup_versioned", vec![Value::U64(tid), Value::U64(42)])
+            else { panic!("expected Some((ver, row)) for {ctor}") };
+            let Value::Record(parts) = *boxed else { panic!("expected tuple (ver, row)") };
+            assert_eq!(parts.len(), 2);
+            let Value::U64(ver1) = parts[0] else { panic!("expected u64 version") };
+            assert_eq!(parts[1], r1);
+            assert!(ver1 >= 1);
+
+            let r2 = Value::Record(vec![Value::U64(42), Value::I64(99)]);
+            assert_eq!(
+                exec(&reg, owner, "compare_exchange", vec![Value::U64(tid), Value::U64(ver1), r2.clone()]),
+                Value::Bool(true)
+            );
+            // Stale version must fail
+            assert_eq!(
+                exec(&reg, owner, "compare_exchange", vec![Value::U64(tid), Value::U64(ver1), r1]),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                exec(&reg, owner, "lookup", vec![Value::U64(tid), Value::U64(42)]),
+                Value::Some(Box::new(r2))
+            );
+        }
     }
 }

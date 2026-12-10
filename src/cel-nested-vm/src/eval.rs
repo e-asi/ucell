@@ -2319,12 +2319,14 @@ mod jit_control_tests{
  }
  #[test]
  fn cranelift_compiles_only_reachable_functions_and_reuses_their_module(){
-  let ast=celc_parser::parse("fn helper(x:u64)->u64{return x+1;}
+  let ast=celc_parser::parse("fn leaf(x:u64)->u64{return x+1;}
+   fn helper(x:u64)->u64{return leaf(x);}
    fn entry(x:u64)->u64{return helper(x);}
    fn other(x:u64)->u64{return x+2;}").unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
   let first=program.cranelift_program("entry").unwrap();
   assert!(first.supports("helper"));
+  assert!(!first.supports("leaf"),"pure leaf callees compile standalone entry lazily");
   assert!(!first.supports("other"));
   assert!(std::ptr::eq(first,program.cranelift_program("helper").unwrap()));
   std::thread::scope(|threads|{
@@ -2399,5 +2401,44 @@ mod jit_control_tests{
   assert_eq!(jitted.reply,interpreted.reply);
   assert_eq!(jitted.stats.backend,"cranelift-jit");
   assert!(jitted.stats.fuel_used>0);
+ }
+
+ #[test]
+ fn jit_binary_phi_selects_correct_length_for_different_length_branches(){
+  let source="fn pick_len(flag: bool, a: Binary, b: Binary) -> u64 {
+   chosen: Binary = case flag of true -> b; false -> a end;
+   return len(chosen);
+  }
+  fn entry(flag: bool) -> u64 {
+   a: Binary = <<1>>;
+   b: Binary = <<2, 3>>;
+   return pick_len(flag, a, b);
+  }";
+  let ast=celc_parser::parse(source).unwrap();
+  let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
+  let r_false=program.run_jit("entry",&[Value::Bool(false)],Options::default());
+  assert_eq!(r_false.error,None,"{r_false:?}");
+  assert_eq!(r_false.reply,Some(Value::U64(1)));
+  let r_true=program.run_jit("entry",&[Value::Bool(true)],Options::default());
+  assert_eq!(r_true.error,None,"{r_true:?}");
+  assert_eq!(r_true.reply,Some(Value::U64(2)));
+ }
+ #[test]
+ fn jit_packed_short_binary_u16_le_coalescing_compiles_and_evaluates(){
+  let source="fn read_u16_le(b: Binary) -> u64 {
+   return case len(b) < 2 of
+    true -> 0;
+    false -> b[0] bor (b[1] bsl 8)
+   end;
+  }
+  fn entry() -> u64 {
+   b: Binary = <<1, 2>>;
+   return read_u16_le(b);
+  }";
+  let ast=celc_parser::parse(source).unwrap();
+  let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
+  let res=program.run_jit("entry",&[],Options::default());
+  assert_eq!(res.error,None,"{res:?}");
+  assert_eq!(res.reply,Some(Value::U64(513)));
  }
 }

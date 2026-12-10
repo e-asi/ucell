@@ -1453,6 +1453,10 @@ impl Actor{
      match reply{
       Some(Value::Record(mut values))=>{
        if has_output&&state_len==0&&values.len()==1{
+        if let Some(hot)=self.hot_state.as_deref_mut(){
+         if hot.deferred_revisions!=0&&!hot.dirty{hot.previous=Some(Vec::new());}
+         hot.dirty=true;
+        }
         return Ok(SyncLocalOutcome::Completed(Ok(values.into_iter().next())));
        }
        if has_output&&state_len==1&&values.len()==2{
@@ -1730,4 +1734,31 @@ fn queued_leaf_keeps_later_send_behind_ordinary_request(){
  let final_total=a.try_call(2,vec![]).unwrap();
  assert!(matches!(a.poll(64),Poll::Finished{handler_id:2,committed:true,..}));
  assert_eq!(final_total.try_recv().unwrap().unwrap(),WireValue::U64(16));
+}
+
+#[cfg(test)]
+#[test]
+fn stateless_actor_sync_inline_matches_queued_snapshot_revision(){
+ let ast=celc_parser::parse("actor Echo{on Ping(x:u64)->u64{return x+1;}}").unwrap();
+ let plan=Arc::new(Plan::compile(&ast,"Echo",1).unwrap());
+ let image=Arc::new(CodeImage::new(1,[1;32],1,()));
+ let opts=owned_async::Options::default();
+
+ // Queued path
+ let mut queued=Actor::new(Arc::clone(&plan),Arc::clone(&image),8,opts.clone()).unwrap();
+ let rx=queued.try_call(1,vec![Value::U64(41)]).unwrap();
+ assert!(matches!(queued.poll(1024),Poll::Finished{committed:true,..}));
+ assert_eq!(rx.try_recv().unwrap().unwrap(),WireValue::U64(42));
+ let (queued_rev,_)=queued.snapshot();
+
+ // Sync inline fast path
+ let mut inline=Actor::new(plan,image,8,opts.clone()).unwrap();
+ let out=inline.try_run_local_sync_with_host(1,&[Value::U64(41)],&opts,1024,None).unwrap();
+ match out{
+  SyncLocalOutcome::Completed(Ok(Some(Value::U64(42))))=>{}
+  _=>panic!("expected sync inline completion with 42"),
+ }
+ inline.flush_hot_state();
+ let (inline_rev,_)=inline.snapshot();
+ assert_eq!(inline_rev,queued_rev,"stateless sync inline path must advance snapshot revision identically to queued path");
 }

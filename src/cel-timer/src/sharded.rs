@@ -10,7 +10,7 @@ use crate::wheel::{HierarchicalWheel, TimerHandle};
 use crate::TimerError;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -68,6 +68,7 @@ struct Shared {
     shards: Vec<WorkerShard>,
     global_free: AtomicUsize,
     next_affinity: AtomicUsize,
+    stopping: AtomicBool,
     on_ticket: Option<TicketHandler>,
 }
 
@@ -187,6 +188,7 @@ impl ShardedTimerService {
             shards,
             global_free: AtomicUsize::new(total_capacity),
             next_affinity: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
             on_ticket,
         });
         let mut workers = Vec::with_capacity(count);
@@ -372,6 +374,7 @@ impl ShardedTimerService {
 
     /// Stop all worker shards, drain pending timers, and drop captures outside locks.
     pub fn shutdown(&mut self) {
+        self.shared.stopping.store(true, Ordering::Release);
         let mut drained = Vec::new();
         for shard in &self.shared.shards {
             let mut state = lock(&shard.state);
@@ -471,6 +474,12 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
         if !fired.is_empty() {
             hot = true;
             for entry in fired.drain(..) {
+                if shared.stopping.load(Ordering::Acquire) {
+                    if let TimerEntry::Action(action) = entry {
+                        discard_untrusted(action);
+                    }
+                    continue;
+                }
                 match entry {
                     TimerEntry::Action(action) => {
                         if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
@@ -522,5 +531,34 @@ mod tests {
             assert_eq!(id.worker, 1);
             assert!(service.cancel(id));
         });
+    }
+
+    #[test]
+    fn shutdown_inside_callback_skips_remaining_entries_in_same_batch() {
+        let holder: Arc<Mutex<Option<ShardedTimerService>>> = Arc::new(Mutex::new(None));
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let service = ShardedTimerService::start(1, 8);
+        let delay = Duration::from_millis(15);
+        let h_cb = Arc::clone(&holder);
+        service.schedule_on(0, delay, move || {
+            if let Some(mut svc) = h_cb.lock().unwrap().take() {
+                svc.shutdown();
+            }
+            let _ = done_tx.send(());
+        }).unwrap();
+        let second_flag = Arc::clone(&second_ran);
+        service.schedule_on(0, delay, move || {
+            second_flag.store(true, Ordering::SeqCst);
+        }).unwrap();
+        *holder.lock().unwrap() = Some(service);
+
+        done_rx.recv_timeout(Duration::from_secs(2)).expect("first callback did not run");
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !second_ran.load(Ordering::SeqCst),
+            "second callback in same expired batch must not run after shutdown()"
+        );
     }
 }

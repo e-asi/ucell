@@ -295,3 +295,81 @@ fn concurrent_set_counter_stress() {
     let total = tab.foldl(0i64, |r, acc| acc + r.fixed_at(1) as i64);
     assert_eq!(total, 20_000);
 }
+
+
+#[test]
+fn ordered_set_concurrent_split_never_loses_keys() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)], 0));
+    let table = Arc::new(EtsOrderedSet::new(schema));
+    let threads = 4u64;
+    let per_thread = 5_000u64;
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let table = Arc::clone(&table);
+            s.spawn(move || {
+                for i in 0..per_thread {
+                    let k = i * threads + t;
+                    assert!(table.insert(RowPayload::from_inline_fixed([k, k * 10, 0, 0])));
+                }
+            });
+        }
+    });
+    assert_eq!(table.len(), (threads * per_thread) as usize);
+    for k in 0..(threads * per_thread) {
+        let got = table.lookup(KeyRef::U64(k));
+        assert!(got.is_some(), "missing key {k} after concurrent split");
+        assert_eq!(got.unwrap().fixed_at(1), k * 10);
+    }
+}
+
+#[test]
+fn ordered_set_rejects_mismatched_key_type() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::I64), ColType::Fixed(ScalarKind::U64)], 0));
+    let table = EtsOrderedSet::new(schema);
+    table.insert(RowPayload::from_inline_fixed([5i64 as u64, 42, 0, 0]));
+    assert!(table.lookup(KeyRef::U64(999)).is_none());
+    assert!(!table.member(KeyRef::U64(999)));
+    assert!(!table.delete(KeyRef::U64(999)));
+    assert!(matches!(table.lookup_element(KeyRef::U64(999), 1), Err(EtsError::KeyKindMismatch)));
+    assert!(matches!(table.update_counter(KeyRef::U64(999), CounterOp::add(1, 1)), Err(EtsError::KeyKindMismatch)));
+    assert_eq!(table.lookup_element(KeyRef::I64(5), 1).unwrap(), Some(CellValue::Scalar(42)));
+}
+
+#[test]
+fn set_and_ordered_set_cas_rejects_stale_version_after_atomic_counter() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::I64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    set.insert(RowPayload::from_inline_fixed([1, 10, 0, 0]));
+    let _ = set.update_counter(KeyRef::U64(1), CounterOp::add(1, 5)).unwrap();
+    let (v, _) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+    assert!(set.compare_exchange(v, RowPayload::from_inline_fixed([1, 100, 0, 0])));
+    assert!(!set.compare_exchange(v, RowPayload::from_inline_fixed([1, 200, 0, 0])));
+
+    let ord = EtsOrderedSet::new(schema);
+    ord.insert(RowPayload::from_inline_fixed([1, 10, 0, 0]));
+    let _ = ord.update_counter(KeyRef::U64(1), CounterOp::add(1, 5)).unwrap();
+    let (v, _) = ord.lookup_versioned(KeyRef::U64(1)).unwrap();
+    assert!(ord.compare_exchange(v, RowPayload::from_inline_fixed([1, 100, 0, 0])));
+    assert!(!ord.compare_exchange(v, RowPayload::from_inline_fixed([1, 200, 0, 0])));
+}
+
+#[test]
+fn update_counters_default_rejects_mismatched_default_row_key() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::I64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    let bad_default = RowPayload::from_inline_fixed([2, 0, 0, 0]);
+    assert!(matches!(
+        set.update_counters_default(KeyRef::U64(1), &[CounterOp::add(1, 1)], Some(bad_default.clone())),
+        Err(EtsError::KeyKindMismatch)
+    ));
+    assert_eq!(set.len(), 0);
+    assert!(!set.member(KeyRef::U64(1)).unwrap());
+    assert!(!set.member(KeyRef::U64(2)).unwrap());
+
+    let ord = EtsOrderedSet::new(schema);
+    assert!(matches!(
+        ord.update_counters_default(KeyRef::U64(1), &[CounterOp::add(1, 1)], Some(bad_default)),
+        Err(EtsError::KeyKindMismatch)
+    ));
+    assert_eq!(ord.len(), 0);
+}

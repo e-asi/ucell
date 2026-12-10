@@ -784,13 +784,23 @@ impl Registry {
         };
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, true)?;
+        let schema = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => t.schema(),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.schema(),
+            reclaim::ManagedTable::EtsBag(t) => t.schema(),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.schema(),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        if schema.var_count != 0 || schema.fixed_count != 4 {
+            return Err("ets insert_u64_4 requires a 4-column fixed scalar schema".into());
+        }
         let row = cel_table::ets::RowPayload::from_inline_fixed([c0, c1, c2, c3]);
         let ok = match &entry.table {
             reclaim::ManagedTable::EtsSet(t) => t.insert(row),
             reclaim::ManagedTable::EtsOrderedSet(t) => t.insert(row),
             reclaim::ManagedTable::EtsBag(t) => t.insert(row),
             reclaim::ManagedTable::EtsDuplicateBag(t) => t.insert(row),
-            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+            _ => unreachable!(),
         };
         Ok(u64::from(ok))
     }

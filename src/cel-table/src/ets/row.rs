@@ -138,6 +138,49 @@ impl RowSchema {
         }
     }
 
+    /// Validate that a `KeyRef` matches this schema's primary key type and arity.
+    #[inline]
+    pub fn validate_key_ref(&self, key: KeyRef<'_>) -> Result<(), EtsError> {
+        match (&self.key_kind, key) {
+            (KeyKind::SingleU64 { .. }, KeyRef::U64(_))
+            | (KeyKind::SingleI64 { .. }, KeyRef::I64(_))
+            | (KeyKind::SingleF64 { .. }, KeyRef::F64(_))
+            | (KeyKind::SingleBytes { .. }, KeyRef::Bytes(_))
+            | (KeyKind::SingleTerm { .. }, KeyRef::Term(_)) => Ok(()),
+            (KeyKind::Tuple(descs), KeyRef::Tuple(atoms))
+                if descs.len() == atoms.len() =>
+            {
+                for (d, a) in descs.iter().zip(atoms.iter()) {
+                    let ok = matches!(
+                        (d.slot, a),
+                        (
+                            ColSlot::Fixed {
+                                kind: ScalarKind::U64 | ScalarKind::Bool | ScalarKind::Atom | ScalarKind::Char,
+                                ..
+                            },
+                            KeyAtom::U64(_),
+                        )
+                            | (ColSlot::Fixed { kind: ScalarKind::I64, .. }, KeyAtom::I64(_))
+                            | (ColSlot::Fixed { kind: ScalarKind::F64, .. }, KeyAtom::F64(_))
+                            | (
+                                ColSlot::Var {
+                                    kind: VarKind::String | VarKind::Binary | VarKind::Encoded,
+                                    ..
+                                },
+                                KeyAtom::Bytes(_),
+                            )
+                            | (ColSlot::Var { kind: VarKind::Term, .. }, KeyAtom::Term(_))
+                    );
+                    if !ok {
+                        return Err(EtsError::KeyKindMismatch);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(EtsError::KeyKindMismatch),
+        }
+    }
+
     #[inline(always)]
     pub fn is_key_col(&self, col: usize) -> bool {
         self.key_cols.contains(&col)
@@ -1190,7 +1233,7 @@ pub(crate) fn row_key_cmp_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyR
                     (ColSlot::Var { slot, .. }, KeyAtom::Bytes(b)) => {
                         row.var_at(slot as usize).as_slice().cmp(b)
                     }
-                    _ => Ordering::Equal,
+                    _ => Ordering::Less,
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -1198,7 +1241,7 @@ pub(crate) fn row_key_cmp_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyR
             }
             descs.len().cmp(&atoms.len())
         }
-        _ => Ordering::Equal,
+        _ => Ordering::Less,
     }
 }
 

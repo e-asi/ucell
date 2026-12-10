@@ -605,14 +605,12 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
   }
-  if !blocking.is_empty(){
-   for _ in 0..shared.config.max_inflight{match completed.try_recv(){
-    Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
-     let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
-     if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
-    },Err(_)=>break,
-   }}
-  }
+  for _ in 0..shared.config.max_inflight{match completed.try_recv(){
+   Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
+    let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
+    if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
+   },Err(_)=>break,
+  }}
   if !hot_turn{
    let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
    for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
