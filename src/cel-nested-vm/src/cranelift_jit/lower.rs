@@ -2817,6 +2817,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
     let single = blocks.len() == 1;
     if !single { builder.ins().jump(blocks[0], &[]); }
     let leaf_guarded = celc_mir::vector_liveness::guarded_indices(leaf);
+    let (leaf_u16_skip, leaf_u16_loads) = find_guarded_binary_u16_le_loads(leaf, &leaf_guarded);
     let schedule = crate::jit_fuel::Schedule::new(leaf, crate::jit_fuel::ordinary(leaf));
     for i in schedule.order {
         if !single {
@@ -2875,6 +2876,33 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
         for op in &body.operations {
             if matches!(op, Op::Phi { .. }) {
                 continue;
+            }
+            if !leaf_u16_skip.is_empty() {
+                if let Some(d) = celc_mir::nested::defined_register_iter(op).next() {
+                    if leaf_u16_skip.contains(&d) {
+                        continue;
+                    }
+                    if let Some(&(bin, k_lo)) = leaf_u16_loads.get(&d) {
+                        if !param_packed_bins.contains_key(&bin) {
+                            let (ptr, _) = ephemeral_slices
+                                .get(&bin)
+                                .or_else(|| param_bin_hdrs.get(&bin))
+                                .or_else(|| block_bin_hdrs.get(&bin))
+                                .copied()
+                                .unwrap_or_else(|| {
+                                    let hdr = super::ops::sequence_header(builder, ctx, values[bin.0][0], super::OFF_BINARY_HEADERS_PTR);
+                                    let pty = builder.func.dfg.value_type(ctx);
+                                    let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                                    let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                                    block_bin_hdrs.insert(bin, (p, l));
+                                    (p, l)
+                                });
+                            let val = builder.ins().uload16(types::I64, MemFlags::trusted(), ptr, k_lo as i32);
+                            values[d.0] = vec![val];
+                            continue;
+                        }
+                    }
+                }
             }
             if let Op::Binary { dest, op: bin_op, left, right } = op {
                 if leaf.kinds[dest.0] == ValueShape::U64
@@ -4192,6 +4220,203 @@ fn find_dead_ok_results(func: &Function, live_regs: &[bool]) -> Vec<bool> {
     dead_ok
 }
 
+fn find_divisibility_rems(
+    func: &Function,
+) -> (
+    std::collections::HashSet<Reg>,
+    HashMap<Reg, (Reg, u64, bool)>,
+) {
+    let n = func.kinds.len();
+    let mut const_u64: Vec<Option<u64>> = vec![None; n];
+    let mut use_count: Vec<u32> = vec![0; n];
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } = op {
+                const_u64[dest.0] = Some(*v);
+            }
+            for r in celc_mir::nested::operand_iter(op) {
+                use_count[r.0] = use_count[r.0].saturating_add(1);
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                use_count[r.0] = use_count[r.0].saturating_add(1);
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    use_count[r.0] = use_count[r.0].saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut rems: HashMap<Reg, (Reg, u64)> = HashMap::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Binary {
+                dest,
+                op: celc_mir::nested::Binary::Remainder,
+                left,
+                right,
+            } = op
+            {
+                if func.kinds[dest.0] == ValueShape::U64 && use_count[dest.0] == 1 {
+                    if let Some(d) = const_u64[right.0] {
+                        if d > 1 && !d.is_power_of_two() {
+                            rems.insert(*dest, (*left, d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rems.is_empty() {
+        return (std::collections::HashSet::new(), HashMap::new());
+    }
+    let mut skip_rems = std::collections::HashSet::new();
+    let mut div_cmps = HashMap::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            let (dest, left, right, invert) = match op {
+                Op::Equal { dest, left, right } => (*dest, *left, *right, false),
+                Op::Binary {
+                    dest,
+                    op: celc_mir::nested::Binary::NotEqual,
+                    left,
+                    right,
+                } => (*dest, *left, *right, true),
+                _ => continue,
+            };
+            if let Some(&(x, d)) = rems.get(&left) {
+                if const_u64[right.0] == Some(0) {
+                    skip_rems.insert(left);
+                    div_cmps.insert(dest, (x, d, invert));
+                }
+            } else if let Some(&(x, d)) = rems.get(&right) {
+                if const_u64[left.0] == Some(0) {
+                    skip_rems.insert(right);
+                    div_cmps.insert(dest, (x, d, invert));
+                }
+            }
+        }
+    }
+    (skip_rems, div_cmps)
+}
+
+fn find_guarded_binary_u16_le_loads(
+    func: &Function,
+    guarded: &HashMap<Reg, Reg>,
+) -> (std::collections::HashSet<Reg>, HashMap<Reg, (Reg, u64)>) {
+    if guarded.is_empty() {
+        return (std::collections::HashSet::new(), HashMap::new());
+    }
+    let n = func.kinds.len();
+    let mut const_u64: Vec<Option<u64>> = vec![None; n];
+    let mut use_count: Vec<u32> = vec![0; n];
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } => {
+                    const_u64[dest.0] = Some(*v);
+                }
+                Op::Const { dest, value: celc_mir::sum_layout::Value::I64(v) } if *v >= 0 => {
+                    const_u64[dest.0] = Some(*v as u64);
+                }
+                Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right } => {
+                    if let (Some(a), Some(b)) = (const_u64[left.0], const_u64[right.0]) {
+                        const_u64[dest.0] = a.checked_add(b);
+                    }
+                }
+                _ => {}
+            }
+            for r in celc_mir::nested::operand_iter(op) {
+                use_count[r.0] = use_count[r.0].saturating_add(1);
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                use_count[r.0] = use_count[r.0].saturating_add(1);
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    use_count[r.0] = use_count[r.0].saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut idx_map: HashMap<Reg, (Reg, u64)> = HashMap::new();
+    let mut shl_map: HashMap<Reg, (Reg, Reg, u64)> = HashMap::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Index { dest, source, index }
+                    if func.kinds[source.0] == ValueShape::Binary
+                        && guarded.contains_key(dest)
+                        && use_count[dest.0] == 1 =>
+                {
+                    if let Some(k) = const_u64[index.0] {
+                        if k <= i32::MAX as u64 {
+                            idx_map.insert(*dest, (*source, k));
+                        }
+                    }
+                }
+                Op::Binary {
+                    dest,
+                    op: celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left),
+                    left,
+                    right,
+                } if use_count[dest.0] == 1 && const_u64[right.0] == Some(8) => {
+                    if let Some(&(bin, k_hi)) = idx_map.get(left) {
+                        shl_map.insert(*dest, (*left, bin, k_hi));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if shl_map.is_empty() {
+        return (std::collections::HashSet::new(), HashMap::new());
+    }
+    let mut skip_ops = std::collections::HashSet::new();
+    let mut u16_loads = HashMap::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Binary {
+                dest,
+                op: celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Or),
+                left,
+                right,
+            } = op
+            {
+                let matched = idx_map
+                    .get(left)
+                    .and_then(|&(b_lo, k_lo)| {
+                        shl_map
+                            .get(right)
+                            .filter(|&&(_, b_hi, k_hi)| b_lo == b_hi && k_hi == k_lo + 1)
+                            .map(|&(hi_idx, _, _)| (*left, hi_idx, *right, b_lo, k_lo))
+                    })
+                    .or_else(|| {
+                        idx_map.get(right).and_then(|&(b_lo, k_lo)| {
+                            shl_map
+                                .get(left)
+                                .filter(|&&(_, b_hi, k_hi)| b_lo == b_hi && k_hi == k_lo + 1)
+                                .map(|&(hi_idx, _, _)| (*right, hi_idx, *left, b_lo, k_lo))
+                        })
+                    });
+                if let Some((lo_idx, hi_idx, hi_shl, bin, k_lo)) = matched {
+                    skip_ops.insert(lo_idx);
+                    skip_ops.insert(hi_idx);
+                    skip_ops.insert(hi_shl);
+                    u16_loads.insert(*dest, (bin, k_lo));
+                }
+            }
+        }
+    }
+    (skip_ops, u16_loads)
+}
+
 fn find_ephemeral_packed_binaries(
     func: &Function,
     functions: &HashMap<&str, &Function>,
@@ -4898,6 +5123,7 @@ pub(super) fn compile_function(
     let dead_ok_results = find_dead_ok_results(func, &live_regs);
     let (fused_get_map, fused_unpack_map) = find_fused_get_unpack_u64(func);
     let mut fused_get_is8: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
+    let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
     const INLINE_BUDGET_LIMIT: usize = 640;
     let ephemeral_packed_regs = find_ephemeral_packed_binaries(func, functions, &callee_refs, INLINE_BUDGET_LIMIT);
@@ -5699,6 +5925,16 @@ pub(super) fn compile_function(
                             }
                         }
                     }
+                }
+                Op::Binary { dest, .. } if skip_div_rems.contains(dest) => {}
+                Op::Equal { dest, .. } | Op::Binary { dest, .. } if div_cmps.contains_key(dest) => {
+                    let &(lhs, d, invert) = div_cmps.get(dest).unwrap();
+                    regs[dest.0] = vec![super::ops::lower_u64_divisible_by_const(
+                        &mut builder,
+                        regs[lhs.0][0],
+                        d,
+                        invert,
+                    )];
                 }
                 Op::Binary { dest, op, left, right }
                     if func.kinds[dest.0] == ValueShape::U64

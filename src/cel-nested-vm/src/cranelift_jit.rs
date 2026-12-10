@@ -1788,7 +1788,24 @@ impl CompiledProgram {
         for (&fname, &orig) in &by_name {
             if orig.blocks.len() >= 3 {
                 let mut cloned = orig.clone();
-                if celc_mir::simplify_cfg::simplify_acyclic_for_jit(&mut cloned) {
+                let mut changed = celc_mir::simplify_cfg::simplify_acyclic_for_jit(&mut cloned);
+                if orig.blocks.len() >= 8 {
+                    for _ in 0..4 {
+                        if !celc_mir::simplify_cfg::fuse_vec_producer_consumer_for_jit(
+                            &mut cloned,
+                            &|callee| {
+                                callee != fname
+                                    && by_name
+                                        .get(callee)
+                                        .is_some_and(|f| lower::inline_scalar_leaf(f))
+                            },
+                        ) {
+                            break;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
                     simplified_storage.insert(fname, cloned);
                 }
             }

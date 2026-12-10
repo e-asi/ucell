@@ -905,3 +905,660 @@ fn compact_registers(func: &mut Function) {
         }
     }
 }
+
+/// Fuses a non-escaping local `Vec` comprehension/producer loop directly into an
+/// immediately following sequential fold/consumer loop (`for x in output { ... }`,
+/// including multi-block conditional bodies such as `if pred(x) { acc = fold(acc, map(x)); }`)
+/// for Cranelift JIT lowering, eliminating the intermediate `Vec` and second loop.
+pub fn fuse_vec_producer_consumer_for_jit(
+    func: &mut Function,
+    is_pure_scalar_callee: &dyn Fn(&str) -> bool,
+) -> bool {
+    if func.blocks.len() < 8 || func.blocks.iter().any(|b| b.exit.is_none()) {
+        return false;
+    }
+    let preds = compute_preds(func);
+
+    // Build constant map for U64/I64 0 and 1 checks.
+    let mut const_u64: Vec<Option<u64>> = vec![None; func.kinds.len()];
+    let mut reg_def_block: Vec<Option<usize>> = vec![None; func.kinds.len()];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for op in &b.operations {
+            for r in defined_register_iter(op) {
+                reg_def_block[r.0] = Some(bi);
+            }
+            match op {
+                Op::Const { dest, value: Value::U64(v) } => const_u64[dest.0] = Some(*v),
+                Op::Const { dest, value: Value::I64(v) } if *v >= 0 => const_u64[dest.0] = Some(*v as u64),
+                _ => {}
+            }
+        }
+    }
+
+    for p_pre in 0..func.blocks.len() {
+        let Some(Exit::Jump(p_hdr_blk)) = func.blocks[p_pre].exit else { continue };
+        let p_hdr = p_hdr_blk.0;
+        if preds[p_hdr].len() != 2 {
+            continue;
+        }
+        let p_latch = if preds[p_hdr][0] == p_pre {
+            preds[p_hdr][1]
+        } else if preds[p_hdr][1] == p_pre {
+            preds[p_hdr][0]
+        } else {
+            continue;
+        };
+        let Some(Exit::Branch { yes: p_body_blk, no: c_pre_blk, .. }) = func.blocks[p_hdr].exit else { continue };
+        let p_body_start = p_body_blk.0;
+        let c_pre = c_pre_blk.0;
+        if preds[c_pre] != [p_hdr] {
+            continue;
+        }
+        let Some(Exit::Jump(c_hdr_blk)) = func.blocks[c_pre].exit else { continue };
+        let c_hdr = c_hdr_blk.0;
+        if preds[c_hdr].len() != 2 {
+            continue;
+        }
+        let c_latch = if preds[c_hdr][0] == c_pre {
+            preds[c_hdr][1]
+        } else if preds[c_hdr][1] == c_pre {
+            preds[c_hdr][0]
+        } else {
+            continue;
+        };
+        let Some(Exit::Branch { condition: c_cond, yes: c_body_blk, no: c_exit_blk }) = func.blocks[c_hdr].exit else { continue };
+        let c_body_entry = c_body_blk.0;
+        let c_exit = c_exit_blk.0;
+        if preds[c_body_entry] != [c_hdr] || func.blocks[c_latch].exit != Some(Exit::Jump(Block(c_hdr))) {
+            continue;
+        }
+
+        // Collect consumer loop body blocks (`c_body_blocks`): must be a closed acyclic sub-CFG
+        // with unique entry `c_body_entry` and unique back-edge `c_latch -> c_hdr`.
+        let mut c_body_blocks: HashSet<usize> = HashSet::new();
+        let mut c_stack = vec![c_body_entry];
+        let mut c_closed = true;
+        while let Some(b) = c_stack.pop() {
+            if b == c_hdr {
+                continue;
+            }
+            if !c_body_blocks.insert(b) {
+                continue;
+            }
+            match func.blocks[b].exit {
+                Some(Exit::Jump(t)) => {
+                    if t.0 == c_hdr {
+                        if b != c_latch {
+                            c_closed = false;
+                            break;
+                        }
+                    } else {
+                        c_stack.push(t.0);
+                    }
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    if yes.0 == c_hdr || no.0 == c_hdr {
+                        c_closed = false;
+                        break;
+                    }
+                    c_stack.push(yes.0);
+                    c_stack.push(no.0);
+                }
+                _ => {
+                    c_closed = false;
+                    break;
+                }
+            }
+        }
+        if !c_closed
+            || !c_body_blocks.contains(&c_latch)
+            || c_body_blocks.contains(&p_pre)
+            || c_body_blocks.contains(&p_hdr)
+            || c_body_blocks.contains(&c_pre)
+            || c_body_blocks.contains(&c_exit)
+        {
+            continue;
+        }
+        // Verify no external predecessor enters `c_body_blocks` (except `c_hdr -> c_body_entry`)
+        // and that `c_body_blocks` is acyclic (no inner loops).
+        let mut c_entry_ok = true;
+        for &b in &c_body_blocks {
+            if b == c_body_entry {
+                continue;
+            }
+            if preds[b].iter().any(|p| !c_body_blocks.contains(p)) {
+                c_entry_ok = false;
+                break;
+            }
+        }
+        if !c_entry_ok {
+            continue;
+        }
+        let mut color: HashMap<usize, u8> = HashMap::new(); // 1=visiting, 2=done
+        let mut dfs_stack: Vec<(usize, bool)> = vec![(c_body_entry, false)];
+        let mut has_inner_cycle = false;
+        while let Some((b, post)) = dfs_stack.pop() {
+            if post {
+                color.insert(b, 2);
+                continue;
+            }
+            match color.get(&b).copied() {
+                Some(2) => continue,
+                Some(1) => {
+                    has_inner_cycle = true;
+                    break;
+                }
+                _ => {}
+            }
+            color.insert(b, 1);
+            dfs_stack.push((b, true));
+            match func.blocks[b].exit {
+                Some(Exit::Jump(t)) if t.0 != c_hdr => {
+                    if color.get(&t.0) == Some(&1) {
+                        has_inner_cycle = true;
+                        break;
+                    }
+                    dfs_stack.push((t.0, false));
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    for t in [yes.0, no.0] {
+                        if color.get(&t) == Some(&1) {
+                            has_inner_cycle = true;
+                            break;
+                        }
+                        dfs_stack.push((t, false));
+                    }
+                    if has_inner_cycle {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_inner_cycle {
+            continue;
+        }
+
+        // Find `v0 = VecNew(0)` in `p_pre`.
+        let vec_new = func.blocks[p_pre].operations.iter().enumerate().find_map(|(oi, op)| {
+            if let Op::VecNew { dest, capacity } = op {
+                if matches!(func.kinds[dest.0], ValueShape::Vector(_)) && const_u64[capacity.0] == Some(0) {
+                    return Some((oi, *dest));
+                }
+            }
+            None
+        });
+        let Some((vec_new_oi, v0)) = vec_new else { continue };
+
+        // Find `v_phi = Phi [(p_pre, v0), (p_latch, v_next)]` in `p_hdr`.
+        let v_phi_info = func.blocks[p_hdr].operations.iter().enumerate().find_map(|(oi, op)| {
+            if let Op::Phi { dest, sources } = op {
+                if sources.len() == 2 {
+                    let s_pre = sources.iter().find(|(b, _)| b.0 == p_pre).map(|(_, r)| *r);
+                    let s_lat = sources.iter().find(|(b, _)| b.0 == p_latch).map(|(_, r)| *r);
+                    if s_pre == Some(v0) {
+                        if let Some(v_next) = s_lat {
+                            return Some((oi, *dest, v_next));
+                        }
+                    }
+                }
+            }
+            None
+        });
+        let Some((v_phi_oi, v_phi, v_next)) = v_phi_info else { continue };
+
+        // Validate `c_pre`: Len(v_phi) + pure Consts (acc0, k0, step, loop constants).
+        let mut n_out: Option<Reg> = None;
+        let mut k0: Option<Reg> = None;
+        let mut c_pre_consts: Vec<(Reg, Value)> = Vec::new();
+        let mut c_pre_ok = true;
+        for op in &func.blocks[c_pre].operations {
+            match op {
+                Op::Len { dest, source } if *source == v_phi && n_out.is_none() => {
+                    n_out = Some(*dest);
+                }
+                Op::Const { dest, value } => {
+                    c_pre_consts.push((*dest, value.clone()));
+                }
+                _ => {
+                    c_pre_ok = false;
+                    break;
+                }
+            }
+        }
+        let Some(n_out) = n_out else { continue };
+        if !c_pre_ok {
+            continue;
+        }
+        let c_pre_const_regs: HashSet<Reg> = c_pre_consts.iter().map(|(r, _)| *r).collect();
+
+        // Validate `c_hdr`: c_cond = Less(k_phi, n_out), 1 k_phi, 1 acc_phi, rest invariant Phis.
+        let k_phi = func.blocks[c_hdr].operations.iter().find_map(|op| {
+            if let Op::Binary { dest, op: crate::nested::Binary::Less, left, right } = op {
+                if *dest == c_cond && *right == n_out {
+                    return Some(*left);
+                }
+            }
+            None
+        });
+        let Some(k_phi) = k_phi else { continue };
+
+        let mut acc_phi_info: Option<(Reg, Reg, Reg)> = None; // (acc_phi, acc0, acc_next)
+        let mut k_next: Option<Reg> = None;
+        let mut inv_phis: Vec<(Reg, Reg)> = Vec::new(); // (phi_dest, pre_src)
+        let mut c_hdr_ok = true;
+        for op in &func.blocks[c_hdr].operations {
+            match op {
+                Op::Phi { dest, sources } => {
+                    if sources.len() != 2 {
+                        c_hdr_ok = false;
+                        break;
+                    }
+                    let Some(&(_, s_pre)) = sources.iter().find(|(b, _)| b.0 == c_pre) else { c_hdr_ok = false; break };
+                    let Some(&(_, s_lat)) = sources.iter().find(|(b, _)| b.0 == c_latch) else { c_hdr_ok = false; break };
+                    if *dest == k_phi {
+                        if const_u64[s_pre.0] != Some(0) {
+                            c_hdr_ok = false;
+                            break;
+                        }
+                        k0 = Some(s_pre);
+                        k_next = Some(s_lat);
+                    } else if s_lat == *dest {
+                        inv_phis.push((*dest, s_pre));
+                    } else if acc_phi_info.is_none()
+                        && func.kinds[dest.0].is_copy_value()
+                        && c_pre_const_regs.contains(&s_pre)
+                    {
+                        acc_phi_info = Some((*dest, s_pre, s_lat));
+                    } else {
+                        c_hdr_ok = false;
+                        break;
+                    }
+                }
+                Op::Binary { dest, op: crate::nested::Binary::Less, left, right }
+                    if *dest == c_cond && *left == k_phi && *right == n_out => {}
+                _ => {
+                    c_hdr_ok = false;
+                    break;
+                }
+            }
+        }
+        let (Some(_k0), Some(k_next), Some((acc_phi, acc0, acc_next))) = (k0, k_next, acc_phi_info) else {
+            continue;
+        };
+        if !c_hdr_ok {
+            continue;
+        }
+
+        // Find `k_next = Add(k_phi, 1)` in `c_latch`.
+        let k_inc_oi = func.blocks[c_latch].operations.iter().enumerate().find_map(|(oi, op)| {
+            if let Op::Binary { dest, op: crate::nested::Binary::Add, left, right } = op {
+                if *dest == k_next && *left == k_phi && const_u64[right.0] == Some(1) {
+                    return Some(oi);
+                }
+            }
+            None
+        });
+        let Some(k_inc_oi) = k_inc_oi else { continue };
+
+        // Collect producer loop body blocks (`p_blocks`).
+        let mut p_blocks: HashSet<usize> = HashSet::new();
+        let mut stack = vec![p_body_start];
+        let mut p_closed = true;
+        while let Some(b) = stack.pop() {
+            if b == p_hdr {
+                continue;
+            }
+            if !p_blocks.insert(b) {
+                continue;
+            }
+            match func.blocks[b].exit {
+                Some(Exit::Jump(t)) => {
+                    if t.0 == p_hdr {
+                        if b != p_latch {
+                            p_closed = false;
+                            break;
+                        }
+                    } else {
+                        stack.push(t.0);
+                    }
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    if yes.0 == p_hdr || no.0 == p_hdr {
+                        p_closed = false;
+                        break;
+                    }
+                    stack.push(yes.0);
+                    stack.push(no.0);
+                }
+                _ => {
+                    p_closed = false;
+                    break;
+                }
+            }
+        }
+        if !p_closed
+            || !p_blocks.contains(&p_latch)
+            || p_blocks.contains(&c_pre)
+            || p_blocks.contains(&c_hdr)
+            || p_blocks.iter().any(|b| c_body_blocks.contains(b))
+        {
+            continue;
+        }
+
+        // Validate all blocks in `c_body_blocks`:
+        // - Single `elem_reg = Index(v_phi, k_phi)` in `c_body_entry`
+        // - Single `k_next = Add(k_phi, 1)` at `(c_latch, k_inc_oi)`
+        // - All other ops are pure scalar ops/calls/copy-value Phis
+        // - `acc_next` is defined in `c_body_blocks`
+        // - All operands resolve to `elem_reg`, `acc_phi`, `c_body_defs`, `c_pre` consts,
+        //   or values defined before `p_hdr`.
+        let inv_map: HashMap<Reg, Reg> = inv_phis.iter().copied().collect();
+        let mut elem_info: Option<(usize, Reg)> = None; // (op_idx in c_body_entry, elem_reg)
+        let mut c_body_defs: HashSet<Reg> = HashSet::new();
+        let mut c_body_ok = true;
+        for &bi in &c_body_blocks {
+            for (oi, op) in func.blocks[bi].operations.iter().enumerate() {
+                for r in defined_register_iter(op) {
+                    c_body_defs.insert(r);
+                }
+                if bi == c_latch && oi == k_inc_oi {
+                    continue;
+                }
+                match op {
+                    Op::Index { dest, source, index }
+                        if bi == c_body_entry
+                            && elem_info.is_none()
+                            && (*source == v_phi || inv_map.get(source) == Some(&v_phi))
+                            && *index == k_phi =>
+                    {
+                        elem_info = Some((oi, *dest));
+                    }
+                    Op::Phi { dest, sources }
+                        if func.kinds[dest.0].is_copy_value()
+                            && sources.iter().all(|(b, _)| c_body_blocks.contains(&b.0)) => {}
+                    Op::Const { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. } => {}
+                    Op::Clone { source, .. } if func.kinds[source.0].is_copy_value() => {}
+                    Op::Call { name, .. } if is_pure_scalar_callee(name) => {}
+                    _ => {
+                        c_body_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !c_body_ok {
+                break;
+            }
+        }
+        let Some((elem_oi, elem_reg)) = elem_info else { continue };
+        if !c_body_ok || !c_body_defs.contains(&acc_next) {
+            continue;
+        }
+
+        let mut c_loop_blocks: HashSet<usize> = c_body_blocks.clone();
+        c_loop_blocks.insert(c_pre);
+        c_loop_blocks.insert(c_hdr);
+
+        for &bi in &c_body_blocks {
+            for (oi, op) in func.blocks[bi].operations.iter().enumerate() {
+                if (bi == c_body_entry && oi == elem_oi) || (bi == c_latch && oi == k_inc_oi) {
+                    continue;
+                }
+                for r in operand_iter(op) {
+                    let eff = inv_map.get(&r).copied().unwrap_or(r);
+                    if eff == elem_reg || eff == acc_phi || c_pre_const_regs.contains(&eff) {
+                        continue;
+                    }
+                    if eff == v_phi || eff == k_phi || eff == k_next {
+                        c_body_ok = false;
+                        break;
+                    }
+                    if c_body_defs.contains(&eff) {
+                        continue;
+                    }
+                    if let Some(def_b) = reg_def_block[eff.0] {
+                        if c_loop_blocks.contains(&def_b) || p_blocks.contains(&def_b) || def_b == p_hdr {
+                            c_body_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !c_body_ok {
+                    break;
+                }
+            }
+            if let Some(Exit::Branch { condition, .. }) = func.blocks[bi].exit {
+                let eff = inv_map.get(&condition).copied().unwrap_or(condition);
+                if eff == v_phi || eff == k_phi || eff == k_next {
+                    c_body_ok = false;
+                } else if eff != elem_reg
+                    && eff != acc_phi
+                    && !c_pre_const_regs.contains(&eff)
+                    && !c_body_defs.contains(&eff)
+                {
+                    if let Some(def_b) = reg_def_block[eff.0] {
+                        if c_loop_blocks.contains(&def_b) || p_blocks.contains(&def_b) || def_b == p_hdr {
+                            c_body_ok = false;
+                        }
+                    }
+                }
+            }
+            if !c_body_ok {
+                break;
+            }
+        }
+        if !c_body_ok {
+            continue;
+        }
+
+        // Find the single `VecPush(v_phi, push_elem)` in `p_blocks`.
+        let mut pushes: Vec<(usize, usize, Reg, Reg)> = Vec::new();
+        for &bi in &p_blocks {
+            for (oi, op) in func.blocks[bi].operations.iter().enumerate() {
+                if let Op::VecPush { dest, source, value } = op {
+                    if *source == v_phi {
+                        pushes.push((bi, oi, *dest, *value));
+                    }
+                }
+            }
+        }
+        if pushes.len() != 1 {
+            continue;
+        }
+        let (push_blk, push_oi, v_push, push_elem) = pushes[0];
+
+        // Check filtered merge (`merge_blk` has `v_next = Phi [(push_blk, v_push), (skip_blk, v_phi)]`)
+        // or unfiltered (`v_next == v_push` and `push_blk == p_latch`).
+        let merge_info: Option<(usize, usize, usize)> = if v_next == v_push {
+            if push_blk != p_latch {
+                continue;
+            }
+            None
+        } else {
+            let Some(Exit::Jump(merge_b)) = func.blocks[push_blk].exit else { continue };
+            let m = merge_b.0;
+            if !p_blocks.contains(&m) || preds[m].len() != 2 {
+                continue;
+            }
+            let skip_blk = if preds[m][0] == push_blk {
+                preds[m][1]
+            } else if preds[m][1] == push_blk {
+                preds[m][0]
+            } else {
+                continue;
+            };
+            let found_merge = func.blocks[m].operations.iter().enumerate().find_map(|(oi, op)| {
+                if let Op::Phi { dest, sources } = op {
+                    if *dest == v_next && sources.len() == 2 {
+                        let s_p = sources.iter().find(|(b, _)| b.0 == push_blk).map(|(_, r)| *r);
+                        let s_s = sources.iter().find(|(b, _)| b.0 == skip_blk).map(|(_, r)| *r);
+                        if s_p == Some(v_push) && s_s == Some(v_phi) {
+                            return Some((m, oi, skip_blk));
+                        }
+                    }
+                }
+                None
+            });
+            let Some(mi) = found_merge else { continue };
+            Some(mi)
+        };
+
+        // Ensure `v0`, `v_phi`, `v_push`, `v_next` have NO other uses anywhere in `func`.
+        let vec_regs: HashSet<Reg> = [v0, v_phi, v_push, v_next].into_iter().collect();
+        let mut vec_escapes = false;
+        for (bi, b) in func.blocks.iter().enumerate() {
+            if c_loop_blocks.contains(&bi) {
+                continue;
+            }
+            for (oi, op) in b.operations.iter().enumerate() {
+                if bi == p_pre && oi == vec_new_oi { continue; }
+                if bi == p_hdr && oi == v_phi_oi { continue; }
+                if bi == push_blk && oi == push_oi { continue; }
+                if merge_info.is_some_and(|(m, moi, _)| bi == m && oi == moi) { continue; }
+                if operand_iter(op).any(|r| vec_regs.contains(&r)) {
+                    vec_escapes = true;
+                    break;
+                }
+            }
+            match &b.exit {
+                Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) if vec_regs.contains(r) => {
+                    vec_escapes = true;
+                }
+                Some(Exit::ReturnCaptured { reply, values })
+                    if reply.iter().chain(values).any(|r| vec_regs.contains(r)) =>
+                {
+                    vec_escapes = true;
+                }
+                _ => {}
+            }
+            if vec_escapes {
+                break;
+            }
+        }
+        if vec_escapes {
+            continue;
+        }
+
+        // All preconditions verified! Perform the in-place CFG splice fusion rewrite.
+        // 1. Remove `v0 = VecNew` from `p_pre` and hoist `c_pre`'s Consts into `p_pre`.
+        func.blocks[p_pre].operations.remove(vec_new_oi);
+        for (dest, value) in c_pre_consts {
+            func.blocks[p_pre].operations.push(Op::Const { dest, value });
+        }
+
+        // 2. Remove `elem_reg = Index(v_phi, k_phi)` from `c_body_entry` and `k_next = Add(k_phi, 1)` from `c_latch`.
+        if c_body_entry == c_latch {
+            if elem_oi > k_inc_oi {
+                func.blocks[c_body_entry].operations.remove(elem_oi);
+                func.blocks[c_body_entry].operations.remove(k_inc_oi);
+            } else {
+                func.blocks[c_body_entry].operations.remove(k_inc_oi);
+                func.blocks[c_body_entry].operations.remove(elem_oi);
+            }
+        } else {
+            func.blocks[c_body_entry].operations.remove(elem_oi);
+            func.blocks[c_latch].operations.remove(k_inc_oi);
+        }
+
+        // 3. Substitute `elem_reg -> push_elem` and `inv_phis` inside `c_body_blocks`.
+        for &bi in &c_body_blocks {
+            for op in &mut func.blocks[bi].operations {
+                replace_reg_in_op(op, elem_reg, push_elem);
+                for &(phi_r, pre_r) in &inv_phis {
+                    replace_reg_in_op(op, phi_r, pre_r);
+                }
+            }
+            if let Some(Exit::Branch { condition, .. }) = &mut func.blocks[bi].exit {
+                if *condition == elem_reg {
+                    *condition = push_elem;
+                }
+                for &(phi_r, pre_r) in &inv_phis {
+                    if *condition == phi_r {
+                        *condition = pre_r;
+                    }
+                }
+            }
+        }
+
+        // 4. Splice `c_body_blocks` in place of `VecPush` in `push_blk`:
+        //    - `push_blk` keeps ops `[0..push_oi]` and jumps to `c_body_entry`.
+        //    - `push_blk`'s tail ops `[push_oi+1..]` and original exit move to the end of `c_latch`.
+        let push_tail: Vec<Op> = func.blocks[push_blk].operations.drain(push_oi..).skip(1).collect();
+        let push_orig_exit = func.blocks[push_blk].exit.replace(Exit::Jump(Block(c_body_entry)));
+        func.blocks[c_latch].operations.extend(push_tail);
+        func.blocks[c_latch].exit = push_orig_exit;
+
+        // 5. Rewire accumulator Phis and predecessor labels in `merge_blk` (if filtered) and `p_hdr`.
+        if let Some((m, moi, skip_blk)) = merge_info {
+            let acc_merge = if func.kinds[n_out.0] == func.kinds[acc_phi.0] {
+                n_out
+            } else {
+                let r = Reg(func.kinds.len());
+                func.kinds.push(func.kinds[acc_phi.0].clone());
+                r
+            };
+            for (oi, op) in func.blocks[m].operations.iter_mut().enumerate() {
+                if oi == moi {
+                    *op = Op::Phi {
+                        dest: acc_merge,
+                        sources: vec![(Block(c_latch), acc_next), (Block(skip_blk), acc_phi)],
+                    };
+                } else if let Op::Phi { sources, .. } = op {
+                    for (b, _) in sources.iter_mut() {
+                        if b.0 == push_blk {
+                            *b = Block(c_latch);
+                        }
+                    }
+                }
+            }
+            func.blocks[p_hdr].operations[v_phi_oi] = Op::Phi {
+                dest: acc_phi,
+                sources: vec![(Block(p_pre), acc0), (Block(p_latch), acc_merge)],
+            };
+        } else {
+            for (oi, op) in func.blocks[p_hdr].operations.iter_mut().enumerate() {
+                if oi == v_phi_oi {
+                    *op = Op::Phi {
+                        dest: acc_phi,
+                        sources: vec![(Block(p_pre), acc0), (Block(c_latch), acc_next)],
+                    };
+                } else if let Op::Phi { sources, .. } = op {
+                    for (b, _) in sources.iter_mut() {
+                        if b.0 == p_latch {
+                            *b = Block(c_latch);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Redirect `p_hdr`'s false exit directly to `c_exit` and update any `c_exit` Phi pred `c_hdr -> p_hdr`.
+        if let Some(Exit::Branch { no, .. }) = &mut func.blocks[p_hdr].exit {
+            *no = Block(c_exit);
+        }
+        for op in &mut func.blocks[c_exit].operations {
+            if let Op::Phi { sources, .. } = op {
+                for (b, _) in sources.iter_mut() {
+                    if b.0 == c_hdr {
+                        *b = Block(p_hdr);
+                    }
+                }
+            }
+        }
+
+        // 7. Clear `c_pre` and `c_hdr` before replacing remaining invariant Phi uses.
+        for &cb in &[c_pre, c_hdr] {
+            func.blocks[cb].operations.clear();
+            func.blocks[cb].exit = Some(Exit::Trap);
+        }
+        for &(phi_r, pre_r) in &inv_phis {
+            replace_reg_uses(func, phi_r, pre_r);
+        }
+
+        prune_unreachable_blocks(func);
+        prune_dead_pure_ops(func);
+        return true;
+    }
+
+    false
+}

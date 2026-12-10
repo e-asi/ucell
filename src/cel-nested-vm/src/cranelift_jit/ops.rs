@@ -1680,6 +1680,48 @@ pub(super) fn lower_unchecked_u64_div_rem(
     }
 }
 
+/// Computes the multiplicative inverse of an odd `u64` modulo `2^64`.
+fn mod_inverse_odd_u64(d_odd: u64) -> u64 {
+    debug_assert!(d_odd & 1 == 1);
+    let mut inv = d_odd;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(d_odd.wrapping_mul(inv)));
+    }
+    inv
+}
+
+/// Exact constant divisibility test (`lhs % d == 0`, or `!= 0` when `invert` is true)
+/// for any `d > 1`, using Granlund-Montgomery modular inverse (`2..=3` ALU instructions).
+pub(super) fn lower_u64_divisible_by_const(
+    builder: &mut FunctionBuilder,
+    lhs: ClifVal,
+    d: u64,
+    invert: bool,
+) -> ClifVal {
+    debug_assert!(d > 1);
+    if d.is_power_of_two() {
+        let rem = builder.ins().band_imm(lhs, (d - 1) as i64);
+        let cc = if invert { IntCC::NotEqual } else { IntCC::Equal };
+        return builder.ins().icmp_imm(cc, rem, 0);
+    }
+    let k = d.trailing_zeros();
+    let d_odd = d >> k;
+    let inv = mod_inverse_odd_u64(d_odd);
+    let max_q = u64::MAX / d;
+    let prod = builder.ins().imul_imm(lhs, inv as i64);
+    let val = if k == 0 {
+        prod
+    } else {
+        builder.ins().rotr_imm(prod, i64::from(k))
+    };
+    let cc = if invert {
+        IntCC::UnsignedGreaterThan
+    } else {
+        IntCC::UnsignedLessThanOrEqual
+    };
+    builder.ins().icmp_imm(cc, val, max_q as i64)
+}
+
 fn lower_const_udiv(builder: &mut FunctionBuilder, lhs: ClifVal, d: u64) -> ClifVal {
     match unsigned_div_magic(d) {
         UnsignedDivMagic::Simple { multiplier, shift } => {
@@ -1986,6 +2028,32 @@ fn lower_wide_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn u64_divisible_by_const_is_exact() {
+        let divisors = [
+            3u64, 5, 6, 7, 9, 10, 12, 13, 17, 24, 100, 257, 65521,
+            (1u64 << 31) - 1, (1u64 << 32) + 1, u64::MAX - 1, u64::MAX,
+        ];
+        for d in divisors {
+            let k = d.trailing_zeros();
+            let d_odd = d >> k;
+            let inv = mod_inverse_odd_u64(d_odd);
+            let max_q = u64::MAX / d;
+            let check = |x: u64| {
+                let prod = x.wrapping_mul(inv);
+                let val = if k == 0 { prod } else { prod.rotate_right(k) };
+                val <= max_q
+            };
+            for x in [
+                0, 1, 2, d.saturating_sub(2), d.saturating_sub(1), d, d.saturating_add(1),
+                d.saturating_mul(2).saturating_sub(1), d.saturating_mul(2), d.saturating_mul(2).saturating_add(1),
+                d.saturating_mul(3), u64::MAX - d, u64::MAX - d + 1, u64::MAX - 1, u64::MAX,
+            ] {
+                assert_eq!(check(x), x % d == 0, "mismatch for x={x}, d={d}");
+            }
+        }
+    }
 
     #[test]
     fn unsigned_div_magic_is_exact_across_boundaries() {
