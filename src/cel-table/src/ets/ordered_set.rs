@@ -24,11 +24,12 @@ struct EtsWalkCache {
     epoch: u64,
     pos: usize,
     entries: Vec<RowPayload>,
+    last_returned: Option<RowPayload>,
 }
 
 impl EtsWalkCache {
     const fn new() -> Self {
-        Self { table_id: 0, epoch: 0, pos: 0, entries: Vec::new() }
+        Self { table_id: 0, epoch: 0, pos: 0, entries: Vec::new(), last_returned: None }
     }
 }
 
@@ -99,7 +100,12 @@ impl EtsOrderedSet {
     #[inline(always)]
     fn alloc_version(&self) -> u64 {
         self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
-        self.next_version.fetch_add(1, AtomicOrdering::Relaxed).max(1)
+        loop {
+            let v = self.next_version.fetch_add(1, AtomicOrdering::Relaxed);
+            if v != 0 {
+                return v;
+            }
+        }
     }
 
     #[inline]
@@ -251,8 +257,7 @@ impl EtsOrderedSet {
                 Ok(idx) => {
                     let old_bytes = guard.entries[idx].row.approx_bytes() as u64;
                     guard.entries[idx].row = StoredRow::from_payload(row);
-                    guard.entries[idx].bump_version_atomic();
-                    self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+                    guard.entries[idx].set_version_atomic(self.alloc_version());
                     drop(guard);
                     self.adjust_bytes(old_bytes, new_bytes);
                     break None;
@@ -368,8 +373,7 @@ impl EtsOrderedSet {
             let row = row_opt.take().unwrap();
             let old_bytes = guard.entries[idx].row.approx_bytes() as u64;
             guard.entries[idx].row = StoredRow::from_payload(row);
-            guard.entries[idx].bump_version_atomic();
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            guard.entries[idx].set_version_atomic(self.alloc_version());
             drop(guard);
             break Some(old_bytes);
         };
@@ -419,8 +423,7 @@ impl EtsOrderedSet {
                     return Ok(false);
                 };
                 entries[idx].row.fixed_atomic(slot as usize).store(*v, AtomicOrdering::Release);
-                entries[idx].bump_version_atomic();
-                self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+                entries[idx].set_version_atomic(self.alloc_version());
                 Ok(true)
             });
         }
@@ -432,8 +435,7 @@ impl EtsOrderedSet {
             let old_bytes = entries[idx].row.approx_bytes() as u64;
             entries[idx].row.set_col(&self.schema, col, val_opt.take().unwrap())?;
             let new_bytes = entries[idx].row.approx_bytes() as u64;
-            entries[idx].bump_version_atomic();
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            entries[idx].set_version_atomic(self.alloc_version());
             Ok(Some((old_bytes, new_bytes)))
         })?;
         if let Some((old_bytes, new_bytes)) = delta {
@@ -461,12 +463,13 @@ impl EtsOrderedSet {
                 return Ok(None);
             };
             let old_bytes = entries[idx].row.approx_bytes() as u64;
+            let mut staged = StoredRow::from_payload(entries[idx].row.to_payload());
             for (col, val) in updates {
-                entries[idx].row.set_col(&self.schema, *col, val.clone())?;
+                staged.set_col(&self.schema, *col, val.clone())?;
             }
-            let new_bytes = entries[idx].row.approx_bytes() as u64;
-            entries[idx].bump_version_atomic();
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            let new_bytes = staged.approx_bytes() as u64;
+            entries[idx].row = staged;
+            entries[idx].set_version_atomic(self.alloc_version());
             Ok(Some((old_bytes, new_bytes)))
         })?;
         if let Some((old_bytes, new_bytes)) = delta {
@@ -485,8 +488,7 @@ impl EtsOrderedSet {
                 return Err(EtsError::KeyNotFound);
             };
             let next = entries[idx].row.apply_counter_atomic(&self.schema, op)?;
-            entries[idx].bump_version_atomic();
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            entries[idx].set_version_atomic(self.alloc_version());
             Ok(next)
         })
     }
@@ -510,12 +512,13 @@ impl EtsOrderedSet {
             |part, entries| -> Result<(Vec<i64>, Option<(Arc<Partition>, bool, u64)>), EtsError> {
                 match self.bsearch_ref(entries, key) {
                     Ok(idx) => {
+                        let mut staged = entries[idx].row.to_payload();
                         let mut out = Vec::with_capacity(ops.len());
                         for &op in ops {
-                            out.push(entries[idx].row.apply_counter_atomic(&self.schema, op)?);
+                            out.push(staged.apply_counter(&self.schema, op)?);
                         }
-                        entries[idx].bump_version_atomic();
-                        self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+                        entries[idx].row = StoredRow::from_payload(staged);
+                        entries[idx].set_version_atomic(self.alloc_version());
                         Ok((out, None))
                     }
                     Err(idx) => {
@@ -604,7 +607,18 @@ impl EtsOrderedSet {
         if fix {
             self.fix_count.fetch_add(1, AtomicOrdering::AcqRel);
         } else {
-            self.fix_count.fetch_sub(1, AtomicOrdering::AcqRel);
+            let mut cur = self.fix_count.load(AtomicOrdering::Acquire);
+            while cur > 0 {
+                match self.fix_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
     }
 
@@ -639,17 +653,23 @@ impl EtsOrderedSet {
     pub fn next(&self, key: KeyRef<'_>) -> Option<RowPayload> {
         if self.schema.validate_key_ref(key).is_err() { return None; }
         let epoch = self.mutation_epoch.load(AtomicOrdering::Acquire);
-        let fast = ETS_WALK_CACHE.with(|cell| {
+        let (fast, is_sequential_followup) = ETS_WALK_CACHE.with(|cell| {
             let mut c = cell.borrow_mut();
-            if c.table_id == self.table_id && c.epoch == epoch && c.pos < c.entries.len() {
-                if c.entries[c.pos].key_eq_ref(&self.schema, key) {
+            if c.table_id == self.table_id && c.epoch == epoch {
+                if c.pos < c.entries.len() && c.entries[c.pos].key_eq_ref(&self.schema, key) {
                     c.pos += 1;
                     if c.pos < c.entries.len() {
-                        return Some(Some(c.entries[c.pos].clone()));
+                        return (Some(Some(c.entries[c.pos].clone())), false);
+                    }
+                    return (None, true);
+                }
+                if let Some(ref last) = c.last_returned {
+                    if last.key_eq_ref(&self.schema, key) {
+                        return (None, true);
                     }
                 }
             }
-            None
+            (None, false)
         });
         if let Some(hit) = fast {
             return hit;
@@ -670,7 +690,7 @@ impl EtsOrderedSet {
             };
             if idx < entries.len() {
                 let result = entries[idx].row.to_payload();
-                if idx + 1 < entries.len() {
+                if is_sequential_followup && idx + 1 < entries.len() {
                     let tail: Vec<RowPayload> =
                         entries[idx..].iter().map(|e| e.row.to_payload()).collect();
                     ETS_WALK_CACHE.with(|cell| {
@@ -679,6 +699,16 @@ impl EtsOrderedSet {
                         c.epoch = epoch;
                         c.pos = 0;
                         c.entries = tail;
+                        c.last_returned = None;
+                    });
+                } else {
+                    ETS_WALK_CACHE.with(|cell| {
+                        let mut c = cell.borrow_mut();
+                        c.table_id = self.table_id;
+                        c.epoch = epoch;
+                        c.pos = 0;
+                        c.entries.clear();
+                        c.last_returned = Some(result.clone());
                     });
                 }
                 return Some(result);
@@ -943,7 +973,7 @@ impl EtsOrderedSet {
                     } else {
                         sub += old_b - new_b;
                     }
-                    e.bump_version_atomic();
+                    e.set_version_atomic(self.alloc_version());
                     replaced += 1;
                 }
             }

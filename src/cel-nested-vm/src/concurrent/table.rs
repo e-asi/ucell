@@ -5,7 +5,7 @@ use cel_table::zset::ZSetTable;
 use cel_table::ordered_set::OrderedSetTable;
 use cel_table::snapshots::{Condition, Error, Row, SnapshotTable};
 use cel_table::SmallBytes;
-use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
+use celc_mir::sum_layout::{ValueShape, FloatValue, SharedBytes, Value};
 
 pub(super) fn is_write_op(module: &str, op: &str) -> bool {
     match module {
@@ -155,6 +155,7 @@ pub(super) fn execute(
     table: &ManagedTable,
     op: &str,
     args: &mut [Value],
+    expected: Option<&ValueShape>,
 ) -> Result<(Value, Option<DetachedClear>), String> {
     if op == "clear" && args.is_empty() {
         let (count, detached) = match table {
@@ -181,10 +182,10 @@ pub(super) fn execute(
         ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args)?,
         ManagedTable::ZSet(zset) => execute_zset(zset, op, args)?,
         ManagedTable::Cache(cache) => execute_cache(cache, op, args)?,
-        ManagedTable::EtsSet(set) => super::ets_bridge::execute_set(set, op, args)?,
-        ManagedTable::EtsOrderedSet(ord) => super::ets_bridge::execute_ordered_set(ord, op, args)?,
-        ManagedTable::EtsBag(bag) => super::ets_bridge::execute_bag(bag, op, args)?,
-        ManagedTable::EtsDuplicateBag(dbag) => super::ets_bridge::execute_duplicate_bag(dbag, op, args)?,
+        ManagedTable::EtsSet(set) => super::ets_bridge::execute_set(set, op, args, expected)?,
+        ManagedTable::EtsOrderedSet(ord) => super::ets_bridge::execute_ordered_set(ord, op, args, expected)?,
+        ManagedTable::EtsBag(bag) => super::ets_bridge::execute_bag(bag, op, args, expected)?,
+        ManagedTable::EtsDuplicateBag(dbag) => super::ets_bridge::execute_duplicate_bag(dbag, op, args, expected)?,
     };
     Ok((val, None))
 }

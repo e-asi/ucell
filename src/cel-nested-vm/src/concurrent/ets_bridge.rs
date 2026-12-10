@@ -9,7 +9,8 @@ use cel_table::ets::{
 };
 use cel_table::SmallBytes;
 use celc_mir::atom::AtomId;
-use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
+use celc_mir::sum_layout::{FloatKind, FloatValue, NarrowInt, SharedBytes, Value, ValueShape, WideInt};
+use std::sync::OnceLock;
 use std::sync::Arc;
 
 pub(super) fn is_write_op(op: &str) -> bool {
@@ -130,9 +131,152 @@ fn shared_bytes(sb: &SmallBytes) -> SharedBytes {
     }
 }
 
+
+fn extract_term_shape(expected: Option<&ValueShape>) -> Option<&ValueShape> {
+    let shape = expected?;
+    let ok = match shape {
+        ValueShape::Result(ok, _) => ok.as_ref(),
+        other => other,
+    };
+    let inner = match ok {
+        ValueShape::Option(inner) | ValueShape::Vector(inner) => inner.as_ref(),
+        other => other,
+    };
+    if super::is_term_shape(inner) {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+fn build_canonical_term_shape(name: &str) -> ValueShape {
+    let heap_term = ValueShape::Struct {
+        name: "Heap".into(),
+        fields: vec![("bytes".into(), ValueShape::Binary)],
+    };
+    let heap_vec = ValueShape::Vector(Box::new(heap_term.clone()));
+    let heap_map = ValueShape::Map(Box::new(ValueShape::Struct {
+        name: "__cel_map_entry".into(),
+        fields: vec![("key".into(), ValueShape::Atom), ("value".into(), heap_term)],
+    }));
+    ValueShape::Enum {
+        name: name.into(),
+        variants: vec![
+            ("Nil".into(), None),
+            ("Bool".into(), Some(ValueShape::Bool)),
+            ("Int".into(), Some(ValueShape::I64)),
+            ("UInt".into(), Some(ValueShape::U64)),
+            ("Float".into(), Some(ValueShape::Float(FloatKind::F64))),
+            ("Atom".into(), Some(ValueShape::Atom)),
+            ("Str".into(), Some(ValueShape::HeapText)),
+            ("Bin".into(), Some(ValueShape::Binary)),
+            ("List".into(), Some(heap_vec.clone())),
+            ("Tuple".into(), Some(heap_vec)),
+            ("Map".into(), Some(heap_map)),
+            ("I8".into(), Some(ValueShape::Narrow(NarrowInt::I8))),
+            ("U8".into(), Some(ValueShape::Narrow(NarrowInt::U8))),
+            ("I16".into(), Some(ValueShape::Narrow(NarrowInt::I16))),
+            ("U16".into(), Some(ValueShape::Narrow(NarrowInt::U16))),
+            ("I32".into(), Some(ValueShape::Narrow(NarrowInt::I32))),
+            ("U32".into(), Some(ValueShape::Narrow(NarrowInt::U32))),
+            ("I128".into(), Some(ValueShape::Wide(WideInt::I128))),
+            ("U128".into(), Some(ValueShape::Wide(WideInt::U128))),
+            ("F32".into(), Some(ValueShape::Float(FloatKind::F32))),
+            ("Char".into(), Some(ValueShape::Char)),
+        ],
+    }
+}
+
+fn canonical_term_shapes() -> &'static [ValueShape; 3] {
+    static SHAPES: OnceLock<[ValueShape; 3]> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        [
+            build_canonical_term_shape("__cel_type_3_std_4_term_4_Term"),
+            build_canonical_term_shape("__cel_mod_3_std_4_term__Term"),
+            build_canonical_term_shape("Term"),
+        ]
+    })
+}
+
+pub(crate) fn default_term_shape() -> &'static ValueShape {
+    &canonical_term_shapes()[0]
+}
+
+fn box_term_heap(term_shape: &ValueShape, term_val: &Value) -> Result<Value, String> {
+    let wire = celc_mir::value_wire::encode(term_shape, term_val).map_err(|e| e.0)?;
+    Ok(Value::Record(vec![Value::Bytes(wire.into())]))
+}
+
+fn unbox_term_heap(val: &Value) -> Result<Value, String> {
+    let Value::Record(fields) = val else {
+        return Ok(val.clone());
+    };
+    if let [Value::Bytes(wire)] = fields.as_slice() {
+        for shape in canonical_term_shapes() {
+            if let Ok(decoded) = celc_mir::value_wire::decode(shape, wire.as_slice()) {
+                return Ok(decoded);
+            }
+        }
+    }
+    Ok(val.clone())
+}
+
+fn unwrap_term_scalar<'a>(val: &'a Value) -> &'a Value {
+    match val {
+        Value::Variant { tag: 1..=7 | 20, payload: Some(inner) } => inner.as_ref(),
+        other => other,
+    }
+}
+
+fn raw_to_term(val: Value) -> Value {
+    match val {
+        Value::Bool(b) => Value::Variant { tag: 1, payload: Some(Box::new(Value::Bool(b))) },
+        Value::I64(v) => Value::Variant { tag: 2, payload: Some(Box::new(Value::I64(v))) },
+        Value::U64(v) => Value::Variant { tag: 3, payload: Some(Box::new(Value::U64(v))) },
+        Value::Float(FloatValue::F64(bits)) => Value::Variant { tag: 4, payload: Some(Box::new(Value::Float(FloatValue::F64(bits)))) },
+        Value::Atom(a) => Value::Variant { tag: 5, payload: Some(Box::new(Value::Atom(a))) },
+        Value::Text(s) => Value::Variant { tag: 6, payload: Some(Box::new(Value::Text(s))) },
+        Value::Bytes(b) => Value::Variant { tag: 7, payload: Some(Box::new(Value::Bytes(b))) },
+        Value::Char(c) => Value::Variant { tag: 20, payload: Some(Box::new(Value::Char(c))) },
+        other => other,
+    }
+}
+
+fn versioned_row_to_value(
+    schema: &RowSchema,
+    ver: u64,
+    row: &RowPayload,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
+    let row_val = row_to_value(schema, row, term_shape)?;
+    if let Some(ts) = term_shape {
+        let ver_term = Value::Variant { tag: 3, payload: Some(Box::new(Value::U64(ver))) };
+        let items = vec![box_term_heap(ts, &ver_term)?, box_term_heap(ts, &row_val)?];
+        Ok(Value::Variant {
+            tag: 9,
+            payload: Some(Box::new(Value::Vector { capacity: items.len(), elements: items.into() })),
+        })
+    } else {
+        Ok(Value::Record(vec![Value::U64(ver), row_val]))
+    }
+}
+
 pub(super) fn value_to_row(schema: &RowSchema, val: &Value) -> Result<RowPayload, String> {
+    let decoded_fields: Vec<Value>;
     let fields: &[Value] = match val {
         Value::Record(fields) => fields.as_slice(),
+        Value::Variant { tag: 8 | 9, payload: Some(inner) } => {
+            if let Value::Vector { elements, .. } = inner.as_ref() {
+                let mut out = Vec::with_capacity(elements.len());
+                for el in elements.iter() {
+                    out.push(unbox_term_heap(el)?);
+                }
+                decoded_fields = out;
+                decoded_fields.as_slice()
+            } else {
+                return Err("ets row Term container must hold a vector".into());
+            }
+        }
         single if schema.cols.len() == 1 => std::slice::from_ref(single),
         _ => return Err("ets row must be a struct or tuple matching table schema".into()),
     };
@@ -179,20 +323,38 @@ pub(super) fn value_to_row(schema: &RowSchema, val: &Value) -> Result<RowPayload
     RowPayload::build(schema, fixed_slice, &vars).map_err(err_msg)
 }
 
-pub(super) fn row_to_value(schema: &RowSchema, row: &RowPayload) -> Result<Value, String> {
+pub(super) fn row_to_value(
+    schema: &RowSchema,
+    row: &RowPayload,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
     let mut fields = Vec::with_capacity(schema.cols.len());
     for desc in schema.cols.iter() {
         let v = match desc.slot {
             ColSlot::Fixed { slot, kind } => scalar_to_value(kind, row.fixed_at(slot as usize))?,
             ColSlot::Var { slot, kind } => var_to_value(kind, row.var_at(slot as usize))?,
         };
-        fields.push(v);
+        if let Some(ts) = term_shape {
+            fields.push(box_term_heap(ts, &raw_to_term(v))?);
+        } else {
+            fields.push(v);
+        }
     }
-    Ok(Value::Record(fields))
+    if term_shape.is_some() {
+        Ok(Value::Variant {
+            tag: 9,
+            payload: Some(Box::new(Value::Vector {
+                capacity: fields.len(),
+                elements: fields.into(),
+            })),
+        })
+    } else {
+        Ok(Value::Record(fields))
+    }
 }
 
 fn value_to_scalar(kind: ScalarKind, val: &Value) -> Option<u64> {
-    match (kind, val) {
+    match (kind, unwrap_term_scalar(val)) {
         (ScalarKind::U64, Value::U64(v)) => Some(*v),
         (ScalarKind::I64, Value::I64(v)) => Some(*v as u64),
         (ScalarKind::F64, Value::Float(FloatValue::F64(bits))) => Some(*bits),
@@ -219,7 +381,7 @@ fn scalar_to_value(kind: ScalarKind, word: u64) -> Result<Value, String> {
 }
 
 fn value_to_var(kind: VarKind, val: &Value) -> Option<SmallBytes> {
-    match (kind, val) {
+    match (kind, unwrap_term_scalar(val)) {
         (VarKind::String, Value::Text(s)) => Some(SmallBytes::from_slice(s.as_bytes())),
         (VarKind::Binary | VarKind::Term | VarKind::Encoded, Value::Bytes(b)) => {
             Some(SmallBytes::from_slice(b))
@@ -240,13 +402,19 @@ fn var_to_value(kind: VarKind, sb: &SmallBytes) -> Result<Value, String> {
     })
 }
 
-fn cell_to_value(schema: &RowSchema, col: usize, cell: CellValue) -> Result<Value, String> {
+fn cell_to_value(
+    schema: &RowSchema,
+    col: usize,
+    cell: CellValue,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
     let desc = schema.col_desc(col).map_err(err_msg)?;
-    match (desc.slot, cell) {
-        (ColSlot::Fixed { kind, .. }, CellValue::Scalar(w)) => scalar_to_value(kind, w),
-        (ColSlot::Var { kind, .. }, CellValue::Bytes(sb)) => var_to_value(kind, &sb),
-        _ => Err(format!("ets column {col} cell mismatch")),
-    }
+    let raw = match (desc.slot, cell) {
+        (ColSlot::Fixed { kind, .. }, CellValue::Scalar(w)) => scalar_to_value(kind, w)?,
+        (ColSlot::Var { kind, .. }, CellValue::Bytes(sb)) => var_to_value(kind, &sb)?,
+        _ => return Err(format!("ets column {col} cell mismatch")),
+    };
+    Ok(if term_shape.is_some() { raw_to_term(raw) } else { raw })
 }
 
 fn value_to_cell(schema: &RowSchema, col: usize, val: &Value) -> Result<CellValue, String> {
@@ -266,7 +434,22 @@ fn with_key_ref<R>(
     val: &Value,
     f: impl FnOnce(KeyRef<'_>) -> Result<R, String>,
 ) -> Result<R, String> {
-    match (&schema.key_kind, val) {
+    let decoded_tuple: Vec<Value>;
+    let unwrapped_val: &Value = match val {
+        Value::Variant { tag: 8 | 9, payload: Some(inner) } => {
+            if let Value::Vector { elements, .. } = inner.as_ref() {
+                let mut out = Vec::with_capacity(elements.len());
+                for el in elements.iter() {
+                    out.push(unbox_term_heap(el)?);
+                }
+                decoded_tuple = out;
+                return with_key_ref(schema, &Value::Record(decoded_tuple), f);
+            }
+            val
+        }
+        other => unwrap_term_scalar(other),
+    };
+    match (&schema.key_kind, unwrapped_val) {
         (KeyKind::SingleU64 { .. }, Value::U64(v)) => f(KeyRef::U64(*v)),
         (KeyKind::SingleU64 { .. }, Value::Bool(b)) => f(KeyRef::U64(u64::from(*b))),
         (KeyKind::SingleU64 { .. }, Value::Atom(a)) => f(KeyRef::U64(a.raw())),
@@ -282,7 +465,7 @@ fn with_key_ref<R>(
         (KeyKind::Tuple(descs), Value::Record(items)) if descs.len() == items.len() => {
             let mut atoms = Vec::with_capacity(items.len());
             for (desc, item) in descs.iter().zip(items.iter()) {
-                let atom = match (desc.slot, item) {
+                let atom = match (desc.slot, unwrap_term_scalar(item)) {
                     (ColSlot::Fixed { kind: ScalarKind::I64, .. }, Value::I64(v)) => {
                         KeyAtom::I64(*v)
                     }
@@ -306,10 +489,14 @@ fn with_key_ref<R>(
     }
 }
 
-fn row_vec_to_value(schema: &RowSchema, rows: Vec<RowPayload>) -> Result<Value, String> {
+fn row_vec_to_value(
+    schema: &RowSchema,
+    rows: Vec<RowPayload>,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
     let mut elements = Vec::with_capacity(rows.len());
     for r in &rows {
-        elements.push(row_to_value(schema, r)?);
+        elements.push(row_to_value(schema, r, term_shape)?);
     }
     Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
 }
@@ -403,8 +590,9 @@ pub(super) fn parse_row_filter(schema: &RowSchema, spec: &str) -> Result<RowFilt
     Err(format!("invalid ets filter expression `{spec}`"))
 }
 
-pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Result<Value, String> {
+pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected: Option<&ValueShape>) -> Result<Value, String> {
     let schema = table.schema();
+    let term_shape = extract_term_shape(expected);
     match (op, args) {
         ("len", []) => Ok(Value::U64(table.len() as u64)),
         ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
@@ -424,16 +612,13 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| {
             match table.lookup(k).map_err(err_msg)? {
-                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
                 None => Ok(Value::None),
             }
         }),
         ("lookup_versioned", [key]) => with_key_ref(schema, key, |k| {
             match table.lookup_versioned(k).map_err(err_msg)? {
-                Some((ver, r)) => Ok(Value::Some(Box::new(Value::Record(vec![
-                    Value::U64(ver),
-                    row_to_value(schema, &r)?,
-                ])))),
+                Some((ver, r)) => Ok(Value::Some(Box::new(versioned_row_to_value(schema, ver, &r, term_shape)?))),
                 None => Ok(Value::None),
             }
         }),
@@ -447,7 +632,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             match table.lookup_element(k, col).map_err(err_msg)? {
-                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell)?))),
+                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell, term_shape)?))),
                 None => Ok(Value::None),
             }
         }),
@@ -483,7 +668,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
         }
         ("take", [key]) => with_key_ref(schema, key, |k| {
             match table.take(k).map_err(err_msg)? {
-                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
                 None => Ok(Value::None),
             }
         }),
@@ -525,7 +710,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
         }
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
-            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+            row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -535,7 +720,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Resul
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_delete(&filter) as u64))
         }
-        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list(), term_shape),
         _ => Err(format!("invalid ets set operation `{op}`")),
     }
 }
@@ -544,8 +729,10 @@ pub(super) fn execute_ordered_set(
     table: &EtsOrderedSet,
     op: &str,
     args: &mut [Value],
+    expected: Option<&ValueShape>,
 ) -> Result<Value, String> {
     let schema = table.schema();
+    let term_shape = extract_term_shape(expected);
     match (op, args) {
         ("len", []) => Ok(Value::U64(table.len() as u64)),
         ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
@@ -564,14 +751,11 @@ pub(super) fn execute_ordered_set(
             Ok(Value::U64(table.insert_many(rows) as u64))
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| match table.lookup(k) {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         }),
         ("lookup_versioned", [key]) => with_key_ref(schema, key, |k| match table.lookup_versioned(k) {
-            Some((ver, r)) => Ok(Value::Some(Box::new(Value::Record(vec![
-                Value::U64(ver),
-                row_to_value(schema, &r)?,
-            ])))),
+            Some((ver, r)) => Ok(Value::Some(Box::new(versioned_row_to_value(schema, ver, &r, term_shape)?))),
             None => Ok(Value::None),
         }),
         ("compare_exchange", [Value::U64(expected_version), row]) => {
@@ -582,7 +766,7 @@ pub(super) fn execute_ordered_set(
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             match table.lookup_element(k, col).map_err(err_msg)? {
-                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell)?))),
+                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell, term_shape)?))),
                 None => Ok(Value::None),
             }
         }),
@@ -608,30 +792,30 @@ pub(super) fn execute_ordered_set(
             })
         }
         ("take", [key]) => with_key_ref(schema, key, |k| match table.take(k) {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         }),
         ("delete", [key]) => with_key_ref(schema, key, |k| Ok(Value::Bool(table.delete(k)))),
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("first", []) => match table.first() {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         },
         ("last", []) => match table.last() {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         },
         ("next", [key]) => with_key_ref(schema, key, |k| match table.next(k) {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         }),
         ("prev", [key]) => with_key_ref(schema, key, |k| match table.prev(k) {
-            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r, term_shape)?))),
             None => Ok(Value::None),
         }),
         ("range", [start, end, Value::U64(limit)]) => with_key_ref(schema, start, |s| {
             with_key_ref(schema, end, |e| {
-                row_vec_to_value(schema, table.range(s, e, *limit as usize))
+                row_vec_to_value(schema, table.range(s, e, *limit as usize), term_shape)
             })
         }),
         ("remove_range", [start, end]) => with_key_ref(schema, start, |s| {
@@ -667,7 +851,7 @@ pub(super) fn execute_ordered_set(
         ("delete_u64", [Value::U64(key)]) => Ok(Value::Bool(table.delete(KeyRef::U64(*key)))),
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
-            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+            row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -677,13 +861,14 @@ pub(super) fn execute_ordered_set(
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_delete(&filter) as u64))
         }
-        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list(), term_shape),
         _ => Err(format!("invalid ets ordered_set operation `{op}`")),
     }
 }
 
-pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Result<Value, String> {
+pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value], expected: Option<&ValueShape>) -> Result<Value, String> {
     let schema = table.schema();
+    let term_shape = extract_term_shape(expected);
     match (op, args) {
         ("len", []) => Ok(Value::U64(table.len() as u64)),
         ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
@@ -702,14 +887,14 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Resul
             Ok(Value::U64(table.insert_many(rows) as u64))
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?)
+            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?, term_shape)
         }),
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             let cells = table.lookup_element(k, col).map_err(err_msg)?;
             let mut elements = Vec::with_capacity(cells.len());
             for c in cells {
-                elements.push(cell_to_value(schema, col, c)?);
+                elements.push(cell_to_value(schema, col, c, term_shape)?);
             }
             Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
         }),
@@ -720,7 +905,7 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Resul
             Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
         }),
         ("take", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.take(k).map_err(err_msg)?)
+            row_vec_to_value(schema, table.take(k).map_err(err_msg)?, term_shape)
         }),
         ("delete", [key]) => with_key_ref(schema, key, |k| {
             Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
@@ -728,7 +913,7 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Resul
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
-            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+            row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -738,7 +923,7 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Resul
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_delete(&filter) as u64))
         }
-        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list(), term_shape),
         _ => Err(format!("invalid ets bag operation `{op}`")),
     }
 }
@@ -747,8 +932,10 @@ pub(super) fn execute_duplicate_bag(
     table: &EtsDuplicateBag,
     op: &str,
     args: &mut [Value],
+    expected: Option<&ValueShape>,
 ) -> Result<Value, String> {
     let schema = table.schema();
+    let term_shape = extract_term_shape(expected);
     match (op, args) {
         ("len", []) => Ok(Value::U64(table.len() as u64)),
         ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
@@ -767,14 +954,14 @@ pub(super) fn execute_duplicate_bag(
             Ok(Value::U64(table.insert_many(rows) as u64))
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?)
+            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?, term_shape)
         }),
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             let cells = table.lookup_element(k, col).map_err(err_msg)?;
             let mut elements = Vec::with_capacity(cells.len());
             for c in cells {
-                elements.push(cell_to_value(schema, col, c)?);
+                elements.push(cell_to_value(schema, col, c, term_shape)?);
             }
             Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
         }),
@@ -785,7 +972,7 @@ pub(super) fn execute_duplicate_bag(
             Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
         }),
         ("take", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.take(k).map_err(err_msg)?)
+            row_vec_to_value(schema, table.take(k).map_err(err_msg)?, term_shape)
         }),
         ("delete", [key]) => with_key_ref(schema, key, |k| {
             Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
@@ -795,7 +982,7 @@ pub(super) fn execute_duplicate_bag(
         }
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
-            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+            row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -805,7 +992,7 @@ pub(super) fn execute_duplicate_bag(
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_delete(&filter) as u64))
         }
-        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list(), term_shape),
         _ => Err(format!("invalid ets duplicate_bag operation `{op}`")),
     }
 }

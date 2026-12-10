@@ -809,6 +809,7 @@ pub(super) fn select_increment(
     no: MirBlock,
     predecessors: &[usize],
     safepoints: &[bool],
+    block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
     safe_ops: &HashSet<Reg>,
     builder: &mut FunctionBuilder,
     cond: ClifVal,
@@ -853,8 +854,8 @@ pub(super) fn select_increment(
     if rhs != one || value == one || f.kinds[dest.0] != ValueShape::U64 {
         return None;
     }
-    let phis = &f.blocks[join.0].operations;
-    if !matches!(phis.get(1), Some(Op::Phi { .. })) {
+    let phis = &block_phis[join.0];
+    if phis.len() < 2 {
         return None;
     }
     let one_val = builder.ins().iconst(types::I64, 1);
@@ -876,8 +877,7 @@ pub(super) fn select_increment(
     regs[one.0] = vec![one_val];
     regs[dest.0] = vec![next];
     let mut args = Vec::new();
-    for op in phis {
-        let Op::Phi { sources, .. } = op else { break };
+    for (_, sources) in phis {
         let source = |block| sources.iter().find(|(b, _)| *b == block).unwrap().1;
         for (&a, &b) in regs[source(yes).0].iter().zip(&regs[source(no).0]) {
             args.push(if a == b {
@@ -1200,9 +1200,7 @@ pub(super) fn select_diamond(
         return None;
     }
 
-    let join_ops = &f.blocks[join.0].operations;
-    for op in join_ops {
-        let Op::Phi { dest, sources } = op else { break };
+    for (dest, sources) in &block_phis[join.0] {
         if !is_scalar_cmp(&f.kinds[dest.0]) {
             return None;
         }
@@ -1419,8 +1417,7 @@ pub(super) fn select_diamond(
     }
 
     let mut args = Vec::new();
-    for op in join_ops {
-        let Op::Phi { sources, .. } = op else { break };
+    for (_, sources) in &block_phis[join.0] {
         let vy = eval_phi(&yes_node, sources, builder, regs);
         let vn = eval_phi(&no_node, sources, builder, regs);
         args.push(if vy == vn {

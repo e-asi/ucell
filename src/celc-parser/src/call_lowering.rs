@@ -497,7 +497,7 @@ fn rewrite_apply_expr(expr: &mut Expr, term_ty: &str, seq: &mut usize) {
                     };
                 }
                 if matches!(callee.as_ref(), Expr::Variable(name) if name.ends_with("3_std_4_code__apply")) {
-                    *callee = Box::new(Expr::Variable("std::code::apply".into()));
+                    **callee = Expr::Variable("std::code::apply".into());
                 }
             }
         }

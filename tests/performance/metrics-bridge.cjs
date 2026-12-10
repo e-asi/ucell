@@ -71,34 +71,41 @@ function collectMetrics(outputDir, manifest = {}) {
                 const suite = row.suite || base.split('-')[0] || 'other';
                 const caseName = row.case || row.name || row.benchmark || row.mode;
                 if (!caseName) continue;
-                if (typeof row.ops_per_sec === 'number' && Number.isFinite(row.ops_per_sec)) {
-                    const key = `${suite}/${caseName}/ops_per_sec`;
-                    metrics[key] = {
-                        value: row.ops_per_sec,
-                        unit: 'ops/s',
-                        higher_is_better: true,
-                        suite,
-                        label: `${caseName} (ops/s)`,
-                        backend: row.backend || null,
-                    };
+                if (row.ok === false || row.verified === false || (typeof row.errors === 'number' && row.errors > 0)) {
+                    if (Array.isArray(manifest.failed)) {
+                        manifest.failed.push(`${suite}/${caseName}`);
+                    }
+                    continue;
                 }
-                if (typeof row.msgs_per_sec === 'number' && Number.isFinite(row.msgs_per_sec)) {
-                    const key = `${suite}/${caseName}/msgs_per_sec`;
-                    metrics[key] = {
-                        value: row.msgs_per_sec,
-                        unit: 'msgs/s',
-                        higher_is_better: true,
-                        suite,
-                        label: `${caseName} (msgs/s)`,
-                        backend: row.backend || null,
-                    };
+                for (const [field, unit] of [
+                    ['ops_per_sec', 'ops/s'],
+                    ['msgs_per_sec', 'msgs/s'],
+                    ['rps', 'req/s'],
+                ]) {
+                    if (typeof row[field] === 'number' && Number.isFinite(row[field])) {
+                        const key = `${suite}/${caseName}/${field}`;
+                        metrics[key] = {
+                            value: row[field],
+                            unit,
+                            higher_is_better: true,
+                            suite,
+                            label: `${caseName} (${unit})`,
+                            backend: row.backend || null,
+                        };
+                    }
                 }
                 for (const [field, unit] of [
                     ['p50_us', 'us'],
                     ['p95_us', 'us'],
                     ['p99_us', 'us'],
+                    ['rpc_p99_us', 'us'],
+                    ['timer_jitter_p99_us', 'us'],
                     ['median_us', 'us'],
                     ['first_us', 'us'],
+                    ['cold_us', 'us'],
+                    ['reload_us', 'us'],
+                    ['drain_ms', 'ms'],
+                    ['error_rate', 'ratio'],
                 ]) {
                     if (typeof row[field] === 'number' && Number.isFinite(row[field])) {
                         const key = `${suite}/${caseName}/${field}`;

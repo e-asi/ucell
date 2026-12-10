@@ -413,6 +413,12 @@ impl Machine{
    return self.begin_helper(id,args,destination);
   }
   if celc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
+  if let Some(table)=self.function.const_table(name).cloned(){
+   return self.execute_value_builtin(&table.signature(),args,destination,|values|{
+    let [key]=values else{return Err("const table expects 1 key".into());};
+    table.lookup_value(key).cloned().ok_or_else(||"non-exhaustive const table lookup".into())
+   });
+  }
   if let Some((module,function))=crate::nif::parse_nif_callee(name){
    let available=usize::MAX.saturating_sub(self.managed_memory_bytes()?);
    return self.call_nif(module,function,args,destination,available);

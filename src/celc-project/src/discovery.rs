@@ -95,6 +95,13 @@ pub(super) fn find_flat_module_file(root: &Path, module: &str) -> Result<Option<
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(target_name.as_str()) {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if let Some(declared) = declared_module_header(&text) {
+                        if declared != module {
+                            continue;
+                        }
+                    }
+                }
                 found.push(path);
             }
         }
@@ -325,4 +332,21 @@ fn scan_expr(expr: &Expr, record: &mut References<'_>) {
         }
         _ => {}
     }
+}
+
+fn declared_module_header(source: &str) -> Option<&str> {
+    for raw in source.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("module ") {
+            let name = rest.trim().trim_end_matches('.').trim_end_matches(';').trim();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        break;
+    }
+    None
 }

@@ -34,13 +34,18 @@ jobs:
             --example actor_overload_timer_bench \
             --example service_soak_upgrade_observer_bench
       - name: Run formal shell, ETS, overload, and service soak benchmarks
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p target/perf-nightly
           target/release/examples/shell_session_bench | tee target/perf-nightly/shell-session.jsonl
           target/release/examples/ets_random_concurrency_bench | tee target/perf-nightly/ets-random-concurrency.jsonl
           target/release/examples/actor_overload_timer_bench | tee target/perf-nightly/actor-overload-timer.jsonl
           target/release/examples/service_soak_upgrade_observer_bench | tee target/perf-nightly/service-soak-upgrade.jsonl
           node -e "require('./tests/performance/metrics-bridge.cjs').writeCompareArtifacts('target/perf-nightly', { selected: ['shell', 'ets', 'actors', 'service'], options: { quick: false }, runs: [] }, { updateLatest: true });"
+          if [ -f target/perf-runs/baseline/metrics.json ]; then
+            node tests/performance/compare.cjs target/perf-runs/baseline target/perf-nightly --fail-on-regression
+          fi
       - name: Upload nightly metrics artifacts
         if: always()
         uses: actions/upload-artifact@v4

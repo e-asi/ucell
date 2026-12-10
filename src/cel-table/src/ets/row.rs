@@ -626,6 +626,11 @@ impl RowEntry {
     }
 
     #[inline(always)]
+    pub fn set_version_atomic(&self, v: u64) {
+        self.version.store(v, AtomicOrdering::Release);
+    }
+
+    #[inline(always)]
     pub fn bump_version_atomic(&self) -> u64 {
         let prev = self.version.fetch_add(1, AtomicOrdering::AcqRel);
         if prev == u64::MAX {

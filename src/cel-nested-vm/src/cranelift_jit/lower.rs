@@ -8261,7 +8261,7 @@ pub(super) fn compile_function(
                 };
                 if !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
                     if let Some((join, args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
-                        &needs_safepoint, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
+                        &needs_safepoint, &block_phis, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
                         selected[yes.0] = true;
                         selected[no.0] = true;
                         builder.ins().jump(mir_blocks[join.0], &args);

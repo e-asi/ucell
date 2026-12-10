@@ -1927,7 +1927,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
  fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{
   if let Some(result)=self.atomic_u64_point(name,args,dest){return result;}
   if let Some(result)=self.fast_table_put_point(name,args,dest){return result;}
-  if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=4){
+  if !celc_async_mir::owned::table_point(name).is_some_and(|point|point.arguments==args.len()&&args.len()<=8){
    return Err(Fault::InvalidPlan("invalid managed table call".into()));
   }
   let machine=self.frame.machine.as_ref().expect("active table frame");
@@ -1938,7 +1938,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let machine=self.frame.machine.as_mut().unwrap();
   let move_mask=machine.vectors.as_ref()
    .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
-  let mut values=[Value::None,Value::None,Value::None,Value::None];
+  let mut values=[Value::None,Value::None,Value::None,Value::None,Value::None,Value::None,Value::None,Value::None];
   for (i,(slot,&reg)) in values.iter_mut().zip(args).enumerate(){
    *slot=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
   }

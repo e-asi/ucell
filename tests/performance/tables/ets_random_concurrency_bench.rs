@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use cel_table::ets::{
-    ColType, CounterOp, EtsError, EtsOrderedSet, KeyRef, RowPayload, RowSchema, ScalarKind,
+    ColType, CounterOp, EtsError, EtsOrderedSet, EtsSet, KeyRef, RowPayload, RowSchema, ScalarKind,
 };
 
 fn make_row(schema: &RowSchema, key: u64, counter: i64, tag: u64) -> RowPayload {
@@ -73,6 +73,8 @@ fn main() {
     assert_eq!(row_key(&schema, &table.last().expect("last")), keys - 1);
 
     // 1. Sequential next()
+    let mut seq_lat = Vec::with_capacity(256);
+    let seq_stride = (keys / 256).max(1);
     let t0 = Instant::now();
     let mut seq_count = 0u64;
     let mut cur = table.first();
@@ -84,11 +86,15 @@ fn main() {
         }
         prev_k = Some(k);
         seq_count += 1;
+        let s0 = if seq_count % seq_stride == 0 { Some(Instant::now()) } else { None };
         cur = table.next(KeyRef::U64(k));
+        if let Some(s) = s0 {
+            seq_lat.push(s.elapsed().as_secs_f64() * 1e6);
+        }
     }
     assert_eq!(seq_count, keys);
     let seq_s = t0.elapsed().as_secs_f64();
-    emit("ordered_next_sequential", seq_count, seq_s, (seq_s * 1e6) / seq_count as f64, (seq_s * 1e6) / seq_count as f64);
+    emit("ordered_next_sequential", seq_count, seq_s, percentile_us(&mut seq_lat, 50), percentile_us(&mut seq_lat, 95));
 
     // 2. Random next()
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -131,14 +137,18 @@ fn main() {
     assert!(v1 > v0);
     assert_eq!(row_counter(&schema, &r1), 10);
 
-    // Delete & recreate
+    // Delete & recreate: recreated version must stay strictly above prior versions (no ABA)
     assert!(table.delete(KeyRef::U64(cas_key)));
     assert!(table.lookup(KeyRef::U64(cas_key)).is_none());
     assert!(!table.compare_exchange(v1, make_row(&schema, cas_key, 30, 3)), "CAS on deleted key must fail");
     assert!(table.insert(make_row(&schema, cas_key, 42, 4)));
-    assert_eq!(row_counter(&schema, &table.lookup(KeyRef::U64(cas_key)).expect("recreated")), 42);
+    let (v_recreated, r_recreated) = table.lookup_versioned(KeyRef::U64(cas_key)).expect("recreated");
+    assert!(v_recreated > v1, "recreated version {v_recreated} must exceed deleted version {v1}");
+    assert!(!table.compare_exchange(v0, make_row(&schema, cas_key, 99, 9)), "stale v0 CAS after recreate must fail");
+    assert!(!table.compare_exchange(v1, make_row(&schema, cas_key, 99, 9)), "stale v1 CAS after recreate must fail");
+    assert_eq!(row_counter(&schema, &r_recreated), 42);
 
-    // Batch counter success & failure (immutable key column must error without corrupting counter)
+    // Multi-op batch counter rollback: [valid, invalid] must leave row untouched
     let ok_vals = table
         .update_counters_default(
             KeyRef::U64(cas_key),
@@ -149,11 +159,28 @@ fn main() {
     assert_eq!(ok_vals, vec![50]);
     let err = table.update_counters_default(
         KeyRef::U64(cas_key),
-        &[CounterOp::add(0, 1)],
+        &[CounterOp::add(1, 7), CounterOp::add(0, 1)],
         Some(make_row(&schema, cas_key, 0, 0)),
     );
     assert!(matches!(err, Err(EtsError::ImmutableKeyColumn(0))));
     assert_eq!(row_counter(&schema, &table.lookup(KeyRef::U64(cas_key)).expect("unchanged")), 50);
+
+    // Same delete+recreate & multi-op rollback invariants on EtsSet
+    let hash_table = EtsSet::new(Arc::clone(&schema));
+    assert!(hash_table.insert(make_row(&schema, cas_key, 10, 1)));
+    let (hv0, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v0");
+    assert!(hash_table.delete(KeyRef::U64(cas_key)));
+    assert!(hash_table.insert(make_row(&schema, cas_key, 42, 2)));
+    let (hv1, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v1");
+    assert!(hv1 > hv0, "EtsSet recreated version {hv1} must exceed {hv0}");
+    assert!(!hash_table.compare_exchange(hv0, make_row(&schema, cas_key, 99, 9)));
+    let herr = hash_table.update_counters_default(
+        KeyRef::U64(cas_key),
+        &[CounterOp::add(1, 7), CounterOp::add(0, 1)],
+        Some(make_row(&schema, cas_key, 0, 0)),
+    );
+    assert!(matches!(herr, Err(EtsError::ImmutableKeyColumn(0))));
+    assert_eq!(row_counter(&schema, &hash_table.lookup(KeyRef::U64(cas_key)).expect("hash unchanged")), 42);
 
     // 5. Concurrent insert + partition split + traversal
     let extra_per_writer = keys / 2;

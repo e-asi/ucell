@@ -156,4 +156,36 @@ fn main() {
     for count in counts {
         bench_module_count(count, iters);
     }
+    bench_stdlib_session(iters);
+}
+
+fn bench_stdlib_session(iters: usize) {
+    let temp = TempDir::new("ucell_shell_stdlib_bench");
+    let mut session = Session::new(Config {
+        module_root: temp.0.clone(),
+        schedulers: 1,
+        ..Config::default()
+    })
+    .expect("create stdlib shell session");
+    let std_mods = celc_project::standard_module_names();
+    let mut loaded = 0usize;
+    let t_load = Instant::now();
+    for &name in std_mods {
+        if session.load_module(name).is_ok() {
+            loaded += 1;
+        }
+    }
+    let load_us = t_load.elapsed().as_secs_f64() * 1e6;
+    emit("stdlib_load_all", loaded, load_us, &[]);
+
+    let mut submit_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let exec = session.submit("20 + 22.").expect("stdlib hot submit");
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        let rendered = format!("{:?}", exec.outcome.reply);
+        assert!(rendered.contains("42"), "unexpected stdlib submit result: {rendered}");
+        submit_samples.push(elapsed_us);
+    }
+    emit("stdlib_hot_submit", loaded, submit_samples[0], &submit_samples[1..]);
 }

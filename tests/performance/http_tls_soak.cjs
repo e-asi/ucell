@@ -128,7 +128,9 @@ async function runHttpSoak(cfg, observerOn) {
     if (observerOn) {
         args.push('--observer', '127.0.0.1:0');
     }
-    args.push('--', '127.0.0.1', String(port));
+    const confPath = path.join(os.tmpdir(), `ucell-http-soak-${process.pid}-${port}.conf`);
+    fs.writeFileSync(confPath, `server.host=127.0.0.1\nserver.port=${port}\nserver.workers=4\nserver.tls=false\n`);
+    args.push('--', confPath);
 
     const child = spawn(cfg.cel, args, {
         cwd: ROOT,
@@ -210,6 +212,7 @@ async function runHttpSoak(cfg, observerOn) {
         }
     } finally {
         agent.destroy();
+        try { fs.unlinkSync(confPath); } catch {}
         child.kill('SIGTERM');
     }
 }

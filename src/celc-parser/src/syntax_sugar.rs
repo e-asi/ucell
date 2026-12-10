@@ -264,7 +264,7 @@ impl Parser<'_> {
         // Balanced pairwise reduction keeps AST depth O(log N) while preserving left-to-right order.
         let mut level = parts;
         while level.len() > 1 {
-            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
             let mut it = level.into_iter();
             while let Some(left) = it.next() {
                 if let Some(right) = it.next() {

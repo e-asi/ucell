@@ -76,7 +76,7 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
                     assert_eq!(
                         direct.reply,
                         Some(Value::Err(Box::new(Value::Text(
-                            "Term container exceeds depth or node limit".into()
+                            "portable carrier byte limit/header mismatch".into()
                         ))))
                     );
                     if engine == Engine::CraneliftJit {

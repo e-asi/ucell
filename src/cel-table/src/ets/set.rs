@@ -16,7 +16,7 @@ use crate::ets::{EtsError, EtsInfo, EtsTableKind};
 use crate::fast_hash::FastBuildHasher;
 use crate::StripedRwLock;
 use hashbrown::HashTable;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DEFAULT_SHARDS: usize = 64;
@@ -29,7 +29,7 @@ struct SetShard {
     live: usize,
     approx_bytes: u64,
     has_tombstones: bool,
-    next_version: u64,
+    next_version: AtomicU64,
 }
 
 impl SetShard {
@@ -39,7 +39,7 @@ impl SetShard {
             live: 0,
             approx_bytes: 0,
             has_tombstones: false,
-            next_version: 1,
+            next_version: AtomicU64::new(1),
         }
     }
 
@@ -53,10 +53,18 @@ impl SetShard {
     }
 
     #[inline(always)]
-    fn bump_version(next_version: &mut u64) -> u64 {
-        let v = *next_version;
-        *next_version = v.wrapping_add(1).max(1);
-        v
+    fn alloc_version_from(next_version: &AtomicU64) -> u64 {
+        loop {
+            let v = next_version.fetch_add(1, Ordering::Relaxed);
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn alloc_version(&self) -> u64 {
+        Self::alloc_version_from(&self.next_version)
     }
 
     fn sweep_tombstones(&mut self) {
@@ -226,7 +234,7 @@ impl EtsSet {
             return Some(false);
         };
         existing.row.fixed_atomic(val_slot as usize).store(val, Ordering::Release);
-        existing.bump_version_atomic();
+        existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
         Some(true)
     }
 
@@ -275,7 +283,7 @@ impl EtsSet {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    existing.bump_version_atomic();
+                    existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
                     return Some(next_i64);
                 }
                 Err(actual) => cur = actual,
@@ -305,14 +313,14 @@ impl EtsSet {
             let was_tombstone = existing.is_tombstone();
             let old_bytes = if was_tombstone { 0 } else { INLINE_FIXED_BYTES };
             existing.row = StoredRow::from_payload(row);
-            existing.bump_version_atomic();
+            existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
             if was_tombstone {
                 shard.live += 1;
             }
             shard.adjust_bytes(old_bytes, INLINE_FIXED_BYTES);
             return Some(true);
         }
-        let version = SetShard::bump_version(&mut shard.next_version);
+        let version = shard.alloc_version();
         shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
         shard.live += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(INLINE_FIXED_BYTES);
@@ -332,14 +340,14 @@ impl EtsSet {
             let was_tombstone = existing.is_tombstone();
             let old_bytes = if was_tombstone { 0 } else { existing.row.approx_bytes() as u64 };
             existing.row = StoredRow::from_payload(row);
-            existing.bump_version_atomic();
+            existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
             if was_tombstone {
                 shard.live += 1;
             }
             shard.adjust_bytes(old_bytes, new_bytes);
             return true;
         }
-        let version = SetShard::bump_version(&mut shard.next_version);
+        let version = shard.alloc_version();
         let entry = RowEntry::new(h, version, row);
         shard.table.insert_unique(h, entry, |e| e.hash);
         shard.live += 1;
@@ -361,12 +369,12 @@ impl EtsSet {
                 return false;
             }
             existing.row = StoredRow::from_payload(row);
-            existing.bump_version_atomic();
+            existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
             shard.live += 1;
             shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
             return true;
         }
-        let version = SetShard::bump_version(&mut shard.next_version);
+        let version = shard.alloc_version();
         shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
         shard.live += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
@@ -426,7 +434,7 @@ impl EtsSet {
         }
         let old_bytes = existing.row.approx_bytes() as u64;
         existing.row = StoredRow::from_payload(row);
-        existing.bump_version_atomic();
+        existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
         shard.adjust_bytes(old_bytes, new_bytes);
         true
     }
@@ -485,7 +493,7 @@ impl EtsSet {
                 return Ok(false);
             };
             existing.row.fixed_atomic(slot as usize).store(*v, Ordering::Release);
-            existing.bump_version_atomic();
+            existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
             return Ok(true);
         }
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
@@ -500,7 +508,7 @@ impl EtsSet {
         let old_bytes = existing.row.approx_bytes() as u64;
         existing.row.set_col(schema, col, val)?;
         let new_bytes = existing.row.approx_bytes() as u64;
-        existing.bump_version_atomic();
+        existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
         shard.adjust_bytes(old_bytes, new_bytes);
         Ok(true)
     }
@@ -528,11 +536,13 @@ impl EtsSet {
             return Ok(false);
         };
         let old_bytes = existing.row.approx_bytes() as u64;
+        let mut staged = existing.row.to_payload();
         for (col, val) in updates {
-            existing.row.set_col(schema, *col, val.clone())?;
+            staged.set_col(schema, *col, val.clone())?;
         }
-        let new_bytes = existing.row.approx_bytes() as u64;
-        existing.bump_version_atomic();
+        let new_bytes = staged.approx_bytes() as u64;
+        existing.row = StoredRow::from_payload(staged);
+        existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
         shard.adjust_bytes(old_bytes, new_bytes);
         Ok(true)
     }
@@ -553,7 +563,7 @@ impl EtsSet {
             return Err(EtsError::KeyNotFound);
         };
         let next = existing.row.apply_counter_atomic(schema, op)?;
-        existing.bump_version_atomic();
+        existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
         Ok(next)
     }
 
@@ -574,7 +584,7 @@ impl EtsSet {
                 .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
             {
                 let next = existing.row.apply_counter_atomic(schema, ops[0])?;
-                existing.bump_version_atomic();
+                existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
                 return Ok(vec![next]);
             }
         }
@@ -586,11 +596,13 @@ impl EtsSet {
             .table
             .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
         {
+            let mut staged = existing.row.to_payload();
             let mut results = Vec::with_capacity(ops.len());
             for &op in ops {
-                results.push(existing.row.apply_counter_atomic(schema, op)?);
+                results.push(staged.apply_counter(schema, op)?);
             }
-            existing.bump_version_atomic();
+            existing.row = StoredRow::from_payload(staged);
+            existing.set_version_atomic(SetShard::alloc_version_from(&shard.next_version));
             return Ok(results);
         }
 
@@ -605,12 +617,12 @@ impl EtsSet {
             results.push(row.apply_counter(schema, op)?);
         }
         let new_bytes = row.approx_bytes() as u64;
-        let version = SetShard::bump_version(&mut shard.next_version);
+        let version = shard.alloc_version();
         if let Some(tomb) =
             shard.table.find_mut(h, |e| e.hash == h && e.row.key_eq_row(schema, &row))
         {
             tomb.row = StoredRow::from_payload(row);
-            tomb.bump_version_atomic();
+            tomb.set_version(version);
         } else {
             shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
         }
@@ -712,11 +724,24 @@ impl EtsSet {
         if fix {
             self.fix_count.fetch_add(1, Ordering::AcqRel);
         } else {
-            let prev = self.fix_count.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                for s in self.shards.iter() {
-                    let mut shard = s.0.write();
-                    shard.sweep_tombstones();
+            let mut cur = self.fix_count.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.fix_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if cur == 1 {
+                            for s in self.shards.iter() {
+                                let mut shard = s.0.write();
+                                shard.sweep_tombstones();
+                            }
+                        }
+                        break;
+                    }
+                    Err(actual) => cur = actual,
                 }
             }
         }
@@ -901,7 +926,7 @@ impl EtsSet {
             let mut shard = s.0.write();
             let mut delta_add = 0u64;
             let mut delta_sub = 0u64;
-            let mut local_ver = shard.next_version;
+            let mut local_ver = *shard.next_version.get_mut();
             for entry in shard.table.iter_mut() {
                 if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
                     let old_b = entry.row.approx_bytes() as u64;
@@ -919,7 +944,7 @@ impl EtsSet {
                     replaced += 1;
                 }
             }
-            shard.next_version = local_ver;
+            *shard.next_version.get_mut() = local_ver;
             shard.adjust_bytes(delta_sub, delta_add);
         }
         Ok(replaced)

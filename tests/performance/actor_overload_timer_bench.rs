@@ -274,4 +274,6 @@ fn main() {
     for rate in rates {
         run_rate_step(workers, rate, duration_ms, mailbox_cap, work_iters);
     }
+    // Genuine saturation/overload tier: bounded mailbox + heavier handler work to exercise rejections & drain recovery.
+    run_rate_step(workers, 50_000, duration_ms.min(400), 32, work_iters.max(4096));
 }

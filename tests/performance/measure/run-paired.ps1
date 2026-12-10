@@ -175,13 +175,16 @@ function Invoke-CaseOnce([string]$runtime, [string]$caseName, [int]$trial, [int]
 function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
     $effectiveReps = $Repetitions
     $minWallTarget = [long]$MinBatchMs * 1000000L
+    $maxReps = 2000
+    $doublings = 0
     while ($true) {
         $res = Invoke-CaseOnce $runtime $caseName $trial $effectiveReps
-        if ($minWallTarget -le 0 -or $effectiveReps -ge 10000) { return $res.rows }
-        if ($res.minWall -ge $minWallTarget -and -not $res.hasZeroMin) { return $res.rows }
-        $nextReps = [Math]::Min(10000, [Math]::Max($effectiveReps * 2, $effectiveReps + 1))
+        if ($minWallTarget -le 0 -or $effectiveReps -ge $maxReps -or $doublings -ge 6) { return $res.rows }
+        if ($res.minWall -ge $minWallTarget) { return $res.rows }
+        $nextReps = [Math]::Min($maxReps, [Math]::Max($effectiveReps * 2, $effectiveReps + 1))
         if ($nextReps -eq $effectiveReps) { return $res.rows }
         $effectiveReps = $nextReps
+        $doublings += 1
     }
 }
 

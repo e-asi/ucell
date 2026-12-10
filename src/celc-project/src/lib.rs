@@ -324,8 +324,18 @@ struct Resolver<'a>{module:&'a Module,functions:&'a Exports,types:&'a TypeExport
  // Only the Shell's compiler-owned AST may carry an already-linked nominal
  // type from a retained binding. Ordinary source projects never enable this.
  trusted_types:Option<&'a HashMap<String,TypeExport>>,
+ local_functions:Option<&'a HashMap<String,Export>>,
+ local_types:Option<&'a HashMap<String,TypeExport>>,
 }
 impl Resolver<'_>{
+ fn functions_of(&self,module:&str)->Option<&HashMap<String,Export>>{
+  if module==self.module.name{if let Some(local)=self.local_functions{return Some(local);}}
+  self.functions.get(module)
+ }
+ fn types_of(&self,module:&str)->Option<&HashMap<String,TypeExport>>{
+  if module==self.module.name{if let Some(local)=self.local_types{return Some(local);}}
+  self.types.get(module)
+ }
  fn owner<'a>(&self, raw:&'a str)->&'a str{
   if raw==self.module.name||self.module.program.imports.iter().any(|name|name==raw){raw}
   else{code_path::canonical(raw)}
@@ -343,7 +353,7 @@ impl Resolver<'_>{
   // Shell and standalone declarations can retain Unicode identifiers.
   // File-module names still follow the existing ASCII linker profile.
   if !reserved_linker(name){
-   if let Some(found)=self.types.get(&self.module.name).and_then(|table|table.get(name)){return Ok(found);}
+   if let Some(found)=self.types_of(&self.module.name).and_then(|table|table.get(name)){return Ok(found);}
   }
   let parts=name.split("::").collect::<Vec<_>>();
   if parts.is_empty()||parts.iter().any(|part|!valid_segment(part)||reserved_linker(part)){
@@ -351,12 +361,12 @@ impl Resolver<'_>{
   }
   let short=*parts.last().expect("nonempty type reference");
   if parts.len()==1{
-   if let Some(found)=self.types.get(&self.module.name).and_then(|table|table.get(short)){
+   if let Some(found)=self.types_of(&self.module.name).and_then(|table|table.get(short)){
     return Ok(found);
    }
    let mut matched=None;let mut private=None;
    for imported in &self.module.program.imports{
-    if let Some(candidate)=self.types.get(imported).and_then(|table|table.get(short)){
+    if let Some(candidate)=self.types_of(imported).and_then(|table|table.get(short)){
      if !candidate.public{private=Some(imported);continue;}
      if matched.replace(candidate).is_some(){return fail(format!("ambiguous imported type: {short}"));}
     }
@@ -370,7 +380,7 @@ impl Resolver<'_>{
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
-  let found=self.types.get(&owner).and_then(|table|table.get(short))
+  let found=self.types_of(&owner).and_then(|table|table.get(short))
    .ok_or_else(||Error(format!("unknown qualified type {name}")))?;
   if owner!=self.module.name&&!found.public{return fail(format!("private type {name}"));}
   Ok(found)
@@ -401,7 +411,7 @@ impl Resolver<'_>{
  }
  fn function(&self,name:&[String])->Result<String>{
   if name.len()==1&&(celc_parser::is_anonymous_name(&name[0])||celc_parser::is_default_helper_name(&name[0])){
-    return self.functions.get(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone())
+    return self.functions_of(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone())
      .ok_or_else(||Error("compiler helper is missing".into()));
    }
   let qualified=name.join("::");
@@ -411,7 +421,7 @@ impl Resolver<'_>{
   if self.allow_async&&name.len()==1&&matches!(qualified.as_str(),"receive_call"|"call_error"){return Ok(qualified);}
   if self.allow_async&&name.len()==2&&name[0]=="__cel_infer_actor__"{return Ok(qualified);}
   if name.len()==1&&!reserved_linker(&name[0]){
-   if let Some(found)=self.functions.get(&self.module.name).and_then(|table|table.get(&name[0])){
+   if let Some(found)=self.functions_of(&self.module.name).and_then(|table|table.get(&name[0])){
     return Ok(found.symbol.clone());
    }
   }
@@ -423,12 +433,12 @@ impl Resolver<'_>{
   if name.len()==1{
    // Compiler builtins never participate in imported-name resolution.
    if builtin(function){return Ok(function.clone());}
-   if let Some(found)=self.functions.get(&self.module.name).and_then(|table|table.get(function)){
+   if let Some(found)=self.functions_of(&self.module.name).and_then(|table|table.get(function)){
     return Ok(found.symbol.clone());
    }
    let mut matched=None;let mut private=None;
    for imported in &self.module.program.imports{
-    if let Some(candidate)=self.functions.get(imported).and_then(|table|table.get(function)){
+    if let Some(candidate)=self.functions_of(imported).and_then(|table|table.get(function)){
      if !candidate.public{private=Some(imported);continue;}
      if matched.replace(candidate.symbol.clone()).is_some(){return fail(format!("ambiguous imported function: {function}"));}
     }
@@ -442,7 +452,7 @@ impl Resolver<'_>{
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
-  let found=self.functions.get(&owner).and_then(|table|table.get(function))
+  let found=self.functions_of(&owner).and_then(|table|table.get(function))
    .ok_or_else(||Error(format!("unknown qualified function {owner}.{function}")))?;
   if owner!=self.module.name&&!found.public{return fail(format!("private function {owner}.{function}"));}
   Ok(found.symbol.clone())
@@ -467,7 +477,7 @@ impl Resolver<'_>{
   let named=arguments.iter().any(|a|celc_parser::call_lowering::named_argument(a).is_some());
   let exact=format!("{short}__cel_arity_{argc}");
   let lookup=|owner:&str,external:bool|->Result<Option<&Export>>{
-   let Some(table)=self.functions.get(owner)else{return Ok(None);};
+   let Some(table)=self.functions_of(owner)else{return Ok(None);};
    if !named{
     if let Some(e)=table.get(short).filter(|e|e.arity==argc).or_else(||table.get(&exact)){
      if external&&!e.public{return fail(format!("private function {owner}.{short}/{argc}"));}
@@ -487,7 +497,7 @@ impl Resolver<'_>{
   };
   if name.len()==1{
    if let Some(local)=lookup(&self.module.name,false)?{return Ok(local.symbol.clone());}
-   if self.functions.get(&self.module.name).is_some_and(|table|table.contains_key(short)||table.keys().any(|n|celc_parser::call_lowering::base_name(n)==short)){
+   if self.functions_of(&self.module.name).is_some_and(|table|table.contains_key(short)||table.keys().any(|n|celc_parser::call_lowering::base_name(n)==short)){
     return self.function(name);
    }
    if builtin(short)||actor_operation(short){return self.function(name);}
@@ -522,11 +532,11 @@ impl Resolver<'_>{
   if let Some((module,short))=owner.rsplit_once("::"){
    let dotted=module.replace("::",".");
    let canon=self.owner(&dotted);
-   return self.types.get(canon).is_some_and(|table|table.contains_key(short));
+   return self.types_of(canon).is_some_and(|table|table.contains_key(short));
   }
-  self.types.get(&self.module.name).is_some_and(|table|table.contains_key(owner))||
+  self.types_of(&self.module.name).is_some_and(|table|table.contains_key(owner))||
    self.module.program.imports.iter().any(|imported|
-    self.types.get(imported).is_some_and(|table|table.contains_key(owner)))
+    self.types_of(imported).is_some_and(|table|table.contains_key(owner)))
  }
 }
 fn segments(expr:&Expr)->Option<Vec<String>>{
@@ -608,7 +618,14 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    let callee_path=segments(callee);
    if callee_path.as_ref().is_some_and(|path|path.len()==1&&path[0]=="fn_ref"){
     let Some((target,captures))=arguments.split_first()else{return fail("fn_ref expects a named function and optional captures");};
-    let path=segments(target).ok_or_else(||Error("fn_ref expects a named function".into()))?;
+    let path=if let Some((mod_name, member, _, _))=celc_parser::call_lowering::named_argument(target) {
+     let mut tail=segments(member).ok_or_else(||Error("fn_ref expects a named function".into()))?;
+     let mut full=vec![mod_name.to_owned()];
+     full.append(&mut tail);
+     full
+    } else {
+     segments(target).ok_or_else(||Error("fn_ref expects a named function".into()))?
+    };
     let mut arguments=vec![Expr::Variable(resolver.function(&path)?)];arguments.extend(captures.iter().map(|e|rewrite_expr(e,resolver)).collect::<Result<Vec<_>>>()?);
     return Ok(Expr::Call{callee:callee.clone(),arguments});
    }
@@ -649,7 +666,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    if let Some(mut path)=segments(base){
     let owner=path.join(".");
     let constant=format!("{}{name}",celc_parser::CONSTANT_PREFIX);
-    if !resolver.locals.contains(&path[0])&&resolver.functions.get(resolver.owner(&owner)).is_some_and(|exports|exports.contains_key(&constant)){
+    if !resolver.locals.contains(&path[0])&&resolver.functions_of(resolver.owner(&owner)).is_some_and(|exports|exports.contains_key(&constant)){
      path.push(constant);
      return Ok(Expr::Call{callee:Box::new(Expr::Variable(resolver.function(&path)?)),arguments:vec![]});
     }
@@ -739,7 +756,10 @@ fn rewrite_alias(alias:&TypeAlias,resolver:&Resolver<'_>)->Result<TypeAlias>{
  })
 }
 fn check_public_interfaces(types:&[TypeDecl],items:&[Item])->Result<()>{
- let definitions=types.iter().map(|declaration|(declaration_name(declaration).0,declaration))
+ check_public_interfaces_with_context(types,types,items)
+}
+fn check_public_interfaces_with_context(all_types:&[TypeDecl],checked_types:&[TypeDecl],items:&[Item])->Result<()>{
+ let definitions=all_types.iter().map(|declaration|(declaration_name(declaration).0,declaration))
   .collect::<HashMap<_,_>>();
  fn check_type(ty:&Type,parameters:&[String],definitions:&HashMap<&str,&TypeDecl>,seen:&mut HashSet<String>)->Result<()>{
   // Nominal reference chains can be much deeper than a single parsed
@@ -761,7 +781,7 @@ fn check_public_interfaces(types:&[TypeDecl],items:&[Item])->Result<()>{
   Ok(())
  }
  let mut seen=HashSet::new();
- for declaration in types{
+ for declaration in checked_types{
   let (name,public)=declaration_name(declaration);
   if public{check_type(&Type{name:name.into(),arguments:Vec::new()},&[],&definitions,&mut seen)?;}
  }
@@ -920,45 +940,65 @@ fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<
 /// modules before typechecking, monomorphization, MIR lowering, and LLVM IR.
 /// Entry-module functions, Actors, impl/trait methods, and compiler list helpers
 /// are always preserved as roots.
-fn prune_unreachable_imported(program:&mut Program,mut reachable:HashSet<String>,functions:&Exports){
- fn collect_expr(expr:&Expr,out:&mut HashSet<String>){
-  match expr{
-   Expr::Variable(name)=>{out.insert(name.clone());}
-   Expr::Call{callee,arguments}=>{collect_expr(callee,out);for a in arguments{collect_expr(a,out);}}
-   Expr::Unary{operand,..}=>collect_expr(operand,out),
-   Expr::Binary{left,right,..}=>{collect_expr(left,out);collect_expr(right,out);}
-   Expr::Field{base,..}=>collect_expr(base,out),
-   Expr::Record{fields,..}=>{for (_,v) in fields{collect_expr(v,out);}}
-   Expr::Array(vals)=>for v in vals{collect_expr(v,out);},
-   Expr::Group(v)|Expr::Typed{expression:v,..}=>collect_expr(v,out),
-   Expr::Index{base,index}=>{collect_expr(base,out);collect_expr(index,out);}
-   Expr::Slice{base,start,end}=>{
-    collect_expr(base,out);
-    if let Some(s)=start{collect_expr(s,out);}
-    if let Some(e)=end{collect_expr(e,out);}
+fn collect_expr_refs(expr:&Expr,out:&mut HashSet<String>){
+ match expr{
+  Expr::Variable(name)=>{out.insert(name.clone());}
+  Expr::Call{callee,arguments}=>{collect_expr_refs(callee,out);for a in arguments{collect_expr_refs(a,out);}}
+  Expr::Unary{operand,..}=>collect_expr_refs(operand,out),
+  Expr::Binary{left,right,..}=>{collect_expr_refs(left,out);collect_expr_refs(right,out);}
+  Expr::Field{base,..}=>collect_expr_refs(base,out),
+  Expr::Record{fields,..}=>{for (_,v) in fields{collect_expr_refs(v,out);}}
+  Expr::Array(vals)=>for v in vals{collect_expr_refs(v,out);},
+  Expr::Group(v)|Expr::Typed{expression:v,..}=>collect_expr_refs(v,out),
+  Expr::Index{base,index}=>{collect_expr_refs(base,out);collect_expr_refs(index,out);}
+  Expr::Slice{base,start,end}=>{
+   collect_expr_refs(base,out);
+   if let Some(s)=start{collect_expr_refs(s,out);}
+   if let Some(e)=end{collect_expr_refs(e,out);}
+  }
+  Expr::Case{scrutinee,arms}=>{
+   collect_expr_refs(scrutinee,out);
+   for arm in arms{collect_stmts_refs(&arm.body,out);}
+  }
+  Expr::MapLiteral(entries)=>for (k,v) in entries{collect_expr_refs(k,out);collect_expr_refs(v,out);},
+  Expr::BinaryLiteral(elems)=>for e in elems{collect_expr_refs(e,out);},
+  Expr::Comprehension{output,qualifiers,..}=>{
+   match output{
+    celc_parser::ComprehensionOutput::List(e)=>collect_expr_refs(e,out),
+    celc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr_refs(key,out);collect_expr_refs(value,out);}
+    celc_parser::ComprehensionOutput::Binary(elems)=>for e in elems{collect_expr_refs(e,out);},
    }
-   Expr::Case{scrutinee,arms}=>{
-    collect_expr(scrutinee,out);
-    for arm in arms{collect_stmts(&arm.body,out);}
+   for q in qualifiers{
+    match q{
+     celc_parser::Qualifier::Generate{iterable,..}|celc_parser::Qualifier::MapGenerate{iterable,..}|celc_parser::Qualifier::BinaryGenerate{iterable,..}=>collect_expr_refs(iterable,out),
+     celc_parser::Qualifier::Filter(e)=>collect_expr_refs(e,out),
+    }
    }
-   Expr::MapLiteral(entries)=>for (k,v) in entries{collect_expr(k,out);collect_expr(v,out);},
-   Expr::BinaryLiteral(elems)=>for e in elems{collect_expr(e,out);},
-   Expr::Comprehension{output,qualifiers,..}=>{
-    match output{
-     celc_parser::ComprehensionOutput::List(e)=>collect_expr(e,out),
-     celc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr(key,out);collect_expr(value,out);}
-     celc_parser::ComprehensionOutput::Binary(elems)=>for e in elems{collect_expr(e,out);},
-    }
-    for q in qualifiers{
-     match q{
-      celc_parser::Qualifier::Generate{iterable,..}|celc_parser::Qualifier::MapGenerate{iterable,..}|celc_parser::Qualifier::BinaryGenerate{iterable,..}=>collect_expr(iterable,out),
-      celc_parser::Qualifier::Filter(e)=>collect_expr(e,out),
-     }
-    }
+  }
+  _=>{}
+ }
+}
+fn collect_stmts_refs(stmts:&[Statement],out:&mut HashSet<String>){
+ for stmt in stmts{
+  match stmt{
+   Statement::Let{value,..}=>collect_expr_refs(value,out),
+   Statement::Return(Some(v))|Statement::Expr(v)=>collect_expr_refs(v,out),
+   Statement::Block(inner)=>collect_stmts_refs(inner,out),
+   Statement::If{condition,then_body,else_body}=>{
+    collect_expr_refs(condition,out);collect_stmts_refs(then_body,out);collect_stmts_refs(else_body,out);
+   }
+   Statement::While{condition,body}=>{collect_expr_refs(condition,out);collect_stmts_refs(body,out);}
+   Statement::For{iterable,body,..}=>{collect_expr_refs(iterable,out);collect_stmts_refs(body,out);}
+   Statement::Match{scrutinee,arms}=>{
+    collect_expr_refs(scrutinee,out);
+    for arm in arms{collect_stmts_refs(&arm.body,out);}
    }
    _=>{}
   }
  }
+}
+fn prune_unreachable_imported(program:&mut Program,mut reachable:HashSet<String>,functions:&Exports){
+ fn collect_expr(expr:&Expr,out:&mut HashSet<String>){collect_expr_refs(expr,out);}
  fn collect_stmts(stmts:&[Statement],out:&mut HashSet<String>){
   for stmt in stmts{
    match stmt{
@@ -1172,7 +1212,7 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
  let mut items=Vec::new();let mut declarations=Vec::new();let mut aliases=Vec::new();let mut traits=Vec::new();let mut impls=Vec::new();
  let mut impl_modules=Vec::new();let mut spans=HashMap::new();
  for module in modules{
-  let resolver=Resolver{module,functions,types,allow_async,trusted_types:None,locals:HashSet::new(),parameters:Vec::new()};
+  let resolver=Resolver{module,functions,types,allow_async,trusted_types:None,local_functions:None,local_types:None,locals:HashSet::new(),parameters:Vec::new()};
   for declaration in &module.program.types{declarations.push(rewrite_declaration(declaration,&resolver)?);}
   for alias in &module.program.aliases{aliases.push(rewrite_alias(alias,&resolver)?);}
   let(t,i)=rewrite_traits(module,&resolver)?;

@@ -5,7 +5,7 @@ pub(crate) use atomic::AtomicU64Op;
 mod mutex;
 mod reclaim;
 mod slot_dir;
-mod ets_bridge;
+pub(crate) mod ets_bridge;
 mod table;
 
 use crate::{scheduled_actor::Effect, Fault};
@@ -243,10 +243,18 @@ pub struct TableMemoryAttribution {
 }
 
 /// Check the declared effect reply before an operation can mutate shared state.
+pub(crate) fn is_term_shape(shape: &ValueShape) -> bool {
+    matches!(
+        shape,
+        ValueShape::Enum { name, variants }
+            if (name == "Term" || name.ends_with("__Term") || name.ends_with("_4_Term")) && variants.len() >= 11
+    )
+}
+
 pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     use ValueShape as S;
     let Some(S::Result(ok, err)) = shape else {
-        return false;
+        return matches!(output, "Option<Term>" | "Vec<Term>");
     };
     if **err != S::HeapText {
         return false;
@@ -285,6 +293,8 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
                 && fields[0].1 == S::U64
                 && matches!(&fields[1].1, S::Vector(item) if is_binary_pair(item))
         }
+        ("Option<Term>", S::Option(s)) => is_term_shape(s),
+        ("Vec<Term>", S::Vector(s)) => is_term_shape(s),
         _ => false,
     }
 }
@@ -584,7 +594,7 @@ impl Registry {
     }
     pub(crate) fn table_point(
         &self, owner: u64, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
-        owns_resources: &mut bool,
+        owns_resources: &mut bool, expected: Option<&ValueShape>,
     ) -> Result<Value, String> {
         if point.operation == "new"
             || point.operation.starts_with("new_")
@@ -612,10 +622,10 @@ impl Registry {
                 entry.check_access(owner, creator, table::is_write_op(point.module, point.operation))?;
                 #[cfg(feature = "actor-profile")]
                 let (reply, detached) = crate::perf::request::table(true, || {
-                    table::execute(&entry.table, point.operation, args)
+                    table::execute(&entry.table, point.operation, args, expected)
                 })?;
                 #[cfg(not(feature = "actor-profile"))]
-                let (reply, detached) = table::execute(&entry.table, point.operation, args)?;
+                let (reply, detached) = table::execute(&entry.table, point.operation, args, expected)?;
                 drop(slot_entry);
                 if let Some((count, payloads)) = detached {
                     if count > reclaim::INLINE_DETACHED_ENTRIES
@@ -1243,6 +1253,19 @@ impl Registry {
         args: &mut [Value],
         owns_resources: &mut bool,
     ) -> Result<Action, String> {
+        self.execute_with_shape(owner, scope, module, op, args, owns_resources, None)
+    }
+
+    pub(crate) fn execute_with_shape(
+        &self,
+        owner: u64,
+        scope: &Weak<AtomicBool>,
+        module: &str,
+        op: &str,
+        args: &mut [Value],
+        owns_resources: &mut bool,
+        expected: Option<&ValueShape>,
+    ) -> Result<Action, String> {
         if op == "new" || op.starts_with("new_") {
             let resource = match module {
                 m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, op, args)?))),
@@ -1411,7 +1434,7 @@ impl Registry {
                     Value::Bool(true)
                 } else {
                     entry.check_access(owner, creator, table::is_write_op(module, op))?;
-                    let (reply, detached) = table::execute(&entry.table, op, args)?;
+                    let (reply, detached) = table::execute(&entry.table, op, args, expected)?;
                     drop(slot_entry);
                     if let Some((count, payloads)) = detached {
                         if count > reclaim::INLINE_DETACHED_ENTRIES
@@ -1492,7 +1515,7 @@ mod reclaim_tests {
         let point = celc_async_mir::owned::table_point("std::table::put").unwrap();
         let check = |key: &[u8], value: &[u8], expected: &str| {
             let mut args = [Value::U64(id), Value::bytes(key.to_vec()), Value::bytes(value.to_vec())];
-            assert_eq!(pool.table_point(owner, point, &mut args, &mut false).unwrap_err(), expected);
+            assert_eq!(pool.table_point(owner, point, &mut args, &mut false, expected).unwrap_err(), expected);
             assert_eq!(pool.table_put_raw(owner, false, id, key, value, false).unwrap_err(), expected);
         };
 
@@ -1593,7 +1616,7 @@ mod reclaim_tests {
         }).join().unwrap());
         assert_eq!(slot_dir::slot_index(old), slot_dir::slot_index(new));
         assert!(pool.slots.read(old).is_none());
-        assert_eq!(lock.holder(), None);
+        assert_eq!(lock.holder(), expected);
         assert!(lock.try_lock(&Arc::downgrade(&live), 2).is_err());
         assert_eq!(quotas(&pool), (2, 2, 8));
         drop(reader);
@@ -1682,7 +1705,7 @@ mod reclaim_tests {
                 .unwrap();
         }
         for i in 0..8192u64 {
-            assert!(table.remove(&i.to_be_bytes(), None));
+            assert!(table.remove(&i.to_be_bytes(), expected));
         }
         let Value::U64(id) = pool
             .insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(table)))))

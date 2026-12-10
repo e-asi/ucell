@@ -29,10 +29,11 @@ pub struct Config {
     pub schedulers: usize,
     pub max_actors: usize,
     pub io: Option<cel_nested_vm::std_io::Config>,
+    pub allow_node: bool,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers(), max_actors: 1_048_576, io: Some(cel_nested_vm::std_io::Config::default()) }
+        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers(), max_actors: 1_048_576, io: Some(cel_nested_vm::std_io::Config::default()), allow_node: false }
     }
 }
 struct Binding { parameter: Parameter, shape: ValueShape }
@@ -203,13 +204,13 @@ fn async_entry(program: &mut Program) {
         function.is_async = true;
     }
 }
-fn verified(candidate: &Candidate, allow_io: bool) -> Result<Option<crate::asynchronous::Prepared>> {
+fn verified(candidate: &Candidate, allow_io: bool, allow_node: bool) -> Result<Option<crate::asynchronous::Prepared>> {
     let program = &candidate.program;
     if let Some(actors) = &candidate.actors {
         let function = program.items.iter().find_map(|item| match item {
             Item::Function(function) if function.name == ENTRY => Some(function), _ => None,
         }).expect("Shell verification entry");
-        return crate::asynchronous::prepare_shell(actors, program.clone(), function, allow_io).map(Some);
+        return crate::asynchronous::prepare_shell(actors, program.clone(), function, allow_io, allow_node).map(Some);
     }
     if has_async(program) {
         let mut program = specialize(program)?;
@@ -254,7 +255,7 @@ impl SessionProgram {
         })
     }
 }
-fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepared, captures: &[Parameter], allow_io: bool) -> Result<SessionProgram> {
+fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepared, captures: &[Parameter], allow_io: bool, allow_node: bool) -> Result<SessionProgram> {
     let index = program.items.iter().position(|item| matches!(item, Item::Function(f) if f.name == ENTRY))
         .expect("managed Shell entry");
     let Item::Function(mut entry) = program.items.remove(index) else { unreachable!() };
@@ -273,7 +274,7 @@ fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepa
             name, public: false, type_params: Vec::new(), type_bounds: Vec::new(), where_clause: Vec::new(), fields,
         }));
     }
-    let prepared = crate::asynchronous::prepare_shell(actors, program, &entry, allow_io)?;
+    let prepared = crate::asynchronous::prepare_shell(actors, program, &entry, allow_io, allow_node)?;
     Ok(SessionProgram::Managed { prepared: Box::new(prepared), packed, has_output })
 }
 fn verified_async_session(program: Program, bindings: &[Parameter],effects:BTreeMap<String,cel_nested_vm::async_session::EffectSignature>) -> Result<cel_nested_vm::async_session::Program> {
@@ -427,7 +428,7 @@ impl Session {
         }
     }
     fn verify_candidate(&self, candidate: &Candidate) -> Result<()> {
-        let prepared = verified(candidate, self.config.io.is_some())?;
+        let prepared = verified(candidate, self.config.io.is_some(), self.config.allow_node)?;
         if let (Some(runtime), Some(prepared)) = (&self.actor_runtime, prepared) {
             let deadline = Instant::now().checked_add(self.config.request_timeout).ok_or_else(|| vec![
                 Diagnostic::new("shell", "E_ARGUMENTS", "per-submission timeout is too large")])?;
@@ -733,7 +734,7 @@ impl Session {
         function.output = output;
         function.body.push(Statement::Return(output_shape.as_ref().map(|_| Expr::Variable(RESULT.into()))));
         let executable = if let Some(actors) = &prepared.actors {
-            managed_session(program, actors, &captures, self.config.io.is_some())?
+            managed_session(program, actors, &captures, self.config.io.is_some(), self.config.allow_node)?
         } else {
             verified_session(program, &captures,effects)?
         };

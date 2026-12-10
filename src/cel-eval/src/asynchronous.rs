@@ -114,7 +114,7 @@ fn entry_actor(name:&str,mut function:Function)->Item{
  Item::Actor(Actor{name:name.into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],state_version:None,params:Vec::new(),state:Vec::new(),
   handlers:vec![function],upgrades:Vec::new()})
 }
-pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program:Program,entry:&Function,allow_io:bool)->Result<Prepared>{
+pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program:Program,entry:&Function,allow_io:bool,allow_node:bool)->Result<Prepared>{
  use cel_nested_vm::scheduled_actor::SHELL_ENTRY_ACTOR;
  let image=Arc::new(CodeImage::new(1,[0;32],1,()));
  program.items.push(entry_actor(SHELL_ENTRY_ACTOR,entry.clone()));
@@ -124,7 +124,7 @@ pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program
  let (handler,result)=(signature.id,signature.output.clone());
  let catalog=Arc::new(cel_nested_vm::local_actor::Catalog::compile_shell(local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
- validate_handlers(&plan,&[handler],local,Some(&catalog),allow_io,allow_io)?;
+ validate_handlers(&plan,&[handler],local,Some(&catalog),allow_io,allow_node)?;
  Ok(Prepared{plan,handler,arguments:Vec::new(),result,catalog:Some(catalog),image,native:None,service:None})
 }
 pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_actor::local_actor::Prepared,catalog:Option<&cel_nested_vm::local_actor::Catalog>,allow_io:bool,allow_node:bool)->Result<()>{

@@ -27,6 +27,10 @@ pub struct Snapshot {
     functions: Exports,
     types: TypeExports,
     linked: Program,
+    imported_aliases: Vec<TypeAlias>,
+    linked_fn_index: HashMap<String, usize>,
+    linked_fn_refs: Vec<Vec<usize>>,
+    linked_base_roots: Vec<usize>,
     trusted_types: HashMap<String, TypeExport>,
     display_types: HashMap<String, String>,
 }
@@ -155,18 +159,85 @@ impl Snapshot {
         // No module is an executable entry: even a function called main keeps
         // its distinct module symbol and has no special return signature.
         let (functions, types) = exports_for(&modules, "", false, None)?;
-        let (linked, impl_modules) = rewrite_modules(&modules, &functions, &types, true)?;
-        {
-            let checked = if linked.aliases.is_empty() {
-                Cow::Borrowed(&linked)
-            } else {
-                let mut checked = linked.clone();
-                type_aliases::expand(&mut checked, &mut celc_parser::ReplySelectors::new()).map_err(Error)?;
-                Cow::Owned(checked)
-            };
-            check_inherent_impls(checked.impls.iter().zip(impl_modules), &types)?;
-            check_public_interfaces(&checked.types, &checked.items)?;
+        let (mut linked, impl_modules) = rewrite_modules(&modules, &functions, &types, true)?;
+        let imported_aliases = linked.aliases.clone();
+        if !linked.aliases.is_empty() {
+            type_aliases::expand(&mut linked, &mut celc_parser::ReplySelectors::new()).map_err(Error)?;
         }
+        check_inherent_impls(linked.impls.iter().zip(impl_modules), &types)?;
+        check_public_interfaces(&linked.types, &linked.items)?;
+        let mut linked_fn_index = HashMap::new();
+        for (idx, item) in linked.items.iter().enumerate() {
+            if let Item::Function(f) = item {
+                linked_fn_index.insert(f.name.clone(), idx);
+            }
+        }
+        let mut linked_fn_refs = Vec::with_capacity(linked.items.len());
+        let mut refs_buf = HashSet::new();
+        for item in &linked.items {
+            refs_buf.clear();
+            if let Item::Function(f) = item {
+                collect_stmts_refs(&f.body, &mut refs_buf);
+            }
+            let mut edges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_fn_index.get(r).copied()).collect();
+            edges.sort_unstable();
+            edges.dedup();
+            linked_fn_refs.push(edges);
+        }
+        // Precompute transitive closure of non-bundled roots + Actors/impls/traits/list helpers.
+        let mut base_visited = vec![false; linked.items.len()];
+        let mut base_queue = Vec::new();
+        let seed_idx = |idx: usize, vis: &mut [bool], q: &mut Vec<usize>| {
+            if !vis[idx] { vis[idx] = true; q.push(idx); }
+        };
+        for (owner, exports) in &functions {
+            if !code_path::is_bundled_key(owner) {
+                for exp in exports.values() {
+                    if let Some(&idx) = linked_fn_index.get(&exp.symbol) {
+                        seed_idx(idx, &mut base_visited, &mut base_queue);
+                    }
+                }
+            }
+        }
+        if let Some(list_fns) = functions.get(LIST_MODULE) {
+            for helper in [LIST_TAIL_HELPER, "scan_pattern_prefix", "skip_pattern_prefix", "build_literal_link", "pattern_is_cons", "pattern_head", "pattern_tail"] {
+                if let Some(exp) = list_fns.get(helper) {
+                    if let Some(&idx) = linked_fn_index.get(&exp.symbol) {
+                        seed_idx(idx, &mut base_visited, &mut base_queue);
+                    }
+                }
+            }
+        }
+        let mut extra_refs = HashSet::new();
+        for item in &linked.items {
+            if let Item::Actor(actor) = item {
+                for field in &actor.state { collect_expr_refs(&field.initial, &mut extra_refs); }
+                for h in &actor.handlers { collect_stmts_refs(&h.body, &mut extra_refs); }
+                for u in &actor.upgrades { collect_stmts_refs(&u.body, &mut extra_refs); }
+            }
+        }
+        for imp in &linked.impls {
+            for m in &imp.methods { collect_stmts_refs(&m.body, &mut extra_refs); }
+        }
+        for tr in &linked.traits {
+            for m in &tr.methods { collect_stmts_refs(&m.function.body, &mut extra_refs); }
+        }
+        for name in extra_refs {
+            if let Some(&idx) = linked_fn_index.get(&name) {
+                seed_idx(idx, &mut base_visited, &mut base_queue);
+            }
+        }
+        while let Some(idx) = base_queue.pop() {
+            for &next in &linked_fn_refs[idx] {
+                if !base_visited[next] {
+                    base_visited[next] = true;
+                    base_queue.push(next);
+                }
+            }
+        }
+        let linked_base_roots: Vec<usize> = base_visited.iter().enumerate()
+            .filter_map(|(idx, &v)| v.then_some(idx))
+            .collect();
         let mut trusted_types = HashMap::new();
         let mut display_types = HashMap::new();
         for (module, table) in &types {
@@ -176,7 +247,7 @@ impl Snapshot {
                 display_types.insert(export.symbol.clone(), format!("{}::{name}", owner.replace('.', "::")));
             }
         }
-        Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, trusted_types, display_types })
+        Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, imported_aliases, linked_fn_index, linked_fn_refs, linked_base_roots, trusted_types, display_types })
     }
 
     /// Resolve compiler-owned Shell AST against this immutable graph. User
@@ -196,8 +267,6 @@ impl Snapshot {
         if program.module.is_some() || !program.imports.is_empty() {
             return fail("Shell AST cannot declare a module or imports");
         }
-        let mut functions = self.functions.clone();
-        let mut types = self.types.clone();
         let mut local_names = HashSet::new();
         let mut function_table = HashMap::new();
         let mut type_table = HashMap::new();
@@ -246,44 +315,122 @@ impl Snapshot {
             let defaults=(0..function.params.len()).map(|i|program.items.iter().any(|item|matches!(item,Item::Function(f)if f.name==celc_parser::call_lowering::default_helper_name(&function.name,i)))).collect();
             function_table.insert(function.name.clone(), Export { symbol: function.name.clone(), public: function.public, arity: function.params.len(), parameters: function.params.iter().map(|p|p.name.clone()).collect(),defaults });
         }
-        functions.insert(SHELL_MODULE.into(), function_table);
-        types.insert(SHELL_MODULE.into(), type_table);
         let mut shell_program = program.clone();
         shell_program.imports = self.imports.clone();
         let module = Module { name: SHELL_MODULE.into(), program: shell_program };
-        let resolver = Resolver { module: &module, functions: &functions, types: &types,
-            allow_async: true, trusted_types: Some(&self.trusted_types), locals: HashSet::new(), parameters: Vec::new() };
-        let mut linked = self.linked.clone();
-        let imported_impl_count = linked.impls.len();
-        let(traits,impls)=rewrite_traits(&module,&resolver)?;linked.traits.extend(traits);linked.impls.extend(impls);
-        for declaration in &program.types { linked.types.push(rewrite_declaration(declaration, &resolver)?); }
-        for alias in &program.aliases { linked.aliases.push(rewrite_alias(alias, &resolver)?); }
+        let resolver = Resolver { module: &module, functions: &self.functions, types: &self.types,
+            allow_async: true, trusted_types: Some(&self.trusted_types),
+            local_functions: Some(&function_table), local_types: Some(&type_table),
+            locals: HashSet::new(), parameters: Vec::new() };
+        let mut shell_linked = Program {
+            module: None, imports: Vec::new(),
+            types: Vec::with_capacity(program.types.len()),
+            aliases: Vec::with_capacity(self.imported_aliases.len() + program.aliases.len()),
+            traits: Vec::new(), impls: Vec::new(),
+            items: Vec::with_capacity(program.items.len()),
+            spans: Default::default(),
+        };
+        let (traits, impls) = rewrite_traits(&module, &resolver)?;
+        shell_linked.traits.extend(traits);
+        shell_linked.impls.extend(impls);
+        for declaration in &program.types { shell_linked.types.push(rewrite_declaration(declaration, &resolver)?); }
+        if !self.imported_aliases.is_empty() || !program.aliases.is_empty() {
+            shell_linked.aliases.extend(self.imported_aliases.iter().cloned());
+            for alias in &program.aliases { shell_linked.aliases.push(rewrite_alias(alias, &resolver)?); }
+        }
         for item in &program.items {
             if let Item::Actor(actor) = item {
-                linked.items.push(Item::Actor(rewrite_actor(actor, &resolver)?));
+                shell_linked.items.push(Item::Actor(rewrite_actor(actor, &resolver)?));
                 continue;
             }
             let Item::Function(function) = item else { unreachable!() };
-            let mut emitted = function.clone();emitted.type_bounds=resolver.bounds(&function.type_bounds,&function.type_params)?;emitted.where_clause=resolver.predicates(&function.where_clause,&function.type_params)?;
+            let mut emitted = function.clone();
+            emitted.type_bounds = resolver.bounds(&function.type_bounds, &function.type_params)?;
+            emitted.where_clause = resolver.predicates(&function.where_clause, &function.type_params)?;
             for parameter in &mut emitted.params { parameter.ty = resolver.ty(&parameter.ty, &function.type_params)?; }
             emitted.output = function.output.as_ref().map(|ty| resolver.ty(ty, &function.type_params)).transpose()?;
             emitted.body = rewrite_function_body(function, &resolver)?;
-            linked.items.push(Item::Function(emitted));
+            shell_linked.items.push(Item::Function(emitted));
         }
         for selector in selectors.values_mut() { *selector = rewrite_expr(selector, &resolver)?; }
-        type_aliases::expand(&mut linked, selectors).map_err(Error)?;
-        check_inherent_impls(linked.impls[imported_impl_count..].iter().zip(std::iter::repeat(&module)), &types)?;
-        check_public_interfaces(&linked.types, &linked.items)?;
-        // Keep the complete snapshot for lookup, completion and later submissions.
-        // Project and Shell definitions are fully checked, including unused helpers.
-        let mut roots: HashSet<_> = retained.into_iter().collect();
-        for (owner, exports) in &functions {
-            if !code_path::is_bundled_key(owner) {
-                roots.extend(exports.values().map(|export| export.symbol.clone()));
+        if !shell_linked.aliases.is_empty() {
+            type_aliases::expand(&mut shell_linked, selectors).map_err(Error)?;
+        }
+        if !shell_linked.impls.is_empty() {
+            for implementation in shell_linked.impls.iter().filter(|imp| imp.is_inherent()) {
+                let local = module.program.types.iter().any(|ty| {
+                    let (name, _) = declaration_name(ty);
+                    type_table.get(name).is_some_and(|e| e.symbol == implementation.for_type.name)
+                });
+                if !local { return fail("inherent impl must target a struct or enum declared in its module"); }
             }
         }
-        prune_unreachable_imported(&mut linked, roots, &functions);
-        Ok(linked)
+        let mut all_types = self.linked.types.clone();
+        all_types.extend(shell_linked.types.iter().cloned());
+        check_public_interfaces_with_context(&all_types, &shell_linked.types, &shell_linked.items)?;
+        // Reachability BFS over pre-indexed Snapshot items without cloning unreachable stdlib ASTs.
+        let mut visited = vec![false; self.linked.items.len()];
+        let mut queue = Vec::new();
+        for &idx in &self.linked_base_roots {
+            visited[idx] = true;
+        }
+        let mut shell_refs = HashSet::new();
+        for name in retained {
+            if let Some(&idx) = self.linked_fn_index.get(&name) {
+                if !visited[idx] { visited[idx] = true; queue.push(idx); }
+            }
+        }
+        for item in &shell_linked.items {
+            match item {
+                Item::Function(f) => collect_stmts_refs(&f.body, &mut shell_refs),
+                Item::Actor(actor) => {
+                    for field in &actor.state { collect_expr_refs(&field.initial, &mut shell_refs); }
+                    for h in &actor.handlers { collect_stmts_refs(&h.body, &mut shell_refs); }
+                    for u in &actor.upgrades { collect_stmts_refs(&u.body, &mut shell_refs); }
+                }
+            }
+        }
+        for imp in &shell_linked.impls {
+            for m in &imp.methods { collect_stmts_refs(&m.body, &mut shell_refs); }
+        }
+        for tr in &shell_linked.traits {
+            for m in &tr.methods { collect_stmts_refs(&m.function.body, &mut shell_refs); }
+        }
+        for selector in selectors.values() { collect_expr_refs(selector, &mut shell_refs); }
+        for name in shell_refs {
+            if let Some(&idx) = self.linked_fn_index.get(&name) {
+                if !visited[idx] { visited[idx] = true; queue.push(idx); }
+            }
+        }
+        while let Some(idx) = queue.pop() {
+            for &next in &self.linked_fn_refs[idx] {
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push(next);
+                }
+            }
+        }
+        let mut items = Vec::with_capacity(shell_linked.items.len() + 16);
+        for (idx, item) in self.linked.items.iter().enumerate() {
+            if matches!(item, Item::Actor(_)) || visited[idx] {
+                items.push(item.clone());
+            }
+        }
+        items.extend(shell_linked.items);
+        let mut traits = self.linked.traits.clone();
+        traits.extend(shell_linked.traits);
+        let mut impls = self.linked.impls.clone();
+        impls.extend(shell_linked.impls);
+        Ok(Program {
+            module: self.linked.module.clone(),
+            imports: self.linked.imports.clone(),
+            types: all_types,
+            aliases: shell_linked.aliases,
+            traits,
+            impls,
+            items,
+            spans: self.linked.spans.clone(),
+        })
     }
 
     pub fn imports(&self) -> &[String] { &self.imports }

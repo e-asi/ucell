@@ -1107,7 +1107,8 @@ impl Parser<'_> {
         }else{None};
         let mut grouped:Vec<MatchArm>=Vec::new();
         let mut group_index=HashMap::new();
-        let mut direct_groups:Vec<(Pattern,Vec<(Expr,Vec<Statement>)>,bool)>=Vec::new();
+        type DirectGroup = (Pattern, Vec<(Expr, Vec<Statement>)>, bool);
+        let mut direct_groups: Vec<DirectGroup> = Vec::new();
         let mut default_direct_body:Option<Vec<Statement>>=None;
         let allow_direct_grouped=dispatch.is_some()&&rows.len()<=32;
         let mut selected=Vec::with_capacity(rows.len());
@@ -1559,7 +1560,7 @@ impl Parser<'_> {
                     arms: vec![MatchArm { pattern: Pattern::UnsignedInteger(0), body: Vec::new() }],
                 })]
             };
-            for (arm, arm_prefix) in direct_arms.into_iter().zip(arm_prefixes.into_iter()).rev() {
+            for (arm, arm_prefix) in direct_arms.into_iter().zip(arm_prefixes).rev() {
                 let expr = match arm {
                     DirectArm::Bool(cond, then_body) => {
                         let case_expr = Expr::Case {
@@ -1997,8 +1998,8 @@ fn is_pure_guard_binding(expr: &Expr) -> bool {
         }
         Expr::Slice { base, start, end } => {
             is_pure_guard_binding(base)
-                && start.as_ref().map_or(true, |e| is_pure_guard_binding(e))
-                && end.as_ref().map_or(true, |e| is_pure_guard_binding(e))
+                && start.as_ref().is_none_or(|e| is_pure_guard_binding(e))
+                && end.as_ref().is_none_or(|e| is_pure_guard_binding(e))
         }
         Expr::Call { callee, arguments } => {
             matches!(callee.as_ref(), Expr::Variable(name) if matches!(
