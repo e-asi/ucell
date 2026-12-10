@@ -27,10 +27,10 @@ fn frame_options(options: &Options, deadline: Option<Instant>) -> owned_async::O
 }
 
 impl Runtime {
-    fn new(prepared: &Prepared, options: &Options, schedulers: usize, io: Option<cel_nested_vm::std_io::Config>, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Self> {
+    fn new(prepared: &Prepared, options: &Options, schedulers: usize, max_actors: usize, io: Option<cel_nested_vm::std_io::Config>, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Self> {
         let vm = Vm::new(schedulers.max(1), 256).map_err(|error| runtime_error(format!("{error:?}")))?;
         let service = Service::attach_local(&vm, Config {
-            max_actors: 64, frame: frame_options(options, None), ..Default::default()
+            max_actors: max_actors.max(1), frame: frame_options(options, None), ..Default::default()
         }, Arc::clone(prepared.catalog.as_ref().expect("Shell Actor catalog")), 64, io)
             .map_err(|error| runtime_error(format!("{error:?}")))?;
         let observer=attach(&service);
@@ -52,7 +52,7 @@ impl Runtime {
     pub(super) fn observer_handle(&self) -> cel_nested_vm::scheduled_actor::observer::Handle { self.service.observer() }
     pub(super) fn align_member_ids(&self, program: &mut celc_parser::Program) { self.service.align_shell_member_ids(program); }
 
-    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, schedulers: usize, io: Option<cel_nested_vm::std_io::Config>, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
+    pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, schedulers: usize, max_actors: usize, io: Option<cel_nested_vm::std_io::Config>, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
         let mut outcome = asynchronous::empty_outcome();
         let control = || {
             if options.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) { Some(Error::Cancelled) }
@@ -72,7 +72,7 @@ impl Runtime {
                 existing
             }
             // The new service already owns this exact catalog and entry image.
-            None=>runtime.insert(Self::new(prepared,&options,schedulers,io,attach)?),
+            None=>runtime.insert(Self::new(prepared,&options,schedulers,max_actors,io,attach)?),
         };
         if let Some(stopped)=control(){outcome.error=Some(stopped);return Ok(outcome);}
         let mut frame = frame_options(&options, options.deadline);
