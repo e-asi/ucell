@@ -116,6 +116,11 @@ pub(super) struct RuntimeHelperIds {
     table_remove_bytes: Option<FuncId>,
     ordered_next_bytes: Option<FuncId>,
     atomic_u64: Option<FuncId>,
+    ets_insert_u64_4: Option<FuncId>,
+    ets_lookup_element_u64: Option<FuncId>,
+    ets_update_counter_u64: Option<FuncId>,
+    ets_update_element_u64: Option<FuncId>,
+    ets_member_u64: Option<FuncId>,
     pdict_get_u64_bytes: Option<FuncId>,
     table_get_u64_bytes: Option<FuncId>,
     table_get_len_bytes: Option<FuncId>,
@@ -208,6 +213,11 @@ impl RuntimeHelperIds {
             table_remove_bytes: None,
             ordered_next_bytes: None,
             atomic_u64: None,
+            ets_insert_u64_4: None,
+            ets_lookup_element_u64: None,
+            ets_update_counter_u64: None,
+            ets_update_element_u64: None,
+            ets_member_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
             table_get_len_bytes: None,
@@ -527,6 +537,26 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.atomic_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_atomic_u64", &[ptr_ty, types::I8, types::I64, types::I64], &[types::I8]))
     }
+    fn id_ets_insert_u64_4(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_insert_u64_4.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_insert_u64_4", &[ptr_ty, types::I64, types::I64, types::I64, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_ets_lookup_element_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_lookup_element_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_lookup_element_u64", &[ptr_ty, types::I64, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_ets_update_counter_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_update_counter_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_update_counter_u64", &[ptr_ty, types::I64, types::I64, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_ets_update_element_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_update_element_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_update_element_u64", &[ptr_ty, types::I64, types::I64, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_ets_member_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_member_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_member_u64", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
     fn id_pdict_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.pdict_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
@@ -643,6 +673,11 @@ pub(super) struct RuntimeHelperRefs<'a> {
     table_remove_bytes: Option<FuncRef>,
     ordered_next_bytes: Option<FuncRef>,
     atomic_u64: Option<FuncRef>,
+    ets_insert_u64_4: Option<FuncRef>,
+    ets_lookup_element_u64: Option<FuncRef>,
+    ets_update_counter_u64: Option<FuncRef>,
+    ets_update_element_u64: Option<FuncRef>,
+    ets_member_u64: Option<FuncRef>,
     pdict_get_u64_bytes: Option<FuncRef>,
     table_get_u64_bytes: Option<FuncRef>,
     table_get_len_bytes: Option<FuncRef>,
@@ -735,6 +770,11 @@ impl<'a> RuntimeHelperRefs<'a> {
             table_remove_bytes: None,
             ordered_next_bytes: None,
             atomic_u64: None,
+            ets_insert_u64_4: None,
+            ets_lookup_element_u64: None,
+            ets_update_counter_u64: None,
+            ets_update_element_u64: None,
+            ets_member_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
             table_get_len_bytes: None,
@@ -1591,6 +1631,53 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.atomic_u64(builder.func);
         builder.ins().call(fref, args)
     }
+
+    #[inline] pub(super) fn call_ets_insert_u64_4(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_insert_u64_4 { r } else {
+            let id = self.ids.id_ets_insert_u64_4(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_insert_u64_4 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_ets_lookup_element_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_lookup_element_u64 { r } else {
+            let id = self.ids.id_ets_lookup_element_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_lookup_element_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_ets_update_counter_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_update_counter_u64 { r } else {
+            let id = self.ids.id_ets_update_counter_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_update_counter_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_ets_update_element_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_update_element_u64 { r } else {
+            let id = self.ids.id_ets_update_element_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_update_element_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_ets_member_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_member_u64 { r } else {
+            let id = self.ids.id_ets_member_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_member_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+
     #[inline] pub(super) fn pdict_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.pdict_get_u64_bytes { return r; }
         let id = self.ids.id_pdict_get_u64_bytes(self.module);
@@ -4622,7 +4709,12 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                         DirectTableOp::TablePut { .. } => &[1, 2],
                         DirectTableOp::AtomicLoadU64
                         | DirectTableOp::AtomicStoreU64
-                        | DirectTableOp::AtomicFetchAddU64 => &[],
+                        | DirectTableOp::AtomicFetchAddU64
+                        | DirectTableOp::EtsInsertU64_4
+                        | DirectTableOp::EtsLookupElementU64
+                        | DirectTableOp::EtsUpdateCounterU64
+                        | DirectTableOp::EtsUpdateElementU64
+                        | DirectTableOp::EtsMemberU64 => &[],
                     };
                     for (idx, r) in args.iter().enumerate() {
                         if bin_indices.contains(&idx) {
@@ -6599,6 +6691,39 @@ pub(super) fn compile_function(
                                 let id = regs[args[0].0][0];
                                 let val = regs[args[1].0][0];
                                 (helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, val]), 1i64)
+                            }
+                            DirectTableOp::EtsInsertU64_4 => {
+                                let id = regs[args[0].0][0];
+                                let c0 = regs[args[1].0][0];
+                                let c1 = regs[args[2].0][0];
+                                let c2 = regs[args[3].0][0];
+                                let c3 = regs[args[4].0][0];
+                                (helpers.call_ets_insert_u64_4(&mut builder, &[ctx_ptr, id, c0, c1, c2, c3]), 1i64)
+                            }
+                            DirectTableOp::EtsLookupElementU64 => {
+                                let id = regs[args[0].0][0];
+                                let key = regs[args[1].0][0];
+                                let col = regs[args[2].0][0];
+                                (helpers.call_ets_lookup_element_u64(&mut builder, &[ctx_ptr, id, key, col]), 1i64)
+                            }
+                            DirectTableOp::EtsUpdateCounterU64 => {
+                                let id = regs[args[0].0][0];
+                                let key = regs[args[1].0][0];
+                                let col = regs[args[2].0][0];
+                                let delta = regs[args[3].0][0];
+                                (helpers.call_ets_update_counter_u64(&mut builder, &[ctx_ptr, id, key, col, delta]), 1i64)
+                            }
+                            DirectTableOp::EtsUpdateElementU64 => {
+                                let id = regs[args[0].0][0];
+                                let key = regs[args[1].0][0];
+                                let col = regs[args[2].0][0];
+                                let val = regs[args[3].0][0];
+                                (helpers.call_ets_update_element_u64(&mut builder, &[ctx_ptr, id, key, col, val]), 1i64)
+                            }
+                            DirectTableOp::EtsMemberU64 => {
+                                let id = regs[args[0].0][0];
+                                let key = regs[args[1].0][0];
+                                (helpers.call_ets_member_u64(&mut builder, &[ctx_ptr, id, key]), 1i64)
                             }
                         };
                         let cur_f = fuel.get(&mut builder);

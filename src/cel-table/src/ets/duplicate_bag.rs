@@ -1,0 +1,531 @@
+//! `EtsDuplicateBag`: unbounded, sharded multi-value table allowing exact duplicate rows
+//! (aligned with Erlang ETS `duplicate_bag`).
+//!
+//! - Separate concrete implementation from `EtsBag`: zero dedup hash table, zero equality scans
+//!   on `insert` (unconditional O(1) `Vec::push`), smaller per-bucket footprint.
+
+use crate::ets::filter::{project_cols, RowFilter};
+use crate::ets::row::{CellValue, KeyRef, RowPayload, RowSchema};
+use crate::ets::{EtsError, EtsInfo, EtsTableKind};
+use crate::fast_hash::FastBuildHasher;
+use crate::StripedRwLock;
+use hashbrown::HashTable;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+const DEFAULT_SHARDS: usize = 64;
+
+struct DupBucket {
+    hash: u64,
+    rows: Vec<RowPayload>,
+}
+
+impl DupBucket {
+    #[inline(always)]
+    fn with_first(hash: u64, row: RowPayload) -> Self {
+        Self { hash, rows: vec![row] }
+    }
+
+    #[inline(always)]
+    fn is_tombstone(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline(always)]
+    fn key_eq_ref(&self, schema: &RowSchema, key: KeyRef<'_>) -> bool {
+        self.rows.first().is_some_and(|r| r.key_eq_ref(schema, key))
+    }
+
+    #[inline(always)]
+    fn key_eq_row(&self, schema: &RowSchema, row: &RowPayload) -> bool {
+        self.rows.first().is_some_and(|r| r.key_eq_row(schema, row))
+    }
+}
+
+#[repr(align(64))]
+struct AlignedDupShard(StripedRwLock<DupShard>);
+
+struct DupShard {
+    approx_bytes: u64,
+    table: HashTable<DupBucket>,
+    live_rows: usize,
+    has_tombstones: bool,
+}
+
+impl DupShard {
+    fn new() -> Self {
+        Self { approx_bytes: 0, table: HashTable::new(), live_rows: 0, has_tombstones: false }
+    }
+
+    fn sweep_tombstones(&mut self) {
+        if !self.has_tombstones {
+            return;
+        }
+        self.table.retain(|b| !b.is_tombstone());
+        self.has_tombstones = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DupBagCursor {
+    pub shard: usize,
+    pub bucket: usize,
+}
+
+pub struct EtsDuplicateBag {
+    schema: Arc<RowSchema>,
+    shards: Box<[AlignedDupShard]>,
+    shard_mask: usize,
+    hasher: FastBuildHasher,
+    seed: u64,
+    fix_count: AtomicU32,
+}
+
+impl EtsDuplicateBag {
+    pub fn new(schema: Arc<RowSchema>) -> Self {
+        Self::with_shards(schema, DEFAULT_SHARDS)
+    }
+
+    pub fn with_shards(schema: Arc<RowSchema>, shards: usize) -> Self {
+        let count = shards.max(1).next_power_of_two();
+        let hasher = FastBuildHasher::new();
+        let seed = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = hasher.build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        };
+        let shard_vec: Vec<_> = (0..count)
+            .map(|_| AlignedDupShard(StripedRwLock::new(DupShard::new())))
+            .collect();
+        Self {
+            schema,
+            shards: shard_vec.into_boxed_slice(),
+            shard_mask: count - 1,
+            hasher,
+            seed,
+            fix_count: AtomicU32::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn schema(&self) -> &RowSchema {
+        &self.schema
+    }
+
+    #[inline(always)]
+    fn shard_idx(&self, hash: u64) -> usize {
+        ((hash >> 32) as usize) & self.shard_mask
+    }
+
+    #[inline(always)]
+    fn hash_row(&self, row: &RowPayload) -> u64 {
+        row.hash_key(&self.schema, &self.hasher, self.seed)
+    }
+
+    #[inline(always)]
+    fn hash_key_ref(&self, key: KeyRef<'_>) -> Result<u64, EtsError> {
+        key.hash(&self.schema, &self.hasher, self.seed)
+    }
+
+    /// Unconditional O(1) append (`ets:insert/2` on `duplicate_bag`).
+    pub fn insert(&self, row: RowPayload) -> bool {
+        let h = self.hash_row(&row);
+        let new_bytes = row.approx_bytes() as u64;
+        let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let schema = &self.schema;
+        if let Some(bucket) = shard
+            .table
+            .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, &row))
+        {
+            bucket.rows.push(row);
+        } else {
+            shard
+                .table
+                .insert_unique(h, DupBucket::with_first(h, row), |b| b.hash);
+        }
+        shard.live_rows += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+        true
+    }
+
+    /// Insert only if key is not currently present (`ets:insert_new/2` on `duplicate_bag`).
+    pub fn insert_new(&self, row: RowPayload) -> bool {
+        let h = self.hash_row(&row);
+        let new_bytes = row.approx_bytes() as u64;
+        let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let schema = &self.schema;
+        if shard
+            .table
+            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, &row))
+            .is_some()
+        {
+            return false;
+        }
+        shard
+            .table
+            .insert_unique(h, DupBucket::with_first(h, row), |b| b.hash);
+        shard.live_rows += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+        true
+    }
+
+    pub fn insert_many(&self, rows: Vec<RowPayload>) -> usize {
+        let n = rows.len();
+        for row in rows {
+            self.insert(row);
+        }
+        n
+    }
+
+    pub fn lookup(&self, key: KeyRef<'_>) -> Result<Vec<RowPayload>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+            .map(|b| b.rows.clone())
+            .unwrap_or_default())
+    }
+
+    pub fn lookup_element(
+        &self,
+        key: KeyRef<'_>,
+        col: usize,
+    ) -> Result<Vec<CellValue>, EtsError> {
+        let _ = self.schema.col_desc(col)?;
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        let Some(bucket) = shard
+            .table
+            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(bucket.rows.len());
+        for r in &bucket.rows {
+            out.push(r.get_col(schema, col)?);
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn member(&self, key: KeyRef<'_>) -> Result<bool, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+            .is_some())
+    }
+
+    #[inline]
+    pub fn count(&self, key: KeyRef<'_>) -> Result<usize, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+            .map_or(0, |b| b.rows.len()))
+    }
+
+    pub fn take(&self, key: KeyRef<'_>) -> Result<Vec<RowPayload>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let schema = &self.schema;
+        if fixed {
+            let Some(bucket) = shard
+                .table
+                .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+            else {
+                return Ok(Vec::new());
+            };
+            let rows = std::mem::take(&mut bucket.rows);
+            let freed: u64 = rows.iter().map(|r| r.approx_bytes() as u64).sum();
+            shard.live_rows -= rows.len();
+            shard.has_tombstones = true;
+            shard.approx_bytes = shard.approx_bytes.saturating_sub(freed);
+            return Ok(rows);
+        }
+        let Ok(entry) = shard
+            .table
+            .find_entry(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
+        else {
+            return Ok(Vec::new());
+        };
+        let (bucket, _) = entry.remove();
+        let freed: u64 = bucket.rows.iter().map(|r| r.approx_bytes() as u64).sum();
+        shard.live_rows -= bucket.rows.len();
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(freed);
+        Ok(bucket.rows)
+    }
+
+    pub fn delete(&self, key: KeyRef<'_>) -> Result<usize, EtsError> {
+        Ok(self.take(key)?.len())
+    }
+
+    /// Delete ALL occurrences of exact matching `row` (`ets:delete_object/2` on `duplicate_bag`).
+    pub fn delete_object(&self, row: &RowPayload) -> usize {
+        let h = self.hash_row(row);
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let schema = &self.schema;
+        let mut freed = 0u64;
+        let removed;
+        if fixed {
+            let Some(bucket) = shard
+                .table
+                .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, row))
+            else {
+                return 0;
+            };
+            let before = bucket.rows.len();
+            bucket.rows.retain(|r| {
+                if r.row_eq(schema, row) {
+                    freed += r.approx_bytes() as u64;
+                    false
+                } else {
+                    true
+                }
+            });
+            removed = before - bucket.rows.len();
+            if bucket.is_tombstone() {
+                shard.has_tombstones = true;
+            }
+        } else {
+            let Ok(mut entry) = shard
+                .table
+                .find_entry(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, row))
+            else {
+                return 0;
+            };
+            let bucket = entry.get_mut();
+            let before = bucket.rows.len();
+            bucket.rows.retain(|r| {
+                if r.row_eq(schema, row) {
+                    freed += r.approx_bytes() as u64;
+                    false
+                } else {
+                    true
+                }
+            });
+            removed = before - bucket.rows.len();
+            if bucket.is_tombstone() {
+                entry.remove();
+            }
+        }
+        shard.live_rows -= removed;
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(freed);
+        removed
+    }
+
+    pub fn delete_all_objects(&self) -> usize {
+        let mut total = 0usize;
+        for s in self.shards.iter() {
+            let mut shard = s.0.write();
+            total += shard.live_rows;
+            shard.table.clear();
+            shard.live_rows = 0;
+            shard.approx_bytes = 0;
+            shard.has_tombstones = false;
+        }
+        total
+    }
+
+    pub fn safe_fixtable(&self, fix: bool) {
+        if fix {
+            self.fix_count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let prev = self.fix_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                for s in self.shards.iter() {
+                    let mut shard = s.0.write();
+                    shard.sweep_tombstones();
+                }
+            }
+        }
+    }
+
+    pub fn first(&self) -> Option<(DupBagCursor, Vec<RowPayload>)> {
+        self.next_from(0, 0)
+    }
+
+    pub fn next(&self, cursor: DupBagCursor) -> Option<(DupBagCursor, Vec<RowPayload>)> {
+        self.next_from(cursor.shard, cursor.bucket + 1)
+    }
+
+    fn next_from(
+        &self,
+        start_shard: usize,
+        start_bucket: usize,
+    ) -> Option<(DupBagCursor, Vec<RowPayload>)> {
+        for shard_idx in start_shard..self.shards.len() {
+            let shard = self.shards[shard_idx].0.read();
+            let skip = if shard_idx == start_shard { start_bucket } else { 0 };
+            for (i, bucket) in shard.table.iter().enumerate().skip(skip) {
+                if !bucket.is_tombstone() {
+                    return Some((DupBagCursor { shard: shard_idx, bucket: i }, bucket.rows.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn foldl<A, F>(&self, mut acc: A, mut f: F) -> A
+    where
+        F: FnMut(&RowPayload, A) -> A,
+    {
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for bucket in shard.table.iter() {
+                for row in &bucket.rows {
+                    acc = f(row, acc);
+                }
+            }
+        }
+        acc
+    }
+
+    pub fn tab2list(&self) -> Vec<RowPayload> {
+        let mut out = Vec::with_capacity(self.len());
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for bucket in shard.table.iter() {
+                out.extend(bucket.rows.iter().cloned());
+            }
+        }
+        out
+    }
+
+    pub fn select(&self, filter: &RowFilter, limit: usize) -> Vec<RowPayload> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for bucket in shard.table.iter() {
+                for row in &bucket.rows {
+                    if filter.matches(schema, row) {
+                        out.push(row.clone());
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn select_cols(
+        &self,
+        filter: &RowFilter,
+        cols: &[usize],
+        limit: usize,
+    ) -> Result<Vec<Vec<CellValue>>, EtsError> {
+        for &c in cols {
+            let _ = self.schema.col_desc(c)?;
+        }
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for bucket in shard.table.iter() {
+                for row in &bucket.rows {
+                    if filter.matches(schema, row) {
+                        out.push(project_cols(schema, row, cols)?);
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn select_count(&self, filter: &RowFilter) -> usize {
+        let mut count = 0usize;
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for bucket in shard.table.iter() {
+                for row in &bucket.rows {
+                    if filter.matches(schema, row) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    pub fn select_delete(&self, filter: &RowFilter) -> usize {
+        let mut deleted = 0usize;
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let mut shard = s.0.write();
+            let mut local_freed = 0u64;
+            let mut local_del = 0usize;
+            for bucket in shard.table.iter_mut() {
+                let before = bucket.rows.len();
+                bucket.rows.retain(|row| {
+                    if filter.matches(schema, row) {
+                        local_freed += row.approx_bytes() as u64;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                local_del += before - bucket.rows.len();
+            }
+            if local_del > 0 {
+                shard.live_rows -= local_del;
+                shard.approx_bytes = shard.approx_bytes.saturating_sub(local_freed);
+                deleted += local_del;
+                if fixed {
+                    shard.has_tombstones = true;
+                } else {
+                    shard.table.retain(|b| !b.is_tombstone());
+                }
+            }
+        }
+        deleted
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().live_rows).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().approx_bytes as usize).sum()
+    }
+
+    pub fn info(&self) -> EtsInfo {
+        EtsInfo {
+            kind: EtsTableKind::DuplicateBag,
+            len: self.len(),
+            approx_bytes: self.approx_bytes(),
+            shards: self.shards.len(),
+            key_cols: self.schema.key_cols.len(),
+            col_count: self.schema.cols.len(),
+            fixed: self.fix_count.load(Ordering::Acquire) > 0,
+        }
+    }
+
+}

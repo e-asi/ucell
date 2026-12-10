@@ -10,7 +10,7 @@ pub fn has_types(types:&[TypeDecl])->bool{types.iter().any(|d|match d{TypeDecl::
 fn uses_patterns(expr:&Expr)->bool{
  match expr{
   Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(name)
-   if matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN))||
+   if matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN|celc_parser::FIELD_INDEX_MARKER))||
    uses_patterns(callee)||arguments.iter().any(uses_patterns),
   Expr::Case{scrutinee,arms}=>uses_patterns(scrutinee)||arms.iter().any(|arm|
    celc_parser::block_has_expression(&arm.body,&uses_patterns)),

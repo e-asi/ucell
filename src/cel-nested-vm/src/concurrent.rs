@@ -5,6 +5,7 @@ pub(crate) use atomic::AtomicU64Op;
 mod mutex;
 mod reclaim;
 mod slot_dir;
+mod ets_bridge;
 mod table;
 
 use crate::{scheduled_actor::Effect, Fault};
@@ -28,7 +29,7 @@ const ACCESS_PRIVATE: u8 = 2;
 fn is_table_module(module: &str) -> bool {
     matches!(
         module,
-        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table" | "zset_table" | "cache_table"
+        "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table" | "zset_table" | "cache_table" | "ets"
     )
 }
 
@@ -558,6 +559,7 @@ impl Registry {
             ManagedTable::OrderedSet(t)=>t.preview(cursor,limit),
             ManagedTable::ZSet(t)=>t.preview(cursor,limit),
             ManagedTable::Bag(t)|ManagedTable::DuplicateBag(t)=>t.preview_key(key.ok_or("请选择要查看的键")?,cursor,limit),
+            ManagedTable::EtsSet(_)|ManagedTable::EtsOrderedSet(_)|ManagedTable::EtsBag(_)|ManagedTable::EtsDuplicateBag(_)=>Some((None,Vec::new())),
         })
     }
     pub(crate) fn table_point(
@@ -749,6 +751,198 @@ impl Registry {
     }
 
     #[inline]
+    pub(crate) fn ets_insert_u64_4_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        c0: u64,
+        c1: u64,
+        c2: u64,
+        c3: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let row = cel_table::ets::RowPayload::from_inline_fixed([c0, c1, c2, c3]);
+        let ok = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => t.insert(row),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.insert(row),
+            reclaim::ManagedTable::EtsBag(t) => t.insert(row),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.insert(row),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(u64::from(ok))
+    }
+
+    #[inline]
+    pub(crate) fn ets_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let n = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => t.len(),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.len(),
+            reclaim::ManagedTable::EtsBag(t) => t.len(),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.len(),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(n as u64)
+    }
+
+    #[inline]
+    pub(crate) fn ets_lookup_element_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: u64,
+        col: u64,
+    ) -> Result<Option<u64>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let col = col as usize;
+        match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => {
+                if let Ok(desc) = t.schema().col_desc(col) {
+                    if let cel_table::ets::ColSlot::Fixed { slot, .. } = desc.slot {
+                        if matches!(t.schema().key_kind, cel_table::ets::KeyKind::SingleU64 { .. }) {
+                            return Ok(t.lookup_element_u64_fixed(key, slot as usize));
+                        }
+                    }
+                }
+                match t.lookup_element(cel_table::ets::KeyRef::U64(key), col) {
+                    Ok(Some(cel_table::ets::CellValue::Scalar(v))) => Ok(Some(v)),
+                    Ok(Some(_)) => Err(format!("ets column {col} is not a scalar")),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(format!("{e:?}")),
+                }
+            }
+            reclaim::ManagedTable::EtsOrderedSet(t) => {
+                match t.lookup_element(cel_table::ets::KeyRef::U64(key), col) {
+                    Ok(Some(cel_table::ets::CellValue::Scalar(v))) => Ok(Some(v)),
+                    Ok(Some(_)) => Err(format!("ets column {col} is not a scalar")),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(format!("{e:?}")),
+                }
+            }
+            _ => Err("closed, foreign or incorrect shared resource handle".into()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_update_counter_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: u64,
+        col: u64,
+        delta: i64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let op = cel_table::ets::CounterOp::add(col as usize, delta);
+        let next = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => {
+                t.update_counter(cel_table::ets::KeyRef::U64(key), op).map_err(|e| format!("{e:?}"))?
+            }
+            reclaim::ManagedTable::EtsOrderedSet(t) => {
+                t.update_counter(cel_table::ets::KeyRef::U64(key), op).map_err(|e| format!("{e:?}"))?
+            }
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(next as u64)
+    }
+
+    #[inline]
+    pub(crate) fn ets_update_element_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: u64,
+        col: u64,
+        val: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let ok = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => t
+                .update_element(
+                    cel_table::ets::KeyRef::U64(key),
+                    col as usize,
+                    cel_table::ets::CellValue::Scalar(val),
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            reclaim::ManagedTable::EtsOrderedSet(t) => t
+                .update_element(
+                    cel_table::ets::KeyRef::U64(key),
+                    col as usize,
+                    cel_table::ets::CellValue::Scalar(val),
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(u64::from(ok))
+    }
+
+    #[inline]
+    pub(crate) fn ets_member_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let ok = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => {
+                t.member(cel_table::ets::KeyRef::U64(key)).map_err(|e| format!("{e:?}"))?
+            }
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.member(cel_table::ets::KeyRef::U64(key)),
+            reclaim::ManagedTable::EtsBag(t) => {
+                t.member(cel_table::ets::KeyRef::U64(key)).map_err(|e| format!("{e:?}"))?
+            }
+            reclaim::ManagedTable::EtsDuplicateBag(t) => {
+                t.member(cel_table::ets::KeyRef::U64(key)).map_err(|e| format!("{e:?}"))?
+            }
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(u64::from(ok))
+    }
+
+    #[inline]
+    pub(crate) fn ets_delete_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let ok = match &entry.table {
+            reclaim::ManagedTable::EtsSet(t) => {
+                t.delete(cel_table::ets::KeyRef::U64(key)).map_err(|e| format!("{e:?}"))?
+            }
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.delete(cel_table::ets::KeyRef::U64(key)),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(u64::from(ok))
+    }
+
     pub(crate) fn table_len_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,

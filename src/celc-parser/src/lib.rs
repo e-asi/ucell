@@ -30,6 +30,7 @@ mod syntax_sugar;
 pub mod formatter;
 pub use celc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__cel_tuple";
+pub const FIELD_INDEX_MARKER: &str = "__cel_field_index";
 pub const TUPLE_BINDING_PREFIX: &str = "__cel_tuple_binding_";
 /// Compatibility name for the shared AST resource budget, not a tuple arity rule.
 pub const MAX_TUPLE_FIELDS: usize = ast_budget::MAX_AST_NODES;
@@ -1595,6 +1596,15 @@ impl Parser<'_>{
   }
   self.expect("]")?;Ok(Expr::Array(values))
  }
+ fn struct_field_index_expression(&mut self)->Result<Expr,Diagnostic>{
+  let name=self.qualified_name()?;
+  self.expect(".")?;
+  let field=self.name()?;
+  Ok(Expr::Call{
+   callee:Box::new(Expr::Variable(FIELD_INDEX_MARKER.into())),
+   arguments:vec![Expr::Record{name,fields:vec![(field,Expr::UnsignedInteger(0))]}],
+  })
+ }
  fn map_expression(&mut self)->Result<Expr,Diagnostic>{
   self.expect("{")?;
   if self.eat("}"){return Ok(Expr::MapLiteral(Vec::new()));}
@@ -1760,7 +1770,8 @@ impl Parser<'_>{
    Expr::Unary{operator:"bnot".into(),operand:Box::new(self.expression_context(25,followed_by_block)?)}
   }else if self.eat("["){self.list_expression()?
   }else if self.eat("{"){self.tuple_literal()?
-  }else if self.eat("#"){self.map_expression()?
+  }else if self.eat("#"){
+   if self.at("{"){self.map_expression()?}else{self.struct_field_index_expression()?}
   }else if self.eat("<<"){self.binary_expression()?
   }else if let Some(actor_call)=self.try_actor_call_sugar()?{
    return self.expression_tail(actor_call,min_power,followed_by_block);

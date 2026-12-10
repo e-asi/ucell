@@ -608,3 +608,59 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |
 | `std::code::soft_purge(module: String) -> Result<bool, String>` | 在无旧版本引用时清理模块上一代映像。 |
 | `std::code::eval(source: String) -> Result<String, String>` | 在沙箱中执行纯同步表达式并返回结果文本。 |
+
+### 进程共享行表（`std::ets::*`，对齐 Erlang ETS 四表）
+
+| 签名 | 说明 |
+| --- | --- |
+| `std::ets::new(kind: String, schema: String, keypos: u64) -> Result<u64, String>` | 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和主键列下标创建无界 ETS 行表。 |
+| `std::ets::new_set(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsSet` 分片哈希行表。 |
+| `std::ets::new_ordered_set(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsOrderedSet` 分区有序行表。 |
+| `std::ets::new_bag(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsBag` 同键去重行表。 |
+| `std::ets::new_duplicate_bag(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsDuplicateBag` 允许重复行表。 |
+| `std::ets::new_tuple_key(kind: String, schema: String, key_cols: Vec<u64>) -> Result<u64, String>` | 创建支持复合元组主键的 ETS 行表。 |
+| `std::ets::close(table: u64) -> Result<bool, String>` | 创建者关闭表并回收资源。 |
+| `std::ets::len(table: u64) -> Result<u64, String>` | 返回表内当前记录条数。 |
+| `std::ets::used_bytes(table: u64) -> Result<u64, String>` | 返回表内估算占用字节数。 |
+| `std::ets::clear(table: u64) -> Result<u64, String>` | 清空表内所有记录并返回删除条数。 |
+| `std::ets::delete_all_objects(table: u64) -> Result<u64, String>` | 清空表内所有记录并返回删除条数（对齐 `ets:delete_all_objects/1`）。 |
+| `std::ets::set_access(table: u64, mode: String) -> Result<bool, String>` | 设置访问权限（`private`/`protected`/`public`）。 |
+| `std::ets::register_name(table: u64, name: String) -> Result<bool, String>` | 为表注册命名别名。 |
+| `std::ets::whereis(name: String) -> Result<Option<u64>, String>` | 按命名别名查找表句柄。 |
+| `std::ets::self_id() -> Result<u64, String>` | 返回当前 Actor 标识。 |
+| `std::ets::owner_id(table: u64) -> Result<u64, String>` | 返回表当前所有者 Actor 标识。 |
+| `std::ets::set_heir(table: u64, heir: u64) -> Result<bool, String>` | 设置表继承者 Actor。 |
+| `std::ets::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | 转移表所有权给目标 Actor。 |
+| `std::ets::safe_fixtable(table: u64, fix: bool) -> Result<bool, String>` | 固定或解除固定表以支持安全迭代。 |
+| `std::ets::insert(table: u64, object: Term) -> Result<bool, String>` | 插入或替换完整 struct/tuple 行对象。 |
+| `std::ets::insert_new(table: u64, object: Term) -> Result<bool, String>` | 仅当主键不存在时插入完整行对象。 |
+| `std::ets::insert_many(table: u64, objects: Vec<Term>) -> Result<u64, String>` | 批量插入完整行对象并返回成功条数。 |
+| `std::ets::lookup(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询完整行对象（或行列表）。 |
+| `std::ets::lookup_versioned(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询版本号与完整行对象。 |
+| `std::ets::lookup_element(table: u64, key: Term, col: u64) -> Result<Option<Term>, String>` | 按主键和 0-based 列下标单列读取（零整行拷贝）。 |
+| `std::ets::member(table: u64, key: Term) -> Result<bool, String>` | 零拷贝检查主键是否存在。 |
+| `std::ets::count(table: u64, key: Term) -> Result<u64, String>` | 返回指定主键下的记录条数。 |
+| `std::ets::update_element(table: u64, key: Term, col: u64, value: Term) -> Result<bool, String>` | 按主键和列下标原地更新非主键列（标量列走共享读锁无写锁原子更新）。 |
+| `std::ets::update_counter(table: u64, key: Term, col: u64, delta: i64) -> Result<i64, String>` | 原地原子加减整型计数列（共享读锁下无写锁 CAS）。 |
+| `std::ets::update_counter_capped(table: u64, key: Term, col: u64, delta: i64, threshold: i64, set_value: i64) -> Result<i64, String>` | 带阈值回绕/封顶的原地原子计数器更新。 |
+| `std::ets::update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row: Term) -> Result<i64, String>` | 键缺失时先插入默认行再执行原子计数更新。 |
+| `std::ets::compare_exchange(table: u64, version: u64, object: Term) -> Result<bool, String>` | 乐观版本匹配时替换完整行对象。 |
+| `std::ets::take(table: u64, key: Term) -> Result<Option<Term>, String>` | 原子读取并删除主键对应的记录。 |
+| `std::ets::delete(table: u64, key: Term) -> Result<bool, String>` | 按主键删除记录。 |
+| `std::ets::delete_object(table: u64, object: Term) -> Result<bool, String>` | 仅当整行完全匹配时删除记录。 |
+| `std::ets::first(table: u64) -> Result<Option<Term>, String>` | 返回首条记录（`ordered_set` 按键升序）。 |
+| `std::ets::last(table: u64) -> Result<Option<Term>, String>` | 返回末条记录（`ordered_set` 按键最大）。 |
+| `std::ets::next(table: u64, key: Term) -> Result<Option<Term>, String>` | 返回严格大于 `key` 的下一条记录。 |
+| `std::ets::prev(table: u64, key: Term) -> Result<Option<Term>, String>` | 返回严格小于 `key` 的上一条记录。 |
+| `std::ets::range(table: u64, from: Term, to: Term, limit: u64) -> Result<Vec<Term>, String>` | 返回 `[from, to]` 闭区间内最多 `limit` 条有序记录。 |
+| `std::ets::remove_range(table: u64, from: Term, to: Term) -> Result<u64, String>` | 删除 `[from, to]` 闭区间内所有记录并返回删除条数。 |
+| `std::ets::tab2list(table: u64) -> Result<Vec<Term>, String>` | 导出表内所有记录。 |
+| `std::ets::lookup_element_u64(table: u64, key: u64, col: u64) -> Result<Option<u64>, String>` | JIT 寄存器直通快速路径：按 `u64` 主键读取标量列，零 `Term` 装箱与堆分配。 |
+| `std::ets::update_counter_u64(table: u64, key: u64, col: u64, delta: i64) -> Result<i64, String>` | JIT 寄存器直通快速路径：按 `u64` 主键在共享读锁下无写锁原子增减计数列。 |
+| `std::ets::update_element_u64(table: u64, key: u64, col: u64, value: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：按 `u64` 主键在共享读锁下无写锁更新标量列。 |
+| `std::ets::member_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱检查 `u64` 主键是否存在。 |
+| `std::ets::delete_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱按 `u64` 主键删除记录。 |
+| `std::ets::select_filter(table: u64, filter: String, limit: u64) -> Result<Vec<Term>, String>` | 下推过滤表达式在分片读锁内就地匹配并返回最多 `limit` 条完整行。 |
+| `std::ets::select_count_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片读锁内零拷贝计数。 |
+| `std::ets::select_delete_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片内就地批量删除并返回删除条数。 |
+| `std::ets::insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱插入 4 列标量行（内联零堆分配）。 |

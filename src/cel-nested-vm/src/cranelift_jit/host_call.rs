@@ -259,6 +259,13 @@ enum FastTableOp {
     AtomicLoadU64,
     AtomicStoreU64,
     AtomicFetchAddU64,
+    EtsInsertU64_4,
+    EtsLen,
+    EtsLookupElementU64,
+    EtsUpdateCounterU64,
+    EtsUpdateElementU64,
+    EtsMemberU64,
+    EtsDeleteU64,
     Generic,
 }
 
@@ -290,6 +297,13 @@ impl FastTableOp {
             "std::atomic::load_u64" => Self::AtomicLoadU64,
             "std::atomic::store_u64" => Self::AtomicStoreU64,
             "std::atomic::fetch_add_u64" => Self::AtomicFetchAddU64,
+            "std::ets::insert_u64_4" => Self::EtsInsertU64_4,
+            "std::ets::len" => Self::EtsLen,
+            "std::ets::lookup_element_u64" => Self::EtsLookupElementU64,
+            "std::ets::update_counter_u64" => Self::EtsUpdateCounterU64,
+            "std::ets::update_element_u64" => Self::EtsUpdateElementU64,
+            "std::ets::member_u64" => Self::EtsMemberU64,
+            "std::ets::delete_u64" => Self::EtsDeleteU64,
             _ => Self::Generic,
         }
     }
@@ -661,6 +675,37 @@ fn finish_result_u64(ctx: &mut JitContext, res: Result<u64, String>) -> u8 {
             }
             ctx.ret_slots[0] = 1;
             ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+
+#[inline]
+fn finish_result_opt_u64(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
             ctx.texts.push(msg);
         }
     }
@@ -1202,6 +1247,90 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
             let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::FetchAdd, ctx.arg_slots[0], ctx.arg_slots[1]);
             Some(finish_result_u64(ctx, res))
         }
+        FastTableOp::EtsInsertU64_4 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let c0 = ctx.arg_slots[1];
+            let c1 = ctx.arg_slots[2];
+            let c2 = ctx.arg_slots[3];
+            let c3 = ctx.arg_slots[4];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_insert_u64_4_on_slot(slot, owner, c0, c1, c2, c3)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_len_on_slot(slot, owner)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsLookupElementU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_lookup_element_u64_on_slot(slot, owner, key, col)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::EtsUpdateCounterU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let delta = ctx.arg_slots[3] as i64;
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsUpdateElementU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let val = ctx.arg_slots[3];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsMemberU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsDeleteU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_delete_u64_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
         FastTableOp::Generic => None,
     }
 }
@@ -1247,6 +1376,11 @@ pub(super) enum DirectTableOp {
     AtomicLoadU64,
     AtomicStoreU64,
     AtomicFetchAddU64,
+    EtsInsertU64_4,
+    EtsLookupElementU64,
+    EtsUpdateCounterU64,
+    EtsUpdateElementU64,
+    EtsMemberU64,
 }
 
 pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
@@ -1267,6 +1401,11 @@ pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
         "std::atomic::load_u64" => DirectTableOp::AtomicLoadU64,
         "std::atomic::store_u64" => DirectTableOp::AtomicStoreU64,
         "std::atomic::fetch_add_u64" => DirectTableOp::AtomicFetchAddU64,
+        "std::ets::insert_u64_4" => DirectTableOp::EtsInsertU64_4,
+        "std::ets::lookup_element_u64" => DirectTableOp::EtsLookupElementU64,
+        "std::ets::update_counter_u64" => DirectTableOp::EtsUpdateCounterU64,
+        "std::ets::update_element_u64" => DirectTableOp::EtsUpdateElementU64,
+        "std::ets::member_u64" => DirectTableOp::EtsMemberU64,
         _ => return None,
     })
 }
@@ -1946,4 +2085,129 @@ pub(super) fn inline_const_table_spec(calls: &Calls, id: u32) -> Option<InlineCo
         });
     }
     None
+}
+
+
+#[inline]
+fn write_ets_opt_u64_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    0
+}
+
+pub(super) extern "C" fn jit_ets_insert_u64_4(
+    ctx: *mut JitContext,
+    id: u64,
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_insert_u64_4_on_slot(slot, owner, c0, c1, c2, c3)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_lookup_element_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_lookup_element_u64_on_slot(slot, owner, key, col)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_ets_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_update_counter_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    delta: i64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_update_element_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    val: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_member_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
 }

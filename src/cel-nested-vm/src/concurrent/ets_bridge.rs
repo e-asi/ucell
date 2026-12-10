@@ -1,0 +1,958 @@
+//! VM bridge between UCell `Value` and the four ETS row tables (`EtsSet`, `EtsOrderedSet`,
+//! `EtsBag`, `EtsDuplicateBag`).
+
+use super::reclaim::ManagedTable;
+use cel_table::ets::{
+    CellValue, CmpOp, ColSlot, ColType, CounterOp, EtsBag, EtsDuplicateBag, EtsError,
+    EtsOrderedSet, EtsSet, KeyAtom, KeyKind, KeyRef, RowFilter, RowPayload, RowSchema,
+    ScalarKind, VarKind,
+};
+use cel_table::SmallBytes;
+use celc_mir::atom::AtomId;
+use celc_mir::sum_layout::{FloatValue, SharedBytes, Value};
+use std::sync::Arc;
+
+pub(super) fn is_write_op(op: &str) -> bool {
+    matches!(
+        op,
+        "insert"
+            | "insert_new"
+            | "insert_many"
+            | "update_element"
+            | "update_elements"
+            | "update_counter"
+            | "update_counter_capped"
+            | "update_counter_default"
+            | "compare_exchange"
+            | "take"
+            | "delete"
+            | "delete_object"
+            | "delete_all_objects"
+            | "clear"
+            | "remove_range"
+            | "safe_fixtable"
+            | "insert_u64_4"
+            | "update_counter_u64"
+            | "update_element_u64"
+            | "delete_u64"
+            | "select_delete_filter"
+    )
+}
+
+pub(super) fn parse_schema(cols_spec: &str, key_cols: &[usize]) -> Result<Arc<RowSchema>, String> {
+    let mut col_types = Vec::new();
+    for raw in cols_spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let ct = match token {
+            "u64" => ColType::Fixed(ScalarKind::U64),
+            "i64" => ColType::Fixed(ScalarKind::I64),
+            "f64" => ColType::Fixed(ScalarKind::F64),
+            "bool" => ColType::Fixed(ScalarKind::Bool),
+            "atom" => ColType::Fixed(ScalarKind::Atom),
+            "char" => ColType::Fixed(ScalarKind::Char),
+            "string" | "String" => ColType::Var(VarKind::String),
+            "binary" | "Binary" => ColType::Var(VarKind::Binary),
+            "term" | "Term" => ColType::Var(VarKind::Term),
+            "encoded" => ColType::Var(VarKind::Encoded),
+            other => return Err(format!("unknown ets column type `{other}`")),
+        };
+        col_types.push(ct);
+    }
+    if col_types.is_empty() {
+        return Err("ets schema requires at least one column".into());
+    }
+    for &kc in key_cols {
+        if kc >= col_types.len() {
+            return Err(format!("ets keypos {kc} out of bounds for {} columns", col_types.len()));
+        }
+    }
+    Ok(Arc::new(RowSchema::with_key_cols(&col_types, key_cols)))
+}
+
+pub(super) fn create(op: &str, args: &[Value]) -> Result<ManagedTable, String> {
+    let (kind, cols_spec, key_cols) = match (op, args) {
+        ("new_set", [Value::Text(spec), Value::U64(kp)]) => ("set", spec.as_str(), vec![*kp as usize]),
+        ("new_ordered_set", [Value::Text(spec), Value::U64(kp)]) => ("ordered_set", spec.as_str(), vec![*kp as usize]),
+        ("new_bag", [Value::Text(spec), Value::U64(kp)]) => ("bag", spec.as_str(), vec![*kp as usize]),
+        ("new_duplicate_bag", [Value::Text(spec), Value::U64(kp)]) => ("duplicate_bag", spec.as_str(), vec![*kp as usize]),
+        ("new", [Value::Text(kind), Value::Text(spec), Value::U64(kp)]) => {
+            (kind.as_str(), spec.as_str(), vec![*kp as usize])
+        }
+        ("new_tuple_key", [Value::Text(kind), Value::Text(spec), Value::Vector { elements, .. }]) => {
+            let mut kcs = Vec::with_capacity(elements.len());
+            for el in elements.iter() {
+                match el {
+                    Value::U64(c) => kcs.push(*c as usize),
+                    _ => return Err("ets tuple key columns must be u64".into()),
+                }
+            }
+            if kcs.is_empty() {
+                return Err("ets tuple key requires at least one column".into());
+            }
+            (kind.as_str(), spec.as_str(), kcs)
+        }
+        _ => return Err("invalid ets constructor arguments".into()),
+    };
+
+    let schema = parse_schema(cols_spec, &key_cols)?;
+    Ok(match kind {
+        "set" => ManagedTable::EtsSet(EtsSet::new(schema)),
+        "ordered_set" => ManagedTable::EtsOrderedSet(EtsOrderedSet::new(schema)),
+        "bag" => ManagedTable::EtsBag(EtsBag::new(schema)),
+        "duplicate_bag" => ManagedTable::EtsDuplicateBag(EtsDuplicateBag::new(schema)),
+        other => return Err(format!("unknown ets table kind `{other}`")),
+    })
+}
+
+fn err_msg(e: EtsError) -> String {
+    match e {
+        EtsError::InvalidColumn(c) => format!("ets column index {c} out of bounds"),
+        EtsError::ImmutableKeyColumn(c) => format!("cannot mutate ets key column {c} in place"),
+        EtsError::TypeMismatch { col } => format!("ets column {col} type mismatch"),
+        EtsError::NotACounterColumn(c) => format!("ets column {c} is not an integer counter"),
+        EtsError::Overflow => "ets counter overflow".into(),
+        EtsError::KeyNotFound => "ets key not found".into(),
+        EtsError::KeyKindMismatch => "ets key type mismatch".into(),
+        EtsError::RowShapeMismatch => "ets row shape mismatch".into(),
+    }
+}
+
+fn shared_bytes(sb: &SmallBytes) -> SharedBytes {
+    if let Some(arc) = sb.as_heap_arc() {
+        SharedBytes::from(Arc::clone(arc))
+    } else if let Ok(word) = <[u8; 8]>::try_from(sb.as_slice()) {
+        SharedBytes::from(word)
+    } else {
+        SharedBytes::from(sb.as_slice())
+    }
+}
+
+pub(super) fn value_to_row(schema: &RowSchema, val: &Value) -> Result<RowPayload, String> {
+    let fields: &[Value] = match val {
+        Value::Record(fields) => fields.as_slice(),
+        single if schema.cols.len() == 1 => std::slice::from_ref(single),
+        _ => return Err("ets row must be a struct or tuple matching table schema".into()),
+    };
+    if fields.len() != schema.cols.len() {
+        return Err(format!(
+            "ets row has {} columns, expected {}",
+            fields.len(),
+            schema.cols.len()
+        ));
+    }
+
+    let mut fixed = [0u64; 8];
+    let mut fixed_vec = if schema.fixed_count > 8 {
+        Vec::with_capacity(schema.fixed_count)
+    } else {
+        Vec::new()
+    };
+    let mut vars = Vec::with_capacity(schema.var_count);
+
+    for (col_idx, (desc, field_val)) in schema.cols.iter().zip(fields.iter()).enumerate() {
+        match desc.slot {
+            ColSlot::Fixed { slot, kind } => {
+                let word = value_to_scalar(kind, field_val)
+                    .ok_or_else(|| format!("ets column {col_idx} scalar type mismatch"))?;
+                if schema.fixed_count <= 8 {
+                    fixed[slot as usize] = word;
+                } else {
+                    fixed_vec.push(word);
+                }
+            }
+            ColSlot::Var { kind, .. } => {
+                let sb = value_to_var(kind, field_val)
+                    .ok_or_else(|| format!("ets column {col_idx} var type mismatch"))?;
+                vars.push(sb);
+            }
+        }
+    }
+
+    let fixed_slice = if schema.fixed_count <= 8 {
+        &fixed[..schema.fixed_count]
+    } else {
+        &fixed_vec
+    };
+    RowPayload::build(schema, fixed_slice, &vars).map_err(err_msg)
+}
+
+pub(super) fn row_to_value(schema: &RowSchema, row: &RowPayload) -> Result<Value, String> {
+    let mut fields = Vec::with_capacity(schema.cols.len());
+    for desc in schema.cols.iter() {
+        let v = match desc.slot {
+            ColSlot::Fixed { slot, kind } => scalar_to_value(kind, row.fixed_at(slot as usize))?,
+            ColSlot::Var { slot, kind } => var_to_value(kind, row.var_at(slot as usize))?,
+        };
+        fields.push(v);
+    }
+    Ok(Value::Record(fields))
+}
+
+fn value_to_scalar(kind: ScalarKind, val: &Value) -> Option<u64> {
+    match (kind, val) {
+        (ScalarKind::U64, Value::U64(v)) => Some(*v),
+        (ScalarKind::I64, Value::I64(v)) => Some(*v as u64),
+        (ScalarKind::F64, Value::Float(FloatValue::F64(bits))) => Some(*bits),
+        (ScalarKind::Bool, Value::Bool(b)) => Some(u64::from(*b)),
+        (ScalarKind::Atom, Value::Atom(a)) => Some(a.raw()),
+        (ScalarKind::Char, Value::Char(c)) => Some(*c as u64),
+        _ => None,
+    }
+}
+
+fn scalar_to_value(kind: ScalarKind, word: u64) -> Result<Value, String> {
+    Ok(match kind {
+        ScalarKind::U64 => Value::U64(word),
+        ScalarKind::I64 => Value::I64(word as i64),
+        ScalarKind::F64 => Value::Float(FloatValue::F64(word)),
+        ScalarKind::Bool => Value::Bool(word != 0),
+        ScalarKind::Atom => {
+            Value::Atom(AtomId::from_raw(word).ok_or_else(|| "invalid ets atom id".to_string())?)
+        }
+        ScalarKind::Char => {
+            Value::Char(char::from_u32(word as u32).ok_or_else(|| "invalid ets char".to_string())?)
+        }
+    })
+}
+
+fn value_to_var(kind: VarKind, val: &Value) -> Option<SmallBytes> {
+    match (kind, val) {
+        (VarKind::String, Value::Text(s)) => Some(SmallBytes::from_slice(s.as_bytes())),
+        (VarKind::Binary | VarKind::Term | VarKind::Encoded, Value::Bytes(b)) => {
+            Some(SmallBytes::from_slice(b))
+        }
+        (VarKind::Term, Value::Text(s)) => Some(SmallBytes::from_slice(s.as_bytes())),
+        _ => None,
+    }
+}
+
+fn var_to_value(kind: VarKind, sb: &SmallBytes) -> Result<Value, String> {
+    Ok(match kind {
+        VarKind::String => {
+            let s = std::str::from_utf8(sb.as_slice())
+                .map_err(|_| "invalid utf-8 in ets string column".to_string())?;
+            Value::Text(s.to_owned())
+        }
+        VarKind::Binary | VarKind::Term | VarKind::Encoded => Value::Bytes(shared_bytes(sb)),
+    })
+}
+
+fn cell_to_value(schema: &RowSchema, col: usize, cell: CellValue) -> Result<Value, String> {
+    let desc = schema.col_desc(col).map_err(err_msg)?;
+    match (desc.slot, cell) {
+        (ColSlot::Fixed { kind, .. }, CellValue::Scalar(w)) => scalar_to_value(kind, w),
+        (ColSlot::Var { kind, .. }, CellValue::Bytes(sb)) => var_to_value(kind, &sb),
+        _ => Err(format!("ets column {col} cell mismatch")),
+    }
+}
+
+fn value_to_cell(schema: &RowSchema, col: usize, val: &Value) -> Result<CellValue, String> {
+    let desc = schema.col_desc(col).map_err(err_msg)?;
+    match desc.slot {
+        ColSlot::Fixed { kind, .. } => value_to_scalar(kind, val)
+            .map(CellValue::Scalar)
+            .ok_or_else(|| format!("ets column {col} scalar type mismatch")),
+        ColSlot::Var { kind, .. } => value_to_var(kind, val)
+            .map(CellValue::Bytes)
+            .ok_or_else(|| format!("ets column {col} var type mismatch")),
+    }
+}
+
+fn with_key_ref<R>(
+    schema: &RowSchema,
+    val: &Value,
+    f: impl FnOnce(KeyRef<'_>) -> Result<R, String>,
+) -> Result<R, String> {
+    match (&schema.key_kind, val) {
+        (KeyKind::SingleU64 { .. }, Value::U64(v)) => f(KeyRef::U64(*v)),
+        (KeyKind::SingleU64 { .. }, Value::Bool(b)) => f(KeyRef::U64(u64::from(*b))),
+        (KeyKind::SingleU64 { .. }, Value::Atom(a)) => f(KeyRef::U64(a.raw())),
+        (KeyKind::SingleU64 { .. }, Value::Char(c)) => f(KeyRef::U64(*c as u64)),
+        (KeyKind::SingleI64 { .. }, Value::I64(v)) => f(KeyRef::I64(*v)),
+        (KeyKind::SingleF64 { .. }, Value::Float(FloatValue::F64(bits))) => {
+            f(KeyRef::F64(f64::from_bits(*bits)))
+        }
+        (KeyKind::SingleBytes { .. }, Value::Text(s)) => f(KeyRef::Bytes(s.as_bytes())),
+        (KeyKind::SingleBytes { .. }, Value::Bytes(b)) => f(KeyRef::Bytes(b)),
+        (KeyKind::SingleTerm { .. }, Value::Bytes(b)) => f(KeyRef::Term(b)),
+        (KeyKind::SingleTerm { .. }, Value::Text(s)) => f(KeyRef::Term(s.as_bytes())),
+        (KeyKind::Tuple(descs), Value::Record(items)) if descs.len() == items.len() => {
+            let mut atoms = Vec::with_capacity(items.len());
+            for (desc, item) in descs.iter().zip(items.iter()) {
+                let atom = match (desc.slot, item) {
+                    (ColSlot::Fixed { kind: ScalarKind::I64, .. }, Value::I64(v)) => {
+                        KeyAtom::I64(*v)
+                    }
+                    (ColSlot::Fixed { kind: ScalarKind::F64, .. }, Value::Float(FloatValue::F64(bits))) => {
+                        KeyAtom::F64(f64::from_bits(*bits))
+                    }
+                    (ColSlot::Fixed { .. }, Value::U64(v)) => KeyAtom::U64(*v),
+                    (ColSlot::Fixed { .. }, Value::Bool(b)) => KeyAtom::U64(u64::from(*b)),
+                    (ColSlot::Fixed { .. }, Value::Atom(a)) => KeyAtom::U64(a.raw()),
+                    (ColSlot::Fixed { .. }, Value::Char(c)) => KeyAtom::U64(*c as u64),
+                    (ColSlot::Var { kind: VarKind::Term, .. }, Value::Bytes(b)) => KeyAtom::Term(b),
+                    (ColSlot::Var { .. }, Value::Bytes(b)) => KeyAtom::Bytes(b),
+                    (ColSlot::Var { .. }, Value::Text(s)) => KeyAtom::Bytes(s.as_bytes()),
+                    _ => return Err("ets composite tuple key element type mismatch".into()),
+                };
+                atoms.push(atom);
+            }
+            f(KeyRef::Tuple(&atoms))
+        }
+        _ => Err("ets key type mismatch".into()),
+    }
+}
+
+fn row_vec_to_value(schema: &RowSchema, rows: Vec<RowPayload>) -> Result<Value, String> {
+    let mut elements = Vec::with_capacity(rows.len());
+    for r in &rows {
+        elements.push(row_to_value(schema, r)?);
+    }
+    Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+}
+
+
+/// Parse a pushed-down `RowFilter` DSL expression for `select_filter` / `select_count_filter` /
+/// `select_delete_filter`.
+///
+/// Supported syntax:
+/// - `"*"` or `"true"` -> `RowFilter::True`
+/// - `"<col> <op> <lit>"` where `<col>` is 0-based column index, `<op>` is `==`, `!=`, `<`, `<=`,
+///   `>`, `>=`, `^=` (starts_with), and `<lit>` is integer, float, `true`/`false`, or `"string"`.
+/// - Conjunction `&&`, disjunction `||`, and negation `!`.
+pub(super) fn parse_row_filter(schema: &RowSchema, spec: &str) -> Result<RowFilter, String> {
+    let s = spec.trim();
+    if s.is_empty() || s == "*" || s == "true" {
+        return Ok(RowFilter::True);
+    }
+    if s.contains("||") {
+        let mut parts = Vec::new();
+        for part in s.split("||") {
+            parts.push(parse_row_filter(schema, part)?);
+        }
+        return Ok(RowFilter::Or(parts));
+    }
+    if s.contains("&&") {
+        let mut parts = Vec::new();
+        for part in s.split("&&") {
+            parts.push(parse_row_filter(schema, part)?);
+        }
+        return Ok(RowFilter::And(parts));
+    }
+    if let Some(rest) = s.strip_prefix('!') {
+        return Ok(RowFilter::Not(Box::new(parse_row_filter(schema, rest)?)));
+    }
+    let ops = [
+        ("==", CmpOp::Eq),
+        ("!=", CmpOp::Ne),
+        ("<=", CmpOp::Le),
+        (">=", CmpOp::Ge),
+        ("^=", CmpOp::StartsWith),
+        ("<", CmpOp::Lt),
+        (">", CmpOp::Gt),
+    ];
+    for (tok, op) in ops {
+        if let Some((lhs, rhs)) = s.split_once(tok) {
+            let col: usize = lhs
+                .trim()
+                .strip_prefix("col")
+                .unwrap_or(lhs.trim())
+                .parse()
+                .map_err(|_| format!("invalid ets filter column `{lhs}`"))?;
+            let desc = schema.col_desc(col).map_err(err_msg)?;
+            let val_str = rhs.trim();
+            return match desc.slot {
+                ColSlot::Fixed { kind, .. } => {
+                    let raw = match kind {
+                        ScalarKind::U64 | ScalarKind::Atom | ScalarKind::Char => val_str
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid u64 literal `{val_str}`"))?,
+                        ScalarKind::I64 => val_str
+                            .parse::<i64>()
+                            .map_err(|_| format!("invalid i64 literal `{val_str}`"))?
+                            as u64,
+                        ScalarKind::F64 => val_str
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid f64 literal `{val_str}`"))?
+                            .to_bits(),
+                        ScalarKind::Bool => match val_str {
+                            "true" | "1" => 1,
+                            "false" | "0" => 0,
+                            _ => return Err(format!("invalid bool literal `{val_str}`")),
+                        },
+                    };
+                    Ok(RowFilter::ColScalar { col, op, value: raw })
+                }
+                ColSlot::Var { .. } => {
+                    let unquoted = val_str
+                        .strip_prefix('"')
+                        .and_then(|x| x.strip_suffix('"'))
+                        .unwrap_or(val_str);
+                    Ok(RowFilter::ColBytes {
+                        col,
+                        op,
+                        value: SmallBytes::from_slice(unquoted.as_bytes()),
+                    })
+                }
+            };
+        }
+    }
+    Err(format!("invalid ets filter expression `{spec}`"))
+}
+
+pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value]) -> Result<Value, String> {
+    let schema = table.schema();
+    match (op, args) {
+        ("len", []) => Ok(Value::U64(table.len() as u64)),
+        ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
+        ("clear" | "delete_all_objects", []) => Ok(Value::U64(table.delete_all_objects() as u64)),
+        ("safe_fixtable", [Value::Bool(fix)]) => {
+            table.safe_fixtable(*fix);
+            Ok(Value::Bool(true))
+        }
+        ("insert", [row]) => Ok(Value::Bool(table.insert(value_to_row(schema, row)?))),
+        ("insert_new", [row]) => Ok(Value::Bool(table.insert_new(value_to_row(schema, row)?))),
+        ("insert_many", [Value::Vector { elements, .. }]) => {
+            let mut rows = Vec::with_capacity(elements.len());
+            for el in elements.iter() {
+                rows.push(value_to_row(schema, el)?);
+            }
+            Ok(Value::U64(table.insert_many(rows) as u64))
+        }
+        ("lookup", [key]) => with_key_ref(schema, key, |k| {
+            match table.lookup(k).map_err(err_msg)? {
+                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+                None => Ok(Value::None),
+            }
+        }),
+        ("member", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::Bool(table.member(k).map_err(err_msg)?))
+        }),
+        ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
+            let col = *col as usize;
+            match table.lookup_element(k, col).map_err(err_msg)? {
+                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell)?))),
+                None => Ok(Value::None),
+            }
+        }),
+        ("update_element", [key, Value::U64(col), val]) => {
+            let col = *col as usize;
+            let cell = value_to_cell(schema, col, val)?;
+            with_key_ref(schema, key, |k| {
+                Ok(Value::Bool(table.update_element(k, col, cell).map_err(err_msg)?))
+            })
+        }
+        ("update_counter", [key, Value::U64(col), Value::I64(delta)]) => {
+            let op = CounterOp::add(*col as usize, *delta);
+            with_key_ref(schema, key, |k| {
+                Ok(Value::I64(table.update_counter(k, op).map_err(err_msg)?))
+            })
+        }
+        (
+            "update_counter_capped",
+            [key, Value::U64(col), Value::I64(delta), Value::I64(thresh), Value::I64(set_val)],
+        ) => {
+            let op = CounterOp::with_threshold(*col as usize, *delta, *thresh, *set_val);
+            with_key_ref(schema, key, |k| {
+                Ok(Value::I64(table.update_counter(k, op).map_err(err_msg)?))
+            })
+        }
+        ("update_counter_default", [key, Value::U64(col), Value::I64(delta), default_row]) => {
+            let op = CounterOp::add(*col as usize, *delta);
+            let def = value_to_row(schema, default_row)?;
+            with_key_ref(schema, key, |k| {
+                let out = table.update_counters_default(k, &[op], Some(def)).map_err(err_msg)?;
+                Ok(Value::I64(out[0]))
+            })
+        }
+        ("take", [key]) => with_key_ref(schema, key, |k| {
+            match table.take(k).map_err(err_msg)? {
+                Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+                None => Ok(Value::None),
+            }
+        }),
+        ("delete", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::Bool(table.delete(k).map_err(err_msg)?))
+        }),
+        ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
+        ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
+            Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
+        }
+        ("lookup_element_u64", [Value::U64(key), Value::U64(col)]) => {
+            let col = *col as usize;
+            match table.lookup_element(KeyRef::U64(*key), col).map_err(err_msg)? {
+                Some(CellValue::Scalar(v)) => Ok(Value::Some(Box::new(Value::U64(v)))),
+                Some(_) => Err(format!("ets column {col} is not a scalar")),
+                None => Ok(Value::None),
+            }
+        }
+        ("update_counter_u64", [Value::U64(key), Value::U64(col), Value::I64(delta)]) => {
+            let next = table
+                .update_counter(KeyRef::U64(*key), CounterOp::add(*col as usize, *delta))
+                .map_err(err_msg)?;
+            Ok(Value::I64(next))
+        }
+        ("update_element_u64", [Value::U64(key), Value::U64(col), Value::U64(val)]) => {
+            let ok = table
+                .update_element(KeyRef::U64(*key), *col as usize, CellValue::Scalar(*val))
+                .map_err(err_msg)?;
+            Ok(Value::Bool(ok))
+        }
+        ("member_u64", [Value::U64(key)]) => {
+            Ok(Value::Bool(table.member(KeyRef::U64(*key)).map_err(err_msg)?))
+        }
+        ("delete_u64", [Value::U64(key)]) => {
+            Ok(Value::Bool(table.delete(KeyRef::U64(*key)).map_err(err_msg)?))
+        }
+        ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+        }
+        ("select_count_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_count(&filter) as u64))
+        }
+        ("select_delete_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_delete(&filter) as u64))
+        }
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        _ => Err(format!("invalid ets set operation `{op}`")),
+    }
+}
+
+pub(super) fn execute_ordered_set(
+    table: &EtsOrderedSet,
+    op: &str,
+    args: &mut [Value],
+) -> Result<Value, String> {
+    let schema = table.schema();
+    match (op, args) {
+        ("len", []) => Ok(Value::U64(table.len() as u64)),
+        ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
+        ("clear" | "delete_all_objects", []) => Ok(Value::U64(table.delete_all_objects() as u64)),
+        ("safe_fixtable", [Value::Bool(fix)]) => {
+            table.safe_fixtable(*fix);
+            Ok(Value::Bool(true))
+        }
+        ("insert", [row]) => Ok(Value::Bool(table.insert(value_to_row(schema, row)?))),
+        ("insert_new", [row]) => Ok(Value::Bool(table.insert_new(value_to_row(schema, row)?))),
+        ("insert_many", [Value::Vector { elements, .. }]) => {
+            let mut rows = Vec::with_capacity(elements.len());
+            for el in elements.iter() {
+                rows.push(value_to_row(schema, el)?);
+            }
+            Ok(Value::U64(table.insert_many(rows) as u64))
+        }
+        ("lookup", [key]) => with_key_ref(schema, key, |k| match table.lookup(k) {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        }),
+        ("member", [key]) => with_key_ref(schema, key, |k| Ok(Value::Bool(table.member(k)))),
+        ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
+            let col = *col as usize;
+            match table.lookup_element(k, col).map_err(err_msg)? {
+                Some(cell) => Ok(Value::Some(Box::new(cell_to_value(schema, col, cell)?))),
+                None => Ok(Value::None),
+            }
+        }),
+        ("update_element", [key, Value::U64(col), val]) => {
+            let col = *col as usize;
+            let cell = value_to_cell(schema, col, val)?;
+            with_key_ref(schema, key, |k| {
+                Ok(Value::Bool(table.update_element(k, col, cell).map_err(err_msg)?))
+            })
+        }
+        ("update_counter", [key, Value::U64(col), Value::I64(delta)]) => {
+            let op = CounterOp::add(*col as usize, *delta);
+            with_key_ref(schema, key, |k| {
+                Ok(Value::I64(table.update_counter(k, op).map_err(err_msg)?))
+            })
+        }
+        ("update_counter_default", [key, Value::U64(col), Value::I64(delta), default_row]) => {
+            let op = CounterOp::add(*col as usize, *delta);
+            let def = value_to_row(schema, default_row)?;
+            with_key_ref(schema, key, |k| {
+                let out = table.update_counters_default(k, &[op], Some(def)).map_err(err_msg)?;
+                Ok(Value::I64(out[0]))
+            })
+        }
+        ("take", [key]) => with_key_ref(schema, key, |k| match table.take(k) {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        }),
+        ("delete", [key]) => with_key_ref(schema, key, |k| Ok(Value::Bool(table.delete(k)))),
+        ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
+        ("first", []) => match table.first() {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        },
+        ("last", []) => match table.last() {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        },
+        ("next", [key]) => with_key_ref(schema, key, |k| match table.next(k) {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        }),
+        ("prev", [key]) => with_key_ref(schema, key, |k| match table.prev(k) {
+            Some(r) => Ok(Value::Some(Box::new(row_to_value(schema, &r)?))),
+            None => Ok(Value::None),
+        }),
+        ("range", [start, end, Value::U64(limit)]) => with_key_ref(schema, start, |s| {
+            with_key_ref(schema, end, |e| {
+                row_vec_to_value(schema, table.range(s, e, *limit as usize))
+            })
+        }),
+        ("remove_range", [start, end]) => with_key_ref(schema, start, |s| {
+            with_key_ref(schema, end, |e| Ok(Value::U64(table.remove_range(s, e) as u64)))
+        }),
+        ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
+            Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
+        }
+        ("lookup_element_u64", [Value::U64(key), Value::U64(col)]) => {
+            let col = *col as usize;
+            match table.lookup_element(KeyRef::U64(*key), col).map_err(err_msg)? {
+                Some(CellValue::Scalar(v)) => Ok(Value::Some(Box::new(Value::U64(v)))),
+                Some(_) => Err(format!("ets column {col} is not a scalar")),
+                None => Ok(Value::None),
+            }
+        }
+        ("update_counter_u64", [Value::U64(key), Value::U64(col), Value::I64(delta)]) => {
+            let next = table
+                .update_counter(KeyRef::U64(*key), CounterOp::add(*col as usize, *delta))
+                .map_err(err_msg)?;
+            Ok(Value::I64(next))
+        }
+        ("update_element_u64", [Value::U64(key), Value::U64(col), Value::U64(val)]) => {
+            let ok = table
+                .update_element(KeyRef::U64(*key), *col as usize, CellValue::Scalar(*val))
+                .map_err(err_msg)?;
+            Ok(Value::Bool(ok))
+        }
+        ("member_u64", [Value::U64(key)]) => Ok(Value::Bool(table.member(KeyRef::U64(*key)))),
+        ("delete_u64", [Value::U64(key)]) => Ok(Value::Bool(table.delete(KeyRef::U64(*key)))),
+        ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+        }
+        ("select_count_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_count(&filter) as u64))
+        }
+        ("select_delete_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_delete(&filter) as u64))
+        }
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        _ => Err(format!("invalid ets ordered_set operation `{op}`")),
+    }
+}
+
+pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value]) -> Result<Value, String> {
+    let schema = table.schema();
+    match (op, args) {
+        ("len", []) => Ok(Value::U64(table.len() as u64)),
+        ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
+        ("clear" | "delete_all_objects", []) => Ok(Value::U64(table.delete_all_objects() as u64)),
+        ("safe_fixtable", [Value::Bool(fix)]) => {
+            table.safe_fixtable(*fix);
+            Ok(Value::Bool(true))
+        }
+        ("insert", [row]) => Ok(Value::Bool(table.insert(value_to_row(schema, row)?))),
+        ("insert_new", [row]) => Ok(Value::Bool(table.insert_new(value_to_row(schema, row)?))),
+        ("insert_many", [Value::Vector { elements, .. }]) => {
+            let mut rows = Vec::with_capacity(elements.len());
+            for el in elements.iter() {
+                rows.push(value_to_row(schema, el)?);
+            }
+            Ok(Value::U64(table.insert_many(rows) as u64))
+        }
+        ("lookup", [key]) => with_key_ref(schema, key, |k| {
+            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?)
+        }),
+        ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
+            let col = *col as usize;
+            let cells = table.lookup_element(k, col).map_err(err_msg)?;
+            let mut elements = Vec::with_capacity(cells.len());
+            for c in cells {
+                elements.push(cell_to_value(schema, col, c)?);
+            }
+            Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+        }),
+        ("member", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::Bool(table.member(k).map_err(err_msg)?))
+        }),
+        ("count", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
+        }),
+        ("take", [key]) => with_key_ref(schema, key, |k| {
+            row_vec_to_value(schema, table.take(k).map_err(err_msg)?)
+        }),
+        ("delete", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
+        }),
+        ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
+        ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+        }
+        ("select_count_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_count(&filter) as u64))
+        }
+        ("select_delete_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_delete(&filter) as u64))
+        }
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        _ => Err(format!("invalid ets bag operation `{op}`")),
+    }
+}
+
+pub(super) fn execute_duplicate_bag(
+    table: &EtsDuplicateBag,
+    op: &str,
+    args: &mut [Value],
+) -> Result<Value, String> {
+    let schema = table.schema();
+    match (op, args) {
+        ("len", []) => Ok(Value::U64(table.len() as u64)),
+        ("used_bytes", []) => Ok(Value::U64(table.approx_bytes() as u64)),
+        ("clear" | "delete_all_objects", []) => Ok(Value::U64(table.delete_all_objects() as u64)),
+        ("safe_fixtable", [Value::Bool(fix)]) => {
+            table.safe_fixtable(*fix);
+            Ok(Value::Bool(true))
+        }
+        ("insert", [row]) => Ok(Value::Bool(table.insert(value_to_row(schema, row)?))),
+        ("insert_new", [row]) => Ok(Value::Bool(table.insert_new(value_to_row(schema, row)?))),
+        ("insert_many", [Value::Vector { elements, .. }]) => {
+            let mut rows = Vec::with_capacity(elements.len());
+            for el in elements.iter() {
+                rows.push(value_to_row(schema, el)?);
+            }
+            Ok(Value::U64(table.insert_many(rows) as u64))
+        }
+        ("lookup", [key]) => with_key_ref(schema, key, |k| {
+            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?)
+        }),
+        ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
+            let col = *col as usize;
+            let cells = table.lookup_element(k, col).map_err(err_msg)?;
+            let mut elements = Vec::with_capacity(cells.len());
+            for c in cells {
+                elements.push(cell_to_value(schema, col, c)?);
+            }
+            Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+        }),
+        ("member", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::Bool(table.member(k).map_err(err_msg)?))
+        }),
+        ("count", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
+        }),
+        ("take", [key]) => with_key_ref(schema, key, |k| {
+            row_vec_to_value(schema, table.take(k).map_err(err_msg)?)
+        }),
+        ("delete", [key]) => with_key_ref(schema, key, |k| {
+            Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
+        }),
+        ("delete_object", [row]) => {
+            Ok(Value::U64(table.delete_object(&value_to_row(schema, row)?) as u64))
+        }
+        ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            row_vec_to_value(schema, table.select(&filter, *limit as usize))
+        }
+        ("select_count_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_count(&filter) as u64))
+        }
+        ("select_delete_filter", [Value::Text(spec)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            Ok(Value::U64(table.select_delete(&filter) as u64))
+        }
+        ("tab2list", []) => row_vec_to_value(schema, table.tab2list()),
+        _ => Err(format!("invalid ets duplicate_bag operation `{op}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Action, Registry};
+    use celc_mir::sum_layout::Value;
+    use std::sync::Weak;
+
+    fn exec(reg: &Registry, owner: u64, op: &str, mut args: Vec<Value>) -> Value {
+        let mut owns = false;
+        match reg.execute(owner, &Weak::new(), "ets", op, &mut args, &mut owns).unwrap() {
+            Action::Reply(v) => v,
+            _ => panic!("unexpected async wait in ets test"),
+        }
+    }
+
+    #[test]
+    fn field_index_syntax_folds_at_compile_time_in_mir() {
+        use crate::eval::{Engine, Options, Program};
+        let source = r#"
+            struct Player { id: u64, score: i64, kills: u64, name: String }
+            fn check() -> u64 {
+                return #Player.id * 1000 + #Player.score * 100 + #Player.kills * 10 + #Player.name;
+            }
+        "#;
+        let ast = celc_parser::parse(source).expect("parse #Player.field");
+        let mir = celc_mir::nested::lower(&ast).expect("lower #Player.field");
+        let program = Program::new(mir).expect("program");
+        let mir_res = program
+            .run_with_engine("check", &[], Options::default(), Engine::Mir)
+            .reply.expect("eval check mir");
+        let jit_res = program
+            .run_with_engine("check", &[], Options::default(), Engine::CraneliftJit)
+            .reply.expect("eval check jit");
+        assert_eq!(mir_res, Value::U64(0 * 1000 + 1 * 100 + 2 * 10 + 3));
+        assert_eq!(jit_res, Value::U64(0 * 1000 + 1 * 100 + 2 * 10 + 3));
+    }
+
+    #[test]
+    fn registry_ets_all_four_tables_end_to_end() {
+        let reg = Registry::default();
+        let owner = 1u64;
+
+        // 1. EtsSet: struct Player { id: u64, score: i64, kills: u64, name: String }
+        let Value::U64(set_id) = exec(&reg, owner, "new_set", vec![
+            Value::Text("u64,i64,u64,string".into()),
+            Value::U64(0),
+        ]) else { panic!("expected table id") };
+
+        let p1 = Value::Record(vec![
+            Value::U64(42),
+            Value::I64(100),
+            Value::U64(3),
+            Value::Text("alice".into()),
+        ]);
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(set_id), p1.clone()]), Value::Bool(true));
+        assert_eq!(
+            exec(&reg, owner, "lookup", vec![Value::U64(set_id), Value::U64(42)]),
+            Value::Some(Box::new(p1))
+        );
+        assert_eq!(
+            exec(&reg, owner, "lookup_element", vec![Value::U64(set_id), Value::U64(42), Value::U64(3)]),
+            Value::Some(Box::new(Value::Text("alice".into())))
+        );
+        assert_eq!(
+            exec(&reg, owner, "update_counter", vec![Value::U64(set_id), Value::U64(42), Value::U64(1), Value::I64(25)]),
+            Value::I64(125)
+        );
+        assert_eq!(
+            exec(&reg, owner, "update_element", vec![Value::U64(set_id), Value::U64(42), Value::U64(3), Value::Text("alice_v2".into())]),
+            Value::Bool(true)
+        );
+        let taken = exec(&reg, owner, "take", vec![Value::U64(set_id), Value::U64(42)]);
+        assert_eq!(
+            taken,
+            Value::Some(Box::new(Value::Record(vec![
+                Value::U64(42),
+                Value::I64(125),
+                Value::U64(3),
+                Value::Text("alice_v2".into()),
+            ])))
+        );
+        assert_eq!(exec(&reg, owner, "len", vec![Value::U64(set_id)]), Value::U64(0));
+
+        // 2. EtsOrderedSet with composite tuple key {room: u64, ts: i64, msg: string}
+        let Value::U64(ord_id) = exec(&reg, owner, "new_tuple_key", vec![
+            Value::Text("ordered_set".into()),
+            Value::Text("u64,i64,string".into()),
+            Value::Vector { elements: vec![Value::U64(0), Value::U64(1)].into(), capacity: 2 },
+        ]) else { panic!("expected ord id") };
+        for ts in [20i64, -5, 10] {
+            exec(&reg, owner, "insert", vec![
+                Value::U64(ord_id),
+                Value::Record(vec![Value::U64(7), Value::I64(ts), Value::Text(format!("m{ts}"))]),
+            ]);
+        }
+        let Value::Vector { elements, .. } = exec(&reg, owner, "range", vec![
+            Value::U64(ord_id),
+            Value::Record(vec![Value::U64(7), Value::I64(-10)]),
+            Value::Record(vec![Value::U64(7), Value::I64(15)]),
+            Value::U64(10),
+        ]) else { panic!("expected vector") };
+        assert_eq!(elements.len(), 2);
+
+        // 3. EtsBag & EtsDuplicateBag
+        let Value::U64(bag_id) = exec(&reg, owner, "new_bag", vec![
+            Value::Text("u64,u64".into()),
+            Value::U64(0),
+        ]) else { panic!("expected bag id") };
+        let Value::U64(dbag_id) = exec(&reg, owner, "new_duplicate_bag", vec![
+            Value::Text("u64,u64".into()),
+            Value::U64(0),
+        ]) else { panic!("expected dbag id") };
+        let pair = Value::Record(vec![Value::U64(1), Value::U64(99)]);
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(bag_id), pair.clone()]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(bag_id), pair.clone()]), Value::Bool(false));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(dbag_id), pair.clone()]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(dbag_id), pair]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "count", vec![Value::U64(bag_id), Value::U64(1)]), Value::U64(1));
+        assert_eq!(exec(&reg, owner, "count", vec![Value::U64(dbag_id), Value::U64(1)]), Value::U64(2));
+    }
+
+    #[test]
+    fn ets_u64_fast_path_and_pushed_down_select_filters() {
+        let reg = Registry::default();
+        let owner = 1u64;
+        let Value::U64(set_id) = exec(&reg, owner, "new_set", vec![
+            Value::Text("u64,i64,u64,string".into()),
+            Value::U64(0),
+        ]) else { panic!("expected table id") };
+
+        for i in 1u64..=10 {
+            let row = Value::Record(vec![
+                Value::U64(i),
+                Value::I64((i as i64) * 100),
+                Value::U64(i % 3),
+                Value::Text(if i % 2 == 0 { format!("vip_{i}") } else { format!("usr_{i}") }),
+            ]);
+            assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(set_id), row]), Value::Bool(true));
+        }
+
+        // u64 register fast path ops
+        assert_eq!(exec(&reg, owner, "member_u64", vec![Value::U64(set_id), Value::U64(5)]), Value::Bool(true));
+        assert_eq!(
+            exec(&reg, owner, "update_counter_u64", vec![Value::U64(set_id), Value::U64(5), Value::U64(1), Value::I64(55)]),
+            Value::I64(555)
+        );
+        assert_eq!(
+            exec(&reg, owner, "lookup_element_u64", vec![Value::U64(set_id), Value::U64(5), Value::U64(1)]),
+            Value::Some(Box::new(Value::U64(555)))
+        );
+        assert_eq!(
+            exec(&reg, owner, "update_element_u64", vec![Value::U64(set_id), Value::U64(5), Value::U64(2), Value::U64(9)]),
+            Value::Bool(true)
+        );
+
+        // Pushed-down filter DSL: score > 500 && name ^= "vip_" -> keys 6, 8, 10 (3 rows)
+        assert_eq!(
+            exec(&reg, owner, "select_count_filter", vec![Value::U64(set_id), Value::Text(r#"1 > 500 && 3 ^= "vip_""#.into())]),
+            Value::U64(3)
+        );
+        let Value::Vector { elements, .. } = exec(&reg, owner, "select_filter", vec![
+            Value::U64(set_id),
+            Value::Text(r#"1 > 500 && 3 ^= "vip_""#.into()),
+            Value::U64(2),
+        ]) else { panic!("expected vec") };
+        assert_eq!(elements.len(), 2);
+
+        // Pushed-down delete: delete rows with score <= 300 -> keys 1, 2, 3 (3 rows)
+        assert_eq!(
+            exec(&reg, owner, "select_delete_filter", vec![Value::U64(set_id), Value::Text("1 <= 300".into())]),
+            Value::U64(3)
+        );
+        assert_eq!(exec(&reg, owner, "len", vec![Value::U64(set_id)]), Value::U64(7));
+        assert_eq!(exec(&reg, owner, "delete_u64", vec![Value::U64(set_id), Value::U64(5)]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "len", vec![Value::U64(set_id)]), Value::U64(6));
+    }
+}

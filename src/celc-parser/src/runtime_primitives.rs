@@ -100,8 +100,9 @@ mod cache_table;
 mod ordered_set_table;
 mod process_dict;
 mod zset_table;
+mod ets;
 mod table;
-pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS)];
+pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("ets",ets::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS)];
 /// In-memory effects scoped to a scheduled Actor or its group.
 pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (module,op)=name.strip_prefix("std::")?.split_once("::")?;

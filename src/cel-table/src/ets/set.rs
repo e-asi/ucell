@@ -1,0 +1,793 @@
+//! `EtsSet`: unbounded, sharded, intrusive hash table storing complete `RowEntry` objects.
+//!
+//! - Uses `StripedRwLock` (cache-line-padded reader stripes) for high-concurrency reads.
+//! - Stores `RowEntry` directly inside `hashbrown::HashTable<RowEntry>` (key lives inside the row,
+//!   zero duplication, zero reassembly on `lookup`, zero quota leasing on writes).
+//! - Supports `safe_fixtable`: while `fix_count > 0`, deletions mark `entry.version = 0`
+//!   (in-place tombstone, zero extra memory) and suppress rehash/shrink so `first`/`next`
+//!   iterators remain stable; tombstones are swept when `fix_count` drops to 0.
+
+use crate::ets::filter::{project_cols, RowFilter};
+use crate::ets::row::{
+    hash_u64, CellValue, ColSlot, CounterOp, KeyKind, KeyRef, RowEntry, RowPayload, RowSchema,
+    StoredRow,
+};
+use crate::ets::{EtsError, EtsInfo, EtsTableKind};
+use crate::fast_hash::FastBuildHasher;
+use crate::StripedRwLock;
+use hashbrown::HashTable;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+const DEFAULT_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct AlignedSetShard(StripedRwLock<SetShard>);
+
+struct SetShard {
+    table: HashTable<RowEntry>,
+    live: usize,
+    approx_bytes: u64,
+    has_tombstones: bool,
+    next_version: u64,
+}
+
+impl SetShard {
+    fn new() -> Self {
+        Self {
+            table: HashTable::new(),
+            live: 0,
+            approx_bytes: 0,
+            has_tombstones: false,
+            next_version: 1,
+        }
+    }
+
+    #[inline(always)]
+    fn adjust_bytes(&mut self, old_bytes: u64, new_bytes: u64) {
+        if new_bytes >= old_bytes {
+            self.approx_bytes = self.approx_bytes.saturating_add(new_bytes - old_bytes);
+        } else {
+            self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes - new_bytes);
+        }
+    }
+
+    #[inline(always)]
+    fn bump_version(next_version: &mut u64) -> u64 {
+        let v = *next_version;
+        *next_version = v.wrapping_add(1).max(1);
+        v
+    }
+
+    fn sweep_tombstones(&mut self) {
+        if !self.has_tombstones {
+            return;
+        }
+        self.table.retain(|e| !e.is_tombstone());
+        self.has_tombstones = false;
+    }
+}
+
+/// Cursor returned by `first` / `next` for `EtsSet` traversal.
+/// Encodes `(shard_idx, entry_index_in_shard)` or carries the full row directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetCursor {
+    pub shard: usize,
+    pub index: usize,
+}
+
+pub struct EtsSet {
+    schema: Arc<RowSchema>,
+    shards: Box<[AlignedSetShard]>,
+    shard_mask: usize,
+    hasher: FastBuildHasher,
+    seed: u64,
+    fix_count: AtomicU32,
+}
+
+impl EtsSet {
+    pub fn new(schema: Arc<RowSchema>) -> Self {
+        Self::with_shards(schema, DEFAULT_SHARDS)
+    }
+
+    pub fn with_shards(schema: Arc<RowSchema>, shards: usize) -> Self {
+        let count = shards.max(1).next_power_of_two();
+        let hasher = FastBuildHasher::new();
+        let seed = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = hasher.build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        };
+        let shard_vec: Vec<_> = (0..count)
+            .map(|_| AlignedSetShard(StripedRwLock::new(SetShard::new())))
+            .collect();
+        Self {
+            schema,
+            shards: shard_vec.into_boxed_slice(),
+            shard_mask: count - 1,
+            hasher,
+            seed,
+            fix_count: AtomicU32::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn schema(&self) -> &RowSchema {
+        &self.schema
+    }
+
+    #[inline(always)]
+    fn shard_idx(&self, hash: u64) -> usize {
+        // Use high bits for shard selection so hashbrown's low-bit control tag stays uncorrelated.
+        ((hash >> 32) as usize) & self.shard_mask
+    }
+
+    #[inline(always)]
+    fn hash_row(&self, row: &RowPayload) -> u64 {
+        row.hash_key(&self.schema, &self.hasher, self.seed)
+    }
+
+    #[inline(always)]
+    fn hash_key_ref(&self, key: KeyRef<'_>) -> Result<u64, EtsError> {
+        key.hash(&self.schema, &self.hasher, self.seed)
+    }
+
+    /// Specialized single-column u64 lookup (zero `KeyRef` enum dispatch, register-only).
+    #[inline]
+    pub fn lookup_u64(&self, key: u64) -> Option<RowPayload> {
+        let KeyKind::SingleU64 { slot } = self.schema.key_kind else {
+            return self.lookup(KeyRef::U64(key)).ok().flatten();
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let slot = slot as usize;
+        shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(slot) == key)
+            .map(|e| e.row.to_payload())
+    }
+
+    /// Specialized single-column u64 scalar element lookup (zero row clone).
+    #[inline]
+    pub fn lookup_element_u64_fixed(&self, key: u64, fixed_slot: usize) -> Option<u64> {
+        let KeyKind::SingleU64 { slot } = self.schema.key_kind else {
+            return None;
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let key_slot = slot as usize;
+        shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(key_slot) == key)
+            .map(|e| e.row.fixed_at(fixed_slot))
+    }
+
+    /// Insert or replace a complete row (`ets:insert/2`).
+    pub fn insert(&self, row: RowPayload) -> bool {
+        let h = self.hash_row(&row);
+        let new_bytes = row.approx_bytes() as u64;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        if let Some(existing) =
+            shard.table.find_mut(h, |e| e.hash == h && e.row.key_eq_row(schema, &row))
+        {
+            let was_tombstone = existing.is_tombstone();
+            let old_bytes = if was_tombstone { 0 } else { existing.row.approx_bytes() as u64 };
+            existing.row = StoredRow::from_payload(row);
+            existing.set_version(SetShard::bump_version(&mut shard.next_version));
+            if was_tombstone {
+                shard.live += 1;
+            }
+            shard.adjust_bytes(old_bytes, new_bytes);
+            return true;
+        }
+        let version = SetShard::bump_version(&mut shard.next_version);
+        let entry = RowEntry::new(h, version, row);
+        shard.table.insert_unique(h, entry, |e| e.hash);
+        shard.live += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+        true
+    }
+
+    /// Insert a complete row only if its key is not currently present (`ets:insert_new/2`).
+    pub fn insert_new(&self, row: RowPayload) -> bool {
+        let h = self.hash_row(&row);
+        let new_bytes = row.approx_bytes() as u64;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        if let Some(existing) =
+            shard.table.find_mut(h, |e| e.hash == h && e.row.key_eq_row(schema, &row))
+        {
+            if !existing.is_tombstone() {
+                return false;
+            }
+            existing.row = StoredRow::from_payload(row);
+            existing.set_version(SetShard::bump_version(&mut shard.next_version));
+            shard.live += 1;
+            shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+            return true;
+        }
+        let version = SetShard::bump_version(&mut shard.next_version);
+        shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
+        shard.live += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+        true
+    }
+
+    /// Batch insert (`ets:insert/2` with a list of rows).
+    pub fn insert_many(&self, rows: Vec<RowPayload>) -> usize {
+        let count = rows.len();
+        for row in rows {
+            self.insert(row);
+        }
+        count
+    }
+
+    /// Point lookup returning the complete row (`ets:lookup/2`).
+    #[inline]
+    pub fn lookup(&self, key: KeyRef<'_>) -> Result<Option<RowPayload>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            .map(|e| e.row.to_payload()))
+    }
+
+    /// Point lookup returning `(version, row)` for optimistic CAS.
+    #[inline]
+    pub fn lookup_versioned(&self, key: KeyRef<'_>) -> Result<Option<(u64, RowPayload)>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            .map(|e| (e.version(), e.row.to_payload())))
+    }
+
+    /// Optimistic compare-and-exchange by row version.
+    pub fn compare_exchange(&self, expected_version: u64, row: RowPayload) -> bool {
+        if expected_version == 0 {
+            return false;
+        }
+        let h = self.hash_row(&row);
+        let new_bytes = row.approx_bytes() as u64;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        let Some(existing) =
+            shard.table.find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_row(schema, &row))
+        else {
+            return false;
+        };
+        if existing.version() != expected_version {
+            return false;
+        }
+        let old_bytes = existing.row.approx_bytes() as u64;
+        existing.row = StoredRow::from_payload(row);
+        existing.set_version(SetShard::bump_version(&mut shard.next_version));
+        shard.adjust_bytes(old_bytes, new_bytes);
+        true
+    }
+
+    /// Zero-copy existence check (`ets:member/2`).
+    #[inline]
+    pub fn member(&self, key: KeyRef<'_>) -> Result<bool, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        Ok(shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            .is_some())
+    }
+
+    /// Single-column read without cloning unrelated columns (`ets:lookup_element/3`).
+    #[inline]
+    pub fn lookup_element(&self, key: KeyRef<'_>, col: usize) -> Result<Option<CellValue>, EtsError> {
+        let _ = self.schema.col_desc(col)?;
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        match shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        {
+            Some(e) => Ok(Some(e.row.get_col(schema, col)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// In-place single-column update (`ets:update_element/3`).
+    ///
+    /// For fixed-width scalar columns, executes lock-free under a shared shard read lock
+    /// via `AtomicU64::store` so concurrent readers and same-key/same-shard updates never stall.
+    #[inline]
+    pub fn update_element(
+        &self,
+        key: KeyRef<'_>,
+        col: usize,
+        val: CellValue,
+    ) -> Result<bool, EtsError> {
+        if self.schema.is_key_col(col) {
+            return Err(EtsError::ImmutableKeyColumn(col));
+        }
+        let desc = self.schema.col_desc(col)?;
+        let h = self.hash_key_ref(key)?;
+        if let (ColSlot::Fixed { slot, .. }, CellValue::Scalar(v)) = (desc.slot, &val) {
+            let shard = self.shards[self.shard_idx(h)].0.read();
+            let schema = &self.schema;
+            let Some(existing) = shard
+                .table
+                .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            else {
+                return Ok(false);
+            };
+            existing.row.fixed_atomic(slot as usize).store(*v, Ordering::Release);
+            existing.bump_version_atomic();
+            return Ok(true);
+        }
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        let Some(existing) = shard
+            .table
+            .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        else {
+            return Ok(false);
+        };
+        let old_bytes = existing.row.approx_bytes() as u64;
+        existing.row.set_col(schema, col, val)?;
+        let new_bytes = existing.row.approx_bytes() as u64;
+        existing.set_version(SetShard::bump_version(&mut shard.next_version));
+        shard.adjust_bytes(old_bytes, new_bytes);
+        Ok(true)
+    }
+
+    /// Atomic multi-column in-place update (`ets:update_element/3` with list of `{Pos, Val}`).
+    pub fn update_elements(
+        &self,
+        key: KeyRef<'_>,
+        updates: &[(usize, CellValue)],
+    ) -> Result<bool, EtsError> {
+        for &(col, _) in updates {
+            if self.schema.is_key_col(col) {
+                return Err(EtsError::ImmutableKeyColumn(col));
+            }
+            let _ = self.schema.col_desc(col)?;
+        }
+        let h = self.hash_key_ref(key)?;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        let Some(existing) = shard
+            .table
+            .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        else {
+            return Ok(false);
+        };
+        let old_bytes = existing.row.approx_bytes() as u64;
+        for (col, val) in updates {
+            existing.row.set_col(schema, *col, val.clone())?;
+        }
+        let new_bytes = existing.row.approx_bytes() as u64;
+        existing.set_version(SetShard::bump_version(&mut shard.next_version));
+        shard.adjust_bytes(old_bytes, new_bytes);
+        Ok(true)
+    }
+
+    /// Atomic in-place counter update (`ets:update_counter/3`).
+    ///
+    /// Executes lock-free under a shared `StripedRwLock` read guard using `AtomicU64` CAS,
+    /// eliminating write-lock contention on hot keys and never blocking concurrent readers.
+    #[inline]
+    pub fn update_counter(&self, key: KeyRef<'_>, op: CounterOp) -> Result<i64, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let schema = &self.schema;
+        let Some(existing) = shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        else {
+            return Err(EtsError::KeyNotFound);
+        };
+        let next = existing.row.apply_counter_atomic(schema, op)?;
+        existing.bump_version_atomic();
+        Ok(next)
+    }
+
+    /// Atomic multi-column counter update with optional `default_row` inserted when key is absent
+    /// (`ets:update_counter/4`).
+    pub fn update_counters_default(
+        &self,
+        key: KeyRef<'_>,
+        ops: &[CounterOp],
+        default_row: Option<RowPayload>,
+    ) -> Result<Vec<i64>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        if ops.len() == 1 {
+            let shard = self.shards[self.shard_idx(h)].0.read();
+            let schema = &self.schema;
+            if let Some(existing) = shard
+                .table
+                .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            {
+                let next = existing.row.apply_counter_atomic(schema, ops[0])?;
+                existing.bump_version_atomic();
+                return Ok(vec![next]);
+            }
+        }
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+
+        if let Some(existing) = shard
+            .table
+            .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        {
+            let mut results = Vec::with_capacity(ops.len());
+            for &op in ops {
+                results.push(existing.row.apply_counter_atomic(schema, op)?);
+            }
+            existing.set_version(SetShard::bump_version(&mut shard.next_version));
+            return Ok(results);
+        }
+
+        let Some(mut row) = default_row else {
+            return Err(EtsError::KeyNotFound);
+        };
+        let mut results = Vec::with_capacity(ops.len());
+        for &op in ops {
+            results.push(row.apply_counter(schema, op)?);
+        }
+        let new_bytes = row.approx_bytes() as u64;
+        let version = SetShard::bump_version(&mut shard.next_version);
+        if let Some(tomb) =
+            shard.table.find_mut(h, |e| e.hash == h && e.row.key_eq_row(schema, &row))
+        {
+            tomb.row = StoredRow::from_payload(row);
+            tomb.set_version(version);
+        } else {
+            shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
+        }
+        shard.live += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
+        Ok(results)
+    }
+
+    /// Atomic lookup-and-delete (`ets:take/2`).
+    pub fn take(&self, key: KeyRef<'_>) -> Result<Option<RowPayload>, EtsError> {
+        let h = self.hash_key_ref(key)?;
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        if fixed {
+            let Some(existing) = shard
+                .table
+                .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            else {
+                return Ok(None);
+            };
+            let old_bytes = existing.row.approx_bytes() as u64;
+            let row = existing.row.to_payload();
+            existing.set_version(0);
+            shard.live -= 1;
+            shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+            shard.has_tombstones = true;
+            return Ok(Some(row));
+        }
+        let Ok(entry) = shard
+            .table
+            .find_entry(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        else {
+            return Ok(None);
+        };
+        let (removed, _) = entry.remove();
+        shard.live -= 1;
+        let old_bytes = removed.row.approx_bytes() as u64;
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+        Ok(Some(removed.row.to_payload()))
+    }
+
+    /// Delete row by key (`ets:delete/2`).
+    pub fn delete(&self, key: KeyRef<'_>) -> Result<bool, EtsError> {
+        Ok(self.take(key)?.is_some())
+    }
+
+    /// Delete row only if the entire stored row matches `row` (`ets:delete_object/2`).
+    pub fn delete_object(&self, row: &RowPayload) -> bool {
+        let h = self.hash_row(row);
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        if fixed {
+            let Some(existing) = shard
+                .table
+                .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.row_eq_payload(schema, row))
+            else {
+                return false;
+            };
+            let old_bytes = existing.row.approx_bytes() as u64;
+            existing.set_version(0);
+            shard.live -= 1;
+            shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+            shard.has_tombstones = true;
+            return true;
+        }
+        let Ok(entry) = shard
+            .table
+            .find_entry(h, |e| e.hash == h && !e.is_tombstone() && e.row.row_eq_payload(schema, row))
+        else {
+            return false;
+        };
+        let (removed, _) = entry.remove();
+        shard.live -= 1;
+        let old_bytes = removed.row.approx_bytes() as u64;
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+        true
+    }
+
+    /// Remove all entries from the table (`ets:delete_all_objects/1`).
+    pub fn delete_all_objects(&self) -> usize {
+        let mut removed = 0usize;
+        for s in self.shards.iter() {
+            let mut shard = s.0.write();
+            removed += shard.live;
+            shard.table.clear();
+            shard.live = 0;
+            shard.approx_bytes = 0;
+            shard.has_tombstones = false;
+        }
+        removed
+    }
+
+    /// Fix or unfix the table for safe concurrent `first`/`next` traversal (`ets:safe_fixtable/2`).
+    pub fn safe_fixtable(&self, fix: bool) {
+        if fix {
+            self.fix_count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let prev = self.fix_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                for s in self.shards.iter() {
+                    let mut shard = s.0.write();
+                    shard.sweep_tombstones();
+                }
+            }
+        }
+    }
+
+    /// Return the first live row and a cursor for `next` (`ets:first/1`).
+    pub fn first(&self) -> Option<(SetCursor, RowPayload)> {
+        self.next_from(0, 0)
+    }
+
+    /// Return the next live row after `cursor` (`ets:next/2`).
+    pub fn next(&self, cursor: SetCursor) -> Option<(SetCursor, RowPayload)> {
+        self.next_from(cursor.shard, cursor.index + 1)
+    }
+
+    fn next_from(&self, start_shard: usize, start_idx: usize) -> Option<(SetCursor, RowPayload)> {
+        for shard_idx in start_shard..self.shards.len() {
+            let shard = self.shards[shard_idx].0.read();
+            let skip = if shard_idx == start_shard { start_idx } else { 0 };
+            for (i, entry) in shard.table.iter().enumerate().skip(skip) {
+                if !entry.is_tombstone() {
+                    return Some((SetCursor { shard: shard_idx, index: i }, entry.row.to_payload()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Fold across all live rows (`ets:foldl/3`).
+    pub fn foldl<A, F>(&self, mut acc: A, mut f: F) -> A
+    where
+        F: FnMut(&RowPayload, A) -> A,
+    {
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for entry in shard.table.iter() {
+                if !entry.is_tombstone() {
+                    let p = entry.row.to_payload();
+                    acc = f(&p, acc);
+                }
+            }
+        }
+        acc
+    }
+
+    /// Export all live rows (`ets:tab2list/1`).
+    pub fn tab2list(&self) -> Vec<RowPayload> {
+        let mut out = Vec::with_capacity(self.len());
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for entry in shard.table.iter() {
+                if !entry.is_tombstone() {
+                    out.push(entry.row.to_payload());
+                }
+            }
+        }
+        out
+    }
+
+    /// Pushed-down filter returning full matching rows (`ets:select/2`).
+    pub fn select(&self, filter: &RowFilter, limit: usize) -> Vec<RowPayload> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for entry in shard.table.iter() {
+                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                    out.push(entry.row.to_payload());
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Pushed-down filter returning only projected columns (`ets:select/2` with projection).
+    pub fn select_cols(
+        &self,
+        filter: &RowFilter,
+        cols: &[usize],
+        limit: usize,
+    ) -> Result<Vec<Vec<CellValue>>, EtsError> {
+        for &c in cols {
+            let _ = self.schema.col_desc(c)?;
+        }
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for entry in shard.table.iter() {
+                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                    out.push(project_cols(schema, &entry.row, cols)?);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Zero-copy pushed-down count (`ets:select_count/2`).
+    pub fn select_count(&self, filter: &RowFilter) -> usize {
+        let mut count = 0usize;
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let shard = s.0.read();
+            for entry in shard.table.iter() {
+                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Zero-copy pushed-down delete (`ets:select_delete/2`).
+    pub fn select_delete(&self, filter: &RowFilter) -> usize {
+        let mut deleted = 0usize;
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let mut shard = s.0.write();
+            let mut local_freed = 0u64;
+            if fixed {
+                let mut local_del = 0usize;
+                for entry in shard.table.iter_mut() {
+                    if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                        local_freed += entry.row.approx_bytes() as u64;
+                        entry.set_version(0);
+                        local_del += 1;
+                    }
+                }
+                if local_del > 0 {
+                    shard.live -= local_del;
+                    shard.approx_bytes = shard.approx_bytes.saturating_sub(local_freed);
+                    shard.has_tombstones = true;
+                    deleted += local_del;
+                }
+            } else {
+                let mut local_del = 0usize;
+                shard.table.retain(|entry| {
+                    if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                        local_freed += entry.row.approx_bytes() as u64;
+                        local_del += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                shard.live -= local_del;
+                shard.approx_bytes = shard.approx_bytes.saturating_sub(local_freed);
+                deleted += local_del;
+            }
+        }
+        deleted
+    }
+
+    /// Pushed-down in-place conditional column update (`ets:select_replace/2`).
+    pub fn select_replace(
+        &self,
+        filter: &RowFilter,
+        updates: &[(usize, CellValue)],
+    ) -> Result<usize, EtsError> {
+        for &(col, _) in updates {
+            if self.schema.is_key_col(col) {
+                return Err(EtsError::ImmutableKeyColumn(col));
+            }
+            let _ = self.schema.col_desc(col)?;
+        }
+        let mut replaced = 0usize;
+        let schema = &self.schema;
+        for s in self.shards.iter() {
+            let mut shard = s.0.write();
+            let mut delta_add = 0u64;
+            let mut delta_sub = 0u64;
+            let mut local_ver = shard.next_version;
+            for entry in shard.table.iter_mut() {
+                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                    let old_b = entry.row.approx_bytes() as u64;
+                    for (col, val) in updates {
+                        entry.row.set_col(schema, *col, val.clone())?;
+                    }
+                    let new_b = entry.row.approx_bytes() as u64;
+                    if new_b >= old_b {
+                        delta_add += new_b - old_b;
+                    } else {
+                        delta_sub += old_b - new_b;
+                    }
+                    entry.set_version(local_ver);
+                    local_ver = local_ver.wrapping_add(1).max(1);
+                    replaced += 1;
+                }
+            }
+            shard.next_version = local_ver;
+            shard.adjust_bytes(delta_sub, delta_add);
+        }
+        Ok(replaced)
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().live).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().approx_bytes as usize).sum()
+    }
+
+    pub fn info(&self) -> EtsInfo {
+        EtsInfo {
+            kind: EtsTableKind::Set,
+            len: self.len(),
+            approx_bytes: self.approx_bytes(),
+            shards: self.shards.len(),
+            key_cols: self.schema.key_cols.len(),
+            col_count: self.schema.cols.len(),
+            fixed: self.fix_count.load(Ordering::Acquire) > 0,
+        }
+    }
+
+}

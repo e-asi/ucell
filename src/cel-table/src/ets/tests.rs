@@ -1,0 +1,297 @@
+use super::*;
+use crate::small_bytes::SmallBytes;
+use std::sync::Arc;
+use std::thread;
+
+fn player_schema() -> Arc<RowSchema> {
+    // struct Player { id: u64 (col 0, key), score: i64 (col 1), kills: u64 (col 2), name: String (col 3) }
+    Arc::new(RowSchema::new(
+        &[
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Fixed(ScalarKind::I64),
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Var(VarKind::String),
+        ],
+        0,
+    ))
+}
+
+fn make_player(schema: &RowSchema, id: u64, score: i64, kills: u64, name: &str) -> RowPayload {
+    RowPayload::build(
+        schema,
+        &[id, score as u64, kills],
+        &[SmallBytes::from_slice(name.as_bytes())],
+    )
+    .unwrap()
+}
+
+#[test]
+fn set_crud_elements_counters_and_cas() {
+    let schema = player_schema();
+    let tab = EtsSet::new(Arc::clone(&schema));
+
+    assert!(tab.insert_new(make_player(&schema, 1, 100, 3, "alice")));
+    assert!(!tab.insert_new(make_player(&schema, 1, 999, 9, "dup")));
+    assert!(tab.member(KeyRef::U64(1)).unwrap());
+    assert!(!tab.member(KeyRef::U64(2)).unwrap());
+
+    // lookup returns complete row (including key col 0) without reassembly errors
+    let row = tab.lookup(KeyRef::U64(1)).unwrap().unwrap();
+    assert_eq!(row.get_col(&schema, 0).unwrap().as_u64(), Some(1));
+    assert_eq!(row.get_col(&schema, 1).unwrap().as_i64(), Some(100));
+    assert_eq!(row.get_col(&schema, 2).unwrap().as_u64(), Some(3));
+    assert_eq!(row.get_col(&schema, 3).unwrap().as_bytes(), Some(b"alice".as_slice()));
+
+    // lookup_element & update_element
+    assert_eq!(tab.lookup_element(KeyRef::U64(1), 3).unwrap().unwrap().as_bytes(), Some(b"alice".as_slice()));
+    assert!(tab.update_element(KeyRef::U64(1), 3, CellValue::bytes(b"alice_long_name_over_15_bytes")).unwrap());
+    assert_eq!(
+        tab.lookup_element(KeyRef::U64(1), 3).unwrap().unwrap().as_bytes(),
+        Some(b"alice_long_name_over_15_bytes".as_slice())
+    );
+    // mutating key column is rejected
+    assert_eq!(
+        tab.update_element(KeyRef::U64(1), 0, CellValue::u64(99)),
+        Err(EtsError::ImmutableKeyColumn(0))
+    );
+
+    // update_counter with threshold clamp/wrap & default row creation
+    let next = tab.update_counter(KeyRef::U64(1), CounterOp::add(1, 50)).unwrap();
+    assert_eq!(next, 150);
+    let capped = tab
+        .update_counter(KeyRef::U64(1), CounterOp::with_threshold(1, 100, 200, 200))
+        .unwrap();
+    assert_eq!(capped, 200);
+
+    // Multi-column counter + default row insert on missing key 2
+    let default_p2 = make_player(&schema, 2, 0, 0, "bob");
+    let res = tab
+        .update_counters_default(
+            KeyRef::U64(2),
+            &[CounterOp::add(1, 10), CounterOp::add(2, 1)],
+            Some(default_p2),
+        )
+        .unwrap();
+    assert_eq!(res, vec![10, 1]);
+    assert_eq!(tab.lookup_element(KeyRef::U64(2), 1).unwrap().unwrap().as_i64(), Some(10));
+    assert_eq!(tab.lookup_element(KeyRef::U64(2), 2).unwrap().unwrap().as_u64(), Some(1));
+
+    // CAS compare_exchange
+    let (ver, _) = tab.lookup_versioned(KeyRef::U64(2)).unwrap().unwrap();
+    assert!(tab.compare_exchange(ver, make_player(&schema, 2, 55, 5, "bob2")));
+    assert!(!tab.compare_exchange(ver, make_player(&schema, 2, 66, 6, "bob3")));
+
+    // delete_object only deletes exact match
+    assert!(!tab.delete_object(&make_player(&schema, 2, 999, 5, "bob2")));
+    assert!(tab.delete_object(&make_player(&schema, 2, 55, 5, "bob2")));
+    assert!(!tab.member(KeyRef::U64(2)).unwrap());
+
+    // take atomically returns & deletes
+    let taken = tab.take(KeyRef::U64(1)).unwrap().unwrap();
+    assert_eq!(taken.get_col(&schema, 1).unwrap().as_i64(), Some(200));
+    assert!(tab.is_empty());
+}
+
+#[test]
+fn set_safe_fixtable_and_select_pushdown() {
+    let schema = player_schema();
+    let tab = EtsSet::new(Arc::clone(&schema));
+    for i in 0..200u64 {
+        tab.insert(make_player(&schema, i, (i as i64) * 10, i % 5, if i % 2 == 0 { "even" } else { "odd" }));
+    }
+
+    // safe_fixtable traversal while deleting odd keys
+    tab.safe_fixtable(true);
+    let mut visited = 0usize;
+    let mut cur = tab.first();
+    while let Some((c, row)) = cur {
+        visited += 1;
+        let id = row.get_col(&schema, 0).unwrap().as_u64().unwrap();
+        if id % 2 == 1 {
+            assert!(tab.delete(KeyRef::U64(id)).unwrap());
+        }
+        cur = tab.next(c);
+    }
+    assert_eq!(visited, 200);
+    assert_eq!(tab.len(), 100);
+    tab.safe_fixtable(false);
+    assert_eq!(tab.len(), 100);
+
+    // Pushed-down select / select_count / select_cols / select_replace / select_delete
+    let high_score = RowFilter::And(vec![
+        RowFilter::ge_i64(1, 1000),
+        RowFilter::eq_bytes(3, b"even"),
+    ]);
+    assert_eq!(tab.select_count(&high_score), 50);
+    let top5 = tab.select_cols(&high_score, &[0, 1], 5).unwrap();
+    assert_eq!(top5.len(), 5);
+    let updated = tab
+        .select_replace(&high_score, &[(3, CellValue::bytes(b"vip"))])
+        .unwrap();
+    assert_eq!(updated, 50);
+    assert_eq!(tab.select_count(&RowFilter::eq_bytes(3, b"vip")), 50);
+    assert_eq!(tab.select_delete(&RowFilter::eq_bytes(3, b"vip")), 50);
+    assert_eq!(tab.len(), 50);
+}
+
+#[test]
+fn ordered_set_composite_tuple_key_and_term_column() {
+    // Row = { room_id: u64 (key0), ts: i64 (key1), payload: Term (col 2) }
+    let schema = Arc::new(RowSchema::with_key_cols(
+        &[
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Fixed(ScalarKind::I64),
+            ColType::Var(VarKind::Term),
+        ],
+        &[0, 1],
+    ));
+    let tab = EtsOrderedSet::new(Arc::clone(&schema));
+
+    for room in [2u64, 1, 3] {
+        for ts in [-10i64, 0, 5, 20, -1] {
+            let term_blob = format!("\x01r{room}_t{ts}");
+            let row = RowPayload::from_inline_mixed(
+                [room, ts as u64, 0],
+                SmallBytes::from_slice(term_blob.as_bytes()),
+            );
+            assert!(tab.insert(row));
+        }
+    }
+    assert_eq!(tab.len(), 15);
+
+    // First should be (1, -10), last should be (3, 20)
+    let first = tab.first().unwrap();
+    assert_eq!(first.get_col(&schema, 0).unwrap().as_u64(), Some(1));
+    assert_eq!(first.get_col(&schema, 1).unwrap().as_i64(), Some(-10));
+    let last = tab.last().unwrap();
+    assert_eq!(last.get_col(&schema, 0).unwrap().as_u64(), Some(3));
+    assert_eq!(last.get_col(&schema, 1).unwrap().as_i64(), Some(20));
+
+    // Range query over room 2: [ (2, -5) .. (2, 10) ] -> should match -1, 0, 5
+    let start_atoms = [KeyAtom::U64(2), KeyAtom::I64(-5)];
+    let end_atoms = [KeyAtom::U64(2), KeyAtom::I64(10)];
+    let rows = tab.range(KeyRef::Tuple(&start_atoms), KeyRef::Tuple(&end_atoms), 100);
+    let timestamps: Vec<i64> = rows
+        .iter()
+        .map(|r| r.get_col(&schema, 1).unwrap().as_i64().unwrap())
+        .collect();
+    assert_eq!(timestamps, vec![-1, 0, 5]);
+
+    // Point lookup & Term column update
+    let k = [KeyAtom::U64(2), KeyAtom::I64(0)];
+    assert!(tab.member(KeyRef::Tuple(&k)));
+    assert!(tab
+        .update_element(KeyRef::Tuple(&k), 2, CellValue::bytes(b"\x02updated_term_payload_long"))
+        .unwrap());
+    assert_eq!(
+        tab.lookup_element(KeyRef::Tuple(&k), 2).unwrap().unwrap().as_bytes(),
+        Some(b"\x02updated_term_payload_long".as_slice())
+    );
+
+    // next / prev across partitions
+    let n = tab.next(KeyRef::Tuple(&k)).unwrap();
+    assert_eq!(n.get_col(&schema, 1).unwrap().as_i64(), Some(5));
+    let p = tab.prev(KeyRef::Tuple(&k)).unwrap();
+    assert_eq!(p.get_col(&schema, 1).unwrap().as_i64(), Some(-1));
+
+    // remove_range over room 2
+    assert_eq!(tab.remove_range(KeyRef::Tuple(&start_atoms), KeyRef::Tuple(&end_atoms)), 3);
+    assert_eq!(tab.len(), 12);
+}
+
+#[test]
+fn ordered_set_large_split_and_walk() {
+    let schema = Arc::new(RowSchema::new(
+        &[ColType::Fixed(ScalarKind::I64), ColType::Fixed(ScalarKind::U64)],
+        0,
+    ));
+    let tab = EtsOrderedSet::new(Arc::clone(&schema));
+    for i in (-500i64..500).rev() {
+        tab.insert(RowPayload::from_inline_fixed([i as u64, (i + 1000) as u64, 0, 0]));
+    }
+    assert_eq!(tab.len(), 1000);
+    assert!(tab.info().shards > 1);
+
+    // Walk entire ordered_set via first/next and verify strictly ascending order
+    let mut prev_k = i64::MIN;
+    let mut count = 0usize;
+    let mut cur = tab.first();
+    while let Some(r) = cur {
+        let k = r.get_col(&schema, 0).unwrap().as_i64().unwrap();
+        assert!(k > prev_k);
+        prev_k = k;
+        count += 1;
+        cur = tab.next(KeyRef::I64(k));
+    }
+    assert_eq!(count, 1000);
+    assert_eq!(prev_k, 499);
+}
+
+#[test]
+fn bag_dedup_promotion_and_duplicate_bag_semantics() {
+    let schema = Arc::new(RowSchema::new(
+        &[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)],
+        0,
+    ));
+    let bag = EtsBag::new(Arc::clone(&schema));
+    let dbag = EtsDuplicateBag::new(Arc::clone(&schema));
+
+    // Insert 20 distinct values + duplicates under key 7 (triggers dedup promotion > 8 in EtsBag)
+    for v in 0..20u64 {
+        let row = RowPayload::from_inline_fixed([7, v, 0, 0]);
+        assert!(bag.insert(row.clone()));
+        assert!(!bag.insert(row.clone())); // deduped in EtsBag
+        assert!(dbag.insert(row.clone()));
+        assert!(dbag.insert(row)); // kept in EtsDuplicateBag
+    }
+    assert_eq!(bag.count(KeyRef::U64(7)).unwrap(), 20);
+    assert_eq!(dbag.count(KeyRef::U64(7)).unwrap(), 40);
+
+    // insert_new fails when key exists
+    assert!(!bag.insert_new(RowPayload::from_inline_fixed([7, 999, 0, 0])));
+    assert!(!dbag.insert_new(RowPayload::from_inline_fixed([7, 999, 0, 0])));
+
+    // delete_object removes 1 in EtsBag, 2 (all duplicates) in EtsDuplicateBag
+    let target = RowPayload::from_inline_fixed([7, 5, 0, 0]);
+    assert!(bag.delete_object(&target));
+    assert!(!bag.delete_object(&target));
+    assert_eq!(bag.count(KeyRef::U64(7)).unwrap(), 19);
+
+    assert_eq!(dbag.delete_object(&target), 2);
+    assert_eq!(dbag.count(KeyRef::U64(7)).unwrap(), 38);
+
+    // select_delete
+    let del_bag = bag.select_delete(&RowFilter::ColScalar { col: 1, op: CmpOp::Ge, value: 10 });
+    assert_eq!(del_bag, 10);
+    assert_eq!(bag.len(), 9);
+
+    let del_dbag = dbag.select_delete(&RowFilter::ColScalar { col: 1, op: CmpOp::Ge, value: 10 });
+    assert_eq!(del_dbag, 20);
+    assert_eq!(dbag.len(), 18);
+}
+
+#[test]
+fn concurrent_set_counter_stress() {
+    let schema = Arc::new(RowSchema::new(
+        &[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::I64)],
+        0,
+    ));
+    let tab = Arc::new(EtsSet::new(Arc::clone(&schema)));
+    for k in 0..16u64 {
+        tab.insert(RowPayload::from_inline_fixed([k, 0, 0, 0]));
+    }
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let t = Arc::clone(&tab);
+        handles.push(thread::spawn(move || {
+            for i in 0..5_000u64 {
+                t.update_counter(KeyRef::U64(i & 15), CounterOp::add(1, 1)).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let total = tab.foldl(0i64, |r, acc| acc + r.fixed_at(1) as i64);
+    assert_eq!(total, 20_000);
+}

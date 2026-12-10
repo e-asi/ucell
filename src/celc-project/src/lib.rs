@@ -42,6 +42,7 @@ fn canonical_standard_name(name: &str) -> Option<&'static str> {
         "std.process_dict" | "std_process_dict" => "std.process_dict",
         "std.glock" | "std_glock" => "std.glock",
         "std.node_message" | "std_node_message" => "std.node_message",
+        "std.ets" | "std_ets" => "std.ets",
         "std.table" | "std_table" => "std.table",
         "std.ordered_set_table" | "std_ordered_set_table" => "std.ordered_set_table",
         "std.bag_table" | "std_bag_table" => "std.bag_table",
@@ -113,6 +114,7 @@ pub(crate) fn standard_aliases(canonical: &str) -> &'static [&'static str] {
         "std.process_dict" => &["std.process_dict", "std_process_dict"],
         "std.glock" => &["std.glock", "std_glock"],
         "std.node_message" => &["std.node_message", "std_node_message"],
+        "std.ets" => &["std.ets", "std_ets"],
         "std.table" => &["std.table", "std_table"],
         "std.ordered_set_table" => &["std.ordered_set_table", "std_ordered_set_table"],
         "std.bag_table" => &["std.bag_table", "std_bag_table"],
@@ -179,7 +181,7 @@ pub fn standard_module_names() -> &'static [&'static str] {
         "std.application", "std.atomic", "std.bag_table", "std.base64", "std.bigint",
         "std.binary", "std.cache_table", "std.calendar", "std.code", "std.config",
         "std.crypto", "std.debug", "std.decimal", "std.distributed", "std.dns",
-        "std.duplicate_bag_table", "std.filename", "std.fs", "std.gen_server",
+        "std.duplicate_bag_table", "std.ets", "std.filename", "std.fs", "std.gen_server",
         "std.glock", "std.hex", "std.http", "std.http1", "std.http2", "std.http3",
         "std.io", "std.json", "std.list", "std.lists", "std.logger", "std.maps",
         "std.math", "std.mutex", "std.node_message", "std.observer", "std.option",
@@ -288,6 +290,7 @@ fn standard_module(name: &str) -> Option<&'static str> {
         "std.process_dict" => include_str!("../../../stdlib/std/process_dict.cer"),
         "std.glock" => include_str!("../../../stdlib/std/glock.cer"),
         "std.node_message" => include_str!("../../../stdlib/std/node_message.cer"),
+        "std.ets" => include_str!("../../../stdlib/std/ets.cer"),
         "std.table" => include_str!("../../../stdlib/std/table.cer"),
         "std.ordered_set_table" => include_str!("../../../stdlib/std/ordered_set_table.cer"),
         "std.bag_table" => include_str!("../../../stdlib/std/bag_table.cer"),
@@ -812,7 +815,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
       list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
       list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
       list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|
-      list_patterns::VARIANT_PROBE){
+      list_patterns::VARIANT_PROBE|celc_parser::FIELD_INDEX_MARKER){
      return Ok(Expr::Call{callee:callee.clone(),arguments:arguments.iter()
       .map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?});
     }

@@ -8,6 +8,7 @@ use cel_table::bag::BagTable;
 use cel_table::cache::CacheTable;
 use cel_table::zset::ZSetTable;
 use cel_table::ordered_set::OrderedSetTable;
+use cel_table::ets::{EtsBag, EtsDuplicateBag, EtsOrderedSet, EtsSet};
 use cel_table::snapshots::SnapshotTable;
 
 const INLINE_BUCKETS: usize = 128;
@@ -23,6 +24,10 @@ pub(super) enum ManagedTable {
     DuplicateBag(BagTable),
     ZSet(ZSetTable),
     Cache(CacheTable),
+    EtsSet(EtsSet),
+    EtsOrderedSet(EtsOrderedSet),
+    EtsBag(EtsBag),
+    EtsDuplicateBag(EtsDuplicateBag),
 }
 
 impl ManagedTable {
@@ -34,6 +39,7 @@ impl ManagedTable {
             Self::DuplicateBag(_) => "duplicate_bag_table",
             Self::ZSet(_) => "zset_table",
             Self::Cache(_) => "cache_table",
+            Self::EtsSet(_) | Self::EtsOrderedSet(_) | Self::EtsBag(_) | Self::EtsDuplicateBag(_) => "ets",
         }
     }
 
@@ -44,6 +50,10 @@ impl ManagedTable {
             Self::Bag(t) | Self::DuplicateBag(t) => (t.len(), t.used_bytes()),
             Self::ZSet(t) => (t.len(), t.used_bytes()),
             Self::Cache(t) => (t.len(), t.used_bytes()),
+            Self::EtsSet(t) => (t.len(), t.approx_bytes()),
+            Self::EtsOrderedSet(t) => (t.len(), t.approx_bytes()),
+            Self::EtsBag(t) => (t.len(), t.approx_bytes()),
+            Self::EtsDuplicateBag(t) => (t.len(), t.approx_bytes()),
         }
     }
 
@@ -55,6 +65,7 @@ impl ManagedTable {
             Self::Bag(_) | Self::DuplicateBag(_) => 48,
             Self::ZSet(_) => 96,
             Self::Cache(_) => 80,
+            Self::EtsSet(_) | Self::EtsOrderedSet(_) | Self::EtsBag(_) | Self::EtsDuplicateBag(_) => 48,
         };
         4096usize.saturating_add(entries.saturating_mul(per_entry))
     }
@@ -66,6 +77,7 @@ impl ManagedTable {
             Self::Bag(t) | Self::DuplicateBag(t) => t.limits(),
             Self::ZSet(t) => t.limits(),
             Self::Cache(t) => t.limits(),
+            Self::EtsSet(_) | Self::EtsOrderedSet(_) | Self::EtsBag(_) | Self::EtsDuplicateBag(_) => (usize::MAX, usize::MAX),
         }
     }
 
@@ -83,6 +95,10 @@ impl ManagedTable {
             Self::Bag(t) | Self::DuplicateBag(t) => t.reclamation_size(),
             Self::ZSet(t) => t.reclamation_size(),
             Self::Cache(t) => t.reclamation_size(),
+            Self::EtsSet(t) => (t.len(), t.approx_bytes()),
+            Self::EtsOrderedSet(t) => (t.len(), t.approx_bytes()),
+            Self::EtsBag(t) => (t.len(), t.approx_bytes()),
+            Self::EtsDuplicateBag(t) => (t.len(), t.approx_bytes()),
         }
     }
 }

@@ -41,11 +41,15 @@ pub(super) fn is_write_op(module: &str, op: &str) -> bool {
             op,
             "put" | "put_ex" | "persist" | "remove" | "evict_expired" | "clear"
         ),
+        "ets" => super::ets_bridge::is_write_op(op),
         _ => true,
     }
 }
 
 pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTable, String> {
+    if module == "ets" {
+        return super::ets_bridge::create(op, args);
+    }
     let (rows, bytes) = match (op, args) {
         ("new_unbounded", []) if matches!(module, "table" | "ordered_set_table" | "bag_table" | "duplicate_bag_table") =>
             (usize::MAX, usize::MAX),
@@ -159,6 +163,10 @@ pub(super) fn execute(
             ManagedTable::Cache(t) => t.clear_detached(),
             ManagedTable::OrderedSet(t) => t.clear_detached(),
             ManagedTable::ZSet(t) => t.clear_detached(),
+            ManagedTable::EtsSet(t) => (t.delete_all_objects(), Vec::new()),
+            ManagedTable::EtsOrderedSet(t) => (t.delete_all_objects(), Vec::new()),
+            ManagedTable::EtsBag(t) => (t.delete_all_objects(), Vec::new()),
+            ManagedTable::EtsDuplicateBag(t) => (t.delete_all_objects(), Vec::new()),
         };
         let pending = if detached.is_empty() {
             None
@@ -173,6 +181,10 @@ pub(super) fn execute(
         ManagedTable::Bag(bag) | ManagedTable::DuplicateBag(bag) => execute_bag(bag, op, args)?,
         ManagedTable::ZSet(zset) => execute_zset(zset, op, args)?,
         ManagedTable::Cache(cache) => execute_cache(cache, op, args)?,
+        ManagedTable::EtsSet(set) => super::ets_bridge::execute_set(set, op, args)?,
+        ManagedTable::EtsOrderedSet(ord) => super::ets_bridge::execute_ordered_set(ord, op, args)?,
+        ManagedTable::EtsBag(bag) => super::ets_bridge::execute_bag(bag, op, args)?,
+        ManagedTable::EtsDuplicateBag(dbag) => super::ets_bridge::execute_duplicate_bag(dbag, op, args)?,
     };
     Ok((val, None))
 }

@@ -1,0 +1,81 @@
+//! 对齐 Erlang ETS 的四类进程共享行表（`set` / `ordered_set` / `bag` / `duplicate_bag`）。
+//!
+//! 整行存储完整的 `struct` 或 `tuple` 对象（主键位于行内），支持复合元组主键、动态 `Term` 列、
+//! 编译期字段下标 `#StructType.field`、同键无写锁原子计数与标量列更新，以及分片内就地过滤下推。
+module std_ets.
+export_all.
+
+/// 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和 0-based 主键列下标建表。
+new(kind: String, schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new(kind, schema, keypos).
+
+/// 创建无界 `EtsSet` 分片哈希行表。
+new_set(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_set(schema, keypos).
+
+/// 创建无界 `EtsOrderedSet` 分区有序行表。
+new_ordered_set(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_ordered_set(schema, keypos).
+
+/// 创建无界 `EtsBag` 同键去重行表。
+new_bag(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_bag(schema, keypos).
+
+/// 创建无界 `EtsDuplicateBag` 允许重复行表。
+new_duplicate_bag(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_duplicate_bag(schema, keypos).
+
+/// 创建支持复合元组主键的 ETS 行表。
+new_tuple_key(kind: String, schema: String, key_cols: Vec<u64>): Result<u64, String> ->
+    std::ets::new_tuple_key(kind, schema, key_cols).
+
+close(table: u64): Result<bool, String> -> std::ets::close(table).
+len(table: u64): Result<u64, String> -> std::ets::len(table).
+used_bytes(table: u64): Result<u64, String> -> std::ets::used_bytes(table).
+clear(table: u64): Result<u64, String> -> std::ets::clear(table).
+delete_all_objects(table: u64): Result<u64, String> -> std::ets::delete_all_objects(table).
+set_access(table: u64, mode: String): Result<bool, String> -> std::ets::set_access(table, mode).
+register_name(table: u64, name: String): Result<bool, String> -> std::ets::register_name(table, name).
+whereis(name: String): Result<Option<u64>, String> -> std::ets::whereis(name).
+self_id(): Result<u64, String> -> std::ets::self_id().
+owner_id(table: u64): Result<u64, String> -> std::ets::owner_id(table).
+set_heir(table: u64, heir: u64): Result<bool, String> -> std::ets::set_heir(table, heir).
+give_away(table: u64, new_owner: u64): Result<bool, String> -> std::ets::give_away(table, new_owner).
+safe_fixtable(table: u64, fix: bool): Result<bool, String> -> std::ets::safe_fixtable(table, fix).
+
+insert(table: u64, object: Term): Result<bool, String> -> std::ets::insert(table, object).
+insert_new(table: u64, object: Term): Result<bool, String> -> std::ets::insert_new(table, object).
+insert_many(table: u64, objects: Vec<Term>): Result<u64, String> -> std::ets::insert_many(table, objects).
+lookup(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup(table, key).
+lookup_versioned(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup_versioned(table, key).
+lookup_element(table: u64, key: Term, col: u64): Result<Option<Term>, String> -> std::ets::lookup_element(table, key, col).
+member(table: u64, key: Term): Result<bool, String> -> std::ets::member(table, key).
+count(table: u64, key: Term): Result<u64, String> -> std::ets::count(table, key).
+update_element(table: u64, key: Term, col: u64, value: Term): Result<bool, String> -> std::ets::update_element(table, key, col, value).
+update_counter(table: u64, key: Term, col: u64, delta: i64): Result<i64, String> -> std::ets::update_counter(table, key, col, delta).
+update_counter_capped(table: u64, key: Term, col: u64, delta: i64, threshold: i64, set_value: i64): Result<i64, String> -> std::ets::update_counter_capped(table, key, col, delta, threshold, set_value).
+update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row: Term): Result<i64, String> -> std::ets::update_counter_default(table, key, col, delta, default_row).
+compare_exchange(table: u64, version: u64, object: Term): Result<bool, String> -> std::ets::compare_exchange(table, version, object).
+take(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::take(table, key).
+delete(table: u64, key: Term): Result<bool, String> -> std::ets::delete(table, key).
+delete_object(table: u64, object: Term): Result<bool, String> -> std::ets::delete_object(table, object).
+first(table: u64): Result<Option<Term>, String> -> std::ets::first(table).
+last(table: u64): Result<Option<Term>, String> -> std::ets::last(table).
+next(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::next(table, key).
+prev(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::prev(table, key).
+range(table: u64, from: Term, to: Term, limit: u64): Result<Vec<Term>, String> -> std::ets::range(table, from, to, limit).
+remove_range(table: u64, from: Term, to: Term): Result<u64, String> -> std::ets::remove_range(table, from, to).
+tab2list(table: u64): Result<Vec<Term>, String> -> std::ets::tab2list(table).
+
+/// JIT 寄存器直通快速路径（`u64` 主键，零 `Term` 装箱）。
+insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64): Result<bool, String> -> std::ets::insert_u64_4(table, c0, c1, c2, c3).
+lookup_element_u64(table: u64, key: u64, col: u64): Result<Option<u64>, String> -> std::ets::lookup_element_u64(table, key, col).
+update_counter_u64(table: u64, key: u64, col: u64, delta: i64): Result<i64, String> -> std::ets::update_counter_u64(table, key, col, delta).
+update_element_u64(table: u64, key: u64, col: u64, value: u64): Result<bool, String> -> std::ets::update_element_u64(table, key, col, value).
+member_u64(table: u64, key: u64): Result<bool, String> -> std::ets::member_u64(table, key).
+delete_u64(table: u64, key: u64): Result<bool, String> -> std::ets::delete_u64(table, key).
+
+/// 下推过滤表达式在分片读锁内就地匹配。
+select_filter(table: u64, filter: String, limit: u64): Result<Vec<Term>, String> -> std::ets::select_filter(table, filter, limit).
+select_count_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_count_filter(table, filter).
+select_delete_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_delete_filter(table, filter).

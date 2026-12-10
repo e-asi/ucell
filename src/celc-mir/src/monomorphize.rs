@@ -645,6 +645,7 @@ impl State{
      _ => return None,
     };
     if name==list_patterns::MATCH_EQUAL{return Some("bool".into());}
+    if name==celc_parser::FIELD_INDEX_MARKER{return Some("u64".into());}
     if name==list_patterns::MATCH_SHAPE{return self.infer(arguments.first()?,locals);}
     if let Some(ty)=self.infer_sequence_pattern(name,arguments,locals){return Some(ty);}
     if name==list_patterns::MATCH_UNWRAP{

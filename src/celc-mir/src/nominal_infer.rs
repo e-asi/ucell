@@ -83,6 +83,19 @@ impl State{
      if right_ty.as_ref()!=Some(&ty){return fail("repeated pattern bindings must have the same type");}
      return Ok(Some(Expr::Typed{ty,expression:Box::new(Expr::Call{callee:callee.clone(),arguments:vec![left,right]})}));
     }
+    if name==celc_parser::FIELD_INDEX_MARKER{
+     let [Expr::Record{name:struct_name,fields}]=arguments.as_slice() else{
+      return fail("field index requires #StructType.field");
+     };
+     let [(field_name,_)]=fields.as_slice() else{
+      return fail("field index requires a single field name");
+     };
+     let ty=Type{name:struct_name.clone(),arguments:Vec::new()};
+     let declared=self.struct_fields(&ty).ok_or_else(||Error(format!("unknown struct type {struct_name} in #{struct_name}.{field_name}")))?;
+     let idx=declared.iter().position(|p|p.name==*field_name)
+      .ok_or_else(||Error(format!("unknown field {field_name} in #{struct_name}.{field_name}")))?;
+     return Ok(Some(Expr::UnsignedInteger(idx as u64)));
+    }
     if name==list_patterns::MATCH_SHAPE{
      let [value,shape]=arguments.as_slice() else{return fail("pattern shape requires a subject and a shape");};
      let value=self.expr(value,locals,None)?;
