@@ -1,2 +1,2 @@
 // Scalar bool main uses its value as the exit status.
-main()->bool{return true;}
+main(): bool -> true.

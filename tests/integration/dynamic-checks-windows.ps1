@@ -58,6 +58,15 @@ try {
         Assert-Equal $records.Count 1 "Single result for $Source"
         return $records[0]
     }
+    $pasted = @'
+x = 20. y = x +
+22. y. quit().
+'@
+    $records = @(Invoke-Dynamic @('shell', '--json') $pasted)
+    $requests = @($records | Where-Object requestId)
+    Assert-Equal ($requests.requestId -join ',') '1,2,3' 'One response per period, including a draft continued on the next line'
+    Assert-Equal $requests[-1].result.value '42' 'Pasted requests execute in order'
+    Assert-Equal $records[-1].detail 'quit' 'A command after an expression is dispatched'
     $cases = @(
         @{ Source = 'examples/async-control/main.cer'; Type = 'String'; Value = 'branch!'; Stdout = '' },
         @{ Source = 'examples/async-calls/main.cer'; Type = 'String'; Value = 'hello!done'; Stdout = '-3relay=hello;leaf;17unit;sync;' },
@@ -482,7 +491,7 @@ quit().
     $lines = @((Invoke-Dynamic @('shell') $displaySession) -split '\r?\n' | Where-Object { $_.Length -gt 0 })
     $expectedLines = @(
         'checked: void', '[]', '[1, 2, 3]', '[0, 1, 2, 3]', '[[1, 2], [], [3]]',
-        '{[1, 2, 3], [[1, 2], [], [3]]}', '["line\n", "text"]', '["1","2","3"]'
+        '{[1, 2, 3], [[1, 2], [], [3]]}', '["line\n", "text"]', '[1, 2, 3]'
     )
     Assert-Equal ($lines -join "`n") ($expectedLines -join "`n") 'Shell text display of plain and nested lists'
     $record = @(Invoke-Dynamic @('run-project', 'examples/data-structures', 'list_prefix_patterns', '--json'))[0]

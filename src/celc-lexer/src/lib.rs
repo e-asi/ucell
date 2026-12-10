@@ -114,9 +114,17 @@ pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
 }
 
 pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
+ let mut tokens=Vec::new();
+ tokenize_into(input,&mut tokens)?;
+ Ok(tokens)
+}
+
+/// Retain token spans even on a lexical error so the shell can deliver complete
+/// submissions preceding or following an invalid one. Parsers use `tokenize`.
+pub fn tokenize_into(input:&str,tokens:&mut Vec<Token>)->Result<(),Vec<LexError>>{
+ tokens.clear();
  if input.len()>MAX_SOURCE_BYTES{return Err(vec![LexError{span:0..input.len(),message:"source byte budget exceeded".into()}]);}
  let mut pos=0;
- let mut tokens=Vec::new();
  let mut errors=Vec::new();
  while pos<input.len(){
   if errors.len()>=MAX_LEX_ERRORS{return Err(errors);}
@@ -322,7 +330,7 @@ pub fn tokenize(input:&str)->Result<Vec<Token>,Vec<LexError>>{
   tokens.push(Token{kind,span:start..pos});
  }
  tokens.push(Token{kind:Kind::Eof,span:pos..pos});
- if errors.is_empty(){Ok(tokens)}else{Err(errors)}
+ if errors.is_empty(){Ok(())}else{Err(errors)}
 }
 #[cfg(test)]
 mod tests{

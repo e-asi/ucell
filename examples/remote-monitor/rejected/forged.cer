@@ -1,2 +1,2 @@
 struct NodeMonitorRef { id:u64 }
-main()->u64 { return 0; }
+main(): u64 -> 0.

@@ -1,33 +1,30 @@
 actor Worker {
-    Double(n: i64) -> i64 {
-        std::time::sleep_ms(30);
-        n * 2
-    }
+    Double(n: i64): i64 ->
+        std::time::sleep_ms(30),
+        n * 2.
 }
 
 actor Client {
-    Read(worker: ActorRef<Worker>) -> Result<i64, String> {
-        reference = request(worker, Worker::Double(21));
+    Read(worker: ActorRef<Worker>): Result<i64, String> ->
+        reference = request(worker, Worker::Double(21)),
         first = receive reference of
             value -> value
         after 0 ->
             -1
-        end;
-        assert(first == -1);
+        end,
+        assert(first == -1),
 
         receive reference of
             value -> Ok(value)
         after 1000 ->
             Err("worker timed out")
-        end
-    }
+        end.
 }
 
-main() -> Result<i64, String> {
-    worker = spawn(Worker);
-    client = spawn(Client);
-    result = call(client, Client::Read(worker));
-    stop(client, Client);
-    stop(worker, Worker);
-    result
-}
+main(): Result<i64, String> ->
+    worker = spawn(Worker),
+    client = spawn(Client),
+    result = call(client, Client::Read(worker)),
+    stop(client, Client),
+    stop(worker, Worker),
+    result.

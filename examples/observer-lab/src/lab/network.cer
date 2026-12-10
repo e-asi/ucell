@@ -3,13 +3,11 @@ module lab.network;
 actor TcpReader {
     state { received: u64 = 0 }
 
-    on Start(socket: u64) -> Result<bool, String> {
-        return std::net::tcp_set_active(socket, 2, 0, 0, 4096);
-    }
+    Start(socket: u64): Result<bool, String> ->
+        std::net::tcp_set_active(socket, 2, 0, 0, 4096).
 
-    on TcpEvent(socket: u64, kind: u64, data: Binary) {
-        if kind == 0 -> begin state.received += len(data); end end
-    }
+    TcpEvent(socket: u64, kind: u64, data: Binary) ->
+        if kind == 0 -> begin state.received += len(data); end end.
 }
 
 actor SampleNetwork {
@@ -21,40 +19,37 @@ actor SampleNetwork {
         ws_listener: u64 = 0
     }
 
-    on Init(reader: ActorRef<TcpReader>) -> Result<{String, u64}, String> {
-        state.listener = std::net::tcp_listen("127.0.0.1:0")?;
-        state.address = std::net::tcp_local_addr(state.listener)?;
-        state.active = std::net::tcp_connect_timeout(clone(state.address), 1500)?;
-        accepted = std::net::tcp_accept_timeout(state.listener, 1500)?;
-        controlling_process(reader, TcpReader, accepted)?;
-        state.ws_listener = std::ws::listen("127.0.0.1:0", "", "")?;
-        address = std::ws::local_addr(state.ws_listener)?;
-        return Ok({address, accepted});
-    }
+    Init(reader: ActorRef<TcpReader>): Result<{String, u64}, String> ->
+        state.listener = std::net::tcp_listen("127.0.0.1:0")?,
+        state.address = std::net::tcp_local_addr(state.listener)?,
+        state.active = std::net::tcp_connect_timeout(clone(state.address), 1500)?,
+        accepted = std::net::tcp_accept_timeout(state.listener, 1500)?,
+        controlling_process(reader, TcpReader, accepted)?,
+        state.ws_listener = std::ws::listen("127.0.0.1:0", "", "")?,
+        address = std::ws::local_addr(state.ws_listener)?,
+        Ok({address, accepted}).
 
-    on Resize(count: u64) -> Result<u64, String> {
-        if count > 256 -> return Err("idle TCP pairs must be at most 256"); end
-        current = len(state.pairs);
+    Resize(count: u64): Result<u64, String> ->
+        if count > 256 -> return Err("idle TCP pairs must be at most 256"); end,
+        current = len(state.pairs),
         target = if count > current + 32 -> current + 32;
                     current > count + 32 -> current - 32;
-                    _ -> count end;
+                    _ -> count end,
         while len(state.pairs) < target {
             left = std::net::tcp_connect_timeout(clone(state.address), 1500)?;
             case std::net::tcp_accept_timeout(state.listener, 1500) of
                 Ok(right) -> vec_push(state.pairs, {left, right});
                 Err(error) -> std::net::tcp_close(left)?, return Err(error);
             end
-        }
+        },
         while len(state.pairs) > target {
             case vec_pop(state.pairs) of
                 Some({left, right}) -> std::net::tcp_close(left)?, std::net::tcp_close(right)?;
                 None -> return Err("TCP pair missing");
             end
-        }
-        return Ok(len(state.pairs));
-    }
+        },
+        Ok(len(state.pairs)).
 
-    on Pulse() -> Result<u64, String> {
-        return std::net::tcp_write_timeout(state.active, <<"observer-lab">>, 1500);
-    }
+    Pulse(): Result<u64, String> ->
+        std::net::tcp_write_timeout(state.active, <<"observer-lab">>, 1500).
 }

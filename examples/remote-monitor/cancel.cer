@@ -1,5 +1,4 @@
-main()->bool {
-    monitor=monitor_node("beta@host-b");
-    event=node_down(monitor,0);
-    return demonitor_node(monitor);
-}
+main(): bool ->
+    monitor=monitor_node("beta@host-b"),
+    event=node_down(monitor,0),
+    demonitor_node(monitor).

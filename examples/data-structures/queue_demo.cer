@@ -1,4 +1,4 @@
-module queue_demo;
+module queue_demo.
 import std.queue;
 
 main(): u64 ->

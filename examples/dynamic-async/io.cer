@@ -1,4 +1,3 @@
-main()->Result<String,String> {
-    text:Result<String,String>=std::fs::read_text("message.txt",4096);
-    return text;
-}
+main(): Result<String,String> ->
+    text:Result<String,String>=std::fs::read_text("message.txt",4096),
+    text.

@@ -1,22 +1,20 @@
-module generic_values;
+module generic_values.
 import protocol.versioned;
 import service.shared_values;
 
 struct Task<T>{run:Fn<Result<T,String>>}
-task<T>(value:T)->Result<Task<T>,String>{
-    cell:Shared<Versioned<T>>=store(versioned(value,1))?;
-    return Ok(Task{run:fn[cell:Shared<Versioned<T>>]()->Result<T,String>{
-        std::time::sleep_ms(0);
-        item:Versioned<T>=snapshot(cell)?;
-        return Ok(item.value);
-    }});
-}
-main()->Result<String,String>{
-    values:Vec<String>=vec_new();vec_push(values,"one");
-    cell:Shared<Versioned<Vec<String>>>=store(versioned(values,1))?;
-    copied:Versioned<Vec<String>>=snapshot(cell)?;vec_push(copied.value,"two");
-    original:Versioned<Vec<String>>=snapshot(cell)?;assert(len(original.value)==1);assert(len(copied.value)==2);close_value(cell);
-    missing:Lookup<String>=Lookup::<String>::Missing;
-    case missing of Lookup::Missing -> begin end; Lookup::Found(item) -> return Err(item.value); end
-    job:Task<String>=task("job")?;callback=job.run;return callback();
-}
+task<T>(value:T): Result<Task<T>,String> ->
+    cell:ActorRef<ValueCell<Versioned<T>>>=store(versioned(value,1))?,
+    Ok(Task{run:fn[cell:ActorRef<ValueCell<Versioned<T>>>](): Result<T,String> ->
+        std::time::sleep_ms(0),
+        item:Versioned<T>=snapshot(cell)?,
+        Ok(item.value)
+    end}).
+main(): Result<String,String> ->
+    values:Vec<String>=vec_new(), vec_push(values,"one"),
+    cell:ActorRef<ValueCell<Versioned<Vec<String>>>>=store(versioned(values,1))?,
+    copied:Versioned<Vec<String>>=snapshot(cell)?, vec_push(copied.value,"two"),
+    original:Versioned<Vec<String>>=snapshot(cell)?, assert(len(original.value)==1), assert(len(copied.value)==2), close_value(cell),
+    missing:Lookup<String>=Lookup::<String>::Missing,
+    case missing of Lookup::Missing -> begin end; Lookup::Found(item) -> return Err(item.value); end,
+    job:Task<String>=task("job")?, callback=job.run, callback().

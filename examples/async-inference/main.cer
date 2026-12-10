@@ -1,32 +1,28 @@
 // Root lets use ordinary HIR inference before async frames are constructed.
 struct Message { text:String }
 
-advance(value:u64)->u64 {
-    next=value+1;
-    std::time::sleep_ms(0);
-    return next;
-}
+advance(value:u64): u64 ->
+    next=value+1,
+    std::time::sleep_ms(0),
+    next.
 
-prepare(value:u64)->Result<Message,String> {
-    label=Message{text:"inferred"};
-    next=advance(value);
-    print_u64(next);
-    return Ok(label);
-}
+prepare(value:u64): Result<Message,String> ->
+    label=Message{text:"inferred"},
+    next=advance(value),
+    print_u64(next),
+    Ok(label).
 
-main()->Result<Message,String> {
-    seed:u64=4;
-    answer=prepare(seed);
-    std::time::sleep_ms(0);
-    return answer;
-}
+main(): Result<Message,String> ->
+    seed:u64=4,
+    answer=prepare(seed),
+    std::time::sleep_ms(0),
+    answer.
 
 actor Counter {
     state { value:u64=0 }
-    Next()->u64 {
-        current=state.value;
-        next=advance(current);
-        state.value=next;
-        return next;
-    }
+    Next(): u64 ->
+        current=state.value,
+        next=advance(current),
+        state.value=next,
+        next.
 }

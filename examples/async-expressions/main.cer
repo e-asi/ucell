@@ -1,11 +1,10 @@
-mark(label:String,value:i64)->i64{print(label);return value;}
-pair(a:i64,b:i64)->i64{return a*10+b;}
-number(label:String,value:i64)->i64{print(label);std::time::sleep_ms(0);return value;}
-main()->i64{
- value=mark("a",2)+number("b",3)*number("c",4);
- value+=number("d",1);
- nested=number("g",pair(mark("e",1),number("f",2)));
+mark(label:String,value:i64): i64 -> print(label), value.
+pair(a:i64,b:i64): i64 -> a*10+b.
+number(label:String,value:i64): i64 -> print(label), std::time::sleep_ms(0), value.
+main(): i64 ->
+ value=mark("a",2)+number("b",3)*number("c",4),
+ value+=number("d",1),
+ nested=number("g",pair(mark("e",1),number("f",2))),
  if number("h",value)>10 andalso pair(number("i",1),2)==12 -> 
   return value+nested+pair(mark("j",2),number("k",3));
-  end return 0;
-}
+  end, 0.

@@ -16,19 +16,8 @@ fn main(){
         .expect("Counter v1 .cer source");
     let old=Arc::new(ActorPlan::compile(&previous,"Counter",1)
         .expect("v1 typed MIR"));
-    let updated=parse(r#"
-        actor Counter {
-            state {
-                count:u64=0
-                previous:u64=99
-            }
-            on Put(next:u64)->u64 {
-                state.previous=state.count;
-                state.count=next;
-                return state.previous;
-            }
-        }
-    "#).expect("Counter v2 .cer source");
+    let updated=parse(include_str!("../../program-v2.cer"))
+        .expect("Counter v2 .cer source");
     let next=Arc::new(ActorPlan::compile(&updated,"Counter",2)
         .expect("v2 typed MIR"));
     let mut vm=Vm::new(2,1).expect("VM runtime");

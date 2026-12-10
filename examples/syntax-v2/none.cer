@@ -1,15 +1,12 @@
-module none_test;
+module none_test.
 
-empty() -> Option<i64> {
-    None
-}
+empty(): Option<i64> ->
+    None.
 
-zero() -> Option<i64> {
-    Some(0)
-}
+zero(): Option<i64> ->
+    Some(0).
 
-main() -> i64 {
-    blank: Option<i64> = None;
-    known: Option<i64> = Some(5);
-    return 0;
-}
+main(): i64 ->
+    blank: Option<i64> = None,
+    known: Option<i64> = Some(5),
+    0.

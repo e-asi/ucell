@@ -1,68 +1,65 @@
 // Source-first iteration example; runtime debugging is deferred.
 struct Document { title:String }
 
-count_values<T>(values:Vec<T>)->u64 {
-    count:u64=0;
-    for _ in values { count+=1; }
-    count
-}
-sum_window(values:[i64])->i64 {
-    total:i64=0;
+count_values<T>(values:Vec<T>): u64 ->
+    count:u64=0,
+    for _ in values { count+=1; },
+    count.
+sum_window(values:[i64]): i64 ->
+    total:i64=0,
     for value in values {
         if value<0  -> begin  continue;  end end
         total+=value;
         if total>=100  -> begin  break;  end end
-    }
-    total
-}
-main()->i64 {
-    source:Vec<i64>=vec_from([1,2,3]);
-    visited:u64=0;
-    total:i64=0;
+    },
+    total.
+main(): i64 ->
+    source:Vec<i64>=vec_from([1,2,3]),
+    visited:u64=0,
+    total:i64=0,
     for value in source {
         total+=value;
         visited+=1;
         // The original collection can change while its snapshot is read.
         vec_push(source,99);
-    }
-    print_i64(total);
-    print("; visited=");
-    print_u64(visited);
-    print("; source length=");
-    print_u64(len(source));
-    print("\n");
-    print_u64(count_values(clone(source)));
-    print("\n");
+    },
+    print_i64(total),
+    print("; visited="),
+    print_u64(visited),
+    print("; source length="),
+    print_u64(len(source)),
+    print("\n"),
+    print_u64(count_values(clone(source))),
+    print("\n"),
 
-    docs:Vec<Document>=vec_new();
-    vec_push(docs,Document{title:"first"});
-    vec_push(docs,Document{title:"second"});
-    titles:Vec<String>=vec_new();
+    docs:Vec<Document>=vec_new(),
+    vec_push(docs,Document{title:"first"}),
+    vec_push(docs,Document{title:"second"}),
+    titles:Vec<String>=vec_new(),
     for doc in docs {
         str_push(doc.title," snapshot");
         vec_push(titles,doc.title);
-    }
-    print(docs[0].title);
-    print("; ");
-    for title in titles { print(title);print("; "); }
-    print("\n");
+    },
+    print(docs[0].title),
+    print("; "),
+    for title in titles { print(title);print("; "); },
+    print("\n"),
 
-    pairs:i64=0;
+    pairs:i64=0,
     for left in [1,2] {
         for right in [3,4] {
             if right==3  -> begin  continue;  end end
             pairs+=left*right;
         }
-    }
-    print_i64(pairs);
-    print("\n");
+    },
+    print_i64(pairs),
+    print("\n"),
 
-    values=[2,-1,5,7];
-    print_i64(sum_window(values[1..]));
-    print("\n");
-    count:u64=0;
-    for _ in values { count+=1; }
-    print_u64(count);
-    print("\n");
-    return 0;
-}
+    values=[2,-1,5,7],
+    print_i64(sum_window(values[1..])),
+    print("\n"),
+    count:u64=0,
+    for _ in values { count+=1; },
+    print_u64(count),
+    print("\n"),
+    0.

@@ -1,27 +1,23 @@
 module service.shared_callbacks;
+import service.shared_counter;
 
 struct Actions{
-    cell:Shared<u64>,
     add:Fn<u64,Result<u64,String>>,
     read:Fn<Result<u64,String>>
 }
 actor Creator{
-    Create(initial:u64)->Result<Actions,String>{
-        counter:Shared<u64>=shared_new(initial)?;
-        return Ok(Actions{
-            cell:counter,
-            add:fn[counter:Shared<u64>](delta:u64)->Result<u64,String>{
-                std::time::sleep_ms(0);
-                return shared_add(counter,delta);
-            },
-            read:fn[counter:Shared<u64>]()->Result<u64,String>{return shared_get(counter);}
-        });
-    }
+    Create(counter:u64): Actions ->
+        Actions{
+            add:fn[counter:u64](delta:u64): Result<u64,String> ->
+                std::time::sleep_ms(0),
+                increment(counter,delta)
+            end,
+            read:fn[counter:u64](): Result<u64,String> -> counter_value(counter) end
+        }.
 }
 actor Worker{
-    Run(add:Fn<u64,Result<u64,String>>,count:u64)->Result<u64,String>{
-        index:u64=0;
-        while index<count{add(1)?;index+=1;}
-        return Ok(index);
-    }
+    Run(add:Fn<u64,Result<u64,String>>,count:u64): Result<u64,String> ->
+        index:u64=0,
+        while index<count{add(1)?;index+=1;},
+        Ok(index).
 }

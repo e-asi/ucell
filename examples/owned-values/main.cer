@@ -2,12 +2,11 @@
 struct Document { title:String, tags:Vec<String> }
 enum Outcome { Empty, Loaded(Document), Failed(String) }
 
-document()->Document {
-    tags:Vec<String>=vec_new();
-    vec_push(tags,"language");
-    Document{title:"cel",tags:tags}
-}
-describe(outcome:Outcome) {
+document(): Document ->
+    tags:Vec<String>=vec_new(),
+    vec_push(tags,"language"),
+    Document{title:"cel",tags:tags}.
+describe(outcome:Outcome) ->
     case outcome of
         Outcome::Empty -> print("empty\n");
         Outcome::Loaded(item) -> 
@@ -17,37 +16,35 @@ describe(outcome:Outcome) {
             print("\n")
        ;
         Outcome::Failed(message) -> print(message),print("\n")
-    end
-}
-main()->i64 {
-    doc=document();
-    doc.title=str_concat(doc.title," development");
-    vec_push(doc.tags,"heap values");
-    backup=clone(doc);
+    end.
+main(): i64 ->
+    doc=document(),
+    doc.title=str_concat(doc.title," development"),
+    vec_push(doc.tags,"heap values"),
+    backup=clone(doc),
 
-    library:Vec<Document>=vec_new();
-    vec_push(library,doc);
-    vec_push(library[0].tags,"ownership");
-    vec_extend(library,library);
-    vec_reverse(library);
-    vec_swap(library,0,1);
-    vec_truncate(library,1);
-    popped:Option<Document>=vec_pop(library);
+    library:Vec<Document>=vec_new(),
+    vec_push(library,doc),
+    vec_push(library[0].tags,"ownership"),
+    vec_extend(library,library),
+    vec_reverse(library),
+    vec_swap(library,0,1),
+    vec_truncate(library,1),
+    popped:Option<Document>=vec_pop(library),
     case popped of
         Some(item) -> describe(Outcome::Loaded(item));
         None -> describe(Outcome::Empty)
-    end
-    describe(Outcome::Loaded(backup));
+    end,
+    describe(Outcome::Loaded(backup)),
 
-    batches:Vec<Vec<String>>=vec_new();
-    row:Vec<String>=vec_new();
-    vec_push(row,"nested");
-    vec_push(batches,row);
-    vec_push(batches[0],"updated");
-    print_u64(len(batches[0]));
-    print("\n");
-    print_bool(vec_is_empty(library));
-    print("\n");
-    describe(Outcome::Failed("finished"));
-    return 0;
-}
+    batches:Vec<Vec<String>>=vec_new(),
+    row:Vec<String>=vec_new(),
+    vec_push(row,"nested"),
+    vec_push(batches,row),
+    vec_push(batches[0],"updated"),
+    print_u64(len(batches[0])),
+    print("\n"),
+    print_bool(vec_is_empty(library)),
+    print("\n"),
+    describe(Outcome::Failed("finished")),
+    0.

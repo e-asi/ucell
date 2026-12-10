@@ -14,7 +14,7 @@ actor Counter {
         latest:Option<Result<u64,bool>>=None()
     }
 
-    Advance(limit:u64)->Option<Result<u64,bool>> {
+    Advance(limit:u64): Option<Result<u64,bool>> ->
         while state.step<limit {
             state.step+=1;
             if state.step==3  -> begin
@@ -24,18 +24,15 @@ actor Counter {
             if state.step==9  -> begin
                 break;
              end end
-        }
-        return state.latest;
-    }
+        },
+        state.latest.
 
-    Divide(value:u64)->Option<Result<u64,bool>> {
-        state.step=state.step/value;
-        state.latest=Some(Ok(state.step));
-        return state.latest;
-    }
+    Divide(value:u64): Option<Result<u64,bool>> ->
+        state.step=state.step/value,
+        state.latest=Some(Ok(state.step)),
+        state.latest.
 
-    Negate(value:i64)->bool {
-        negated:i64=-value;
-        return negated<0;
-    }
+    Negate(value:i64): bool ->
+        negated:i64=-value,
+        negated<0.
 }

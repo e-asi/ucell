@@ -2,6 +2,8 @@
 
 命令和提示符见 [Shell 指南](../../docs/guide/Shell.md)。本目录为可以逐行输入或通过 stdin 提交的会话。
 
+在交互终端输入 `twice(x: i64): i64 ->` 后按回车，再输入 `x * 2.`。提交前可按 ↑ 返回第一行修改，提交后也可按 ↑ 调回整个函数。输入 `tw` 后按 Tab 可补全刚定义的名字。
+
 ```powershell
 Get-Content -Raw examples/shell/session.txt | .\target\debug\cel.exe shell
 Get-Content -Raw examples/shell/module-session.txt |

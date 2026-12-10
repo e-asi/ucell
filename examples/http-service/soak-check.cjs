@@ -1,4 +1,5 @@
 // Windows F6 paced service soak. Same HTTP service; no throughput measurement.
+const { replaceOnce } = require('./fixture-source.cjs');
 const fs=require('fs'),path=require('path'),net=require('net'),http=require('http'),crypto=require('crypto'),assert=require('assert/strict'),{spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),native=process.argv.includes('--native');
 function option(name,fallback,min,max){const at=process.argv.indexOf(name),value=at<0?fallback:Number(process.argv[at+1]);assert(Number.isFinite(value)&&value>=min&&value<=max,name);return value;}
@@ -11,7 +12,8 @@ const binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/de
 const work=fs.mkdtempSync(path.join(root,'target',`http-soak-${native?'native':'managed'}-`)),nativeDir=path.join(work,'native'),bundle=path.join(work,'next.arb');
 const pause=ms=>new Promise(r=>setTimeout(r,ms)),relative=file=>path.relative(root,file).split(path.sep).join('/');
 const limits={privateGrowthBytes:32*1024*1024,privateTailGrowthBytes:8*1024*1024,privateTailSlopeBytesPerMinute:512*1024,handleGrowth:8,threadGrowth:2,maxActors:16};
-const metadata={started:new Date().toISOString(),backend:native?'native':'managed',binary,binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),seconds,warmupSeconds:warmup,sampleSeconds:interval,updates,stableSchema,primeWatch,observeMemory,auditNative,limits,benchmarks:false,fullTests:false,linux:false,crossMachine:false};
+const workers=2;
+const metadata={started:new Date().toISOString(),backend:native?'native':'managed',binary,binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),workers,seconds,warmupSeconds:warmup,sampleSeconds:interval,updates,stableSchema,primeWatch,observeMemory,auditNative,limits,benchmarks:false,fullTests:false,linux:false,crossMachine:false};
 assert.equal(process.platform,'win32');fs.writeFileSync(path.join(work,'run.json'),JSON.stringify(metadata,null,2)+'\n');
 fs.mkdirSync(path.join(work,'package/src'),{recursive:true});fs.mkdirSync(path.join(work,'package/metadata'),{recursive:true});
 const seed=Buffer.alloc(32,95),key=crypto.createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]),format:'der',type:'pkcs8'});
@@ -20,14 +22,14 @@ fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-soak-fixture"\
 fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'CEL-SOURCE-SPAWN-1\nhttp|src/main.cer|Server|1|Run|io|-\n');
 const original=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');
 function source(counter){
- let text=original.replace('@id(2) requests:u64=0;','@id(2) requests:u64=0;@id(3) cache:Option<Shared<String>>=None;'+(counter>=2||stableSchema?`@id(4) published:u64=${Math.max(2,counter)};`:''));
- text=text.replace('state.requests+=1;',`state.requests+=1;
- scratch:Shared<String>=shared_new(clone(method))?;
- case state.cache of Some(cell) -> begin assert(str_eq(shared_get(cell)?,"persistent-soak-root")); end; None -> begin state.cache=Some(shared_new("persistent-soak-root")?); end end
- if str_eq(target,"/__soak_timeout") -> begin std::time::sleep_ms(4000);return text_response(200,shared_get(scratch)?,close); end end
- assert(str_eq(shared_get(scratch)?,method));
- if str_eq(target,"/__soak_fail") -> begin assert(false); end end `);
- text=text.replace('"ok"=>std::json::boolean(true)',`"ok"=>std::json::boolean(true),"version"=>std::json::unsigned(${counter})`+(counter>=2||stableSchema?',"migration"=>std::json::unsigned(state.published)':''));
+ let text=replaceOnce(original, 'requests:u64=0;','requests:u64=0;cache:String="";'+(counter>=2||stableSchema?`published:u64=${Math.max(2,counter)};`:''));
+ text=replaceOnce(text, 'state.requests+=1,',`state.requests+=1,
+ scratch=str_concat(clone(method),"-scratch"),
+ if str_eq(state.cache,"") -> state.cache="created-by-v${counter}" end,
+ assert(str_eq(state.cache,"created-by-v1")),
+ if str_eq(target,"/__soak_timeout") -> std::time::sleep_ms(4000), return text_response(200,scratch,close); end,
+ if str_eq(target,"/__soak_fail") -> assert(false) end,`);
+ text=replaceOnce(text, '"ok"=>std::json::boolean(true)',`"ok"=>std::json::boolean(true),"version"=>std::json::unsigned(${counter}),"cache"=>std::json::string(clone(state.cache)),"snapshot"=>std::json::string(scratch)`+(counter>=2||stableSchema?',"migration"=>std::json::unsigned(state.published)':''));
  assert.notEqual(text,original);return text;
 }
 let child,closed=false,exitCode,stdout='',stderrTail='',events=[],eventNumber=0,sequence=0,lastRecord=null,paused=false,inRound=false,stopping=false,workError,workload;
@@ -57,10 +59,21 @@ async function round(){
  if(index%7===0)await new Promise((resolve,reject)=>{const socket=net.connect(port,'127.0.0.1');socket.on('error',reject);socket.on('connect',()=>{socket.end('POST /echo HTTP/1.1\r\nHost: soak\r\nContent-Length: 100\r\n\r\nx');});socket.on('close',resolve);socket.setTimeout(2000,()=>socket.destroy());});
 }
 async function stopTraffic(){paused=true;await until(()=>!inRound,'workload did not quiesce',20000);}
-function processSample(){const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-File',path.join(__dirname,'soak-sample.ps1'),'-TargetProcessId',String(child.pid),'-NativeDirectory',nativeDir],{cwd:root,windowsHide:true,encoding:'utf8',timeout:15000});assert.equal(result.status,0,result.stdout+result.stderr);return JSON.parse(result.stdout);}
+function processSample(){
+ const args=['-NoProfile','-NonInteractive','-File',path.join(__dirname,'soak-sample.ps1'),'-TargetProcessId',String(child.pid),'-NativeDirectory',nativeDir];
+ const options={cwd:root,windowsHide:true,encoding:'utf8',timeout:15000};
+ let result=spawnSync('pwsh.exe',args,options);
+ if(result.error?.code==='ENOENT')result=spawnSync('powershell.exe',args,options);
+ assert.ifError(result.error);assert.equal(result.status,0,result.stdout+result.stderr);return JSON.parse(result.stdout);
+}
 async function checkpoint(label,version){
- await stopTraffic();const after=eventNumber-1;
- const live=await until(()=>event(e=>e.event==='service_status'&&e.version===String(version)&&e.shared.live===1&&e.io?.sockets===1&&e.waits.ready===0&&e.waits.replyBytes===0&&e.actors.every(a=>a.status!=='busy'),after),'resources did not settle');
+ await stopTraffic();
+ const health=JSON.parse(await request('GET','/health'));
+ assert.equal(health.version,version);
+ assert.equal(health.cache,'created-by-v1');
+ assert.equal(health.snapshot,'GET-scratch');
+ const after=eventNumber-1;
+ const live=await until(()=>event(e=>e.event==='service_status'&&e.version===String(version)&&e.io?.sockets===1&&e.io.inflight===workers&&e.io.businessInflight===0&&e.waits.ready===0&&e.waits.replyBytes===0&&e.actors.every(a=>a.status!=='busy'),after),'resources did not settle');
  let allocation;
  if(events.some(e=>e.event==='allocation_status')){const beforeAllocation=eventNumber-1;allocation=await until(()=>event(e=>e.event==='allocation_status',beforeAllocation),'idle allocation sample',15000);}
  if(auditNative){
@@ -69,12 +82,15 @@ async function checkpoint(label,version){
   assert.equal(audit.unknownFrees,0,'unmatched native free');assert.equal(audit.duplicateAllocations,0,'duplicate native allocation');assert.equal(audit.invalidScopes,0,'unbalanced native invocation');assert.equal(audit.activeScopes,0,'native invocation remained active at idle');
  }
  const os=processSample(),sample={label,seconds:(Date.now()-started)/1000,rounds:sequence,version,os,runtime:live,allocation};samples.push(sample);fs.appendFileSync(path.join(work,'samples.jsonl'),JSON.stringify(sample)+'\n');
- assert.equal(os.pid,child.pid);assert.equal(live.shared.live,1);assert.equal(live.lifecycle.actors,6);assert.equal(live.lifecycle.children,2);assert.equal(live.waits.pending,4);assert.equal(live.waits.registered,4);assert(live.waits.deadlineEntries<=limits.maxActors*8);assert(live.shared.collected>=sequence*3,'temporary Shared cells remain rooted');
- const cells=live.actors.filter(actor=>actor.actor.startsWith('__cel_shared_actor_'));assert.equal(cells.length,1);
- const firstCell=samples[0].runtime.actors.find(actor=>actor.actor.startsWith('__cel_shared_actor_'));assert.equal(cells[0].id,firstCell.id,'persistent Shared identity changed');
- if(baseline){assert.equal(os.startedUtc,baseline.os.startedUtc,'process identity changed');assert(os.handles<=baseline.os.handles+limits.handleGrowth,'handle growth');assert(os.threads<=baseline.os.threads+limits.threadGrowth,'thread growth');memoryCheck(os.privateBytes<=baseline.os.privateBytes+limits.privateGrowthBytes,'private memory exceeded warm baseline');assert(os.privateBytes<=512*1024*1024,'diagnostic safety ceiling');assert(live.shared.roots<=baseline.runtime.shared.roots+4,'Shared root leases grew');}
+ assert.equal(os.pid,child.pid);assert.equal(live.lifecycle.actors,5);assert.equal(live.lifecycle.children,2);assert.equal(live.waits.pending,4);assert.equal(live.waits.registered,4);assert(live.waits.deadlineEntries<=limits.maxActors*8);
+ const records=live.actors.filter(actor=>actor.actor==='Records');
+ assert.equal(records.length,1);
+ const firstRecords=samples[0].runtime.actors.find(actor=>actor.actor==='Records');
+ assert.equal(records[0].id,firstRecords.id,'Records Actor identity changed');
+ assert.equal(live.io.requestBytes,samples[0].runtime.io.requestBytes,'idle listener I/O reservations grew');
+ if(baseline){assert.equal(os.startedUtc,baseline.os.startedUtc,'process identity changed');assert(os.handles<=baseline.os.handles+limits.handleGrowth,'handle growth');assert(os.threads<=baseline.os.threads+limits.threadGrowth,'thread growth');memoryCheck(os.privateBytes<=baseline.os.privateBytes+limits.privateGrowthBytes,'private memory exceeded warm baseline');assert(os.privateBytes<=512*1024*1024,'diagnostic safety ceiling');}
  if(native){assert.equal(os.nativeModules.length,1,'old native module remained loaded');assert(live.actors.every(a=>a.version===String(version)),'Actor retained an old version');}
- console.log(JSON.stringify({directory:relative(work),backend:metadata.backend,label,seconds:Math.round(sample.seconds),rounds:sequence,version,privateMiB:+(os.privateBytes/1048576).toFixed(2),handles:os.handles,threads:os.threads,shared:live.shared,nativeModules:os.nativeModules.length,allocation,memoryViolations:memoryViolations.length}));paused=false;return sample;
+ console.log(JSON.stringify({directory:relative(work),backend:metadata.backend,label,seconds:Math.round(sample.seconds),rounds:sequence,version,privateMiB:+(os.privateBytes/1048576).toFixed(2),handles:os.handles,threads:os.threads,recordsId:records[0].id,nativeModules:os.nativeModules.length,allocation,memoryViolations:memoryViolations.length}));paused=false;return sample;
 }
 function memoryTrend(){
  const steady=samples.filter(s=>s.label!=='cold'&&s.seconds>=warmup),tail=steady.filter(s=>s.seconds>=seconds*.6),median=values=>{values.sort((a,b)=>a-b);return values[Math.floor(values.length/2)];};
@@ -84,8 +100,8 @@ function memoryTrend(){
  const slope=variance?covariance/variance:0;memoryCheck(last-first<=limits.privateTailGrowthBytes,'late private memory growth');memoryCheck(slope<=limits.privateTailSlopeBytesPerMinute,'late private memory slope');return {evaluated:true,samples:tail.length,firstMedianBytes:first,lastMedianBytes:last,growthBytes:last-first,slopeBytesPerMinute:slope};
 }
 async function main(){
- port=await openPort();const initial=path.join(work,'initial.cer');fs.writeFileSync(initial,source(1));if(primeWatch)await sign(source(1),1);const config=path.join(work,'service.conf');fs.writeFileSync(config,`[server]\nhost=127.0.0.1\nport=${port}\n[service]\nworkers=2\nrequest_ms=5000\nwrite_ms=1000\n`);
- const args=['run',initial,'--allow-io','--service','--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','1500','--max-actors',String(limits.maxActors),'--service-status-ms','1000','--upgrade-bundle',bundle,'--upgrade-trust','fixture-only='+path.join(work,'fixture.pub'),'--upgrade-entry','http','--json'];if(native)args.push('--native-segments',nativeDir);args.push('--',relative(config));
+ port=await openPort();const initial=path.join(work,'initial.cer');fs.writeFileSync(initial,source(1));if(primeWatch)await sign(source(1),1);const config=path.join(work,'service.conf');fs.writeFileSync(config,`[server]\nhost=127.0.0.1\nport=${port}\n[service]\nworkers=${workers}\nrequest_ms=5000\nwrite_ms=1000\n`);
+ const args=['run',initial,'--allow-io','--service','--workers',String(workers),'--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','1500','--max-actors',String(limits.maxActors),'--service-status-ms','1000','--upgrade-bundle',bundle,'--upgrade-trust','fixture-only='+path.join(work,'fixture.pub'),'--upgrade-entry','http','--json'];if(native)args.push('--native-segments',nativeDir);args.push('--',relative(config));
  child=spawn(binary,args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});child.stdout.on('data',b=>stdout+=b);let lines='';child.stderr.on('data',b=>{stderrFile.write(b);stderrTail=(stderrTail+b).slice(-16000);lines+=b;for(;;){const at=lines.indexOf('\n');if(at<0)break;const line=lines.slice(0,at).trim();lines=lines.slice(at+1);if(line.startsWith('{'))try{const value=JSON.parse(line);events.push({...value,observed:eventNumber++});if(events.length>512)events.shift();}catch{}}});
  exit=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{closed=true;exitCode=code;resolve(code);});});
  await until(async()=>{try{await request('GET','/health');return true;}catch(error){check();return false;}},'service startup',90000);started=Date.now();await round();
@@ -103,7 +119,7 @@ async function main(){
  assert.equal(applied,updates);stopping=true;await stopTraffic();await workload;check();await checkpoint('final',version);paused=true;
  const trend=memoryTrend(),before=eventNumber-1;await sign(source(version+100),version);await until(()=>event(e=>e.event==='publication'&&!e.ok,before),'replay rejection');assert.equal(JSON.parse(await request('GET','/health')).version,version);
  await request('POST','/shutdown');assert.equal(await Promise.race([exit,pause(10000).then(()=>{throw Error('shutdown deadline');})]),0);assert(JSON.parse(stdout).ok);
- const stopped=event(e=>e.event==='service_stopped');assert(stopped);assert.deepEqual(stopped.actors,[]);assert.equal(stopped.shared.live,0);assert.equal(stopped.shared.roots,0);assert.equal(stopped.waits.registered,0);assert.equal(stopped.waits.replyBytes,0);assert.equal(stopped.waits.deadlineEntries,0);
+ const stopped=event(e=>e.event==='service_stopped');assert(stopped);assert.deepEqual(stopped.actors,[]);assert.equal(stopped.io,null,'I/O driver remained attached');assert.equal(stopped.waits.registered,0);assert.equal(stopped.waits.replyBytes,0);assert.equal(stopped.waits.deadlineEntries,0);
  const nativeStopped=event(e=>e.event==='native_allocation_stopped')?.native;
  if(auditNative){assert(nativeStopped,'final native allocation snapshot missing');assert.equal(nativeStopped.retiredImages,updates+1);memoryCheck(nativeStopped.liveBlocks===0,'native allocations remain after shutdown');assert.equal(nativeStopped.activeScopes,0);assert.equal(nativeStopped.unknownFrees,0);}
  const listener=net.createServer();await new Promise((resolve,reject)=>{listener.once('error',reject);listener.listen(port,'127.0.0.1',resolve);});await new Promise(r=>listener.close(r));

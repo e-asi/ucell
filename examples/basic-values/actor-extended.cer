@@ -1,19 +1,17 @@
 actor Worker {
-    Echo(packet: {char, i128, Map<atom, u128>}) -> {char, i128, Map<atom, u128>} {
-        packet
-    }
+    Echo(packet: {char, i128, Map<atom, u128>}): {char, i128, Map<atom, u128>} ->
+        packet.
 }
 
-main() -> {char, i128, Map<atom, u128>} {
-    values: Map<atom, u128> = #{'limit' => 340282366920938463463374607431768211455};
-    worker = spawn(Worker);
-    reference = request(worker, Worker::Echo({c'λ', -18446744073709551616, values}));
+main(): {char, i128, Map<atom, u128>} ->
+    values: Map<atom, u128> = #{'limit' => 340282366920938463463374607431768211455},
+    worker = spawn(Worker),
+    reference = request(worker, Worker::Echo({c'λ', -18446744073709551616, values})),
     answer = receive reference of
         packet -> packet;
         Err(reason) -> {c'e', 0, map_new()}
     after 1000 ->
         {c't', 0, map_new()}
-    end;
-    stop(worker, Worker);
-    answer
-}
+    end,
+    stop(worker, Worker),
+    answer.

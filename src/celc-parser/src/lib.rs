@@ -574,19 +574,8 @@ impl Parser<'_>{
     continue;
    }
    let is_branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
-   let mut statement=self.statement()?;
-   if is_branch{
-    if let Statement::Expr(Expr::Case{scrutinee,arms})=statement{
-     // Preserve the existing statement lowering for branches whose values
-     // are discarded. Keep expression branches at a value-producing tail.
-     statement=match (&tail,self.at(close)){
-      (BlockTail::Value,true)=>Statement::Expr(Expr::Case{scrutinee,arms}),
-      (BlockTail::Return,true)=>Self::lower_case(*scrutinee,arms,true),
-      _=>Self::lower_case(*scrutinee,arms,false),
-     };
-    }
-   }
-   statements.push(statement);
+   let statement=self.statement()?;
+   statements.push(if is_branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
   }
   self.expect(close)?;Ok(statements)
  }
@@ -1097,16 +1086,23 @@ impl Parser<'_>{
    else if self.starts_return_statement(){
     self.advance();
     let value=if self.at(",")||self.at(close){None}else{Some(self.expression(0)?)};
-    body.push(Statement::Return(value));
+    body.push(match value{
+     Some(Expr::Case{scrutinee,arms})=>Self::lower_case(*scrutinee,arms,true),
+     other=>Statement::Return(other),
+    });
    }else if self.at("while")||self.at("for")||self.at("begin"){
     body.push(self.statement()?);
    }else if self.eat("break"){body.push(Statement::Break);}
    else if self.eat("continue"){body.push(Statement::Continue);}
-   else if self.at("if"){
-    let conditional=self.conditional()?;
-    if conditional.has_value(){body.push(Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?));}
-    else{body.push(conditional.into_statement());}
-   }else{body.push(Statement::Expr(self.expression(0)?));}
+   else{
+    let branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
+    let statement=if self.at("if"){
+     let conditional=self.conditional()?;
+     if !self.at(",")&&conditional.has_value(){Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?)}
+     else{conditional.into_statement()}
+    }else{Statement::Expr(self.expression(0)?)};
+    body.push(if branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
+   }
    if !self.eat(","){break;}
   }
   self.expect(close)?;
@@ -1421,6 +1417,13 @@ impl Parser<'_>{
    expressions
   };
   Ok((body,control))
+ }
+ fn branch_statement(statement:Statement,tail:&BlockTail,last:bool)->Statement{
+  match statement{
+   Statement::Expr(Expr::Case{scrutinee,arms}) if !(last&&matches!(tail,BlockTail::Value))=>
+    Self::lower_case(*scrutinee,arms,last&&matches!(tail,BlockTail::Return)),
+   other=>other,
+  }
  }
  fn lower_case(scrutinee:Expr,mut arms:Vec<MatchArm>,returns_value:bool)->Statement{
   for arm in &mut arms{
@@ -2671,6 +2674,13 @@ mod tests{
   assert_eq!(p.module,Some("m".into()));
   let Item::Function(f)=&p.items[0] else{panic!("function expected");};
   assert!(matches!(f.body[0],Statement::Let{..}));
+ }
+ #[test]
+ fn arrow_and_legacy_bodies_lower_nested_branch_returns_consistently(){
+  let branches="case v of Some(inner) -> begin case inner of Ok(n) -> return n; Err(_) -> return 1; end end; None -> return 0; end";
+  let modern=parse(&format!("value(v:Option<Result<i64,bool>>): i64 -> {branches}.")).unwrap();
+  let legacy=parse(&format!("fn value(v:Option<Result<i64,bool>>) -> i64 {{ {branches} }}")).unwrap();
+  assert_eq!(modern.items,legacy.items);
  }
  #[test]
  fn actor_state_version_is_retained_and_unknown_attributes_fail_closed(){

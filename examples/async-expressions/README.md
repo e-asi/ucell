@@ -2,10 +2,11 @@
 
 普通动态 async、Actor Handler、Shell 现在可以在算式、比较和命名调用参数里等待：
 
-```text
-total=add(await number(2),await number(3))*2;
-total+=await number(await number(1));
-if await number(4)>3 { return total+await number(1); }
+```cer
+total(): i64 ->
+    value = add(number(2), number(3)) * 2,
+    value += number(number(1)),
+    if number(4) > 3 -> value + number(1); _ -> value end.
 ```
 
 保留从左到右的求值顺序与布尔短路。较早的同步参数在后续参数等待之前执行；前面失败时不执行后面的 await。集合变更调用保留简单局部接收者，例如 `vec_push(values,await load())` 修改原集合。

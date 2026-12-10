@@ -1,4 +1,4 @@
-module game;
+module game.
 
 actor Wallet {
     state {
@@ -7,22 +7,19 @@ actor Wallet {
     }
 
     // Synchronous native Handler updates the authoritative Actor state.
-    Deposit(amount:u64) -> u64 {
-        state.balance += amount;
-        return state.balance;
-    }
+    Deposit(amount:u64): u64 ->
+        state.balance += amount,
+        state.balance.
 
     // This Handler observes a read-only snapshot of current Actor state.
     // It does not hold mutable Actor memory across the suspend boundary.
-    async Quote(extra:u64) -> u64 {
-        quoted:u64 = await pricing(state.balance+extra);
-        return quoted;
-    }
+    async Quote(extra:u64): u64 ->
+        quoted:u64 = await pricing(state.balance+extra),
+        quoted.
 
     // Independent continuation state graph, sharing the same signed
     // Actor CodeImage but never sharing a native stack frame with Quote.
-    async Audit(verify:bool) -> bool {
-        accepted:bool = await audit_service(state.active andalso verify);
-        return accepted;
-    }
+    async Audit(verify:bool): bool ->
+        accepted:bool = await audit_service(state.active andalso verify),
+        accepted.
 }

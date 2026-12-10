@@ -13,26 +13,22 @@ actor Inbox {
         enabled:bool=false
     }
 
-    Save(message:Option<Result<u64,bool>>,active:bool)
-        ->Option<Result<u64,bool>> {
-        state.last=message;
-        state.enabled=active;
+    Save(message:Option<Result<u64,bool>>,active:bool): Option<Result<u64,bool>> ->
+        state.last=message,
+        state.enabled=active,
 
         if active  -> 
             return state.last
         ;   _ -> 
             return Some(Err(false));
-         end
-    }
+         end.
 
-    Clear()->Option<Result<u64,bool>> {
-        state.last=None();
-        state.enabled=false;
-        return state.last;
-    }
+    Clear(): Option<Result<u64,bool>> ->
+        state.last=None(),
+        state.enabled=false,
+        state.last.
 
-    Toggle(flag:bool) {
-        state.enabled=flag;
-        return;
-    }
+    Toggle(flag:bool) ->
+        state.enabled=flag,
+        return.
 }

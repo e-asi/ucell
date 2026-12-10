@@ -1,13 +1,11 @@
-flag(label:String,value:bool)->bool {
-    print(label);
-    std::time::sleep_ms(0);
-    return value;
-}
+flag(label:String,value:bool): bool ->
+    print(label),
+    std::time::sleep_ms(0),
+    value.
 
 actor Gate {
     state { count:i64=0 }
-    Check()->bool {
-        if flag("a",true) andalso not flag("b",false)  ->  state.count+=1  end
-        return state.count==1 orelse flag("skip",false);
-    }
+    Check(): bool ->
+        if flag("a",true) andalso not flag("b",false)  ->  state.count+=1  end,
+        state.count==1 orelse flag("skip",false).
 }

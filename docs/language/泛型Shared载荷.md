@@ -30,7 +30,7 @@ T 可实例化为标量、String、Vec、Map、Binary、符合现有 Copy/大小
 
 这使泛型库可以处理 ActorRef、Ref、标准库结果和嵌套回调。函数式 select 仍按现有规则接收具体签名分支，泛型工作可放在分支内部；Ref select/receive 语义保持。
 
-## 示例
+## 迁移后的可运行示例
 
 ```powershell
 target/debug/cel.exe run-project examples/select-service generic_shared --json
@@ -38,10 +38,10 @@ target/debug/cel.exe run-project examples/select-service generic_shared_values -
 node examples/select-service/generic-shared-check.cjs
 ```
 
-通用库为 [shared_values.cer](../../examples/select-service/service/shared_values.cer)。[多文件文档服务](../../examples/select-service/generic_shared.cer)用 request/receive 把读取 Shared<Document> 的泛型回调从创建者交给持有者，再停止创建者，返回 `retained`。[集合与映射示例](../../examples/select-service/generic_shared_values.cer)返回 `final`。同源码受管和 LLVM 原生段均实际执行，原生 usage.json 为 executions>0、fallback=false。脚本另覆盖 Shell 加载/重载泛型库、失败提交恢复和检查模式。
+现在由 `ValueCell<T>` Actor 保存泛型值。文档服务把捕获 `ActorRef<ValueCell<Document>>` 的读取回调交给另一个 Actor，创建回调的 Actor 停止后，持有者仍读到 `retained`。集合与映射示例返回 `final`。脚本检查受管和 LLVM 原生执行，还覆盖 Shell 加载、重载和失败提交恢复。[泛型值模块](../../examples/select-service/service/shared_values.cer) · [文档服务](../../examples/select-service/generic_shared.cer) · [集合与映射](../../examples/select-service/generic_shared_values.cer)
 
-## 剩余边界
+## 历史实现的边界
 
 前批实现泛型函数内的 Shared 载荷实例化；后续已补[泛型 struct/enum/Actor](泛型类型与Actor.md)，可将其实例作为载荷或状态。运行时仍为具体类型的本地 cell Actor，没有动态擦除类型、共享内存后端或跨节点/独立代码版本的通用 Shared ABI。每程序最多 32 种 cell 载荷，沿用现有单态化、布局、执行及 Actor 容量限制；原生 Shell 和 Shared 热更新兼容仍待补。未跑性能基准或全量测试，Linux/跨机及内存工具验收后置。
 
-[开发与验证记录](../工程记录/泛型Shared载荷-2026-11-16.md)。
+[当前泛型值示例与验证脚本](../../examples/select-service/README.md#在-shell-中保留泛型值)

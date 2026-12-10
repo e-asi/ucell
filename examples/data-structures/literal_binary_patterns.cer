@@ -1,20 +1,18 @@
-module literal_binary_patterns;
+module literal_binary_patterns.
 
-input() -> {String, char, Binary} {
-    print("once");
-    {"ready", c'λ', <<2, 206, 187, 42>>}
-}
+input(): {String, char, Binary} ->
+    print("once"),
+    {"ready", c'λ', <<2, 206, 187, 42>>}.
 
-main() -> u64 {
-    {"ready", c'λ', <<version, body/binary>>} = input();
-    assert(version == 2);
+main(): u64 ->
+    {"ready", c'λ', <<version, body/binary>>} = input(),
+    assert(version == 2),
     assert(case <<1>> of
         <<1, 2, _/binary>> -> false;
         <<head, _/binary>> -> head == 1;
         <<>> -> false
-    end);
+    end),
     case body of
         <<"λ", code>> -> code;
         _ -> 0
-    end
-}
+    end.

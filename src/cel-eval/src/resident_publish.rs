@@ -23,14 +23,12 @@ impl Plan{
   let schema=self.contract().version.checked_add(1).ok_or_else(||error("publish","E_PUBLISH_VERSION","Schema version exhausted"))?;
   let options=crate::spawn::Options{allow:BTreeSet::from([entry.into()]),minimum_counter,..Default::default()};
   let mut catalog=crate::spawn::Catalog::empty();
-  let mut verification=self.config.clone();verification.runtime.native=None;
   // Align member identities before resolving signed handler selectors.
   // Use one compilation and one CodeImage for the runtime and factory entry.
-  catalog.add_signed_schema_aligned(bytes,trusted,&options,&verification,schema,Some(&self.catalog))?;
+  catalog.add_signed_schema_aligned(bytes,trusted,&options,&self.config,schema,Some(&self.catalog))?;
   let mut entry=catalog.take(entry).ok_or_else(||error("publish","E_PUBLISH_ENTRY","selected signed entry is missing"))?;
   let handlers=entry.handlers.clone();let key_id=entry.key_id.clone();
   let mut next=entry.clone().into_plan();
-  next.config.runtime.native=self.config.runtime.native.clone();
   if next.name!=self.name||next.image.version<=self.image.version||next.image.release_id==self.image.release_id{
    return Err(error("publish","E_PUBLISH_VERSION","candidate must be a newer distinct release of the same Actor"));
   }
@@ -111,6 +109,40 @@ impl Pool{
 #[cfg(all(test,target_os="windows",target_arch="x86_64"))]
 mod native_tests{
  use super::*;
+ #[test]
+ fn signed_native_table_update_preserves_entries_and_handler_ids(){
+  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+   .join(format!("../../target/native-table-publication/{}",std::process::id()));
+  let mut config=Config::default();
+  config.runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.clone()));
+  let state="state { table: u64 = 0 }";
+  let create="Create(): Result<bool,String> -> table=std::table::new(1,16)?, state.table=table, std::table::put(table,<<1>>,<<7>>).";
+  let read="Read(): Result<u64,String> -> case std::table::get(state.table,<<1>>)? of Some(bytes) -> Ok(bytes[0]); None -> Err(\"missing\") end.";
+  let old=format!("actor Root {{ {state} {create} {read} }}");
+  let next=format!("actor Root version 2 {{ {state} {read} {create} }}");
+  let mut session=Plan::compile(&old,"Root",config).unwrap().start().unwrap();
+  let handlers=session.plan.handlers().into_iter().collect::<std::collections::BTreeMap<_,_>>();
+  assert_eq!(session.request("Create()").unwrap().outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));
+  let value=Some(Value::Ok(Box::new(Value::U64(7))));
+  assert_eq!(session.request("Read()").unwrap().outcome.reply,value);
+
+  let key=ed25519_dalek::SigningKey::from_bytes(&[94;32]);
+  let trusted=HashMap::from([("publisher".into(),key.verifying_key())]);
+  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:std::collections::BTreeMap::from([
+   (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\nroot|src/root.cer|Root|1|Create,Read|no-io|-\n".to_vec()}),
+   ("src/root.cer".into(),cel_arb::Entry{kind:2,bytes:next.into_bytes()})])};
+  let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();
+  let candidate=session.prepare_signed_publication(&bytes,&trusted,"root",1).unwrap();
+  let report=session.publish_signed(candidate).unwrap();
+  assert_eq!(session.plan.handlers().into_iter().collect::<std::collections::BTreeMap<_,_>>(),handlers);
+  assert_eq!(session.request("Read()").unwrap().outcome.reply,value);
+  let release_directory=directory.join(format!("release-2-{}",crate::spawn::release_hex(&report.release_id)));
+  for path in [directory,release_directory]{
+   let usage:serde_json::Value=serde_json::from_slice(&std::fs::read(path.join("usage.json")).unwrap()).unwrap();
+   assert_eq!(usage["fallback"].as_bool(),Some(false));
+   assert!(usage["executions"].as_u64().unwrap()>0);
+  }
+ }
  #[test]
  fn signed_native_code_change_is_atomic_and_preserves_old_ref_replies(){
   use std::collections::BTreeMap;

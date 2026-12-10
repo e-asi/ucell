@@ -1,9 +1,7 @@
 module protocol.event;
 enum Event{Packet(Result<Option<Binary>,String>),Timeout(u64)}
-packet(socket:u64)->Event {
-    result:Result<Option<Binary>,String>=std::net::tcp_read_frame(socket,4096);
-    return Event::Packet(result);
-}
-deadline(milliseconds:u64)->Event {
-    std::time::sleep_ms(milliseconds);return Event::Timeout(milliseconds);
-}
+packet(socket:u64): Event ->
+    result:Result<Option<Binary>,String>=std::net::tcp_read_frame(socket,4096),
+    Event::Packet(result).
+deadline(milliseconds:u64): Event ->
+    std::time::sleep_ms(milliseconds), Event::Timeout(milliseconds).

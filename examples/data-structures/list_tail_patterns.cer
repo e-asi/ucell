@@ -1,43 +1,40 @@
-module list_tail_patterns;
+module list_tail_patterns.
 import std.list;
 
-input() -> List<i64> {
-    print("once");
-    [1, 2, 42]
-}
+input(): List<i64> ->
+    print("once"),
+    [1, 2, 42].
 
-classify(items: List<i64>) -> i64 {
-    return case items of
+classify(items: List<i64>): i64 ->
+    case items of
         [] -> 0;
         [a | []] -> a;
         [a | [b | []]] -> a + b;
         [_ | [9, c]] -> c + 1;
         [_ | [_, c]] -> c;
         [_ | [_, _, _ | _]] -> -1
-    end;
-}
+    end.
 
-main() -> i64 {
-    empty: List<i64> = [];
-    assert(classify(empty) == 0);
-    assert(classify([7]) == 7);
-    assert(classify([7, 9]) == 16);
-    assert(classify(input()) == 42);
-    assert(classify([1, 2, 3, 4]) == -1);
+main(): i64 ->
+    empty: List<i64> = [],
+    assert(classify(empty) == 0),
+    assert(classify([7]) == 7),
+    assert(classify([7, 9]) == 16),
+    assert(classify(input()) == 42),
+    assert(classify([1, 2, 3, 4]) == -1),
 
     rest = case [1, 2, 3, 4] of
         [_ | [_, _]] -> [];
         [_ | [_ | tail]] -> tail;
         _ -> []
-    end;
-    assert(case rest of [3 | [4 | []]] -> true; _ -> false end);
+    end,
+    assert(case rest of [3 | [4 | []]] -> true; _ -> false end),
     assert(case [[1, 20], [2, 22]] of
         [[1, a] | [[2, b] | []]] -> a + b == 42;
         _ -> false
-    end);
+    end),
     assert(case [['ready', 'item'], ['idle']] of
         [['ready' | [item]] | [['idle']]] -> item == 'item';
         _ -> false
-    end);
-    42
-}
+    end),
+    42.

@@ -6,7 +6,7 @@
 
 ```text
 cel run examples/dynamic-async/main.cer --json
-cel eval "await std::time::sleep_ms(1); 7" --async --json
+cel eval "std::time::sleep_ms(1); 7" --async --json
 cel run-project examples/dynamic-async/project app.main --json
 cel run examples/dynamic-async/io.cer --allow-io --io-root DATA_DIR --json
 ```

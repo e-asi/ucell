@@ -1,7 +1,6 @@
-module limits;
+module limits.
 
 const ANSWER: u16 = 40 + 2;
 
-keep(value: {u16, bool}) -> {u16, bool} {
-    value
-}
+keep(value: {u16, bool}): {u16, bool} ->
+    value.

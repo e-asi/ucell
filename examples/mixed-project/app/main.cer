@@ -1,11 +1,9 @@
 module app.main;
 import app.helpers;
 
-load()->Result<i64,bool> {
-    return Ok(twice(20));
-}
+load(): Result<i64,bool> ->
+    Ok(twice(20)).
 
-main()->Result<i64,bool> {
-    source:i64 = load()?;
-    return Ok(plus_one(source));
-}
+main(): Result<i64,bool> ->
+    source:i64 = load()?,
+    Ok(plus_one(source)).

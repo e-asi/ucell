@@ -1,13 +1,13 @@
-:load protocol.heap_list
-:load protocol.metric
-values:Vec<u64>=vec_from([2,3,5]);
-node:Result<Heap<List<u64>>,String>=heap_list(clone(values));
-:drop values
-callback=fn[node:Result<Heap<List<u64>>,String>=clone(node)]()->Result<u64,String>{return Metric::checked(node?);};
-callback()
-:drop node
-:reload
-callback()
-:drop callback
-:bindings
-:quit
+load("protocol.heap_list").
+load("protocol.metric").
+values:Vec<u64>=vec_from([2,3,5]).
+node:Result<Heap<List<u64>>,String>=heap_list(clone(values)).
+drop("values").
+callback=fn[node:Result<Heap<List<u64>>,String>=clone(node)](): Result<u64,String> -> return Metric::checked(node?) end.
+callback().
+drop("node").
+reload().
+callback().
+drop("callback").
+bindings().
+quit().

@@ -1,18 +1,24 @@
-main()->Result<String,String>{
-    cell:Shared<String>=shared_new("before")?;
-    read=fn[cell:Shared<String>]()->Result<String,String>{
-        std::time::sleep_ms(0);return shared_get(cell);
-    };
-    old:String=shared_swap(cell,"after")?;
-    current:String=read()?;
-    snapshot:String=read()?;str_push(snapshot," changed");
-    assert(str_eq(read()?,"after"));shared_close(cell);
-    case read() of Ok(value) -> return Err("closed cell unexpectedly readable"); Err(error) -> begin end end
-    counter:Shared<u64>=shared_new(18446744073709551615)?;
-    case shared_add(counter,1) of Ok(value) -> return Err("overflow unexpectedly succeeded"); Err(error) -> begin end end
-    assert(shared_get(counter)?==18446744073709551615);shared_close(counter);
-    signed:Shared<i64>=shared_new(-9223372036854775808)?;
-    case shared_add(signed,-1) of Ok(value) -> return Err("signed overflow unexpectedly succeeded"); Err(error) -> begin end end
-    assert(shared_get(signed)?==(-9223372036854775808));shared_close(signed);
-    return Ok(str_concat(old,current));
-}
+module shared_snapshots.
+import service.shared_values;
+
+main(): Result<String,String> ->
+    cell = store("before")?,
+    read = fn[cell: ActorRef<ValueCell<String>>](): Result<String,String> ->
+        pending = try_request(cell, ValueCell::<String>::Read())?,
+        case receive(pending, ValueCell::<String>::Read, 1000)? of
+            Some(result) -> result;
+            None -> cancel_request(pending), Err("snapshot timeout")
+        end
+    end,
+    old:String=swap_value(cell,"after")?,
+    current:String=read()?,
+    snapshot:String=read()?, str_push(snapshot," changed"),
+    assert(str_eq(read()?,"after")), close_value(cell),
+    case read() of Ok(value) -> return Err("stopped cell unexpectedly readable"); Err(error) -> begin end end,
+    counter = std::atomic::new_u64(18446744073709551615)?,
+    case std::atomic::fetch_add_u64(counter,1) of Ok(value) -> return Err("overflow unexpectedly succeeded"); Err(error) -> begin end end,
+    assert(std::atomic::load_u64(counter)?==18446744073709551615), assert(std::atomic::close(counter)?),
+    signed = std::atomic::new_i64(-9223372036854775808)?,
+    case std::atomic::fetch_add_i64(signed,-1) of Ok(value) -> return Err("signed overflow unexpectedly succeeded"); Err(error) -> begin end end,
+    assert(std::atomic::load_i64(signed)?==(-9223372036854775808)), assert(std::atomic::close(signed)?),
+    Ok(str_concat(old,current)).

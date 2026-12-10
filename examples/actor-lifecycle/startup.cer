@@ -1,61 +1,51 @@
 actor Worker {
     state { total:u64=0 }
-    Init(seed:u64,name:String)->Result<bool,String> {
-        state.total=seed;
-        me=self(Worker);
-        registered=register(me,Worker,name);
-        if not registered  ->  return Err("worker name already exists");  end
-        return Ok(true);
-    }
-    Add(value:u64)->u64 { state.total+=value;return state.total; }
-    Crash(divisor:u64)->u64 { return state.total/divisor; }
-    Reject()->Result<bool,String> { return Err("planned startup rejection"); }
+    Init(seed:u64,name:String): Result<bool,String> ->
+        state.total=seed,
+        me=self(Worker),
+        registered=register(me,Worker,name),
+        if not registered  ->  return Err("worker name already exists");  end,
+        Ok(true).
+    Add(value:u64): u64 -> state.total+=value, state.total.
+    Crash(divisor:u64): u64 -> state.total/divisor.
+    Reject(): Result<bool,String> -> Err("planned startup rejection").
 }
 actor Manager {
     state { members:Vec<ChildRef<Worker>>=vec_new() }
-    Configure() {
-        supervision(Manager,"one_for_one",16,10000);
-        supervision_backoff(Manager,5,100,20,1000);
-    }
-    Create(seed:u64,name:String)->Result<Option<ActorRef<Worker>>,String> {
-        spec=supervise_start(Worker::Init(seed,name),"transient",8,10000,1000);
-        vec_push(state.members,spec);
-        return child_ready(spec,Worker,2000);
-    }
-    Add(index:u64,value:u64)->Result<Option<u64>,String> {
-        spec:ChildRef<Worker>=state.members[index];
-        worker=child(spec,Worker);
-        reply=request(worker,Worker::Add(value));
-        return receive(reply,Worker::Add,1000);
-    }
-    Recover(index:u64)->Result<Option<ActorRef<Worker>>,String> {
-        spec:ChildRef<Worker>=state.members[index];
-        worker=child(spec,Worker);
-        reply=request(worker,Worker::Crash(0));
-        failure=receive(reply,Worker::Crash,1000);
-        return child_ready(spec,Worker,2000);
-    }
-    Inspect(index:u64)->ChildInfo {
-        spec:ChildRef<Worker>=state.members[index];
-        return child_info(spec,Worker);
-    }
-    Reject()->Result<Option<ActorRef<Worker>>,String> {
-        spec=supervise_start(Worker::Reject(),"temporary",8,10000,1000);
-        vec_push(state.members,spec);
-        return child_ready(spec,Worker,1000);
-    }
-    Info()->SupervisionInfo { return supervision_info(Manager); }
-    Terminate(index:u64)->bool {
-        spec:ChildRef<Worker>=state.members[index];
-        return terminate_child(spec,Worker);
-    }
-    Restart(index:u64)->ActorRef<Worker> {
-        spec:ChildRef<Worker>=state.members[index];
-        return restart_child(spec,Worker);
-    }
-    Remove(index:u64) {
-        spec:ChildRef<Worker>=state.members[index];
-        unsupervise(spec,Worker);
-        vec_remove(state.members,index);
-    }
+    Configure() ->
+        supervision(Manager,"one_for_one",16,10000),
+        supervision_backoff(Manager,5,100,20,1000).
+    Create(seed:u64,name:String): Result<Option<ActorRef<Worker>>,String> ->
+        spec=supervise_start(Worker::Init(seed,name),"transient",8,10000,1000),
+        vec_push(state.members,spec),
+        child_ready(spec,Worker,2000).
+    Add(index:u64,value:u64): Result<Option<u64>,String> ->
+        spec:ChildRef<Worker>=state.members[index],
+        worker=child(spec,Worker),
+        reply=request(worker,Worker::Add(value)),
+        receive(reply,Worker::Add,1000).
+    Recover(index:u64): Result<Option<ActorRef<Worker>>,String> ->
+        spec:ChildRef<Worker>=state.members[index],
+        worker=child(spec,Worker),
+        reply=request(worker,Worker::Crash(0)),
+        failure=receive(reply,Worker::Crash,1000),
+        child_ready(spec,Worker,2000).
+    Inspect(index:u64): ChildInfo ->
+        spec:ChildRef<Worker>=state.members[index],
+        child_info(spec,Worker).
+    Reject(): Result<Option<ActorRef<Worker>>,String> ->
+        spec=supervise_start(Worker::Reject(),"temporary",8,10000,1000),
+        vec_push(state.members,spec),
+        child_ready(spec,Worker,1000).
+    Info(): SupervisionInfo -> supervision_info(Manager).
+    Terminate(index:u64): bool ->
+        spec:ChildRef<Worker>=state.members[index],
+        terminate_child(spec,Worker).
+    Restart(index:u64): ActorRef<Worker> ->
+        spec:ChildRef<Worker>=state.members[index],
+        restart_child(spec,Worker).
+    Remove(index:u64) ->
+        spec:ChildRef<Worker>=state.members[index],
+        unsupervise(spec,Worker),
+        vec_remove(state.members,index).
 }

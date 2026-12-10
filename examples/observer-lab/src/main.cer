@@ -1,4 +1,4 @@
-module main;
+module main.
 import lab.actors;
 import lab.format;
 import lab.network;
@@ -17,45 +17,43 @@ actor ObserverLab {
         ws_address: String = ""
     }
 
-    on Init(groups: Vec<ActorRef<DemoSupervisor>>, reader: ActorRef<TcpReader>) -> Result<u64, String> {
-        assert(register(self(ObserverLab), ObserverLab, "obs.control"));
-        state.groups = groups;
-        first = call(state.groups[0], DemoSupervisor::Worker());
-        watcher = spawn(Watcher);
-        call(watcher, Watcher::Watch(first));
+    Init(groups: Vec<ActorRef<DemoSupervisor>>, reader: ActorRef<TcpReader>): Result<u64, String> ->
+        assert(register(self(ObserverLab), ObserverLab, "obs.control")),
+        state.groups = groups,
+        first = call(state.groups[0], DemoSupervisor::Worker()),
+        watcher = spawn(Watcher),
+        call(watcher, Watcher::Watch(first)),
 
-        tables = spawn(SampleTables);
-        call(tables, SampleTables::Init(52, 192))?;
-        state.tables = Some(tables);
-        state.rows = 192;
+        tables = spawn(SampleTables),
+        call(tables, SampleTables::Init(52, 192))?,
+        state.tables = Some(tables),
+        state.rows = 192,
 
-        network = spawn(SampleNetwork);
-        {address, accepted} = call(network, SampleNetwork::Init(reader))?;
-        state.ws_address = address;
-        state.pairs = call(network, SampleNetwork::Resize(8))?;
-        state.network = Some(network);
-        pool = spawn(IdlePool);
-        vec_push(state.idle_pools, pool);
-        state.idle_count = call(pool, IdlePool::Resize(64));
+        network = spawn(SampleNetwork),
+        {address, accepted} = call(network, SampleNetwork::Init(reader))?,
+        state.ws_address = address,
+        state.pairs = call(network, SampleNetwork::Resize(8))?,
+        state.network = Some(network),
+        pool = spawn(IdlePool),
+        vec_push(state.idle_pools, pool),
+        state.idle_count = call(pool, IdlePool::Resize(64)),
 
-        return Ok(accepted);
-    }
+        Ok(accepted).
 
-    on Status() -> Result<String, String> {
-        worker = call(state.groups[0], DemoSupervisor::Worker());
-        id = number(call(worker, SampleWorker::Id())?);
-        workers = number(state.idle_count);
-        rows = number(state.rows);
-        pairs = number(state.pairs);
-        ws_addr = clone(state.ws_address);
-        load = case state.driver of Some(driver) -> "on"; None -> "off" end;
-        return Ok("worker=${id} idle=${workers} rows=${rows} tcp_pairs=${pairs} ws=${ws_addr} load=${load}");
-    }
+    Status(): Result<String, String> ->
+        worker = call(state.groups[0], DemoSupervisor::Worker()),
+        id = number(call(worker, SampleWorker::Id())?),
+        workers = number(state.idle_count),
+        rows = number(state.rows),
+        pairs = number(state.pairs),
+        ws_addr = clone(state.ws_address),
+        load = case state.driver of Some(driver) -> "on"; None -> "off" end,
+        Ok("worker=${id} idle=${workers} rows=${rows} tcp_pairs=${pairs} ws=${ws_addr} load=${load}").
 
-    on Actors(count: u64) -> Result<u64, String> {
-        if count > 10000 -> return Err("idle Actor count must be at most 10000"); end
-        current = state.idle_count;
-        if current == count -> return Ok(current); end
+    Actors(count: u64): Result<u64, String> ->
+        if count > 10000 -> return Err("idle Actor count must be at most 10000"); end,
+        current = state.idle_count,
+        if current == count -> return Ok(current); end,
         // Bound the amount of Actor state copied at each spawn/stop effect.
         if count > current -> begin
             used = current % 256;
@@ -75,64 +73,57 @@ actor ObserverLab {
                 stop(tail, IdlePool);
                 vec_pop(state.idle_pools);
             end end
-        end end
-        return Ok(state.idle_count);
-    }
+        end end,
+        Ok(state.idle_count).
 
-    on Rows(count: u64) -> Result<u64, String> {
+    Rows(count: u64): Result<u64, String> ->
         case state.tables of
             Some(tables) -> state.rows = call(tables, SampleTables::Resize(count))?;
             None -> return Err("tables did not start");
-        end
-        return Ok(state.rows);
-    }
+        end,
+        Ok(state.rows).
 
-    on Sockets(count: u64) -> Result<u64, String> {
+    Sockets(count: u64): Result<u64, String> ->
         case state.network of
             Some(network) -> state.pairs = call(network, SampleNetwork::Resize(count))?;
             None -> return Err("network did not start");
-        end
-        return Ok(state.pairs);
-    }
+        end,
+        Ok(state.pairs).
 
-    on Queue(ms: u64, pending: u64) -> Result<String, String> {
+    Queue(ms: u64, pending: u64): Result<String, String> ->
         if ms < 1000 orelse ms > 15000 orelse pending > 2048 ->
             return Err("queue needs 1000..15000 ms and at most 2048 messages");
-        end
-        worker = call(state.groups[0], DemoSupervisor::Worker());
-        id = number(call(worker, SampleWorker::Id())?);
-        send(worker, SampleWorker::Hold(ms, pending));
-        n = number(pending);
-        duration = number(ms);
-        return Ok("Actor ${id} queues ${n} messages and waits ${duration} ms");
-    }
+        end,
+        worker = call(state.groups[0], DemoSupervisor::Worker()),
+        id = number(call(worker, SampleWorker::Id())?),
+        send(worker, SampleWorker::Hold(ms, pending)),
+        n = number(pending),
+        duration = number(ms),
+        Ok("Actor ${id} queues ${n} messages and waits ${duration} ms").
 
-    on Burst(count: u64) -> Result<String, String> {
-        if count < 1 orelse count > 20000 -> return Err("burst needs 1..20000 messages"); end
-        worker = call(state.groups[1], DemoSupervisor::Worker());
-        id = number(call(worker, SampleWorker::Id())?);
-        i: u64 = 0;
+    Burst(count: u64): Result<String, String> ->
+        if count < 1 orelse count > 20000 -> return Err("burst needs 1..20000 messages"); end,
+        worker = call(state.groups[1], DemoSupervisor::Worker()),
+        id = number(call(worker, SampleWorker::Id())?),
+        i: u64 = 0,
         while i < count {
             send(worker, SampleWorker::Work(1));
             i += 1;
-        }
-        n = number(count);
-        return Ok("sent ${n} messages to Actor ${id}");
-    }
+        },
+        n = number(count),
+        Ok("sent ${n} messages to Actor ${id}").
 
-    on Crash() -> Result<String, String> {
-        return call(state.groups[2], DemoSupervisor::CrashWorker());
-    }
+    Crash(): Result<String, String> ->
+        call(state.groups[2], DemoSupervisor::CrashWorker()).
 
-    on Pulse() -> Result<String, String> {
+    Pulse(): Result<String, String> ->
         case state.network of
             Some(network) -> call(network, SampleNetwork::Pulse())?;
             None -> return Err("network did not start");
-        end
-        return Ok("TCP payload sent");
-    }
+        end,
+        Ok("TCP payload sent").
 
-    on Load(enabled: bool) -> Result<String, String> {
+    Load(enabled: bool): Result<String, String> ->
         case state.driver of
             Some(driver) -> begin
                 if not enabled -> stop(driver, LoadDriver), state.driver = None end
@@ -149,14 +140,13 @@ actor ObserverLab {
                     end
                 end end
             end
-        end
-        if enabled -> return Ok("background load on"); end
-        return Ok("background load off");
-    }
+        end,
+        if enabled -> return Ok("background load on"); end,
+        Ok("background load off").
 }
 
 // Keep each resize turn within the VM's normal Actor call timeout.
-fn resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64) -> Result<String, String> {
+resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64): Result<String, String> ->
     while true {
         size = case resource of
             'actors' -> call(lab, ObserverLab::Actors(count))?;
@@ -164,23 +154,21 @@ fn resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64) -> Result<Stri
             _ -> call(lab, ObserverLab::Sockets(count))?
         end;
         if size == count -> begin break; end end
-    }
-    label = case resource of 'actors' -> "idle Actors"; 'rows' -> "session rows"; _ -> "idle TCP pairs" end;
-    n = number(count);
-    return Ok("${label}: ${n}");
-}
+    },
+    label = case resource of 'actors' -> "idle Actors"; 'rows' -> "session rows"; _ -> "idle TCP pairs" end,
+    n = number(count),
+    Ok("${label}: ${n}").
 
-fn read_number(input: Json, key: String) -> Result<u64, String> {
+read_number(input: Json, key: String): Result<u64, String> ->
     case std::json::get(input, clone(key)) of
         Some(value) -> case std::json::as_u64(value) of
             Some(number) -> return Ok(number);
             None -> return Err("expected unsigned integer: ${key}");
         end;
         None -> return Err("missing field: ${key}");
-    end
-}
+    end.
 
-fn command(lab: ActorRef<ObserverLab>, input: Json) -> Result<String, String> {
+command(lab: ActorRef<ObserverLab>, input: Json): Result<String, String> ->
     case std::json::get(clone(input), "op") of
         Some(value) -> begin
             case std::json::as_string(value) of
@@ -204,31 +192,28 @@ fn command(lab: ActorRef<ObserverLab>, input: Json) -> Result<String, String> {
             end
         end;
         None -> return Err("missing command name");
-    end
-}
+    end.
 
-fn frame_command(lab: ActorRef<ObserverLab>, frame: Binary) -> Result<String, String> {
-    decoded = std::text::decode_utf8(frame)?;
-    return command(lab, std::json::parse(decoded)?);
-}
+frame_command(lab: ActorRef<ObserverLab>, frame: Binary): Result<String, String> ->
+    decoded = std::text::decode_utf8(frame)?,
+    command(lab, std::json::parse(decoded)?).
 
 actor Console {
     state { lab: Option<ActorRef<ObserverLab>> = None }
 
-    on Start(socket: u64, lab: ActorRef<ObserverLab>, nonce: String) -> Result<bool, String> {
-        state.lab = Some(lab);
+    Start(socket: u64, lab: ActorRef<ObserverLab>, nonce: String): Result<bool, String> ->
+        state.lab = Some(lab),
         // Active, length-prefixed delivery keeps idle reads outside Actor wait deadlines.
-        std::net::tcp_set_active(socket, 2, 0, 4, 2048)?;
-        send(lab, ObserverLab::Load(true));
-        std::net::tcp_write_frame_timeout(socket, std::text::encode_utf8(nonce), 2000)?;
-        return Ok(true);
-    }
+        std::net::tcp_set_active(socket, 2, 0, 4, 2048)?,
+        send(lab, ObserverLab::Load(true)),
+        std::net::tcp_write_frame_timeout(socket, std::text::encode_utf8(nonce), 2000)?,
+        Ok(true).
 
-    on TcpEvent(socket: u64, kind: u64, frame: Binary) {
+    TcpEvent(socket: u64, kind: u64, frame: Binary) ->
         if kind != 0 -> begin
             std::process::request_shutdown();
             return;
-        end end
+        end end,
         case state.lab of
             Some(lab) -> begin
                 result = frame_command(lab, frame);
@@ -239,36 +224,34 @@ actor Console {
                 end
             end;
             None -> std::process::request_shutdown()
-        end
-    }
+        end.
 }
 
-fn main() -> Result<u64, String> {
-    args = std::env::args();
-    if len(args) != 2 -> return Err("start with launch.mjs"); end
-    address = clone(args)[0];
-    if not str_starts_with(clone(address), "127.0.0.1:") -> return Err("expected a loopback console"); end
-    socket = std::net::tcp_connect_timeout(address, 5000)?;
+main(): Result<u64, String> ->
+    args = std::env::args(),
+    if len(args) != 2 -> return Err("start with launch.mjs"); end,
+    address = clone(args)[0],
+    if not str_starts_with(clone(address), "127.0.0.1:") -> return Err("expected a loopback console"); end,
+    socket = std::net::tcp_connect_timeout(address, 5000)?,
     // Long-lived subscriptions and child specifications belong to the service,
     // so start them without inheriting a synchronous Actor call's deadline.
-    names: Vec<String> = vec_new();
-    vec_push(names, "obs.jobs");
-    vec_push(names, "obs.cache");
-    vec_push(names, "obs.api");
-    groups: Vec<ActorRef<DemoSupervisor>> = vec_new();
+    names: Vec<String> = vec_new(),
+    vec_push(names, "obs.jobs"),
+    vec_push(names, "obs.cache"),
+    vec_push(names, "obs.api"),
+    groups: Vec<ActorRef<DemoSupervisor>> = vec_new(),
     for name in names {
         group = spawn(DemoSupervisor);
         send(group, DemoSupervisor::Init(name, 4, true));
         call(group, DemoSupervisor::Worker());
         vec_push(groups, group);
-    }
-    lab = spawn(ObserverLab);
-    reader = spawn(TcpReader);
-    accepted = call(lab, ObserverLab::Init(groups, reader))?;
-    send(reader, TcpReader::Start(accepted));
-    console = spawn(Console);
-    controlling_process(console, Console, socket)?;
-    send(console, Console::Start(socket, lab, clone(args)[1]));
-    std::process::wait_shutdown();
-    return Ok(0);
-}
+    },
+    lab = spawn(ObserverLab),
+    reader = spawn(TcpReader),
+    accepted = call(lab, ObserverLab::Init(groups, reader))?,
+    send(reader, TcpReader::Start(accepted)),
+    console = spawn(Console),
+    controlling_process(console, Console, socket)?,
+    send(console, Console::Start(socket, lab, clone(args)[1])),
+    std::process::wait_shutdown(),
+    Ok(0).

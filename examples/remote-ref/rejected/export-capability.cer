@@ -1,4 +1,4 @@
 // Static rejection: an export cannot return a runtime-local capability.
 actor Leaky {
-    Leak()->Ref { return make_ref(); }
+    Leak(): Ref -> make_ref().
 }

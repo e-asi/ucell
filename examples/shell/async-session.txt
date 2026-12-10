@@ -1,33 +1,30 @@
-count:i64=2;
-label:String="saved";
-async fn delayed(value:i64)->i64 { await std::time::sleep_ms(1); return value+1; }
-next=await delayed(count);
-next
-count += next;
-await delayed(count)
-await std::time::sleep_ms(1);
-label
-begin
-async fn twice_async(value:i64)->i64 {
-    intermediate:i64=await delayed(value);
-    return intermediate*2;
-}
-end
-doubled:i64=await twice_async(count);
-doubled
-load("app.math")
-counter=app.math.make_counter("async",10);
-load("app.async_math")
-advanced=await app.async_math.delayed_counter(clone(counter));
-advanced.value
-counter.value
-await app.async_math.relay(count)
-reload()
-await app.async_math.delayed_counter(clone(advanced))
-bindings()
-definitions()
-modules()
-reset()
-bindings()
-modules()
-quit()
+count:i64=2.
+label:String="saved".
+async delayed(value:i64): i64 -> await std::time::sleep_ms(1), return value+1.
+next=await delayed(count).
+next.
+count += next.
+await delayed(count).
+await std::time::sleep_ms(1).
+label.
+async twice_async(value:i64): i64 ->
+    intermediate:i64=await delayed(value),
+    return intermediate*2.
+doubled:i64=await twice_async(count).
+doubled.
+load("app.math").
+counter=app.math.make_counter("async",10).
+load("app.async_math").
+advanced=await app.async_math.delayed_counter(clone(counter)).
+advanced.value.
+counter.value.
+await app.async_math.relay(count).
+reload().
+await app.async_math.delayed_counter(clone(advanced)).
+bindings().
+definitions().
+modules().
+reset().
+bindings().
+modules().
+quit().

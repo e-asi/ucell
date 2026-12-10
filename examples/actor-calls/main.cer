@@ -1,17 +1,14 @@
-sum(value:u64)->u64 {
-    if value==0  ->  return 0;  end
-    return value+sum(value-1);
-}
-decorate(text:String)->String { return str_concat(text,"!"); }
+sum(value:u64): u64 ->
+    if value==0  ->  return 0;  end,
+    value+sum(value-1).
+decorate(text:String): String -> str_concat(text,"!").
 actor Counter {
     state { total:u64=0 label:String="" }
-    Add(value:u64)->u64 {
-        result=sum(value);
-        state.total+=result;
-        return state.total;
-    }
-    Rename(text:String)->String {
-        state.label=decorate(text);
-        return decorate(state.label);
-    }
+    Add(value:u64): u64 ->
+        result=sum(value),
+        state.total+=result,
+        state.total.
+    Rename(text:String): String ->
+        state.label=decorate(text),
+        decorate(state.label).
 }

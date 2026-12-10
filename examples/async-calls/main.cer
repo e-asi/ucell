@@ -1,38 +1,32 @@
-log(text:String) { print(text); }
-finish(text:String)->String {
-    log("sync;");
-    return str_concat(text,"done");
-}
-suffix(text:String)->String {
-    log("leaf;");
-    std::time::sleep_ms(1);
-    print_bool(true);
-    return str_concat(text,"!");
-}
-relay(text:String)->String {
-    print("relay=");
-    print(text);
-    print(";");
-    result:String=suffix(text);
-    print_u64(7);
-    return result;
-}
-pause() {
-    print("unit;");
-    std::time::sleep_ms(1);
-}
-main()->String {
-    print_i64(-3);
-    result:String=relay("hello");
-    pause();
-    return finish(result);
-}
+log(text:String) -> print(text).
+finish(text:String): String ->
+    log("sync;"),
+    str_concat(text,"done").
+suffix(text:String): String ->
+    log("leaf;"),
+    std::time::sleep_ms(1),
+    print_bool(true),
+    str_concat(text,"!").
+relay(text:String): String ->
+    print("relay="),
+    print(text),
+    print(";"),
+    result:String=suffix(text),
+    print_u64(7),
+    result.
+pause() ->
+    print("unit;"),
+    std::time::sleep_ms(1).
+main(): String ->
+    print_i64(-3),
+    result:String=relay("hello"),
+    pause(),
+    finish(result).
 actor Trace {
     state { value:String="" }
-    Run(text:String)->String {
-        state.value="pending";
-        result:String=relay(text);
-        state.value=result;
-        return state.value;
-    }
+    Run(text:String): String ->
+        state.value="pending",
+        result:String=relay(text),
+        state.value=result,
+        state.value.
 }

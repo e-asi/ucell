@@ -5,33 +5,33 @@ import app.edit;
 import app.shadow;
 import app.util;
 
-main()->i64 {
-    marker:app::shadow::Document=app::shadow::Document{code:7};
-    marker.code=app.util.identity(8);
-    print_u64(marker.code);
-    print("\n");
+main(): i64 ->
+    marker:app::shadow::Document=app::shadow::Document{code:7},
+    marker.code=app.util.identity(8),
+    print_u64(marker.code),
+    print("\n"),
 
-    doc:app::model::Document=app.model.document("cel");
-    saved=clone(doc);
-    revised=app::edit::revise(doc);
-    library:Vec<app::model::Document>=vec_new();
-    vec_push(library,revised);
-    str_push(library[0].title," project");
-    print_u64(app.edit.title_bytes(clone(library)));
-    print("\n");
-    event:app::model::Event=app.edit.finish(vec_remove(library,0));
+    doc:app::model::Document=app.model.document("cel"),
+    saved=clone(doc),
+    revised=app::edit::revise(doc),
+    library:Vec<app::model::Document>=vec_new(),
+    vec_push(library,revised),
+    str_push(library[0].title," project"),
+    print_u64(app.edit.title_bytes(clone(library))),
+    print("\n"),
+    event:app::model::Event=app.edit.finish(vec_remove(library,0)),
     case event of
         app::model::Event::Empty -> print("empty\n");
         app::model::Event::Loaded(item) -> 
             print(item.title),print("; tags="),print_u64(len(item.tags)),print("\n")
        ;
         app::model::Event::Failed(message) -> print(message),print("\n")
-    end
-    print(saved.title);
-    print("\n");
+    end,
+    print(saved.title),
+    print("\n"),
 
-    nested:Option<Result<app::model::Document,String>>=Some(Ok(app.model.document("nested")));
-    returned=app.edit.forward(nested);
+    nested:Option<Result<app::model::Document,String>>=Some(Ok(app.model.document("nested"))),
+    returned=app.edit.forward(nested),
     case returned of
         Some(result) -> begin
             case result of
@@ -40,10 +40,9 @@ main()->i64 {
             end
         end;
         None -> print("missing")
-    end
-    print("\n");
-    part=app.util.window([2,3,5]);
-    print_i64(part[0]+part[1]);
-    print("\n");
-    return 0;
-}
+    end,
+    print("\n"),
+    part=app.util.window([2,3,5]),
+    print_i64(part[0]+part[1]),
+    print("\n"),
+    0.

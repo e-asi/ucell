@@ -1,30 +1,28 @@
-count:i64=2;
-count += 3;
-count
-values:Vec<i64>=vec_new();
-vec_push(values,count);
-values
-fn twice(value:i64)->i64 { return value*2; }
-twice(count)
-begin
+count:i64=2.
+count += 3.
+count.
+values:Vec<i64>=vec_new().
+vec_push(values,count).
+values.
+twice(value:i64): i64 -> return value*2.
+twice(count).
 struct Note {
     title:String,
     count:i64
-}
-end
-note:Note=Note { title:"cel",count:count };
-note.count += 1;
-note.count
-fn identity(value:String)->String { return value; }
-label:String="session";
-identity(clone(label))
-label
-bindings()
-definitions()
-drop("note")
-drop("count")
-count:String="new binding type";
-count
-reset()
-bindings()
-quit()
+}.
+note:Note=Note { title:"cel",count:count }.
+note.count += 1.
+note.count.
+identity(value:String): String -> return value.
+label:String="session".
+identity(clone(label)).
+label.
+bindings().
+definitions().
+drop("note").
+drop("count").
+count:String="new binding type".
+count.
+reset().
+bindings().
+quit().

@@ -1,25 +1,22 @@
 actor Worker {
-    Ping(value:u64)->u64 { return value+1; }
+    Ping(value:u64): u64 -> value+1.
 }
-targets(lookup:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {
-    found:Vec<RemoteRef<Worker>>=vec_new();
+targets(lookup:Result<RemoteRef<Worker>,String>): Vec<RemoteRef<Worker>> ->
+    found:Vec<RemoteRef<Worker>>=vec_new(),
     case lookup of
         Ok(target) -> vec_push(found,target);
         Err(reason) -> print(reason)
-    end
-    return found;
-}
-observe(target:RemoteRef<Worker>)->Option<RemoteActorDown> {
-    monitor:RemoteMonitorRef<Worker>=monitor_remote(target,Worker);
-    reference=remote_request(target,Worker::Ping(7));
-    reply=receive(reference,Worker::Ping,1000);
-    event=remote_down(monitor,Worker,2000);
-    removed=demonitor_remote(monitor,Worker);
-    return event;
-}
-main()->Option<RemoteActorDown> {
-    lookup=remote(Worker,"beta@host-b","worker");
-    found=targets(lookup);
-    if len(found)==0  ->  return None;  end
-    return observe(found[0]);
-}
+    end,
+    found.
+observe(target:RemoteRef<Worker>): Option<RemoteActorDown> ->
+    monitor:RemoteMonitorRef<Worker>=monitor_remote(target,Worker),
+    reference=remote_request(target,Worker::Ping(7)),
+    reply=receive(reference,Worker::Ping,1000),
+    event=remote_down(monitor,Worker,2000),
+    removed=demonitor_remote(monitor,Worker),
+    event.
+main(): Option<RemoteActorDown> ->
+    lookup=remote(Worker,"beta@host-b","worker"),
+    found=targets(lookup),
+    if len(found)==0  ->  return None;  end,
+    observe(found[0]).

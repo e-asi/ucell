@@ -3,12 +3,12 @@
 普通动态 async、Actor Handler 和 Shell 可以直接写：
 
 ```text
-if await ready(value) -> begin ... end end
-while await ready(value) { ... }
-for item in await load() { ... }
+if ready(value) -> ... end
+while ready(value) { ... }
+for item in load() { ... }
 ```
 
-条件调用返回 bool。while 每轮重新求值，continue 也重新检查。for 每次进入循环时等待一次集合结果，然后遍历 Array、Slice 或 Vec 的快照。本例使用兼容的显式 `await`。现行源码可直接调用会挂起的函数。[挂起与控制流](../../docs/language/异步控制流.md)
+条件调用返回 bool。while 每轮重新求值，continue 也重新检查。for 每次进入循环时等待一次集合结果，然后遍历 Array、Slice 或 Vec 的快照。调用会挂起的函数时由编译器沿调用链推导挂起。[挂起与控制流](../../docs/language/异步控制流.md)
 
 在项目根目录运行：
 

@@ -1,18 +1,15 @@
-module v2actor;
+module v2actor.
 
 actor Player {
     state {
         gold: i64 = 0,
         energy: u64 = 100,
     }
-    Deposit(amount: i64) -> i64 {
-        state.gold += amount;
-        return state.gold;
-    }
-    GetGold() -> i64 {
-        return state.gold;
-    }
-    GetEnergy() -> u64 {
-        return state.energy;
-    }
+    Deposit(amount: i64): i64 ->
+        state.gold += amount,
+        state.gold.
+    GetGold(): i64 ->
+        state.gold.
+    GetEnergy(): u64 ->
+        state.energy.
 }

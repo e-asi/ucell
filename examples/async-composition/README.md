@@ -2,9 +2,10 @@
 
 普通动态 async、Actor Handler 和 Shell 支持把 `await` 与 `andalso`、`orelse`、`not` 组合，保留从左到右和短路求值。可以用于 if/while 条件、赋值右侧、return 和 Shell 尾表达式。
 
-```text
-accepted=await flag("a",true) andalso not await flag("b",false);
-accepted||await flag("skip",false)
+```cer
+accepted(): bool ->
+    allowed = flag("a", true) andalso not flag("b", false),
+    allowed orelse flag("skip", false).
 ```
 
 上例输出 `ab`，结果 true；不会调用 `skip`。while 每次回到条件处重新求值，包括 continue 后。

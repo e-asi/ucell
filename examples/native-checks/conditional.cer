@@ -1,11 +1,11 @@
-module conditional;
+module conditional.
 
 -define(DEBUG, false).
 
 -ifdef(DEBUG).
-main() -> i64 { 42 }
+main(): i64 -> 42.
 -else.
-main() -> i64 { ?UNDEFINED }
+main(): i64 -> ?UNDEFINED.
 -endif.
 
 -ifndef(DEBUG).

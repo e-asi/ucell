@@ -1,5 +1,5 @@
 module protocol.service_codec;
-export([Traced, ServiceRecord, Accepted, read_record/2]).
+export [Traced, ServiceRecord, Accepted, read_record/2].
 import protocol.typed_codec;
 import protocol.json_record;
 
@@ -7,13 +7,11 @@ trait RecordSource:Decode<Item=Record>{}
 trait AuditedSource:Decode<Item=Record>+CodecInfo{}
 trait ServiceCodec:RecordSource+AuditedSource
 where Self::Item:Validate+Encode{
-    read(codec:Self,text:String)->Result<Self::Item,String>{
-        assert(len(ServiceCodec::name(clone(codec)))>0);
-        return ServiceCodec::checked(codec,text);
-    }
-    callback(codec:Self)->Fn<String,Result<Self::Item,String>>{
-        return fn[codec:Self](text:String)->Result<Self::Item,String>{return ServiceCodec::read(codec,text);};
-    }
+    read(codec:Self,text:String): Result<Self::Item,String> ->
+        assert(len(ServiceCodec::name(clone(codec)))>0),
+        ServiceCodec::checked(codec,text).
+    callback(codec:Self): Fn<String,Result<Self::Item,String>> ->
+        fn[codec:Self](text:String): Result<Self::Item,String> -> ServiceCodec::read(codec,text) end.
 }
 impl RecordSource for JsonRecordCodec{}
 impl AuditedSource for JsonRecordCodec{}
@@ -22,10 +20,10 @@ impl ServiceCodec for JsonRecordCodec{}
 struct Traced<C>{inner:C}
 impl<T:ServiceCodec> Decode for Traced<T>{
     type Item=T::Item;
-    decode(codec:Self,text:String)->Result<Self::Item,String>{return ServiceCodec::decode(codec.inner,text);}
+    decode(codec:Self,text:String): Result<Self::Item,String> -> ServiceCodec::decode(codec.inner,text).
 }
 impl<T:ServiceCodec> CodecInfo for Traced<T>{
-    name(codec:Self)->String{return ServiceCodec::name(codec.inner);}
+    name(codec:Self): String -> ServiceCodec::name(codec.inner).
 }
 impl<C:ServiceCodec> RecordSource for Traced<C>{}
 impl<C:ServiceCodec> AuditedSource for Traced<C>{}
@@ -33,6 +31,5 @@ impl<C:ServiceCodec> ServiceCodec for Traced<C>{}
 
 struct ServiceRecord<C:ServiceCodec>{codec:C,value:C::Item}
 enum Accepted<C:ServiceCodec>{Record(ServiceRecord<C>)}
-read_record<C:ServiceCodec>(codec:C,text:String)->Result<C::Item,String>{
-    return ServiceCodec::read(codec,text);
-}
+read_record<C:ServiceCodec>(codec:C,text:String): Result<C::Item,String> ->
+    ServiceCodec::read(codec,text).

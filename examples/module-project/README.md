@@ -1,7 +1,7 @@
 # 多文件 .cer 编译与泛型单态化示例
 
 代码使用 `module app.main;`、`import app.math;`、
-公开函数与 `fn twice<T>`。
+公开函数与泛型函数 `twice<T>`。
 
 由 `examples/module-project/` 作为项目源码根：
 

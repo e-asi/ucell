@@ -1,26 +1,24 @@
-hazard(n:i64)->bool{return 1/n==0;}
-both(flag:bool)->bool{return flag andalso hazard(0);}
-either(flag:bool)->bool{return flag orelse hazard(0);}
-collect()->Option<i64>{
-    n:i64=0;
-    total:i64=0;
-    latest:Option<i64>=None();
+hazard(n:i64): bool -> 1/n==0.
+both(flag:bool): bool -> flag andalso hazard(0).
+either(flag:bool): bool -> flag orelse hazard(0).
+collect(): Option<i64> ->
+    n:i64=0,
+    total:i64=0,
+    latest:Option<i64>=None(),
     while n<8{
         n+=1;
         if n==2 -> begin continue; end end
         if n==6 -> begin break; end end
         total+=n;
         latest=Some(total);
-    }
-    return latest;
-}
-main()->i64{
-    if both(false) -> return 21; end
-    if not either(true) -> return 22; end
-    answer:i64=0;
+    },
+    latest.
+main(): i64 ->
+    if both(false) -> return 21; end,
+    if not either(true) -> return 22; end,
+    answer:i64=0,
     case collect() of
         Some(value) -> answer=value;
         None -> return 23;
-    end
-    return answer-13;
-}
+    end,
+    answer-13.

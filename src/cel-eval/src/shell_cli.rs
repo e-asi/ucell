@@ -1,4 +1,6 @@
 //! Bounded line/block Shell protocol; prompts only on an interactive terminal.
+#[path = "shell_cli/input.rs"]
+mod input;
 use super::*;
 use std::io::{BufRead, IsTerminal};
 use crate::shell::{Config, Session};
@@ -19,6 +21,7 @@ reset(). clears bindings, definitions, modules, and local Actors.\n\
 :eval <expr>, :exports <mod>, :purge <mod> run sandboxed eval, inspect exports, and soft-purge old module code.\n\
 :dump [file] writes a healthy runtime snapshot (default: ucell_snapshot.dump); inspect with `cel crash-dump <file>`.\n\
 End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
+Use the arrow keys to edit earlier lines or recall a submission. Tab completes names and lists matches.\n\
 Use abort() or :abort to discard pending multiline input.\n\
 Use user_default::help(). to call a session operation shadowed by a user definition.\n\
 Statements and expressions retain root bindings, including across implicit suspension.\n\
@@ -486,6 +489,7 @@ fn write_prompt(output: &mut impl Write, sequence: u64, name: Option<&str>, cont
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JclTrigger {
     CtrlG,
+    #[cfg(any(unix, test))]
     CtrlC,
 }
 
@@ -505,6 +509,7 @@ fn run_jcl_prompt(
 ) -> JclDecision {
     let banner = match trigger {
         JclTrigger::CtrlG => "User switch command (h for help)",
+        #[cfg(any(unix, test))]
         JclTrigger::CtrlC => "BREAK: (i)nterrupt foreground job, (c)ontinue, (j)obs, (q)uit",
     };
     let _ = writeln!(output, "{banner}");
@@ -700,86 +705,85 @@ pub(super) fn run(parsed: Arguments) -> i32 {
     }
     let stdin = io::stdin();
     let interactive = stdin.is_terminal() && !parsed.json;
+    let editing = interactive && super::shell_line_editor::LineEditor::supports_editing();
     let mut editor = super::shell_line_editor::LineEditor::new();
     if (interactive || parsed.json) && !event("ready", if session.check_only() { "Shell static check session" } else { "cel Shell; help() for commands" }, parsed.json) { return 1; }
-    let mut pending = String::new();
-    let mut legacy_block = false;
-    let mut grouped = false;
+    let mut draft = String::new();
+    let mut requests = std::collections::VecDeque::new();
     let mut next = 1u64;
     let mut sequence = 1u64;
     let mut failed = false;
     loop {
-        let line = if interactive {
-            let mut prompt_buf = Vec::new();
-            if write_prompt(&mut prompt_buf, sequence, node_name, legacy_block || !pending.is_empty()).is_err() { return 1; }
-            let prompt_str = String::from_utf8_lossy(&prompt_buf);
-            match editor.read_line(&prompt_str, |tok| session.completion_candidates(tok)) {
-                Ok(super::shell_line_editor::ReadOutcome::Line(line)) => {
-                    editor.push_history(&line);
-                    line
-                }
-                Ok(super::shell_line_editor::ReadOutcome::Interrupted) => {
-                    if legacy_block || !pending.is_empty() {
-                        pending.clear();
-                        legacy_block = false;
-                        grouped = false;
+        let Some(line) = requests.pop_front() else {
+            if editing {
+                let mut prompt_buf = Vec::new();
+                if write_prompt(&mut prompt_buf, sequence, node_name, false).is_err() { return 1; }
+                let prompt = String::from_utf8_lossy(&prompt_buf);
+                match editor.read_line(&prompt, &draft, |prefix| session.completion_candidates(prefix),
+                    |source| input::ready(source, &session)) {
+                    Ok(super::shell_line_editor::ReadOutcome::Line(text)) => draft = text,
+                    Ok(super::shell_line_editor::ReadOutcome::Interrupted) => { draft.clear(); continue; }
+                    Ok(super::shell_line_editor::ReadOutcome::Jcl(text)) => {
+                        let idle = std::sync::atomic::AtomicBool::new(false);
+                        match run_jcl_prompt(JclTrigger::CtrlG, &idle, std::time::Instant::now(),
+                            &mut stdin.lock(), &mut io::stderr().lock()) {
+                            JclDecision::Continue => draft = text,
+                            JclDecision::Interrupt => draft.clear(),
+                            JclDecision::Quit => return 0,
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Ok(super::shell_line_editor::ReadOutcome::Jcl) => {
-                    let idle = std::sync::atomic::AtomicBool::new(false);
-                    let mut input = stdin.lock();
-                    let mut err = io::stderr().lock();
-                    if matches!(
-                        run_jcl_prompt(JclTrigger::CtrlG, &idle, std::time::Instant::now(), &mut input, &mut err),
-                        JclDecision::Quit
-                    ) {
-                        return 0;
-                    }
-                    continue;
-                }
-                Ok(super::shell_line_editor::ReadOutcome::Eof) => {
-                    if legacy_block || !pending.is_empty() {
+                    Ok(super::shell_line_editor::ReadOutcome::Eof) => {
+                        if draft.is_empty() {
+                            return if !failed || !session.check_only() { 0 } else { 1 };
+                        }
                         response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
                         return 1;
                     }
-                    return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                    Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error.to_string())]), parsed.json, None); return 1; }
                 }
-                Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error.to_string())]), parsed.json, None); return 1; }
-            }
-        } else {
-            let mut input = stdin.lock();
-            match read_line(&mut input) {
-                Ok(Some(line)) => line,
-                Ok(None) => {
-                    if legacy_block || !pending.is_empty() {
+            } else {
+                if interactive && write_prompt(&mut io::stdout().lock(), sequence, node_name, !draft.is_empty()).is_err() { return 1; }
+                match read_line(&mut stdin.lock()) {
+                    Ok(Some(text)) => draft.push_str(&text),
+                    Ok(None) if draft.is_empty() => {
+                        return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                    }
+                    Ok(None) => {
                         response(next, Err(vec![Diagnostic::new("protocol", "E_SHELL_BLOCK", "EOF before multiline submission was complete")]), parsed.json, None);
                         return 1;
                     }
-                    return if (!parsed.json || event("closed", "eof", true)) && !(session.check_only() && failed) { 0 } else { 1 };
+                    Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error)]), parsed.json, None); return 1; }
                 }
-                Err(error) => { response(next, Err(vec![Diagnostic::new("input", "E_INPUT", error)]), parsed.json, None); return 1; }
             }
+            if draft.len() > MAX_SOURCE_BYTES {
+                response(next, Err(vec![Diagnostic::new("input", "E_SOURCE_LIMIT", "Shell multiline submission exceeds source size limit")]), parsed.json, None);
+                return 1;
+            }
+            if input::aborts_draft(&draft, &session) {
+                draft.clear();
+                if !event("aborted", "multiline submission discarded", parsed.json) { return 1; }
+                continue;
+            }
+            if input::in_legacy_block(&draft) {
+                if input::legacy_body(&draft).is_none() { continue; }
+                requests.push_back(std::mem::take(&mut draft));
+            } else if input::line_command(&draft, &session) {
+                requests.push_back(std::mem::take(&mut draft));
+            } else {
+                let parts = input::frames(&draft, &session);
+                for range in parts.requests {
+                    requests.push_back(draft[range].trim_start().to_owned());
+                }
+                draft.drain(..parts.tail);
+            }
+            continue;
         };
+        if editing { editor.push_history(line.trim_end()); }
         let trimmed = line.trim();
-        let top_level = !legacy_block && pending.is_empty();
         let line_tokens = tokenize(&line);
         let call = line_tokens.as_deref().ok().and_then(|tokens| command(tokens, &session));
-        if trimmed == ":abort" && !top_level ||
-            call == Some(("abort", None)) && tokenize(&pending).is_ok()
-        {
-            pending.clear();
-            legacy_block = false;
-            grouped = false;
-            if !event("aborted", "multiline submission discarded", parsed.json) { return 1; }
-            continue;
-        }
-        if top_level && trimmed == ":begin" {
-            legacy_block = true;
-            continue;
-        }
-        if top_level && trimmed.is_empty() { continue; }
-        let legacy = if top_level {
+        let legacy = {
             match trimmed {
                 ":help" | ":bindings" | ":definitions" | ":modules" | ":reset" | ":quit" | ":reload" | ":dump" =>
                     Some((&trimmed[1..], None)),
@@ -793,17 +797,18 @@ pub(super) fn run(parsed: Arguments) -> i32 {
                     _ => None,
                 },
             }
-        } else { None };
-        let operation = if top_level { call.or(legacy) } else { None };
+        };
+        let operation = call.or(legacy);
         if operation.is_some() { sequence = sequence.saturating_add(1); }
         match operation {
+            Some(("abort", _)) => { if !event("aborted", "multiline submission discarded", parsed.json) { return 1; } continue; }
             Some(("quit", _)) => return if (!parsed.json || event("closed", "quit", true)) && !(session.check_only() && failed) { 0 } else { 1 },
             Some(("help", _)) => { if !event("help", HELP, parsed.json) { return 1; } continue; }
             Some(("bindings" | "definitions", _)) => { if !metadata(&session, operation == Some(("definitions", None)), parsed.json) { return 1; } continue; }
             Some(("modules", _)) => { if !module_metadata(&session, parsed.json) { return 1; } continue; }
             Some(("reset", _)) => {
                 session.reset();
-                if !event("reset", "bindings, definitions, modules, and Shared resources cleared", parsed.json) { return 1; }
+                if !event("reset", "bindings, definitions, modules, and session resources cleared", parsed.json) { return 1; }
                 continue;
             }
             Some(("drop", Some(name))) => {
@@ -826,52 +831,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             }
             _ => {}
         }
-        let source = if legacy_block && trimmed == ":end" {
-            legacy_block = false;
-            std::mem::take(&mut pending)
-        } else if operation.is_some() || (top_level && trimmed.starts_with(':')) {
-            line.clone()
-        } else {
-            if pending.len().saturating_add(line.len()) > MAX_SOURCE_BYTES {
-                response(next, Err(vec![Diagnostic::new("input", "E_SOURCE_LIMIT", "Shell multiline submission exceeds source size limit")]), parsed.json, None);
-                return 1;
-            }
-            pending.push_str(&line);
-            if legacy_block { continue; }
-            if top_level {
-                grouped = matches!(line_tokens.as_deref(), Ok([
-                    Token { kind: Kind::Keyword("begin"), .. }, Token { kind: Kind::Eof, .. }
-                ]));
-            }
-            let tokens = tokenize(&pending);
-            match tokens.as_deref() {
-                Ok(tokens) => match session.conditional_tokens(tokens) {
-                    Ok(selected) if needs_more_input(&selected) => continue,
-                    Err(error) if error.incomplete => continue,
-                    _ => {}
-                },
-                Err(errors) if errors.iter().all(|error| matches!(error.message.as_str(),
-                    "unterminated block comment"|"unterminated string literal"|"unterminated atom literal"|"unterminated character literal")) => continue,
-                _ => {}
-            }
-            let mut source = std::mem::take(&mut pending);
-            if std::mem::take(&mut grouped) {
-                match tokens.as_deref() {
-                    Ok([first, .., end_tok, dot_tok, Token { kind: Kind::Eof, .. }])
-                        if end_tok.kind == Kind::Keyword("end") && dot_tok.kind == Kind::Symbol(".") =>
-                    {
-                        source = source[first.span.end..end_tok.span.start].to_owned();
-                    }
-                    Ok([first, .., last, Token { kind: Kind::Eof, .. }])
-                        if last.kind == Kind::Keyword("end") =>
-                    {
-                        source = source[first.span.end..last.span.start].to_owned();
-                    }
-                    _ => {}
-                }
-            }
-            source
-        };
+        let source = input::legacy_body(&line).unwrap_or_else(|| input::group_body(&line));
         let Some(after) = next.checked_add(1) else { return 1; };
         if operation.is_none() { sequence = sequence.saturating_add(1); }
         let id = next; next = after;
@@ -918,12 +878,12 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             _ => {
                 #[cfg(unix)]
                 let (sub_res, quit_after) = if interactive {
-                    submit_interactive_unix(&mut session, &source, &eval_cancel)
+                    submit_interactive_unix(&mut session, source, &eval_cancel)
                 } else {
-                    (session.submit_with_shape(&source), false)
+                    (session.submit_with_shape(source), false)
                 };
                 #[cfg(not(unix))]
-                let (sub_res, quit_after) = (session.submit_with_shape(&source), false);
+                let (sub_res, quit_after) = (session.submit_with_shape(source), false);
                 if quit_after {
                     return 0;
                 }
@@ -1056,6 +1016,15 @@ mod tests {
     }
 
     #[test]
+    fn a_record_returned_by_an_arrow_function_keeps_its_period() {
+        let mut session = crate::shell::Session::new(Default::default()).unwrap();
+        session.submit("struct Point { x: i64 }.").unwrap();
+        session.submit("make(): Point -> Point { x: 42 }.").unwrap();
+        let answer = session.submit("make().x.").unwrap();
+        assert_eq!(answer.outcome.reply, Some(celc_mir::sum_layout::Value::I64(42)));
+    }
+
+    #[test]
     fn binary_patterns_and_values_can_continue_across_lines() {
         assert!(needs_more_input(&tokenize("<<head,\n").unwrap()));
         assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1,\n").unwrap()));
@@ -1125,8 +1094,8 @@ mod tests {
         let std_mods = session.completion_candidates("std.ma");
         assert!(std_mods.contains(&"std.math".to_owned()), "got: {std_mods:?}");
         assert!(std_mods.contains(&"std.maps".to_owned()), "got: {std_mods:?}");
-        let list_fns = session.completion_candidates("std.lists:");
-        assert!(list_fns.iter().any(|c| c.starts_with("std.lists:")), "got: {list_fns:?}");
+        let list_fns = session.completion_candidates("std.lists.");
+        assert!(list_fns.iter().any(|c| c.starts_with("std.lists.")), "got: {list_fns:?}");
         let legacy_cmds = session.completion_candidates(":he");
         assert_eq!(legacy_cmds, vec![":help".to_owned()]);
     }

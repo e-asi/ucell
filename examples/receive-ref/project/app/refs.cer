@@ -1,2 +1,2 @@
 module app.refs;
-issue()->Ref { return make_ref(); }
+issue(): Ref -> make_ref().

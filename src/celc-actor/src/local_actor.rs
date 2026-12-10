@@ -956,6 +956,13 @@ pub fn uses_operations(program:&Program,configured_runtime:bool)->bool{
 pub fn uses_host_driver(program:&Program)->bool{
  uses_calls(program,&|name,_|celc_async_mir::builtins::uses_host_driver(name))
 }
+/// These primitives need the Shell's persistent scheduled service. The
+/// lightweight async Shell can handle timers without creating that service.
+pub fn uses_shell_service(program:&Program)->bool{
+ use celc_async_mir::builtins;
+ uses_calls(program,&|name,_| builtins::uses_host_driver(name) ||
+  builtins::concurrent_operation(name).is_some() || builtins::is_process(name))
+}
 pub fn uses_code_server(program:&Program)->bool{
  uses_calls(program,&|name,_|celc_async_mir::builtins::is_code(name))
 }

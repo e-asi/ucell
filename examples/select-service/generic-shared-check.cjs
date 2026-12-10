@@ -14,13 +14,20 @@ for(const [entry,want]of [['generic_shared','retained'],['generic_shared_values'
  if(native){const usage=JSON.parse(fs.readFileSync(path.join(directory,'usage.json')));assert(usage.executions>0);assert.equal(usage.fallback,false);}
  scenarios.push({entry,backend,exactResult:want,multiModule:true,requestReceive:true,implicitSuspension:true});
 }
-const input=fs.readFileSync(path.join(__dirname,'generic-shared-shell.input.txt'),'utf8');fs.writeFileSync(path.join(work,'shell.input.txt'),input);
+const input=fs.readFileSync(path.join(__dirname,'generic-shared-shell.input.txt'),'utf8');
+const rollbackInput=input.replace('close().','discarded = read(), assert(false).\nread().\nclose().');
+assert.notEqual(rollbackInput,input);
+fs.writeFileSync(path.join(work,'shell.input.txt'),rollbackInput);
 for(const check of [false,true]){
  const label=check?'shell-check':'shell-runtime',args=['shell','--module-root',__dirname,'--json'];if(check)args.push('--check');
- const lines=execute(label,args,input).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);
- assert.equal(replies.length,8);for(let i=0;i<replies.length;i++)assert.equal(replies[i].ok,check||i!==6,JSON.stringify(replies[i]));
- if(!check)for(const i of [3,5,7])assert.deepEqual(replies[i].result.value,{variant:'Ok',value:'kept'});
- assert.deepEqual(lines.find(r=>r.event==='bindings').bindings.map(b=>b.name),check?['lost']:[]);assert.equal(lines.at(-1).detail,'quit');
- scenarios.push({backend:'shell',checkOnly:check,requests:8,genericModule:true,reloadKeepsCell:true,lastAliasDropped:true,failedSubmissionKeptOldState:!check});
+ const lines=execute(label,args,rollbackInput).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);
+ assert.equal(replies.length,10);for(let i=0;i<replies.length;i++)assert.equal(replies[i].ok,check||i!==7,JSON.stringify(replies[i]));
+ if(!check){
+  assert.match(replies[7].diagnostics[0].message,/ExplicitTrap/);
+  for(const i of [4,6,8])assert.deepEqual(replies[i].result.value,{variant:'Ok',value:'kept'});
+  assert.deepEqual(replies[9].result.value,{variant:'Ok',value:true});
+ }
+ assert.deepEqual(lines.find(r=>r.event==='bindings').bindings.map(b=>b.name),check?['discarded']:[]);assert.equal(lines.at(-1).detail,'quit');
+ scenarios.push({backend:'shell',checkOnly:check,requests:replies.length,genericActor:true,reloadKeepsState:true,explicitStop:true,failedSubmissionKeptOldState:!check});
 }
 const summary={scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

@@ -18,16 +18,8 @@ fn main(){
         .expect("Counter v1 syntax");
     let old=Arc::new(ActorPlan::compile(&v1,"Counter",1)
         .expect("Counter v1 contract"));
-    let v2=parse(r#"
-        actor Counter{
-            state{count:u64=0 previous:u64=99}
-            on Put(next:u64)->u64{
-                state.previous=state.count;
-                state.count=next;
-                return state.previous;
-            }
-        }
-    "#).expect("Counter v2 syntax");
+    let v2=parse(include_str!("../../program-v2.cer"))
+        .expect("Counter v2 syntax");
     let next=Arc::new(ActorPlan::compile(&v2,"Counter",2)
         .expect("Counter v2 contract"));
     let mut vm=Vm::new(2,1).expect("VM");

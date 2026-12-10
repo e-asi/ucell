@@ -72,7 +72,9 @@ impl Catalog{
   }
   Ok(())
  }
- fn inherit_member_history(mut self,previous:&Self)->Result<Self,Fault>{
+ /// Retain the ID high-water marks of earlier releases after lowering the new source.
+ pub fn with_member_history(mut self,previous:Option<&Self>)->Result<Self,Fault>{
+  let Some(previous)=previous else{return Ok(self);};
   previous.require_member_history(&self)?;
   self.member_history=merge_member_history(&self.plans,&previous.member_history,&self.member_history);
   Ok(self)
@@ -162,8 +164,7 @@ impl Catalog{
   Self::compile_profile(source,image,false,Plan::compile_managed)
  }
  pub fn compile_aligned(source:&Prepared,image:Arc<CodeImage>,previous:Option<&Self>)->Result<Self,Fault>{
-  let compiled=Self::compile(source,image)?;
-  if let Some(previous)=previous{compiled.inherit_member_history(previous)}else{Ok(compiled)}
+  Self::compile(source,image)?.with_member_history(previous)
  }
  pub fn compile_shell(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
   Self::compile_profile(source,image,true,Plan::compile)
@@ -171,8 +172,7 @@ impl Catalog{
  pub fn compile_code_change_source(mut program:celc_parser::Program,previous:Option<&Self>)->Result<Self,Fault>{
   if let Some(previous)=previous{previous.align_member_ids(&mut program);}
   let prepared=celc_actor::local_actor::prepare(&program).map_err(|error|invalid(error.0))?;
-  let compiled=Self::compile_shell(&prepared,Arc::new(CodeImage::new(1,[0;32],1,())))?;
-  if let Some(previous)=previous{compiled.inherit_member_history(previous)}else{Ok(compiled)}
+  Self::compile_shell(&prepared,Arc::new(CodeImage::new(1,[0;32],1,())))?.with_member_history(previous)
  }
  pub fn check_code_change(&self,next:&Self,name:&str)->Result<(),Fault>{
   self.merge_shell(next)?;

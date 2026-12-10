@@ -1,6 +1,5 @@
-module hello_stdout;
+module hello_stdout.
 
-main() -> i64 {
-    print("hello from cel\n");
-    return 0;
-}
+main(): i64 ->
+    print("hello from cel\n"),
+    0.

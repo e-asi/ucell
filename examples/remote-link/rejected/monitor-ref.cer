@@ -1,5 +1,4 @@
-actor Worker { Ping()->u64 { return 1; } }
-main()->bool {
-    monitor=monitor_node("beta@host-b");
-    return link_remote(monitor,Worker);
-}
+actor Worker { Ping(): u64 -> 1. }
+main(): bool ->
+    monitor=monitor_node("beta@host-b"),
+    link_remote(monitor,Worker).

@@ -1,15 +1,14 @@
-module async_demo;
+module async_demo.
 
 // These stubs type the named awaited operations. The async continuation
 // compiler emits a plan; it does not yet execute an asynchronous transport.
-fetch(id: i64) -> i64 { return id; }
-notify(id: i64) -> i64 { return id; }
+fetch(id: i64): i64 -> id.
+notify(id: i64): i64 -> id.
 
 actor Worker {
     state { processed: i64 = 0 }
-    async Run(id: i64) -> i64 {
-        result: i64 = await fetch(id);
-        await notify(result);
-        return result;
-    }
+    async Run(id: i64): i64 ->
+        result: i64 = await fetch(id),
+        await notify(result),
+        result.
 }

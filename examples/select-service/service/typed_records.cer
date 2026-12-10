@@ -1,11 +1,11 @@
 module service.typed_records;
-export([Records]).
+export [Records].
 import protocol.typed_codec;
 
 actor Records<C:Decode+CodecInfo>{
     state{codec:Option<C>=None;last:Option<C::Item>=None;}
-    Configure(codec:C)->bool{state.codec=Some(codec);return true;}
-    Handle(text:String)->Result<String,String>{
+    Configure(codec:C): bool -> state.codec=Some(codec), true.
+    Handle(text:String): Result<String,String> ->
         case clone(state.codec) of
             Some(codec) -> begin
                 decoded:Decoded<C>=Decoded::Item(decode_request(codec,text)?);
@@ -15,11 +15,9 @@ actor Records<C:Decode+CodecInfo>{
                     return Ok(response);
                 end
             end; None -> return Err("codec not configured");
-        end
-    }
-    Snapshot()->Option<C::Item>{return clone(state.last);}
-    Json()->Result<String,String>{
-        case clone(state.last) of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record"); end
-    }
-    Clear()->bool{state.last=None;return true;}
+        end.
+    Snapshot(): Option<C::Item> -> clone(state.last).
+    Json(): Result<String,String> ->
+        case clone(state.last) of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record"); end.
+    Clear(): bool -> state.last=None, true.
 }

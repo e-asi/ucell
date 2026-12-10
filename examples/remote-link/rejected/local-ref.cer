@@ -1,7 +1,6 @@
-actor Worker { Ping()->u64 { return 1; } }
+actor Worker { Ping(): u64 -> 1. }
 actor Controller {
-    Link()->bool {
-        local=spawn(Worker);
-        return link_remote(local,Worker);
-    }
+    Link(): bool ->
+        local=spawn(Worker),
+        link_remote(local,Worker).
 }

@@ -1,17 +1,15 @@
 actor Document {
     state { text:String="" }
-    Init(path:String)->Result<bool,String> {
-        content=std::fs::read_text(path,4096);
+    Init(path:String): Result<bool,String> ->
+        content=std::fs::read_text(path,4096),
         case content of
             Ok(text) -> state.text=text,return Ok(true);
             Err(error) -> return Err(error);
-        end
-    }
-    Read()->String { return state.text; }
+        end.
+    Read(): String -> state.text.
 }
 actor Host {
-    Open(path:String)->Result<Option<ActorRef<Document>>,String> {
-        spec=supervise_start(Document::Init(path),"temporary",4,1000,1000);
-        return child_ready(spec,Document,2000);
-    }
+    Open(path:String): Result<Option<ActorRef<Document>>,String> ->
+        spec=supervise_start(Document::Init(path),"temporary",4,1000,1000),
+        child_ready(spec,Document,2000).
 }

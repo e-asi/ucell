@@ -5,9 +5,10 @@ fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ce
 function execute(label,args,input,status=0){const r=spawnSync(binary,args,{cwd:root,input,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,label+'.stdout.log'),r.stdout||'');fs.writeFileSync(path.join(work,label+'.stderr.log'),r.stderr||'');assert.ifError(r.error);assert.equal(r.status,status,r.stdout+r.stderr);return r.stdout;}
 function usage(directory){const r=JSON.parse(fs.readFileSync(path.join(directory,'usage.json')));assert(r.executions>0);assert.equal(r.fallback,false);return r.executions;}
-for(const [entry,want]of [['generic_repository','{"tags":["cer","actor"],"title":"kept"}'],['generic_values','job']])for(const native of [false,true]){
+for(const [entry,want]of [['generic_repository',{title:'kept',tags:['cer','actor']}],['generic_values','job']])for(const native of [false,true]){
  const backend=native?'native':'managed',label=entry+'-'+backend,directory=path.join(work,label),args=['run-project',__dirname,entry,'--json'];if(native)args.push('--native-segments',directory);
- const r=JSON.parse(execute(label,args));assert(r.ok,JSON.stringify(r));assert.equal(r.stdout,'');assert.deepEqual(r.result.value,{variant:'Ok',value:want});
+ const r=JSON.parse(execute(label,args));assert(r.ok,JSON.stringify(r));assert.equal(r.stdout,'');assert.equal(r.result.value.variant,'Ok');
+ const value=r.result.value.value;assert.deepStrictEqual(entry==='generic_repository'?JSON.parse(value):value,want);
  scenarios.push({entry,backend,exactResult:want,executions:native?usage(directory):null,multiModule:true,implicitSuspension:true});
 }
 const requests=['Init("kept")','Read()','Clear()','Read()','Init("again")','Read()','Clear()',':quit'].join('\n')+'\n';fs.writeFileSync(path.join(work,'resident.input.txt'),requests);
@@ -15,7 +16,7 @@ for(const native of [false,true]){
  const backend=native?'native':'managed',label='resident-'+backend,directory=path.join(work,label),args=['serve',path.join(__dirname,'generic_resident.cer'),'--actor','Root'];if(native)args.push('--native-segments',directory);
  const lines=execute(label,args,requests).trim().split(/\r?\n/).map(JSON.parse),replies=lines.filter(r=>r.requestId);assert.equal(replies.length,7);assert.equal(lines.at(-1).reason,'quit');
  for(const r of replies)assert(r.ok,JSON.stringify(r));assert.deepEqual(replies[1].result.value,{variant:'Ok',value:'kept'});assert.deepEqual(replies[3].result.value,{variant:'Err',value:'missing'});assert.deepEqual(replies[5].result.value,{variant:'Ok',value:'again'});
- scenarios.push({entry:'generic_resident',backend,requests:7,genericSharedState:true,reinitializeAfterHolderExit:true,executions:native?usage(directory):null});
+ scenarios.push({entry:'generic_resident',backend,requests:7,actorOwnedState:true,reinitializeAfterHolderExit:true,executions:native?usage(directory):null});
 }
 const input=fs.readFileSync(path.join(__dirname,'generic-nominal-shell.input.txt'),'utf8');fs.writeFileSync(path.join(work,'shell.input.txt'),input);
 const direct=['Put("direct")','Read()','Put("replaced")','Read()',':quit'].join('\n')+'\n';

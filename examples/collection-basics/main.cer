@@ -1,35 +1,34 @@
 // Collection operations use snapshots, including nested mutable receivers.
 struct Bucket { items:Map<i64,String>, bytes:Binary }
 
-pick()->u64 { print("receiver index evaluated once\n");return 0; }
+pick(): u64 -> print("receiver index evaluated once\n"), 0.
 
-main()->i64 {
-    buckets:Vec<Bucket>=vec_new();
+main(): i64 ->
+    buckets:Vec<Bucket>=vec_new(),
     vec_push(buckets,Bucket {
         items:#{1=>"one",2=>"two",3=>"three"},
         bytes:<<0,10,255>>
-    });
-    previous=clone(buckets);
-    removed:Option<String>=map_remove(buckets[pick()].items,2);
-    map_clear(buckets[0].items);
-    print_bool(map_is_empty(buckets[0].items));print("\n");
+    }),
+    previous=clone(buckets),
+    removed:Option<String>=map_remove(buckets[pick()].items,2),
+    map_clear(buckets[0].items),
+    print_bool(map_is_empty(buckets[0].items)), print("\n"),
     // The returned Owned value remains valid after clearing its old Map.
     case removed of
         Some(value) -> print(value),print("\n");
         None -> print("missing\n")
-    end
-    print_u64(len(previous[0].items));print("\n");
-    absent:Option<String>=map_remove(buckets[0].items,99);
-    case absent of Some(value) -> print(value); None -> print("absent\n") end
+    end,
+    print_u64(len(previous[0].items)), print("\n"),
+    absent:Option<String>=map_remove(buckets[0].items,99),
+    case absent of Some(value) -> print(value); None -> print("absent\n") end,
 
-    joined=binary_concat(buckets[0].bytes,<<42,0>>);
-    middle=binary_slice(joined,1,4);
-    empty=binary_slice(joined,len(joined),len(joined));
-    print_u64(len(middle));print(" ");print_u64(middle[1]);print("\n");
-    print_u64(len(empty));print("\n");
-    binary_extend(buckets[0].bytes,buckets[0].bytes);
-    print_u64(len(buckets[0].bytes));print("\n");
-    binary_clear(buckets[0].bytes);
-    print_u64(len(buckets[0].bytes));print(" ");print_u64(len(previous[0].bytes));print("\n");
-    return 0;
-}
+    joined=binary_concat(buckets[0].bytes,<<42,0>>),
+    middle=binary_slice(joined,1,4),
+    empty=binary_slice(joined,len(joined),len(joined)),
+    print_u64(len(middle)), print(" "), print_u64(middle[1]), print("\n"),
+    print_u64(len(empty)), print("\n"),
+    binary_extend(buckets[0].bytes,buckets[0].bytes),
+    print_u64(len(buckets[0].bytes)), print("\n"),
+    binary_clear(buckets[0].bytes),
+    print_u64(len(buckets[0].bytes)), print(" "), print_u64(len(previous[0].bytes)), print("\n"),
+    0.

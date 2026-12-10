@@ -1,16 +1,13 @@
-mark(value:i64)->i64 {
-    print_i64(value);
-    value
-}
-index()->u64 {
-    print("i");
-    0
-}
-main()->i64 {
-    values=[mark(1),mark(2)];
-    values[index()]+=10;
-    print(":");
-    print_i64(values[0]);
-    print("\n");
-    return 0;
-}
+mark(value:i64): i64 ->
+    print_i64(value),
+    value.
+index(): u64 ->
+    print("i"),
+    0.
+main(): i64 ->
+    values=[mark(1),mark(2)],
+    values[index()]+=10,
+    print(":"),
+    print_i64(values[0]),
+    print("\n"),
+    0.

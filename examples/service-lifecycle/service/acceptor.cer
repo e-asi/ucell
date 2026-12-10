@@ -3,8 +3,8 @@ import service.worker;
 import domain.counter;
 
 actor Acceptor {
-    Run(listener:u64,workers:Vec<ActorRef<Worker>>,counter:ActorRef<Counter>,lines:bool) {
-        next:u64=0;
+    Run(listener:u64,workers:Vec<ActorRef<Worker>>,counter:ActorRef<Counter>,lines:bool) ->
+        next:u64=0,
         while true {
             socket:u64=0;
             case std::net::tcp_accept_or_shutdown(listener) of
@@ -16,7 +16,6 @@ actor Acceptor {
                 Ok(changed) -> send(worker,Worker::Run(socket,counter,lines));
                 Err(error) -> std::net::tcp_close(socket)
             end
-        }
-    }
-    Done() {}
+        }.
+    Done() -> return.
 }

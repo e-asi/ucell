@@ -37,6 +37,48 @@ impl CodePath {
     }
 }
 
+/// Complete one component at a time. Directories end in a dot so a caller
+/// can descend without recursively walking an entire project on Tab.
+pub fn module_candidates(directories: &[PathBuf], prefix: &str) -> Vec<String> {
+    let (parent, _) = prefix.rsplit_once('.').unwrap_or(("", prefix));
+    if !parent.is_empty() && !super::valid_module(parent) { return Vec::new(); }
+    let mut names = std::collections::BTreeSet::new();
+    for root in directories {
+        let dir = parent.split('.').fold(root.clone(), |dir, part| dir.join(part));
+        if let Some(entries) = dir.canonicalize().ok().filter(|dir| dir.starts_with(root))
+            .and_then(|dir| fs::read_dir(dir).ok())
+        {
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                let filename = entry.file_name();
+                let Some(filename) = filename.to_str() else { continue };
+                let (part, namespace) = if kind.is_dir() {
+                    (filename, true)
+                } else if kind.is_file() {
+                    let Some(stem) = filename.strip_suffix(".cer") else { continue };
+                    (stem, false)
+                } else { continue };
+                if !super::valid_segment(part) { continue; }
+                let name = if parent.is_empty() { part.to_owned() } else { format!("{parent}.{part}") };
+                if name.starts_with(prefix) && super::valid_module(&name) {
+                    names.insert(if namespace { format!("{name}.") } else { name });
+                }
+            }
+        }
+        // Compiled modules are flat, including packages with dotted names.
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+                let filename = entry.file_name();
+                if let Some(name) = filename.to_str().and_then(|n| n.strip_suffix(".ccm").or_else(|| n.strip_suffix(".ucm"))) {
+                    if name.starts_with(prefix) && super::valid_module(name) { names.insert(name.to_owned()); }
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// First matching entry wins, including a broken or forbidden entry.
 pub fn which(directories: &[PathBuf], module: &str) -> Result<Option<PathBuf>> {
     if !super::valid_module(module) {
@@ -141,7 +183,7 @@ pub fn library(
 }
 
 pub fn referenced(program: &celc_parser::Program) -> Vec<String> {
-    super::discovery::referenced_modules(program)
+    super::discovery::discover(program, true)
         .into_iter()
         .filter(|name| super::valid_module(name))
         .collect()

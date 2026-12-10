@@ -1,1 +1,1 @@
-actor Factory{state{} Health()->bool{return true;}}
+actor Factory{state{} Health(): bool -> true.}

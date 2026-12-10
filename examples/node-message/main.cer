@@ -1,43 +1,40 @@
 import std.node_message;
 import std.term;
 
-fn uint_message(message: Option<std_term::Term>) -> Result<u64, String> {
-    return case message of
+uint_message(message: Option<std_term::Term>): Result<u64, String> ->
+    case message of
         Some(term) -> case std_term:as_uint(term) of
             Some(value) -> Ok(value);
             None -> Err("expected UInt message")
         end;
         None -> Err("peer closed before sending")
-    end;
-}
+    end.
 
 actor Receiver {
-    Run(address: String) -> Result<u64, String> {
-        listener = std::net::tcp_listen(address)?;
-        socket = std::net::tcp_accept(listener)?;
-        first = uint_message(std_node_message:recv_term(socket, 1024)?)?;
-        second = uint_message(std_node_message:recv_term(socket, 1024)?)?;
-        std::net::tcp_close(socket)?;
-        std::net::tcp_close(listener)?;
-        return Ok(first + second);
-    }
+    Run(address: String): Result<u64, String> ->
+        listener = std::net::tcp_listen(address)?,
+        socket = std::net::tcp_accept(listener)?,
+        first = uint_message(std_node_message:recv_term(socket, 1024)?)?,
+        second = uint_message(std_node_message:recv_term(socket, 1024)?)?,
+        std::net::tcp_close(socket)?,
+        std::net::tcp_close(listener)?,
+        Ok(first + second).
 }
 
 actor Sender {
-    Run(address: String, value: u64) -> Result<u64, String> {
-        socket = std::net::tcp_connect(address)?;
-        std_node_message:send_term(socket, std_term:uint(value))?;
-        std_node_message:send_term(socket, std_term:uint(value + 1))?;
-        std::net::tcp_close(socket)?;
-        return Ok(2);
-    }
+    Run(address: String, value: u64): Result<u64, String> ->
+        socket = std::net::tcp_connect(address)?,
+        std_node_message:send_term(socket, std_term:uint(value))?,
+        std_node_message:send_term(socket, std_term:uint(value + 1))?,
+        std::net::tcp_close(socket)?,
+        Ok(2).
 }
 
 actor Echo {
-    Run(address: String, batch: u64) -> Result<u64, String> {
-        listener = std::net::tcp_listen(address)?;
-        socket = std::net::tcp_accept(listener)?;
-        count:u64 = 0;
+    Run(address: String, batch: u64): Result<u64, String> ->
+        listener = std::net::tcp_listen(address)?,
+        socket = std::net::tcp_accept(listener)?,
+        count:u64 = 0,
         while true {
             case std_node_message:recv_batch(socket, 524288, batch)? of
                 Some(messages) -> begin
@@ -46,9 +43,8 @@ actor Echo {
                 end;
                 None -> begin break; end
             end
-        }
-        std::net::tcp_close(socket)?;
-        std::net::tcp_close(listener)?;
-        return Ok(count);
-    }
+        },
+        std::net::tcp_close(socket)?,
+        std::net::tcp_close(listener)?,
+        Ok(count).
 }

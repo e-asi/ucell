@@ -43,8 +43,9 @@ node examples/https-client/smoke.cjs target/https-client-check
 
 把 CA 换成编译进来的公共根集合即可，其余代码完全一样：
 
-```
-socket: u64 = await std::net::tls_connect("104.20.23.154:443", "example.com")?;
+```cer
+connect_example(): Result<u64, String> ->
+    std::net::tls_connect("104.20.23.154:443", "example.com").
 ```
 
 `server_name` 用于证书校验和 SNI，所以可以"连 IP、校验域名"。本机实测这条路径对 `example.com` 返回 200（不在自动脚本里，因为依赖外网）。

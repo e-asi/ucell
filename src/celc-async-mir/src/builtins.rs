@@ -4,16 +4,20 @@ use celc_parser::{Program,Item,Function,Parameter,Type,Statement,Expr};
 use crate::{Error,Result};
 pub use celc_parser::runtime_primitives::*;
 fn ty(name:&str)->Type{
- if let Some(inner)=name.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')){return Type{name:"Vec".into(),arguments:vec![ty(inner)]};}
- if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){return Type{name:"Option".into(),arguments:vec![ty(inner)]};}
+ signature_type(name,"Term")
+}
+fn signature_type(name:&str,term_name:&str)->Type{
+ if let Some(inner)=name.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')){return Type{name:"Vec".into(),arguments:vec![signature_type(inner,term_name)]};}
+ if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){return Type{name:"Option".into(),arguments:vec![signature_type(inner,term_name)]};}
  if name=="{u64, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Binary")]};}
  if name=="{Binary, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("Binary")]};}
  if name=="{u64, Vec<{Binary, Binary}>}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Vec<{Binary, Binary}>")]};}
  if name=="{Binary,f64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("f64")]};}
  if name=="{u64,u64,u64,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("u64"),ty("u64"),ty("u64")]};}
- Type{name:name.into(),arguments:Vec::new()}
+ Type{name:if name=="Term"{term_name}else{name}.into(),arguments:Vec::new()}
 }
-fn signature(name:&str,parameters:&[(&str,&str)],result:Option<&str>)->Function{
+fn builtin_signature(name:&str,parameters:&[(&str,&str)],result:Option<&str>,term_name:&str)->Function{
+ let ty=|name:&str|signature_type(name,term_name);
  Function{name:name.into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,
   params:parameters.iter().map(|(name,kind)|Parameter{name:(*name).into(),ty:ty(kind)}).collect(),
   output:result.map(|kind|Type{name:"Result".into(),arguments:vec![ty(kind),ty("String")]}),
@@ -72,16 +76,11 @@ pub fn inject(program:&Program)->Result<Program>{
  }
  let mut program=program.clone();
  let term_ty=resolve_term_type(&mut program);
- let vec_term_ty=format!("Vec<{term_ty}>");
+ let signature=|name:&str,parameters:&[(&str,&str)],result:Option<&str>|builtin_signature(name,parameters,result,&term_ty);
  for &(name,parameters,result) in CODE_OPERATIONS{
-  if name=="std::code::apply"{
-   let params=[("module","atom"),("function","atom"),("arguments",vec_term_ty.as_str())];
-   let mut func=signature(name,&params,Some(term_ty.as_str()));
-   func.is_async=false;
-   program.items.push(Item::Function(func));
-  }else{
-   program.items.push(Item::Function(signature(name,parameters,Some(result))));
-  }
+  let mut function=signature(name,parameters,Some(result));
+  function.is_async=name!=CODE_APPLY;
+  program.items.push(Item::Function(function));
  }
  for function in [
   signature(OBSERVER_LISTEN,&[("port","u64")],Some("String")),

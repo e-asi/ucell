@@ -41,7 +41,28 @@ struct SnapshotLoader<'a> {
     source_bytes: usize,
 }
 
-impl SnapshotLoader<'_> {
+impl<'a> SnapshotLoader<'a> {
+    fn new(directories: &'a [PathBuf], validate_source: &'a dyn Fn(&str) -> std::result::Result<(), String>,
+           previous: Option<&Snapshot>) -> Self {
+        let modules = previous.map_or_else(Vec::new, |s| s.modules.clone());
+        Self { directories, validate_source, visiting: HashSet::new(),
+            loaded: modules.iter().map(|m| m.name.clone()).collect(), modules,
+            exported_macros: previous.map(|s| s.exported_macros.clone()).unwrap_or_default(),
+            source_bytes: previous.map_or(0, |s| s.source_bytes) }
+    }
+
+    fn parse_module(&mut self, module: &str, source: &str, target: &Path) -> Result<(Program, celc_parser::MacroDefinitions)> {
+        self.visiting.insert(module.into());
+        for owner in discovery::scan_macro_module_refs(source) {
+            if owner != module && (standard_module(&owner).is_some() || code_path::which(self.directories,&owner)?.is_some()) {
+                self.visit(code_path::canonical(&owner))?;
+            }
+        }
+        celc_parser::parse_module_file_with_macros(source,target,&self.exported_macros).map_err(|errors| Error(errors.into_iter()
+            .map(|error| format!("{module}:{}..{}: {}", error.span.start, error.span.end, error.message))
+            .collect::<Vec<_>>().join("\n")))
+    }
+
     fn visit(&mut self, module: &str) -> Result<()> {
         if self.loaded.contains(module) { return Ok(()); }
         if self.visiting.contains(module) {
@@ -49,28 +70,20 @@ impl SnapshotLoader<'_> {
         }
         let mut target = if standard_module(module).is_some(){ filename(Path::new(""),module)? }
             else {code_path::which(self.directories,module)?.ok_or_else(||Error(format!("cannot stat module {module}: not found on code path")))?};
-        let compiled=target.extension().is_some_and(|ext|ext=="ucm");
+        let compiled=target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm");
         let mut artifact_info=None;
         let source = if let Some(source) = standard_module(module) {
             Cow::Borrowed(source)
         } else {
             let (source,info)=code_path::read_module(&target,module,u64::MAX,self.directories)?;
             artifact_info=info;
-            if target.extension().is_some_and(|ext|ext=="ucm"){target.set_extension("cer");}
+            if compiled {target.set_extension("cer");}
             Cow::Owned(source)
         };
         self.source_bytes += source.len();
         (self.validate_source)(&source)
             .map_err(|error| Error(format!("module {module}: {error}")))?;
-        self.visiting.insert(module.into());
-        for owner in discovery::scan_macro_module_refs(&source) {
-            if owner != module && (standard_module(&owner).is_some() || code_path::which(self.directories,&owner)?.is_some()) {
-                self.visit(code_path::canonical(&owner))?;
-            }
-        }
-        let (mut program,macros) = celc_parser::parse_module_file_with_macros(&source,&target,&self.exported_macros).map_err(|errors| Error(errors.into_iter()
-            .map(|error| format!("{module}:{}..{}: {}", error.span.start, error.span.end, error.message))
-            .collect::<Vec<_>>().join("\n")))?;
+        let (mut program,macros) = self.parse_module(module,&source,&target)?;
         let bundled_alias = matches!(source, Cow::Borrowed(_))
             && program.module.as_deref() == Some(module.replace('.', "_").as_str());
         if program.module.as_deref() != Some(module) && !bundled_alias && !(compiled && program.module.is_none()) {
@@ -97,6 +110,23 @@ impl SnapshotLoader<'_> {
     }
 }
 
+/// Inspect on-disk exports without linking a graph or updating a live session.
+/// Only peer modules needed to expand the selected file's macros are loaded.
+pub fn module_exports(directories: &[PathBuf], module: &str, limit: u64) -> Result<Vec<String>> {
+    let Some(path) = code_path::which(directories, module)? else { return Ok(Vec::new()); };
+    let (source, _) = code_path::read_module(&path, module, limit, directories)?;
+    let validate = |s: &str| {
+        if s.len() as u64 > limit { Err("module exceeds source size limit".to_owned()) } else { Ok(()) }
+    };
+    let mut loader = SnapshotLoader::new(directories, &validate, None);
+    let (program, _) = loader.parse_module(module, &source, &path.with_extension("cer"))?;
+    let compiled = path.extension().is_some_and(|ext| ext == "ucm" || ext == "ccm");
+    if program.module.as_deref() != Some(module) && !(compiled && program.module.is_none()) {
+        return Ok(Vec::new());
+    }
+    Ok(source_function_names(module, &program))
+}
+
 impl Snapshot {
     /// Read an offline graph rooted in explicitly imported modules. The source
     /// validator runs before parsing every file and can apply the Shell's input
@@ -115,9 +145,7 @@ impl Snapshot {
             .map_err(|error| Error(format!("cannot canonicalize project root: {error}")))?;
         if !root.is_dir() { return fail("project root must be a directory"); }
         let directories=path.directories(Some(&root))?;
-        let modules=previous.map_or_else(Vec::new,|s|s.modules.clone());
-        let mut loader = SnapshotLoader { exported_macros: previous.map(|s|s.exported_macros.clone()).unwrap_or_default(), directories: &directories, validate_source, visiting: HashSet::new(),
-            loaded: modules.iter().map(|m|m.name.clone()).collect(), modules, source_bytes: previous.map_or(0,|s|s.source_bytes) };
+        let mut loader = SnapshotLoader::new(&directories, validate_source, previous);
         for module in &imports { loader.visit(module)?; }
         let modules = loader.modules;
         // No module is an executable entry: even a function called main keeps
@@ -259,13 +287,32 @@ impl Snapshot {
             .map(|exports| {
                 let mut names: Vec<&str> = exports
                     .iter()
-                    .filter(|(_, export)| export.public)
-                    .map(|(name, _)| name.as_str())
+                    .filter(|(name, export)| export.public && !reserved_linker(name))
+                    .map(|(name, _)| celc_parser::call_lowering::base_name(name))
                     .collect();
                 names.sort_unstable();
+                names.dedup();
                 names
             })
             .unwrap_or_default()
+    }
+
+    pub fn unqualified_functions(&self) -> Vec<&str> {
+        let mut owners = std::collections::BTreeMap::new();
+        for module in &self.imports {
+            if let Some(exports) = self.functions.get(module) {
+                for (name, export) in exports {
+                    if export.public && !reserved_linker(name) {
+                        let name = celc_parser::call_lowering::base_name(name);
+                        *owners.entry((name, export.arity)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut names = owners.into_iter().filter_map(|((name, _), count)| (count == 1).then_some(name))
+            .collect::<Vec<_>>();
+        names.dedup();
+        names
     }
 
     pub fn root(&self) -> &Path { &self.root }

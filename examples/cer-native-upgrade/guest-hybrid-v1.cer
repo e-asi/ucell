@@ -1,18 +1,16 @@
-lookup(value: u64) -> u64 { return value; }
-confirm() -> bool { return true; }
+lookup(value: u64): u64 -> value.
+confirm(): bool -> true.
 
 actor Checkpoint version 1 {
     state { count: u64 = 0, touched: bool = false }
-    Set(value: u64) -> u64 { state.count = value; return value; }
-    Read() -> u64 { return state.count; }
-    async ReadLater(extra: u64) -> u64 {
-        amount: u64 = state.count + extra;
-        value: u64 = await lookup(amount);
-        return value;
-    }
-    async Mark() -> bool {
-        value: bool = await confirm();
-        state.touched = value;
-        return value;
-    }
+    Set(value: u64): u64 -> state.count = value, value.
+    Read(): u64 -> state.count.
+    async ReadLater(extra: u64): u64 ->
+        amount: u64 = state.count + extra,
+        value: u64 = await lookup(amount),
+        value.
+    async Mark(): bool ->
+        value: bool = await confirm(),
+        state.touched = value,
+        value.
 }

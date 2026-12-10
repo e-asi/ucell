@@ -3,6 +3,7 @@
 //! 整行存储完整的 `struct` 或 `tuple` 对象（主键位于行内），支持复合元组主键、动态 `Term` 列、
 //! 编译期字段下标 `#StructType.field`、同键无写锁原子计数与标量列更新，以及分片内就地过滤下推。
 module std_ets.
+import std.term;
 export_all.
 
 /// 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和 0-based 主键列下标建表。

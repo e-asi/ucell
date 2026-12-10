@@ -1,26 +1,17 @@
 # Shell Shared 后端与资源清理
 
-2026-11-16。Shell 可以直接调用 `shared_new/get/set/swap/add/close`，保留普通 fn、request/receive 和隐式挂起模型。复用 .cer 服务的私有 cell Actor 与精确类型协议，没有改为源代码重放或宿主中的无类型值表。
+本文记录 2026-11-16 的旧 Shell 实现。通用可变 `Shared<T>` 已停用。当前计数器示例由回调捕获 `std::atomic` 句柄，泛型值示例由 Actor 持有数据。[当前示例与命令](../../../examples/select-service/README.md)
+
+## 当前 Shell 计数器
 
 ```powershell
-target/debug/cel.exe shell --module-root examples/select-service --json
+Get-Content -Raw examples/select-service/shared-shell.input.txt | .\target\debug\cel.exe shell --module-root examples/select-service --json
+node examples/select-service/shared-shell-check.cjs
 ```
 
-逐行输入：
+计数器初值为 10。`add(2).` 得到 `Ok(12)`，删除原绑定后执行 `add(3).` 得到 `Ok(15)`。删除累加回调后，读取回调仍能读到 15，最后由关闭回调显式关闭计数器。脚本也会在一次提交中触发断言，检查上次提交的读取回调还能使用。[Shell 输入](../../../examples/select-service/shared-shell.input.txt) · [计数模块](../../../examples/select-service/service/shared_counter.cer)
 
-```text
-load("service.shared_counter")
-cell:Result<Shared<u64>,String>=new_counter(10);
-add=fn[cell:Result<Shared<u64>,String>=clone(cell)](n:u64)->Result<u64,String>{return increment(cell?,n);};
-add(2)
-drop("cell")
-add(3)
-drop("add")
-```
-
-两次调用依次返回 Ok(12)、Ok(15)。删除 cell 绑定时，add 捕获的同一能力仍存活；删除最后的 add 后资源会回收。这里 `?` 位于返回 Result 的回调中，Shell 顶层仍使用现有结果处理规则。完整[输入文件](../../../examples/select-service/shared-shell.input.txt)、[可复用 .cer 模块](../../../examples/select-service/service/shared_counter.cer)。
-
-## 生命周期
+## 历史实现的生命周期
 
 | 事件 | 行为 |
 | --- | --- |
@@ -36,14 +27,10 @@ drop("add")
 
 编译失败不执行任何操作。定义替换和模块 reload 验证所有保留绑定及存活 cell 的载荷协议；载荷不兼容时拒绝候选，原值和代码保持。兼容函数重定义/reload 复用原 cell 与捕获身份，不重放创建函数。存活 cell 内的 Fn enum 结构同样须保持，新增目标导致载荷结构变化时需要先关闭或删除有关资源。
 
-## 配额与边界
+## 历史实现的配额与边界
 
 每个 Shell 同时最多 64 个 cell，待收回复最多 128 个；每程序仍最多 32 种具体载荷。cell 内容与待收回复计入会话的逻辑内存配额，cell VM 的 fuel 计入当次提交；超时、取消、调用深度和输出规则沿用现有配额。单次私有操作期限为 1000ms，并受更短的提交总期限约束。容量失败后会回收该提交的不可达资源，后续提交可继续使用会话。
 
 Shared 仍是运行域内能力。普通 run/serve 后续已补[跨 Actor 自动回收](../services/服务Shared跨Actor自动回收.md)，按状态、执行帧、消息与 Ref 回复追踪，shared_close 继续主动关闭。Shell 保持自身的串行会话根管理。[泛型 Shared<T> 载荷](../../language/泛型Shared载荷.md)已补，泛型库和闭包可跨提交保留，兼容 reload 保留原 cell。[泛型类型与 Actor](../../language/泛型类型与Actor.md)后续已补，Shell 同时保留实例的源码类型映射与布局保护；共享内存实现、原生 Shell、跨版本/节点/热更新兼容仍待开发。逻辑预算不是宿主 RSS/操作系统沙箱。
 
-```powershell
-node examples/select-service/shared-shell-check.cjs
-```
-
-脚本覆盖同源受管/LLVM 原生模块、关闭别名、`?` 与 `void` 关闭调用，以及 Shell 运行/检查两种十请求会话。[开发与验证记录](../../工程记录/ShellShared后端与资源清理-2026-11-16.md)。
+[旧版泛型载荷的设计记录](../../language/泛型Shared载荷.md)

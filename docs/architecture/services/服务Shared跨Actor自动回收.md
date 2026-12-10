@@ -1,5 +1,7 @@
 # 服务 Shared 跨 Actor 自动回收
 
+> 本文归档的是已停用的通用可变 `Shared<T>` 实现。现在的跨 Actor 表示例使用 `std::table` 的继承者机制。运行命令见下方的[当前示例](#当前示例)。
+
 2026-11-16。普通 run/eval、run-project 和本地常驻 serve 已接通 Shared 自动回收；受管与 LLVM native-segments 使用同一个宿主资源管理器。源码继续普通 fn/on、request/receive 和隐式挂起。
 
 ## 使用语义
@@ -54,13 +56,15 @@ Shared 写入仍在 cell 回合独立提交；调用方后续失败不撤销已�
 
 `Service::shared_stats()` 和 `resident::Session::shared_stats()` 提供缓存的 live/created/collected/root_leases/passes，供宿主排查和定向验证；不增加业务管理命令。
 
-## 可运行示例与边界
+## 当前示例
 
 ```powershell
 target/debug/cel.exe serve examples/select-service/shared_auto.cer --actor Root
 node examples/select-service/shared-auto-check.cjs
 ```
 
-[示例](../../../examples/select-service/shared_auto.cer)验证创建者退出、两个状态别名、最后持有者停止、失败后继续服务，以及同一回合创建并释放 140 个 cell，超过组内 Actor 容量而仍完成。脚本同源受管/LLVM 原生各八请求，未进行性能测量。
+创建者指定第二个 Holder 为表的继承者。创建者退出时表转交给继承者，清除第一个 Holder 的句柄后仍可从第二个读到 `7`，继承者停止后表句柄失效。脚本向受管与 LLVM 原生服务各发十个请求，检查失败后仍能服务，并在一次请求里依次停止 140 个临时计数器的所有者，确认各自的句柄失效。[表继承示例](../../../examples/select-service/shared_auto.cer) · [验收脚本](../../../examples/select-service/shared-auto-check.cjs)
 
-自动清理范围为本地带 Catalog 的服务运行域；Shell 保持自己的会话根管理，独立手动驱动的 async_actor::Actor 没有服务收集线程。[泛型 Shared<T> 载荷](../../language/泛型Shared载荷.md)已补，单态化后的具体类型继续使用本根图和清理规则。跨节点 Shared、共享内存实现、原生 Shell 及完整跨版本/节点能力 ABI 继续后续开发。[开发记录](../../工程记录/服务Shared跨Actor自动回收-2026-11-16.md)。
+## 历史实现的范围
+
+旧实现的自动清理范围为本地带 Catalog 的服务运行域。Shell 单独管理会话中的根，泛型载荷在具体化后使用同一套根图和清理规则。[泛型载荷的历史设计](../../language/泛型Shared载荷.md) · [Shell 后端的历史设计](../runtime/ShellShared后端与资源清理.md)

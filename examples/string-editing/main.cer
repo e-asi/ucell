@@ -1,51 +1,49 @@
 // Source-first development example; runtime debugging is deferred.
 struct Note { text:String }
 
-decorate(note:Note)->Note {
-    str_insert(note.text,0,"[");
-    str_push(note.text,"]");
-    note
-}
-main()->i64 {
-    notes:Vec<Note>=vec_new();
-    vec_push(notes,Note{text:"你好 world"});
-    original=clone(notes);
+decorate(note:Note): Note ->
+    str_insert(note.text,0,"["),
+    str_push(note.text,"]"),
+    note.
+main(): i64 ->
+    notes:Vec<Note>=vec_new(),
+    vec_push(notes,Note{text:"你好 world"}),
+    original=clone(notes),
 
-    str_insert(notes[0].text,6,",");
-    str_replace_range(notes[0].text,8,13,"cel");
-    str_push(notes[0].text,"!");
-    removed=str_remove_range(notes[0].text,6,8);
-    print("removed=");
-    print(removed);
-    print("; edited=");
-    print(notes[0].text);
-    print("; original=");
-    print(original[0].text);
-    print("\n");
+    str_insert(notes[0].text,6,","),
+    str_replace_range(notes[0].text,8,13,"cel"),
+    str_push(notes[0].text,"!"),
+    removed=str_remove_range(notes[0].text,6,8),
+    print("removed="),
+    print(removed),
+    print("; edited="),
+    print(notes[0].text),
+    print("; original="),
+    print(original[0].text),
+    print("\n"),
 
-    found:Option<u64>=str_find(notes[0].text,"cel");
+    found:Option<u64>=str_find(notes[0].text,"cel"),
     case found of
         Some(position) -> print_u64(position);
         None -> print("missing")
-    end
-    print("\n");
-    print_bool(str_starts_with(notes[0].text,"你好"));
-    print_bool(str_ends_with(notes[0].text,"!"));
-    print("\n");
+    end,
+    print("\n"),
+    print_bool(str_starts_with(notes[0].text,"你好")),
+    print_bool(str_ends_with(notes[0].text,"!")),
+    print("\n"),
 
-    str_truncate(notes[0].text,6);
-    str_push(notes[0].text,notes[0].text);
-    print(notes[0].text);
-    print("\n");
-    str_clear(notes[0].text);
-    print_bool(str_is_empty(notes[0].text));
-    print("\n");
+    str_truncate(notes[0].text,6),
+    str_push(notes[0].text,notes[0].text),
+    print(notes[0].text),
+    print("\n"),
+    str_clear(notes[0].text),
+    print_bool(str_is_empty(notes[0].text)),
+    print("\n"),
 
-    bytes="A\0B";
-    print_bool(str_contains(bytes,"\0"));
-    print("\n");
-    label=decorate(Note{text:"heap string"});
-    print(label.text);
-    print("\n");
-    return 0;
-}
+    bytes="A\0B",
+    print_bool(str_contains(bytes,"\0")),
+    print("\n"),
+    label=decorate(Note{text:"heap string"}),
+    print(label.text),
+    print("\n"),
+    0.

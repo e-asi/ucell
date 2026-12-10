@@ -1,5 +1,6 @@
 // Finite F5 deployment/diagnostics check. Same HTTP service, with test-only
 // shutdown hooks in generated source. No throughput workload or full suite.
+const { replaceOnce } = require('./fixture-source.cjs');
 const fs=require('fs'),path=require('path'),net=require('net'),http=require('http'),assert=require('assert/strict');
 const {spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),native=process.argv.includes('--native'),binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
@@ -16,8 +17,10 @@ function checked(args,expected=0){const result=spawnSync(binary,args,{cwd:root,e
 async function free(p){const server=net.createServer();await new Promise((r,j)=>{server.once('error',j);server.listen(p,'127.0.0.1',r);});await new Promise(r=>server.close(r));}
 async function main(){
  const discovery=await port(),listener=await port(),httpPort=await port();
- const original=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');const helpers='fn deploy_wait()->Result<Binary,String>{print("deploy-wait\\n");std::process::wait_shutdown();return text_response(200,"drained",true);}\nfn deploy_stubborn()->Result<Binary,String>{print("deploy-stubborn\\n");std::time::sleep_ms(60000);return text_response(200,"unexpected",true);}\nfn deploy_stop()->Result<Binary,String>{reply=text_response(200,"stopping",true)?;std::process::request_shutdown();return Ok(reply);}\n';
- const fixture=path.join(work,'service.cer');fs.writeFileSync(fixture,original.replace('actor Records{',helpers+'actor Records{').replace('state.requests+=1;','state.requests+=1;if str_eq(target,"/__deploy_wait") -> begin return deploy_wait(); end end if str_eq(target,"/__deploy_stubborn") -> begin return deploy_stubborn(); end end if str_eq(target,"/__deploy_stop") -> begin return deploy_stop(); end end '));
+ const original=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');const helpers='deploy_wait(): Result<Binary,String> -> print("deploy-wait\\n"), std::process::wait_shutdown(), text_response(200,"drained",true).\ndeploy_stubborn(): Result<Binary,String> -> print("deploy-stubborn\\n"), std::time::sleep_ms(60000), text_response(200,"unexpected",true).\ndeploy_stop(): Result<Binary,String> -> reply=text_response(200,"stopping",true)?, std::process::request_shutdown(), Ok(reply).\n';
+ const withHelpers=replaceOnce(original, 'actor Records{', helpers+'actor Records{');
+ const source=replaceOnce(withHelpers, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__deploy_wait") -> return deploy_wait(); end, if str_eq(target,"/__deploy_stubborn") -> return deploy_stubborn(); end, if str_eq(target,"/__deploy_stop") -> return deploy_stop(); end,');
+ const fixture=path.join(work,'service.cer');fs.writeFileSync(fixture,source);
  proxy=net.createServer(incoming=>{if(blocked){incoming.destroy();return;}const outgoing=net.connect(listener,'127.0.0.1');for(const s of[incoming,outgoing]){sockets.add(s);s.on('error',()=>{});s.on('close',()=>sockets.delete(s));}incoming.on('close',()=>outgoing.destroy());outgoing.on('close',()=>incoming.destroy());incoming.pipe(outgoing).pipe(incoming);});await new Promise(r=>proxy.listen(0,'127.0.0.1',r));const advertised=proxy.address().port;
  const common=['--discovery',`127.0.0.1:${discovery}`,'--cookie-env','CEL_F5_COOKIE','--node-timeout-ms','10000','--node-heartbeat-ms','250','--node-dead-ms','1000','--node-reconnect-ms','50','--node-reconnect-max-ms','100','--node-credit-frames','2'];
  function backendArgs(name,grace){const args=['serve-node',fixture,'--actor','Records','--export','records','--export-handler','Handle','--node','beta@127.0.0.1','--accept','alpha@127.0.0.1',...common,'--node-listen',`127.0.0.1:${listener}`,'--node-advertise',`127.0.0.1:${advertised}`,'--service-status-ms','100','--control-stdin','--grace-ms',String(grace)];if(native)args.push('--native-segments',path.join(work,name+'-native'));return args;}
@@ -32,7 +35,7 @@ async function main(){
   const wrong='other-public-deployment-fixture-cookie';
   const denied=backendArgs('auth-denied',1000).map(arg=>arg==='beta@127.0.0.1'?'authbeta@127.0.0.1':arg==='alpha@127.0.0.1'?'authalpha@127.0.0.1':arg);denied[denied.indexOf('--node-timeout-ms')+1]='2000';
   const authServer=start('auth-server',binary,denied,{CEL_F5_COOKIE:wrong});
-  const authSource=path.join(work,'auth-client.cer');fs.writeFileSync(authSource,'fn main()->String{return node_name();}');
+  const authSource=path.join(work,'auth-client.cer');fs.writeFileSync(authSource,'main(): String -> node_name().');
   const authArgs=['run',authSource,'--node','authalpha@127.0.0.1','--connect','authbeta@127.0.0.1',...common,'--json'];authArgs[authArgs.indexOf('--node-timeout-ms')+1]='2000';
   const authClient=start('auth-client',binary,authArgs);await until(()=>authServer.closed&&authClient.closed,'bad-cookie handshake',10000);assert.equal(authServer.code,1,authServer.stdout+authServer.stderr);assert.equal(authClient.code,1,authClient.stdout+authClient.stderr);
   const report=JSON.parse(authServer.stdout);assert(report.diagnostics.some(e=>e.code==='E_NODE_START'&&/unauthor|authent|cookie/i.test(e.message)));assert(!authServer.stdout.includes(wrong)&&!authClient.stdout.includes(cookie));authenticationFailureLocated=true;

@@ -1,17 +1,14 @@
-module text_multi;
+module text_multi.
 
-banner() {
-    print("[cel] ");
-}
+banner() ->
+    print("[cel] ").
 
-tail(label: String) {
-    print(label);
-    print("!\n");
-}
+tail(label: String) ->
+    print(label),
+    print("!\n").
 
-main() -> void {
-    banner();
-    print("multiple ");
-    tail("strings");
-    return;
-}
+main(): void ->
+    banner(),
+    print("multiple "),
+    tail("strings"),
+    return.

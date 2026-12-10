@@ -1,12 +1,11 @@
 struct Payload { title:String,words:Vec<String>,counts:Map<String,u64>,data:Binary }
 actor Counter {
     state { total:u64=0 }
-    Add(value:u64)->u64 { state.total+=value;return state.total; }
-    Echo(value:String)->String { return value; }
-    Merge(values:Vec<String>)->Vec<String> {
-        vec_push(values,"remote");
-        return values;
-    }
-    Total()->u64 { return state.total; }
-    Mirror(value:Payload)->Payload { return value; }
+    Add(value:u64): u64 -> state.total+=value, state.total.
+    Echo(value:String): String -> value.
+    Merge(values:Vec<String>): Vec<String> ->
+        vec_push(values,"remote"),
+        values.
+    Total(): u64 -> state.total.
+    Mirror(value:Payload): Payload -> value.
 }

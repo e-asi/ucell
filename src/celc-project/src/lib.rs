@@ -198,81 +198,27 @@ pub fn standard_module_names() -> &'static [&'static str] {
 }
 
 pub fn standard_module_exports(module: &str) -> Vec<String> {
-    let Some(source) = standard_module(module) else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    let mut rest = source;
-    while let Some(pos) = rest.find("export") {
-        let after = &rest[pos + 6..];
-        let trimmed = after.trim_start();
-        if let Some(bracket) = trimmed.strip_prefix('[') {
-            if let Some(end) = bracket.find(']') {
-                for entry in bracket[..end].split(',') {
-                    let item = entry.trim();
-                    if let Some((fn_name, _arity)) = item.split_once('/') {
-                        let fn_name = fn_name.trim();
-                        if !fn_name.is_empty()
-                            && fn_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        {
-                            names.push(fn_name.to_owned());
-                        }
-                    }
-                }
-                rest = &bracket[end + 1..];
-                continue;
-            }
-        }
-        rest = after;
-    }
-    // Also handle `export_all.` and `pub fn` modules
-    let export_all = source.lines().any(|l| {
-        let t = l.trim();
-        t == "export_all." || t == "export_all;"
-    });
-    if names.is_empty() || export_all {
-        for line in source.lines() {
-            if line.starts_with(char::is_whitespace) || line.is_empty() || line.starts_with("//") {
-                continue;
-            }
-            let cand = if let Some(after) = line.strip_prefix("pub fn ") {
-                Some(after)
-            } else if export_all {
-                if let Some(after) = line.strip_prefix("fn ") {
-                    Some(after)
-                } else if let Some(after) = line.strip_prefix("async fn ") {
-                    Some(after)
-                } else if line.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
-                    // Erlang/Cel arrow style: `name<T>(...)` or `name(...)`
-                    Some(line)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(s) = cand {
-                let ident_len = s
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                if ident_len > 0 {
-                    let ident = &s[..ident_len];
-                    let after_ident = &s[ident_len..];
-                    if (after_ident.starts_with('(') || after_ident.starts_with('<'))
-                        && !matches!(
-                            ident,
-                            "module" | "import" | "export" | "export_all" | "struct" | "enum"
-                                | "type" | "trait" | "impl" | "actor" | "const" | "if" | "while"
-                                | "for" | "case" | "match"
-                        )
-                    {
-                        names.push(ident.to_owned());
-                    }
-                }
-            }
-        }
-    }
+    // Bundled modules never change during a process. Parse each requested module
+    // once, using the same visibility and overload rules as the linker.
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<&str, Vec<String>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Some(module) = canonical_standard_name(module) else { return Vec::new(); };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entry(module).or_insert_with(|| {
+        let Some(source) = standard_module(module) else { return Vec::new(); };
+        let path = filename(Path::new(""), module).expect("valid standard module name");
+        celc_parser::parse_module_file(source, &path)
+            .map(|program| source_function_names(module, &program))
+            .unwrap_or_default()
+    }).clone()
+}
+
+fn source_function_names(module: &str, program: &Program) -> Vec<String> {
+    let mut names = program.items.iter().filter_map(|item| match item {
+        Item::Function(f) if public_function(module, f) && !reserved_linker(&f.name) =>
+            Some(celc_parser::call_lowering::base_name(&f.name).to_owned()),
+        _ => None,
+    }).collect::<Vec<_>>();
     names.sort_unstable();
     names.dedup();
     names
@@ -1296,15 +1242,17 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
    let qualified=format!("{}::{}",module.name.replace('.',"::"),function.name);
    // Bundled wrappers use a mangled symbol even when their dotted alias
    // matches the name of the intrinsic they call.
-   if standard_module(&module.name).is_none() &&
-    (celc_async_mir::builtins::is_builtin(&qualified)||celc_parser::value_builtins::signature(&qualified).is_some()){
+   let intrinsic = celc_async_mir::builtins::is_builtin(&qualified)||celc_parser::value_builtins::signature(&qualified).is_some();
+   if standard_module(&module.name).is_none() && intrinsic {
     return fail("module declaration shadows a standard-library function");
    }
    if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!celc_parser::is_anonymous_name(&function.name)&&!celc_parser::is_default_helper_name(&function.name)&&celc_parser::constant_name(&function.name).is_none()||
      function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
-   if builtin(&function.name)||!native_entry&&actor_operation(&function.name){return fail("module function uses a reserved compiler builtin name");}
+   if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic {
+    return fail("module function uses a reserved compiler builtin name");
+   }
    if !local_names.insert(function.name.clone()){
     return fail(format!("duplicate type or function {} in {}",function.name,module.name));
    }

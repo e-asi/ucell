@@ -1,13 +1,13 @@
 module service.inherited_gateway;
-export([InheritedGateway]).
+export [InheritedGateway].
 import protocol.typed_codec;
 import protocol.json_record;
 import protocol.service_codec;
 
 actor InheritedGateway<C:ServiceCodec>{
     state{codec:Option<C>=None;last:Option<C::Item>=None;}
-    Configure(codec:C)->bool{state.codec=Some(codec);return true;}
-    Handle(text:String)->Result<String,String>{
+    Configure(codec:C): bool -> state.codec=Some(codec), true.
+    Handle(text:String): Result<String,String> ->
         case clone(state.codec) of Some(codec) -> begin
             value:C::Item=read_record(clone(codec),text)?;
             accepted:Accepted<C>=Accepted::Record(ServiceRecord{codec:codec,value:value});
@@ -16,11 +16,9 @@ actor InheritedGateway<C:ServiceCodec>{
                 state.last=Some(record.value),
                 return Ok(response);
             end
-        end; None -> return Err("codec not configured"); end
-    }
-    Snapshot()->Option<Record>{return clone(state.last);}
-    Count()->Result<u64,String>{
-        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record"); end
-    }
-    Clear()->bool{state.last=None;return true;}
+        end; None -> return Err("codec not configured"); end.
+    Snapshot(): Option<Record> -> clone(state.last).
+    Count(): Result<u64,String> ->
+        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record"); end.
+    Clear(): bool -> state.last=None, true.
 }

@@ -12,17 +12,13 @@ actor Inbox {
         enabled:bool=true
     }
 
-    Echo(message:Option<Result<u64,bool>>)
-        ->Option<Result<u64,bool>> {
-        return message;
-    }
+    Echo(message:Option<Result<u64,bool>>): Option<Result<u64,bool>> ->
+        message.
 
-    Current()->Option<Result<u64,bool>> {
-        return state.last;
-    }
+    Current(): Option<Result<u64,bool>> ->
+        state.last.
 
-    Inspect(value:Option<Result<u64,bool>>)
-        ->Option<Result<u64,bool>> {
+    Inspect(value:Option<Result<u64,bool>>): Option<Result<u64,bool>> ->
         case value of
             Some(inner) -> begin
                 case inner of
@@ -31,10 +27,8 @@ actor Inbox {
                 end
             end;
             None -> return state.last;
-        end
-    }
+        end.
 
-    Enabled(flag:bool)->bool {
-        return flag andalso state.enabled;
-    }
+    Enabled(flag:bool): bool ->
+        flag andalso state.enabled.
 }

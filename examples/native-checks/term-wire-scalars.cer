@@ -1,39 +1,37 @@
-check(value: std_term::Term, expected: Binary, name: atom) -> Result<bool, String> {
-    wire = std_term:term_to_binary(clone(value))?;
-    if len(wire) != len(expected) orelse not std::binary::starts_with(clone(wire), expected) -> return Ok(false); end
-    restored = std_term:binary_to_term(clone(wire))?;
-    if std_term:tag(clone(restored)) != name -> return Ok(false); end
-    again = std_term:term_to_binary(restored)?;
-    return Ok(len(wire) == len(again) andalso std::binary::starts_with(wire, again));
-}
+check(value: std_term::Term, expected: Binary, name: atom): Result<bool, String> ->
+    wire = std_term:term_to_binary(clone(value))?,
+    if len(wire) != len(expected) orelse not std::binary::starts_with(clone(wire), expected) -> return Ok(false); end,
+    restored = std_term:binary_to_term(clone(wire))?,
+    if std_term:tag(clone(restored)) != name -> return Ok(false); end,
+    again = std_term:term_to_binary(restored)?,
+    Ok(len(wire) == len(again) andalso std::binary::starts_with(wire, again)).
 
-extended() -> Result<bool, String> {
-    assert(check(std_term:i8(-128), <<85,67,84,1,11,128>>, 'i8')?);
-    assert(check(std_term:i8(127), <<85,67,84,1,11,127>>, 'i8')?);
-    assert(check(std_term:u8(255), <<85,67,84,1,12,255>>, 'u8')?);
-    assert(check(std_term:i16(-32768), <<85,67,84,1,13,0,128>>, 'i16')?);
-    assert(check(std_term:i16(32767), <<85,67,84,1,13,255,127>>, 'i16')?);
-    assert(check(std_term:u16(65535), <<85,67,84,1,14,255,255>>, 'u16')?);
-    assert(check(std_term:i32(-2147483648), <<85,67,84,1,15,0,0,0,128>>, 'i32')?);
-    assert(check(std_term:i32(2147483647), <<85,67,84,1,15,255,255,255,127>>, 'i32')?);
-    assert(check(std_term:u32(4294967295), <<85,67,84,1,16,255,255,255,255>>, 'u32')?);
-    assert(check(std_term:i128(-170141183460469231731687303715884105728), <<85,67,84,1,17,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128>>, 'i128')?);
-    assert(check(std_term:u128(340282366920938463463374607431768211455), <<85,67,84,1,18,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255>>, 'u128')?);
-    assert(check(std_term:f32(-0.0), <<85,67,84,1,19,0,0,0,128>>, 'f32')?);
-    assert(check(std_term:char(c'😀'), <<85,67,84,1,20,0,246,1,0>>, 'char')?);
-    nan_bits = <<85,67,84,1,19,177,7,192,127>>;
-    nan = std_term:binary_to_term(clone(nan_bits))?;
-    assert(check(nan, nan_bits, 'f32')?);
-    surrogate = std_term:binary_to_term(<<85,67,84,1,20,0,216,0,0>>);
-    assert(case surrogate of Err(_) -> true; _ -> false end);
-    list = std_term:push(std_term:empty_list(), std_term:u128(340282366920938463463374607431768211455))?;
-    list = std_term:push(list, std_term:char(c'λ'))?;
-    bytes = std_term:term_to_binary(list)?;
-    restored = std_term:binary_to_term(bytes)?;
-    item = std_term:at(clone(restored), 0)?;
-    assert(case item of Some(std_term::Term::U128(n)) -> n == 340282366920938463463374607431768211455; _ -> false end);
-    item2 = std_term:at(restored, 1)?;
-    return Ok(case item2 of Some(std_term::Term::Char(c)) -> c == c'λ'; _ -> false end);
-}
+extended(): Result<bool, String> ->
+    assert(check(std_term:i8(-128), <<85,67,84,1,11,128>>, 'i8')?),
+    assert(check(std_term:i8(127), <<85,67,84,1,11,127>>, 'i8')?),
+    assert(check(std_term:u8(255), <<85,67,84,1,12,255>>, 'u8')?),
+    assert(check(std_term:i16(-32768), <<85,67,84,1,13,0,128>>, 'i16')?),
+    assert(check(std_term:i16(32767), <<85,67,84,1,13,255,127>>, 'i16')?),
+    assert(check(std_term:u16(65535), <<85,67,84,1,14,255,255>>, 'u16')?),
+    assert(check(std_term:i32(-2147483648), <<85,67,84,1,15,0,0,0,128>>, 'i32')?),
+    assert(check(std_term:i32(2147483647), <<85,67,84,1,15,255,255,255,127>>, 'i32')?),
+    assert(check(std_term:u32(4294967295), <<85,67,84,1,16,255,255,255,255>>, 'u32')?),
+    assert(check(std_term:i128(-170141183460469231731687303715884105728), <<85,67,84,1,17,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128>>, 'i128')?),
+    assert(check(std_term:u128(340282366920938463463374607431768211455), <<85,67,84,1,18,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255>>, 'u128')?),
+    assert(check(std_term:f32(-0.0), <<85,67,84,1,19,0,0,0,128>>, 'f32')?),
+    assert(check(std_term:char(c'😀'), <<85,67,84,1,20,0,246,1,0>>, 'char')?),
+    nan_bits = <<85,67,84,1,19,177,7,192,127>>,
+    nan = std_term:binary_to_term(clone(nan_bits))?,
+    assert(check(nan, nan_bits, 'f32')?),
+    surrogate = std_term:binary_to_term(<<85,67,84,1,20,0,216,0,0>>),
+    assert(case surrogate of Err(_) -> true; _ -> false end),
+    list = std_term:push(std_term:empty_list(), std_term:u128(340282366920938463463374607431768211455))?,
+    list = std_term:push(list, std_term:char(c'λ'))?,
+    bytes = std_term:term_to_binary(list)?,
+    restored = std_term:binary_to_term(bytes)?,
+    item = std_term:at(clone(restored), 0)?,
+    assert(case item of Some(std_term::Term::U128(n)) -> n == 340282366920938463463374607431768211455; _ -> false end),
+    item2 = std_term:at(restored, 1)?,
+    Ok(case item2 of Some(std_term::Term::Char(c)) -> c == c'λ'; _ -> false end).
 
-main() -> i64 { return case extended() of Ok(true) -> 0; _ -> 1 end; }
+main(): i64 -> case extended() of Ok(true) -> 0; _ -> 1 end.

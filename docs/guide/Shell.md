@@ -17,32 +17,36 @@
 
 ## 提示符与提交
 
-交互式终端从 `1>` 开始，命名会话显示为 `(shell@localhost)1>`。提交后序号递增。正在续行时显示 `...`。以下示例中，`1>` 和 `...` 是提示符，输入从提示符之后开始。
+交互式终端从 `1>` 开始，命名会话显示为 `(shell@localhost)1>`。提交后序号递增。下文用 `...` 标记同一次输入的续行。
 
 ```text
-1> flag = true;
+1> flag = true.
 2> if
 ...     flag -> 42;
 ...     _ -> 0
-... end
+... end.
 42
-3> value: Option<i64> = Some(21);
-4> case value of Some(n) -> n * 2; None -> 0 end
+3> value: Option<i64> = Some(21).
+4> case value of Some(n) -> n * 2; None -> 0 end.
 42
 ```
 
-直接按回车提交完整表达式。`case`、`if`、`receive … of … after … end`、匿名函数、未闭合的括号和 `<<…>>` 都会续行。行尾的 `=`、`|>` 或位运算符也会等待右侧。使用 `->` 开始的具名函数定义输入到 `.` 后提交。
+输入句末 `.` 后按回车提交。一个输入行可以包含多条请求，例如 `x = 40. x + 2.`。每条请求单独求值，出错后仍会处理下一条。小数、范围、字段、模块路径、字符串和注释中的点沿用 Cel 的词法规则。
 
-若要把多条完整语句合为一次提交，将 `begin` 和 `end` 分别单独放在首尾两行。根层赋值创建或更新的绑定在成功后可供以后使用。普通嵌套块按词法作用域处理。
+在句末之前按回车可换行。用 ↑ 和 ↓ 在草稿的各行之间移动，← 和 → 调整列。新提示符下按 ↑ 可调回上一条完整输入，改好后重新提交。Ctrl+C 丢弃当前草稿。
+
+编辑时按 Ctrl+G 可打开作业控制菜单。输入 `c` 返回草稿，`i` 丢弃草稿，`q` 退出 Shell。在 Unix 终端执行前台请求时，也可按 Ctrl+G 或 Ctrl+C 打开菜单，用 `j` 查看作业或用 `i` 中断执行。
+
+按 Tab 可以补全名字。只有一个匹配时会补齐，有多个匹配时会显示候选。例如输入 `std::ets::new_` 后按 Tab 可查看建表函数。也可以补全自己定义的函数、已绑定的变量，以及 `load("std.` 后面的模块名。
+
+逗号可把多个表达式连成一次提交。要把多条声明作为一组提交，可以在首行输入 `begin`，在末行输入 `end.`。根层赋值创建或更新的绑定在成功后可供以后使用。
 
 ```text
-1> begin
-... count = 20;
-... count += 1;
-... count * 2
-... end
+1> count = 20,
+... count += 1,
+... count * 2.
 42
-2> count
+2> count.
 21
 ```
 
@@ -52,29 +56,29 @@
 
 | 输入 | 行为 |
 | --- | --- |
-| `n = 21;`、`n: i64 = 21;` | 首次为后续提交建立绑定，已有 `n` 时按原类型更新 |
+| `n = 21.`、`n: i64 = 21.` | 首次为后续提交建立绑定，已有 `n` 时按原类型更新 |
 | `const LIMIT: u8 = 42;` | 保存编译期常量，作为独立声明提交 |
-| `{n, ok} = {42, true}` | 解构元组并保存成员绑定 |
-| `Some({n, ok}) = Some({42, true})` | 匹配变体与元组，成功后保存新名字并更新已有名字 |
-| `tag: atom = 'ready';` | 保存类型为 `atom` 的原子 |
-| `n += 1;` | 更新现有绑定 |
-| `n %= 5;`、`p.x %= 5;`、`xs[0] %= 5;` | 计算余数并写回现有变量、字段或下标 |
-| `Some(42) ?? fallback()`、`None ?? 42` | 都得到 `42`，只有左侧为 `None` 才求值右侧 |
-| `n * 2` | 显示尾部表达式的结果 |
-| `0b1010 band 0b0110` | 显示 `2`。同样可直接输入 `bor`、`bxor`、`bsl`、`bsr` |
-| `mask: u8 = 0; bnot mask` | 显示 `255`，结果仍是 `u8` |
-| `not false andalso (true orelse false)` | 显示 `true` |
-| `if … -> …; _ -> … end`、`case … of … end` | 执行所选分支并显示值，可用 `=` 保存 |
+| `{n, ok} = {42, true}.` | 解构元组并保存成员绑定 |
+| `Some({n, ok}) = Some({42, true}).` | 匹配变体与元组，成功后保存新名字并更新已有名字 |
+| `tag: atom = 'ready'.` | 保存类型为 `atom` 的原子 |
+| `n += 1.` | 更新现有绑定 |
+| `n %= 5.`、`p.x %= 5.`、`xs[0] %= 5.` | 计算余数并写回现有变量、字段或下标 |
+| `Some(42) ?? fallback().`、`None ?? 42.` | 都得到 `42`，只有左侧为 `None` 才求值右侧 |
+| `n * 2.` | 显示尾部表达式的结果 |
+| `0b1010 band 0b0110.` | 显示 `2`。也可以使用 `bor`、`bxor`、`bsl`、`bsr` |
+| `mask: u8 = 0, bnot mask.` | 显示 `255`，结果仍是 `u8` |
+| `not false andalso (true orelse false).` | 显示 `true` |
+| `if … -> …; _ -> … end.`、`case … of … end.` | 执行所选分支并显示值，可用 `=` 保存 |
 | `add(n: i64): i64 -> n + 1.` | 保存可在以后调用的函数 |
 | `struct`、`enum`、`trait`、`impl`、`actor` | 单独提交声明，成功后在会话中使用 |
 
 ```text
 1> add(n: i64): i64 ->
 ... n + 1.
-2> add(41)
+2> add(41).
 42
 3> 41 |>
-... add()
+... add().
 42
 ```
 
@@ -84,41 +88,41 @@
 
 ```text
 1> const ANSWER: u8 = 40 + 2;
-2> {n, ready} = {ANSWER, true};
-3> {n, ready}
+2> {n, ready} = {ANSWER, true}.
+3> {n, ready}.
 {42, true}
 ```
 
 `bindings()` 显示 `n: u8` 和 `ready: bool`，`definitions()` 列出 `const ANSWER`。常量不能重新赋值或再次声明，`reset()` 会清空它。JSON 模式用按顺序排列的数组表示元组，类型仍显示为 `{u8, bool}`。
 
 ```text
-1> ready = 42;
-2> {tag, value} = {'ready', ready};
-3> {tag, value}
+1> ready = 42.
+2> {tag, value} = {'ready', ready}.
+3> {tag, value}.
 {'ready', 42}
-4> case tag of 'ready' -> value; _ -> 0 end
+4> case tag of 'ready' -> value; _ -> 0 end.
 42
 ```
 
 Shell 会用单引号显示原子。JSON 模式用 `{"atom":"ready"}` 表示原子，放进元组时也用同样的格式。[原子语法与 Actor 示例](../language/语言参考.md#atom)
 
 ```text
-1> 3.14
+1> 3.14.
 3.14
-2> x: f32 = 1.25;
-3> {x * 2.0, x < 2.0}
+2> x: f32 = 1.25.
+3> {x * 2.0, x < 2.0}.
 {2.5, true}
 ```
 
 `bindings()` 将 `x` 显示为 `f32`。JSON 对有限浮点数使用 JSON 数字，非有限结果用字符串 `"inf"`、`"-inf"` 或 `"NaN"` 表示，类型仍显示为 `f32` 或 `f64`。[浮点字面量与运算](../language/语言参考.md#浮点数)
 
 ```text
-1> c'λ'
+1> c'λ'.
 c'λ'
-2> value: u128 = 18446744073709551616;
-3> value * 2
+2> value: u128 = 18446744073709551616.
+3> value * 2.
 36893488147419103232
-4> map_get(#{'ready' => 42}, 'ready')
+4> map_get(#{'ready' => 42}, 'ready').
 {"variant":"Some","value":"42"}
 ```
 
@@ -129,12 +133,12 @@ JSON 用字符串记录 `i128`、`u128` 的十进制值，字符用单标量字�
 数组、Vec、Slice 和 List 用同样的方括号模式。以下会话先从数组取出首元素和 Slice 尾部，再用 `case` 匹配 Vec。
 
 ```text
-1> xs: [i64; 2] = [20, 22]
-2> [head | rest] = xs
-3> [last] = rest
-4> case vec_from(xs) of [] -> 0; [a, b] -> a + b; [a | _] -> a end
+1> xs: [i64; 2] = [20, 22].
+2> [head | rest] = xs.
+3> [last] = rest.
+4> case vec_from(xs) of [] -> 0; [a, b] -> a + b; [a | _] -> a end.
 42
-5> {head, last}
+5> {head, last}.
 {20, 22}
 ```
 
@@ -147,7 +151,7 @@ case [-1, 42] of
     [head | rest] when head > 0 -> head;
     [head | rest] when head < 0 andalso len(rest) == 1 -> rest[0];
     _ -> 0
-end
+end.
 ```
 
 [when 守卫](../language/语言参考.md#when-守卫)
@@ -155,23 +159,23 @@ end
 用 `load("std.list")` 加载链表模块。每条赋值各提交一次，最后一个 `case` 结果为 `1`。
 
 ```cer
-empty: List<i64> = [];
-tail: List<i64> = [2, 3];
-items = [1 | clone(tail)];
+empty: List<i64> = [].
+tail: List<i64> = [2, 3].
+items = [1 | clone(tail)].
 
 case clone(items) of
     [] -> 0;
     [head | _] -> head
-end
+end.
 ```
 
-直接输入 `[1, 2, 3]` 会得到数组，`List<T>` 注解可选择链表。多行 `case` 输入到 `end` 时执行。`clone` 保留会话中的拥有型绑定。[链表字面量与模式](../language/语言参考.md#链表字面量与模式)
+直接输入 `[1, 2, 3]` 会得到数组，`List<T>` 注解可选择链表。多行 `case` 输入到 `end.` 时执行。`clone` 保留会话中的拥有型绑定。[链表字面量与模式](../language/语言参考.md#链表字面量与模式)
 
 Shell 文本输出用方括号显示链表。空链表显示为 `[]`，非空链表显示为 `[1, 2, 3]`，嵌套链表逐层显示。
 
 ```text
-1> nested: List<List<i64>> = [[1, 2], [], [3]];
-2> nested
+1> nested: List<List<i64>> = [[1, 2], [], [3]].
+2> nested.
 [[1, 2], [], [3]]
 ```
 
@@ -182,7 +186,7 @@ case [1, 2, 3, 4] of
     [a, b] -> {a, b, [0 | []]};
     [a, b | tail] -> {a, b, tail};
     _ -> {0, 0, [0 | []]}
-end
+end.
 ```
 
 元素也可以按具体值匹配。下面首分支的首元素不匹配，第二分支返回尾部 `['ready']`。
@@ -192,7 +196,7 @@ case ['waiting', 'ready'] of
     ['ready' | tail] -> tail;
     ['waiting' | tail] -> tail;
     _ -> ['missing']
-end
+end.
 ```
 
 嵌套模式按每层的长度和元素值匹配。以下输入在第二个分支命中并显示 `42`。
@@ -202,7 +206,7 @@ case [[2, 42], [5]] of
     [[1, b] | _] -> b;
     [[2, b] | _] -> b;
     _ -> 0
-end
+end.
 ```
 
 `|` 后面也可以写 `[]`、固定长度模式或带 `|` 的链表模式。下面第一个分支要求尾部恰好有两个元素，第二个分支绑定第二个元素之后的余下链表，Shell 显示 `[3, 4]`。
@@ -212,7 +216,7 @@ case [1, 2, 3, 4] of
     [_ | [_, _]] -> [];
     [_ | [_ | rest]] -> rest;
     _ -> []
-end
+end.
 ```
 
 链表、元组、struct 和 Map 可以在一个 `case` 中组合。重复名称要求值相等，`_` 每次独立匹配。下面两个 `case` 都显示 `42`。
@@ -221,14 +225,14 @@ end
 case [[20, 3], [22, 3]] of
     [[a | rest], [b | rest]] -> a + b;
     _ -> 0
-end
+end.
 
-struct Reading { value: i64, source: atom }
+struct Reading { value: i64, source: atom }.
 case {Reading {value: 42, source: 'sensor'}, #{'sample' => 42}} of
     {Reading {value: n}, #{'missing' := n}} -> 0;
     {Reading {value: n}, #{'sample' := n}} -> n;
     _ -> 0
-end
+end.
 ```
 
 使用链表前先执行 `load("std.list")`。[组合模式与重复绑定](../language/语言参考.md#组合模式与重复绑定)
@@ -236,37 +240,37 @@ end
 变体的载荷可以继续匹配，`=` 与 `case` 使用相同的模式语法。这个会话先解构一个 `Option`，然后更新已有的 `n` 并绑定新的 `m`。
 
 ```text
-1> case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end
+1> case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end.
 42
-2> Some({n, _}) = Some({20, 22})
-3> Some({n, m}) = Some({42, 0})
-4> {n, m}
+2> Some({n, _}) = Some({20, 22}).
+3> Some({n, m}) = Some({42, 0}).
+4> {n, m}.
 {42, 0}
 ```
 
 模式赋值失败时报运行时错误，Shell 保留提交之前的绑定和值。[模式绑定与赋值](../language/语言参考.md#模式绑定与赋值)
 
 ```text
-1> case "你好" of "你好" -> 42; _ -> 0 end
+1> case "你好" of "你好" -> 42; _ -> 0 end.
 42
-2> c'λ' = c'λ'
-3> <<head, rest/binary>> = <<42, 0, 255>>
-4> {head, rest[1], len(rest)}
+2> c'λ' = c'λ'.
+3> <<head, rest/binary>> = <<42, 0, 255>>.
+4> {head, rest[1], len(rest)}.
 {42, 255, 2}
 ```
 
 `<<head, rest/binary>>` 将第一个字节保存为 `u64`，将余下的字节保存为 Binary。也可以在 `case` 中解构 Binary，并先用字节字面量检查前缀。[字符串、字符和 Binary 模式](../language/语言参考.md#字符串字符和-binary-模式)
 
-变量、类型和函数值可跨提交保存。向会移动实参的参数传值后还想保留原绑定时，用 `clone(value)`。调用定时器与可挂起的函数时，Shell 等该次提交完成，再接收下一次。失败的提交不会发布候选绑定或定义。已经执行的外部 I/O 和对已存在 `Shared` cell 的写入遵循各自的运行时语义。
+变量、类型和函数值可跨提交保存。向会移动实参的参数传值后还想保留原绑定时，用 `clone(value)`。调用定时器与可挂起的函数时，Shell 等该次提交完成，再接收下一次。提交失败后，下一条请求仍使用上一次成功提交的绑定和定义。已经执行的 Actor 消息和共享表写入按各自的运行时语义生效。
 
 ## 字符串
 
-Shell 与 `.cer` 共用字符串语法。`"\x41\u{1F600}"` 得到 `A😀`，`r"C:\new\tmp"` 保留反斜杠。三引号字符串跨行时，Shell 等到闭合引号再提交，期间的空行、缩进和 `abort()`、`quit()` 等文本都属于字符串内容。
+Shell 与 `.cer` 共用字符串语法。`"\x41\u{1F600}"` 得到 `A😀`，`r"C:\new\tmp"` 保留反斜杠。三引号字符串跨行时，在闭合引号后写句点即可提交，期间的空行、缩进和 `abort()`、`quit()` 等文本都属于字符串内容。
 
 ```text
 1> message = """first line
-...   second line"""
-2> str_eq(message, "first line\n  second line")
+...   second line""".
+2> str_eq(message, "first line\n  second line").
 true
 ```
 
@@ -274,14 +278,14 @@ true
 
 ## 类型别名
 
-用一条以 `;` 结尾的声明保存别名，后续提交可以在类型标注里引用它。泛型别名使用时给出类型实参。
+类型别名声明以 `;` 结束，再输入 Shell 的句点提交。后续提交可以在类型标注里引用它。泛型别名使用时给出类型实参。
 
 ```text
-1> type Id = u64;
-2> type Items<T> = Vec<T>;
-3> ids: Items<Id> = vec_new();
-4> vec_push(ids, 42);
-5> ids[0]
+1> type Id = u64;.
+2> type Items<T> = Vec<T>;.
+3> ids: Items<Id> = vec_new().
+4> vec_push(ids, 42).
+5> ids[0].
 42
 ```
 
@@ -292,10 +296,10 @@ true
 先提交类型声明，再提交 `impl`。方法可在之后的提交中调用，也可以另起一个 `impl` 块给同一个类型添加方法。在之后的提交中重新定义同名方法，会替换该方法。
 
 ```text
-1> struct Point { x: u64 }
-2> impl Point { get(self): u64 -> self.x. }
-3> point = Point { x: 42 };
-4> point.get()
+1> struct Point { x: u64 }.
+2> impl Point { get(self): u64 -> self.x. }.
+3> point = Point { x: 42 }.
+4> point.get().
 42
 ```
 
@@ -305,22 +309,20 @@ true
 
 ## 接收本地 Actor 回复
 
-启动 `cel shell`，直接输入多行 `actor` 声明。输入结束的 `}` 后，分别提交 `spawn`、`request` 和 `receive`。
+启动 `cel shell`，直接输入多行 `actor` 声明。输入结束的 `}.` 后，分别提交 `spawn`、`request` 和 `receive`。
 
 ```cer
 actor Worker {
-    Reply(value: i64) -> Option<i64> {
-        Some(value)
-    }
-}
-worker = spawn(Worker)
-reference = request(worker, Worker::Reply(42))
+    Reply(value: i64): Option<i64> -> Some(value).
+}.
+worker = spawn(Worker).
+reference = request(worker, Worker::Reply(42)).
 receive reference of
     Some(n) when n < 0 -> 0;
     Some(n) when n > 0 -> n;
     _ -> -1;
     Err(reason) -> -2
-after 1000 -> -3 end
+after 1000 -> -3 end.
 ```
 
 最后一条提交显示 `42`。用 `definitions()` 查看会话中的 `actor Worker`。也可以从仓库根目录启动 `cel shell --module-root examples/receive-ref`，用 `load("guards")` 加载文件中的 Actor。Shell 保留 Actor 实例及其状态、`ActorRef` 和请求 `Ref`。直接保存来自 `request` 的 Ref，或从它复制出别名后，Shell 仍能推导 `receive` 的回复类型。来源无法推导时，用 `receive reference, Worker::Reply of … after … end` 指定类型。`after 0` 可以先检查邮箱，超时后可以在后续提交用原 Ref 接收迟到回复。
@@ -332,7 +334,7 @@ after 1000 -> -3 end
 ```text
 1> ready(): u64 -> 42.
 2> later(): u64 -> std::time::sleep_ms(1000), 0.
-3> select(ready(), later())
+3> select(ready(), later()).
 42
 ```
 
@@ -363,7 +365,7 @@ actor Counter version 2 {
             old.total < 0 -> Err("negative total");
             _ -> Ok(State { balance: Some(old.total), bonus: 2 })
         end.
-}
+}.
 ```
 
 `old` 是当前实例的只读旧状态。回调返回 `Result<State, String>`，其中 `State` 是新版的完整状态，`Err` 说明拒绝原因。按实际旧版本选用对应回调，迁移代码同步执行纯计算。新增字段且其余字段兼容时，可以省略回调。也可以把声明保存在 `.cer` 模块里，通过 `load()` 和 `reload()` 更新运行中的实例。
@@ -380,9 +382,9 @@ actor Counter version 2 {
 1> -define(a, 10).
 2> -define(a(value), {value}).
 3> -define(show(value), {??value, value}).
-4> {?a, ?a(42), ?show(20 + 22)}
+4> {?a, ?a(42), ?show(20 + 22)}.
 {10, {42}, {"20 + 22", 42}}
-5> {?LINE, ?MODULE, ?FILE}
+5> {?LINE, ?MODULE, ?FILE}.
 {1, 'shell', "<shell>"}
 ```
 
@@ -401,7 +403,7 @@ Shell 在顶层接受整块 `-ifdef(NAME).` 或 `-ifndef(NAME).`，可用 `-else
 ... -else.
 ... -define(MODE, 'release').
 ... -endif.
-3> ?MODE
+3> ?MODE.
 'debug'
 ```
 

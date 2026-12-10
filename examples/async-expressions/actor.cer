@@ -1,9 +1,8 @@
-add(a:i64,b:i64)->i64{return a+b;}
-number(value:i64)->i64{std::time::sleep_ms(0);return value;}
+add(a:i64,b:i64): i64 -> a+b.
+number(value:i64): i64 -> std::time::sleep_ms(0), value.
 actor Counter{
  state{total:i64=0}
- Add()->i64{
-  state.total+=add(number(2),number(3));
-  return state.total+number(1);
- }
+ Add(): i64 ->
+  state.total+=add(number(2),number(3)),
+  state.total+number(1).
 }

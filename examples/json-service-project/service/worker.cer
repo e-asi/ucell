@@ -3,8 +3,8 @@ import domain.counter;
 import protocol.json;
 
 actor Worker {
-    Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) {
-        accepted:u64=0;
+    Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) ->
+        accepted:u64=0,
         while connections==0 orelse accepted<connections {
             socket:u64=0;
             case std::net::tcp_accept(listener) of
@@ -27,7 +27,6 @@ actor Worker {
                 case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
             }
             std::net::tcp_close(socket);
-        }
-    }
-    Done() {}
+        }.
+    Done() -> return.
 }

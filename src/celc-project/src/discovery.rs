@@ -112,6 +112,29 @@ pub(super) fn find_flat_module_file(root: &Path, module: &str) -> Result<Option<
 /// Collect candidate flat module prefixes referenced via `mod:func(...)`,
 /// `mod:CONST`, or `mod::Type` so callers do not need explicit `import` lines.
 pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
+    discover(program, false)
+}
+
+struct References<'a> {
+    locals: HashSet<&'a str>,
+    seen: HashSet<String>,
+    modules: Vec<String>,
+    shell: bool,
+}
+
+impl References<'_> {
+    fn add(&mut self, candidate: &str) {
+        if !candidate.is_empty()
+            && !self.locals.contains(candidate.split('.').next().unwrap_or(candidate))
+            && !matches!(candidate, "std" | "Self" | "Option" | "Result" | "Vec" | "Map" | "Binary")
+            && self.seen.insert(candidate.to_owned())
+        {
+            self.modules.push(candidate.to_owned());
+        }
+    }
+}
+
+pub(super) fn discover(program: &Program, shell: bool) -> Vec<String> {
     let mut locals: HashSet<&str> = HashSet::new();
     for item in &program.items {
         match item {
@@ -131,17 +154,7 @@ pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
     for t in &program.traits {
         locals.insert(t.name.as_str());
     }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut record = |candidate: &str| {
-        if !candidate.is_empty()
-            && !locals.contains(candidate.split('.').next().unwrap_or(candidate))
-            && !matches!(candidate, "std" | "Self" | "Option" | "Result" | "Vec" | "Map" | "Binary")
-            && seen.insert(candidate.to_owned())
-        {
-            out.push(candidate.to_owned());
-        }
-    };
+    let mut record = References { locals, modules: Vec::new(), seen: HashSet::new(), shell };
     for decl in &program.types {
         match decl {
             TypeDecl::Struct(s) => {
@@ -177,34 +190,34 @@ pub(super) fn referenced_modules(program: &Program) -> Vec<String> {
             }
         }
     }
-    out
+    record.modules
 }
 
 // Names can designate a dotted module or an enum in that module. The caller
 // resolves only prefixes that actually exist on the code path.
-fn scan_qualified(name:&str,record:&mut impl FnMut(&str)){
+fn scan_qualified(name:&str,record:&mut References<'_>){
     let Some((owner,_))=name.rsplit_once("::") else{return;};
     if owner=="std"||owner.starts_with("std::"){return;}
     let mut prefix=String::new();
     for part in owner.split("::"){
         if !prefix.is_empty(){prefix.push('.');}
-        prefix.push_str(part);record(&prefix);
+        prefix.push_str(part);record.add(&prefix);
     }
 }
-fn scan_type(ty: &Type, record: &mut impl FnMut(&str)) {
+fn scan_type(ty: &Type, record: &mut References<'_>) {
     scan_qualified(&ty.name,record);
     for arg in &ty.arguments {
         scan_type(arg, record);
     }
 }
 
-fn scan_function(f: &Function, record: &mut impl FnMut(&str)) {
+fn scan_function(f: &Function, record: &mut References<'_>) {
     for p in &f.params { scan_type(&p.ty, record); }
     if let Some(out) = &f.output { scan_type(out, record); }
     for s in &f.body { scan_stmt(s, record); }
 }
 
-fn scan_stmt(stmt: &Statement, record: &mut impl FnMut(&str)) {
+fn scan_stmt(stmt: &Statement, record: &mut References<'_>) {
     match stmt {
         Statement::Let { ty, value, .. } => {
             if let Some(t) = ty { scan_type(t, record); }
@@ -238,26 +251,42 @@ fn scan_stmt(stmt: &Statement, record: &mut impl FnMut(&str)) {
     }
 }
 
-fn scan_arm(arm: &MatchArm, record: &mut impl FnMut(&str)) {
+fn scan_arm(arm: &MatchArm, record: &mut References<'_>) {
     if let Pattern::Variant { name, .. } = &arm.pattern {
         scan_qualified(name,record);
     }
     for s in &arm.body { scan_stmt(s, record); }
 }
 
-fn scan_expr(expr: &Expr, record: &mut impl FnMut(&str)) {
+fn scan_expr(expr: &Expr, record: &mut References<'_>) {
     match expr {
         Expr::Variable(name) => {
             scan_qualified(name,record);
         }
         Expr::Field { base, .. } => {
             if let Expr::Variable(mod_name) = base.as_ref() {
-                record(mod_name);
+                record.add(mod_name);
             } else {
                 scan_expr(base, record);
             }
         }
         Expr::Call { callee, arguments } => {
+            // A dotted callee contains nested Field nodes. Resolve its entire
+            // module prefix, including bundled libraries with canonical names.
+            if record.shell {
+                match callee.as_ref() {
+                    Expr::Field { base, .. } if matches!(base.as_ref(), Expr::Field { .. }) => {
+                        if let Some(parts) = super::segments(base) { record.add(&parts.join(".")); }
+                    }
+                    Expr::Variable(name) if name.starts_with("std::") &&
+                        !celc_parser::runtime_primitives::is_builtin(name) &&
+                        celc_parser::value_builtins::ValueBuiltin::from_name(name).is_none() &&
+                        name != "std::debug::stacktrace" => {
+                        if let Some((owner, _)) = name.rsplit_once("::") { record.add(&owner.replace("::", ".")); }
+                    }
+                    _ => {}
+                }
+            }
             scan_expr(callee, record);
             for a in arguments { scan_expr(a, record); }
         }

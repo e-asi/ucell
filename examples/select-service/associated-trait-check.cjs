@@ -17,7 +17,7 @@ for(const native of [false,true])for(const [name,input,want]of [
 // Resident admission currently accepts one source. Compose the same reusable
 // declarations without linker renaming; no separately maintained copies.
 const resident=path.join(work,'typed_record_resident.cer');
-fs.writeFileSync(resident,['protocol/typed_codec.cer','protocol/json_record.cer','service/typed_records.cer'].map(p=>fs.readFileSync(path.join(__dirname,p),'utf8').split(/\r?\n/).filter(l=>!/^\s*(module|import)\s/.test(l)).join('\n')).join('\n'));
+fs.writeFileSync(resident,['protocol/typed_codec.cer','protocol/json_record.cer','service/typed_records.cer'].map(p=>fs.readFileSync(path.join(__dirname,p),'utf8').split(/\r?\n/).filter(l=>!/^\s*(module|import|export)\s/.test(l)).join('\n')).join('\n'));
 const call=(name,...args)=>name+'('+args.map(JSON.stringify).join(',')+')';
 const requests=[call('Handle','{"name":"before","count":1}'),'Configure(JsonRecordCodec{limit:100})',call('Handle','{"name":"kept","count":3}'),'Snapshot()',call('Handle','{"name":"","count":1}'),'Json()',call('Handle','{"name":"large","count":101}'),'Json()',call('Handle','{'),'Snapshot()','Clear()','Json()',call('Handle','{"name":"after","count":4}'),'Snapshot()',':quit'].join('\n')+'\n';
 fs.writeFileSync(path.join(work,'resident.input.txt'),requests);

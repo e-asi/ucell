@@ -21,7 +21,7 @@ const projectText=run('native-project',project,[]);
 assert(projectText.includes('"number":18446744073709551615'));
 assert.deepStrictEqual(JSON.parse(projectText),{number:18446744073709551615,text:'你好'});
 const resultCase=path.join(work,'error.cer'),errorExe=path.join(work,'error'+(process.platform==='win32'?'.exe':''));
-fs.writeFileSync(resultCase,'fn main()->Result<Json,String>{return std::json::parse("{");}');
+fs.writeFileSync(resultCase,'main(): Result<Json,String> -> std::json::parse("{").');
 run('build-error',compiler,['build',resultCase,errorExe]);run('native-error',errorExe,[],1);
 const summary={all21NativeIntrinsics:true,managedParity:true,multiFileNative:true,ownedResultExitShim:true,malformedJsonExitCode:1,fullTests:false,benchmarks:false};
 fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

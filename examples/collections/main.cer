@@ -1,14 +1,12 @@
-window()->[i64] {
-    values=[2,3,5,7];
-    values[1..3]
-}
-main()->i64 {
-    values=window();
-    print("sum=");
-    print_i64(values[0]+values[1]);
-    print("; ");
-    greeting=str_concat("你","好");
-    print(greeting);
-    print("\n");
-    return 0;
-}
+window(): [i64] ->
+    values=[2,3,5,7],
+    values[1..3].
+main(): i64 ->
+    values=window(),
+    print("sum="),
+    print_i64(values[0]+values[1]),
+    print("; "),
+    greeting=str_concat("你","好"),
+    print(greeting),
+    print("\n"),
+    0.

@@ -3,10 +3,9 @@ import app.api;
 
 // Cross-module public functions now take and return concrete
 // tagged aggregates in the SAME static compiler invocation.
-main() -> Result<i64,bool> {
-    fetched:Result<i64,bool> = read();
-    forwarded:Result<i64,bool> = forward(fetched);
-    updated:Result<i64,bool> = increase(forwarded);
-    number:i64 = updated?;
-    return Ok(number);
-}
+main(): Result<i64,bool> ->
+    fetched:Result<i64,bool> = read(),
+    forwarded:Result<i64,bool> = forward(fetched),
+    updated:Result<i64,bool> = increase(forwarded),
+    number:i64 = updated?,
+    Ok(number).

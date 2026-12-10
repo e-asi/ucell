@@ -1,5 +1,19 @@
 use super::*;
 #[test]
+fn modern_trait_signatures_and_defaults_match_legacy_methods() {
+    let modern = parse(r#"trait View {
+        view(value: Self): Option<Vec<String>>;
+        label<T>(x:T): T where T:Scalar -> y = x, y.
+        log() -> print("called").
+    }"#).unwrap();
+    let legacy = parse(r#"trait View {
+        fn view(value: Self) -> Option<Vec<String>>;
+        fn label<T>(x:T) -> T where T:Scalar { y = x; return y; }
+        fn log() { print("called"); }
+    }"#).unwrap();
+    assert_eq!(modern.traits, legacy.traits);
+}
+#[test]
 fn trait_level_where_and_supertrait_headers_keep_effective_self_requirements() {
     let p=parse("trait Service:app::Source<Item=u64> where Self:Info,Self::Item:Integer{fn read(v:Self)->Self::Item{return Service::take(v);}}trait Alias:Service{}").unwrap();
     assert_eq!(

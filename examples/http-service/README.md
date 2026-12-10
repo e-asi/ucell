@@ -1,6 +1,6 @@
 # 1.0 参考 HTTP/JSON 服务
 
-这是一份持续收口的固定参考服务。使用普通 fn/on、request/receive 和隐式挂起；范围按 [1.0 冻结清单](../../docs/release/1.0范围冻结.md)，不继续扩展语法。
+这是一份持续收口的固定参考服务。使用函数和 Actor 消息处理函数、request/receive 和隐式挂起；范围按 [1.0 冻结清单](../../docs/release/1.0范围冻结.md)，不继续扩展语法。
 
 从解压的 Windows x64 候选包启动时，使用[候选包部署说明](../../docs/release/Windows候选包.md)。
 
@@ -10,13 +10,13 @@
 
 可在末尾加 -- target/my-service.conf 指定配置；默认读取本目录 service.conf。CLI 输出仍是执行结果中的捕获输出，就绪以 /health 确认。
 
-服务模式没有默认的 30 秒总期限。main、Server::Run、Worker::Run 是可信控制流程；只在完成外部操作后补充计算预算，纯 CPU 死循环仍会耗尽预算。Records::Handle 是独立业务请求，使用 --fuel（默认 10000000）和 --request-timeout-ms（默认 30000）的有限预算，排队时间也计入期限。业务请求的子调用共享同组额度，挂起不补充额度，也不会因调用控制 Handler 而提升为控制流程。HTTP 读头/正文仍使用 service.request_ms 的整请求期限，写回使用 service.write_ms。
+服务模式可以持续运行。`main`、`Server::Run` 和 `Worker::Run` 管理监听和连接。`Records::Handle` 是独立业务请求，使用 `--request-timeout-ms` 设置期限，排队时间计入期限，子调用共享同一期限。HTTP 读头和正文使用 `service.request_ms` 的整请求期限，写回使用 `service.write_ms`。
 
-如需限定整个进程的运行时长，可显式添加 --timeout-ms；不加 --service 的 run 保留原有总 fuel/默认期限。未知或重复的控制 Handler 在启动前报错。入口移除了写死的一小时等待上限。
+如需限定整个进程的运行时长，可显式添加 `--timeout-ms`。未知或重复的控制 Handler 会在启动前报错。
 
 Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，先关闭旧 Worker 的连接并排空 I/O 持有，再替换实例、恢复 Run；不重放旧连接或业务请求，Records 状态保留。每个 Worker 最多 10 秒内重启 8 次，整个组为 16 次；两秒内不能恢复或监督升级为 Server 失败时，服务进入停机。正常停机先 drain 监督，避免重建 Worker。Records 使用 Server::Run 的 scoped 生命周期，异常退出也能释放状态。
 
-独立业务请求完成、失败、取消或到期后，未完成的同组子调用和仅属于该请求的 Ref 会清理；请求中新建 socket 也随请求结束清理，控制流程持有的监听和连接不因此被关闭。需要长驻连接池时，应在控制流程创建并管理连接；转移 socket 控制权不延长其请求资源期。成功返回的 Shared 仍由实际引用保持存活，失败帧的 Shared 根会释放。receive 等待超时仍需显式 cancel_request，不能撤销已提交的业务副作用。
+独立业务请求完成、失败、取消或到期后，运行时会清理未完成的同组子调用、仅属于该请求的 Ref 和请求中新建的 socket。长驻连接池应由控制流程创建并管理，转移 socket 控制权不会延长原请求的资源期。跨请求保留的业务数据放在 Records 的 Actor 状态中，只在单次请求中使用的值放在局部变量中。`receive` 等待超时后，调用方仍需用 `cancel_request` 取消未完成的请求。已经提交的业务副作用仍然生效。
 
 捕获输出仍受整个服务的 --output-bytes 上限约束，不因请求重新补充，避免日志缓存在长期服务中无限增长。服务拥有的监督关系使用稳定的控制上下文，初始化有独立有限预算；在初始化中安装的监督子树在 ready 后继续存活，短请求中创建的监督关系则随请求终止清理。初始化成功后，提交的 Actor 状态与其 socket 不随初始化预算退休而被丢弃。
 
@@ -60,7 +60,7 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
 
 在前述 run --service 命令加 `--service-status-ms 1000`，可在 stderr 查看 JSON 事件。默认关闭，范围 100..60000ms；--check 只验证配置、不输出事件。stdout 保留原有最终执行 JSON，原生工具链的普通诊断行仍可能出现在 stderr，按 JSON event 字段筛选即可。
 
-事件包括 service_started / service_status / service_stopping / service_stopped；started 仅表示入口提交，/health 仍是就绪检查。状态显示 Actor/Handler、等待位置和逻辑调用栈、剩余期限、I/O/socket/Shared/监督计数、等待与回复容量及当前代码 version/schema/release。忙帧标为 busy，诊断不等待它的帧锁；不包含请求正文、捕获、状态值或 cookie。快照不是跨组件原子事务，逻辑栈最多保留末尾 64 层。
+事件包括 service_started / service_status / service_stopping / service_stopped，started 表示入口已提交，就绪检查使用 /health。状态显示 Actor/Handler、等待位置和逻辑调用栈、剩余期限、I/O、socket 和监督计数、等待与回复容量及当前代码 version/schema/release。诊断逐组件采样，遇到忙帧会直接标记为 busy。快照省略请求正文、捕获、状态值和 cookie，逻辑栈最多保留末尾 64 层。
 
 同一开关还会实时转出显式 print：执行片退出/挂起后产生 service_log，含 actorId、actor、handlerId/handler、turnId、version/schema/release、sequence、offset、text。即使快照间隔为 60000ms，日志也在宿主循环转出，不等待该回合结束。offset 是同一回合原始 UTF-8 输出的字节偏移，单块最多 8192 字节，顺序拼接 text 可还原原始输出；不自动补换行。最终执行 JSON 的 stdout 继续保留原捕获内容，实时转出不再次扣输出额度，也不重置 --output-bytes 的有限上限。
 
@@ -68,7 +68,7 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
 
 这些事件不改变 Result::Err 的业务含义；正常返回 Err 不自动当作 VM 崩溃。快照/失败栈不额外转储正文、状态或捕获；显式 print 的内容按应用意图输出。发布序号表示队列入队顺序，不声称跨 Actor 指令时钟一致。
 
-事件队列最多 256 条，估算载荷预算 256KiB，日志计数上限 192，为失败保留空间；容量不足优先保留失败，service_events_lost 报告丢失日志/失败数。事件只保存有界文字/数字，不持有帧、Shared 根或代码模块。在线更新后日志与失败事件携带实际执行版本，旧 DLL 可卸载。持续消费 stderr 以避免管道背压，写入失败后停用事件流，业务执行不因诊断写入失败而重试。
+事件队列最多 256 条，估算载荷预算 256KiB，日志计数上限 192，为失败保留空间。容量不足时优先保留失败，service_events_lost 报告丢失日志和失败数。事件只保存有界的文字和数字。在线更新后日志与失败事件携带实际执行版本，旧 DLL 可卸载。持续消费 stderr 以避免管道背压，写入失败后停用事件流，业务执行不因诊断写入失败而重试。
 
 ```powershell
 node examples/http-service/status-check.cjs target/http-status-managed
@@ -163,7 +163,7 @@ export=records
 
 客户端采用精确版本/目录匹配。后端升到 schema 2 后，旧前端返回 503；使用匹配的新源码与 `run --schema-version 2` 启动前端后恢复访问，Records 状态保留。这个流程允许明确的版本不匹配窗口，不声称滚动部署全程无中断。节点前端不能使用本地 run --service 的签名监听来绕过导出协调，CLI 会明确拒绝；本批没有扩展集群发布平台。
 
-Shared、Fn/闭包、ActorRef/Ref 等本地能力（包括嵌套值与 Heap 隐藏）不能跨节点，数据编解码不传原生指针。远程 JSON 服务传输 String/Binary，后端解析并保存 Json；定向检查另复用旧 remote-ref 示例核对 Vec/Map/struct 的原生传输。
+Fn/闭包、ActorRef/Ref 等本地能力（包括嵌套值与 Heap 内的值）不能跨节点。远程 JSON 服务传输 String/Binary，后端解析并保存 Json。定向检查复用 remote-ref 示例核对 Vec/Map/struct 的原生传输。
 
 有限功能检查（动态回环端口，公开固定测试 cookie/签名密钥，只用于检查）：
 
@@ -247,27 +247,35 @@ node examples/http-service/acceptance-check.cjs target/f6-service-release
 
 脚本串行运行 15 组场景，包括 TCP/TLS、空闲后接入、日志/失败定位、连续 4 次签名更新、双节点重连/契约切换、发现恢复和停机。每组保存 stdout/stderr，汇总保留退出码和耗时；失败不会省略后续场景。原生段仍使用现有构建器的运行库配置，release 宿主不意味着所有生成段都使用独立 release ABI。
 
-resource-check.cjs 在同一服务的 Records 中注入每请求临时 Shared<String>，默认有节奏地运行 60 秒，检查空闲 Actor/Ref/socket/Shared 计数和有界到期索引，停机后根和到期索引释放并能重新绑定端口。可用 CEL_RESOURCE_SECONDS=10..3600 调整时长。这里的 shared.roots 是包含空租约的观测数量，活跃服务不要求为零；业务临时单元回收后 shared.live=0，服务完全停止后两者为零。该检查不证明 OS 私有堆无增长，也不替代小时/天级浸泡或跨机器测试。
+`resource-check.cjs` 让 Records 为每次请求创建一张有界的 `std::table`，写入并读回 HTTP 方法，再关闭表并确认旧句柄读取失败。只有这些检查通过，请求计数才加一。脚本用 `/stats` 对照实际发送的请求数，比较空闲时的 Actor、Ref、socket 和到期索引，并验证停机后端口可重新绑定。每个后端默认运行 60 秒，环境变量 `CEL_RESOURCE_SECONDS` 可设为 10 到 3600。
+
+```powershell
+node examples/http-service/resource-check.cjs target/http-resource-managed
+node examples/http-service/resource-check.cjs target/http-resource-native --native
+```
 
 所有脚本支持 CEL_TEST_BINARY / CEL_TEST_NODED 覆盖宿主路径，未设置时保持 target/debug 默认值。单独复现连续更新可运行 online-update-check.cjs --native --status --events --revisions 4。工作区回归和严格 Clippy 仍须单独运行并记录；服务矩阵通过不代表整个发布门禁通过。
 
 
 ## Windows 长驻资源与连续更新
 
-soak-check.cjs 使用同一 HTTP 服务的验收夹具：一个保存在 Records 状态中的 Shared<String> 跨升级存活，每请求创建临时 Shared，并穿插坏 JSON、半包断连、断言失败和请求超时。请求有固定间隔，不测吞吐。服务状态和 Windows 进程采样分别保存，避免把活跃业务数据或观测程序自身内存当作服务占用。
+`soak-check.cjs` 在第一次请求时把版本标记写入 Records 的 `String` 字段，并为每次请求创建一个局部字符串。在签名热更新前后，`/health` 同时返回当前代码版本、首次写入的标记和本次请求的字符串。脚本使用两个 HTTP Worker 和两个 VM 调度线程，按固定间隔发送请求，穿插坏 JSON、半包断连、断言失败和请求超时，并分别记录服务状态和 Windows 进程采样。
 
 ```powershell
-cargo build -p cel -p cel-noded --release --locked --offline
+cargo build -p cel -p cel-value-runtime --release --locked --offline
 $env:CEL_TEST_BINARY=(Resolve-Path target/release/cel.exe).Path
+$env:CEL_VALUE_RUNTIME_LIBRARY=(Resolve-Path target/release/cel_value_runtime.lib).Path
 node examples/http-service/soak-check.cjs --seconds 1800 --warmup-seconds 120 --sample-seconds 30 --updates 8
 node examples/http-service/soak-check.cjs --native --seconds 1800 --warmup-seconds 120 --sample-seconds 30 --updates 8
 ```
 
-两种后端可在不同终端并行执行；脚本使用独立随机目录和动态端口。先确认短探针可运行：--seconds 60 --warmup-seconds 5 --sample-seconds 10 --updates 2。短于 10 分钟的探针只校验测量/升级/清理链路，不判定持续内存趋势；原始内存数据仍全部保留。每个样本使用独立 PowerShell 进程读取目标 PID 的 PrivateMemorySize64、WorkingSet64、HandleCount、Threads 和 native 目录中的已加载模块，采样后 Dispose 进程对象。
+两种后端使用独立目录和动态端口。快速检查可使用 `--seconds 60 --warmup-seconds 5 --sample-seconds 10 --updates 2`。短探针也执行私有内存、句柄和线程的基线检查。持续内存趋势需要至少 10 分钟和足够的尾段样本。每次采样使用独立的 PowerShell 进程读取目标 PID 的 PrivateMemorySize64、WorkingSet64、HandleCount、Threads 和 native 目录中已加载的模块，随后释放进程对象。
 
 判定阈值在运行前写入 run.json：预热后私有提交内存增长不超过 32 MiB、句柄不超过基线 +8、线程不超过基线 +2；后 40% 样本前后段中位数增长不超过 8 MiB，线性斜率不超过 512 KiB/分钟。工作集只记录，不以其波动判断泄漏。半小时结果仅适用于该工作量、后端和时长，不替代小时/天级验收。
 
-每次采样先让已发出的业务回合结束，再观察一份新快照，要求 Actor/Ref/socket 和 Shared 根稳定；活跃服务应只有 1 个持久 Shared，临时单元持续回收。8 次签名更新中检查记录保留、新字段首次初始化后继续迁移，以及旧原生模块不累积。最终重放包必须被拒绝，停机后所有 Shared 根、等待/计时器索引清空，监听端口可重新绑定。samples.jsonl 包含进程身份和完整只读状态，stderr.log 保留诊断事件，正常完成生成 summary.json；中途失败另存 failure.json。
+本次 Windows 发布版复验中，LLVM 原生服务在第一次签名更新后有两次超过私有内存门槛。预热 5 秒和 120 秒的两次运行分别比基线高 32.16 MiB 和 32.35 MiB。另一次预热 120 秒、开启 `--observe-memory` 的运行完成了两次更新和停机，全部 18 个样本均在阈值内。复现时可以用 `samples.jsonl` 对照同一进程在更新前后的空闲样本。
+
+每次采样先等业务请求结束，再检查空闲时的 Actor、Ref、socket 和监听 I/O 预留量。每次签名更新后，脚本核对 Records 的 Actor ID、首次写入的标记、先前保存的记录和迁移字段。原生模式还检查旧模块是否卸载。最后验证重放的包被拒绝，停机后等待与到期索引清空，端口可重新绑定。`samples.jsonl` 保存进程与服务状态，`stderr.log` 保存事件，结果写入 `summary.json`，中途失败写入 `failure.json`。
 
 原生小时级更新/不更新对照可在两个终端分别运行：
 

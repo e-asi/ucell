@@ -1,27 +1,24 @@
 # select、request/receive 与原生 Actor
 
-这批 .cer 源码使用普通 fn/on，由编译器沿调用链推导挂起，不要求写 async/await；旧写法只为兼容保留。
+这批 .cer 源码使用函数和 Actor 消息处理函数，由编译器沿调用链推导挂起，不要求写 async/await；旧写法只为兼容保留。
 
-普通服务 Shared 跨 Actor 自动回收已补：状态、执行帧、消息/Ref 回复和监督重启参数共同保留 cell，最后根释放后自动清理。常驻示例同源受管/原生各八请求，包含错误恢复与同回合释放 140 个 cell：
+## Shell 计数器
 
-    target/debug/cel.exe serve examples/select-service/shared_auto.cer --actor Root
-    node examples/select-service/shared-auto-check.cjs
+累加和读取回调捕获同一个 `std::atomic` 计数器句柄。先加 2，再删除原来的变量，再加 3，两次累加分别返回 12 和 15。读取回调仍能读到 15，用完后由另一个回调显式关闭计数器。[会话输入](shared-shell.input.txt) · [计数模块](service/shared_counter.cer)
 
-[语义与宿主 Lease](../../docs/architecture/services/服务Shared跨Actor自动回收.md)、[开发记录](../../docs/工程记录/服务Shared跨Actor自动回收-2026-11-16.md)。
-
-2026-11-16 Shell Shared 后端与资源清理已补：同一个 `.cer` 计数模块可供服务和 Shell 调用，两个回调跨命令共享 cell，最后别名删除后回收；失败/取消/超时、reset 和会话结束接清理。Shell 的会话清理范围见[说明](../../docs/architecture/runtime/ShellShared后端与资源清理.md)。
-
-    target/debug/cel.exe shell --module-root examples/select-service --json
+    Get-Content -Raw examples/select-service/shared-shell.input.txt | .\target\debug\cel.exe shell --module-root examples/select-service --json
     node examples/select-service/shared-shell-check.cjs
 
-将 [shared-shell.input.txt](shared-shell.input.txt) 逐行输入 Shell。脚本验证受管/LLVM 原生共享模块生命周期，以及 Shell 执行/check 各十请求。
+## 跨 Actor 使用表、计数器和快照
 
-2026-11-16 新增匿名函数与 Shared 可变捕获。Creator 内部创建 cell 并返回两个匿名回调；入口停止 Creator 后，让两个 Worker 并发累加，验证总计 7，再显式关闭：
+[表继承示例](shared_auto.cer)让 Maker 创建一张表并指定第二个 Holder 为继承者。Maker 停止后，两个 Holder 仍可通过同一个句柄读表。清除第一个 Holder 的句柄后，第二个仍读到 `Ok(7)`。继承者停止后，旧句柄失效。脚本还在一次请求中依次创建并停止 140 个持有原子计数器的 Actor，逐个检查旧句柄失效。
 
-    target/debug/cel.exe run-project examples/select-service shared_callbacks --json
+[回调示例](shared_callbacks.cer)让创建回调的 Actor 退出，再由两个 Worker 通过回调访问入口持有的原子计数器。[快照示例](shared_snapshots.cer)用 `ValueCell<String>` 演示独立快照和替换旧值，并检查有符号、无符号计数器在加法溢出后保留原值。
+
+    node examples/select-service/shared-auto-check.cjs
     node examples/select-service/anonymous-shared-check.cjs
 
-脚本覆盖受管/原生的跨 Actor 生命周期、Owned 快照、swap、溢出及关闭，并验证按值匿名回调的 Shell 连续提交。源码见 [shared_callbacks.cer](shared_callbacks.cer)、[service/shared_callbacks.cer](service/shared_callbacks.cer)、[shared_snapshots.cer](shared_snapshots.cer)；[接口和资源边界](../../docs/language/匿名函数与共享可变捕获.md)。Shared 当前通过独立 cell Actor 提供，需显式 close，Shell cell 后端仍待开发。
+这两条命令从仓库根目录运行，分别检查受管和 LLVM 原生执行。文件沿用原名，便于使用已有命令和链接。
 
 2026-11-16 后续新增显式按值捕获、泛型函数值和 Shell 会话内保留。`fn_ref(function,captures...)` 可把配置保存在回调环境中；BatchStore 通过 Configure 请求安装编码闭包，泛型解析链和导出沿 request/receive 运行：
 
@@ -54,36 +51,37 @@
     target/debug/cel.exe serve examples/select-service/heap_resident.cer --actor Root
     node examples/select-service/heap-trait-check.cjs
 
-常驻入口 Load("[2,3,5]") / Score() / Clear()；坏 JSON 保留旧状态，溢出为业务 Err，之后可重载继续服务。脚本同源受管/原生，覆盖启动参数、空列表、完整 u64、溢出恢复、Shell 本地/模块和检查模式；另实际构建并运行 [heap_tree.cer](heap_tree.cer) 的同步 LLVM exe。Heap 初版为有界数据编码，构造/clone/解包含复制，Shared/Fn/ActorRef 等能力放在 Heap 外；trait 目前静态分派。[语义与边界](../../docs/language/递归堆类型与静态trait.md)。
+常驻入口 Load("[2,3,5]") / Score() / Clear()；坏 JSON 保留旧状态，溢出为业务 Err，之后可重载继续服务。脚本同源受管/原生，覆盖启动参数、空列表、完整 u64、溢出恢复、Shell 本地/模块和检查模式；另实际构建并运行 [heap_tree.cer](heap_tree.cer) 的同步 LLVM exe。Heap 初版为有界数据编码，构造/clone/解包含复制，Fn 与 ActorRef 等能力放在 Heap 外；trait 目前静态分派。[语义与边界](../../docs/language/递归堆类型与静态trait.md)。
 
 ## 泛型类型与 Actor
 
-[protocol/versioned.cer](protocol/versioned.cer) 定义 Versioned<T>/Lookup<T>，[service/repository.cer](service/repository.cer) 提供 Repository<T> 及泛型工厂、查询和关闭。三文件入口同时实例化 Json/u64，经 request/receive 读取保存的 JSON；泛型类型内的 Shared、Fn、Owned 快照及挂起同样可用。
+[protocol/versioned.cer](protocol/versioned.cer) 定义 Versioned<T>/Lookup<T>，[service/repository.cer](service/repository.cer) 提供 Repository<T> 及泛型工厂、查询和关闭。三文件入口同时实例化 Json/u64，经 request/receive 读取保存的 JSON；泛型值可以保存函数回调和拥有型快照。
 
     target/debug/cel.exe run-project examples/select-service generic_repository --json
     target/debug/cel.exe run-project examples/select-service generic_values --json
-    target/debug/cel.exe serve examples/select-service/generic_resident.cer --actor Root
-    target/debug/cel.exe serve examples/select-service/generic_resident.cer --actor "Holder<String>"
     node examples/select-service/generic-nominal-check.cjs
 
-脚本覆盖两份多文件程序和两种常驻入口的受管/LLVM 原生执行、一次性泛型入口及 Shell 执行/检查。源码使用普通 fn/on、request/receive 与隐式挂起；显式类型操作数写 Repository::<String>，枚举模式按被匹配值的类型解析。独立编译/跨版本泛型 ABI、trait 和递归堆 ADT 继续后续。[语义边界](../../docs/language/泛型类型与Actor.md)。
+显式类型操作数写作 `Repository::<String>`，枚举模式按被匹配值的类型解析。[常驻示例](generic_resident.cer)由 `Holder<T>` 在自己的状态中保存 `Option<Envelope<T>>`，读取时返回副本。脚本在受管和原生两种模式下检查连续读取、清除和重新初始化，也直接以 `Holder<String>` 为根处理请求。[泛型类型与 Actor](../../docs/language/泛型类型与Actor.md)
 
-## 泛型 Shared 库
+## 在 Shell 中保留泛型值
 
-普通泛型函数可创建、读取、替换和关闭 Shared<T>；[service/shared_values.cer](service/shared_values.cer) 同时提供泛型读取回调和 T→U 映射。多文件文档服务通过 request/receive 把回调交给另一个 Actor，创建者退出后仍返回 retained；集合示例覆盖快照、嵌套 Shared、具体用户类型和泛型回调，返回 final。
+泛型值由 Actor 保存，读取回调捕获它的类型化引用。`drop("cell").` 后，回调仍持有该引用；重载模块后再读取，结果仍为 `"kept"`。[会话输入](generic-shared-shell.input.txt) · [泛型值模块](service/shared_values.cer)
 
     target/debug/cel.exe run-project examples/select-service generic_shared --json
     target/debug/cel.exe run-project examples/select-service generic_shared_values --json
+    Get-Content -Raw examples/select-service/generic-shared-shell.input.txt | .\target\debug\cel.exe shell --module-root examples/select-service --json
     node examples/select-service/generic-shared-check.cjs
 
-脚本覆盖两例同源码受管/LLVM 原生段，以及 Shell 加载/重载泛型库、最后别名删除、失败提交恢复和 --check。源码使用普通 fn/on 和隐式挂起，无需写 async/await；泛型 struct/enum/Actor 声明后续已补，跨节点 Shared ABI 仍待开发。[语义与边界](../../docs/language/泛型Shared载荷.md)。
+验证脚本还检查模块重载、失败提交后的回调，以及 Shell 的 `--check` 模式。
 
 ## 请求、选择、接收
 
-    first:Ref=request(worker1,Worker::Load("a"));
-    second:Ref=request(worker2,Worker::Load("b"));
-    refs:Vec<Ref>=vec_from([first,second]);
-    ready:Result<Option<u64>,String>=select(refs,1000);
+    pending(worker1: ActorRef<Worker>, worker2: ActorRef<Worker>): {Ref, Ref, Result<Option<u64>, String>} ->
+        first = request(worker1, Worker::Load("a")),
+        second = request(worker2, Worker::Load("b")),
+        refs: Vec<Ref> = vec_from([first, second]),
+        ready = select(refs, 1000),
+        {first, second, ready}.
 
 按 ready 的索引接收对应 Ref：Some(0) 对应 first，Some(1) 对应 second。receive(first,Worker::Load,0) 的结果是 Result<Option<T>,String>。
 
@@ -91,11 +89,12 @@ select(refs, timeout_ms) 只报告就绪下标，不消费回复、不取消请�
 
 对尚未创建 Ref 的独立计算，可用函数分支便利形式：
 
-    fn deadline(ms:u64)->Event {
-        std::time::sleep_ms(ms);
-        return Event::Timeout(ms);
-    }
-    event:Event=select(packet(socket),deadline(200));
+    deadline(ms: u64): Event ->
+        std::time::sleep_ms(ms),
+        Event::Timeout(ms).
+
+    next_event(socket: u64): Event ->
+        select(packet(socket), deadline(200)).
 
 2..8 个命名分支返回同一类型；异构结果通过普通 enum 包装，见 [protocol/event.cer](protocol/event.cer)。支持普通函数、标准库隐式挂起、同步分支、嵌套和 `void`。复杂/泛型工作放进具体签名的普通包装函数。
 
@@ -133,7 +132,7 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
 
 ## 关联类型与多约束服务
 
-`typed_record_service` 使用 `Decode::Item=Record` 与 `C:Decode+CodecInfo`，通过默认方法校验 JSON，再由泛型 Actor 保存 `C::Item` 状态并编码响应。模块位于 protocol/typed_codec、protocol/json_record 和 service/typed_records；普通 fn/on 和 request/receive 隐式挂起。
+`typed_record_service` 使用 `Decode::Item=Record` 与 `C:Decode+CodecInfo`，通过默认方法校验 JSON，再由泛型 Actor 保存 `C::Item` 状态并编码响应。模块位于 protocol/typed_codec、protocol/json_record 和 service/typed_records；函数和 Actor 消息处理函数 和 request/receive 隐式挂起。
 
     target/debug/cel.exe run-project examples/select-service typed_record_service --json
     target/debug/cel.exe run-project examples/select-service typed_record_service --json -- '{"name":"next","count":9}'
@@ -165,4 +164,4 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
 
 宿主管理邮箱、异步帧、状态事务、调度与 I/O，堆指针不跨挂起保存。段内已采用最多 16 个 MIR 操作的原生检查点，宿主保存控制位置、逻辑寄存器与 helper 父栈，让出后继续，不重放输出。量子上限默认 16,384 并受调度器 poll 预算约束；请求总燃料/期限不重置。usage.json 新增 yields 和恢复模型记录。
 
-这不是任意机器指令抢占：单个 codec/集合/复制和清理仍不可中断，同一 Actor 不重入业务处理器。原生热更新、远程常驻节点、Shell、完整 Guest ABI 以及 Linux/跨机、性能/内存工具验收后置。[实现和边界](../../docs/architecture/services/通用select与原生Actor异步执行段.md)。
+单个 codec、集合操作、复制或清理会执行到当前操作结束，同一 Actor 串行处理业务消息。本地原生常驻服务支持签名更新。表由宿主管理，更新前后运行的原生代码都能通过同一个句柄读取已有表项。[执行段的实现和边界](../../docs/architecture/services/通用select与原生Actor异步执行段.md)

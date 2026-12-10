@@ -83,12 +83,15 @@ impl Plan{
   let(mut ast,entry)=celc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
   if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
   let local=celc_actor::local_actor::prepare(&ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
-  let catalog=Arc::new(Catalog::compile_aligned(&local,Arc::clone(&image),previous).map_err(|e|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{e:?}"))))?);
+  let compile=if config.runtime.native.is_some(){Catalog::compile_unmanaged}else{Catalog::compile_managed};
+  let catalog=Arc::new(compile(&local,Arc::clone(&image)).and_then(|catalog|catalog.with_member_history(previous))
+   .map_err(|e|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{e:?}"))))?);
   let root=catalog.plans().get(actor).cloned().ok_or_else(||error("entry","E_ACTOR","unknown resident Actor"))?;
   let handlers=root.contract().handlers.iter().map(|handler|handler.id).collect::<Vec<_>>();
   crate::asynchronous::validate_handlers(&root,&handlers,&local,Some(&catalog),config.runtime.io.is_some(),config.runtime.node.is_some()||config.attached_node||config.runtime.io.is_some())?;
   let(mut root,mut catalog)=(root,catalog);
-  let native=if let Some(native)=&config.runtime.native{
+  // Signed replacements link into their release directory after compatibility checks.
+  let native=if let Some(native)=config.runtime.native.as_ref().filter(|_|previous.is_none()){
    let programs=catalog.plans().values().flat_map(|plan|plan.native_programs()).collect();
    match cel_nested_vm::native_segments::Registry::prepare_negotiated(programs,native,config.runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?{
     cel_nested_vm::native_segments::PrepareOutcome::Native(registry)=>{

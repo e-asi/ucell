@@ -1,8 +1,6 @@
 module app.helpers;
 
-twice(x:i64)->i64 {
-    return x + x;
-}
-plus_one(x:i64)->i64 {
-    return x + 1;
-}
+twice(x:i64): i64 ->
+    x + x.
+plus_one(x:i64): i64 ->
+    x + 1.

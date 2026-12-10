@@ -1,10 +1,13 @@
 # Erlang 风格推导式开发示例
 
 ```cer
-selected=[x*2 || x <- values, x>2];
-lookup:Map<i64,String>=#{x => "item" || x <- values};
-edited=#{key => str_concat(value,"!") || key := value <- lookup};
-bytes=<<byte+1 || <<byte>> <= <<0,1,2>>, byte<255>>;
+main(): u64 ->
+    values = [1, 2, 3, 4],
+    selected = [x * 2 || x <- values, x > 2],
+    lookup: Map<i64, String> = #{x => "item" || x <- values},
+    edited = #{key => str_concat(value, "!") || key := value <- lookup},
+    bytes = <<byte + 1 || <<byte>> <= <<0, 1, 2>>, byte < 255>>,
+    len(selected) + len(edited) + len(bytes).
 ```
 
 列表推导返回 Vec，Map 推导返回 Map，二进制推导返回 Binary。限定条件从左到右执行，多个生成器依次嵌套，过滤条件必须是 bool；零生成器时过滤全真输出一次。每次进入生成器保留来源快照，绑定只在当前推导中可见。

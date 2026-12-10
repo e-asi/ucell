@@ -1,15 +1,13 @@
 actor Counter version 2 {
     state { balance: Option<u64> = None() }
 
-    Put(next: u64) -> u64 {
-        previous = case state.balance of Some(value) -> value; None -> 0 end;
-        state.balance = Some(next);
-        return previous;
-    }
+    Put(next: u64): u64 ->
+        previous = case state.balance of Some(value) -> value; None -> 0 end,
+        state.balance = Some(next),
+        previous.
 
-    Get() -> u64 {
-        return case state.balance of Some(value) -> value; None -> 0 end;
-    }
+    Get(): u64 ->
+        case state.balance of Some(value) -> value; None -> 0 end.
 
     code_change(1, old) ->
         if old.count >= 50 -> Err("count rejected");

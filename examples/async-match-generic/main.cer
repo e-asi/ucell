@@ -1,29 +1,26 @@
 struct Document { title: String }
 
-echo<T>(value: T) -> T {
-    std::time::sleep_ms(0);
-    value
-}
+echo<T>(value: T): T ->
+    std::time::sleep_ms(0),
+    value.
 
-twice<T: Integer>(value: T) -> T {
-    std::time::sleep_ms(0);
-    value + value
-}
+twice<T: Integer>(value: T): T ->
+    std::time::sleep_ms(0),
+    value + value.
 
-choose<T>(value: Option<T>, fallback: T) -> T {
+choose<T>(value: Option<T>, fallback: T): T ->
     case value of
         Some(item) -> echo(item);
         None -> echo(fallback)
-    end
-}
+    end.
 
-main() -> i64 {
-    document = choose(Some(Document { title: "kept" }), Document { title: "skip" });
-    print(document.title);
-    bytes = echo(<<1, 2>>);
-    table = echo(#{1 => 2});
-    if len(bytes) != 2 orelse len(table) != 1 -> return -2; end
-    result: Result<Vec<i64>, String> = Ok(vec_from([2, 3]));
+main(): i64 ->
+    document = choose(Some(Document { title: "kept" }), Document { title: "skip" }),
+    print(document.title),
+    bytes = echo(<<1, 2>>),
+    table = echo(#{1 => 2}),
+    if len(bytes) != 2 orelse len(table) != 1 -> return -2; end,
+    result: Result<Vec<i64>, String> = Ok(vec_from([2, 3])),
     case echo(result) of
         Ok(items) -> begin
             total = 0;
@@ -33,5 +30,4 @@ main() -> i64 {
             twice(total)
         end;
         Err(message) -> print(message), -1
-    end
-}
+    end.

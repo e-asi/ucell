@@ -16,23 +16,19 @@ actor Counter {
     state {
         count: i64 = 0;
     }
-    on Inc(delta: i64) {
-        state.count = state.count + delta;
-    }
-    on Get() -> i64 {
-        return state.count;
-    }
+    Inc(delta: i64) ->
+        state.count = state.count + delta.
+    Get(): i64 ->
+        state.count.
 }
 
-fn find_bonus(id: i64) -> Option<i64> {
-    if id > 0 -> Some(id * 10); _ -> None end
-}
+find_bonus(id: i64): Option<i64> ->
+    if id > 0 -> Some(id * 10); _ -> None end.
 
-fn check_cap(v: i64) -> Result<i64, String> {
-    if v <= 50 -> Ok(v + 5); _ -> Err("over_cap") end
-}
+check_cap(v: i64): Result<i64, String> ->
+    if v <= 50 -> Ok(v + 5); _ -> Err("over_cap") end.
 
-fn compute_bonus(id: i64) -> i64 {
+compute_bonus(id: i64): i64 ->
     maybe
         Some(base) ?= find_bonus(id),
         Ok(final_v) ?= check_cap(base),
@@ -40,8 +36,7 @@ fn compute_bonus(id: i64) -> i64 {
     else
         None -> -1;
         Err(_) -> -2
-    end
-}
+    end.
 
 connect(host: i64): i64 -> connect(host, 8080).
 connect(host: i64, port: i64): i64 -> connect(host, port, 5).
@@ -56,55 +51,53 @@ factorial(0: i64): i64 -> 1;
 factorial(n: i64): i64 when n > 0 -> n * factorial(n - 1);
 factorial(_: i64): i64 -> 0.
 
-fn add_and_get(target: ActorRef<Counter>, delta: i64) -> i64 {
-    send target.Inc(delta);
-    return call target.Get();
-}
+add_and_get(target: ActorRef<Counter>, delta: i64): i64 ->
+    send target.Inc(delta),
+    call target.Get().
 
-fn main() -> i64 {
+main(): i64 ->
     // 1. LC-08: 结构体默认值与更新语法
-    u1 = User { id: 1001 };
-    u2 = User { level: u1.level + 4, online: true, ..u1 };
-    assert(u2.id == 1001 andalso u2.level == 5 andalso u2.online);
+    u1 = User { id: 1001 },
+    u2 = User { level: u1.level + 4, online: true, ..u1 },
+    assert(u2.id == 1001 andalso u2.level == 5 andalso u2.online),
 
     // 2. LC-06: maybe 表达式
-    b_ok = compute_bonus(3);
-    b_none = compute_bonus(0);
-    b_err = compute_bonus(9);
-    assert(b_ok == 35 andalso b_none == -1 andalso b_err == -2);
+    b_ok = compute_bonus(3),
+    b_none = compute_bonus(0),
+    b_err = compute_bonus(9),
+    assert(b_ok == 35 andalso b_none == -1 andalso b_err == -2),
 
     // 3. LC-05: name/arity 重载与多参数/守卫多子句
-    assert(connect(1) == 8086 andalso connect(1, 9000) == 9006);
-    assert(damage('physical', 50, 20) == 30 andalso damage('magic', 50, 20) == 40);
-    assert(factorial(5) == 120);
+    assert(connect(1) == 8086 andalso connect(1, 9000) == 9006),
+    assert(damage('physical', 50, 20) == 30 andalso damage('magic', 50, 20) == 40),
+    assert(factorial(5) == 120),
 
     // 4. LC-11: & 借用遍历与 move 消费遍历
-    xs = [10, 20, 30];
-    borrow_sum = 0;
+    xs = [10, 20, 30],
+    borrow_sum = 0,
     for x in &xs {
         borrow_sum = borrow_sum + x;
-    }
-    doubled = [x * 2 || x <- &xs];
-    assert(len(xs) == 3 andalso len(doubled) == 3);
-    move_sum = 0;
+    },
+    doubled = [x * 2 || x <- &xs],
+    assert(len(xs) == 3 andalso len(doubled) == 3),
+    move_sum = 0,
     for x in move xs {
         move_sum = move_sum + x;
-    }
-    assert(borrow_sum == 60 andalso move_sum == 60);
+    },
+    assert(borrow_sum == 60 andalso move_sum == 60),
 
     // 5. LC-13: Actor 点号调用糖
-    c = spawn(Counter);
-    send c.Inc(10);
-    v1 = call c.Get();
-    v2 = add_and_get(c, 5);
-    req = request c.Get();
+    c = spawn(Counter),
+    send c.Inc(10),
+    v1 = call c.Get(),
+    v2 = add_and_get(c, 5),
+    req = request c.Get(),
     v3 = case receive(req, Counter::Get, 2000) of
         Ok(Some(v)) -> v;
         _ -> -1
-    end;
-    stop(c, Counter);
-    assert(v1 == 10 andalso v2 == 15 andalso v3 == 15);
+    end,
+    stop(c, Counter),
+    assert(v1 == 10 andalso v2 == 15 andalso v3 == 15),
 
-    print("syntax-enhancements example passed\n");
-    return v1 + v2 + v3;
-}
+    print("syntax-enhancements example passed\n"),
+    v1 + v2 + v3.

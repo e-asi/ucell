@@ -1,22 +1,18 @@
 actor Counter {
     state { total:u64=0 }
-    Add(value:u64)->u64 {
-        state.total+=value;
-        print_u64(state.total);
-        return state.total;
-    }
-    Get()->u64 { return state.total; }
-    Delayed(value:u64)->u64 {
-        std::time::sleep_ms(1);
-        state.total+=value;
-        return state.total;
-    }
-    Identity()->ActorRef<Counter> {
-        me:ActorRef<Counter>=self(Counter);
-        return me;
-    }
-    Quit() -> void {
-        me:ActorRef<Counter>=self(Counter);
-        stop(me,Counter);
-    }
+    Add(value:u64): u64 ->
+        state.total+=value,
+        print_u64(state.total),
+        state.total.
+    Get(): u64 -> state.total.
+    Delayed(value:u64): u64 ->
+        std::time::sleep_ms(1),
+        state.total+=value,
+        state.total.
+    Identity(): ActorRef<Counter> ->
+        me:ActorRef<Counter>=self(Counter),
+        me.
+    Quit(): void ->
+        me:ActorRef<Counter>=self(Counter),
+        stop(me,Counter).
 }

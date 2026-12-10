@@ -13,6 +13,8 @@ use crate::{Diagnostic, Execution, Options, Result, MAX_SOURCE_BYTES};
 const PREFIX: &str = "__cel_shell_";
 const RESULT: &str = "__cel_shell_result";
 #[path="shell_callables.rs"]mod callables;
+#[path="shell_completion.rs"]mod completion;
+pub(crate) use completion::completion_start;
 #[path="shell_actors.rs"] mod actors;
 
 #[derive(Clone, Debug)]
@@ -156,7 +158,7 @@ fn strip_declaration_period(source: &str) -> &str {
 fn parse(source: &str, original: &str, declarations: bool, existing: (&[Function], &[TypeAlias]), macros: &MacroDefinitions,
     parameters: Vec<Parameter>, selectors: &ReplySelectors) -> Result<(Program, MacroDefinitions, ReplySelectors)> {
     let (wrapped, offset) = if declarations {
-        (strip_declaration_period(source).to_owned(), 0)
+        (source.to_owned(), 0)
     } else if ends_with_period(source) {
         let prefix = format!("fn {ENTRY}() ->\n");
         let len = prefix.len();
@@ -166,9 +168,20 @@ fn parse(source: &str, original: &str, declarations: bool, existing: (&[Function
         let len = prefix.len();
         (format!("{prefix}{source}\n}}"), len)
     };
-    let context = SourceContext { file: "<shell>", synthetic_prefix_bytes: offset, snippet: !declarations };
+    let context = || SourceContext { file: "<shell>", synthetic_prefix_bytes: offset, snippet: !declarations };
     let entry = (!declarations).then_some((ENTRY, parameters));
-    let parsed = celc_parser::parse_shell_source(&wrapped, context, existing.0, macros, entry, selectors, existing.1);
+    let parsed = celc_parser::parse_shell_source(&wrapped, context(), existing.0, macros, entry, selectors, existing.1);
+    // A brace may close a returned record or the declaration itself. Let the
+    // parser consume a function's period before treating it as a Shell delimiter.
+    let parsed = parsed.or_else(|errors| {
+        if declarations {
+            let body = strip_declaration_period(source);
+            if body.len() < source.len() && errors.first().is_some_and(|e| e.span.start == body.len()) {
+                return celc_parser::parse_shell_source(body, context(), existing.0, macros, None, selectors, existing.1);
+            }
+        }
+        Err(errors)
+    });
     parsed.map_err(|errors| errors.into_iter().map(|error| {
         Diagnostic::source("parse", "E_PARSE", error.message, original,
             error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
@@ -318,125 +331,6 @@ impl Session {
     }
     pub fn modules(&self) -> Vec<&str> { self.modules.as_ref().map_or_else(Vec::new, |modules| modules.modules()) }
     pub fn module_imports(&self) -> &[String] { self.modules.as_ref().map_or(&[], |modules| modules.imports()) }
-    pub fn completion_candidates(&self, token: &str) -> Vec<String> {
-        let mut results: BTreeSet<String> = BTreeSet::new();
-        // Legacy :command completions
-        if let Some(cmd_prefix) = token.strip_prefix(':') {
-            const LEGACY_CMDS: &[&str] = &[
-                "abort", "begin", "bindings", "definitions", "drop ", "dump", "end", "eval ",
-                "exports ", "help", "load ", "modules", "purge ", "quit", "reload", "reset",
-            ];
-            for cmd in LEGACY_CMDS {
-                if cmd.starts_with(cmd_prefix) {
-                    results.insert(format!(":{cmd}"));
-                }
-            }
-            return results.into_iter().collect();
-        }
-        // Qualified module:func, module::func, or module.func completions
-        let split_qual = if let Some((m, f)) = token.rsplit_once("::") {
-            Some((m, "::", f))
-        } else if let Some((m, f)) = token.rsplit_once(':') {
-            Some((m, ":", f))
-        } else if let Some((m, f)) = token.rsplit_once('.') {
-            Some((m, ".", f))
-        } else {
-            None
-        };
-        if let Some((mod_part, sep, fn_prefix)) = split_qual {
-            if !mod_part.is_empty() {
-                // If user typed `std.` or `std.ma`, also suggest `std.<module>` names
-                if sep == "." && mod_part == "std" {
-                    for std_mod in celc_project::standard_module_names() {
-                        if let Some(rest) = std_mod.strip_prefix("std.") {
-                            if rest.starts_with(fn_prefix) {
-                                results.insert((*std_mod).to_owned());
-                            }
-                        }
-                    }
-                    for loaded in self.modules() {
-                        if let Some(rest) = loaded.strip_prefix("std.") {
-                            if rest.starts_with(fn_prefix) {
-                                results.insert(loaded.to_owned());
-                            }
-                        }
-                    }
-                }
-                let lookup_mod = mod_part.replace("::", ".");
-                if let Some(snapshot) = &self.modules {
-                    for func in snapshot.exported_functions(&lookup_mod) {
-                        if func.starts_with(fn_prefix) {
-                            results.insert(format!("{mod_part}{sep}{func}"));
-                        }
-                    }
-                }
-                for func in celc_project::standard_module_exports(&lookup_mod) {
-                    if func.starts_with(fn_prefix) {
-                        results.insert(format!("{mod_part}{sep}{func}"));
-                    }
-                }
-                // Built-in namespace helpers (vec:, map:, str:, binary:)
-                let builtin_ns: &[&str] = match lookup_mod.as_str() {
-                    "vec" => &["new", "push", "pop", "get", "set", "len", "clear", "slice", "clone"],
-                    "map" => &["new", "put", "get", "remove", "contains", "keys", "values", "len", "clear"],
-                    "str" => &["len", "concat", "slice", "contains", "starts_with", "ends_with", "trim", "split", "clone"],
-                    _ => &[],
-                };
-                for func in builtin_ns {
-                    if func.starts_with(fn_prefix) {
-                        results.insert(format!("{mod_part}{sep}{func}"));
-                    }
-                }
-                return results.into_iter().collect();
-            }
-        }
-        // Top-level identifier completions: shell commands, bindings, definitions, modules, builtins
-        const SHELL_CMDS: &[&str] = &[
-            "apply(", "bindings()", "definitions()", "drop(", "eval(", "help()",
-            "load(", "modules()", "node()", "nodes()", "quit()", "reload()", "reset()",
-            "setcookie(", "vec_new()", "vec_push(", "map_new()", "len(", "clone(",
-            "println(", "print(",
-        ];
-        for cmd in SHELL_CMDS {
-            if cmd.starts_with(token) {
-                results.insert((*cmd).to_owned());
-            }
-        }
-        for (name, _) in self.bindings() {
-            if name.starts_with(token) {
-                results.insert(name.to_owned());
-            }
-        }
-        for def in self.definitions() {
-            let name = def
-                .strip_prefix("fn ")
-                .or_else(|| def.strip_prefix("struct "))
-                .or_else(|| def.strip_prefix("enum "))
-                .or_else(|| def.strip_prefix("actor "))
-                .or_else(|| def.strip_prefix("type "))
-                .or_else(|| def.strip_prefix("trait "))
-                .unwrap_or(def);
-            if name.starts_with(token) {
-                results.insert(name.to_owned());
-            }
-        }
-        for m in self.modules() {
-            if m.starts_with(token) {
-                results.insert(m.to_owned());
-            }
-        }
-        for m in celc_project::standard_module_names() {
-            if m.starts_with(token) {
-                results.insert((*m).to_owned());
-            }
-        }
-        for ns in ["vec", "map", "str"] {
-            if ns.starts_with(token) {
-                results.insert(ns.to_owned());
-            }
-        }
-        results.into_iter().collect()
-    }
     /// Source-facing type names for reports. Stored types keep their canonical
     /// nominal identity and are never rewritten from this display projection.
     pub fn display_shape(&self, shape: &ValueShape) -> ValueShape {
@@ -573,7 +467,7 @@ impl Session {
         }
         celc_async_mir::shared::validate_source(&program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
         let mut prepared=celc_async_mir::callables::prepare_registered(&program,&self.callables).map_err(|e|vec![Diagnostic::new("type","E_SHELL_CALLABLE",e.0)])?;
-        let managed = has_actors || celc_actor::local_actor::uses_select_tasks(&prepared.program)||celc_actor::local_actor::uses_host_driver(&prepared.program);
+        let managed = has_actors || celc_actor::local_actor::uses_select_tasks(&prepared.program)||celc_actor::local_actor::uses_shell_service(&prepared.program);
         if managed || celc_async_mir::shared::needed(&prepared.program){
             let (mut program,mut shared)=celc_async_mir::shared::expand_registered(&prepared.program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
             if let Some(runtime)=&self.actor_runtime{runtime.align_member_ids(&mut program);}

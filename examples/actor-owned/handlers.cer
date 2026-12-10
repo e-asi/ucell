@@ -11,52 +11,46 @@ actor Library {
         payload:Binary=<<>>
     }
 
-    Add(title:String,bytes:Binary)->u64 {
-        document=Document{title:clone(title),bytes:clone(bytes)};
-        vec_push(state.documents,clone(document));
-        map_put(state.by_title,title,clone(document));
-        state.last=Selection::Pick(document);
-        state.label=title;
-        state.payload=binary_concat(state.payload,bytes);
-        return len(state.documents);
-    }
+    Add(title:String,bytes:Binary): u64 ->
+        document=Document{title:clone(title),bytes:clone(bytes)},
+        vec_push(state.documents,clone(document)),
+        map_put(state.by_title,title,clone(document)),
+        state.last=Selection::Pick(document),
+        state.label=title,
+        state.payload=binary_concat(state.payload,bytes),
+        len(state.documents).
 
-    Snapshot()->Vec<Document> {
-        return state.documents;
-    }
+    Snapshot(): Vec<Document> ->
+        state.documents.
 
-    Titles()->Vec<String> {
-        return [document.title || document <- state.documents];
-    }
+    Titles(): Vec<String> ->
+        [document.title || document <- state.documents].
 
-    Remove(title:String)->Option<Document> {
-        removed=map_remove(state.by_title,title);
-        return removed;
-    }
+    Remove(title:String): Option<Document> ->
+        removed=map_remove(state.by_title,title),
+        removed.
 
-    Reset()->Binary {
-        previous=state.payload;
-        vec_clear(state.documents);
-        map_clear(state.by_title);
-        binary_clear(state.payload);
-        state.last=Selection::Empty;
-        state.label="";
-        return previous;
-    }
+    Reset(): Binary ->
+        previous=state.payload,
+        vec_clear(state.documents),
+        map_clear(state.by_title),
+        binary_clear(state.payload),
+        state.last=Selection::Empty,
+        state.label="",
+        previous.
 
-    TagAll(suffix:String)->u64 {
-        count=len(state.documents);
-        index:u64=0;
+    TagAll(suffix:String): u64 ->
+        count=len(state.documents),
+        index:u64=0,
         while index<count {
             str_push(state.documents[index].title,suffix);
             index+=1;
-        }
-        total:u64=0;
+        },
+        total:u64=0,
         for document in state.documents {
             total+=len(document.bytes);
-        }
-        return total;
-    }
+        },
+        total.
 
-    Last()->Selection { return state.last; }
+    Last(): Selection -> state.last.
 }

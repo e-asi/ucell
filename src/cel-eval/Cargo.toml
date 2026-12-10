@@ -16,6 +16,7 @@ native-memory-audit = ["cel-nested-vm/native-memory-audit"]
 libc = "0.2"
 
 [dependencies]
+rustyline = { version = "19", default-features = false, features = ["custom-bindings"] }
 cel-allocator = { path = "../cel-allocator", optional = true }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tokio-tungstenite = "0.28"

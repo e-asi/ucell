@@ -1,12 +1,15 @@
-struct Envelope<T>{value:T}fn read<T>(item:Envelope<T>)->T{std::time::sleep_ms(0);return item.value;}
-item:Envelope<String>=Envelope{value:"saved"};
-callback=fn[item:Envelope<String>=clone(item)]()->String{return read(item);};
-callback()
-:drop item
-callback()
-struct Envelope<T>{value:T,revision:u64}
-callback()
-:drop callback
-struct Envelope<T>{value:T,revision:u64}
-:bindings
-:quit
+begin
+struct Envelope<T>{value:T}
+read<T>(item:Envelope<T>): T -> std::time::sleep_ms(0), return item.value.
+end.
+item:Envelope<String>=Envelope{value:"saved"}.
+callback=fn[item:Envelope<String>=clone(item)](): String -> return read(item) end.
+callback().
+drop("item").
+callback().
+struct Envelope<T>{value:T,revision:u64}.
+callback().
+drop("callback").
+struct Envelope<T>{value:T,revision:u64}.
+bindings().
+quit().

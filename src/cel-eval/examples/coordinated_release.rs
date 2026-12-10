@@ -36,8 +36,13 @@ fn main(){
  let(ab,ba)=leases(&a,&b);let(ac,ca)=leases(&a,&c);
  let alpha=Endpoint::start(a.clone(),vec![ab,ac]).unwrap();let beta=Endpoint::start(b.clone(),vec![ba]).unwrap();let gamma=Endpoint::start(c.clone(),vec![ca]).unwrap();
  let(ah,bh,ch)=(alpha.handle(),beta.handle(),gamma.handle());
- let old=include_str!("../../../examples/group-hot-update/v1.cer").replace("async on Add(value:i64)->i64{","async on Add(value:i64)->i64{await std::time::sleep_ms(150);");
- let next=include_str!("../../../examples/group-hot-update/package/src/main.cer").replace("async on Add(value:i64)->i64{","async on Add(value:i64)->i64{await std::time::sleep_ms(150);");
+ let delayed=|source:&str|{
+  let handler="Add(value:i64): i64 ->";
+  assert!(source.contains(handler),"missing Add handler in release fixture");
+  source.replace(handler,"Add(value:i64): i64 -> std::time::sleep_ms(150),")
+ };
+ let old=delayed(include_str!("../../../examples/group-hot-update/v1.cer"));
+ let next=delayed(include_str!("../../../examples/group-hot-update/package/src/main.cer"));
  let key=SigningKey::from_bytes(&[86;32]);let keys=HashMap::from([("fixture-only".into(),key.verifying_key())]);
  let bundle=cel_arb::Bundle{manifest:b"functional release fixture".to_vec(),target:cel_eval::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
   (cel_eval::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:include_bytes!("../../../examples/group-hot-update/package/metadata/spawn-entries.txt").to_vec()}),
@@ -60,7 +65,7 @@ fn main(){
   let phase=coordinator.poll();
   while let Some(incoming)=beta.try_receive().unwrap(){send(incoming,&mut beta_agent,&mut calls);}
   while let Some(incoming)=gamma.try_receive().unwrap(){send(incoming,&mut gamma_agent,&mut calls);}
-  if !denied&&beta_agent.phase()==Phase::Draining{
+  if !denied&&beta_agent.status().is_some_and(|reply|reply.phase==Phase::Draining){
    denied=r1.try_call(1,vec![Value::I64(999)]).is_err();assert!(denied);
   }
   // Beta has drained while Gamma still owns an old turn. Beta must continue

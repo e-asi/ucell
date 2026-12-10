@@ -3,12 +3,13 @@
 可以把回复和超时写成同一个表达式。
 
 ```cer
-reference = request(worker, Worker::Double(21));
-answer = receive reference of
-    value -> Ok(value)
-after 1000 ->
-    Err("worker timed out")
-end;
+double(worker: ActorRef<Worker>): Result<i64, String> ->
+    reference = request(worker, Worker::Double(21)),
+    receive reference of
+        value -> Ok(value)
+    after 1000 ->
+        Err("worker timed out")
+    end.
 ```
 
 `of` 后的名字绑定回复载荷，也可以写多个模式分支及 `when` 守卫。`after` 的值是毫秒数，超时分支在等待期限到达时执行。可以在无守卫的变量或 `_` 兜底后追加 `Err(reason) -> …` 来本地处理请求失败。省略该分支时按 `?` 传播。各分支的值类型要兼容。[回复模式与守卫](../../docs/language/语言参考.md#回复模式与守卫)
@@ -25,10 +26,10 @@ cel run examples/receive-ref/clauses.cer --json
 
 这里的 `Ref` 标识一次关联；消息种类或回复类型单独表示。
 
-```text
-worker=spawn(Worker);
-reference=request(worker,Worker::Double(10));
-result=receive(reference,Worker::Double,1000);
+```cer
+read_double(worker: ActorRef<Worker>): Result<Option<i64>, String> ->
+    reference = request(worker, Worker::Double(10)),
+    receive(reference, Worker::Double, 1000).
 ```
 
 `request` 提交请求后返回一个新 Ref，回复进入调用者的 Ref 邮箱。`receive` 等待这个 Ref；第二个参数是静态回复类型，不是关联 ID。返回 `Result<Option<T>,String>`：有回复为 `Ok(Some(value))`，超时为 `Ok(None)`，业务执行失败为 `Err(reason)`。目标 Handler 需要返回值，单向消息用 `send`。

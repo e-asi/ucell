@@ -1,2 +1,2 @@
-inspect(peer:String)->Option<NodeInfo> { return node_info(peer); }
-main()->Option<NodeInfo> { return inspect("beta@host-b"); }
+inspect(peer:String): Option<NodeInfo> -> node_info(peer).
+main(): Option<NodeInfo> -> inspect("beta@host-b").

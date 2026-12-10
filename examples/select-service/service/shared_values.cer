@@ -1,14 +1,46 @@
 module service.shared_values;
-export([store/1, snapshot/1, overwrite/2, swap_value/2, close_value/1, reader/1, map_payload/2]).
+export [ValueCell, store/1, snapshot/1, overwrite/2, swap_value/2, close_value/1, reader/1, map_payload/2].
 
-// Generic library: concrete cells retain normal ownership and suspension rules.
-store<T>(value:T)->Result<Shared<T>,String>{return shared_new(value);}
-snapshot<T>(cell:Shared<T>)->Result<T,String>{return shared_get(cell);}
-overwrite<T>(cell:Shared<T>,value:T)->Result<bool,String>{return shared_set(cell,value);}
-swap_value<T>(cell:Shared<T>,value:T)->Result<T,String>{return shared_swap(cell,value);}
-close_value<T>(cell:Shared<T>){shared_close(cell);}
-reader<T>(cell:Shared<T>)->Fn<Result<T,String>>{return fn_ref(snapshot,cell);}
-map_payload<T,U>(cell:Shared<T>,convert:Fn<T,U>)->Result<Shared<U>,String>{
-    value:T=snapshot(cell)?;
-    return store(convert(value));
+actor ValueCell<T> {
+    state { value: Option<T> = None }
+
+    Put(value: T): bool ->
+        state.value = Some(value),
+        true.
+
+    Read(): Result<T, String> ->
+        case clone(state.value) of
+            Some(current) -> Ok(current);
+            None -> Err("cell is empty")
+        end.
+
+    Swap(value: T): Result<T, String> ->
+        case clone(state.value) of
+            Some(current) -> state.value = Some(value), Ok(current);
+            None -> Err("cell is empty")
+        end.
 }
+
+store<T>(value: T): Result<ActorRef<ValueCell<T>>, String> ->
+    cell = spawn(ValueCell::<T>),
+    assert(call(cell, ValueCell::<T>::Put(value))),
+    Ok(cell).
+
+snapshot<T>(cell: ActorRef<ValueCell<T>>): Result<T, String> ->
+    call(cell, ValueCell::<T>::Read()).
+
+overwrite<T>(cell: ActorRef<ValueCell<T>>, value: T): Result<bool, String> ->
+    Ok(call(cell, ValueCell::<T>::Put(value))).
+
+swap_value<T>(cell: ActorRef<ValueCell<T>>, value: T): Result<T, String> ->
+    call(cell, ValueCell::<T>::Swap(value)).
+
+close_value<T>(cell: ActorRef<ValueCell<T>>) ->
+    stop(cell, ValueCell::<T>).
+
+reader<T>(cell: ActorRef<ValueCell<T>>): Fn<Result<T, String>> ->
+    fn_ref(snapshot, cell).
+
+map_payload<T,U>(cell: ActorRef<ValueCell<T>>, convert: Fn<T,U>): Result<ActorRef<ValueCell<U>>,String> ->
+    value = snapshot(cell)?,
+    store(convert(value)).

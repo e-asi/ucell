@@ -1,10 +1,10 @@
 module lab.tables;
 import lab.format;
 
-fn fill(table: u64, start: u64, target: u64) -> Result<u64, String> {
-    keys: Vec<Binary> = vec_new();
-    values: Vec<Binary> = vec_new();
-    i = start;
+fill(table: u64, start: u64, target: u64): Result<u64, String> ->
+    keys: Vec<Binary> = vec_new(),
+    values: Vec<Binary> = vec_new(),
+    i = start,
     while i < target andalso len(keys) < 128 {
         if i < 1024 -> begin
             suffix = number(i);
@@ -16,11 +16,10 @@ fn fill(table: u64, start: u64, target: u64) -> Result<u64, String> {
         _ -> vec_push(values, <<"session active">>)
         end
         i += 1;
-    }
-    expected = len(keys);
-    assert(std::table::put_many(table, keys, values)? == expected);
-    return Ok(i);
-}
+    },
+    expected = len(keys),
+    assert(std::table::put_many(table, keys, values)? == expected),
+    Ok(i).
 
 actor SampleTables {
     state {
@@ -28,20 +27,20 @@ actor SampleTables {
         rows: u64 = 0
     }
 
-    on Init(shard_count: u64, row_count: u64) -> Result<bool, String> {
-        state.sessions = std::table::new(1000000, 64000000)?;
-        assert(std::table::register_name(state.sessions, "obs_sessions")?);
-        assert(std::table::set_access(state.sessions, "protected")?);
-        idx = std::ordered_set_table::new(256, 16384)?;
-        assert(std::ordered_set_table::register_name(idx, "obs_sorted")?);
-        tags = std::bag_table::new(256, 16384)?;
-        assert(std::bag_table::register_name(tags, "obs_tags")?);
-        events = std::duplicate_bag_table::new(256, 16384)?;
-        assert(std::duplicate_bag_table::register_name(events, "obs_events")?);
-        hidden = std::table::new(8, 1024)?;
-        assert(std::table::register_name(hidden, "obs_private")?);
-        assert(std::table::set_access(hidden, "private")?);
-        i: u64 = 0;
+    Init(shard_count: u64, row_count: u64): Result<bool, String> ->
+        state.sessions = std::table::new(1000000, 64000000)?,
+        assert(std::table::register_name(state.sessions, "obs_sessions")?),
+        assert(std::table::set_access(state.sessions, "protected")?),
+        idx = std::ordered_set_table::new(256, 16384)?,
+        assert(std::ordered_set_table::register_name(idx, "obs_sorted")?),
+        tags = std::bag_table::new(256, 16384)?,
+        assert(std::bag_table::register_name(tags, "obs_tags")?),
+        events = std::duplicate_bag_table::new(256, 16384)?,
+        assert(std::duplicate_bag_table::register_name(events, "obs_events")?),
+        hidden = std::table::new(8, 1024)?,
+        assert(std::table::register_name(hidden, "obs_private")?),
+        assert(std::table::set_access(hidden, "private")?),
+        i: u64 = 0,
         while i < 120 {
             suffix = number(i);
             key = std::text::encode_utf8("item-${suffix}");
@@ -49,32 +48,30 @@ actor SampleTables {
             std::bag_table::insert(tags, <<"topic">>, std::text::encode_utf8("tag-${suffix}"))?;
             std::duplicate_bag_table::insert(events, <<"click">>, <<"sample">>)?;
             i += 1;
-        }
-        i = 0;
+        },
+        i = 0,
         while i < shard_count {
             shard = std::table::new(8, 2048)?;
             suffix = number(i);
             assert(std::table::register_name(shard, "obs_shard_${suffix}")?);
             std::table::put(shard, <<"shard">>, std::text::encode_utf8("partition-${suffix}"))?;
             i += 1;
-        }
-        while state.rows < row_count { state.rows = fill(state.sessions, state.rows, row_count)?; }
-        return Ok(true);
-    }
+        },
+        while state.rows < row_count { state.rows = fill(state.sessions, state.rows, row_count)?; },
+        Ok(true).
 
-    on Resize(count: u64) -> Result<u64, String> {
-        if count > 1000000 -> return Err("rows must be at most 1000000"); end
+    Resize(count: u64): Result<u64, String> ->
+        if count > 1000000 -> return Err("rows must be at most 1000000"); end,
         if count < state.rows -> begin
             std::table::clear(state.sessions)?;
             state.rows = 0;
-        end end
-        limit = state.rows + 16384;
-        target = if count < limit -> count; _ -> limit end;
+        end end,
+        limit = state.rows + 16384,
+        target = if count < limit -> count; _ -> limit end,
         while state.rows < target {
             previous = state.rows;
             state.rows = fill(state.sessions, state.rows, target)?;
             if state.rows / 1024 > previous / 1024 -> begin std::time::sleep_ms(1); end end
-        }
-        return Ok(state.rows);
-    }
+        },
+        Ok(state.rows).
 }

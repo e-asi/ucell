@@ -1,5 +1,5 @@
 struct Document { title:String,bytes:Binary }
-hold()->i64 { return 0; }
+hold(): i64 -> 0.
 
 actor Store {
     state {
@@ -10,9 +10,8 @@ actor Store {
         total:i64=0
         document:Document=Document{title:"document",bytes:<<4,5>>}
     }
-    Add(value:i64)->i64 {
-        token=hold();
-        state.total+=value;
-        return state.total;
-    }
+    Add(value:i64): i64 ->
+        token=hold(),
+        state.total+=value,
+        state.total.
 }

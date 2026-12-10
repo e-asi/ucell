@@ -3,6 +3,28 @@ impl Parser<'_> {
     pub(super) fn trait_bounds(&mut self) -> Result<String, Diagnostic> {
         Ok(bounds::format(&self.constraint_list()?))
     }
+    fn trait_method_output(&mut self) -> Result<Option<Type>, Diagnostic> {
+        if self.eat(":") {
+            return self.output_type();
+        }
+        let start = self.pos;
+        if !self.eat("->") {
+            return Ok(None);
+        }
+        // A legacy signature ends in `-> Type;`. A default with no output
+        // starts its body at the same arrow, e.g. `log() -> print("ok").`
+        self.type_lookahead = Some(Vec::new());
+        let output = self.output_type();
+        let splits = self.type_lookahead.take().unwrap();
+        if output.is_ok() && (self.at(";") || self.at("{") || self.at("begin") || self.at("where")) {
+            return output;
+        }
+        for (index, token) in splits.into_iter().rev() {
+            self.tokens[index] = token;
+        }
+        self.pos = start;
+        Ok(None)
+    }
     pub(super) fn trait_decl(&mut self) -> Result<TraitDecl, Diagnostic> {
         let name = self.name()?;
         let mut requirements = [if self.eat(":") {
@@ -35,7 +57,7 @@ impl Parser<'_> {
             let method = self.name()?;
             let (mut m_type_params, mut m_type_bounds) = self.generic_params()?;
             let params = self.params()?;
-            let output = self.return_type()?;
+            let output = self.trait_method_output()?;
             let m_where = self.where_clause(&m_type_params, &mut m_type_bounds)?;
             let previous = self.type_scope.clone();
             self.type_scope.push(("Self".into(), Some(name.clone())));
@@ -45,15 +67,21 @@ impl Parser<'_> {
             self.where_scope.extend(where_clause.clone());
             self.where_scope.extend(m_where.clone());
             let (has_default, body) = if self.eat(";") {
-                (false, vec![])
+                (false, Ok(vec![]))
             } else {
                 let previous_function = self.macros.function.replace((method.clone(), params.len()));
-                let body = self.block_tail(if output.is_some() { BlockTail::Return } else { BlockTail::Discard });
+                let tail = if output.is_some() { BlockTail::Return } else { BlockTail::Discard };
+                let body = if self.eat("->") {
+                    self.arrow_body(".", tail)
+                } else {
+                    self.block_tail(tail)
+                };
                 self.macros.function = previous_function;
-                (true, body?)
+                (true, body)
             };
             self.type_scope = previous;
             self.where_scope = previous_where;
+            let body = body?;
             if !names.insert(method.clone()) {
                 return self.fail("duplicate trait method");
             }

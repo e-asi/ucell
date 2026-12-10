@@ -252,7 +252,19 @@ fn fold_branch_bool_equals(func: &mut Function) -> bool {
 }
 
 fn simplify_trivial_phis(func: &mut Function) -> bool {
-    let mut replacements: Vec<(Reg, Reg)> = Vec::new();
+    // A trivial Phi can forward another Phi removed in the same pass. Map
+    // each removed destination to its surviving definition before rewriting
+    // uses. The order of blocks need not be the definition order.
+    fn representative(aliases: &mut [Reg], mut reg: Reg) -> Reg {
+        while aliases[reg.0] != reg {
+            let parent = aliases[reg.0];
+            aliases[reg.0] = aliases[parent.0];
+            reg = aliases[reg.0];
+        }
+        reg
+    }
+
+    let mut aliases = Vec::new();
     for b in &mut func.blocks {
         b.operations.retain(|op| {
             let Op::Phi { dest, sources } = op else { return true; };
@@ -268,19 +280,25 @@ fn simplify_trivial_phis(func: &mut Function) -> bool {
                 }
             }
             if let Some(u) = unique {
-                replacements.push((*dest, u));
-                false
-            } else {
-                true
+                if aliases.is_empty() {
+                    aliases = (0..func.kinds.len()).map(Reg).collect();
+                }
+                let source = representative(&mut aliases, u);
+                if source != *dest {
+                    aliases[dest.0] = source;
+                    return false;
+                }
             }
+            true
         });
     }
-    if replacements.is_empty() {
+    if aliases.is_empty() {
         return false;
     }
-    for (old, new) in replacements {
-        replace_reg_uses(func, old, new);
+    for index in 0..aliases.len() {
+        aliases[index] = representative(&mut aliases, Reg(index));
     }
+    remap_registers(func, &aliases);
     true
 }
 
@@ -887,12 +905,16 @@ fn compact_registers(func: &mut Function) {
         }
     }
     func.kinds = new_kinds;
+    remap_registers(func, &map);
+}
+
+fn remap_registers(func: &mut Function, map: &[Reg]) {
     for p in &mut func.parameters {
         *p = map[p.0];
     }
     for b in &mut func.blocks {
         for op in &mut b.operations {
-            remap_reg_in_op(op, &map);
+            remap_reg_in_op(op, map);
         }
         match &mut b.exit {
             Some(Exit::Branch { condition, .. }) => *condition = map[condition.0],
@@ -1561,4 +1583,48 @@ pub fn fuse_vec_producer_consumer_for_jit(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nested::{verify, BasicBlock, Signature};
+
+    #[test]
+    fn record_field_uses_surviving_value_after_phi_chain_is_removed() {
+        // Block numbers may be in either order even when the CFG is acyclic.
+        for (first, last) in [(Block(1), Block(2)), (Block(2), Block(1))] {
+            let record = ValueShape::Struct {
+                name: "Frame".into(),
+                fields: vec![("saved".into(), ValueShape::U64)],
+            };
+            let entry = BasicBlock { operations: vec![], exit: Some(Exit::Jump(first)) };
+            let forward = BasicBlock {
+                operations: vec![Op::Phi { dest: Reg(1), sources: vec![(Block(0), Reg(0))] }],
+                exit: Some(Exit::Jump(last)),
+            };
+            let pack = BasicBlock {
+                operations: vec![
+                    Op::Phi { dest: Reg(2), sources: vec![(first, Reg(1))] },
+                    Op::Record { dest: Reg(3), fields: vec![Reg(2)] },
+                ],
+                exit: Some(Exit::Return(Reg(3))),
+            };
+            let mut func = Function {
+                name: "pack".into(),
+                signature: Signature { parameters: vec![ValueShape::U64], result: Some(record.clone()) },
+                parameters: vec![Reg(0)],
+                kinds: vec![ValueShape::U64, ValueShape::U64, ValueShape::U64, record],
+                blocks: if first == Block(1) { vec![entry, forward, pack] } else { vec![entry, pack, forward] },
+                captures: vec![], recoverable: false, file: None, locations: vec![], const_tables: vec![],
+            };
+            let signatures = HashMap::from([(func.name.clone(), func.signature.clone())]);
+            verify(&func, &signatures).unwrap();
+            assert!(simplify_function_inner(&mut func));
+            assert!(func.blocks.iter().flat_map(|b| &b.operations).any(|op|
+                matches!(op, Op::Record { fields, .. } if fields == &func.parameters)));
+            compact_registers(&mut func);
+            verify(&func, &signatures).unwrap();
+        }
+    }
 }

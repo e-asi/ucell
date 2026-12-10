@@ -1,12 +1,10 @@
 actor Files {
     state {}
-    Load(path:String)->Result<String,String> {
-        text:Result<String,String>=std::fs::read_text(path,4096);
-        return text;
-    }
+    Load(path:String): Result<String,String> ->
+        text:Result<String,String>=std::fs::read_text(path,4096),
+        text.
 }
-main()->Result<String,String> {
-    files:ActorRef<Files>=spawn(Files);
-    text:Result<String,String>=call(files,Files::Load("message.txt"));
-    return text;
-}
+main(): Result<String,String> ->
+    files:ActorRef<Files>=spawn(Files),
+    text:Result<String,String>=call(files,Files::Load("message.txt")),
+    text.
