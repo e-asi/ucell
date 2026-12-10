@@ -74,7 +74,7 @@ function valueRuntimeLibrary() {
         if (!fs.existsSync(file)) throw new Error(`native value runtime library not found: ${file}`);
         return file;
     }
-    const build = run('cargo', ['build', '--release', '--locked', '-p', 'cel-value-runtime', '--message-format=json']);
+    const build = run('cargo', ['build', '--release', '--locked', '-p', 'cel-value-runtime', '--message-format=json'], root, 600_000);
     const filename = process.platform === 'win32' ? 'cel_value_runtime.lib' : 'libcel_value_runtime.a';
     const library = build.stdout.split(/\r?\n/).map(JSON.parse)
         .filter(entry => entry.reason === 'compiler-artifact' && entry.target.name === 'cel_value_runtime')
@@ -85,7 +85,7 @@ function valueRuntimeLibrary() {
 
 function build(output, needsMicro, withNative) {
     console.log('Building Rust, Erlang, cel and C++ workers');
-    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'cel', '--message-format=json']);
+    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'cel', '--message-format=json'], root, 600_000);
     const messages = cargo.stdout.split(/\r?\n/).filter(Boolean).map(JSON.parse);
     const artifacts = messages.filter(x => x.reason === 'compiler-artifact');
     const nativeLinkPaths = [...new Set(

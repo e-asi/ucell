@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
+const { writeCompareArtifacts } = require('./metrics-bridge.cjs');
 
 const root = path.resolve(__dirname, '../..');
 const { values: options } = parseArgs({ options: {
@@ -13,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, containers, tables, timers, handlers };
+const suites = { language, actors, network, containers, tables, timers, handlers, shell };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--with-native] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -212,6 +213,16 @@ function handlers() {
         '--out', stamp('handler-jit'), ...(quick ? ['--quick'] : [])]);
 }
 
+
+function shell() {
+    buildExamples('shell-ets-overload-build', ['cel-eval'],
+        ['shell_session_bench', 'ets_random_concurrency_bench', 'actor_overload_timer_bench']);
+    const args = quick ? ['--quick'] : [];
+    run('shell-session', example('shell_session_bench'), args);
+    run('ets-random-concurrency', example('ets_random_concurrency_bench'), args);
+    run('actor-overload-timer', example('actor_overload_timer_bench'), args);
+}
+
 const failed = [];
 for (const suite of selected) {
     try {
@@ -223,5 +234,6 @@ for (const suite of selected) {
 }
 Object.assign(manifest, { finished: new Date(), failed });
 fs.writeFileSync(stamp('run.json'), JSON.stringify(manifest, null, 2) + '\n');
+writeCompareArtifacts(output, manifest, { updateLatest: failed.length === 0 });
 console.log(`Results: ${output}`);
 process.exitCode = failed.length ? 1 : 0;

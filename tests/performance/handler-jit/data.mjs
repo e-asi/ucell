@@ -22,7 +22,7 @@ export function readCSV(dir,name) {
   const file=path.join(dir,name+'.csv');
   const s=fs.existsSync(file)?fs.readFileSync(file,'utf8'):gunzipSync(fs.readFileSync(file+'.gz')).toString('utf8');
   const [header,...lines]=s.trimEnd().split(/\r?\n/);
-  const keys=header.split(',');
+  const keys=header.split(',').map(k=>k==='ucell_mailbox_or_reference_dispatch_ns'?'cel_mailbox_or_reference_dispatch_ns':k);
   return lines.map(line=>{
     const cells=line.split(',');
     if (cells.length!==keys.length) throw Error('Bad CSV row in '+name);

@@ -91,3 +91,15 @@ path = "../../tests/performance/tables/ets_actor_jit.rs"
 [[example]]
 name = "ets_actor_conc_jit"
 path = "../../tests/performance/tables/ets_actor_conc_jit.rs"
+
+[[example]]
+name = "shell_session_bench"
+path = "../../tests/performance/shell_session_bench.rs"
+
+[[example]]
+name = "ets_random_concurrency_bench"
+path = "../../tests/performance/tables/ets_random_concurrency_bench.rs"
+
+[[example]]
+name = "actor_overload_timer_bench"
+path = "../../tests/performance/actor_overload_timer_bench.rs"

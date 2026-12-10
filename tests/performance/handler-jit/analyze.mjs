@@ -17,7 +17,7 @@ const run=archive?null:JSON.parse(fs.readFileSync(path.join(dir,'run.json')));
 if(run && run.status!=='complete')throw Error('Measurement did not finish: '+dir);
 const read=n=>readCSV(dir,n);
 const exists=n=>fs.existsSync(path.join(dir,n+'.csv'))||fs.existsSync(path.join(dir,n+'.csv.gz'));
-const groups=(rows,key)=>Map.groupBy(rows,key);
+const groups=(rows,key)=>{const m=new Map();for(const r of rows){const k=key(r);let g=m.get(k);if(!g){g=[];m.set(k,g);}g.push(r);}return m;};
 const summary={layers:{},ablation:{},prepare:{},mixed:{},single:{},pairs:{},work:{},samples:{}};
 function same(actual,expected,label){
   if(typeof expected!=='number'||!Number.isFinite(actual)||Math.abs(actual-expected)>1e-7)throw Error(label+': '+actual+' vs '+expected);

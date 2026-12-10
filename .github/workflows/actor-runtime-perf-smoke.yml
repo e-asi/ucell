@@ -93,9 +93,13 @@ jobs:
             fi
           done
           exit "$failed"
+      - name: Performance gate and archive self-test
+        run: |
+          node --test tests/performance/regression-gate.test.cjs tests/performance/compare.test.cjs
+          node tests/performance/handler-jit/analyze.mjs --json > /dev/null
       - name: Build Release benchmarks
         run: |
-          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench
+          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench --example shell_session_bench --example ets_random_concurrency_bench --example actor_overload_timer_bench
           erlc +recv_opt_info -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl |& tee target/actor-perf-smoke/erlc.log
       - name: Matched workload smoke (2 workers, no speed threshold)
         run: |
@@ -104,6 +108,9 @@ jobs:
           timeout 180s erl -noshell +S 2:2 +P 2000000 -pa target/erl-bench -eval 'p0_p2_compare:main().' -extra --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/erlang-p0-p2.jsonl
           timeout 180s target/release/examples/p1_bench --workers 2 | tee target/actor-perf-smoke/cel-p1.jsonl
           timeout 180s erl -noshell +S 2:2 -pa target/erl-bench -eval 'p1_compare:main().' | tee target/actor-perf-smoke/erlang-p1.jsonl
+          timeout 180s target/release/examples/shell_session_bench --quick | tee target/actor-perf-smoke/shell-session.jsonl
+          timeout 180s target/release/examples/ets_random_concurrency_bench --quick | tee target/actor-perf-smoke/ets-random-concurrency.jsonl
+          timeout 180s target/release/examples/actor_overload_timer_bench --quick | tee target/actor-perf-smoke/actor-overload-timer.jsonl
       - name: Preserve smoke diagnostics
         if: always()
         uses: actions/upload-artifact@v4

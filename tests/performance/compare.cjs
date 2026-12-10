@@ -194,7 +194,7 @@ function formatComparisonMarkdown(result) {
 
 function parseCli(argv) {
     const positional = [];
-    const opts = { threshold: 5.0, out: null, jsonOut: null };
+    const opts = { threshold: 5.0, out: null, jsonOut: null, failOnRegression: false };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--threshold') {
@@ -203,6 +203,8 @@ function parseCli(argv) {
             opts.out = path.resolve(argv[++i]);
         } else if (arg === '--json-out') {
             opts.jsonOut = path.resolve(argv[++i]);
+        } else if (arg === '--fail-on-regression') {
+            opts.failOnRegression = true;
         } else if (arg === '--help' || arg === '-h') {
             console.log('Usage: node tests/performance/compare.cjs <baseline-dir> <current-dir|latest> [--threshold 5] [--out file.md] [--json-out file.json]');
             process.exit(0);
@@ -231,6 +233,10 @@ if (require.main === module) {
         if (opts.jsonOut) {
             fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
             fs.writeFileSync(opts.jsonOut, JSON.stringify(result, null, 2) + '\n', 'utf8');
+        }
+        if (opts.failOnRegression && result.summary.regressed > 0) {
+            console.error(`compare.cjs: ${result.summary.regressed} metric(s) regressed beyond ${result.threshold_pct}%`);
+            process.exit(1);
         }
     } catch (err) {
         console.error(`compare.cjs error: ${err.message}`);
