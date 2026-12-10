@@ -52,7 +52,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
             [--node NAME [--connect PEER | --accept PEER]]
 Options: --memory-bytes N --output-bytes N --max-depth N
   --max-atoms N              process-wide Atom name limit (default 1048576)
-  --max-actors N --mailbox-capacity N   local Actor group limits (1000000/unbounded)
+  --max-actors N --mailbox-capacity N   local Actor group limits (1048576/unbounded)
   --workers N               scheduler worker threads (default: CPU logical cores)
   -pa DIR / -pz DIR        prepend / append a module search directory (repeatable)
   --observer IP:PORT       serve the live VM Observer over HTTP and WebSocket
@@ -755,8 +755,8 @@ mod io_option_tests{
 
   let conflict=["run","main.cer","--no-io","--io-root","/tmp"].map(str::to_owned);
   assert!(arguments(&conflict).is_err());
-  assert_eq!(arguments(&run_default).ok().unwrap().runtime.max_actors,1_000_000);
-  assert_eq!(arguments(&shell_default).ok().unwrap().runtime.max_actors,1_000_000);
+  assert_eq!(arguments(&run_default).ok().unwrap().runtime.max_actors,1_048_576);
+  assert_eq!(arguments(&shell_default).ok().unwrap().runtime.max_actors,1_048_576);
   let shell_actors=["shell","--max-actors","50000"].map(str::to_owned);
   assert_eq!(arguments(&shell_actors).ok().unwrap().runtime.max_actors,50_000);
  }

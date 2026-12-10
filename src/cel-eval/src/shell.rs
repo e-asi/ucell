@@ -32,7 +32,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers(), max_actors: 1_000_000, io: Some(cel_nested_vm::std_io::Config::default()) }
+        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers(), max_actors: 1_048_576, io: Some(cel_nested_vm::std_io::Config::default()) }
     }
 }
 struct Binding { parameter: Parameter, shape: ValueShape }

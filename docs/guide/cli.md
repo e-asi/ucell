@@ -97,7 +97,7 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | `--memory-bytes N`、`--output-bytes N` | 逻辑内存与输出字节预算，正整数，默认无显式字节上限。逻辑内存与进程 RSS 分别统计。 |
 | `--max-depth N` | 正整数调用深度上限。普通 CLI 执行选项默认 4096。Rust 宿主直接构造的异步选项有独立默认值。 |
 | `--max-atoms N` | 进程级动态 atom 表容量，默认 1,048,576。初始化后固定。 |
-| `--max-actors N`、`--mailbox-capacity N` | 本地组实例容量与每邮箱条数。默认 1,000,000 个 Actor、邮箱条数无限。显式值必须为正整数。 |
+| `--max-actors N`、`--mailbox-capacity N` | 本地组实例容量与每邮箱条数。默认 1,048,576 个 Actor、邮箱条数无限。显式值必须为正整数。 |
 | `--grace-ms N` | `run`、`run-project`、`eval`、`serve-node` 的退出宽限期，默认 5000，范围 1–600000。 |
 | `--service` | `run` 或 `run-project` 的可信长驻控制入口，与单次 Actor 选择互斥。 |
 | `--control-handler Actor::Handler` | 在 `--service` 后声明控制 Handler，可重复。 |

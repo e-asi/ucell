@@ -65,7 +65,7 @@ pub struct ActorDiagnostic{
  pub deadline_ms:Option<u64>,pub stack:Vec<crate::owned_async::FrameLocation>,
 }
 impl Default for Config{
- fn default()->Self{Self{max_actors:1_000_000,tick:Duration::from_millis(5),
+ fn default()->Self{Self{max_actors:1_048_576,tick:Duration::from_millis(5),
   await_timeout:Duration::from_secs(30),frame:Options::default(),process:Default::default(),service:None}}
 }
 #[derive(Debug)]
