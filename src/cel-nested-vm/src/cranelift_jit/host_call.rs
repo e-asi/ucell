@@ -1349,11 +1349,16 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
                 return control;
             }
         }
-        let word = ctx.arg_slots[0];
+        let Some(&word) = ctx.arg_slots.first() else {
+            return FAULT_INVALID_VALUE as u8;
+        };
         let Some(src) = flat.lookup(word) else {
             return super::FAULT_TRAP as u8;
         };
-        ctx.ret_slots[..flat.width].copy_from_slice(src);
+        let Some(dst) = ctx.ret_slots.get_mut(..flat.width) else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        dst.copy_from_slice(src);
         return 0;
     }
     if let Target::TablePoint { fast, .. } = call.target {
@@ -1361,7 +1366,10 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
             return status;
         }
     }
-    execute(ctx, call).err().unwrap_or(0)
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(ctx, call))) {
+        Ok(res) => res.err().unwrap_or(0),
+        Err(_) => super::FAULT_TRAP as u8,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

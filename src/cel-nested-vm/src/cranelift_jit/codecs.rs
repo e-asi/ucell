@@ -74,6 +74,13 @@ pub(super) fn preflight(ctx: &mut JitContext, op: Option<ValueBuiltin>, bytes: u
 
 pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit_codec_inner(ctx, id, handle))) {
+        Ok(status) => status,
+        Err(_) => super::FAULT_TRAP as u8,
+    }
+}
+
+fn jit_codec_inner(ctx: &mut JitContext, id: u32, handle: u64) -> u8 {
     let Some(&op) = OPS.get(id as usize) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -100,7 +107,7 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     }
 
     if op == ValueBuiltin::JsonParse {
-        let s = text::resolve_str(ctx, handle).unwrap();
+        let Some(s) = text::resolve_str(ctx, handle) else { return FAULT_INVALID_VALUE as u8; };
         let (tag, out_text) = match celc_mir::codecs::parse_canonical(s) {
             Ok(canonical) => (0u64, canonical),
             Err(err) => (1u64, err),
@@ -117,9 +124,9 @@ pub(super) extern "C" fn jit_codec(ctx: *mut JitContext, id: u32, handle: u64) -
     let result_shape = signature.result.as_ref().expect("codec result");
     let value = match input_shape {
         ValueShape::Binary => {
-            celc_mir::codecs::execute_binary_codec(op, super::binary::binary_slice(ctx, handle as usize).unwrap())
+            let Some(b) = super::binary::binary_slice(ctx, handle as usize) else { return FAULT_INVALID_VALUE as u8; }; celc_mir::codecs::execute_binary_codec(op, b)
         }
-        _ => celc_mir::codecs::execute_text_codec(op, text::resolve_str(ctx, handle).unwrap()),
+        _ => { let Some(t) = text::resolve_str(ctx, handle) else { return FAULT_INVALID_VALUE as u8; }; celc_mir::codecs::execute_text_codec(op, t) }
     }
     .and_then(|value| {
         result_shape.validate_value(&value).map_err(|e| e.0)?;

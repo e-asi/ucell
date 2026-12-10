@@ -481,11 +481,210 @@ fn write_prompt(output: &mut impl Write, sequence: u64, name: Option<&str>, cont
     output.flush()
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JclTrigger {
+    CtrlG,
+    CtrlC,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JclDecision {
+    Continue,
+    Interrupt,
+    Quit,
+}
+
+fn run_jcl_prompt(
+    trigger: JclTrigger,
+    running: &std::sync::atomic::AtomicBool,
+    started: std::time::Instant,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl Write,
+) -> JclDecision {
+    let banner = match trigger {
+        JclTrigger::CtrlG => "User switch command (h for help)",
+        JclTrigger::CtrlC => "BREAK: (i)nterrupt foreground job, (c)ontinue, (j)obs, (q)uit",
+    };
+    let _ = writeln!(output, "{banner}");
+    let _ = output.flush();
+    let mut line = String::new();
+    loop {
+        let _ = write!(output, " --> ");
+        let _ = output.flush();
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => return JclDecision::Continue,
+            Ok(_) => {}
+        }
+        match line.trim() {
+            "i" | "interrupt" => return JclDecision::Interrupt,
+            "c" | "continue" | "" => return JclDecision::Continue,
+            "q" | "a" | "quit" | "abort" => return JclDecision::Quit,
+            "j" | "jobs" => {
+                let state = if running.load(std::sync::atomic::Ordering::Acquire) {
+                    format!("running ({} ms)", started.elapsed().as_millis())
+                } else {
+                    "idle".to_owned()
+                };
+                let _ = writeln!(output, "   1* [foreground eval] {state}");
+                let _ = output.flush();
+            }
+            "h" | "?" | "help" => {
+                let _ = writeln!(output, "  i  - interrupt current foreground evaluation");
+                let _ = writeln!(output, "  c  - continue / return to shell");
+                let _ = writeln!(output, "  j  - list foreground job status");
+                let _ = writeln!(output, "  q  - interrupt and quit shell");
+                let _ = output.flush();
+            }
+            other => {
+                let _ = writeln!(output, "unknown JCL command `{other}`; type h for help");
+                let _ = output.flush();
+            }
+        }
+    }
+}
+
+/// Run a foreground `Session::submit_with_shape` on a scoped worker thread while
+/// the caller thread monitors for Ctrl+G (0x07) / Ctrl+C (0x03) without blocking.
+/// Returns `(submission_result, quit_requested)`.
+#[cfg(test)]
+fn submit_with_job_control<F, R, W>(
+    session: &mut Session,
+    source: &str,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut poll_control: F,
+    mut jcl_input: R,
+    mut jcl_output: W,
+) -> (std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>, bool)
+where
+    F: FnMut() -> Option<u8>,
+    R: std::io::BufRead,
+    W: Write,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    cancel.store(false, Ordering::Release);
+    let running = AtomicBool::new(true);
+    let started = std::time::Instant::now();
+    let mut quit_requested = false;
+
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let out = session.submit_with_shape(source);
+            running.store(false, Ordering::Release);
+            out
+        });
+
+        while running.load(Ordering::Acquire) {
+            let Some(byte) = poll_control() else {
+                continue;
+            };
+            let trigger = match byte {
+                0x07 => JclTrigger::CtrlG,
+                0x03 => JclTrigger::CtrlC,
+                _ => continue,
+            };
+            match run_jcl_prompt(trigger, &running, started, &mut jcl_input, &mut jcl_output) {
+                JclDecision::Continue => {}
+                JclDecision::Interrupt => {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+                JclDecision::Quit => {
+                    cancel.store(true, Ordering::Release);
+                    quit_requested = true;
+                    break;
+                }
+            }
+        }
+
+        worker.join().unwrap_or_else(|_| {
+            Err(vec![Diagnostic::new("shell", "E_PANIC", "foreground evaluation worker panicked")])
+        })
+    });
+
+    cancel.store(false, Ordering::Release);
+    (result, quit_requested)
+}
+
+#[cfg(unix)]
+fn submit_interactive_unix(
+    session: &mut Session,
+    source: &str,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>, bool) {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    cancel.store(false, Ordering::Release);
+    let running = AtomicBool::new(true);
+    let started = std::time::Instant::now();
+    let mut quit_requested = false;
+    let stdin_fd = io::stdin().as_raw_fd();
+
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let out = session.submit_with_shape(source);
+            running.store(false, Ordering::Release);
+            out
+        });
+
+        let mut raw_guard = super::shell_line_editor::RawModeGuard::enter(stdin_fd).ok();
+        while running.load(Ordering::Acquire) {
+            let byte = if raw_guard.is_some() {
+                super::shell_line_editor::poll_raw_byte(stdin_fd, 15).ok().flatten()
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+                None
+            };
+            let Some(byte) = byte else { continue; };
+            let trigger = match byte {
+                0x07 => JclTrigger::CtrlG,
+                0x03 => JclTrigger::CtrlC,
+                _ => continue,
+            };
+            // Drop raw mode while reading cooked JCL command lines.
+            raw_guard = None;
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err);
+            let mut input = io::stdin().lock();
+            let decision = run_jcl_prompt(trigger, &running, started, &mut input, &mut err);
+            drop(input);
+            drop(err);
+            match decision {
+                JclDecision::Continue => {
+                    if running.load(Ordering::Acquire) {
+                        raw_guard = super::shell_line_editor::RawModeGuard::enter(stdin_fd).ok();
+                    }
+                }
+                JclDecision::Interrupt => {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+                JclDecision::Quit => {
+                    cancel.store(true, Ordering::Release);
+                    quit_requested = true;
+                    break;
+                }
+            }
+        }
+        drop(raw_guard);
+
+        worker.join().unwrap_or_else(|_| {
+            Err(vec![Diagnostic::new("shell", "E_PANIC", "foreground evaluation worker panicked")])
+        })
+    });
+
+    cancel.store(false, Ordering::Release);
+    (result, quit_requested)
+}
+
 pub(super) fn run(parsed: Arguments) -> i32 {
     let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
         request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
         code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()), schedulers: parsed.runtime.schedulers };
+    let eval_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut session = match Session::new(config) { Ok(session) => session, Err(errors) => return render(Err(errors), parsed.json) };
+    session.set_cancel_flag(Some(std::sync::Arc::clone(&eval_cancel)));
     let node_config = parsed.runtime.node;
     let node_name = node_config.as_ref().map(|config| config.name.as_str());
     let mut node = None;
@@ -522,6 +721,18 @@ pub(super) fn run(parsed: Arguments) -> i32 {
                         pending.clear();
                         legacy_block = false;
                         grouped = false;
+                    }
+                    continue;
+                }
+                Ok(super::shell_line_editor::ReadOutcome::Jcl) => {
+                    let idle = std::sync::atomic::AtomicBool::new(false);
+                    let mut input = stdin.lock();
+                    let mut err = io::stderr().lock();
+                    if matches!(
+                        run_jcl_prompt(JclTrigger::CtrlG, &idle, std::time::Instant::now(), &mut input, &mut err),
+                        JclDecision::Quit
+                    ) {
+                        return 0;
                     }
                     continue;
                 }
@@ -688,10 +899,23 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             }
             Some(("purge", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: :purge <module>")]),
             _ if source.trim_start().starts_with(':') => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "unknown Shell command; use help()")]),
-            _ => session.submit_with_shape(&source).map(|(execution, shape)| {
-                raw_shape = shape;
-                execution
-            }),
+            _ => {
+                #[cfg(unix)]
+                let (sub_res, quit_after) = if interactive {
+                    submit_interactive_unix(&mut session, &source, &eval_cancel)
+                } else {
+                    (session.submit_with_shape(&source), false)
+                };
+                #[cfg(not(unix))]
+                let (sub_res, quit_after) = (session.submit_with_shape(&source), false);
+                if quit_after {
+                    return 0;
+                }
+                sub_res.map(|(execution, shape)| {
+                    raw_shape = shape;
+                    execution
+                })
+            }
         };
         failed |= !matches!(&result, Ok(execution) if execution.outcome.error.is_none());
         if !response(id, result, parsed.json, raw_shape.as_ref()) { return 1; }
@@ -903,4 +1127,102 @@ mod maybe_boundary_tests{
   assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n else None -> 0 end.").unwrap()));
   assert!(!needs_more_input(&tokenize("maybe Some(n) ?= x, n end.").unwrap()));
  }
+
+    #[test]
+    fn ctrl_g_interrupts_long_foreground_eval_while_background_actor_keeps_responding() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cfg = crate::shell::Config::default();
+        cfg.request_timeout = std::time::Duration::from_secs(30);
+        let mut session = crate::shell::Session::new(cfg).unwrap();
+        session.set_cancel_flag(Some(Arc::clone(&cancel)));
+
+        // Define and spawn a persistent background Actor in the Shell session.
+        session.submit("actor Counter { state { n: u64 = 0 } on Inc() -> u64 { state.n += 1; return state.n; } on Get() -> u64 { return state.n; } }").unwrap();
+        let spawn_res = session.submit("c = spawn(Counter).").unwrap();
+        assert_eq!(spawn_res.outcome.error, None, "{:?}", spawn_res.outcome);
+        let first = session.submit("call(c, Counter::Inc()).").unwrap();
+        assert_eq!(first.outcome.error, None, "{:?}", first.outcome);
+        assert_eq!(first.outcome.reply, Some(celc_mir::sum_layout::Value::U64(1)));
+
+        // Launch a 20-second foreground evaluation, then feed Ctrl+G + 'j' + 'i'
+        // after 60ms so JCL immediately interrupts the foreground job.
+        let started = std::time::Instant::now();
+        let sent_ctrl_g = AtomicBool::new(false);
+        let mut jcl_out = Vec::new();
+        let (res, quit) = super::submit_with_job_control(
+            &mut session,
+            "std::time::sleep_ms(20000).",
+            &cancel,
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if started.elapsed() >= std::time::Duration::from_millis(60)
+                    && !sent_ctrl_g.swap(true, Ordering::AcqRel)
+                {
+                    Some(0x07) // Ctrl+G
+                } else {
+                    None
+                }
+            },
+            std::io::Cursor::new(b"j\ni\n".as_slice()),
+            &mut jcl_out,
+        );
+        let elapsed = started.elapsed();
+        assert!(!quit);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "Ctrl+G + i must interrupt long eval promptly, took {elapsed:?}"
+        );
+        let jcl_text = String::from_utf8_lossy(&jcl_out);
+        assert!(jcl_text.contains("User switch command"), "missing JCL banner: {jcl_text}");
+        assert!(jcl_text.contains("[foreground eval] running"), "missing running job info: {jcl_text}");
+
+        let (exec, _) = res.expect("interrupted eval should return Execution with Cancelled error");
+        assert!(
+            matches!(exec.outcome.error, Some(cel_nested_vm::eval::Error::Cancelled)),
+            "expected Error::Cancelled, got {:?}",
+            exec.outcome.error
+        );
+
+        // Background Actor must still be alive and responsive after foreground interrupt.
+        let after = session.submit("call(c, Counter::Inc()).").unwrap();
+        assert_eq!(after.outcome.error, None, "{:?}", after.outcome);
+        assert_eq!(after.outcome.reply, Some(celc_mir::sum_layout::Value::U64(2)));
+
+        // Also verify Ctrl+C BREAK interrupts a CPU-bound infinite loop promptly.
+        session.submit("fn spin_forever() -> u64 { i: u64 = 0; while true { i += 1; } return i; }").unwrap();
+        let started_loop = std::time::Instant::now();
+        let sent_ctrl_c = AtomicBool::new(false);
+        let mut break_out = Vec::new();
+        let (loop_res, loop_quit) = super::submit_with_job_control(
+            &mut session,
+            "spin_forever().",
+            &cancel,
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if started_loop.elapsed() >= std::time::Duration::from_millis(60)
+                    && !sent_ctrl_c.swap(true, Ordering::AcqRel)
+                {
+                    Some(0x03) // Ctrl+C
+                } else {
+                    None
+                }
+            },
+            std::io::Cursor::new(b"i\n".as_slice()),
+            &mut break_out,
+        );
+        assert!(!loop_quit);
+        assert!(
+            started_loop.elapsed() < std::time::Duration::from_secs(3),
+            "Ctrl+C + i must interrupt tight loop promptly, took {:?}",
+            started_loop.elapsed()
+        );
+        let (loop_exec, _) = loop_res.expect("interrupted loop returns Execution");
+        assert!(matches!(loop_exec.outcome.error, Some(cel_nested_vm::eval::Error::Cancelled)));
+
+        // Background Actor still alive and increments to 3!
+        let after_loop = session.submit("call(c, Counter::Inc()).").unwrap();
+        assert_eq!(after_loop.outcome.error, None, "{:?}", after_loop.outcome);
+        assert_eq!(after_loop.outcome.reply, Some(celc_mir::sum_layout::Value::U64(3)));
+    }
 }

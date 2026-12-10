@@ -292,6 +292,9 @@ impl Session {
         Ok(Self { code_names:Default::default(), config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })
     }
     pub fn check_only(&self) -> bool { self.config.check_only }
+    pub fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.config.options.cancel = cancel;
+    }
     pub(crate) fn conditional_tokens<'a>(&self, tokens: &'a [celc_lexer::Token]) -> std::result::Result<Cow<'a, [celc_lexer::Token]>, celc_parser::ConditionalError> {
         celc_parser::select_conditionals(tokens, &self.macros, 0)
     }

@@ -1601,6 +1601,28 @@ impl CompiledProgram {
         lookup: impl Fn(&str) -> Option<&'a Function>,
         allow_resumable_bridge: bool,
     ) -> Result<Self, CompileFailure> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::compile_with_bridge_inner(root, lookup, allow_resumable_bridge)
+        })) {
+            Ok(result) => result,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown compiler panic");
+                Err(CompileFailure::Invalid(format!(
+                    "cranelift internal compiler error: {msg}"
+                )))
+            }
+        }
+    }
+
+    fn compile_with_bridge_inner<'a>(
+        root: &'a Function,
+        lookup: impl Fn(&str) -> Option<&'a Function>,
+        allow_resumable_bridge: bool,
+    ) -> Result<Self, CompileFailure> {
         let mut by_name = HashMap::new();
         let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
         let mut bridged_callees: std::collections::HashSet<&str> = std::collections::HashSet::new();

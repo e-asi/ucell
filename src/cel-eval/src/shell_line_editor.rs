@@ -6,6 +6,7 @@ use std::io::{self, Write};
 pub(crate) enum ReadOutcome {
     Line(String),
     Interrupted,
+    Jcl,
     Eof,
 }
 
@@ -287,17 +288,19 @@ fn str_display_width(s: &str) -> usize {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::{RawModeGuard, poll_raw_byte};
+#[cfg(unix)]
 mod unix {
     use super::*;
     use std::os::unix::io::AsRawFd;
 
-    struct RawModeGuard {
+    pub(crate) struct RawModeGuard {
         fd: libc::c_int,
         original: libc::termios,
     }
 
     impl RawModeGuard {
-        fn enter(fd: libc::c_int) -> io::Result<Self> {
+        pub(crate) fn enter(fd: libc::c_int) -> io::Result<Self> {
             unsafe {
                 let mut orig: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(fd, &mut orig) != 0 {
@@ -323,6 +326,23 @@ mod unix {
                 let _ = libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
             }
         }
+    }
+
+    /// Poll `fd` for up to `timeout_ms` ms and read a single byte if available.
+    pub(crate) fn poll_raw_byte(fd: libc::c_int, timeout_ms: i32) -> io::Result<Option<u8>> {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if rc == 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return Ok(None);
+        }
+        read_byte(fd)
     }
 
     fn read_byte(fd: libc::c_int) -> io::Result<Option<u8>> {
@@ -437,6 +457,12 @@ mod unix {
                         write!(err, "^C\r\n")?;
                         err.flush()?;
                         return Ok(ReadOutcome::Interrupted);
+                    }
+                    0x07 => {
+                        // Ctrl-G (Erlang-style JCL user switch)
+                        write!(err, "^G\r\n")?;
+                        err.flush()?;
+                        return Ok(ReadOutcome::Jcl);
                     }
                     0x04 => {
                         // Ctrl-D
