@@ -453,7 +453,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let out = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap().to_owned();
+            let Some(out) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::to_owned) else { return FAULT_INVALID_VALUE as u8; };
             if !super::map::check_mem(ctx, out.capacity()) {
                 return FAULT_MEMORY as u8;
             }
@@ -478,8 +478,8 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + raw_len, work) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
-            let key = text::resolve_str(ctx, ctx.arg_slots[1]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
+            let Some(key) = text::resolve_str(ctx, ctx.arg_slots[1]) else { return FAULT_INVALID_VALUE as u8; };
             let found = celc_mir::codecs::json_get_raw(raw, key).map(str::to_owned);
             match found {
                 Some(slice) => {
@@ -505,7 +505,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
             let val = celc_mir::codecs::json_as_u64_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v; }
@@ -520,7 +520,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
             let val = celc_mir::codecs::json_as_i64_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v as u64; }
@@ -535,7 +535,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
             let val = celc_mir::codecs::json_as_bool_raw(raw);
             match val {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = u64::from(v); }
@@ -550,7 +550,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
             let val = celc_mir::codecs::json_is_null_raw(raw);
             ctx.ret_slots[0] = u64::from(val);
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
@@ -562,7 +562,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let raw = text::resolve_str(ctx, ctx.arg_slots[0]).unwrap();
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
             let val = celc_mir::codecs::json_as_str_raw(raw).map(|c| c.into_owned());
             match val {
                 Some(s) => {
@@ -584,6 +584,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         _ => {}
     }
 
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit_value_codec_slow(ctx, *op, signature))) {
+        Ok(status) => status,
+        Err(_) => super::FAULT_TRAP as u8,
+    }
+}
+
+fn jit_value_codec_slow(ctx: &mut JitContext, op: ValueBuiltin, signature: &Signature) -> u8 {
+    let op = &op;
     let mut bytes = 0usize;
     let mut work = 0u64;
     for (shape, &slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {
@@ -619,8 +627,8 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
 
     if *op == ValueBuiltin::BinaryConcat {
-        let left = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize).unwrap();
-        let right = super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize).unwrap();
+        let Some(left) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else { return FAULT_INVALID_VALUE as u8; };
+        let Some(right) = super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize) else { return FAULT_INVALID_VALUE as u8; };
         return match celc_mir::codecs::concat_binary(left, right) {
             Ok(bytes) => {
                 if !super::map::check_mem(ctx, bytes.capacity()) {
@@ -641,7 +649,9 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     }
 
     let computed = if matches!(op, ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith) {
-        celc_mir::codecs::binary_match(*op, super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize).unwrap(), super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize).unwrap())
+        let Some(left) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else { return FAULT_INVALID_VALUE as u8; };
+        let Some(right) = super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize) else { return FAULT_INVALID_VALUE as u8; };
+        celc_mir::codecs::binary_match(*op, left, right)
     } else {
         let mut values = Vec::with_capacity(signature.parameters.len());
         for (shape, slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {

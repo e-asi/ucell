@@ -335,7 +335,7 @@ let cursor=null,next=null,trail=[],generation=0,paused=false,ready=false,socket=
 let groupCache='',rowCache='',treeCache='',detailCache='',lastTrace=[],lastRowsData=[];
 let filterTimer,detailTab='overview',detailData,treeRoot;
 const breadcrumbs=[];
-let pendingAction=null,detailGone=false,loadedDump=null;
+let pendingAction=null,detailGone=false,loadedDump=null,renderedDump=undefined;
 
 function status(text,online){$('state').textContent=text;$('light').classList.toggle('online',online)}
 function schedule(){
@@ -368,7 +368,7 @@ function sendAction(payload){
 }
 function reset(){cursor=null;next=null;trail=[]}
 function invalidate(){
- generation++;next=null;groupCache=rowCache=treeCache=detailCache='';
+ generation++;next=null;groupCache=rowCache=treeCache=detailCache='';renderedDump=undefined;
  lastRowsData=[];detailData=null;
  $('groups').replaceChildren();$('breakdown').replaceChildren();$('extra').replaceChildren();
  $('allocator-table').replaceChildren();
@@ -490,7 +490,7 @@ function tools(){
     if(!parsed||typeof parsed!=='object'||!parsed.format_version||!parsed.kind)throw new Error('缺少 format_version 或 kind 字段');
     loadedDump=parsed;
     $('notice').textContent='已加载转储文件：'+f.name;
-    tools();renderCrashDump();
+    tools();renderCrashDump(true);
    }catch(err){$('notice').textContent='解析转储文件失败：'+(err?.message||err)}
   };
   bar.append(fileInp,button('加载本地 .dump 文件',()=>fileInp.click()));
@@ -500,7 +500,7 @@ function tools(){
    exportJson(prefix+'-'+(loadedDump.timestamp_unix_ms||Date.now())+'.dump',loadedDump);
   });
   dl.disabled=!loadedDump;
-  const clr=button('清空查看器',()=>{loadedDump=null;tools();renderCrashDump()});
+  const clr=button('清空查看器',()=>{loadedDump=null;tools();renderCrashDump(true)});
   clr.disabled=!loadedDump;
   bar.append(dl,clr);
  }
@@ -994,9 +994,11 @@ function renderRowsOnly(){
  }
  $('body').replaceChildren(fragment);
 }
-function renderCrashDump(){
- const host=$('extra');host.replaceChildren();
+function renderCrashDump(force=false){
  if(view!=='crashdump')return;
+ if(!force&&renderedDump===loadedDump)return;
+ renderedDump=loadedDump;
+ const host=$('extra');host.replaceChildren();
  if(!loadedDump){
   const empty=node('div','点击上方「采集实时快照」抓取当前 VM 状态，或「加载本地 .dump 文件」离线查看 ucell_crash.dump / ucell_snapshot.dump。');
   empty.className='card empty';host.append(empty);return;
@@ -1092,7 +1094,7 @@ function render(data){
  if(data.action==='export_dump'){
   loadedDump=data.dump;
   $('notice').textContent='已采集当前 VM 运行时快照';
-  tools();renderCrashDump();return;
+  tools();renderCrashDump(true);return;
  }
  if(data.statusBar){
   const {domain,processes,tables}=data.statusBar;
