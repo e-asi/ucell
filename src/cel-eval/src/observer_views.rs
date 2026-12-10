@@ -52,6 +52,17 @@ pub(super) async fn sample(
                     "stopped": stopped
                 })))
             }
+            "export_dump" => {
+                let reason = q["reason"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("observer web export");
+                let dump = crate::crash_dump::build_healthy_snapshot(Some(h), reason);
+                Ok(Some(json!({
+                    "action": "export_dump",
+                    "dump": dump
+                })))
+            }
             _ => Err("Unknown action"),
         };
     }
@@ -700,6 +711,26 @@ pub(super) async fn sample(
                     ])
                 )]);
             }
+        }
+        Some("crashdump") => {
+            let s = available!(h.summary());
+            let (domain, _, _) = available!(h.identity());
+            data["statusBar"] = json!({
+                "processes": s.actors,
+                "tables": s.tables,
+                "domain": domain.to_string()
+            });
+            data["groups"] = json!([group(
+                "快照与崩溃转储 · Crash Dump",
+                json!([
+                    ["当前 VM 域", domain.to_string()],
+                    ["进程 PID", std::process::id()],
+                    ["活跃 Actor", s.actors],
+                    ["共享表", s.tables],
+                    ["默认崩溃转储文件", crate::crash_dump::DEFAULT_CRASH_DUMP_PATH],
+                    ["CLI 查看命令", "cel crash-dump <FILE>"]
+                ])
+            )]);
         }
         _ => return Err("Unknown view"),
     }

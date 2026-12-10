@@ -28,6 +28,9 @@ use cel_nested_vm::scheduled_actor::{observer::Handle, Service};
 use celc_parser::{Expr, Item, Statement};
 #[path = "observer_host.rs"]
 mod host;
+pub(crate) fn host_sample() -> host::Host {
+    host::sample()
+}
 #[path = "observer_views.rs"]
 mod views;
 pub(crate) struct Modules {

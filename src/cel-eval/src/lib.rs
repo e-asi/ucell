@@ -48,6 +48,7 @@ pub mod release_journal;
 #[cfg(test)] #[path="super_trait_tests.rs"] mod super_trait_tests;
 pub mod spawn;
 mod shutdown_signals;
+pub mod crash_dump;
 pub mod shell;
 #[cfg(test)]
 #[path="ref_receive_tests.rs"]

@@ -1,6 +1,6 @@
 //! Process-wide OS counters, read only for the active system/load/memory view.
 #[derive(Default)]
-pub(super) struct Host {
+pub(crate) struct Host {
     pub rss: Option<u64>,
     pub peak: Option<u64>,
     pub commit: Option<u64>,

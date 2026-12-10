@@ -53,6 +53,7 @@ pub(super) fn run(parsed:Arguments)->i32{
   let checks=match parsed.request_checks.iter().map(|source|plan.check_request(source)).collect::<crate::Result<Vec<_>>>(){Ok(checks)=>checks,Err(errors)=>return render(Err(errors),true)};
   return if metadata("checked",plan.actor_name(),&plan.handlers(),&checks,None).is_ok_and(|text|write_line(&text)){0}else{1};
  }
+ crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
  let mut session=match plan.start(){Ok(session)=>session,Err(errors)=>return render(Err(errors),true)};
  let ready=metadata("ready",session.actor_name(),&session.handlers(),&[],Some(&session.lifecycle_stats()));
  if !ready.is_ok_and(|text|write_line(&text)){session.shutdown();return 1;}

@@ -144,6 +144,7 @@ pub(super) fn run(mut parsed:Arguments)->i32{
  }
  let contract=plan.contract();
  let spec=ExportSpec{name:export.into(),actor_type:contract.actor_type_id,version:contract.version,directory:contract.directory_hash,handlers:handlers.clone()};
+ crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
  let mut session=match plan.start(){Ok(session)=>session,Err(errors)=>return render(Err(errors),true)};
  let mut node=match node_config.start_exported(vec![spec]){Ok(node)=>node,Err(error)=>return render(Err(diagnostic("E_NODE_START",format!("node {} -> {} via discovery {}: {error}",node_config.name,node_config.peer,node_config.discovery))),true)};
  let _signals=if handle_signals{match crate::shutdown_signals::Guard::install(){Ok(guard)=>Some(guard),Err(error)=>return render(Err(diagnostic("E_SIGNAL",error)),true)}}else{None};

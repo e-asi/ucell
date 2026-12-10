@@ -17,6 +17,7 @@ node(). displays the local name; nodes(). lists connected visible peers.\n\
 setcookie(\"secret\"). sets the cookie for new connections on a named Shell.\n\
 reset(). clears bindings, definitions, modules, and local Actors.\n\
 :eval <expr>, :exports <mod>, :purge <mod> run sandboxed eval, inspect exports, and soft-purge old module code.\n\
+:dump [file] writes a healthy runtime snapshot (default: ucell_snapshot.dump); inspect with `cel crash-dump <file>`.\n\
 End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
 Use abort() or :abort to discard pending multiline input.\n\
 Use user_default::help(). to call a session operation shadowed by a user definition.\n\
@@ -679,6 +680,7 @@ fn submit_interactive_unix(
 }
 
 pub(super) fn run(parsed: Arguments) -> i32 {
+    crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
     let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
         request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
         code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()), schedulers: parsed.runtime.schedulers };
@@ -779,7 +781,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
         if top_level && trimmed.is_empty() { continue; }
         let legacy = if top_level {
             match trimmed {
-                ":help" | ":bindings" | ":definitions" | ":modules" | ":reset" | ":quit" | ":reload" =>
+                ":help" | ":bindings" | ":definitions" | ":modules" | ":reset" | ":quit" | ":reload" | ":dump" =>
                     Some((&trimmed[1..], None)),
                 _ => match trimmed.split_whitespace().next() {
                     Some(":load") => Some(("load", Some(trimmed[5..].trim()))),
@@ -787,6 +789,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
                     Some(":eval") => Some(("eval", Some(trimmed[5..].trim()))),
                     Some(":exports") => Some(("exports", Some(trimmed[8..].trim()))),
                     Some(":purge") => Some(("purge", Some(trimmed[6..].trim()))),
+                    Some(":dump") => Some(("dump", Some(trimmed[5..].trim()))),
                     _ => None,
                 },
             }
@@ -806,6 +809,19 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             Some(("drop", Some(name))) => {
                 let removed = session.drop_binding(name);
                 if !event(if removed { "dropped" } else { "missing" }, name, parsed.json) { return 1; }
+                continue;
+            }
+            Some(("dump", target)) => {
+                let path_str = target.filter(|s| !s.is_empty()).unwrap_or(crate::crash_dump::DEFAULT_SNAPSHOT_PATH);
+                let handle = session.observer_handle();
+                match crate::crash_dump::write_healthy_snapshot(std::path::Path::new(path_str), handle.as_ref(), "shell :dump") {
+                    Ok(_) => {
+                        if !event("dump", &format!("runtime snapshot written to {path_str}"), parsed.json) { return 1; }
+                    }
+                    Err(err) => {
+                        if !response(next, Err(vec![Diagnostic::new("dump", "E_DUMP", err)]), parsed.json, None) { return 1; }
+                    }
+                }
                 continue;
             }
             _ => {}

@@ -295,6 +295,9 @@ impl Session {
     pub fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.config.options.cancel = cancel;
     }
+    pub fn observer_handle(&self) -> Option<cel_nested_vm::scheduled_actor::observer::Handle> {
+        self.actor_runtime.as_ref().map(|rt| rt.observer_handle())
+    }
     pub(crate) fn conditional_tokens<'a>(&self, tokens: &'a [celc_lexer::Token]) -> std::result::Result<Cow<'a, [celc_lexer::Token]>, celc_parser::ConditionalError> {
         celc_parser::select_conditionals(tokens, &self.macros, 0)
     }
@@ -320,7 +323,7 @@ impl Session {
         // Legacy :command completions
         if let Some(cmd_prefix) = token.strip_prefix(':') {
             const LEGACY_CMDS: &[&str] = &[
-                "abort", "begin", "bindings", "definitions", "drop ", "end", "eval ",
+                "abort", "begin", "bindings", "definitions", "drop ", "dump", "end", "eval ",
                 "exports ", "help", "load ", "modules", "purge ", "quit", "reload", "reset",
             ];
             for cmd in LEGACY_CMDS {

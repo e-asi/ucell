@@ -438,3 +438,56 @@ async fn v2_rich_views_sorting_detail_state_trace_filter_and_stop_actor() {
     service.shutdown();
     vm.shutdown();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn crash_dump_view_and_export_action() {
+    let html = page(None).expect("observer HTML page");
+    assert!(html.contains("Crash Dump"));
+    assert!(html.contains("export_dump"));
+    assert!(html.contains("renderCrashDump"));
+
+    let mut vm = Vm::new(2, 64).unwrap();
+    let service = Service::attach(&vm, Config::default()).unwrap();
+    let server = listen(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        service.observer(),
+        Arc::new(service.observer().type_names()),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let (addr, token) = parts(&server.url);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/stream"))
+        .await
+        .unwrap();
+    ws.send(Message::text(json!({"token":token}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap().to_text().unwrap(),
+        r#"{"auth":true}"#
+    );
+
+    let tab_view = request_view(&mut ws, &json!({"v":2,"view":"crashdump"})).await;
+    assert!(tab_view["groups"].is_array());
+    assert!(tab_view["statusBar"].is_object());
+
+    let exported = request_view(
+        &mut ws,
+        &json!({"v":2,"action":"export_dump","reason":"observer test"}),
+    )
+    .await;
+    assert_eq!(exported["action"], "export_dump");
+    let dump = &exported["dump"];
+    assert_eq!(dump["format_version"], crate::crash_dump::FORMAT_VERSION);
+    assert_eq!(dump["kind"], crate::crash_dump::KIND_HEALTHY_SNAPSHOT);
+    assert_eq!(dump["reason"], "observer test");
+    assert!(dump["vm"].is_object());
+    let serialized = serde_json::to_string(dump).unwrap();
+    assert!(crate::crash_dump::parse_dump(&serialized).is_ok());
+
+    drop(ws);
+    drop(server);
+    service.shutdown();
+    vm.shutdown();
+}

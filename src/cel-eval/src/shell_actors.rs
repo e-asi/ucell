@@ -49,6 +49,7 @@ impl Runtime {
     }
 
     pub(super) fn actor_types(&self) -> Vec<String> { self.service.shell_actor_types() }
+    pub(super) fn observer_handle(&self) -> cel_nested_vm::scheduled_actor::observer::Handle { self.service.observer() }
     pub(super) fn align_member_ids(&self, program: &mut celc_parser::Program) { self.service.align_shell_member_ids(program); }
 
     pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, schedulers: usize, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {

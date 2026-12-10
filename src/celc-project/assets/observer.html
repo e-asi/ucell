@@ -230,7 +230,8 @@ const $=id=>document.getElementById(id);
 const tabs=[
  ['system','System','系统'],['load','Load Charts','负载曲线'],['memory','Memory Allocators','内存分配'],
  ['applications','Applications','应用与监督'],['actors','Processes','Actor 进程'],['ports','Ports','驱动与协议句柄'],
- ['sockets','Sockets','网络套接字'],['tables','Table Viewer','共享表'],['trace','Trace Overview','事件追踪']
+ ['sockets','Sockets','网络套接字'],['tables','Table Viewer','共享表'],['trace','Trace Overview','事件追踪'],
+ ['crashdump','Crash Dump','快照与崩溃转储']
 ];
 const columns={
  load:[['调度器'],['状态'],['本地就绪队列'],['线程 CPU']],
@@ -334,7 +335,7 @@ let cursor=null,next=null,trail=[],generation=0,paused=false,ready=false,socket=
 let groupCache='',rowCache='',treeCache='',detailCache='',lastTrace=[],lastRowsData=[];
 let filterTimer,detailTab='overview',detailData,treeRoot;
 const breadcrumbs=[];
-let pendingAction=null,detailGone=false;
+let pendingAction=null,detailGone=false,loadedDump=null;
 
 function status(text,online){$('state').textContent=text;$('light').classList.toggle('online',online)}
 function schedule(){
@@ -479,6 +480,30 @@ function tools(){
   bar.append(button('导出 JSON',()=>exportJson('trace-events.json',lastTrace)));
  }
  if(view==='memory'){bar.append(button(allocator?'收起分配器报告':'查看分配器报告',()=>{allocator=!allocator;tools();invalidate()}))}
+ if(view==='crashdump'){
+  bar.append(button('采集实时快照',()=>sendAction({action:'export_dump'})));
+  const fileInp=node('input');fileInp.type='file';fileInp.accept='.dump,.json,application/json';fileInp.hidden=true;
+  fileInp.onchange=async()=>{
+   const f=fileInp.files?.[0];if(!f)return;
+   try{
+    const parsed=JSON.parse(await f.text());
+    if(!parsed||typeof parsed!=='object'||!parsed.format_version||!parsed.kind)throw new Error('缺少 format_version 或 kind 字段');
+    loadedDump=parsed;
+    $('notice').textContent='已加载转储文件：'+f.name;
+    tools();renderCrashDump();
+   }catch(err){$('notice').textContent='解析转储文件失败：'+(err?.message||err)}
+  };
+  bar.append(fileInp,button('加载本地 .dump 文件',()=>fileInp.click()));
+  const dl=button('下载当前 .dump',()=>{
+   if(!loadedDump)return;
+   const prefix=loadedDump.kind==='panic_crash'?'ucell_crash':'ucell_snapshot';
+   exportJson(prefix+'-'+(loadedDump.timestamp_unix_ms||Date.now())+'.dump',loadedDump);
+  });
+  dl.disabled=!loadedDump;
+  const clr=button('清空查看器',()=>{loadedDump=null;tools();renderCrashDump()});
+  clr.disabled=!loadedDump;
+  bar.append(dl,clr);
+ }
  $('bag-filter').hidden=view!=='rows'||key==null;
  $('trace-filter').hidden=view!=='trace';
  $('detail-tabs').hidden=view!=='detail';
@@ -969,16 +994,112 @@ function renderRowsOnly(){
  }
  $('body').replaceChildren(fragment);
 }
+function renderCrashDump(){
+ const host=$('extra');host.replaceChildren();
+ if(view!=='crashdump')return;
+ if(!loadedDump){
+  const empty=node('div','点击上方「采集实时快照」抓取当前 VM 状态，或「加载本地 .dump 文件」离线查看 ucell_crash.dump / ucell_snapshot.dump。');
+  empty.className='card empty';host.append(empty);return;
+ }
+ const d=loadedDump;
+ const kindLabel=d.kind==='panic_crash'?'未捕获 Panic 崩溃转储 (panic_crash)':'运行时健康快照 (healthy_snapshot)';
+ const metaGroups=[
+  {title:'转储摘要 · '+kindLabel,fields:[
+   ['格式版本','v'+(d.format_version??'?')],
+   ['时间戳',d.timestamp_unix_ms?new Date(d.timestamp_unix_ms).toLocaleString():'—'],
+   ['进程 PID',d.pid],
+   ['线程',d.thread_name],
+   ['cel 版本',d.cel_version],
+   ['平台',((d.os||'—')+' / '+(d.arch||'—'))],
+   ['原因',d.reason],
+   ...(d.panic_location?[['Panic 位置',d.panic_location]]:[])
+  ]}
+ ];
+ if(d.host){
+  metaGroups.push({title:'宿主与内存 · Host & Memory',fields:[
+   ['进程常驻 RSS',d.host.rss_bytes,'B'],
+   ['常驻峰值',d.host.peak_rss_bytes,'B'],
+   ['私有提交',d.host.commit_bytes,'B'],
+   ['逻辑 CPU',d.host.cpus],
+   ['I/O 读 / 写',value(d.host.io_read_bytes,'B')+' / '+value(d.host.io_write_bytes,'B')],
+   ...(d.atoms?[['Atoms',value(d.atoms.count)+' / '+value(d.atoms.limit)+' ('+value(d.atoms.name_bytes,'B')+')']]:[])
+  ]});
+ }
+ if(d.vm){
+  metaGroups.push({title:'VM 与调度器 · VM & Scheduler',fields:[
+   ['VM 域',d.vm.domain],
+   ['运行时间',d.vm.uptime_ms,'dur'],
+   ['调度线程 (已停放)',value(d.vm.workers)+' ('+value(d.vm.parked_workers)+')'],
+   ['就绪队列',d.vm.ready_queue],
+   ['Actors / 上限',value(d.vm.actors_count)+' / '+value(d.vm.max_actors)],
+   ['共享表数量',d.vm.tables_count],
+   ['等待项 (待定 / 就绪)',value(d.vm.waits?.pending)+' / '+value(d.vm.waits?.ready)],
+   ['回复载荷',d.vm.waits?.reply_bytes,'B']
+  ]});
+ }
+ const gWrap=node('div');gWrap.className='groups';
+ for(const g of metaGroups){
+  const f=node('fieldset'),dl=node('dl');f.append(node('legend',g.title),dl);
+  for(const [k,v,u] of g.fields){dl.append(node('dt',k),node('dd',value(v,u)))}
+  gWrap.append(f);
+ }
+ host.append(gWrap);
+ if(d.vm?.actors?.length){
+  const box=node('div');box.className='grid scroll';box.style.marginTop='8px';
+  box.append(compactTable(
+   ['Actor ID','注册名 / 类型','状态','待处理消息','邮箱字节','内存峰值'],
+   d.vm.actors.map(a=>[
+    a.id,
+    a.registered_name?a.registered_name+' ('+actorType(a.type)+')':actorType(a.type),
+    a.status||'—',
+    value(a.pending),
+    value(a.mailbox_bytes,'B'),
+    value(a.peak_memory_bytes,'B')
+   ]),
+   'Actors（按邮箱字节降序，共 '+d.vm.actors.length+' 条'+(d.vm.actors_truncated?'，已截断':'')+'）',
+   [3,4,5]
+  ));
+  host.append(box);
+ }
+ if(d.vm?.tables?.length){
+  const box=node('div');box.className='grid scroll';box.style.marginTop='8px';
+  box.append(compactTable(
+   ['表名 / ID','类型','所有者','行数','载荷字节','权限'],
+   d.vm.tables.map(t=>[
+    t.name||t.id,t.kind||'—',t.owner||'—',value(t.rows),value(t.bytes,'B'),t.access||'—'
+   ]),
+   '共享表 / ETS（按载荷字节降序，共 '+d.vm.tables.length+' 条'+(d.vm.tables_truncated?'，已截断':'')+'）',
+   [3,4]
+  ));
+  host.append(box);
+ }
+ if(d.kind==='panic_crash'&&!d.vm){
+  const note=node('div','说明：panic_crash 模式不会在崩溃线程上获取 VM/Actor/ETS 锁，以避免死锁诊断工具。');
+  note.className='card hint';note.style.marginTop='8px';host.append(note);
+ }
+ if(d.backtrace){
+  const card=node('div');card.className='card';card.style.marginTop='8px';
+  card.append(node('h3','Backtrace'));
+  const pre=node('pre',d.backtrace);pre.style.padding='8px';pre.style.overflow='auto';pre.style.maxHeight='42vh';
+  card.append(pre);host.append(card);
+ }
+}
 function render(data){
  if(data.action==='stop_actor'){
   $('notice').textContent=data.stopped?'已向 Actor '+data.actor+' 发送停止信号':'Actor '+data.actor+' 不存在或已退出';
   request(true);return;
+ }
+ if(data.action==='export_dump'){
+  loadedDump=data.dump;
+  $('notice').textContent='已采集当前 VM 运行时快照';
+  tools();renderCrashDump();return;
  }
  if(data.statusBar){
   const {domain,processes,tables}=data.statusBar;
   $('vm-status').textContent='VM '+domain+' · Actor '+value(processes)+' · 共享表 '+value(tables);
  }
  if(view==='load')renderLoad(data);
+ if(view==='crashdump')renderCrashDump();
  if(view==='memory'){renderAllocators(data.allocators);renderBreakdown(data.breakdown)}
  if(view==='trace'){if(watch&&!paused)lastTrace=data.rows||[];else data.rows=lastTrace}
  if(view==='tree'){
