@@ -9,6 +9,126 @@ use super::*;
 const SHELL_MODULE: &str = "<shell>";
 const SHELL_ENTRY: &str = "__cel_shell_entry";
 
+fn collect_type_names(ty: &Type, out: &mut HashSet<String>) {
+    out.insert(ty.name.clone());
+    for arg in &ty.arguments { collect_type_names(arg, out); }
+}
+fn collect_pattern_names(pat: &celc_parser::Pattern, out: &mut HashSet<String>) {
+    if let celc_parser::Pattern::Variant { name, .. } = pat {
+        out.insert(name.clone());
+        if let Some((prefix, _)) = name.rsplit_once("::") {
+            out.insert(prefix.to_owned());
+        }
+    }
+}
+fn collect_expr_all_refs(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Variable(name) => {
+            out.insert(name.clone());
+            if let Some((prefix, _)) = name.rsplit_once("::") {
+                out.insert(prefix.to_owned());
+            }
+        }
+        Expr::Call { callee, arguments } => {
+            collect_expr_all_refs(callee, out);
+            for a in arguments { collect_expr_all_refs(a, out); }
+        }
+        Expr::Unary { operand, .. } => collect_expr_all_refs(operand, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_all_refs(left, out);
+            collect_expr_all_refs(right, out);
+        }
+        Expr::Field { base, .. } => collect_expr_all_refs(base, out),
+        Expr::Record { name, fields } => {
+            out.insert(name.clone());
+            for (_, v) in fields { collect_expr_all_refs(v, out); }
+        }
+        Expr::Array(vals) => { for v in vals { collect_expr_all_refs(v, out); } }
+        Expr::Group(v) => collect_expr_all_refs(v, out),
+        Expr::Typed { ty, expression } => {
+            collect_type_names(ty, out);
+            collect_expr_all_refs(expression, out);
+        }
+        Expr::Index { base, index } => {
+            collect_expr_all_refs(base, out);
+            collect_expr_all_refs(index, out);
+        }
+        Expr::Slice { base, start, end } => {
+            collect_expr_all_refs(base, out);
+            if let Some(s) = start { collect_expr_all_refs(s, out); }
+            if let Some(e) = end { collect_expr_all_refs(e, out); }
+        }
+        Expr::Case { scrutinee, arms } => {
+            collect_expr_all_refs(scrutinee, out);
+            for arm in arms {
+                collect_pattern_names(&arm.pattern, out);
+                collect_stmts_all_refs(&arm.body, out);
+            }
+        }
+        Expr::MapLiteral(entries) => {
+            for (k, v) in entries { collect_expr_all_refs(k, out); collect_expr_all_refs(v, out); }
+        }
+        Expr::BinaryLiteral(elems) => { for e in elems { collect_expr_all_refs(e, out); } }
+        Expr::Comprehension { output, qualifiers, .. } => {
+            match output {
+                celc_parser::ComprehensionOutput::List(e) => collect_expr_all_refs(e, out),
+                celc_parser::ComprehensionOutput::Map { key, value } => {
+                    collect_expr_all_refs(key, out);
+                    collect_expr_all_refs(value, out);
+                }
+                celc_parser::ComprehensionOutput::Binary(elems) => {
+                    for e in elems { collect_expr_all_refs(e, out); }
+                }
+            }
+            for q in qualifiers {
+                match q {
+                    celc_parser::Qualifier::Generate { iterable, .. }
+                    | celc_parser::Qualifier::MapGenerate { iterable, .. }
+                    | celc_parser::Qualifier::BinaryGenerate { iterable, .. } => {
+                        collect_expr_all_refs(iterable, out);
+                    }
+                    celc_parser::Qualifier::Filter(e) => collect_expr_all_refs(e, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+fn collect_stmts_all_refs(stmts: &[Statement], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::Let { ty, value, .. } => {
+                if let Some(t) = ty { collect_type_names(t, out); }
+                collect_expr_all_refs(value, out);
+            }
+            Statement::Return(Some(v)) | Statement::Expr(v) => collect_expr_all_refs(v, out),
+            Statement::Block(inner) => collect_stmts_all_refs(inner, out),
+            Statement::If { condition, then_body, else_body } => {
+                collect_expr_all_refs(condition, out);
+                collect_stmts_all_refs(then_body, out);
+                collect_stmts_all_refs(else_body, out);
+            }
+            Statement::While { condition, body } => {
+                collect_expr_all_refs(condition, out);
+                collect_stmts_all_refs(body, out);
+            }
+            Statement::For { iterable, body, .. } => {
+                collect_expr_all_refs(iterable, out);
+                collect_stmts_all_refs(body, out);
+            }
+            Statement::Match { scrutinee, arms } => {
+                collect_expr_all_refs(scrutinee, out);
+                for arm in arms {
+                    collect_pattern_names(&arm.pattern, out);
+                        collect_stmts_all_refs(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+
 fn shell_identifier(name: &str) -> bool {
     let mut characters = name.chars();
     characters.next().is_some_and(|character| character == '_' || character.is_alphabetic()) &&
@@ -28,9 +148,14 @@ pub struct Snapshot {
     types: TypeExports,
     linked: Program,
     imported_aliases: Vec<TypeAlias>,
-    linked_fn_index: HashMap<String, usize>,
-    linked_fn_refs: Vec<Vec<usize>>,
+    linked_item_index: HashMap<String, usize>,
+    linked_item_refs: Vec<Vec<usize>>,
+    linked_item_type_refs: Vec<Vec<usize>>,
     linked_base_roots: Vec<usize>,
+    linked_list_helpers: Vec<usize>,
+    linked_type_index: HashMap<String, usize>,
+    linked_type_refs: Vec<Vec<usize>>,
+    linked_base_type_roots: Vec<usize>,
     trusted_types: HashMap<String, TypeExport>,
     display_types: HashMap<String, String>,
 }
@@ -166,76 +291,145 @@ impl Snapshot {
         }
         check_inherent_impls(linked.impls.iter().zip(impl_modules), &types)?;
         check_public_interfaces(&linked.types, &linked.items)?;
-        let mut linked_fn_index = HashMap::new();
+        let mut linked_type_index = HashMap::new();
+        for (idx, decl) in linked.types.iter().enumerate() {
+            linked_type_index.insert(declaration_name(decl).0.to_owned(), idx);
+        }
+        let mut linked_type_refs = Vec::with_capacity(linked.types.len());
+        let mut trefs_buf = HashSet::new();
+        for decl in &linked.types {
+            trefs_buf.clear();
+            match decl {
+                TypeDecl::Struct(st) => { for f in &st.fields { collect_type_names(&f.ty, &mut trefs_buf); } }
+                TypeDecl::Enum(en) => { for v in &en.variants { if let Some(p) = &v.payload { collect_type_names(p, &mut trefs_buf); } } }
+            }
+            let mut edges: Vec<usize> = trefs_buf.iter().filter_map(|r| linked_type_index.get(r).copied()).collect();
+            edges.sort_unstable();
+            edges.dedup();
+            linked_type_refs.push(edges);
+        }
+        let mut linked_item_index = HashMap::new();
         for (idx, item) in linked.items.iter().enumerate() {
-            if let Item::Function(f) = item {
-                linked_fn_index.insert(f.name.clone(), idx);
+            match item {
+                Item::Function(f) => { linked_item_index.insert(f.name.clone(), idx); }
+                Item::Actor(a) => { linked_item_index.insert(a.name.clone(), idx); }
             }
         }
-        let mut linked_fn_refs = Vec::with_capacity(linked.items.len());
+        let mut linked_item_refs = Vec::with_capacity(linked.items.len());
+        let mut linked_item_type_refs = Vec::with_capacity(linked.items.len());
         let mut refs_buf = HashSet::new();
         for item in &linked.items {
             refs_buf.clear();
-            if let Item::Function(f) = item {
-                collect_stmts_refs(&f.body, &mut refs_buf);
+            match item {
+                Item::Function(f) => {
+                    for p in &f.params { collect_type_names(&p.ty, &mut refs_buf); }
+                    if let Some(o) = &f.output { collect_type_names(o, &mut refs_buf); }
+                    collect_stmts_all_refs(&f.body, &mut refs_buf);
+                }
+                Item::Actor(actor) => {
+                    for p in &actor.params { collect_type_names(&p.ty, &mut refs_buf); }
+                    for field in &actor.state {
+                        collect_type_names(&field.ty, &mut refs_buf);
+                        collect_expr_all_refs(&field.initial, &mut refs_buf);
+                    }
+                    for h in &actor.handlers {
+                        for p in &h.params { collect_type_names(&p.ty, &mut refs_buf); }
+                        if let Some(o) = &h.output { collect_type_names(o, &mut refs_buf); }
+                        collect_stmts_all_refs(&h.body, &mut refs_buf);
+                    }
+                    for u in &actor.upgrades { collect_stmts_all_refs(&u.body, &mut refs_buf); }
+                }
             }
-            let mut edges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_fn_index.get(r).copied()).collect();
+            let mut edges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_item_index.get(r).copied()).collect();
             edges.sort_unstable();
             edges.dedup();
-            linked_fn_refs.push(edges);
+            linked_item_refs.push(edges);
+            let mut tedges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_type_index.get(r).copied()).collect();
+            tedges.sort_unstable();
+            tedges.dedup();
+            linked_item_type_refs.push(tedges);
         }
-        // Precompute transitive closure of non-bundled roots + Actors/impls/traits/list helpers.
+        let mut linked_list_helpers = Vec::new();
+        if let Some(list_fns) = functions.get(LIST_MODULE) {
+            for helper in [LIST_TAIL_HELPER, "scan_pattern_prefix", "skip_pattern_prefix", "build_literal_link", "pattern_is_cons", "pattern_head", "pattern_tail"] {
+                if let Some(exp) = list_fns.get(helper) {
+                    if let Some(&idx) = linked_item_index.get(&exp.symbol) {
+                        linked_list_helpers.push(idx);
+                    }
+                }
+            }
+        }
+        // Precompute transitive closure of non-bundled roots (functions, actors, types) + impls/traits.
         let mut base_visited = vec![false; linked.items.len()];
         let mut base_queue = Vec::new();
+        let mut base_type_visited = vec![false; linked.types.len()];
+        let mut base_type_queue = Vec::new();
         let seed_idx = |idx: usize, vis: &mut [bool], q: &mut Vec<usize>| {
             if !vis[idx] { vis[idx] = true; q.push(idx); }
         };
         for (owner, exports) in &functions {
             if !code_path::is_bundled_key(owner) {
                 for exp in exports.values() {
-                    if let Some(&idx) = linked_fn_index.get(&exp.symbol) {
+                    if let Some(&idx) = linked_item_index.get(&exp.symbol) {
                         seed_idx(idx, &mut base_visited, &mut base_queue);
                     }
                 }
             }
         }
-        if let Some(list_fns) = functions.get(LIST_MODULE) {
-            for helper in [LIST_TAIL_HELPER, "scan_pattern_prefix", "skip_pattern_prefix", "build_literal_link", "pattern_is_cons", "pattern_head", "pattern_tail"] {
-                if let Some(exp) = list_fns.get(helper) {
-                    if let Some(&idx) = linked_fn_index.get(&exp.symbol) {
-                        seed_idx(idx, &mut base_visited, &mut base_queue);
+        for (owner, table) in &types {
+            if !code_path::is_bundled_key(owner) {
+                for exp in table.values() {
+                    if exp.actor {
+                        if let Some(&idx) = linked_item_index.get(&exp.symbol) {
+                            seed_idx(idx, &mut base_visited, &mut base_queue);
+                        }
+                    } else if let Some(&tidx) = linked_type_index.get(&exp.symbol) {
+                        seed_idx(tidx, &mut base_type_visited, &mut base_type_queue);
                     }
                 }
             }
         }
         let mut extra_refs = HashSet::new();
-        for item in &linked.items {
-            if let Item::Actor(actor) = item {
-                for field in &actor.state { collect_expr_refs(&field.initial, &mut extra_refs); }
-                for h in &actor.handlers { collect_stmts_refs(&h.body, &mut extra_refs); }
-                for u in &actor.upgrades { collect_stmts_refs(&u.body, &mut extra_refs); }
+        for imp in &linked.impls {
+            collect_type_names(&imp.for_type, &mut extra_refs);
+            for m in &imp.methods {
+                for p in &m.params { collect_type_names(&p.ty, &mut extra_refs); }
+                if let Some(o) = &m.output { collect_type_names(o, &mut extra_refs); }
+                collect_stmts_all_refs(&m.body, &mut extra_refs);
             }
         }
-        for imp in &linked.impls {
-            for m in &imp.methods { collect_stmts_refs(&m.body, &mut extra_refs); }
-        }
         for tr in &linked.traits {
-            for m in &tr.methods { collect_stmts_refs(&m.function.body, &mut extra_refs); }
+            for m in &tr.methods {
+                for p in &m.function.params { collect_type_names(&p.ty, &mut extra_refs); }
+                if let Some(o) = &m.function.output { collect_type_names(o, &mut extra_refs); }
+                collect_stmts_all_refs(&m.function.body, &mut extra_refs);
+            }
         }
         for name in extra_refs {
-            if let Some(&idx) = linked_fn_index.get(&name) {
+            if let Some(&idx) = linked_item_index.get(&name) {
                 seed_idx(idx, &mut base_visited, &mut base_queue);
+            }
+            if let Some(&tidx) = linked_type_index.get(&name) {
+                seed_idx(tidx, &mut base_type_visited, &mut base_type_queue);
             }
         }
         while let Some(idx) = base_queue.pop() {
-            for &next in &linked_fn_refs[idx] {
-                if !base_visited[next] {
-                    base_visited[next] = true;
-                    base_queue.push(next);
-                }
+            for &tidx in &linked_item_type_refs[idx] {
+                seed_idx(tidx, &mut base_type_visited, &mut base_type_queue);
+            }
+            for &next in &linked_item_refs[idx] {
+                seed_idx(next, &mut base_visited, &mut base_queue);
+            }
+        }
+        while let Some(tidx) = base_type_queue.pop() {
+            for &next in &linked_type_refs[tidx] {
+                seed_idx(next, &mut base_type_visited, &mut base_type_queue);
             }
         }
         let linked_base_roots: Vec<usize> = base_visited.iter().enumerate()
+            .filter_map(|(idx, &v)| v.then_some(idx))
+            .collect();
+        let linked_base_type_roots: Vec<usize> = base_type_visited.iter().enumerate()
             .filter_map(|(idx, &v)| v.then_some(idx))
             .collect();
         let mut trusted_types = HashMap::new();
@@ -247,7 +441,7 @@ impl Snapshot {
                 display_types.insert(export.symbol.clone(), format!("{}::{name}", owner.replace('.', "::")));
             }
         }
-        Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, imported_aliases, linked_fn_index, linked_fn_refs, linked_base_roots, trusted_types, display_types })
+        Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, imported_aliases, linked_item_index, linked_item_refs, linked_item_type_refs, linked_base_roots, linked_list_helpers, linked_type_index, linked_type_refs, linked_base_type_roots, trusted_types, display_types })
     }
 
     /// Resolve compiler-owned Shell AST against this immutable graph. User
@@ -365,54 +559,122 @@ impl Snapshot {
                 if !local { return fail("inherent impl must target a struct or enum declared in its module"); }
             }
         }
-        let mut all_types = self.linked.types.clone();
-        all_types.extend(shell_linked.types.iter().cloned());
-        check_public_interfaces_with_context(&all_types, &shell_linked.types, &shell_linked.items)?;
-        // Reachability BFS over pre-indexed Snapshot items without cloning unreachable stdlib ASTs.
+        // Reachability BFS over pre-indexed Snapshot items & types without cloning unreachable stdlib ASTs.
         let mut visited = vec![false; self.linked.items.len()];
         let mut queue = Vec::new();
         for &idx in &self.linked_base_roots {
             visited[idx] = true;
         }
+        let mut type_visited = vec![false; self.linked.types.len()];
+        let mut type_queue = Vec::new();
+        for &tidx in &self.linked_base_type_roots {
+            type_visited[tidx] = true;
+        }
         let mut shell_refs = HashSet::new();
         for name in retained {
-            if let Some(&idx) = self.linked_fn_index.get(&name) {
+            if let Some(&idx) = self.linked_item_index.get(&name) {
                 if !visited[idx] { visited[idx] = true; queue.push(idx); }
+            }
+            if let Some(&tidx) = self.linked_type_index.get(&name) {
+                if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+            }
+        }
+        for decl in &shell_linked.types {
+            match decl {
+                TypeDecl::Struct(st) => { for f in &st.fields { collect_type_names(&f.ty, &mut shell_refs); } }
+                TypeDecl::Enum(en) => { for v in &en.variants { if let Some(p) = &v.payload { collect_type_names(p, &mut shell_refs); } } }
             }
         }
         for item in &shell_linked.items {
             match item {
-                Item::Function(f) => collect_stmts_refs(&f.body, &mut shell_refs),
+                Item::Function(f) => {
+                    for p in &f.params { collect_type_names(&p.ty, &mut shell_refs); }
+                    if let Some(o) = &f.output { collect_type_names(o, &mut shell_refs); }
+                    collect_stmts_all_refs(&f.body, &mut shell_refs);
+                }
                 Item::Actor(actor) => {
-                    for field in &actor.state { collect_expr_refs(&field.initial, &mut shell_refs); }
-                    for h in &actor.handlers { collect_stmts_refs(&h.body, &mut shell_refs); }
-                    for u in &actor.upgrades { collect_stmts_refs(&u.body, &mut shell_refs); }
+                    for p in &actor.params { collect_type_names(&p.ty, &mut shell_refs); }
+                    for field in &actor.state {
+                        collect_type_names(&field.ty, &mut shell_refs);
+                        collect_expr_all_refs(&field.initial, &mut shell_refs);
+                    }
+                    for h in &actor.handlers {
+                        for p in &h.params { collect_type_names(&p.ty, &mut shell_refs); }
+                        if let Some(o) = &h.output { collect_type_names(o, &mut shell_refs); }
+                        collect_stmts_all_refs(&h.body, &mut shell_refs);
+                    }
+                    for u in &actor.upgrades { collect_stmts_all_refs(&u.body, &mut shell_refs); }
                 }
             }
         }
         for imp in &shell_linked.impls {
-            for m in &imp.methods { collect_stmts_refs(&m.body, &mut shell_refs); }
+            collect_type_names(&imp.for_type, &mut shell_refs);
+            for m in &imp.methods {
+                for p in &m.params { collect_type_names(&p.ty, &mut shell_refs); }
+                if let Some(o) = &m.output { collect_type_names(o, &mut shell_refs); }
+                collect_stmts_all_refs(&m.body, &mut shell_refs);
+            }
         }
         for tr in &shell_linked.traits {
-            for m in &tr.methods { collect_stmts_refs(&m.function.body, &mut shell_refs); }
+            for m in &tr.methods {
+                for p in &m.function.params { collect_type_names(&p.ty, &mut shell_refs); }
+                if let Some(o) = &m.function.output { collect_type_names(o, &mut shell_refs); }
+                collect_stmts_all_refs(&m.function.body, &mut shell_refs);
+            }
         }
-        for selector in selectors.values() { collect_expr_refs(selector, &mut shell_refs); }
+        for selector in selectors.values() { collect_expr_all_refs(selector, &mut shell_refs); }
+        let mut uses_list = false;
         for name in shell_refs {
-            if let Some(&idx) = self.linked_fn_index.get(&name) {
+            if name.contains("_4_list") || name == "List" { uses_list = true; }
+            if let Some(&idx) = self.linked_item_index.get(&name) {
+                if !visited[idx] { visited[idx] = true; queue.push(idx); }
+            }
+            if let Some(&tidx) = self.linked_type_index.get(&name) {
+                if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+            }
+        }
+        if uses_list {
+            for &idx in &self.linked_list_helpers {
                 if !visited[idx] { visited[idx] = true; queue.push(idx); }
             }
         }
         while let Some(idx) = queue.pop() {
-            for &next in &self.linked_fn_refs[idx] {
+            for &tidx in &self.linked_item_type_refs[idx] {
+                if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+            }
+            for &next in &self.linked_item_refs[idx] {
                 if !visited[next] {
                     visited[next] = true;
                     queue.push(next);
                 }
             }
         }
+        while let Some(tidx) = type_queue.pop() {
+            for &next in &self.linked_type_refs[tidx] {
+                if !type_visited[next] {
+                    type_visited[next] = true;
+                    type_queue.push(next);
+                }
+            }
+        }
+        let mut kept_types = Vec::with_capacity(shell_linked.types.len() + 8);
+        for (tidx, decl) in self.linked.types.iter().enumerate() {
+            if type_visited[tidx] {
+                kept_types.push(decl.clone());
+            }
+        }
+        kept_types.extend(shell_linked.types.iter().cloned());
+        check_public_interfaces_with_context(&kept_types, &shell_linked.types, &shell_linked.items)?;
         let mut items = Vec::with_capacity(shell_linked.items.len() + 16);
+        let mut spans = HashMap::new();
         for (idx, item) in self.linked.items.iter().enumerate() {
-            if matches!(item, Item::Actor(_)) || visited[idx] {
+            if visited[idx] {
+                if !self.linked.spans.is_empty() {
+                    let name = match item { Item::Function(f) => &f.name, Item::Actor(a) => &a.name };
+                    if let Some(sp) = self.linked.spans.get(name) {
+                        spans.insert(name.clone(), sp.clone());
+                    }
+                }
                 items.push(item.clone());
             }
         }
@@ -424,12 +686,12 @@ impl Snapshot {
         Ok(Program {
             module: self.linked.module.clone(),
             imports: self.linked.imports.clone(),
-            types: all_types,
+            types: kept_types,
             aliases: shell_linked.aliases,
             traits,
             impls,
             items,
-            spans: self.linked.spans.clone(),
+            spans,
         })
     }
 

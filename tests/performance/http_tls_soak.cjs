@@ -11,6 +11,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '../..');
@@ -128,9 +129,10 @@ async function runHttpSoak(cfg, observerOn) {
     if (observerOn) {
         args.push('--observer', '127.0.0.1:0');
     }
-    const confPath = path.join(os.tmpdir(), `ucell-http-soak-${process.pid}-${port}.conf`);
-    fs.writeFileSync(confPath, `server.host=127.0.0.1\nserver.port=${port}\nserver.workers=4\nserver.tls=false\n`);
-    args.push('--', confPath);
+    const relConf = path.join('examples', 'http-service', `.soak-${process.pid}-${port}.conf`);
+    const confPath = path.join(ROOT, relConf);
+    fs.writeFileSync(confPath, `[server]\nhost = 127.0.0.1\nport = ${port}\ntls = false\ncert = examples/http-service/tls/cert.pem\nkey = examples/http-service/tls/key.pem\n[service]\nname = cel-http-soak\nworkers = 4\nrequest_ms = 5000\nwrite_ms = 1000\n[records]\nnode =\nexport = records\n`);
+    args.push('--', relConf);
 
     const child = spawn(cfg.cel, args, {
         cwd: ROOT,

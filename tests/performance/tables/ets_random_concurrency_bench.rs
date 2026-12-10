@@ -168,10 +168,10 @@ fn main() {
     // Same delete+recreate & multi-op rollback invariants on EtsSet
     let hash_table = EtsSet::new(Arc::clone(&schema));
     assert!(hash_table.insert(make_row(&schema, cas_key, 10, 1)));
-    let (hv0, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v0");
-    assert!(hash_table.delete(KeyRef::U64(cas_key)));
+    let (hv0, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v0").expect("hash v0 some");
+    assert!(hash_table.delete(KeyRef::U64(cas_key)).expect("hash delete"));
     assert!(hash_table.insert(make_row(&schema, cas_key, 42, 2)));
-    let (hv1, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v1");
+    let (hv1, _) = hash_table.lookup_versioned(KeyRef::U64(cas_key)).expect("hash v1").expect("hash v1 some");
     assert!(hv1 > hv0, "EtsSet recreated version {hv1} must exceed {hv0}");
     assert!(!hash_table.compare_exchange(hv0, make_row(&schema, cas_key, 99, 9)));
     let herr = hash_table.update_counters_default(
@@ -180,7 +180,7 @@ fn main() {
         Some(make_row(&schema, cas_key, 0, 0)),
     );
     assert!(matches!(herr, Err(EtsError::ImmutableKeyColumn(0))));
-    assert_eq!(row_counter(&schema, &hash_table.lookup(KeyRef::U64(cas_key)).expect("hash unchanged")), 42);
+    assert_eq!(row_counter(&schema, &hash_table.lookup(KeyRef::U64(cas_key)).expect("hash unchanged").expect("hash unchanged some")), 42);
 
     // 5. Concurrent insert + partition split + traversal
     let extra_per_writer = keys / 2;
