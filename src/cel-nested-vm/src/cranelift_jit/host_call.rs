@@ -2114,15 +2114,16 @@ fn write_ets_opt_u64_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, St
     0
 }
 
-pub(super) extern "C" fn jit_ets_insert_u64_4(
-    ctx: *mut JitContext,
+#[cold]
+#[inline(never)]
+fn jit_ets_insert_u64_4_slow(
+    ctx: &mut JitContext,
     id: u64,
     c0: u64,
     c1: u64,
     c2: u64,
     c3: u64,
 ) -> u8 {
-    let ctx = unsafe { &mut *ctx };
     let res = if let Some((owner, reg)) = ctx.table_registry {
         if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
             crate::concurrent::Registry::ets_insert_u64_4_on_slot(slot, owner, c0, c1, c2, c3)
@@ -2135,13 +2136,37 @@ pub(super) extern "C" fn jit_ets_insert_u64_4(
     write_result_u64_unmetered(ctx, res)
 }
 
-pub(super) extern "C" fn jit_ets_lookup_element_u64(
+pub(super) extern "C" fn jit_ets_insert_u64_4(
     ctx: *mut JitContext,
     id: u64,
-    key: u64,
-    col: u64,
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.insert_u64_4_fast([c0, c1, c2, c3]) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_insert_u64_4_slow(ctx, id, c0, c1, c2, c3)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_lookup_element_u64_slow(ctx: &mut JitContext, id: u64, key: u64, col: u64) -> u8 {
     let res = if let Some((owner, reg)) = ctx.table_registry {
         if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
             crate::concurrent::Registry::ets_lookup_element_u64_on_slot(slot, owner, key, col)
@@ -2154,6 +2179,62 @@ pub(super) extern "C" fn jit_ets_lookup_element_u64(
     write_ets_opt_u64_unmetered(ctx, res)
 }
 
+pub(super) extern "C" fn jit_ets_lookup_element_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, false) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(found) = t.lookup_element_u64_col(key, col as usize) {
+                            ctx.ret_slots[0] = 0;
+                            match found {
+                                Some(v) => {
+                                    ctx.ret_slots[1] = 1;
+                                    ctx.ret_slots[2] = v;
+                                }
+                                None => {
+                                    ctx.ret_slots[1] = 0;
+                                    ctx.ret_slots[2] = 0;
+                                }
+                            }
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_lookup_element_u64_slow(ctx, id, key, col)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_update_counter_u64_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    delta: i64,
+) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
 pub(super) extern "C" fn jit_ets_update_counter_u64(
     ctx: *mut JitContext,
     id: u64,
@@ -2162,9 +2243,37 @@ pub(super) extern "C" fn jit_ets_update_counter_u64(
     delta: i64,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(next) = t.update_counter_u64_col(key, col as usize, delta) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = next as u64;
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_update_counter_u64_slow(ctx, id, key, col, delta)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_update_element_u64_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    val: u64,
+) -> u8 {
     let res = if let Some((owner, reg)) = ctx.table_registry {
         if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
-            crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+            crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
         } else {
             Err("closed, foreign or incorrect shared resource handle".into())
         }
@@ -2182,9 +2291,31 @@ pub(super) extern "C" fn jit_ets_update_element_u64(
     val: u64,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.update_element_u64_col(key, col as usize, val) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_update_element_u64_slow(ctx, id, key, col, val)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_member_u64_slow(ctx: &mut JitContext, id: u64, key: u64) -> u8 {
     let res = if let Some((owner, reg)) = ctx.table_registry {
         if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
-            crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
+            crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
         } else {
             Err("closed, foreign or incorrect shared resource handle".into())
         }
@@ -2200,14 +2331,21 @@ pub(super) extern "C" fn jit_ets_member_u64(
     key: u64,
 ) -> u8 {
     let ctx = unsafe { &mut *ctx };
-    let res = if let Some((owner, reg)) = ctx.table_registry {
+    if let Some((owner, reg)) = ctx.table_registry {
         if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
-            crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
-        } else {
-            Err("closed, foreign or incorrect shared resource handle".into())
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, false) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.member_u64_fast(key) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
-    } else {
-        Err("ets direct call requires actor table registry".into())
-    };
-    write_result_u64_unmetered(ctx, res)
+    }
+    jit_ets_member_u64_slow(ctx, id, key)
 }

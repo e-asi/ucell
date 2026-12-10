@@ -57,6 +57,26 @@ impl TableEntry {
         Ok(())
     }
 
+    #[inline(always)]
+    pub(crate) fn ets_set(&self) -> Option<&cel_table::ets::EtsSet> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_access_fast(&self, caller: u64, creator: u64, is_write: bool) -> bool {
+        if caller == creator {
+            return true;
+        }
+        match self.access.load(Ordering::Acquire) {
+            ACCESS_PUBLIC => true,
+            ACCESS_PROTECTED => !is_write,
+            _ => false,
+        }
+    }
+
     fn check_access(&self, caller: u64, creator: u64, is_write: bool) -> Result<(), String> {
         if caller == creator {
             return Ok(());

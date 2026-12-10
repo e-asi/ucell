@@ -163,6 +163,162 @@ impl EtsSet {
             .map(|e| e.row.fixed_at(fixed_slot))
     }
 
+    /// Direct-JIT single-u64-key scalar column lookup.
+    /// Returns `None` if schema is not `SingleU64` or `col` is not a fixed scalar column.
+    #[inline]
+    pub fn lookup_element_u64_col(&self, key: u64, col: usize) -> Option<Option<u64>> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        let desc = self.schema.cols.get(col)?;
+        let ColSlot::Fixed { slot: val_slot, .. } = desc.slot else {
+            return None;
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let ks = key_slot as usize;
+        let vs = val_slot as usize;
+        Some(
+            shard
+                .table
+                .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)
+                .map(|e| e.row.fixed_at(vs)),
+        )
+    }
+
+    /// Direct-JIT single-u64-key membership check.
+    #[inline]
+    pub fn member_u64_fast(&self, key: u64) -> Option<bool> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let ks = key_slot as usize;
+        Some(
+            shard
+                .table
+                .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)
+                .is_some(),
+        )
+    }
+
+    /// Direct-JIT single-u64-key lock-free scalar column update under shared read lock.
+    #[inline]
+    pub fn update_element_u64_col(&self, key: u64, col: usize, val: u64) -> Option<bool> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        if self.schema.is_key_col(col) {
+            return None;
+        }
+        let desc = self.schema.cols.get(col)?;
+        let ColSlot::Fixed { slot: val_slot, .. } = desc.slot else {
+            return None;
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let ks = key_slot as usize;
+        let Some(existing) = shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)
+        else {
+            return Some(false);
+        };
+        existing.row.fixed_atomic(val_slot as usize).store(val, Ordering::Release);
+        existing.bump_version_atomic();
+        Some(true)
+    }
+
+    /// Direct-JIT single-u64-key lock-free counter increment under shared read lock.
+    /// Returns `None` on schema mismatch, missing key, or overflow (caller falls back for exact error).
+    #[inline]
+    pub fn update_counter_u64_col(&self, key: u64, col: usize, delta: i64) -> Option<i64> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        if self.schema.is_key_col(col) {
+            return None;
+        }
+        let desc = self.schema.cols.get(col)?;
+        let (val_slot, kind) = match desc.slot {
+            ColSlot::Fixed { slot, kind: kind @ (crate::ets::ScalarKind::I64 | crate::ets::ScalarKind::U64) } => {
+                (slot as usize, kind)
+            }
+            _ => return None,
+        };
+        let h = hash_u64(key, self.seed);
+        let shard = self.shards[self.shard_idx(h)].0.read();
+        let ks = key_slot as usize;
+        let existing = shard
+            .table
+            .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)?;
+        let cell = existing.row.fixed_atomic(val_slot);
+        let mut cur = cell.load(Ordering::Acquire);
+        loop {
+            let next_i64 = match kind {
+                crate::ets::ScalarKind::I64 => (cur as i64).checked_add(delta)?,
+                crate::ets::ScalarKind::U64 => {
+                    let next_u64 = if delta >= 0 {
+                        cur.checked_add(delta as u64)?
+                    } else {
+                        cur.checked_sub(delta.unsigned_abs())?
+                    };
+                    i64::try_from(next_u64).ok()?
+                }
+                _ => return None,
+            };
+            match cell.compare_exchange_weak(
+                cur,
+                next_i64 as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    existing.bump_version_atomic();
+                    return Some(next_i64);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Direct-JIT 4-column fixed u64 row insert (zero `RowPayload` dispatch).
+    #[inline]
+    pub fn insert_u64_4_fast(&self, cols: [u64; 4]) -> Option<bool> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        if self.schema.fixed_count != 4 || self.schema.var_count != 0 {
+            return None;
+        }
+        let ks = key_slot as usize;
+        let key = cols[ks];
+        let h = hash_u64(key, self.seed);
+        let row = RowPayload::from_inline_fixed(cols);
+        const INLINE_FIXED_BYTES: u64 = 32;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        let shard = &mut *shard_guard;
+        if let Some(existing) =
+            shard.table.find_mut(h, |e| e.hash == h && e.row.fixed_at(ks) == key)
+        {
+            let was_tombstone = existing.is_tombstone();
+            let old_bytes = if was_tombstone { 0 } else { INLINE_FIXED_BYTES };
+            existing.row = StoredRow::from_payload(row);
+            existing.set_version(SetShard::bump_version(&mut shard.next_version));
+            if was_tombstone {
+                shard.live += 1;
+            }
+            shard.adjust_bytes(old_bytes, INLINE_FIXED_BYTES);
+            return Some(true);
+        }
+        let version = SetShard::bump_version(&mut shard.next_version);
+        shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
+        shard.live += 1;
+        shard.approx_bytes = shard.approx_bytes.saturating_add(INLINE_FIXED_BYTES);
+        Some(true)
+    }
+
     /// Insert or replace a complete row (`ets:insert/2`).
     pub fn insert(&self, row: RowPayload) -> bool {
         let h = self.hash_row(&row);

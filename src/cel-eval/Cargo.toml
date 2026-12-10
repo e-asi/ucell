@@ -86,3 +86,7 @@ path = "../../tests/performance/feature_opt_bench.rs"
 [[example]]
 name = "ets_actor_jit"
 path = "../../tests/performance/tables/ets_actor_jit.rs"
+
+[[example]]
+name = "ets_actor_conc_jit"
+path = "../../tests/performance/tables/ets_actor_conc_jit.rs"

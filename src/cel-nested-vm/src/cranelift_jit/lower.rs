@@ -6743,12 +6743,13 @@ pub(super) fn compile_function(
                             let discard = matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
                                 && matches!(func.kinds[dest.0], ValueShape::Result(..))
                                 && dead_ok_results[dest.0];
+                            let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
                             regs[dest.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
                                 if discard && i >= 2 {
                                     // Slot 2+ is dead Ok payload (slot 0 = Result tag, slot 1 = Err text handle).
                                     builder.ins().iconst(ty, 0)
                                 } else {
-                                    let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8 * i as i32);
+                                    let raw = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 8 * i as i32);
                                     unpack_slot_from_i64(&mut builder, raw, ty)
                                 }
                             }).collect();
