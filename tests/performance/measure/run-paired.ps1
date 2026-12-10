@@ -9,7 +9,8 @@ param(
     [Int64]$CpuMask = 0,
     [string]$Output,
     [switch]$WithRust,
-    [switch]$WithCpp
+    [switch]$WithCpp,
+    [ValidateRange(0, 60000)][int]$MinBatchMs = 0
 )
 $ErrorActionPreference = 'Stop'
 # Inspect native exit codes below so Cel's JSON diagnostic survives a failing run.
@@ -96,14 +97,17 @@ if ($Cases -contains 'glock' -or $Cases -contains 'glock_batch') {
     $codePaths += @('-pa', $appEbin)
 }
 
-function Format-Stats($stats, [string]$runtime, [string]$caseName, [int]$trial, [string]$operation, $execution) {
-    if ([long]$stats.count -ne $Repetitions) { throw "Unexpected sample count for $runtime $caseName" }
+function Format-Stats($stats, [string]$runtime, [string]$caseName, [int]$trial, [string]$operation, $execution, [int]$effectiveReps) {
+    if ([long]$stats.count -ne $effectiveReps) { throw "Unexpected sample count for $runtime $caseName (got $($stats.count), expected $effectiveReps)" }
     $rate = if ($runtime -ne 'cel') { $stats.ops_per_second }
             elseif ($stats.ops_per_second.variant -eq 'Some') { [long]$stats.ops_per_second.value }
             else { $null }
+    $wallNs = [long]$stats.wall_ns
+    $minNs = [long]$stats.min_ns
     $row = [ordered]@{
-        runtime = $runtime; case = $caseName; trial = $trial; size = $Size; samples = $Repetitions
-        wall_ns = [long]$stats.wall_ns; min_ns = [long]$stats.min_ns; max_ns = [long]$stats.max_ns
+        runtime = $runtime; case = $caseName; trial = $trial; size = $Size; samples = $effectiveReps
+        effective_repetitions = $effectiveReps; zero_min_ns = ($minNs -le 0)
+        wall_ns = $wallNs; min_ns = $minNs; max_ns = [long]$stats.max_ns
         avg_ns = [long]$stats.avg_ns; p50_ns = [long]$stats.p50_ns; p90_ns = [long]$stats.p90_ns
         p95_ns = [long]$stats.p95_ns; p99_ns = [long]$stats.p99_ns; batches_per_second = $rate
     }
@@ -114,42 +118,70 @@ function Format-Stats($stats, [string]$runtime, [string]$caseName, [int]$trial, 
     }
     if ($operation) {
         $row.operation = $operation
-        $items = [long]$Repetitions * $Size
-        $duration = [long]$stats.wall_ns
-        $row.ns_per_item = if ($duration -gt 0) { $duration / $items } else { $null }
-        $row.items_per_second = if ($duration -gt 0) { $items * 1e9 / $duration } else { $null }
+        $items = [long]$effectiveReps * $Size
+        $row.ns_per_item = if ($wallNs -gt 0) { $wallNs / $items } else { $null }
+        $row.items_per_second = if ($wallNs -gt 0) { $items * 1e9 / $wallNs } else { $null }
     }
     $row | ConvertTo-Json -Compress
 }
 
-function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
+function Invoke-CaseOnce([string]$runtime, [string]$caseName, [int]$trial, [int]$effectiveReps) {
     if ($runtime -eq 'cel') {
-        $raw = & $Cel run-project $PSScriptRoot $celEntry --json -- $caseName $Repetitions $Size
+        $raw = & $Cel run-project $PSScriptRoot $celEntry --json -- $caseName $effectiveReps $Size
         $status = $LASTEXITCODE
         $packet = ($raw -join "`n") | ConvertFrom-Json
         if ($status -ne 0 -or -not $packet.ok -or $packet.result.value.variant -ne 'Ok') {
             throw "Cel $caseName failed: $raw"
         }
+        $rows = @()
+        $minWall = [long]::MaxValue
+        $hasZeroMin = $false
         if ($PerOperation) {
             foreach ($phase in $packet.result.value.value) {
-                Format-Stats $phase.stats $runtime $caseName $trial $phase.operation $packet.stats
+                $w = [long]$phase.stats.wall_ns
+                if ($w -lt $minWall) { $minWall = $w }
+                if ([long]$phase.stats.min_ns -le 0) { $hasZeroMin = $true }
+                $rows += Format-Stats $phase.stats $runtime $caseName $trial $phase.operation $packet.stats $effectiveReps
             }
         } else {
-            Format-Stats $packet.result.value.value $runtime $caseName $trial '' $packet.stats
+            $minWall = [long]$packet.result.value.value.wall_ns
+            $hasZeroMin = ([long]$packet.result.value.value.min_ns -le 0)
+            $rows += Format-Stats $packet.result.value.value $runtime $caseName $trial '' $packet.stats $effectiveReps
         }
+        return @{ rows = $rows; minWall = $minWall; hasZeroMin = $hasZeroMin }
     } else {
         if ($runtime -eq 'otp') {
-            $raw = & $erl +S "${Schedulers}:$Schedulers" -noshell @codePaths -s $erlEntry main -extra $caseName $Repetitions $Size
+            $raw = & $erl +S "${Schedulers}:$Schedulers" -noshell @codePaths -s $erlEntry main -extra $caseName $effectiveReps $Size
         } elseif ($runtime -eq 'cpp') {
-            $raw = & $cppCrud $Repetitions $Size
+            $raw = & $cppCrud $effectiveReps $Size
         } else {
-            $raw = & $rustCrud $caseName $Repetitions $Size
+            $raw = & $rustCrud $caseName $effectiveReps $Size
         }
         if ($LASTEXITCODE -ne 0) { throw "$runtime $caseName failed: $raw" }
+        $rows = @()
+        $minWall = [long]::MaxValue
+        $hasZeroMin = $false
         foreach ($line in $raw) {
             $stats = $line | ConvertFrom-Json
-            Format-Stats $stats $runtime $caseName $trial $stats.operation
+            $w = [long]$stats.wall_ns
+            if ($w -lt $minWall) { $minWall = $w }
+            if ([long]$stats.min_ns -le 0) { $hasZeroMin = $true }
+            $rows += Format-Stats $stats $runtime $caseName $trial $stats.operation $null $effectiveReps
         }
+        return @{ rows = $rows; minWall = $minWall; hasZeroMin = $hasZeroMin }
+    }
+}
+
+function Run-Case([string]$runtime, [string]$caseName, [int]$trial) {
+    $effectiveReps = $Repetitions
+    $minWallTarget = [long]$MinBatchMs * 1000000L
+    while ($true) {
+        $res = Invoke-CaseOnce $runtime $caseName $trial $effectiveReps
+        if ($minWallTarget -le 0 -or $effectiveReps -ge 10000) { return $res.rows }
+        if ($res.minWall -ge $minWallTarget -and -not $res.hasZeroMin) { return $res.rows }
+        $nextReps = [Math]::Min(10000, [Math]::Max($effectiveReps * 2, $effectiveReps + 1))
+        if ($nextReps -eq $effectiveReps) { return $res.rows }
+        $effectiveReps = $nextReps
     }
 }
 

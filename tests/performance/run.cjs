@@ -160,7 +160,7 @@ function containers() {
     for (const size of quick ? [64] : [64, 256, 1024]) {
         pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',
             '-Size', size, '-Trials', quick ? 1 : 6, '-Repetitions', quick ? 2 : 24,
-            '-Schedulers', 1, '-Output', stamp(`crud-${size}.ndjson`)]);
+            '-Schedulers', 1, ...(quick ? [] : ['-MinBatchMs', 10]), '-Output', stamp(`crud-${size}.ndjson`)]);
     }
     pwsh('paired-containers', 'measure/run-paired.ps1', ['-Cel', cel,
         '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
@@ -216,11 +216,12 @@ function handlers() {
 
 function shell() {
     buildExamples('shell-ets-overload-build', ['cel-eval'],
-        ['shell_session_bench', 'ets_random_concurrency_bench', 'actor_overload_timer_bench']);
+        ['shell_session_bench', 'ets_random_concurrency_bench', 'actor_overload_timer_bench', 'service_soak_upgrade_observer_bench']);
     const args = quick ? ['--quick'] : [];
     run('shell-session', example('shell_session_bench'), args);
     run('ets-random-concurrency', example('ets_random_concurrency_bench'), args);
     run('actor-overload-timer', example('actor_overload_timer_bench'), args);
+    run('service-soak-upgrade-observer', example('service_soak_upgrade_observer_bench'), args);
 }
 
 const failed = [];

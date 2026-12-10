@@ -103,3 +103,7 @@ path = "../../tests/performance/tables/ets_random_concurrency_bench.rs"
 [[example]]
 name = "actor_overload_timer_bench"
 path = "../../tests/performance/actor_overload_timer_bench.rs"
+
+[[example]]
+name = "service_soak_upgrade_observer_bench"
+path = "../../tests/performance/service_soak_upgrade_observer_bench.rs"

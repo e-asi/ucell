@@ -1,0 +1,50 @@
+name: Nightly performance & regression gate
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  perf-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erlang-base erlang-dev clang
+      - name: Run regression gate and archive self-tests
+        run: |
+          node --test tests/performance/regression-gate.test.cjs tests/performance/compare.test.cjs
+          node tests/performance/handler-jit/analyze.mjs --json > /dev/null
+      - name: Build release benchmarks
+        run: |
+          cargo build --release --locked -p cel-eval \
+            --example shell_session_bench \
+            --example ets_random_concurrency_bench \
+            --example actor_overload_timer_bench \
+            --example service_soak_upgrade_observer_bench
+      - name: Run formal shell, ETS, overload, and service soak benchmarks
+        run: |
+          mkdir -p target/perf-nightly
+          target/release/examples/shell_session_bench | tee target/perf-nightly/shell-session.jsonl
+          target/release/examples/ets_random_concurrency_bench | tee target/perf-nightly/ets-random-concurrency.jsonl
+          target/release/examples/actor_overload_timer_bench | tee target/perf-nightly/actor-overload-timer.jsonl
+          target/release/examples/service_soak_upgrade_observer_bench | tee target/perf-nightly/service-soak-upgrade.jsonl
+          node -e "require('./tests/performance/metrics-bridge.cjs').writeCompareArtifacts('target/perf-nightly', { selected: ['shell', 'ets', 'actors', 'service'], options: { quick: false }, runs: [] }, { updateLatest: true });"
+      - name: Upload nightly metrics artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-nightly-metrics
+          path: target/perf-nightly/
+          if-no-files-found: ignore

@@ -99,7 +99,7 @@ jobs:
           node tests/performance/handler-jit/analyze.mjs --json > /dev/null
       - name: Build Release benchmarks
         run: |
-          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench --example shell_session_bench --example ets_random_concurrency_bench --example actor_overload_timer_bench
+          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench --example shell_session_bench --example ets_random_concurrency_bench --example actor_overload_timer_bench --example service_soak_upgrade_observer_bench
           erlc +recv_opt_info -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl |& tee target/actor-perf-smoke/erlc.log
       - name: Matched workload smoke (2 workers, no speed threshold)
         run: |
@@ -111,6 +111,7 @@ jobs:
           timeout 180s target/release/examples/shell_session_bench --quick | tee target/actor-perf-smoke/shell-session.jsonl
           timeout 180s target/release/examples/ets_random_concurrency_bench --quick | tee target/actor-perf-smoke/ets-random-concurrency.jsonl
           timeout 180s target/release/examples/actor_overload_timer_bench --quick | tee target/actor-perf-smoke/actor-overload-timer.jsonl
+          timeout 180s target/release/examples/service_soak_upgrade_observer_bench --quick | tee target/actor-perf-smoke/service-soak-upgrade.jsonl
       - name: Preserve smoke diagnostics
         if: always()
         uses: actions/upload-artifact@v4
