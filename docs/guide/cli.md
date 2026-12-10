@@ -39,7 +39,7 @@ cel run examples/hello-stdout/main.cer --json
 'main(): i64 -> 42.' | cel run - --json
 ```
 
-文件参数后用 `--` 分隔启动参数。它们是字符串，用 `std_application:args()` 或 `std::env::args()` 读取。`--allow-io` 单独授予受管 I/O 能力。
+文件参数后用 `--` 分隔启动参数。它们是字符串，用 `std_application:args()` 或 `std::env::args()` 读取。文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定根目录或 `--no-io` 关闭。
 
 ### eval
 
@@ -58,11 +58,11 @@ cel eval '21 * 2' --json
 
 ### run-project
 
-用法为 `cel run-project ROOT_DIR ENTRY_MODULE [运行选项] [-- APP_ARGS...]`。从项目解析指定入口模块、依赖和标准库，运行该模块的 `main/0`。项目中的 Actor 由入口自行创建。支持 `--service`、`--allow-io` 和程序参数。初建项目可执行 `cel run-project my_app main --json`。
+用法为 `cel run-project ROOT_DIR ENTRY_MODULE [运行选项] [-- APP_ARGS...]`。从项目解析指定入口模块、依赖和标准库，运行该模块的 `main/0`。项目中的 Actor 由入口自行创建。支持 `--service`、`--io-root`、`--no-io` 和程序参数。初建项目可执行 `cel run-project my_app main --json`。
 
 ### shell
 
-用法为 `cel shell [--module-root DIR] [--json] [--check] [--timeout-ms N] [节点选项]`。保留绑定、函数、类型、宏和本地 Actor。提交用点结尾。文本模式适合人工使用，`--json` 输出带请求编号的 NDJSON。`--check` 分析提交并保留适用的声明。执行 `help().` 查看会话指令，用 `quit().` 退出。[Shell 命令与协议](Shell.md)
+用法为 `cel shell [--module-root DIR] [--io-root DIR] [--no-io] [--json] [--check] [--timeout-ms N] [节点选项]`。保留绑定、函数、类型、宏和本地 Actor。提交用点结尾。文本模式适合人工使用，`--json` 输出带请求编号的 NDJSON。`--check` 分析提交并保留适用的声明。执行 `help().` 查看会话指令，用 `quit().` 退出。[Shell 命令与协议](Shell.md)
 
 ### serve
 
@@ -92,7 +92,7 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | `--actor NAME`、`--handler NAME_OR_ID`、`--arg CONSTANT` | `run` 或 `eval --program` 的单次 Actor 选择。常驻命令只用 `--actor` 选 Actor。 |
 | `--request 'Handler(constants)'` | 只对 `serve --check` 生效，可重复。 |
 | `--module-root DIR` | Shell 的模块加载根，默认当前目录。 |
-| `--allow-io`、`--io-root DIR` | 启用受管 I/O，文件根默认当前目录。配置根目录需要启用 I/O。Shell 拒绝这两个启动选项。 |
+| `--io-root DIR`、`--no-io`、`--allow-io` | 文件与网络 I/O 默认启用（含 Shell）；`--io-root DIR` 指定文件根目录（默认当前目录），`--no-io` 可显式关闭 I/O，`--allow-io` 保留兼容。 |
 | `--timeout-ms N` | 正整数毫秒。普通运行设置执行期限，Shell 和常驻请求按提交或回合设置。同步入口默认为无显式期限，普通异步调用与 Shell 提交默认 30 秒。 |
 | `--memory-bytes N`、`--output-bytes N` | 逻辑内存与输出字节预算，正整数，默认无显式字节上限。逻辑内存与进程 RSS 分别统计。 |
 | `--max-depth N` | 正整数调用深度上限。普通 CLI 执行选项默认 4096。Rust 宿主直接构造的异步选项有独立默认值。 |
@@ -178,7 +178,7 @@ cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
 
 ### test
 
-用法为 `cel test [PATH] [--filter|-f PATTERN] [--allow-io] [--timeout-ms N] [--memory-bytes N] [--json]`。默认目标是当前目录。支持文件和目录，识别零参数的 `test_*` 或 `*_test`，没有命名测试入口时可回退到 `main`。过滤按测试名匹配。I/O 默认关闭。结果包括后端、耗时和失败原因。[测试与验收](../validation/README.md)
+用法为 `cel test [PATH] [--filter|-f PATTERN] [--no-io] [--timeout-ms N] [--memory-bytes N] [--json]`。默认目标是当前目录。支持文件和目录，识别零参数的 `test_*` 或 `*_test`，没有命名测试入口时可回退到 `main`。过滤按测试名匹配。I/O 默认启用（`--allow-io` 保留兼容，`--no-io` 可显式关闭）。结果包括后端、耗时和失败原因。[测试与验收](../validation/README.md)
 
 ### fmt
 

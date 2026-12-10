@@ -473,6 +473,6 @@ Get-Content -Raw examples/shell/session.txt | cel shell --check --json
 - 普通模式输出结果和诊断。`--json` 使用逐行 JSON，包含会话事件及带请求 ID 的提交响应。一次执行的 `print` 输出在响应的 `stdout` 中。
 - `--check` 执行语法、类型和编译检查，维护后续检查所需的符号状态。其检查结果无法验证运行时效果。
 - `--timeout-ms N` 指定单次提交的期限，默认 30 秒。输入行、当前多行提交及累计会话源码按实际的源码预算检查。入口共用的源码字节上限见[词法器](../../src/celc-lexer/src/lib.rs)。
-- 文件与网络 I/O 的 CLI 权限通过 [run 或 serve](cli.md#通用运行选项)配置。Shell 入口拒绝 `--allow-io` 与 `--io-root`。
+- 文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定文件根目录，或用 `--no-io` 关闭 I/O。
 
 [会话脚本和嵌入示例](../../examples/shell/README.md)

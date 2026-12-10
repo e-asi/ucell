@@ -67,10 +67,7 @@ fn runtime_functions() -> &'static BTreeMap<String, BTreeSet<String>> {
             .expect("empty program accepts compiler builtin signatures");
         for item in &builtins.items {
             if let Item::Function(function) = item {
-                // The Shell has no filesystem or network I/O driver.
-                if !celc_parser::runtime_primitives::is_io(&function.name) {
-                    add(&function.name);
-                }
+                add(&function.name);
             }
         }
         index
@@ -178,15 +175,7 @@ impl Session {
                     }
                 }
                 for member in self.completion_exports(&module) {
-                    let canonical = code_path::canonical(&module);
-                    if !canonical.starts_with("std.")
-                        || !celc_parser::runtime_primitives::is_io(&format!(
-                            "{}::{member}",
-                            canonical.replace('.', "::")
-                        ))
-                    {
-                        add_member(&member);
-                    }
+                    add_member(&member);
                 }
             }
         } else {
@@ -313,7 +302,7 @@ mod tests {
         assert!(candidates("call(\n  std::ets::new_s").contains(&"std::ets::new_set".into()));
         assert!(candidates("std::en").contains(&"std::env".into()));
         assert_eq!(candidates("std::env::ar"), ["std::env::args"]);
-        assert!(candidates("std::net::tcp_nod").is_empty());
+        assert!(candidates("std::net::tcp_nod").contains(&"std::net::tcp_nodelay".into()));
         assert!(candidates("std.ets.new_s").contains(&"std.ets.new_set".into()));
         assert_eq!(candidates("lists:reve"), ["lists:reverse"]);
         assert_eq!(candidates("map:h"), ["map:has"]);
@@ -433,5 +422,49 @@ mod tests {
         assert_eq!(session.completion_candidates("drop(\"answ"), ["answer"]);
         session.submit("累计:i64 = 2.").unwrap();
         assert_eq!(session.completion_candidates("1 + 累"), ["累计"]);
+    }
+
+    #[test]
+    fn shell_allows_file_io_by_default_and_respects_no_io() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Project(std::env::temp_dir().join(format!("ucell_shell_io_{}_{}", std::process::id(), stamp)));
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join("hello.txt"), "ok-io").unwrap();
+
+        let mut io_cfg = cel_nested_vm::std_io::Config::default();
+        io_cfg.root = dir.0.clone();
+        let mut enabled = Session::new(Config {
+            schedulers: 1,
+            io: Some(io_cfg),
+            ..Config::default()
+        })
+        .unwrap();
+        let out = match enabled.submit("await std::fs::read_text(\"hello.txt\", 1024).") {
+            Ok(out) => out,
+            Err(errs) => panic!("shell should allow file I/O by default: {errs:?}"),
+        };
+        let rendered = format!("{:?}", out.outcome);
+        assert!(
+            rendered.contains("ok-io"),
+            "expected file content in shell result, got: {rendered}"
+        );
+
+        let mut disabled = Session::new(Config {
+            schedulers: 1,
+            io: None,
+            ..Config::default()
+        })
+        .unwrap();
+        let errs = match disabled.submit("await std::fs::read_text(\"hello.txt\", 1024).") {
+            Ok(_) => panic!("shell with io: None should reject file I/O"),
+            Err(errs) => errs,
+        };
+        assert!(
+            errs.iter().any(|d| d.code == "E_IO_DISABLED"),
+            "expected E_IO_DISABLED, got: {errs:?}"
+        );
     }
 }

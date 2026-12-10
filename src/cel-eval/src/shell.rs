@@ -27,10 +27,11 @@ pub struct Config {
     pub module_root: PathBuf,
     pub code_path: celc_project::code_path::CodePath,
     pub schedulers: usize,
+    pub io: Option<cel_nested_vm::std_io::Config>,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers() }
+        Self { options: Options::default(), request_timeout: Duration::from_secs(30), check_only: false, code_path:Default::default(), module_root: ".".into(), schedulers: crate::default_schedulers(), io: Some(cel_nested_vm::std_io::Config::default()) }
     }
 }
 struct Binding { parameter: Parameter, shape: ValueShape }
@@ -201,13 +202,13 @@ fn async_entry(program: &mut Program) {
         function.is_async = true;
     }
 }
-fn verified(candidate: &Candidate) -> Result<Option<crate::asynchronous::Prepared>> {
+fn verified(candidate: &Candidate, allow_io: bool) -> Result<Option<crate::asynchronous::Prepared>> {
     let program = &candidate.program;
     if let Some(actors) = &candidate.actors {
         let function = program.items.iter().find_map(|item| match item {
             Item::Function(function) if function.name == ENTRY => Some(function), _ => None,
         }).expect("Shell verification entry");
-        return crate::asynchronous::prepare_shell(actors, program.clone(), function).map(Some);
+        return crate::asynchronous::prepare_shell(actors, program.clone(), function, allow_io).map(Some);
     }
     if has_async(program) {
         let mut program = specialize(program)?;
@@ -232,12 +233,12 @@ enum SessionProgram {
 }
 impl SessionProgram {
     fn run(self, parameters: Vec<Value>, options: Options,backend:Option<&mut cel_nested_vm::shared_session::Backend>,
-        runtime: &mut Option<actors::Runtime>,schedulers:usize,attach:impl FnOnce(&cel_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<cel_nested_vm::eval::SessionOutcome> {
+        runtime: &mut Option<actors::Runtime>,schedulers:usize,io:Option<cel_nested_vm::std_io::Config>,attach:impl FnOnce(&cel_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<cel_nested_vm::eval::SessionOutcome> {
         Ok(match self {
             Self::Synchronous(program) => program.run(&parameters, options),
             Self::Asynchronous(program) => program.run_with_effects(&parameters, options,backend.map(|b|b as &mut dyn cel_nested_vm::async_session::Effects)),
             Self::Managed { prepared, packed, has_output } => {
-                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options,schedulers,attach)?;
+                let mut outcome = actors::Runtime::run(runtime, &prepared, parameters, options,schedulers,io,attach)?;
                 let mut bindings = Vec::new();
                 if packed && outcome.error.is_none() {
                     let Some(Value::Record(values)) = outcome.reply.take() else {
@@ -252,7 +253,7 @@ impl SessionProgram {
         })
     }
 }
-fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepared, captures: &[Parameter]) -> Result<SessionProgram> {
+fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepared, captures: &[Parameter], allow_io: bool) -> Result<SessionProgram> {
     let index = program.items.iter().position(|item| matches!(item, Item::Function(f) if f.name == ENTRY))
         .expect("managed Shell entry");
     let Item::Function(mut entry) = program.items.remove(index) else { unreachable!() };
@@ -271,7 +272,7 @@ fn managed_session(mut program: Program, actors: &celc_actor::local_actor::Prepa
             name, public: false, type_params: Vec::new(), type_bounds: Vec::new(), where_clause: Vec::new(), fields,
         }));
     }
-    let prepared = crate::asynchronous::prepare_shell(actors, program, &entry)?;
+    let prepared = crate::asynchronous::prepare_shell(actors, program, &entry, allow_io)?;
     Ok(SessionProgram::Managed { prepared: Box::new(prepared), packed, has_output })
 }
 fn verified_async_session(program: Program, bindings: &[Parameter],effects:BTreeMap<String,cel_nested_vm::async_session::EffectSignature>) -> Result<cel_nested_vm::async_session::Program> {
@@ -425,7 +426,7 @@ impl Session {
         }
     }
     fn verify_candidate(&self, candidate: &Candidate) -> Result<()> {
-        let prepared = verified(candidate)?;
+        let prepared = verified(candidate, self.config.io.is_some())?;
         if let (Some(runtime), Some(prepared)) = (&self.actor_runtime, prepared) {
             let deadline = Instant::now().checked_add(self.config.request_timeout).ok_or_else(|| vec![
                 Diagnostic::new("shell", "E_ARGUMENTS", "per-submission timeout is too large")])?;
@@ -730,7 +731,7 @@ impl Session {
         function.output = output;
         function.body.push(Statement::Return(output_shape.as_ref().map(|_| Expr::Variable(RESULT.into()))));
         let executable = if let Some(actors) = &prepared.actors {
-            managed_session(program, actors, &captures)?
+            managed_session(program, actors, &captures, self.config.io.is_some())?
         } else {
             verified_session(program, &captures,effects)?
         };
@@ -756,7 +757,7 @@ impl Session {
         self.shared=prepared.shared;
         let resource_bytes=if asynchronous{0}else{self.shared_stats().retained_bytes};
         options.max_memory_bytes=options.max_memory_bytes.saturating_sub(resource_bytes);
-        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,self.config.schedulers,|service|{
+        let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,self.config.schedulers,self.config.io.clone(),|service|{
             let names=self.code_names.clone();
             crate::code_server::attach_live(service,&self.config.code_path,Some(self.config.module_root.clone()),
                 move||names.read().unwrap_or_else(|e|e.into_inner()).clone(),None,None)

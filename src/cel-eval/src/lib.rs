@@ -390,7 +390,6 @@ fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runti
  let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
  let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
  if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
- if runtime.io.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","standard I/O requires async main, an async snippet or an Actor entry")]);}
  if runtime.node.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","node effects require a managed main or Actor entry")]);}
  let check_only=runtime.check_only;
  let ast=prepare(ast,mode,false)?;execute_ast(&ast,entry,options,check_only)

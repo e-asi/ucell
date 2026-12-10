@@ -688,7 +688,7 @@ pub(super) fn run(parsed: Arguments) -> i32 {
     crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
     let config = Config { options: parsed.options, check_only: parsed.runtime.check_only,
         request_timeout: Duration::from_millis(parsed.timeout_ms.unwrap_or(30_000)),
-        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()), schedulers: parsed.runtime.schedulers };
+        code_path: parsed.runtime.code_path.clone(), module_root: parsed.module_root.unwrap_or_else(|| ".".into()), schedulers: parsed.runtime.schedulers, io: parsed.runtime.io };
     let eval_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut session = match Session::new(config) { Ok(session) => session, Err(errors) => return render(Err(errors), parsed.json) };
     session.set_cancel_flag(Some(std::sync::Arc::clone(&eval_cancel)));

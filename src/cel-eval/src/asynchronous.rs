@@ -114,7 +114,7 @@ fn entry_actor(name:&str,mut function:Function)->Item{
  Item::Actor(Actor{name:name.into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],state_version:None,params:Vec::new(),state:Vec::new(),
   handlers:vec![function],upgrades:Vec::new()})
 }
-pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program:Program,entry:&Function)->Result<Prepared>{
+pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program:Program,entry:&Function,allow_io:bool)->Result<Prepared>{
  use cel_nested_vm::scheduled_actor::SHELL_ENTRY_ACTOR;
  let image=Arc::new(CodeImage::new(1,[0;32],1,()));
  program.items.push(entry_actor(SHELL_ENTRY_ACTOR,entry.clone()));
@@ -124,7 +124,7 @@ pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program
  let (handler,result)=(signature.id,signature.output.clone());
  let catalog=Arc::new(cel_nested_vm::local_actor::Catalog::compile_shell(local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
- validate_handlers(&plan,&[handler],local,Some(&catalog),false,false)?;
+ validate_handlers(&plan,&[handler],local,Some(&catalog),allow_io,allow_io)?;
  Ok(Prepared{plan,handler,arguments:Vec::new(),result,catalog:Some(catalog),image,native:None,service:None})
 }
 pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_actor::local_actor::Prepared,catalog:Option<&cel_nested_vm::local_actor::Catalog>,allow_io:bool,allow_node:bool)->Result<()>{
@@ -136,7 +136,7 @@ pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_acto
  for segment in function.segments(){
   if !allow_io&&segment.function.blocks.iter().flat_map(|block|&block.operations).any(|op|
    matches!(op,celc_mir::nested::Op::Call{name,..} if celc_async_mir::owned::inline_packet4_callee(name).is_some())){
-   return Err(error("profile","E_IO_DISABLED","standard I/O requires --allow-io"));
+   return Err(error("profile","E_IO_DISABLED","standard I/O is disabled"));
   }
   if let SegmentExit::Await{callee,..}=&segment.exit{
    if builtins::is_local_actor(callee){
@@ -155,7 +155,7 @@ pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_acto
      queue.push((Arc::clone(target),handler));
     }
    }else if !builtins::is_builtin(callee)&&!program.functions().contains_key(callee){return Err(error("profile","E_UNHANDLED_AWAIT",format!("dynamic entry has no driver for async callee {callee}")));}
-   if (builtins::is_io(callee)||builtins::is_socket_control(callee))&&!allow_io{return Err(error("profile","E_IO_DISABLED","standard I/O requires --allow-io"));}
+   if (builtins::is_io(callee)||builtins::is_socket_control(callee))&&!allow_io{return Err(error("profile","E_IO_DISABLED","standard I/O is disabled"));}
   }
  }
  }

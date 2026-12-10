@@ -57,7 +57,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
     let mut target: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut json = false;
-    let mut allow_io = false;
+    let mut allow_io = true;
     let mut timeout_ms = None;
     let mut memory_bytes = None;
     let mut i = 0usize;
@@ -69,6 +69,10 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
             "--allow-io" => {
                 allow_io = true;
+                i += 1;
+            }
+            "--no-io" => {
+                allow_io = false;
                 i += 1;
             }
             "--filter" | "-f" => {

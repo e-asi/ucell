@@ -961,7 +961,8 @@ pub fn uses_host_driver(program:&Program)->bool{
 pub fn uses_shell_service(program:&Program)->bool{
  use celc_async_mir::builtins;
  uses_calls(program,&|name,_| builtins::uses_host_driver(name) ||
-  builtins::concurrent_operation(name).is_some() || builtins::is_process(name))
+  builtins::concurrent_operation(name).is_some() || builtins::is_process(name) ||
+  builtins::is_io(name) || builtins::is_socket_control(name))
 }
 pub fn uses_code_server(program:&Program)->bool{
  uses_calls(program,&|name,_|celc_async_mir::builtins::is_code(name))

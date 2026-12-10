@@ -63,7 +63,8 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --control-stdin           serve-node local :info/:stop input (off; EOF is ignored)
   --async                  legacy explicit snippet mode (suspension is inferred)
   --actor NAME --handler NAME_OR_ID [--arg CONSTANT]...
-  --allow-io [--io-root DIR] enable async files and TCP listen/connect/stream I/O
+  --io-root DIR             set file I/O root directory (default: .); I/O is enabled by default
+  --no-io                   disable file and network I/O (--allow-io is kept for compatibility)
   --check                  compile/verify only, without starting the VM
   --grace-ms N             run/serve-node shutdown grace, 1..600000 (default 5000)
   --native-segments DIR    opt-in LLVM Owned async/Actor segments (Windows x64)
@@ -126,7 +127,7 @@ struct Arguments{
 fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
  let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
- let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut allow_io=false;
+ let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut allow_io=true;
  let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
  let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
  let mut heartbeat=None;let mut node_dead=None;
@@ -160,7 +161,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
     }
     "--observer"=>{index+=1;let addr=args.get(index).ok_or("--observer requires IP:PORT")?.parse().map_err(|_|"invalid Observer listen address")?;
      if result.runtime.observer.replace(addr).is_some(){return Err("duplicate --observer".into());}}
-    "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--check"=>result.runtime.check_only=true,
+    "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--no-io"=>allow_io=false,"--check"=>result.runtime.check_only=true,
     "--service"=>{if result.runtime.service.is_some(){return Err("duplicate --service".into());}result.runtime.service=Some(Default::default());},
     "--control-stdin"=>{if result.control_stdin{return Err("duplicate --control-stdin".into());}result.control_stdin=true;},
     "--service-status-ms"=>{
@@ -329,7 +330,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
   result.spawn.validate().map_err(|errors|errors[0].message.clone())?;
  }
  if result.module_root.is_some()&&result.command!="shell"{return Err("--module-root is only available with shell".into());}
- if result.command=="shell"&&(actor.is_some()||handler.is_some()||!call_args.is_empty()||allow_io||io_root.is_some()||!result.request_checks.is_empty()||
+ if result.command=="shell"&&(actor.is_some()||handler.is_some()||!call_args.is_empty()||!result.request_checks.is_empty()||
     args.iter().any(|arg|matches!(arg.as_str(),"--max-actors"|"--mailbox-capacity"))){
   return Err("shell infers suspension automatically; Actor and I/O options require run or serve".into());
  }
@@ -372,7 +373,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  if result.runtime.actor.is_some()&&(result.command=="run-project"||result.command=="eval"&&!result.program){
   return Err("Actor selection requires run or eval --program; start project Actors from async main".into());
  }
- if io_root.is_some()&&!allow_io{return Err("--io-root requires --allow-io".into());}
+ if io_root.is_some()&&!allow_io{return Err("--io-root cannot be combined with --no-io".into());}
  if result.runtime.max_actors==0{return Err("--max-actors must be >=1".into());}
  if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
@@ -726,5 +727,33 @@ mod atom_limit_option_tests{
    let args=["serve","main.cer","--actor","Worker","--max-atoms",invalid].map(str::to_owned);
    assert!(arguments(&args).is_err());
   }
+ }
+}
+
+#[cfg(test)]
+mod io_option_tests{
+ use super::*;
+ #[test]
+ fn cli_enables_io_by_default_and_allows_shell_io_root_and_no_io(){
+  let run_default=["run","main.cer"].map(str::to_owned);
+  assert!(arguments(&run_default).ok().unwrap().runtime.io.is_some());
+
+  let shell_default=["shell"].map(str::to_owned);
+  assert!(arguments(&shell_default).ok().unwrap().runtime.io.is_some());
+
+  let shell_root=["shell","--io-root","/tmp"].map(str::to_owned);
+  assert_eq!(arguments(&shell_root).ok().unwrap().runtime.io.unwrap().root,std::path::PathBuf::from("/tmp"));
+
+  let no_io=["run","main.cer","--no-io"].map(str::to_owned);
+  assert!(arguments(&no_io).ok().unwrap().runtime.io.is_none());
+
+  let shell_no_io=["shell","--no-io"].map(str::to_owned);
+  assert!(arguments(&shell_no_io).ok().unwrap().runtime.io.is_none());
+
+  let compat=["run","main.cer","--allow-io"].map(str::to_owned);
+  assert!(arguments(&compat).ok().unwrap().runtime.io.is_some());
+
+  let conflict=["run","main.cer","--no-io","--io-root","/tmp"].map(str::to_owned);
+  assert!(arguments(&conflict).is_err());
  }
 }
