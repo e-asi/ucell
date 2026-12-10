@@ -118,6 +118,7 @@ pub(super) struct RuntimeHelperIds {
     atomic_u64: Option<FuncId>,
     pdict_get_u64_bytes: Option<FuncId>,
     table_get_u64_bytes: Option<FuncId>,
+    table_get_len_bytes: Option<FuncId>,
     heap_unpack: Option<FuncId>,
     deep_clone: Option<FuncId>,
     codec: Option<FuncId>,
@@ -209,6 +210,7 @@ impl RuntimeHelperIds {
             atomic_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
+            table_get_len_bytes: None,
             heap_unpack: None,
             deep_clone: None,
             codec: None,
@@ -529,6 +531,10 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.pdict_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
     }
+    fn id_table_get_len_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.table_get_len_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_get_len_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
     fn id_table_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.table_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
@@ -639,6 +645,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     atomic_u64: Option<FuncRef>,
     pdict_get_u64_bytes: Option<FuncRef>,
     table_get_u64_bytes: Option<FuncRef>,
+    table_get_len_bytes: Option<FuncRef>,
     heap_unpack: Option<FuncRef>,
     deep_clone: Option<FuncRef>,
     codec: Option<FuncRef>,
@@ -730,6 +737,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             atomic_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
+            table_get_len_bytes: None,
             heap_unpack: None,
             deep_clone: None,
             codec: None,
@@ -1515,6 +1523,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_pdict_erase_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.pdict_erase_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn table_get_len_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.table_get_len_bytes { return r; }
+        let id = self.ids.id_table_get_len_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.table_get_len_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_table_get_len_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.table_get_len_bytes(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn table_get_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4043,6 +4062,97 @@ fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) 
 /// Detects `PdictGet` / `TableGet` calls whose `Result<Option<Binary>, String>` flows
 /// exclusively through `Ok -> opt -> Some -> bin -> BinaryUnpackU64(bin, little_const)`.
 /// Returns `(get_dest_reg -> (bin_reg, little_u8), unpack_dest_reg -> bin_reg)`.
+fn find_fused_get_len(
+    func: &Function,
+) -> (
+    std::collections::HashSet<usize>,
+    std::collections::HashSet<usize>,
+) {
+    use super::host_call::DirectTableOp;
+    let n = func.kinds.len();
+    let mut ok_extract: Vec<Option<usize>> = vec![None; n];
+    let mut ok_extract_bad: Vec<bool> = vec![false; n];
+    let mut some_extract: Vec<Option<usize>> = vec![None; n];
+    let mut some_extract_bad: Vec<bool> = vec![false; n];
+    let mut bin_has_len: Vec<bool> = vec![false; n];
+    let mut bin_bad: Vec<bool> = vec![false; n];
+    let mut get_sites: Vec<usize> = Vec::new();
+
+    for block in &func.blocks {
+        for op in &block.operations {
+            if let Op::Call { dest, name, .. } = op {
+                if matches!(
+                    super::host_call::direct_table_op(name),
+                    Some(DirectTableOp::TableGet { .. })
+                ) {
+                    get_sites.push(dest.0);
+                }
+            }
+            match op {
+                Op::Test { .. } => {}
+                Op::Extract { dest, source, variant } => {
+                    let is_ok = matches!(variant, celc_mir::sum_layout::SumVariant::Ok);
+                    let is_err = matches!(variant, celc_mir::sum_layout::SumVariant::Err);
+                    let is_some = matches!(variant, celc_mir::sum_layout::SumVariant::Some);
+                    if is_ok {
+                        if ok_extract[source.0].is_some() { ok_extract_bad[source.0] = true; }
+                        else { ok_extract[source.0] = Some(dest.0); }
+                    } else if !is_err {
+                        ok_extract_bad[source.0] = true;
+                    }
+                    if is_some {
+                        if some_extract[source.0].is_some() { some_extract_bad[source.0] = true; }
+                        else { some_extract[source.0] = Some(dest.0); }
+                    } else {
+                        some_extract_bad[source.0] = true;
+                    }
+                    bin_bad[source.0] = true;
+                }
+                Op::Len { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                    bin_has_len[source.0] = true;
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        ok_extract_bad[r.0] = true;
+                        some_extract_bad[r.0] = true;
+                        bin_bad[r.0] = true;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                ok_extract_bad[r.0] = true;
+                some_extract_bad[r.0] = true;
+                bin_bad[r.0] = true;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    ok_extract_bad[r.0] = true;
+                    some_extract_bad[r.0] = true;
+                    bin_bad[r.0] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut get_set = std::collections::HashSet::new();
+    let mut bin_set = std::collections::HashSet::new();
+    for res_r in get_sites {
+        if ok_extract_bad[res_r] { continue; }
+        let Some(opt_r) = ok_extract[res_r] else { continue };
+        if some_extract_bad[opt_r] { continue; }
+        let Some(bin_r) = some_extract[opt_r] else { continue };
+        if bin_bad[bin_r] || !bin_has_len[bin_r] { continue; }
+        get_set.insert(res_r);
+        bin_set.insert(bin_r);
+    }
+    (get_set, bin_set)
+}
+
 fn find_fused_get_unpack_u64(
     func: &Function,
 ) -> (
@@ -5122,6 +5232,7 @@ pub(super) fn compile_function(
 
     let dead_ok_results = find_dead_ok_results(func, &live_regs);
     let (fused_get_map, fused_unpack_map) = find_fused_get_unpack_u64(func);
+    let (fused_get_len_sites, fused_get_len_bins) = find_fused_get_len(func);
     let mut fused_get_is8: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
@@ -6444,6 +6555,9 @@ pub(super) fn compile_function(
                                     let flags = u8::from(ordered) | (little << 1);
                                     let fval = builder.ins().iconst(types::I8, i64::from(flags));
                                     (helpers.call_table_get_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fval]), 2i64)
+                                } else if dest.is_some_and(|d| fused_get_len_sites.contains(&d.0)) {
+                                    let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
+                                    (helpers.call_table_get_len_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
                                 } else {
                                     let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
                                     (helpers.call_table_get_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
@@ -7511,6 +7625,10 @@ pub(super) fn compile_function(
                         }
                     }
                     if let Op::Len { dest, source } = other {
+                        if fused_get_len_bins.contains(&source.0) {
+                            regs[dest.0] = vec![regs[source.0][0]];
+                            continue;
+                        }
                         if let Some(&(_, sub_len)) = ephemeral_bin_slices.get(source) {
                             regs[dest.0] = vec![sub_len];
                             continue;

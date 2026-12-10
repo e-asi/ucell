@@ -636,6 +636,26 @@ impl Registry {
     }
 
     #[inline]
+    pub(crate) fn table_get_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        ordered: bool,
+        key: &[u8],
+    ) -> Result<Option<u64>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let out = match (&entry.table, ordered) {
+            (reclaim::ManagedTable::Set(t), false) => t.get_len(key).map(|n| n as u64),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.get_len(key).map(|n| n as u64),
+            _ => return Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        Ok(out)
+    }
+
+    #[inline]
     pub(crate) fn table_get_u64_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,

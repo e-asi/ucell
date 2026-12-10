@@ -42,12 +42,12 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice()})
+  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),inline_host_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice()})
  }
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -85,11 +85,21 @@ impl Plan{
   // Eager request execution holds the caller's execution lock. Only a
   // verified local MIR leaf without generic calls may run there; helper,
   // NIF, host-effect and inline Actor calls retain normal queued execution.
-  let sync_local_handlers=handlers.iter().filter_map(|(id,exe)|{
+  let sync_local_handlers:BTreeSet<u32>=handlers.iter().filter_map(|(id,exe)|{
    use celc_mir::nested::Op;
    (owned_async::Frame::is_single_segment_complete(exe)&&
     exe.program().entry().segments()[0].function.blocks.iter().all(|block|
      block.operations.iter().all(|op|!matches!(op,Op::Call{..}|Op::CallUnit{..}))))
+    .then_some(*id)
+  }).collect();
+  let inline_host_handlers:BTreeSet<u32>=handlers.iter().filter_map(|(id,exe)|{
+   use celc_mir::nested::Op;
+   (sync_local_handlers.contains(id) || (owned_async::Frame::is_single_segment_complete(exe)&&
+    exe.program().entry().segments()[0].function.blocks.iter().all(|block|
+     block.operations.iter().all(|op|match op{
+      Op::Call{name,..}|Op::CallUnit{name,..}=>celc_async_mir::owned::table_point_callee(name).is_some(),
+      _=>true,
+     }))))
     .then_some(*id)
   }).collect();
   let hot_state_eligible=contract.state.iter().all(|f|!celc_mir::owned_boundary::contains_carrier(&f.shape));
@@ -97,7 +107,7 @@ impl Plan{
    f.shape,celc_mir::sum_layout::ValueShape::I64|celc_mir::sum_layout::ValueShape::U64|celc_mir::sum_layout::ValueShape::Bool
   ));
   let leaves:Box<[Option<local_leaf::Leaf>]>=contract.handlers.iter().map(|h|handlers.get(&h.id).and_then(|exe|local_leaf::Leaf::prepare(exe,h,&contract))).collect();
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,leaves})
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -738,17 +748,9 @@ impl Actor{
  /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
  pub(crate) fn plan_uses_wait_any(&self)->bool{self.plan.uses_wait_any}
  pub(crate) fn is_sync_leaf(&self,handler:u32)->bool{self.plan.sync_local_handlers.contains(&handler)}
+ #[inline]
  pub(crate) fn is_inline_host_eligible(&self,handler:u32)->bool{
-  if self.plan.sync_local_handlers.contains(&handler){return true;}
-  let Some(exe)=self.plan.handlers.get(&handler) else{return false;};
-  if !owned_async::Frame::is_single_segment_complete(exe){return false;}
-  use celc_mir::nested::Op;
-  exe.program().entry().segments()[0].function.blocks.iter().all(|block|
-   block.operations.iter().all(|op|match op{
-    Op::Call{name,..}|Op::CallUnit{name,..}=>celc_async_mir::owned::table_point_callee(name).is_some(),
-    _=>true,
-   })
-  )
+  self.plan.inline_host_handlers.contains(&handler)
  }
  pub(crate) fn try_call_callback(
   &mut self,
@@ -839,10 +841,10 @@ impl Actor{
   let eligible=self.plan.sync_local_handlers.contains(&handler)
    ||(send_host.is_some()&&self.is_inline_host_eligible(handler));
   if !eligible||!self.can_fast_direct(){return Ok(None);}
-  let out_shape=self.plan.signature(handler).and_then(|s|s.output.as_ref()).cloned();
   match self.try_run_local_sync_with_host(handler,args,opts,budget,send_host)?{
    SyncLocalOutcome::Completed(Ok(reply_opt))=>{
-    let wire=match (out_shape.as_ref(),reply_opt){
+    let out_shape=self.plan.signature(handler).and_then(|s|s.output.as_ref());
+    let wire=match (out_shape,reply_opt){
      (Some(shape),Some(val))=>match encode_typed(shape,&val){
       Ok(w)=>w,
       Err(e)=>return Ok(Some((Invocation::failed(invalid(e.0),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
@@ -1430,6 +1432,9 @@ impl Actor{
      return Ok(SyncLocalOutcome::Fallback);
     };
     frame.set_reusable(true);
+    if let Some(step)=frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
+     direct_step=Some(step);
+    }
     self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false}));
    }
    let was_direct=direct_step.is_some();
@@ -1447,6 +1452,9 @@ impl Actor{
      self.record_unreported_stats();
      match reply{
       Some(Value::Record(mut values))=>{
+       if has_output&&state_len==0&&values.len()==1{
+        return Ok(SyncLocalOutcome::Completed(Ok(values.into_iter().next())));
+       }
        if has_output&&state_len==1&&values.len()==2{
         let mut it=values.into_iter();
         let ret=it.next();

@@ -193,6 +193,18 @@ impl SnapshotTable {
             .map(|(_, row)| row.clone())
     }
 
+    /// Zero-clone point lookup returning the value byte length directly under the shard read lock.
+    #[inline]
+    pub fn get_len(&self, key: &[u8]) -> Option<usize> {
+        let hash = self.shard_hash.hash_one(key);
+        let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
+        self.shards[shard].0.read()
+            .entries
+            .raw_entry_v1()
+            .from_key_hashed_nocheck(hash, key)
+            .map(|(_, row)| row.bytes.len())
+    }
+
     /// Zero-clone point lookup decoding an 8-byte integer value directly under the shard read lock.
     /// Returns `None` if key is missing, `Some(None)` if value length != 8, `Some(Some(v))` otherwise.
     #[inline]

@@ -227,7 +227,20 @@ impl OrderedSetTable {
         pt.tree.get(key).cloned()
     }
 
+    /// Zero-clone point lookup returning the value byte length directly under the read lock.
     #[inline]
+    pub fn get_len(&self, key: &[u8]) -> Option<usize> {
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                return pt.tree.get(key).map(|row| row.bytes.len());
+            }
+        }
+        let idx = read(&self.index.0);
+        let pt = read(&idx[partition(&idx, key)].state.0);
+        pt.tree.get(key).map(|row| row.bytes.len())
+    }
+
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<Option<u64>> {
         let decode = |row: &Row| -> Option<u64> {
             let bytes = row.bytes.as_slice();

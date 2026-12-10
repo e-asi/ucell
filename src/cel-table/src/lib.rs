@@ -175,9 +175,15 @@ impl<T> StripedRwLock<T> {
     #[inline(always)]
     pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
         let slot = thread_stripe();
+        let mut spins = 0u32;
         loop {
             while self.writer.load(Ordering::Acquire) {
-                std::hint::spin_loop();
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if !self.writer.load(Ordering::SeqCst) {

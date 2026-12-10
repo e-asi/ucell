@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LEASE_CHUNK: usize = 64;
+const FIRE_BATCH: usize = 128;
 
 type Action = Box<dyn FnOnce() + Send + 'static>;
 type TicketHandler = Arc<dyn Fn(u64) + Send + Sync + 'static>;
@@ -60,6 +61,7 @@ struct ShardState {
 struct WorkerShard {
     state: Mutex<ShardState>,
     wake: DeadlineParker,
+    insert_seq: AtomicUsize,
 }
 
 struct Shared {
@@ -178,6 +180,7 @@ impl ShardedTimerService {
                     stopping: false,
                 }),
                 wake: DeadlineParker::default(),
+                insert_seq: AtomicUsize::new(0),
             })
             .collect();
         let shared = Arc::new(Shared {
@@ -251,6 +254,7 @@ impl ShardedTimerService {
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
                 let handle = state.wheel.insert(deadline, TimerEntry::Ticket(ticket));
+                shard.insert_seq.fetch_add(1, Ordering::Release);
                 let wake = match state.sleep {
                     WorkerSleep::Awake => false,
                     WorkerSleep::ParkedInfinite => {
@@ -298,6 +302,7 @@ impl ShardedTimerService {
                     deadline,
                     TimerEntry::Action(task.take().expect("task owned by admission")),
                 );
+                shard.insert_seq.fetch_add(1, Ordering::Release);
                 let wake = match state.sleep {
                     WorkerSleep::Awake => false,
                     WorkerSleep::ParkedInfinite => {
@@ -409,9 +414,11 @@ impl Drop for ShardedTimerService {
 
 fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
     let shard = &shared.shards[shard_idx];
-    let mut fired = Vec::with_capacity(1);
+    let mut fired = Vec::with_capacity(FIRE_BATCH);
+    let mut hot = false;
     loop {
-        let action = {
+        fired.clear();
+        let spin_obs = {
             let mut state = lock(&shard.state);
             state.sleep = WorkerSleep::Awake;
             if state.stopping {
@@ -420,14 +427,15 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
             let next = state.wheel.next_due();
             let now = Instant::now();
             if next.is_some_and(|at| at <= now) {
-                fired.clear();
-                state.wheel.expire_due(now, 1, &mut fired);
-                let popped = fired.pop();
-                if popped.is_some() {
-                    shared.release_slot(&mut state, 1);
+                let count = state.wheel.expire_due(now, FIRE_BATCH, &mut fired);
+                if count > 0 {
+                    shared.release_slot(&mut state, count);
                 }
-                popped
+                None
+            } else if next.is_none() && hot {
+                Some(shard.insert_seq.load(Ordering::Acquire))
             } else {
+                hot = false;
                 state.sleep = match next {
                     Some(at) => WorkerSleep::ParkedUntil(at),
                     None => WorkerSleep::ParkedInfinite,
@@ -437,17 +445,43 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
                 None
             }
         };
-        if let Some(entry) = action {
-            match entry {
-                TimerEntry::Action(action) => {
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-                        discard_untrusted(payload);
+        if let Some(obs) = spin_obs {
+            let mut arrived = false;
+            for _ in 0..32 {
+                if shard.insert_seq.load(Ordering::Acquire) != obs {
+                    arrived = true;
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if !arrived {
+                for _ in 0..4 {
+                    thread::yield_now();
+                    if shard.insert_seq.load(Ordering::Acquire) != obs {
+                        arrived = true;
+                        break;
                     }
                 }
-                TimerEntry::Ticket(ticket) => {
-                    if let Some(handler) = &shared.on_ticket {
-                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(ticket))) {
+            }
+            if !arrived {
+                hot = false;
+            }
+            continue;
+        }
+        if !fired.is_empty() {
+            hot = true;
+            for entry in fired.drain(..) {
+                match entry {
+                    TimerEntry::Action(action) => {
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
                             discard_untrusted(payload);
+                        }
+                    }
+                    TimerEntry::Ticket(ticket) => {
+                        if let Some(handler) = &shared.on_ticket {
+                            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(ticket))) {
+                                discard_untrusted(payload);
+                            }
                         }
                     }
                 }

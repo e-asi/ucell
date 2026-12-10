@@ -1769,6 +1769,7 @@ impl CompiledProgram {
                 "cel_jit_atomic_u64" => Some(host_call::jit_atomic_u64 as *const u8),
                 "cel_jit_pdict_get_u64_bytes" => Some(host_call::jit_pdict_get_u64_bytes as *const u8),
                 "cel_jit_table_get_u64_bytes" => Some(host_call::jit_table_get_u64_bytes as *const u8),
+                "cel_jit_table_get_len_bytes" => Some(host_call::jit_table_get_len_bytes as *const u8),
                 "cel_jit_cons_pack" => Some(heap_cells::jit_cons_pack as *const u8),
                 "cel_jit_heap_unpack" => Some(heap_cells::jit_heap_unpack as *const u8),
                 "cel_jit_deep_clone" => Some(jit_deep_clone as *const u8),

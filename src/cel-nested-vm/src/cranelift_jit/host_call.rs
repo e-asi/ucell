@@ -1809,6 +1809,69 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
     write_result_opt_u64_unmetered(ctx, res)
 }
 
+pub(super) extern "C" fn jit_table_get_len_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    ordered: u8,
+) -> u8 {
+    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let ordered = ordered != 0;
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some((owner, reg)) = ctx_ro.table_registry {
+            let cached_hit = ctx_ro
+                .cached_table
+                .as_ref()
+                .filter(|s| s.id == id && !s.is_closed());
+            if let Some(slot) = cached_hit {
+                crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
+            } else {
+                let slot_opt = reg.clone_table_slot(id);
+                let r = if let Some(ref slot) = slot_opt {
+                    crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                };
+                unsafe { (*raw).cached_table = slot_opt; }
+                r
+            }
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.table_get_raw(ordered, id, key) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r.map(|opt| opt.map(|b| b.len() as u64))
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(len)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = len;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    0
+}
+
 pub(super) extern "C" fn jit_table_get_u64_bytes(
     raw: *mut JitContext,
     id: u64,

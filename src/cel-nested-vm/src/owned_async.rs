@@ -553,6 +553,9 @@ impl HelperJit{
      }
     }
    }
+   if kind==HelperKind::TablePoint && acyclic{
+    kind=HelperKind::TablePointBounded;
+   }
    seg_meta.push(EntryMeta{kind,acyclic,has_print});
   }
   let seg_count=segments.len();
