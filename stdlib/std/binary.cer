@@ -1,5 +1,5 @@
 //! 二进制字节串的边界检查、拼接与编码。
-module std_binary.
+module binary.
 export_all.
 
 /// 返回字节数。

@@ -55,7 +55,7 @@ domain::math::module_info('debug_info').
 
 ## 在运行中的 VM 加载模块
 
-`std::code` 的操作均返回 `Result<成功类型,String>`。可以直接调用，也可以导入 `std.code` 并使用 `std_code:ensure_loaded("peer")`。每个 VM 独立保存搜索路径和加载版本，首次运行代码管理操作时才启动工作线程。
+`code` 的操作均返回 `Result<成功类型,String>`。可以直接调用 `code:ensure_loaded("peer")`，也可以显式导入 `import code;`。每个 VM 独立保存搜索路径和加载版本，首次运行代码管理操作时才启动工作线程。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -68,7 +68,7 @@ domain::math::module_info('debug_info').
 | `apply(module, function, arguments)` | 同步动态调用公开、具体导出函数（无需 `await`）。`module` 与 `function` 为 `atom`，`arguments` 为 `Vec<Term>`（也支持字面量列表语法糖如 `[20, 22]`），返回 `Result<Term, String>`；首次命中未加载模块时自动加载 |
 
 ```rust
-import std.term;
+import term;
 
 fn main() -> Result<Term, String> {
     return std::code::apply('peer', 'calc', [3]);

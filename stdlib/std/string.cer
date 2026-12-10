@@ -1,5 +1,5 @@
 //! UTF-8 字符串常用工具模块。
-module std_string.
+module string.
 export_all.
 
 /// 返回字符串的 UTF-8 字节长度。

@@ -1,5 +1,5 @@
 //! `Result<T, E>` 结果与错误处理辅助模块。
-module std_result.
+module result.
 export_all.
 
 /// 当结果为 `Ok(_)` 时返回 `true`。

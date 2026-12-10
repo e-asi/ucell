@@ -13,41 +13,38 @@ pub(super) fn unresolved(position: usize, reference: Expr, timeout: Expr) -> Exp
     }
 }
 
-impl crate::Parser<'_> {
-    /// Expand at the call site, where the request's nominal handler and reply type are known.
-    pub(super) fn gen_server_call(&mut self, position: usize) -> Result<Expr, Diagnostic> {
-        let mut arguments = self.call_arguments()?;
-        let library_call = |name: &str, arguments| Expr::Call {
-            callee: Box::new(Expr::Field {
-                base: Box::new(Expr::Variable("std_gen_server".into())),
-                name: name.into(),
-            }),
-            arguments,
-        };
-        let timeout = match arguments.len() {
-            2 => library_call("default_timeout_ms", vec![]),
-            3 => arguments.pop().unwrap(),
-            _ => return self.fail("std_gen_server:call expects (actor, message[, timeout_ms])"),
-        };
-        let Some(selector) = message_selector(&arguments[1]).cloned() else {
-            return self.fail("std_gen_server:call expects an Actor::Handler(...) message");
-        };
-        let call = |name: &str, arguments| Expr::Call {
-            callee: Box::new(Expr::Variable(name.into())), arguments,
-        };
-        let binding = format!("{}{position}_request", crate::RECEIVE_BINDING_PREFIX);
-        let local = Expr::Variable(binding.clone());
-        let reply = call("receive", vec![local.clone(), selector, timeout]);
-        let success = library_call("finish_call", vec![local.clone(), reply]);
-        let failure = call("Err", vec![call("std_gen_server::CallError::Exit", vec![local])]);
-        Ok(Expr::Case {
-            scrutinee: Box::new(call("try_request", arguments)),
-            arms: vec![
-                MatchArm { pattern: Pattern::Variant { name: "Ok".into(), binding: Some(binding.clone()) }, body: vec![Statement::Expr(success)] },
-                MatchArm { pattern: Pattern::Variant { name: "Err".into(), binding: Some(binding) }, body: vec![Statement::Expr(failure)] },
-            ],
-        })
-    }
+/// Expand the builtin GenServer request after its module has been identified.
+pub fn expand_gen_server_call(mut arguments: Vec<Expr>) -> Result<Expr, &'static str> {
+    let library_call = |name: &str, arguments| Expr::Call {
+        callee: Box::new(Expr::Field {
+            base: Box::new(Expr::Variable("std_gen_server".into())),
+            name: name.into(),
+        }),
+        arguments,
+    };
+    let timeout = match arguments.len() {
+        2 => library_call("default_timeout_ms", vec![]),
+        3 => arguments.pop().unwrap(),
+        _ => return Err("gen_server:call expects (actor, message[, timeout_ms])"),
+    };
+    let Some(selector) = message_selector(&arguments[1]).cloned() else {
+        return Err("gen_server:call expects an Actor::Handler(...) message");
+    };
+    let call = |name: &str, arguments| Expr::Call {
+        callee: Box::new(Expr::Variable(name.into())), arguments,
+    };
+    let binding = format!("{}request", crate::RECEIVE_BINDING_PREFIX);
+    let local = Expr::Variable(binding.clone());
+    let reply = call("receive", vec![local.clone(), selector, timeout]);
+    let success = library_call("finish_call", vec![local.clone(), reply]);
+    let failure = call("Err", vec![call("std_gen_server::CallError::Exit", vec![local])]);
+    Ok(Expr::Case {
+        scrutinee: Box::new(call("try_request", arguments)),
+        arms: vec![
+            MatchArm { pattern: Pattern::Variant { name: "Ok".into(), binding: Some(binding.clone()) }, body: vec![Statement::Expr(success)] },
+            MatchArm { pattern: Pattern::Variant { name: "Err".into(), binding: Some(binding) }, body: vec![Statement::Expr(failure)] },
+        ],
+    })
 }
 
 type Scope = HashMap<String, Option<Expr>>;

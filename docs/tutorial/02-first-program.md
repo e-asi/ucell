@@ -15,13 +15,13 @@ is_due(now_ms: u64, due_ms: u64): bool ->
 
 main(): bool ->
     due_ms = deadline_after(1000, 250),
-    std_io:println_u64(due_ms),
+    io:println_u64(due_ms),
     is_due(1250, due_ms).
 ```
 
 `deadline_after` 的两个参数和返回值都是 `u64`，即 64 位无符号整数。这里用非负整数表示毫秒。箭头后的最后一个表达式给出函数返回值，点结束函数声明。
 
-`main()` 是这个程序的入口。它先算出到期时刻，再调用标准库的 `std_io:println_u64` 打印，最后返回判断结果。函数体里的逗号按顺序连接这三步。
+`main()` 是这个程序的入口。它先算出到期时刻，再调用标准库的 `io:println_u64` 打印，最后返回判断结果。函数体里的逗号按顺序连接这三步。
 
 ## 从命令行运行
 

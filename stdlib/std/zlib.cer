@@ -1,5 +1,5 @@
 //! 仿 Erlang `zlib` 的压缩、解压与校验和模块（底层走受控 Rust 原生 ValueBuiltin + JIT 直调）。
-module std_zlib.
+module zlib.
 export_all.
 
 /// RFC 1950 zlib 压缩（含头与 Adler-32 尾），对应 Erlang `zlib:compress/1`。

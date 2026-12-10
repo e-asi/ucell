@@ -3,18 +3,18 @@
 
 actor SupervisorHeir {
     Id(): Result<u64, String> ->
-        std_table:self_id().
+        table:self_id().
     UpdateConfig(table: u64, key: Binary, val: Binary): Result<bool, String> ->
-        std_table:put(table, key, val).
+        table:put(table, key, val).
 }
 
 actor ConfigOwner {
     Init(heir_id: u64): Result<u64, String> ->
-        t = std_table:new(64, 16384)?,
-        assert(std_table:put(t, <<"env">>, <<"prod">>)?),
-        assert(std_table:set_access(t, "protected")?),
-        assert(std_table:register_name(t, "app_config")?),
-        assert(std_table:set_heir(t, heir_id)?),
+        t = table:new(64, 16384)?,
+        assert(table:put(t, <<"env">>, <<"prod">>)?),
+        assert(table:set_access(t, "protected")?),
+        assert(table:register_name(t, "app_config")?),
+        assert(table:set_heir(t, heir_id)?),
         Ok(t).
 }
 
@@ -26,31 +26,31 @@ main(): Result<u64, String> ->
     cfg = call(owner, ConfigOwner::Init(heir_id))?,
     stop(owner, ConfigOwner),
     // owner 退出后表自动移交给 heir，数据与命名表继续有效
-    assert(std_table:owner_id(cfg)? == heir_id),
+    assert(table:owner_id(cfg)? == heir_id),
     assert(call(heir, SupervisorHeir::UpdateConfig(cfg, <<"env">>, <<"v2">>))?),
-    assert(case std_table:lookup_name("app_config")? of Some(h) -> h == cfg; None -> false end),
+    assert(case table:lookup_name("app_config")? of Some(h) -> h == cfg; None -> false end),
 
     // 2. ordered_set 表：有序导航、前缀扫描与区间查询
-    idx = std_ordered_set_table:new(64, 16384)?,
-    assert(std_ordered_set_table:put(idx, <<"user:02">>, <<"bob">>)?),
-    assert(std_ordered_set_table:put(idx, <<"user:01">>, <<"alice">>)?),
-    assert(std_ordered_set_table:put(idx, <<"user:03">>, <<"carol">>)?),
-    users = std_ordered_set_table:prefix(idx, <<"user:">>, 10)?,
+    idx = ordered_set_table:new(64, 16384)?,
+    assert(ordered_set_table:put(idx, <<"user:02">>, <<"bob">>)?),
+    assert(ordered_set_table:put(idx, <<"user:01">>, <<"alice">>)?),
+    assert(ordered_set_table:put(idx, <<"user:03">>, <<"carol">>)?),
+    users = ordered_set_table:prefix(idx, <<"user:">>, 10)?,
 
     // 3. bag 表（一键多不重复值）与 duplicate_bag 表（允许重复值）
-    tags = std_bag_table:new(64, 8192)?,
-    assert(std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
-    assert(not std_bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
-    assert(std_bag_table:insert(tags, <<"post:1">>, <<"cel">>)?),
+    tags = bag_table:new(64, 8192)?,
+    assert(bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
+    assert(not bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
+    assert(bag_table:insert(tags, <<"post:1">>, <<"cel">>)?),
 
-    events = std_duplicate_bag_table:new(64, 8192)?,
-    assert(std_duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
-    assert(std_duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
+    events = duplicate_bag_table:new(64, 8192)?,
+    assert(duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
+    assert(duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
 
-    total = len(users) + std_bag_table:size(tags)? + std_duplicate_bag_table:size(events)?,
-    assert(std_ordered_set_table:close(idx)?),
-    assert(std_bag_table:close(tags)?),
-    assert(std_duplicate_bag_table:close(events)?),
+    total = len(users) + bag_table:size(tags)? + duplicate_bag_table:size(events)?,
+    assert(ordered_set_table:close(idx)?),
+    assert(bag_table:close(tags)?),
+    assert(duplicate_bag_table:close(events)?),
     stop(heir, SupervisorHeir),
     print("ets-tables total="),
     print_u64(total),

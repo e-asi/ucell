@@ -2,7 +2,7 @@
 //!
 //! 独立于 4 张核心 Erlang ETS 表；读路径仅持分片读锁并使用原子 Relaxed 更新访问时间戳，
 //! 写路径在达到条目或字节上限时自动按采样 LRU 淘汰最冷或已过期条目。
-module std_cache_table.
+module cache_table.
 export_all.
 
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->

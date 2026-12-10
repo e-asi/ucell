@@ -1,23 +1,23 @@
 roundtrip(): Result<bool, String> ->
-    tuple = std_term:empty_tuple(),
-    tuple = std_term:tuple_push(tuple, std_term:nil())?,
-    tuple = std_term:tuple_push(tuple, std_term:bool(true))?,
-    tuple = std_term:tuple_push(tuple, std_term:int(-42))?,
-    tuple = std_term:tuple_push(tuple, std_term:uint(18446744073709551615))?,
-    tuple = std_term:tuple_push(tuple, std_term:float(-0.0))?,
-    tuple = std_term:tuple_push(tuple, std_term:atom('custom'))?,
-    tuple = std_term:tuple_push(tuple, std_term:str("中文"))?,
-    tuple = std_term:tuple_push(tuple, std_term:bin(<<0, 255>>))?,
-    list = std_term:push(std_term:empty_list(), tuple)?,
-    root = std_term:put(std_term:empty_map(), 'custom', list)?,
-    wire = std_term:term_to_binary(root)?,
-    case std_term:binary_to_term(clone(wire)) of
+    tuple = term:empty_tuple(),
+    tuple = term:tuple_push(tuple, term:nil())?,
+    tuple = term:tuple_push(tuple, term:bool(true))?,
+    tuple = term:tuple_push(tuple, term:int(-42))?,
+    tuple = term:tuple_push(tuple, term:uint(18446744073709551615))?,
+    tuple = term:tuple_push(tuple, term:float(-0.0))?,
+    tuple = term:tuple_push(tuple, term:atom('custom'))?,
+    tuple = term:tuple_push(tuple, term:str("中文"))?,
+    tuple = term:tuple_push(tuple, term:bin(<<0, 255>>))?,
+    list = term:push(term:empty_list(), tuple)?,
+    root = term:put(term:empty_map(), 'custom', list)?,
+    wire = term:term_to_binary(root)?,
+    case term:binary_to_term(clone(wire)) of
         Ok(_) -> return Ok(false); Err(_) -> begin end
     end,
     allowed: Vec<atom> = vec_new(),
     vec_push(allowed, 'custom'),
-    restored = std_term:binary_to_term_with_atoms(clone(wire), allowed)?,
-    again = std_term:term_to_binary(restored)?,
-    Ok(case std_term:binary_to_term(<<85, 67, 84, 1, 0, 0>>) of
+    restored = term:binary_to_term_with_atoms(clone(wire), allowed)?,
+    again = term:term_to_binary(restored)?,
+    Ok(case term:binary_to_term(<<85, 67, 84, 1, 0, 0>>) of
         Ok(_) -> false; Err(_) -> len(wire) == len(again) andalso std::binary::starts_with(wire, again) end).
 main(): i64 -> case roundtrip() of Ok(true) -> 0; _ -> 1 end.

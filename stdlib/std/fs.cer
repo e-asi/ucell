@@ -1,5 +1,5 @@
-//! 受控异步文件 I/O 模块（运行时需启用 `--allow-io`，可用 `--io-root` 限定根目录）。
-module std_fs.
+//! 受控异步文件 I/O 模块。CLI 默认启用 I/O，可用 `--io-root DIR` 限定文件根目录。
+module fs.
 export_all.
 
 /// 使用 512 KiB 读取上限。宿主限额更低时用 read_limited。返回 `Binary`。

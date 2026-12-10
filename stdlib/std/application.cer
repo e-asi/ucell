@@ -1,5 +1,5 @@
 //! OTP 应用（`Application`）生命周期、环境配置与优雅停机模块。
-module std_application.
+module application.
 export_all.
 
 /// 应用启动模式（正常启动 / 接管 / 故障转移）。

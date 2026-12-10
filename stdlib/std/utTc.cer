@@ -1,6 +1,6 @@
 //! 测量回调的单调时间、延迟分布、吞吐量和调用方指定的内存指标。
 //! 时间以纳秒输出，耗时包含回调分派、计时边界和实际挂起等待。短工作负载可先合并成批次。
-module std_ut_tc.
+module utTc.
 export [Stats, Memory, Timed, Measured, TimedMemory, tc/1, tc/2, tc/3, tc_parallel/4, summarize/2, tm/3, tmc/3, table_bytes/0,
         compare/2, to_file/2, to_shell/1].
 
@@ -23,16 +23,16 @@ actor MeasureWorker {
 
 /// 测量单次回调，返回耗时和回调结果。
 fn tc<T>(job: Fn<Result<T, String>>) -> Result<Timed<T>, String> {
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     value = job()?;
-    return Ok(Timed { elapsed_ns: std_time:monotonic_ns() - start, value: value });
+    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value });
 }
 
 /// 以一个参数运行回调并测量耗时。
 fn tc<A, T>(job: Fn<A, Result<T, String>>, argument: A) -> Result<Timed<T>, String> {
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     value = job(argument)?;
-    return Ok(Timed { elapsed_ns: std_time:monotonic_ns() - start, value: value });
+    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value });
 }
 
 fn samples(iterations: u64, job: Fn<Result<u64, String>>) -> Result<Vec<u64>, String> {
@@ -50,9 +50,9 @@ fn samples(iterations: u64, job: Fn<Result<u64, String>>) -> Result<Vec<u64>, St
 fn tc(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>) -> Result<Stats, String> {
     if iterations == 0 -> begin return Err("iterations must be positive"); end end
     if warmup > 0 -> begin _ = samples(warmup, clone(job))?; end end
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     durations = samples(iterations, job)?;
-    wall = std_time:monotonic_ns() - start;
+    wall = time:monotonic_ns() - start;
     return summarize(durations, wall);
 }
 
@@ -68,17 +68,17 @@ fn tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u6
     defer { stop_workers(clone(pool)); }
     pending: Vec<Ref> = vec_with_capacity(workers);
     durations: Vec<u64> = vec_with_capacity(workers * iterations);
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     for worker in clone(pool) { vec_push(pending, request(worker, MeasureWorker::Run(iterations, clone(job)))); }
     for ticket in pending {
-        elapsed_ms = (std_time:monotonic_ns() - start) / 1000000;
+        elapsed_ms = (time:monotonic_ns() - start) / 1000000;
         if elapsed_ms >= timeout_ms -> begin return Err("parallel benchmark timed out"); end end
         case receive(ticket, MeasureWorker::Run, timeout_ms - elapsed_ms)? of
             Some(result) -> begin for ns in result? { vec_push(durations, ns); } end;
             None -> begin return Err("parallel benchmark timed out"); end
         end;
     }
-    wall = std_time:monotonic_ns() - start;
+    wall = time:monotonic_ns() - start;
     return summarize(durations, wall);
 }
 
@@ -97,7 +97,7 @@ fn summarize(durations: Vec<u64>, wall: u64) -> Result<Stats, String> {
         if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64"); end end
         sum += ns;
     }
-    sorted = std_lists:sort(durations);
+    sorted = lists:sort(durations);
     rate: Option<u64> = None;
     if wall > 0 andalso count <= 18446744073 -> begin rate = Some(count * 1000000000 / wall); end end
     return Ok(Stats {
@@ -126,16 +126,16 @@ fn tm<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<
 /// 同时测量内存与耗时。内存采样位于计时窗口之外。
 fn tmc<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<Result<u64, String>>) -> Result<TimedMemory<T>, String> {
     first = before()?;
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     value = job()?;
-    ns = std_time:monotonic_ns() - start;
+    ns = time:monotonic_ns() - start;
     last = after()?;
     return Ok(TimedMemory { elapsed_ns: ns, memory: memory(first, last), value: value });
 }
 
 /// 返回同域共享表的逻辑行载荷字节数。
 fn table_bytes() -> Result<u64, String> {
-    {_, _, live_bytes, _} = std_table:memory_stats()?;
+    {_, _, live_bytes, _} = table:memory_stats()?;
     return Ok(live_bytes);
 }
 
@@ -146,5 +146,5 @@ fn compare(base: Stats, candidate: Stats) -> Option<u64> {
     return Some(candidate.wall_ns * 100 / base.wall_ns);
 }
 
-fn to_file(path: String, report: String) -> Result<u64, String> { return std_fs:append_text(path, report); }
+fn to_file(path: String, report: String) -> Result<u64, String> { return fs:append_text(path, report); }
 fn to_shell(report: String) -> void { print(report); }

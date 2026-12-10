@@ -34,7 +34,7 @@ cargo doc --workspace --locked --all-features --no-deps --lib
 | [`cel_net::sockets`](../../target/doc/cel_net/sockets/index.html) | 在同一个 `Reactor` 上提交和轮询请求。操作 ID 对应完成事件，句柄属于所属 reactor。取消部分读写会退役连接。`SocketSlots` 供协议驱动与 TCP/TLS 共享句柄配额。`active_read` 进入主动收包，`pause_read` 保留已读取的半包数据。 |
 | [`cel_tls`](../../target/doc/cel_tls/index.html) | 先构造客户端或服务端配置，再用 `accept` 或 `connect` 包装实现 `Read + Write` 的传输。由调用者驱动握手与就绪事件。 |
 | [`cel_value_runtime::native`](../../target/doc/cel_value_runtime/native/index.html) | `Buffer` 与 `BorrowedBuffer` 按已知 `ValueShape` 管理原生值布局。跨调用传递原生指针时遵守对应类型的内存和所有权约束。 |
-| [`cel_table::snapshots::SnapshotTable`](../../src/cel-table/src/snapshots.rs) | `get` 取得不可变的 `Row` 快照。`put` 和 `remove` 在键所在的分片锁内检查 `Condition`，`update_counter` 对已有大端 i64 做检查溢出的加法。直接使用 Rust 表时由持有者负责释放；.cer 服务包装层管理域配额、Actor 所有权与后台释放。[.cer 表接口](../api/std_table.md) |
+| [`cel_table::snapshots::SnapshotTable`](../../src/cel-table/src/snapshots.rs) | `get` 取得不可变的 `Row` 快照。`put` 和 `remove` 在键所在的分片锁内检查 `Condition`，`update_counter` 对已有大端 i64 做检查溢出的加法。直接使用 Rust 表时由持有者负责释放；.cer 服务包装层管理域配额、Actor 所有权与后台释放。[.cer 表接口](../api/table.md) |
 
 架构文档补充 [I/O 与网络约束](../architecture/README.md)、[Actor 资源生命周期](../architecture/services/常驻Actor服务与请求隔离.md) 和 [TLS 集成](../architecture/services/TLS服务端.md)。仓库内部各 crate 的 `pub` 接口按当前源码版本文档化。C ABI 的版本和兼容性约束见下节。
 

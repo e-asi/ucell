@@ -13,6 +13,16 @@ mod control_lower;
 
 const PREFIX: &str = "__cel_async_session_";
 
+fn check_await_target(callee: &str) -> Result<()> {
+    if crate::builtins::is_io(callee) {
+        return fail(format!("I/O operation {callee} requires the scheduled Shell backend"));
+    }
+    if crate::builtins::is_local_actor(callee) && !crate::shared::external(callee) {
+        return fail("Actor operations require the scheduled Shell backend");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub entry: String,
@@ -330,9 +340,7 @@ fn lower_function(program: &ast::Program, source: &ast::Function, retained: &[Pa
             continue;
         };
         if body.iter().any(has_return) { return fail("early return before a later await is not supported by Shell frames"); }
-        if crate::builtins::is_io(&callee) || crate::builtins::is_local_actor(&callee)&&!crate::shared::external(&callee) {
-            return fail("async Shell currently supports ordinary async functions and timers, not I/O or Actor operations");
-        }
+        check_await_target(&callee)?;
         let target = functions.get(callee.as_str()).copied().ok_or_else(|| Error(format!("Shell await needs a declared signature for {callee}")))?;
         if !target.is_async || !target.type_params.is_empty() || target.params.len() != args.len() {
             return fail("Shell await requires a concrete matching async callee signature");

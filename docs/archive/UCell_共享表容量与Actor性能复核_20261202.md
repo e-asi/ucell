@@ -6,7 +6,7 @@
 
 ## 容量语义
 
-普通 Set、OrderedSet、Bag 和 DuplicateBag 的公开 `new()` 按需增长。容量由可用内存和目标架构地址空间决定。已有的 `new(max_entries,max_bytes)` 继续执行调用者选择的容量。运行域按实际资源统计，取消旧的单表百万条、64 MiB 和同域合计百万条、256 MiB 的固定阈值。CacheTable 的显式容量仍决定何时淘汰。单键 4 KiB、单值 512 KiB、批量接口及运行域句柄数属于不同的接口边界，详见 API。[cel 表 API](../api/std_table.md) · [Erlang/OTP ETS 建表选项](https://www.erlang.org/docs/29/apps/stdlib/ets.html)
+普通 Set、OrderedSet、Bag 和 DuplicateBag 的公开 `new()` 按需增长。容量由可用内存和目标架构地址空间决定。已有的 `new(max_entries,max_bytes)` 继续执行调用者选择的容量。运行域按实际资源统计，取消旧的单表百万条、64 MiB 和同域合计百万条、256 MiB 的固定阈值。CacheTable 的显式容量仍决定何时淘汰。单键 4 KiB、单值 512 KiB、批量接口及运行域句柄数属于不同的接口边界，详见 API。[cel 表 API](../api/table.md) · [Erlang/OTP ETS 建表选项](https://www.erlang.org/docs/29/apps/stdlib/ets.html)
 
 使用真实 .cer 常驻 Actor 调用无参数建表，每批通过公开 put_many 写入 256 笔，末批按实际笔数。成功写入 10,000,000 条，耗时 6.58 秒。满表时进程工作集 999.4 MiB。核对总行数并逐字节读回首、中、末三条，clear 返回被清除的行数，随后 len 为零。[验收源码](../../tests/performance/tables/managed_table_scale.rs)
 

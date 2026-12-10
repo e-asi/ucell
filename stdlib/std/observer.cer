@@ -1,5 +1,5 @@
 //! Start the current VM's browser Observer and return its authenticated URL.
-module std_observer;
+module observer;
 pub async fn start(port:u64=8080)->Result<String,String>{
     return await std::observer::listen(port);
 }

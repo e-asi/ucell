@@ -27,7 +27,7 @@ cel run docs/tutorial/examples/alarm.cer --json
 
 示例安排任务 1 在 25 毫秒后触发，安排任务 2 在 60000 毫秒后触发，然后立即取消任务 2。主程序断言两次取消的返回值分别为 `true` 和 `false`，随后每隔约 10 毫秒查询一次 `Fired()`，最多等 3 秒。报告的 `result.value` 是 `{"variant":"Ok","value":["1"]}`。
 
-`std_timer:sleep` 会挂起当前任务，让运行时在等待期间继续处理其他工作。Cel 能从调用推导出这里的挂起点。用单调时钟计算等待上限，系统校时就不会打乱这段计时。[定时器 API](../api/std_timer.md)
+`timer:sleep` 会挂起当前任务，让运行时在等待期间继续处理其他工作。Cel 能从调用推导出这里的挂起点。用单调时钟计算等待上限，系统校时就不会打乱这段计时。[定时器 API](../api/timer.md)
 
 ## 练习
 

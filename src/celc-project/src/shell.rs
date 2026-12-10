@@ -54,8 +54,9 @@ impl<'a> SnapshotLoader<'a> {
     fn parse_module(&mut self, module: &str, source: &str, target: &Path) -> Result<(Program, celc_parser::MacroDefinitions)> {
         self.visiting.insert(module.into());
         for owner in discovery::scan_macro_module_refs(source) {
-            if owner != module && (standard_module(&owner).is_some() || code_path::which(self.directories,&owner)?.is_some()) {
-                self.visit(code_path::canonical(&owner))?;
+            let owner=code_path::resolve(&owner,self.directories,false)?;
+            if owner != module && (standard_module(owner).is_some() || code_path::which(self.directories,owner)?.is_some()) {
+                self.visit(owner)?;
             }
         }
         celc_parser::parse_module_file_with_macros(source,target,&self.exported_macros).map_err(|errors| Error(errors.into_iter()
@@ -85,12 +86,13 @@ impl<'a> SnapshotLoader<'a> {
             .map_err(|error| Error(format!("module {module}: {error}")))?;
         let (mut program,macros) = self.parse_module(module,&source,&target)?;
         let bundled_alias = matches!(source, Cow::Borrowed(_))
-            && program.module.as_deref() == Some(module.replace('.', "_").as_str());
+            && program.module.as_deref().and_then(canonical_standard_name) == Some(module);
         if program.module.as_deref() != Some(module) && !bundled_alias && !(compiled && program.module.is_none()) {
             return fail(format!("module declaration does not match path: expected {module}, found {:?}", program.module));
         }
-        resolve_standard_imports(&mut program);
+        resolve_standard_imports(&mut program,self.directories,matches!(source,Cow::Borrowed(_)))?;
         for name in discovery::referenced_modules(&program) {
+            if matches!(source,Cow::Borrowed(_)) && canonical_standard_name(&name).is_some(){continue;}
             if valid_module(&name) && name!=module && !program.imports.contains(&name) && code_path::which(self.directories,&name)?.is_some(){program.imports.push(name);}
         }
         self.exported_macros.import_exported(module,&macros);
@@ -135,16 +137,18 @@ impl Snapshot {
         Self::load_on_path(root,&Default::default(),imports,validate_source,None)
     }
     pub fn load_on_path(root:&Path,path:&code_path::CodePath,imports:&[String],validate_source:&dyn Fn(&str)->std::result::Result<(),String>,previous:Option<&Self>)->Result<Self>{
-        let imports: Vec<String> = imports.iter().map(|name| canonical_standard_name(name).unwrap_or(name).to_owned()).collect();
-        let mut unique = HashSet::new();
-        for module in &imports {
-            if !valid_module(module) { return fail("unsafe or invalid module name"); }
-            if !unique.insert(module.as_str()) { return fail(format!("duplicate Shell import {module}")); }
-        }
         let root = root.canonicalize()
             .map_err(|error| Error(format!("cannot canonicalize project root: {error}")))?;
         if !root.is_dir() { return fail("project root must be a directory"); }
         let directories=path.directories(Some(&root))?;
+        let mut unique = HashSet::new();
+        let mut resolved = Vec::new();
+        for name in imports {
+            if !valid_module(name) { return fail("unsafe or invalid module name"); }
+            let key=code_path::resolve(name,&directories,false)?;
+            if unique.insert(key){resolved.push(key.to_owned());}
+        }
+        let imports = resolved;
         let mut loader = SnapshotLoader::new(&directories, validate_source, previous);
         for module in &imports { loader.visit(module)?; }
         let modules = loader.modules;
@@ -168,7 +172,8 @@ impl Snapshot {
         for (module, table) in &types {
             for (name, export) in table {
                 trusted_types.insert(export.symbol.clone(), export.clone());
-                display_types.insert(export.symbol.clone(), format!("{}::{name}", module.replace('.', "::")));
+                let owner = code_path::display_name(module, |short| types.contains_key(short));
+                display_types.insert(export.symbol.clone(), format!("{}::{name}", owner.replace('.', "::")));
             }
         }
         Ok(Self { root, imports, source_bytes:loader.source_bytes, exported_macros:loader.exported_macros, modules, functions, types, linked, trusted_types, display_types })
@@ -183,6 +188,11 @@ impl Snapshot {
     }
 
     pub fn link_shell_with_selectors(&self, program: &Program, selectors: &mut celc_parser::ReplySelectors) -> Result<Program> {
+        self.link_shell_with_roots(program, selectors, Vec::new())
+    }
+
+    /// Retained function values may reference a module without appearing in the current AST.
+    pub fn link_shell_with_roots(&self, program: &Program, selectors: &mut celc_parser::ReplySelectors, retained: Vec<String>) -> Result<Program> {
         if program.module.is_some() || !program.imports.is_empty() {
             return fail("Shell AST cannot declare a module or imports");
         }
@@ -264,6 +274,15 @@ impl Snapshot {
         type_aliases::expand(&mut linked, selectors).map_err(Error)?;
         check_inherent_impls(linked.impls[imported_impl_count..].iter().zip(std::iter::repeat(&module)), &types)?;
         check_public_interfaces(&linked.types, &linked.items)?;
+        // Keep the complete snapshot for lookup, completion and later submissions.
+        // Project and Shell definitions are fully checked, including unused helpers.
+        let mut roots: HashSet<_> = retained.into_iter().collect();
+        for (owner, exports) in &functions {
+            if !code_path::is_bundled_key(owner) {
+                roots.extend(exports.values().map(|export| export.symbol.clone()));
+            }
+        }
+        prune_unreachable_imported(&mut linked, roots, &functions);
         Ok(linked)
     }
 
@@ -282,8 +301,8 @@ impl Snapshot {
     pub fn exported_functions(&self, module: &str) -> Vec<&str> {
         let canonical = crate::canonical_standard_name(module).unwrap_or(module);
         self.functions
-            .get(canonical)
-            .or_else(|| self.functions.get(module))
+            .get(module)
+            .or_else(|| self.functions.get(canonical))
             .map(|exports| {
                 let mut names: Vec<&str> = exports
                     .iter()

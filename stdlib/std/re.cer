@@ -1,5 +1,5 @@
 //! 仿 Erlang `re` 的线性时间正则表达式模块（Thompson NFA，免疫 ReDoS）。
-module std_re.
+module re.
 export_all.
 
 /// 查找首次匹配的 `{字节偏移, 字节长度}`，未匹配返回 `Ok(None)`，对应 Erlang `re:run/2`。

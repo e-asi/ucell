@@ -1,5 +1,5 @@
 //! 仿 Erlang `uri_string` 的纯 `.cer` RFC 3986 URI 解析、重组与百分比编解码模块。
-module std_uri_string.
+module uri_string.
 export_all.
 
 is_unreserved(b: u64): bool ->

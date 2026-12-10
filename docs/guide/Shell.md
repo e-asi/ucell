@@ -37,7 +37,7 @@
 
 编辑时按 Ctrl+G 可打开作业控制菜单。输入 `c` 返回草稿，`i` 丢弃草稿，`q` 退出 Shell。在 Unix 终端执行前台请求时，也可按 Ctrl+G 或 Ctrl+C 打开菜单，用 `j` 查看作业或用 `i` 中断执行。
 
-按 Tab 可以补全名字。只有一个匹配时会补齐，有多个匹配时会显示候选。例如输入 `std::ets::new_` 后按 Tab 可查看建表函数。也可以补全自己定义的函数、已绑定的变量，以及 `load("std.` 后面的模块名。
+按 Tab 可以补全名字。只有一个匹配时会补齐，有多个匹配时会显示候选。例如输入 `ets:new_` 后按 Tab 可查看建表函数。也可以补全自己定义的函数、已绑定的变量。在 `load("ma` 后按 Tab 查看 `math`、`maps` 等模块名。
 
 逗号可把多个表达式连成一次提交。要把多条声明作为一组提交，可以在首行输入 `begin`，在末行输入 `end.`。根层赋值创建或更新的绑定在成功后可供以后使用。
 
@@ -128,7 +128,7 @@ c'λ'
 
 JSON 用字符串记录 `i128`、`u128` 的十进制值，字符用单标量字符串表示。原子键仍按 `{"atom":"ready"}` 编码。[整数位宽](../language/语言参考.md#整数位宽) · [字符](../language/语言参考.md#字符)
 
-随包标准库可以直接用 `load("std.decimal")` 加载，然后输入 `std.decimal.parse("0.10")`。集合模块也可以用 `load("std.queue")` 加载。源码中的 `import std.queue;` 在单文件 `run` 和多文件 `run-project` 中解析到同一随包模块。[模块与 API](../../stdlib/README.md)
+随包标准库可以直接用 `load("decimal")` 加载，然后输入 `decimal:parse("0.10")`。集合模块也可以用 `load("queue")` 加载。源码中的 `import queue;` 在单文件 `run` 和多文件 `run-project` 中解析到同一随包模块。[模块与 API](../../stdlib/README.md)
 
 数组、Vec、Slice 和 List 用同样的方括号模式。以下会话先从数组取出首元素和 Slice 尾部，再用 `case` 匹配 Vec。
 
@@ -156,7 +156,7 @@ end.
 
 [when 守卫](../language/语言参考.md#when-守卫)
 
-用 `load("std.list")` 加载链表模块。每条赋值各提交一次，最后一个 `case` 结果为 `1`。
+用 `load("list")` 加载链表模块。每条赋值各提交一次，最后一个 `case` 结果为 `1`。
 
 ```cer
 empty: List<i64> = [].
@@ -179,7 +179,7 @@ Shell 文本输出用方括号显示链表。空链表显示为 `[]`，非空链
 [[1, 2], [], [3]]
 ```
 
-`[a, b]` 在 `case` 中匹配恰好两个元素，`[a, b | tail]` 匹配至少两个元素并绑定剩余链表。加载 `std.list` 后可直接输入以下表达式，结果为 `{1, 2, [3, 4]}`。
+`[a, b]` 在 `case` 中匹配恰好两个元素，`[a, b | tail]` 匹配至少两个元素并绑定剩余链表。加载 `list` 后可直接输入以下表达式，结果为 `{1, 2, [3, 4]}`。
 
 ```cer
 case [1, 2, 3, 4] of
@@ -235,7 +235,7 @@ case {Reading {value: 42, source: 'sensor'}, #{'sample' => 42}} of
 end.
 ```
 
-使用链表前先执行 `load("std.list")`。[组合模式与重复绑定](../language/语言参考.md#组合模式与重复绑定)
+使用链表前先执行 `load("list")`。[组合模式与重复绑定](../language/语言参考.md#组合模式与重复绑定)
 
 变体的载荷可以继续匹配，`=` 与 `case` 使用相同的模式语法。这个会话先解构一个 `Option`，然后更新已有的 `n` 并绑定新的 `m`。
 
@@ -473,6 +473,6 @@ Get-Content -Raw examples/shell/session.txt | cel shell --check --json
 - 普通模式输出结果和诊断。`--json` 使用逐行 JSON，包含会话事件及带请求 ID 的提交响应。一次执行的 `print` 输出在响应的 `stdout` 中。
 - `--check` 执行语法、类型和编译检查，维护后续检查所需的符号状态。其检查结果无法验证运行时效果。
 - `--timeout-ms N` 指定单次提交的期限，默认 30 秒。输入行、当前多行提交及累计会话源码按实际的源码预算检查。入口共用的源码字节上限见[词法器](../../src/celc-lexer/src/lib.rs)。
-- 文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定文件根目录，或用 `--no-io` 关闭 I/O。
+- 文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定文件根目录，或用 `--no-io` 关闭 I/O。两种模式都可以用 `load("fs").`、`load("tcp").` 加载模块并使用其中的类型，例如 `tcp::Packet::Line`。查询分布式节点需要节点运行环境。
 
 [会话脚本和嵌入示例](../../examples/shell/README.md)

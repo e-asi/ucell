@@ -1,6 +1,6 @@
 //! Per-VM module discovery and versioned loading.
-module std_code;
-import std.term;
+module code;
+import term;
 pub async fn add_patha(directory:String)->Result<bool,String>{return await std::code::add_patha(directory);}
 pub async fn add_pathz(directory:String)->Result<bool,String>{return await std::code::add_pathz(directory);}
 pub async fn del_path(directory:String)->Result<bool,String>{return await std::code::del_path(directory);}

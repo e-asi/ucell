@@ -1,7 +1,7 @@
 //! 当前运行域的分片一键多值去重表（ETS `bag` 语义）。
 //!
 //! 同一个键可关联多个互不相同的值；重复插入相同的 `(key, value)` 返回 false。
-module std_bag_table.
+module bag_table.
 export_all.
 
 /// 创建按需增长的表，容量由可用内存决定。

@@ -4,9 +4,9 @@
 //!
 //! ## 键和值
 //!
-//! 底层键和值都是 `Binary`，按字节比较键。固定键可写成 `<<1, 2>>`，文本键可用 `std_binary:from_utf8("routes")` 构造。`key(term)` 将任意 Term 变体编码成带类型标签的键，编码结果限 4,096 字节。例如，`U8(1)`、`UInt(1)` 和 `Int(1)` 对应三个不同的键。Map 用作键时，键值对的插入顺序也参与字节比较。频繁查询同一个复合键时，可以保留编码结果。原始字节键与编码键共用命名空间。
+//! 底层键和值都是 `Binary`，按字节比较键。固定键可写成 `<<1, 2>>`，文本键可用 `binary:from_utf8("routes")` 构造。`key(term)` 将任意 Term 变体编码成带类型标签的键，编码结果限 4,096 字节。例如，`U8(1)`、`UInt(1)` 和 `Int(1)` 对应三个不同的键。Map 用作键时，键值对的插入顺序也参与字节比较。频繁查询同一个复合键时，可以保留编码结果。原始字节键与编码键共用命名空间。
 //!
-//! `put_term(table,key,value)` 在写入前编码 Term。`get_term(table,key)` 返回 `Result<Option<std_term::Term>,String>`。有业务 atom 或 atom Map 键时，使用 `get_term_with_atoms(table,key,allowed)`。字节行可存放应用自定义的结构体编码。一次读取先在分片读锁内取得记录的不可变引用，再在锁外复制返回的字节。修改返回的值后可用版本号决定是否写回。[Term 编解码](std_term.md)
+//! `put_term(table,key,value)` 在写入前编码 Term。`get_term(table,key)` 返回 `Result<Option<term::Term>,String>`。有业务 atom 或 atom Map 键时，使用 `get_term_with_atoms(table,key,allowed)`。字节行可存放应用自定义的结构体编码。一次读取先在分片读锁内取得记录的不可变引用，再在锁外复制返回的字节。修改返回的值后可用版本号决定是否写回。[Term 编解码](term.md)
 //!
 //! ## 操作
 //!
@@ -26,11 +26,11 @@
 //!
 //! ```cer
 //! fn main() -> Result<i64, String> {
-//!     table = std_table:new(1024, 1048576)?;
-//!     key = std_binary:from_utf8("requests");
-//!     std_table:init_counter(table, clone(key), 0)?;
-//!     total = std_table:update_counter(table, key, 3)?;
-//!     std_table:close(table)?;
+//!     table = table:new(1024, 1048576)?;
+//!     key = binary:from_utf8("requests");
+//!     table:init_counter(table, clone(key), 0)?;
+//!     total = table:update_counter(table, key, 3)?;
+//!     table:close(table)?;
 //!     return Ok(total);
 //! }
 //! ```
@@ -42,7 +42,7 @@
 //! 持有句柄的最后一个变量离开作用域时，表仍归创建 Actor 所有。表行只保存字节，不会为编码进去的整数句柄维持任何资源的生命期。当前接口供同一运行域使用，表由创建者负责关闭。单键接口提供独立的原子操作，批量操作不提供整表快照或跨键事务。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
 //!
 //! 关闭或创建者退出时，宿主先使句柄失效。小表可直接释放，大表交给同域的后台线程释放，Actor 可以先处理后续消息。已分配的桶也计入大小，因此一张曾经很大、后来删空的表仍可在后台释放。创建者一次退出时，如果遗留超过 64 张表、已分配桶的容量总和超过 1,024，或键值合计超过 1 MiB，整批会交给后台线程。表占用的域配额在存储交还分配器后归还。如果同域的资源句柄均已占满，申请新句柄需等待回收。服务关闭会等待后台释放完成。
-module std_table.
+module table.
 export_all.
 
 /// 创建按需增长的表，容量由可用内存决定。
@@ -106,25 +106,25 @@ put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String
     std::table::put_many(table, keys, values).
 
 /// 将任意 Term 变体编码为二进制键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
-key(value: std_term::Term): Result<Binary, String> ->
-    std_term:term_to_binary(value).
+key(value: term::Term): Result<Binary, String> ->
+    term:term_to_binary(value).
 
 /// 编码完整 Term，成功后一次替换目标条目。
-put_term(table: u64, key: Binary, value: std_term::Term): Result<bool, String> ->
-    bytes = std_term:term_to_binary(value)?,
+put_term(table: u64, key: Binary, value: term::Term): Result<bool, String> ->
+    bytes = term:term_to_binary(value)?,
     std::table::put(table, key, bytes).
 
 /// 读取并还原 Term，使用标准解码器的默认 atom 集合。
-get_term(table: u64, key: Binary): Result<Option<std_term::Term>, String> ->
+get_term(table: u64, key: Binary): Result<Option<term::Term>, String> ->
     case std::table::get(table, key)? of
-        Some(bytes) -> value = std_term:binary_to_term(bytes)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term(bytes)?, Ok(Some(value));
         None -> Ok(None)
     end.
 
 /// 读取包含业务 atom 的 Term。allowed 列出额外允许的 atom。
-get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<std_term::Term>, String> ->
+get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<term::Term>, String> ->
     case std::table::get(table, key)? of
-        Some(bytes) -> value = std_term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
         None -> Ok(None)
     end.
 

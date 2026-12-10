@@ -1,5 +1,5 @@
 //! 仿 Erlang `crypto` 的哈希、HMAC 与常量时间比较模块。
-module std_crypto.
+module crypto.
 export_all.
 
 /// 计算摘要（支持 `"sha256"` / `"sha384"` / `"sha512"` / `"sha1"`），对应 Erlang `crypto:hash/2`。

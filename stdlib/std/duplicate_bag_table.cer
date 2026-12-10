@@ -1,7 +1,7 @@
 //! 当前运行域的分片一键多值可重复表（ETS `duplicate_bag` 语义）。
 //!
 //! 同一个键可关联多个值，且允许完全相同的 `(key, value)` 重复出现。
-module std_duplicate_bag_table.
+module duplicate_bag_table.
 export_all.
 
 /// 创建按需增长的表，容量由可用内存决定。

@@ -3,7 +3,7 @@
 //! 底层按字节字典序维护，支持 `first`/`last`/`next`/`prev` 导航、
 //! 闭区间范围查询 `range`、前缀扫描 `prefix`、范围删除 `remove_range`、
 //! 版本化 CAS、原子计数器，以及权限控制（`public`/`protected`/`private`）和命名表注册。
-module std_ordered_set_table.
+module ordered_set_table.
 export_all.
 
 /// 创建按需增长的表，容量由可用内存决定。

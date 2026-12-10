@@ -1,7 +1,7 @@
 //! 仿 Erlang `rand` 的纯 `.cer` 高速伪随机数模块（Xorshift64，100% 走 Cranelift JIT）。
 //!
 //! 采用显式状态 `State`（对齐 Erlang `rand:uniform_s/2`），无全局锁、支持确定性复现。
-module std_rand.
+module rand.
 export [State, seed/1, next_u64/1, uniform_n/2, uniform_range/3, chance/2, shuffle/2, pick/2].
 
 /// 伪随机数生成器状态。

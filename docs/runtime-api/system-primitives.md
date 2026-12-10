@@ -1,6 +1,6 @@
 # .cer 系统原语 API
 
-`std::net::tcp_listen` 这类名字由编译器注册，普通 `.cer` 源码可以直接调用。表达式中的 `::` 组成限定路径。比如 `std::binary::concat(a, b)` 按完整名字调用内建原语，`std_binary:concat(a, b)` 通过单冒号调用标准库封装。[语言参考](../language/语言参考.md#挂起与系统-io) · [`std_tcp` 封装](../../stdlib/std/tcp.cer) · [Rust 与 C ABI 参考](README.md)
+`std::net::tcp_listen` 这类名字由编译器注册，普通 `.cer` 源码可以直接调用。表达式中的 `::` 组成限定路径。比如 `std::binary::concat(a, b)` 按完整名字调用内建原语，`binary:concat(a, b)` 通过单冒号调用标准库封装。[语言参考](../language/语言参考.md#挂起与系统-io) · [`std_tcp` 封装](../../stdlib/std/tcp.cer) · [Rust 与 C ABI 参考](README.md)
 
 ## 权限、挂起与错误
 
@@ -95,7 +95,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::net::tcp_read_or_shutdown(socket: u64, max_bytes: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。 |
 | `std::net::tcp_set_active(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64) -> Result<bool, String>` | 控制 Actor 设置 0 被动、1 单次、2 持续或 3 计数模式。计数模式传 1–32767，其他模式传 0。packet 为 0 原始、1 行、2 或 4 字节长度头。 |
 
-主动读取使用控制 Actor 的无返回值处理器 `TcpEvent(socket: u64, kind: u64, data: Binary)`。kind 是数据 0、额度耗尽 1、EOF 2 或错误 3。仅计数模式发送额度耗尽消息，已完成的数据按收取顺序进入邮箱。切回被动读取时，运行时保留正在组装的帧。用 `std_tcp:active`、`active_once`、`active_n`、`passive` 可以省去底层的模式编号。
+主动读取使用控制 Actor 的无返回值处理器 `TcpEvent(socket: u64, kind: u64, data: Binary)`。kind 是数据 0、额度耗尽 1、EOF 2 或错误 3。仅计数模式发送额度耗尽消息，已完成的数据按收取顺序进入邮箱。切回被动读取时，运行时保留正在组装的帧。用 `tcp:active`、`active_once`、`active_n`、`passive` 可以省去底层的模式编号。
 
 ## UTF-8 和二进制
 
@@ -308,7 +308,7 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ## 原子量
 
-原语的读写顺序、所有权及跨 Actor 用法见 [std_atomic](../api/std_atomic.md)。
+原语的读写顺序、所有权及跨 Actor 用法见 [std_atomic](../api/atomic.md)。
 
 | 签名 | 行为 |
 | --- | --- |
@@ -343,7 +343,7 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/celc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/celc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/cel-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
 2. **异步 `std::...` 原语**。在 [异步签名表](../../src/celc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/cel-nested-vm/src/std_io.rs)。
-3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `std_binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
+3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
 
 新增或修改内建签名时更新对应表行。文档测试对照两张编译器注册表核验名称、参数类型、返回类型及超时变体。纯值原语另跑后端覆盖测试，需要时为新原语补充测试参数。
 
@@ -364,7 +364,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::mutex::holder(handle: u64) -> Result<Option<u64>, String>` | 查询当前持有互斥锁的域内 Actor ID，空闲时返回 None。 |
 | `std::mutex::close(handle: u64) -> Result<bool, String>` | 创建 Actor 关闭互斥锁，排队中的回合收到错误。 |
 
-锁的持有期、取消和回收规则见 [std_mutex](../api/std_mutex.md)。
+锁的持有期、取消和回收规则见 [std_mutex](../api/mutex.md)。
 
 ## Term 二进制
 
@@ -377,7 +377,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 
 ## 分片共享表
 
-键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/std_table.md)
+键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/table.md)
 
 | 系统原语 | 行为 |
 | --- | --- |

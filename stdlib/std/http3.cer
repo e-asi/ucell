@@ -1,7 +1,7 @@
 //! HTTP/3 客户端与服务端，基于 QUIC 和 TLS。
 //!
 //! Actor 可共用监听器和会话发起接受连接、接受请求或客户端请求。接受请求的 Actor 负责读取、应答或关闭该请求句柄。关闭监听器和会话由各自的控制 Actor 执行。会话的请求队列满时，驱动以 H3_EXCESSIVE_LOAD 关闭该会话。
-module std_http3.
+module http3.
 export_all.
 
 /// 监听指定地址。

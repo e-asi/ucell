@@ -1,5 +1,5 @@
 //! 十六进制编解码与 `Binary` 拼接模块。
-module std_hex.
+module hex.
 export_all.
 
 /// 将 `Binary` 字节串编码为小写十六进制字符串。

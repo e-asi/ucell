@@ -90,7 +90,7 @@ Actor 内可以继续使用所有原有的普通数据类型。共享缓存、�
 
 比如账户的余额和版本要一起改时，将相关字段放在同一个表值里。先用 `get_versioned` 取得版本与快照，再用 `compare_exchange` 写回。期间该键若被其他 Actor 修改，或被删除后重新插入，比较会失败，可用新快照重新计算。普通 `get` 后再调用 `put` 有两次独立的原子操作。跨键访问若用互斥锁，所有读写者必须遵守同一约定。Handler 后续失败时，已完成的宿主写入仍然生效。
 
-API、限额和等待语义见[共享表](../api/std_table.md)、[原子量](../api/std_atomic.md)和[互斥锁](../api/std_mutex.md)。
+API、限额和等待语义见[共享表](../api/table.md)、[原子量](../api/atomic.md)和[互斥锁](../api/mutex.md)。
 
 ### 一次本地性能对照
 
@@ -105,4 +105,4 @@ API、限额和等待语义见[共享表](../api/std_table.md)、[原子量](../
 
 ## Term 的字节快照
 
-`std_term:term_to_binary` 将动态纯值写为 cel 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/std_term.md)
+`std_term:term_to_binary` 将动态纯值写为 cel 版本化的 UCT 字节串，`std_term:binary_to_term` 按标签恢复其类型。Binary 可以经表、文件或消息传递。解码器限制字节数、节点数与嵌套深度，默认只允许固定的 atom 集合，业务 atom 用 `binary_to_term_with_atoms` 显式列出。共享表也提供对应的 `put_term`、`get_term`、`get_term_with_atoms`。Term 只表达纯值，语言中的 Actor 状态、闭包、锁和共享 cell 的运行时身份不会随编码迁移。[Term API 和格式](../api/term.md)

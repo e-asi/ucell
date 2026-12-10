@@ -1,5 +1,5 @@
 module list_patterns.
-import std.list;
+import list;
 
 length<T>(items: List<T>): u64 ->
     case items of
@@ -20,10 +20,10 @@ is_empty(items: List<String>): bool ->
     end.
 
 main(): Result<String, String> ->
-    empty: List<String> = std.list.new(),
+    empty: List<String> = list:new(),
     assert(is_empty(clone(empty))),
-    one = std.list.cons("tail", empty)?,
-    two = std.list.cons("head", one)?,
+    one = list:cons("tail", empty)?,
+    two = list:cons("head", one)?,
     assert(not is_empty(clone(two))),
     assert(length(clone(two)) == 2),
     assert(str_eq(take_head(clone(two)), "head")),

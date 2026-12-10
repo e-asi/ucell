@@ -1,5 +1,5 @@
 //! OTP 声明式监督树（`Supervisor`）策略与子进程规格模块。
-module std_supervisor.
+module supervisor.
 export_all.
 
 /// 监督树重启策略（对应 Erlang OTP 三大标准策略）。

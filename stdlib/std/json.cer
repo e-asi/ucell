@@ -1,5 +1,5 @@
 //! JSON 解析、构造、访问与序列化模块。
-module std_json.
+module json.
 export_all.
 
 /// 将 JSON 文本解析为 `Json` 值。

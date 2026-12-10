@@ -1,5 +1,5 @@
 //! `Option<T>` 可选值辅助模块。
-module std_option.
+module option.
 export_all.
 
 /// 当值为 `Some(_)` 时返回 `true`。

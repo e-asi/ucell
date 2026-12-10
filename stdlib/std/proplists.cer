@@ -1,5 +1,5 @@
 //! 仿 Erlang `proplists` 的属性列表（`Vec<{K, V}>`）查询与维护模块。
-module std_proplists.
+module proplists.
 export_all.
 
 /// 返回首个匹配键的值，不存在返回 `default_val`，对应 Erlang `proplists:get_value/3`。

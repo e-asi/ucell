@@ -405,7 +405,7 @@ impl Session {
         let mut program = self.program();
         program.items.push(Item::Function(entry(self.bindings.iter().map(|b|b.parameter.clone()).collect(), Vec::new())));
         self.restore_parameters(&mut program);
-        let program = candidate.link_shell(&program)
+        let program = candidate.link_shell_with_roots(&program, &mut ReplySelectors::new(), self.callables.targets())
             .map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
         let prepared=self.prepare_candidate(program)?;let bindings=self.validate_bindings(&prepared.program)?;let values=self.remap_values(&bindings);
         self.verify_candidate(&prepared)?;self.shared=prepared.shared;self.publish_callables(prepared.registry,bindings,values);
@@ -416,7 +416,7 @@ impl Session {
     fn link(&self, mut program: Program, selectors: &mut ReplySelectors) -> Result<Program> {
         self.restore_parameters(&mut program);
         match &self.modules {
-            Some(modules) => modules.link_shell_with_selectors(&program, selectors)
+            Some(modules) => modules.link_shell_with_roots(&program, selectors, self.callables.targets())
                 .map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)]),
             None => {
                 celc_parser::type_aliases::expand(&mut program, selectors)
@@ -618,7 +618,8 @@ impl Session {
         if !candidates.is_empty(){
             let dirs=self.config.code_path.directories(Some(&self.config.module_root)).map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
             for candidate in candidates {
-                let module=celc_project::code_path::canonical(&candidate);
+                let module=celc_project::code_path::resolve(&candidate,&dirs,false)
+                    .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
                 if imports.iter().any(|name|name==module){continue;}
                 if celc_project::code_path::bundled(module)||celc_project::code_path::which(&dirs,module)
                     .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?.is_some(){
@@ -988,9 +989,10 @@ fn is_term_expr(expr: &Expr, shapes: &BTreeMap<String, ValueShape>) -> bool {
         ),
         Expr::Call { callee, .. } => match callee.as_ref() {
             Expr::Field { base, .. } => {
-                matches!(base.as_ref(), Expr::Variable(m) if m == "std_term" || m == "Term")
+                matches!(base.as_ref(), Expr::Variable(m) if matches!(m.as_str(), "term" | "std_term" | "Term"))
             }
-            Expr::Variable(v) => v.starts_with("Term::") || v.starts_with("std_term::"),
+            Expr::Variable(v) => v.split_once("::")
+                .is_some_and(|(owner, _)| matches!(owner, "term" | "std_term" | "Term")),
             _ => false,
         },
         _ => false,
@@ -1448,21 +1450,23 @@ fn rewrite_dyn_expr(
                     return;
                 }
             }
-            if let Expr::Field { base, name: fun_name } = callee.as_ref() {
-                if let Expr::Variable(mod_var) = base.as_ref() {
-                    if atom_bindings.contains(mod_var) {
-                        *used_term = true;
-                        let mod_expr = Expr::Variable(mod_var.clone());
-                        let fun_expr = if atom_bindings.contains(fun_name) {
-                            Expr::Variable(fun_name.clone())
-                        } else {
-                            Expr::Atom(fun_name.clone())
-                        };
-                        let args = std::mem::take(arguments);
-                        *expr = build_apply_expr(mod_expr, fun_expr, args, shapes, seq);
-                        return;
-                    }
-                }
+            let target = match callee.as_ref() {
+                Expr::Variable(path) => path.split_once("::").filter(|(_, name)| !name.contains("::")),
+                Expr::Field { base, name } => match base.as_ref() {
+                    Expr::Variable(owner) => Some((owner.as_str(), name.as_str())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((owner, name)) = target.filter(|(owner, _)| atom_bindings.contains(*owner)) {
+                *used_term = true;
+                let fun = if atom_bindings.contains(name) {
+                    Expr::Variable(name.into())
+                } else {
+                    Expr::Atom(name.into())
+                };
+                *expr = build_apply_expr(Expr::Variable(owner.into()), fun, std::mem::take(arguments), shapes, seq);
+                return;
             }
             rewrite_dyn_expr(callee, atom_bindings, shapes, shadowed, seq, used_term);
         }

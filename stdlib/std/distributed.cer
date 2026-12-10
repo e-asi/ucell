@@ -1,5 +1,5 @@
 //! OTP 分布式节点状态查询与集群视图封装模块。
-module std_distributed.
+module distributed.
 export_all.
 
 /// 集群节点快照：本机节点名、已连接对端列表与对端数量。

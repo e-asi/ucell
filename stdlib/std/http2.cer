@@ -1,7 +1,7 @@
 //! HTTP/2 客户端与服务端，支持明文直连及 TLS ALPN。
 //!
 //! Actor 可共用监听器和会话发起接受连接、接受请求或客户端请求。接受请求的 Actor 负责读取、应答或关闭该请求句柄。关闭监听器和会话由各自的控制 Actor 执行。
-module std_http2.
+module http2.
 export_all.
 
 /// 监听指定地址。

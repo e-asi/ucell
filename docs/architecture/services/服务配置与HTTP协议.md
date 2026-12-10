@@ -24,7 +24,7 @@
 
 ## HTTP/1.1 std::http
 
-标准库的连接操作见 [`std_http1`](../../api/std_http1.md)。它在 `std_tcp` 或 `std_tls` 打开的连接上发送报文、读取并解析头部。正文留给调用方按消息定界读取。
+标准库的连接操作见 [`std_http1`](../../api/http1.md)。它在 `std_tcp` 或 `std_tls` 打开的连接上发送报文、读取并解析头部。正文留给调用方按消息定界读取。
 
 报文统一用 Json 表示，`body` 字段是 hex 字符串（配合 `std::binary::hex_decode` 取回 `Binary`），`length` 是该报文实际消耗的字节数，便于同一连接上继续解析后续请求。
 

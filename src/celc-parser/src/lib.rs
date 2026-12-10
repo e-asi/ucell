@@ -46,7 +46,7 @@ mod constants;
 pub use constants::{constant_name, CONSTANT_PREFIX};
 mod macros;
 pub use macros::{MacroDefinitions, SourceContext, source_file_name, starts_definition};
-pub use receive_selectors::ReplySelectors;
+pub use receive_selectors::{expand_gen_server_call, ReplySelectors};
 mod conditionals;
 pub mod syntax_boundaries;
 pub mod runtime_primitives;
@@ -1804,7 +1804,7 @@ impl Parser<'_>{
       self.advance();
       let member=self.name()?;
       if name=="std_gen_server" && member=="call" && self.at("(") {
-       let call=self.gen_server_call(token.span.start)?;
+       let call=expand_gen_server_call(self.call_arguments()?).map_err(|message|Diagnostic{span:token.span.clone(),message:message.into()})?;
        return self.expression_tail(call,min_power,followed_by_block);
       }
       let builtin_alias=match (name.as_str(), member.as_str()) {
@@ -1819,6 +1819,9 @@ impl Parser<'_>{
       };
       if let Some(target)=builtin_alias{
        Expr::Variable(target)
+      }else if self.at("("){
+       // A colon explicitly selects a module even if a local value has its name.
+       Expr::Variable(format!("{name}::{member}"))
       }else{
        Expr::Field{base:Box::new(Expr::Variable(name)),name:member}
       }

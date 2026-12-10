@@ -1,5 +1,5 @@
 //! 仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，支持集合代运算）。
-module std_sets.
+module sets.
 export [Set, new/0, is_empty/1, size/1, is_element/2, add_element/2, del_element/2,
         to_list/1, from_list/1, union/2, intersection/2, subtract/2, is_subset/2, is_disjoint/2].
 

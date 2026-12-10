@@ -32,169 +32,47 @@ pub mod shell;
 use list_patterns::MODULE as LIST_MODULE;
 const LIST_TAIL_HELPER: &str = "read_pattern_tail";
 
-fn canonical_standard_name(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "observer" | "std_observer" | "std.observer" => "std.observer",
-        "std.code" | "std_code" => "std.code",
-        "std.observer_assets" | "std_observer_assets" => "std.observer_assets",
-        "std.atomic" | "std_atomic" => "std.atomic",
-        "std.mutex" | "std_mutex" => "std.mutex",
-        "std.process_dict" | "std_process_dict" => "std.process_dict",
-        "std.glock" | "std_glock" => "std.glock",
-        "std.node_message" | "std_node_message" => "std.node_message",
-        "std.ets" | "std_ets" => "std.ets",
-        "std.table" | "std_table" => "std.table",
-        "std.ordered_set_table" | "std_ordered_set_table" => "std.ordered_set_table",
-        "std.bag_table" | "std_bag_table" => "std.bag_table",
-        "std.duplicate_bag_table" | "std_duplicate_bag_table" => "std.duplicate_bag_table",
-        "std.zset_table" | "std_zset_table" => "std.zset_table",
-        "std.cache_table" | "std_cache_table" => "std.cache_table",
-        "std.application" | "std_application" => "std.application",
-        "std.bigint" | "std_bigint" => "std.bigint",
-        "std.binary" | "std_binary" | "binary" => "std.binary",
-        "std.base64" | "std_base64" | "base64" => "std.base64",
-        "std.calendar" | "std_calendar" | "calendar" => "std.calendar",
-        "std.config" | "std_config" => "std.config",
-        "std.crypto" | "std_crypto" | "crypto" => "std.crypto",
-        "std.decimal" | "std_decimal" => "std.decimal",
-        "std.distributed" | "std_distributed" => "std.distributed",
-        "std.dns" | "std_dns" => "std.dns",
-        "std.filename" | "std_filename" | "filename" => "std.filename",
-        "std.fs" | "std_fs" => "std.fs",
-        "std.gen_server" | "std_gen_server" => "std.gen_server",
-        "std.hex" | "std_hex" => "std.hex",
-        "std.http" | "std_http" => "std.http",
-        "std.http2" | "std_http2" => "std.http2",
-        "std.http3" | "std_http3" => "std.http3",
-        "std.ws" | "std_ws" => "std.ws",
-        "std.http1" | "std_http1" => "std.http1",
-        "std.io" | "std_io" => "std.io",
-        "std.json" | "std_json" | "json" => "std.json",
-        LIST_MODULE | "std_list" => LIST_MODULE,
-        "std.lists" | "std_lists" | "lists" => "std.lists",
-        "std.logger" | "std_logger" | "logger" => "std.logger",
-        "std.maps" | "std_maps" | "maps" => "std.maps",
-        "std.math" | "std_math" => "std.math",
-        "std.option" | "std_option" => "std.option",
-        "std.ordsets" | "std_ordsets" | "ordsets" => "std.ordsets",
-        "std.pg" | "std_pg" | "pg" => "std.pg",
-        "std.proplists" | "std_proplists" | "proplists" => "std.proplists",
-        "std.queue" | "std_queue" | "queue" => "std.queue",
-        "std.rand" | "std_rand" | "rand" => "std.rand",
-        "std.re" | "std_re" | "re" => "std.re",
-        "std.result" | "std_result" => "std.result",
-        "std.set" | "std_set" => "std.set",
-        "std.sets" | "std_sets" | "sets" => "std.sets",
-        "std.stack" | "std_stack" => "std.stack",
-        "std.string" | "std_string" | "string" => "std.string",
-        "std.supervisor" | "std_supervisor" => "std.supervisor",
-        "std.tcp" | "std_tcp" => "std.tcp",
-        "std.term" | "std_term" => "std.term",
-        "std.test" | "std_test" => "std.test",
-        "std.time" | "std_time" => "std.time",
-        "std.utTc" | "std_ut_tc" | "utTc" => "std.utTc",
-        "std.timer" | "std_timer" | "timer" => "std.timer",
-        "std.debug" | "std_debug" => "std.debug",
-        "std.tls" | "std_tls" => "std.tls",
-        "std.tree" | "std_tree" => "std.tree",
-        "std.uri_string" | "std_uri_string" | "uri_string" => "std.uri_string",
-        "std.zip" | "std_zip" | "zip" => "std.zip",
-        "std.zlib" | "std_zlib" | "zlib" => "std.zlib",
-        _ => return None,
-    })
+// Source names follow the file stems. Keep the existing std.* linker keys so
+// compiled symbols and retained nominal values keep their identities.
+macro_rules! standard_modules {
+    ($($name:literal $(=> $legacy:literal)?),* $(,)?) => {
+        pub fn standard_module_names() -> &'static [&'static str] { &[$($name),*] }
+
+        fn canonical_standard_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($name | concat!("std.", $name) | concat!("std_", $name) $(| $legacy)? => Some(concat!("std.", $name)),)*
+                "std.observer_assets" | "std_observer_assets" => Some(OBSERVER_ASSET_NAME),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn standard_aliases(key: &str) -> &'static [&'static str] {
+            match key {
+                $(concat!("std.", $name) => &[$name, concat!("std.", $name), concat!("std_", $name) $(, $legacy)?],)*
+                OBSERVER_ASSET_NAME => &[OBSERVER_ASSET_NAME, "std_observer_assets"],
+                _ => &[],
+            }
+        }
+
+        fn standard_module(key: &str) -> Option<&'static str> {
+            match key {
+                $(concat!("std.", $name) => Some(include_str!(concat!("../../../stdlib/std/", $name, ".cer"))),)*
+                OBSERVER_ASSET_NAME => Some(OBSERVER_ASSET_SOURCE),
+                _ => None,
+            }
+        }
+    };
 }
 
-pub(crate) fn standard_aliases(canonical: &str) -> &'static [&'static str] {
-    match canonical {
-        "std.observer" => &["std.observer", "std_observer", "observer"],
-        "std.code" => &["std.code", "std_code"],
-        "std.observer_assets" => &["std.observer_assets", "std_observer_assets"],
-        "std.atomic" => &["std.atomic", "std_atomic"],
-        "std.mutex" => &["std.mutex", "std_mutex"],
-        "std.process_dict" => &["std.process_dict", "std_process_dict"],
-        "std.glock" => &["std.glock", "std_glock"],
-        "std.node_message" => &["std.node_message", "std_node_message"],
-        "std.ets" => &["std.ets", "std_ets"],
-        "std.table" => &["std.table", "std_table"],
-        "std.ordered_set_table" => &["std.ordered_set_table", "std_ordered_set_table"],
-        "std.bag_table" => &["std.bag_table", "std_bag_table"],
-        "std.duplicate_bag_table" => &["std.duplicate_bag_table", "std_duplicate_bag_table"],
-        "std.zset_table" => &["std.zset_table", "std_zset_table"],
-        "std.cache_table" => &["std.cache_table", "std_cache_table"],
-        "std.application" => &["std.application", "std_application"],
-        "std.bigint" => &["std.bigint", "std_bigint"],
-        "std.binary" => &["std.binary", "std_binary", "binary"],
-        "std.base64" => &["std.base64", "std_base64", "base64"],
-        "std.calendar" => &["std.calendar", "std_calendar", "calendar"],
-        "std.config" => &["std.config", "std_config"],
-        "std.crypto" => &["std.crypto", "std_crypto", "crypto"],
-        "std.decimal" => &["std.decimal", "std_decimal"],
-        "std.distributed" => &["std.distributed", "std_distributed"],
-        "std.dns" => &["std.dns", "std_dns"],
-        "std.filename" => &["std.filename", "std_filename", "filename"],
-        "std.fs" => &["std.fs", "std_fs"],
-        "std.gen_server" => &["std.gen_server", "std_gen_server"],
-        "std.hex" => &["std.hex", "std_hex"],
-        "std.http" => &["std.http", "std_http"],
-        "std.http2" => &["std.http2", "std_http2"],
-        "std.http3" => &["std.http3", "std_http3"],
-        "std.ws" => &["std.ws", "std_ws"],
-        "std.http1" => &["std.http1", "std_http1"],
-        "std.io" => &["std.io", "std_io"],
-        "std.json" => &["std.json", "std_json", "json"],
-        LIST_MODULE => &[LIST_MODULE, "std_list"],
-        "std.lists" => &["std.lists", "std_lists", "lists"],
-        "std.logger" => &["std.logger", "std_logger", "logger"],
-        "std.maps" => &["std.maps", "std_maps", "maps"],
-        "std.math" => &["std.math", "std_math"],
-        "std.option" => &["std.option", "std_option"],
-        "std.ordsets" => &["std.ordsets", "std_ordsets", "ordsets"],
-        "std.pg" => &["std.pg", "std_pg", "pg"],
-        "std.proplists" => &["std.proplists", "std_proplists", "proplists"],
-        "std.queue" => &["std.queue", "std_queue", "queue"],
-        "std.rand" => &["std.rand", "std_rand", "rand"],
-        "std.re" => &["std.re", "std_re", "re"],
-        "std.result" => &["std.result", "std_result"],
-        "std.set" => &["std.set", "std_set"],
-        "std.sets" => &["std.sets", "std_sets", "sets"],
-        "std.stack" => &["std.stack", "std_stack"],
-        "std.string" => &["std.string", "std_string", "string"],
-        "std.supervisor" => &["std.supervisor", "std_supervisor"],
-        "std.tcp" => &["std.tcp", "std_tcp"],
-        "std.term" => &["std.term", "std_term"],
-        "std.test" => &["std.test", "std_test"],
-        "std.time" => &["std.time", "std_time"],
-        "std.utTc" => &["std.utTc", "std_ut_tc", "utTc"],
-        "std.timer" => &["std.timer", "std_timer", "timer"],
-        "std.debug" => &["std.debug", "std_debug"],
-        "std.tls" => &["std.tls", "std_tls"],
-        "std.tree" => &["std.tree", "std_tree"],
-        "std.uri_string" => &["std.uri_string", "std_uri_string", "uri_string"],
-        "std.zip" => &["std.zip", "std_zip", "zip"],
-        "std.zlib" => &["std.zlib", "std_zlib", "zlib"],
-        _ => &[],
-    }
-}
-
-pub fn standard_module_names() -> &'static [&'static str] {
-    &[
-        "std.application", "std.atomic", "std.bag_table", "std.base64", "std.bigint",
-        "std.binary", "std.cache_table", "std.calendar", "std.code", "std.config",
-        "std.crypto", "std.debug", "std.decimal", "std.distributed", "std.dns",
-        "std.duplicate_bag_table", "std.ets", "std.filename", "std.fs", "std.gen_server",
-        "std.glock", "std.hex", "std.http", "std.http1", "std.http2", "std.http3",
-        "std.io", "std.json", "std.list", "std.lists", "std.logger", "std.maps",
-        "std.math", "std.mutex", "std.node_message", "std.observer", "std.option",
-        "std.ordered_set_table", "std.ordsets", "std.pg", "std.process_dict",
-        "std.proplists", "std.queue", "std.rand", "std.re", "std.result", "std.set",
-        "std.sets", "std.stack", "std.string", "std.supervisor", "std.table",
-        "std.tcp", "std.term", "std.test", "std.time", "std.timer", "std.tls",
-        "std.tree", "std.uri_string", "std.utTc", "std.ws", "std.zip", "std.zlib",
-        "std.zset_table",
-        "base64", "binary", "calendar", "crypto", "filename", "json", "lists",
-        "logger", "maps", "observer", "ordsets", "pg", "proplists", "queue",
-        "rand", "re", "sets", "string", "timer", "uri_string", "utTc", "zip", "zlib",
-    ]
+standard_modules! {
+    "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
+    "calendar", "code", "config", "crypto", "debug", "decimal", "distributed", "dns",
+    "duplicate_bag_table", "ets", "filename", "fs", "gen_server", "glock", "hex", "http",
+    "http1", "http2", "http3", "io", "json", "list", "lists", "logger", "maps", "math", "mutex",
+    "node_message", "observer", "option", "ordered_set_table", "ordsets", "pg", "process_dict",
+    "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor",
+    "table", "tcp", "term", "test", "time", "timer", "tls", "tree", "uri_string",
+    "utTc" => "std_ut_tc", "ws", "zip", "zlib", "zset_table",
 }
 
 pub fn standard_module_exports(module: &str) -> Vec<String> {
@@ -226,78 +104,6 @@ fn source_function_names(module: &str, program: &Program) -> Vec<String> {
 
 pub const OBSERVER_ASSET_NAME:&str="std.observer_assets";
 pub const OBSERVER_ASSET_SOURCE:&str=include_str!(concat!(env!("OUT_DIR"),"/observer_assets.cer"));
-fn standard_module(name: &str) -> Option<&'static str> {
-    Some(match canonical_standard_name(name)? {
-        "std.observer" => include_str!("../../../stdlib/std/observer.cer"),
-        "std.code" => include_str!("../../../stdlib/std/code.cer"),
-        "std.observer_assets" => OBSERVER_ASSET_SOURCE,
-        "std.atomic" => include_str!("../../../stdlib/std/atomic.cer"),
-        "std.mutex" => include_str!("../../../stdlib/std/mutex.cer"),
-        "std.process_dict" => include_str!("../../../stdlib/std/process_dict.cer"),
-        "std.glock" => include_str!("../../../stdlib/std/glock.cer"),
-        "std.node_message" => include_str!("../../../stdlib/std/node_message.cer"),
-        "std.ets" => include_str!("../../../stdlib/std/ets.cer"),
-        "std.table" => include_str!("../../../stdlib/std/table.cer"),
-        "std.ordered_set_table" => include_str!("../../../stdlib/std/ordered_set_table.cer"),
-        "std.bag_table" => include_str!("../../../stdlib/std/bag_table.cer"),
-        "std.duplicate_bag_table" => include_str!("../../../stdlib/std/duplicate_bag_table.cer"),
-        "std.zset_table" => include_str!("../../../stdlib/std/zset_table.cer"),
-        "std.cache_table" => include_str!("../../../stdlib/std/cache_table.cer"),
-        "std.application" => include_str!("../../../stdlib/std/application.cer"),
-        "std.bigint" => include_str!("../../../stdlib/std/bigint.cer"),
-        "std.binary" => include_str!("../../../stdlib/std/binary.cer"),
-        "std.base64" => include_str!("../../../stdlib/std/base64.cer"),
-        "std.calendar" => include_str!("../../../stdlib/std/calendar.cer"),
-        "std.config" => include_str!("../../../stdlib/std/config.cer"),
-        "std.crypto" => include_str!("../../../stdlib/std/crypto.cer"),
-        "std.decimal" => include_str!("../../../stdlib/std/decimal.cer"),
-        "std.distributed" => include_str!("../../../stdlib/std/distributed.cer"),
-        "std.dns" => include_str!("../../../stdlib/std/dns.cer"),
-        "std.filename" => include_str!("../../../stdlib/std/filename.cer"),
-        "std.fs" => include_str!("../../../stdlib/std/fs.cer"),
-        "std.gen_server" => include_str!("../../../stdlib/std/gen_server.cer"),
-        "std.hex" => include_str!("../../../stdlib/std/hex.cer"),
-        "std.http" => include_str!("../../../stdlib/std/http.cer"),
-        "std.http2" => include_str!("../../../stdlib/std/http2.cer"),
-        "std.http3" => include_str!("../../../stdlib/std/http3.cer"),
-        "std.ws" => include_str!("../../../stdlib/std/ws.cer"),
-        "std.http1" => include_str!("../../../stdlib/std/http1.cer"),
-        "std.io" => include_str!("../../../stdlib/std/io.cer"),
-        "std.json" => include_str!("../../../stdlib/std/json.cer"),
-        LIST_MODULE => include_str!("../../../stdlib/std/list.cer"),
-        "std.lists" => include_str!("../../../stdlib/std/lists.cer"),
-        "std.logger" => include_str!("../../../stdlib/std/logger.cer"),
-        "std.maps" => include_str!("../../../stdlib/std/maps.cer"),
-        "std.math" => include_str!("../../../stdlib/std/math.cer"),
-        "std.option" => include_str!("../../../stdlib/std/option.cer"),
-        "std.ordsets" => include_str!("../../../stdlib/std/ordsets.cer"),
-        "std.pg" => include_str!("../../../stdlib/std/pg.cer"),
-        "std.proplists" => include_str!("../../../stdlib/std/proplists.cer"),
-        "std.queue" => include_str!("../../../stdlib/std/queue.cer"),
-        "std.rand" => include_str!("../../../stdlib/std/rand.cer"),
-        "std.re" => include_str!("../../../stdlib/std/re.cer"),
-        "std.result" => include_str!("../../../stdlib/std/result.cer"),
-        "std.set" => include_str!("../../../stdlib/std/set.cer"),
-        "std.sets" => include_str!("../../../stdlib/std/sets.cer"),
-        "std.stack" => include_str!("../../../stdlib/std/stack.cer"),
-        "std.string" => include_str!("../../../stdlib/std/string.cer"),
-        "std.supervisor" => include_str!("../../../stdlib/std/supervisor.cer"),
-        "std.tcp" => include_str!("../../../stdlib/std/tcp.cer"),
-        "std.term" => include_str!("../../../stdlib/std/term.cer"),
-        "std.test" => include_str!("../../../stdlib/std/test.cer"),
-        "std.time" => include_str!("../../../stdlib/std/time.cer"),
-        "std.utTc" => include_str!("../../../stdlib/std/utTc.cer"),
-        "std.timer" => include_str!("../../../stdlib/std/timer.cer"),
-        "std.debug" => include_str!("../../../stdlib/std/debug.cer"),
-        "std.tls" => include_str!("../../../stdlib/std/tls.cer"),
-        "std.tree" => include_str!("../../../stdlib/std/tree.cer"),
-        "std.uri_string" => include_str!("../../../stdlib/std/uri_string.cer"),
-        "std.zip" => include_str!("../../../stdlib/std/zip.cer"),
-        "std.zlib" => include_str!("../../../stdlib/std/zlib.cer"),
-        _ => return None,
-    })
-}
-
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
@@ -340,7 +146,7 @@ impl<'a> Loader<'a>{
   Self{root:None,directories:Vec::new(),in_memory:Some(sources),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
  }
  fn visit(&mut self,module:&str)->Result<()>{
-  let module=canonical_standard_name(module).unwrap_or(module);
+  let module=self.resolve(module)?;
   if self.loaded.contains(module){return Ok(());}
   if self.visiting.contains(module){
    return fail(format!("cyclic .cer import detected at {module}"));
@@ -378,7 +184,7 @@ impl<'a> Loader<'a>{
   )?;
   self.exported_macros.import_exported(module,&module_macros);
   if let Some(declared) = parsed.module.as_deref() {
-   if declared != module && standard_module(module).is_none() {
+   if declared != module && !(standard_module(module).is_some() && canonical_standard_name(declared)==Some(module)) {
     return fail(format!(
      "module declaration does not match path: expected {module}, found {:?}",
      parsed.module
@@ -387,7 +193,17 @@ impl<'a> Loader<'a>{
   }
   self.add_module(module,parsed,artifact_info.as_deref())
  }
+ fn resolve<'n>(&self, name: &'n str) -> Result<&'n str> {
+  let key=code_path::resolve(name,&self.directories,self.in_memory.is_some_and(|sources|sources.contains_key(name)))?;
+  if key!=name && code_path::source_name(key)==name {
+   if let Some(root)=&self.root {
+    if discovery::find_flat_module_file(root,name).map_err(Error)?.is_some(){return Ok(name);}
+   }
+  }
+  Ok(key)
+ }
  fn module_exists(&self, candidate: &str) -> Result<bool> {
+  let candidate=self.resolve(candidate)?;
   if standard_module(candidate).is_some() { return Ok(true); }
   if self.in_memory.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
   if !valid_module(candidate) { return Ok(false); }
@@ -399,16 +215,24 @@ impl<'a> Loader<'a>{
   Ok(false)
  }
  fn add_module(&mut self,module:&str,mut parsed:Program,artifact_info:Option<&str>)->Result<()>{
+  let resolve = |name: &str| -> Result<String> {
+   if standard_module(module).is_some() {
+    if let Some(key)=canonical_standard_name(name){return Ok(key.into());}
+   }
+   Ok(self.resolve(name)?.into())
+  };
   for imported in &mut parsed.imports{
-   if let Some(canon)=canonical_standard_name(imported){*imported=canon.to_owned();}
+   *imported=resolve(imported)?;
   }
-  self.visiting.insert(module.into());
+  let mut seen=HashSet::new();
+  parsed.imports.retain(|name|seen.insert(name.clone()));
   for candidate in discovery::referenced_modules(&parsed) {
-   let resolved=canonical_standard_name(&candidate).unwrap_or(candidate.as_str()).to_owned();
+   let resolved=resolve(&candidate)?;
    if resolved != module && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
     parsed.imports.push(resolved);
    }
   }
+  self.visiting.insert(module.into());
   if !self.needs_module_info && module_info::references_module_info(&parsed) {
    self.needs_module_info = true;
   }
@@ -502,6 +326,10 @@ struct Resolver<'a>{module:&'a Module,functions:&'a Exports,types:&'a TypeExport
  trusted_types:Option<&'a HashMap<String,TypeExport>>,
 }
 impl Resolver<'_>{
+ fn owner<'a>(&self, raw:&'a str)->&'a str{
+  if raw==self.module.name||self.module.program.imports.iter().any(|name|name==raw){raw}
+  else{code_path::canonical(raw)}
+ }
  fn bounds(&self,values:&[Option<String>],params:&[String])->Result<Vec<Option<String>>>{values.iter().map(|v|v.as_ref().map(|v|{
   let mut parts=celc_parser::bounds::parse(v).map_err(Error)?;
   for part in &mut parts{if !matches!(part.name.as_str(),"Scalar"|"Integer"|"Bool"){let t=self.type_export(&part.name)?;if !t.is_trait{return fail("generic constraint must name a trait");}part.name=t.symbol.clone();}for eq in &mut part.equalities{eq.ty=self.ty(&eq.ty,params)?;}}
@@ -538,7 +366,7 @@ impl Resolver<'_>{
    return fail(format!("unresolved type {short} in module {}",self.module.name));
   }
   let raw_owner=parts[..parts.len()-1].join(".");
-  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
+  let owner=self.owner(&raw_owner).to_owned();
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
@@ -610,7 +438,7 @@ impl Resolver<'_>{
    return fail(format!("unresolved function {function} in module {}",self.module.name));
   }
   let raw_owner=name[..name.len()-1].join(".");
-  let owner=canonical_standard_name(&raw_owner).unwrap_or(&raw_owner).to_owned();
+  let owner=self.owner(&raw_owner).to_owned();
   if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
    return fail(format!("module {} did not import {owner}",self.module.name));
   }
@@ -673,7 +501,7 @@ impl Resolver<'_>{
    if let Some(symbol)=found{return Ok(symbol);}
   }else{
    let raw=name[..name.len()-1].join(".");
-   let owner=canonical_standard_name(&raw).unwrap_or(&raw);
+   let owner=self.owner(&raw);
    if owner==self.module.name||self.module.program.imports.iter().any(|m|m==owner){
     if let Some(export)=lookup(owner,owner!=self.module.name)?{return Ok(export.symbol.clone());}
    }
@@ -693,7 +521,7 @@ impl Resolver<'_>{
   if self.trusted_types.is_some_and(|types|types.contains_key(owner)){return true;}
   if let Some((module,short))=owner.rsplit_once("::"){
    let dotted=module.replace("::",".");
-   let canon=canonical_standard_name(&dotted).unwrap_or(&dotted);
+   let canon=self.owner(&dotted);
    return self.types.get(canon).is_some_and(|table|table.contains_key(short));
   }
   self.types.get(&self.module.name).is_some_and(|table|table.contains_key(owner))||
@@ -784,9 +612,13 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     let mut arguments=vec![Expr::Variable(resolver.function(&path)?)];arguments.extend(captures.iter().map(|e|rewrite_expr(e,resolver)).collect::<Result<Vec<_>>>()?);
     return Ok(Expr::Call{callee:callee.clone(),arguments});
    }
-   let Some(name)=callee_path.filter(|path|!resolver.locals.contains(&path[0])) else{
+   let Some(name)=callee_path.filter(|path|qualified_callee(callee)||!resolver.locals.contains(&path[0])) else{
     return indirect();
    };
+   if name == ["gen_server", "call"] && resolver.owner("gen_server") == "std.gen_server" {
+    let request = celc_parser::expand_gen_server_call(arguments.clone()).map_err(|e| Error(e.into()))?;
+    return rewrite_expr(&request, resolver);
+   }
    let qualified=name.join("::");
    let function=resolver.function_call(&name,arguments);
    let symbol=match function{
@@ -817,7 +649,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    if let Some(mut path)=segments(base){
     let owner=path.join(".");
     let constant=format!("{}{name}",celc_parser::CONSTANT_PREFIX);
-    if !resolver.locals.contains(&path[0])&&resolver.functions.get(&owner).is_some_and(|exports|exports.contains_key(&constant)){
+    if !resolver.locals.contains(&path[0])&&resolver.functions.get(resolver.owner(&owner)).is_some_and(|exports|exports.contains_key(&constant)){
      path.push(constant);
      return Ok(Expr::Call{callee:Box::new(Expr::Variable(resolver.function(&path)?)),arguments:vec![]});
     }
@@ -955,18 +787,26 @@ pub fn load(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,true
 /// The Typed MIR runner can return any supported concrete value from main.
 /// Source path, module DAG, symbol and type identity checks match native load.
 pub fn load_dynamic(root:&Path,entry:&str)->Result<Program>{load_profile(root,entry,false)}
-fn resolve_standard_imports(program:&mut Program) {
+fn resolve_standard_imports(program:&mut Program, directories:&[PathBuf], bundled:bool)->Result<()> {
+ let resolve = |name:&str| -> Result<String> {
+  if bundled {return Ok(code_path::canonical(name).into());}
+  Ok(code_path::resolve(name,directories,false)?.into())
+ };
  for name in &mut program.imports {
-  if let Some(canonical)=canonical_standard_name(name){*name=canonical.into();}
+  *name=resolve(name)?;
  }
- let owner=program.module.as_deref().and_then(canonical_standard_name);
+ let mut seen=HashSet::new();
+ program.imports.retain(|name|seen.insert(name.clone()));
+ let owner=program.module.as_deref();
  for candidate in discovery::referenced_modules(program) {
-  if let Some(name)=canonical_standard_name(&candidate) {
-   if Some(name)!=owner && !program.imports.iter().any(|import|import==name) {
-    program.imports.push(name.into());
+  if canonical_standard_name(&candidate).is_some() {
+   let name=resolve(&candidate)?;
+   if owner!=Some(candidate.as_str()) && owner!=Some(name.as_str()) && !program.imports.contains(&name) {
+    program.imports.push(name);
    }
   }
  }
+ Ok(())
 }
 /// Link a parsed standalone program against the bundled standard library.
 /// Keep the entry's own names so selectors, diagnostics and nominal types
@@ -982,7 +822,7 @@ pub fn link_standard_snippet(program:Program)->Result<(Program,Vec<String>)>{
  link_source_image(program,Vec::new(),SNIPPET_MODULE)
 }
 fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str)->Result<(Program,Vec<String>)>{
- resolve_standard_imports(&mut program);
+ resolve_standard_imports(&mut program,&directories,false)?;
  if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
  if program.imports.is_empty()&&!directories.is_empty() {
   for name in discovery::referenced_modules(&program){
@@ -992,7 +832,8 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
  if program.imports.is_empty(){
   if let Some(module)=program.module.as_deref(){
    let info=module_info::describe(module,&program)?;
-   module_info::install(&mut program,&info);
+   let is_std_term=module=="std.term";
+   module_info::install(&mut program,&info,is_std_term);
   }
   type_aliases::expand(&mut program,&mut celc_parser::ReplySelectors::new()).map_err(Error)?;
   let names=program.module.iter().cloned().collect();return Ok((program,names));
@@ -1068,14 +909,18 @@ fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<
  type_aliases::expand(&mut program,&mut celc_parser::ReplySelectors::new()).map_err(Error)?;
  check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
  check_public_interfaces(&program.types,&program.items)?;
- prune_unreachable_imported(&mut program,entry,&functions,unmangled==Some(entry));
+ let keep_reflection = unmangled == Some(entry);
+ let roots = functions.get(entry).into_iter().flatten()
+  .filter(|(name, _)| keep_reflection || !module_info::is_generated(name))
+  .map(|(_, export)| export.symbol.clone()).collect();
+ prune_unreachable_imported(&mut program, roots, &functions);
  Ok(program)
 }
 /// Function-level tree-shaking: drop unreachable functions belonging to imported
 /// modules before typechecking, monomorphization, MIR lowering, and LLVM IR.
 /// Entry-module functions, Actors, impl/trait methods, and compiler list helpers
 /// are always preserved as roots.
-fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports,keep_reflection:bool){
+fn prune_unreachable_imported(program:&mut Program,mut reachable:HashSet<String>,functions:&Exports){
  fn collect_expr(expr:&Expr,out:&mut HashSet<String>){
   match expr{
    Expr::Variable(name)=>{out.insert(name.clone());}
@@ -1137,15 +982,7 @@ fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports
  for (idx,item) in program.items.iter().enumerate(){
   if let Item::Function(f)=item{by_name.insert(f.name.clone(),idx);}
  }
- let mut reachable:HashSet<String>=HashSet::new();
- let mut queue:Vec<String>=Vec::new();
- // 1. Keep all entry-module functions (main, test_*, helpers).
- if let Some(entry_fns)=functions.get(entry){
-  for (name,exp) in entry_fns{
-   if !keep_reflection && module_info::is_generated(name){continue;}
-   if reachable.insert(exp.symbol.clone()){queue.push(exp.symbol.clone());}
-  }
- }
+ let mut queue:Vec<String>=reachable.iter().cloned().collect();
  // 2. Keep compiler list-pattern helpers if std.list was linked.
  if let Some(list_fns)=functions.get(LIST_MODULE){
   for helper in [LIST_TAIL_HELPER,"scan_pattern_prefix","skip_pattern_prefix","build_literal_link","pattern_is_cons","pattern_head","pattern_tail"]{
@@ -1158,6 +995,7 @@ fn prune_unreachable_imported(program:&mut Program,entry:&str,functions:&Exports
  let mut extra_refs=HashSet::new();
  for item in &program.items{
   if let Item::Actor(actor)=item{
+   for field in &actor.state{collect_expr(&field.initial,&mut extra_refs);}
    for h in &actor.handlers{collect_stmts(&h.body,&mut extra_refs);}
    for u in &actor.upgrades{collect_stmts(&u.body,&mut extra_refs);}
   }
@@ -1364,6 +1202,56 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
 mod tests{
  use super::*;
  use std::time::{SystemTime,UNIX_EPOCH};
+ #[test]
+ fn bundled_catalog_and_module_declarations_match_the_filenames() {
+  let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std");
+  let mut filenames = Vec::new();
+  for entry in fs::read_dir(directory).unwrap() {
+   let path = entry.unwrap().path();
+   if path.extension().is_none_or(|ext| ext != "cer") { continue; }
+   let stem = path.file_stem().unwrap().to_str().unwrap();
+   let key = canonical_standard_name(stem).unwrap();
+   let source = standard_module(key).unwrap();
+   let program = celc_parser::parse_module_file(source, &path).unwrap();
+   assert_eq!(program.module.as_deref(), Some(stem));
+   assert_eq!(code_path::source_name(key), stem);
+   for alias in standard_aliases(key) {
+    assert_eq!(canonical_standard_name(alias), Some(key));
+   }
+   let (_, _, linked) = code_path::library(&[], None, stem)
+    .unwrap_or_else(|err| panic!("cannot link {stem}: {}", err.0));
+   assert!(linked.iter().any(|m| m == key));
+   filenames.push(stem.to_owned());
+  }
+  filenames.sort();
+  let mut registered = standard_module_names().to_vec();
+  registered.sort();
+  assert_eq!(filenames, registered);
+ }
+
+ #[test]
+ fn short_and_legacy_imports_share_types_and_keep_builtin_dependencies() {
+  let modules = BTreeMap::from([
+   ("app".into(), "module app. import decimal; import std.decimal; import bigint; main(): u64 -> value: Result<std_decimal::Decimal,String> = decimal:parse(\"1.5\"), bigint:local().".into()),
+   ("bigint".into(), "module bigint. export [local/0]. local(): u64 -> 42.".into()),
+  ]);
+  let (program, linked) = load_memory_image(&modules, "app", false).unwrap();
+  assert_eq!(linked.iter().filter(|m| *m == "std.decimal").count(), 1);
+  assert!(linked.iter().any(|m| m == "std.bigint"));
+  assert!(linked.iter().any(|m| m == "bigint"));
+  assert!(program.items.iter().any(|item| matches!(item,Item::Function(f) if f.name=="main")));
+ }
+
+ #[test]
+ fn native_project_can_call_its_own_gen_server_module() {
+  let modules = BTreeMap::from([
+   ("app".into(), "module app. main(): i64 -> gen_server:call(42).".into()),
+   ("gen_server".into(), "module gen_server. export [call/1]. call(value: i64): i64 -> value.".into()),
+  ]);
+  let (_, linked) = load_memory_image(&modules, "app", true).unwrap();
+  assert!(linked.iter().any(|m| m == "gen_server"));
+  assert!(!linked.iter().any(|m| m == "std.gen_server"));
+ }
  fn folder()->PathBuf{
   let stamp=SystemTime::now().duration_since(UNIX_EPOCH)
    .unwrap().as_nanos();

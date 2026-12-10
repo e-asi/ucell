@@ -3,7 +3,7 @@
 //! Actor 内部延时投递请直接使用内建原语：
 //! - `tref: u64 = send_after(delay_ms, self(MyActor), MyActor::Tick(1))`
 //! - `cancelled: bool = cancel_timer(tref)`
-module std_timer.
+module timer.
 export_all.
 
 /// 挂起当前任务/Actor 至少 `ms` 毫秒（不阻塞调度器线程），对应 Erlang `timer:sleep/1`。

@@ -1,5 +1,5 @@
 //! 仿 Erlang `logger` 的分级与结构化日志模块（纯 `.cer`，100% 走 Cranelift JIT）。
-module std_logger.
+module logger.
 export_all.
 
 /// DEBUG 级别（10）。

@@ -1,9 +1,9 @@
-import std.node_message;
-import std.term;
+import node_message;
+import term;
 
-uint_message(message: Option<std_term::Term>): Result<u64, String> ->
+uint_message(message: Option<term::Term>): Result<u64, String> ->
     case message of
-        Some(term) -> case std_term:as_uint(term) of
+        Some(term) -> case term:as_uint(term) of
             Some(value) -> Ok(value);
             None -> Err("expected UInt message")
         end;
@@ -14,8 +14,8 @@ actor Receiver {
     Run(address: String): Result<u64, String> ->
         listener = std::net::tcp_listen(address)?,
         socket = std::net::tcp_accept(listener)?,
-        first = uint_message(std_node_message:recv_term(socket, 1024)?)?,
-        second = uint_message(std_node_message:recv_term(socket, 1024)?)?,
+        first = uint_message(node_message:recv_term(socket, 1024)?)?,
+        second = uint_message(node_message:recv_term(socket, 1024)?)?,
         std::net::tcp_close(socket)?,
         std::net::tcp_close(listener)?,
         Ok(first + second).
@@ -24,8 +24,8 @@ actor Receiver {
 actor Sender {
     Run(address: String, value: u64): Result<u64, String> ->
         socket = std::net::tcp_connect(address)?,
-        std_node_message:send_term(socket, std_term:uint(value))?,
-        std_node_message:send_term(socket, std_term:uint(value + 1))?,
+        node_message:send_term(socket, term:uint(value))?,
+        node_message:send_term(socket, term:uint(value + 1))?,
         std::net::tcp_close(socket)?,
         Ok(2).
 }
@@ -36,10 +36,10 @@ actor Echo {
         socket = std::net::tcp_accept(listener)?,
         count:u64 = 0,
         while true {
-            case std_node_message:recv_batch(socket, 524288, batch)? of
+            case node_message:recv_batch(socket, 524288, batch)? of
                 Some(messages) -> begin
                     count += len(messages);
-                    std_node_message:send_batch(socket, messages)?;
+                    node_message:send_batch(socket, messages)?;
                 end;
                 None -> begin break; end
             end

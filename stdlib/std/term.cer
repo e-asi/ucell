@@ -1,6 +1,6 @@
 //! 动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。
 //! [UCT v1 二进制格式](../language/Term二进制格式.md)
-module std_term.
+module term.
 export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1].
 
 /// 通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。

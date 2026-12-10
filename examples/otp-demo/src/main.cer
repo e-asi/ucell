@@ -7,17 +7,17 @@ actor CounterServer {
 
     Add(delta: u64): u64 ->
         next: u64 = state.count + delta,
-        res: std_gen_server::CallReply<u64, u64> = std_gen_server:reply(next, next),
+        res: gen_server::CallReply<u64, u64> = gen_server:reply(next, next),
         case res of
-            std_gen_server::CallReply::Reply({reply_val, new_state}) -> 
+            gen_server::CallReply::Reply({reply_val, new_state}) ->
                 state.count = new_state,
                 return reply_val
            ;
-            std_gen_server::CallReply::NoReply(new_state) -> 
+            gen_server::CallReply::NoReply(new_state) ->
                 state.count = new_state,
                 return state.count
            ;
-            std_gen_server::CallReply::Stop({_, reply_val, new_state}) -> 
+            gen_server::CallReply::Stop({_, reply_val, new_state}) ->
                 state.count = new_state,
                 return reply_val;
            
@@ -36,8 +36,8 @@ actor DemoSupervisor {
     }
 
     StartWorker(): u64 ->
-        spec: std_supervisor::ChildSpec = std_supervisor:permanent_child("counter"),
-        policy: String = std_supervisor:restart_name(spec.restart),
+        spec: supervisor::ChildSpec = supervisor:permanent_child("counter"),
+        policy: String = supervisor:restart_name(spec.restart),
         child_ref: ChildRef<CounterServer> = supervise(
             CounterServer,
             policy,
@@ -50,12 +50,12 @@ actor DemoSupervisor {
     CallAdd(delta: u64): Result<u64, String> ->
         child_ref: ChildRef<CounterServer> = state.children[0],
         worker: ActorRef<CounterServer> = child(child_ref, CounterServer),
-        unwrapped: Result<u64, std_gen_server::CallError> = std_gen_server:call(worker, CounterServer::Add(delta)),
+        unwrapped: Result<u64, gen_server::CallError> = gen_server:call(worker, CounterServer::Add(delta)),
         case unwrapped of
             Ok(v) -> Ok(v);
-            Err(std_gen_server::CallError::Timeout) -> Err("timeout");
-            Err(std_gen_server::CallError::Exit(reason)) -> Err(reason);
-            Err(std_gen_server::CallError::Cancelled) -> Err("cancelled")
+            Err(gen_server::CallError::Timeout) -> Err("timeout");
+            Err(gen_server::CallError::Exit(reason)) -> Err(reason);
+            Err(gen_server::CallError::Cancelled) -> Err("cancelled")
         end.
 
     CrashAndRecover(): u64 ->
@@ -69,12 +69,12 @@ actor DemoSupervisor {
 }
 
 main(): Result<String, String> ->
-    app0 = std_application:spec("otp_demo", "0.1.0"),
-    app1 = std_application:with_env(app0, "mode", "prod"),
-    mode = std_application:get_env(app1, "mode", "dev"),
-    shutting_down = std_application:is_shutdown_requested(),
-    flags = std_supervisor:default_flags(),
-    strategy = std_supervisor:strategy_name(flags.strategy),
+    app0 = application:spec("otp_demo", "0.1.0"),
+    app1 = application:with_env(app0, "mode", "prod"),
+    mode = application:get_env(app1, "mode", "dev"),
+    shutting_down = application:is_shutdown_requested(),
+    flags = supervisor:default_flags(),
+    strategy = supervisor:strategy_name(flags.strategy),
     sup: ActorRef<DemoSupervisor> = spawn(DemoSupervisor),
     _started = call(sup, DemoSupervisor::StartWorker()),
     added_res = call(sup, DemoSupervisor::CallAdd(42)),

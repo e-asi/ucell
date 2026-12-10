@@ -1,5 +1,5 @@
 //! 仿 Erlang `pg`（Process Groups）的命名分组注册与广播成员管理模块（纯 `.cer`）。
-module std_pg.
+module pg.
 export [Scope, new/0, join/3, leave/3, get_members/2, which_groups/1, member_count/2, has_member/3].
 
 /// 进程/服务分组作用域，按组名维护成员列表。

@@ -1,5 +1,5 @@
 //! 标准输出（stdout）打印模块。
-module std_io.
+module io.
 export_all.
 
 /// 向标准输出写入字符串（不换行）。

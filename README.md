@@ -51,7 +51,7 @@ Actor 工程热发布时，在工程根目录提供与节点一致的 [metadata/
 1> n = 21.
 2> if n > 0 -> n * 2; _ -> 0 end.
 42
-3> std_math:clamp(n, 0, 10).
+3> math:clamp(n, 0, 10).
 10
 4> quit().
 ```

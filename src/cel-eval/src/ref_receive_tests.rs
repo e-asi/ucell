@@ -25,6 +25,8 @@ fn gen_server_call_preserves_reply_types_and_timeout() {
     success andalso timed_out andalso exited.
  "#;
  assert_eq!(run(source).outcome.reply, Some(Value::Bool(true)));
+ assert_eq!(run(&source.replace("std_gen_server", "gen_server")).outcome.reply, Some(Value::Bool(true)));
+ assert_eq!(run(&source.replace("std_gen_server", "gen_server")).outcome.reply, Some(Value::Bool(true)));
  let invalid=source.replace("Worker::Echo(42)", "Worker::Echo(true)");
  assert!(evaluate(&invalid,Mode::Program,Options::default()).is_err());
 }

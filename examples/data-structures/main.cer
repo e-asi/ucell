@@ -1,90 +1,90 @@
 module main.
-import std.bigint;
-import std.decimal;
-import std.list;
-import std.queue;
-import std.set;
-import std.stack;
-import std.tree;
+import bigint;
+import decimal;
+import list;
+import queue;
+import set;
+import stack;
+import tree;
 
 main(): Result<String, String> ->
-    queue: std::queue::Queue<u64> = std.queue.new(),
-    queue = std.queue.push(queue, 1),
-    queue = std.queue.push(queue, 2),
-    {next_queue, first} = std.queue.pop(queue),
-    next_queue = std.queue.push(next_queue, 3),
-    {last_queue, second} = std.queue.pop(next_queue),
-    {empty_queue, third} = std.queue.pop(last_queue),
+    queue: queue::Queue<u64> = queue:new(),
+    queue = queue:push(queue, 1),
+    queue = queue:push(queue, 2),
+    {next_queue, first} = queue:pop(queue),
+    next_queue = queue:push(next_queue, 3),
+    {last_queue, second} = queue:pop(next_queue),
+    {empty_queue, third} = queue:pop(last_queue),
     assert(case first of Some(value) -> value == 1; None -> false end),
     assert(case second of Some(value) -> value == 2; None -> false end),
     assert(case third of Some(value) -> value == 3; None -> false end),
-    assert(std.queue.size(clone(empty_queue)) == 0),
-    {same_queue, absent} = std.queue.pop(empty_queue),
+    assert(queue:size(clone(empty_queue)) == 0),
+    {same_queue, absent} = queue:pop(empty_queue),
     assert(case absent of None -> true; Some(_) -> false end),
 
-    stack: std::stack::Stack<atom> = std.stack.new(),
-    stack = std.stack.push(stack, 'first'),
-    stack = std.stack.push(stack, 'second'),
-    {next_stack, top} = std.stack.pop(stack),
+    stack: stack::Stack<atom> = stack:new(),
+    stack = stack:push(stack, 'first'),
+    stack = stack:push(stack, 'second'),
+    {next_stack, top} = stack:pop(stack),
     assert(case top of Some(value) -> value == 'second'; None -> false end),
-    assert(std.stack.size(next_stack) == 1),
+    assert(stack:size(next_stack) == 1),
 
-    set: std::set::Set<atom> = std.set.new(),
-    set = std.set.insert(set, 'ready'),
-    set = std.set.insert(set, 'ready'),
-    assert(std.set.size(clone(set)) == 1),
-    assert(std.set.contains(clone(set), 'ready')),
-    set = std.set.remove(set, 'ready'),
-    assert(std.set.size(set) == 0),
+    set: set::Set<atom> = set:new(),
+    set = set:insert(set, 'ready'),
+    set = set:insert(set, 'ready'),
+    assert(set:size(clone(set)) == 1),
+    assert(set:contains(clone(set), 'ready')),
+    set = set:remove(set, 'ready'),
+    assert(set:size(set) == 0),
 
-    empty_list: std::list::List<char> = std.list.new(),
-    list = std.list.cons(c'λ', empty_list)?,
-    first_link = std.list.uncons(list)?,
+    empty_list: list::List<char> = list:new(),
+    list = list:cons(c'λ', empty_list)?,
+    first_link = list:uncons(list)?,
     case first_link of
         Some(pair) -> 
             {head, tail} = pair,
             assert(head == c'λ'),
-            rest = std.list.uncons(tail)?,
+            rest = list:uncons(tail)?,
             assert(case rest of None -> true; Some(_) -> false end)
        ;
         None -> return Err("expected a list element");
     end,
 
-    empty_tree: std::tree::Tree<u64> = std.tree.new(),
-    leaf = std.tree.node(2, clone(empty_tree), clone(empty_tree))?,
-    tree = std.tree.node(1, leaf, empty_tree)?,
-    assert(std.tree.size(clone(tree))? == 2),
-    root = std.tree.split(tree)?,
+    empty_tree: tree::Tree<u64> = tree:new(),
+    leaf = tree:node(2, clone(empty_tree), clone(empty_tree))?,
+    tree = tree:node(1, leaf, empty_tree)?,
+    assert(tree:size(clone(tree))? == 2),
+    root = tree:split(tree)?,
     case root of
         Some(parts) -> 
             {value, left, right} = parts,
             assert(value == 1),
-            assert(std.tree.size(left)? == 1),
-            assert(std.tree.size(right)? == 0)
+            assert(tree:size(left)? == 1),
+            assert(tree:size(right)? == 0)
        ;
         None -> return Err("expected a tree node");
     end,
 
-    negative = std.bigint.parse("-340282366920938463463374607431768211456")?,
-    ten = std.bigint.from_u64(10),
-    product = std.bigint.multiply(negative, ten),
-    assert(std.bigint.format(product)? == "-3402823669209384634633746074317682114560"),
-    difference = std.bigint.subtract(std.bigint.from_u64(2), std.bigint.from_u64(5)),
-    assert(std.bigint.compare(difference, std.bigint.parse("-3")?) == 0),
-    {quotient, rest} = std.bigint.divmod(std.bigint.parse("-999")?, std.bigint.from_u64(10))?,
-    assert(std.bigint.format(quotient)? == "-99"),
-    assert(std.bigint.format(rest)? == "-9"),
-    zero_division = std.bigint.divmod(std.bigint.from_u64(1), std.bigint.from_u64(0)),
+    negative = bigint:parse("-340282366920938463463374607431768211456")?,
+    ten = bigint:from_u64(10),
+    product = bigint:multiply(negative, ten),
+    assert(bigint:format(product)? == "-3402823669209384634633746074317682114560"),
+    difference = bigint:subtract(bigint:from_u64(2), bigint:from_u64(5)),
+    assert(bigint:compare(difference, bigint:parse("-3")?) == 0),
+    {quotient, rest} = bigint:divmod(bigint:parse("-999")?, bigint:from_u64(10))?,
+    assert(bigint:format(quotient)? == "-99"),
+    assert(bigint:format(rest)? == "-9"),
+    zero_division = bigint:divmod(bigint:from_u64(1), bigint:from_u64(0)),
     assert(case zero_division of Err(_) -> true; Ok(_) -> false end),
 
-    a = std.decimal.parse("0.1")?,
-    b = std.decimal.parse("0.20")?,
-    sum = std.decimal.add(a, b),
-    factor = std.decimal.parse("-0.50")?,
-    exact = std.decimal.multiply(sum, factor)?,
-    assert(std.decimal.format(std.decimal.round(std.decimal.parse("2.345")?, 2)?)? == "2.34"),
-    assert(std.decimal.format(std.decimal.round(std.decimal.parse("-2.355")?, 2)?)? == "-2.36"),
-    assert(std.decimal.format(std.decimal.divide(std.decimal.parse("1")?, std.decimal.parse("3")?, 4)?)? == "0.3333"),
-    bad_sign = std.decimal.parse(".-3"),
+    a = decimal:parse("0.1")?,
+    b = decimal:parse("0.20")?,
+    sum = decimal:add(a, b),
+    factor = decimal:parse("-0.50")?,
+    exact = decimal:multiply(sum, factor)?,
+    assert(decimal:format(decimal:round(decimal:parse("2.345")?, 2)?)? == "2.34"),
+    assert(decimal:format(decimal:round(decimal:parse("-2.355")?, 2)?)? == "-2.36"),
+    assert(decimal:format(decimal:divide(decimal:parse("1")?, decimal:parse("3")?, 4)?)? == "0.3333"),
+    bad_sign = decimal:parse(".-3"),
     assert(case bad_sign of Err(_) -> true; Ok(_) -> false end),
-    std.decimal.format(exact).
+    decimal:format(exact).

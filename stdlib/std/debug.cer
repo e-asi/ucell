@@ -1,5 +1,5 @@
 //! 运行时调试与执行堆栈观测模块。
-module std_debug.
+module debug.
 export_all.
 
 /// 返回当前调用点（含异步 await 链、同步调用链与源码行号）的执行堆栈文本。

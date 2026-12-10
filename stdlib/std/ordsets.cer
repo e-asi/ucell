@@ -1,5 +1,5 @@
 //! 仿 Erlang `ordsets` 的有序无重复集合模块（升序 `Vec<T>` + 二分查找 + 线性归并）。
-module std_ordsets.
+module ordsets.
 export_all.
 
 /// 创建空有序集合，对应 Erlang `ordsets:new/0`。

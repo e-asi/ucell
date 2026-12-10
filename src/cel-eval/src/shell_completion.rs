@@ -226,12 +226,14 @@ impl Session {
         };
         for &name in celc_project::standard_module_names() {
             module(name);
-            for alias in code_path::aliases(name) {
-                module(alias);
+            if prefix.starts_with("std") {
+                for alias in code_path::aliases(code_path::canonical(name)) {
+                    module(alias);
+                }
             }
         }
         for name in self.modules() {
-            module(name);
+            module(code_path::source_name(name));
         }
         if qualified {
             for name in runtime_functions().keys() {
@@ -250,25 +252,24 @@ impl Session {
     }
 
     fn completion_exports(&self, module: &str) -> Vec<String> {
+        let Ok(dirs) = self.config.code_path.directories(Some(&self.config.module_root)) else {
+            return Vec::new();
+        };
+        let Ok(key) = code_path::resolve(module, &dirs, false) else {
+            return Vec::new();
+        };
         if let Some(snapshot) = &self.modules {
-            if snapshot.modules().contains(&code_path::canonical(module)) {
+            if snapshot.modules().contains(&key) {
                 return snapshot
-                    .exported_functions(module)
+                    .exported_functions(key)
                     .into_iter()
                     .map(str::to_owned)
                     .collect();
             }
         }
-        if code_path::bundled(module) {
-            return celc_project::standard_module_exports(module);
+        if code_path::is_bundled_key(key) {
+            return celc_project::standard_module_exports(key);
         }
-        let Ok(dirs) = self
-            .config
-            .code_path
-            .directories(Some(&self.config.module_root))
-        else {
-            return Vec::new();
-        };
         celc_project::shell::module_exports(&dirs, module, crate::MAX_SOURCE_BYTES as u64)
             .unwrap_or_default()
     }
@@ -312,6 +313,9 @@ mod tests {
             ["vec:from", "vec:len", "vec:new", "vec:pop", "vec:push"]
         );
         assert!(candidates("load(\"std.ma").contains(&"std.math".into()));
+        assert!(candidates("load(\"ma").contains(&"math".into()));
+        assert_eq!(candidates("math:cla"), ["math:clamp"]);
+        assert_eq!(candidates("load(\"utT"), ["utTc"]);
         assert!(candidates("load(\"std.net").is_empty());
         assert!(candidates("load(\"std.ets.new").is_empty());
         assert!(session.module_imports().is_empty());

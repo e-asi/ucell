@@ -25,7 +25,7 @@
 
 原子量提供小标量上的顺序一致操作。一次 CAS、读、写或加减有独立的操作语义。回合互斥锁把持有者和当前 Handler 回合关联，竞争时登记等待事件并交还 Worker。超时、取消或回合退役撤销等待或持锁资格。一段临界区中已经完成的表写入或外部动作不随回合故障自动撤销。
 
-进程字典提供按 Actor 归属的跨回合临时键值。实例退役时清理。公开资源需要在实例管理、诊断和重启策略中保留明确的所有者。[原子量](../../src/cel-nested-vm/src/concurrent/atomic.rs) · [回合互斥锁](../../src/cel-nested-vm/src/concurrent/mutex.rs) · [进程字典 API](../api/std_process_dict.md)
+进程字典提供按 Actor 归属的跨回合临时键值。实例退役时清理。公开资源需要在实例管理、诊断和重启策略中保留明确的所有者。[原子量](../../src/cel-nested-vm/src/concurrent/atomic.rs) · [回合互斥锁](../../src/cel-nested-vm/src/concurrent/mutex.rs) · [进程字典 API](../api/process_dict.md)
 
 ## 动态代码服务
 

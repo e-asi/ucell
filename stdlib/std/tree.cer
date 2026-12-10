@@ -1,5 +1,5 @@
 //! 受托管堆承载的递归二叉树模块。
-module std_tree.
+module tree.
 export [Tree, Branch, new/0, node/3, split/1, size/1].
 
 /// 递归二叉树：`Empty` 表示空树，`Node` 包含根节点与左右子树。

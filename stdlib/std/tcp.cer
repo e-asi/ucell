@@ -1,5 +1,5 @@
 //! TCP 字节流、长度帧及控制 Actor 的主动与被动收包。网络操作在等待期间挂起当前任务。
-module std_tcp.
+module tcp.
 export [Packet, ActivePacket, listen/1, listen_timeout/2, connect/1, connect_timeout/2, accept/1, accept_timeout/2, accept_or_shutdown/1, accept_or_shutdown_timeout/2, recv/2, recv_timeout/3, recv_exact/2, recv_exact_timeout/3, recv_exact_or_shutdown/2, recv_exact_or_shutdown_timeout/3, write/2, write_timeout/3, recv_until/3, recv_until_timeout/4, recv_until_or_shutdown/3, recv_until_or_shutdown_timeout/4, close/1, close_timeout/2, sockname/1, sockname_timeout/2, peername/1, peername_timeout/2, recv_packet/3, recv_packet_timeout/4, recv_packet_or_shutdown/3, recv_packet_or_shutdown_timeout/4, send_packet/3, send_packet_timeout/4, nodelay/1, nodelay_timeout/2, set_nodelay/2, set_nodelay_timeout/3, recv_or_shutdown/2, recv_or_shutdown_timeout/3, active/3, active_once/3, active_n/4, passive/1].
 
 /// 2 字节、4 字节网络字节序长度帧，或以 LF 结尾的行。
@@ -11,10 +11,10 @@ listen(address: String): Result<u64, String> -> std::net::tcp_listen(address).
 /// 绑定本地地址并开始监听。端口 `0` 由系统分配。 使用毫秒超时。
 listen_timeout(address: String, timeout_ms: u64): Result<u64, String> -> std::net::tcp_listen_timeout(address, timeout_ms).
 
-/// 连接数值 IP 地址与端口。域名可先交给 `std_dns:resolve`。
+/// 连接数值 IP 地址与端口。域名可先交给 `dns:resolve`。
 connect(address: String): Result<u64, String> -> std::net::tcp_connect(address).
 
-/// 连接数值 IP 地址与端口。域名可先交给 `std_dns:resolve`。使用毫秒超时。
+/// 连接数值 IP 地址与端口。域名可先交给 `dns:resolve`。使用毫秒超时。
 connect_timeout(address: String, timeout_ms: u64): Result<u64, String> -> std::net::tcp_connect_timeout(address, timeout_ms).
 
 /// 等待一个连接。多个 Actor 可以共享一个监听器。

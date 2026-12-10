@@ -1,7 +1,7 @@
 //! WebSocket 客户端与服务端，支持 ws、wss、子协议和控制消息。
 //!
 //! 多个 Actor 可共用监听器以接收连接，接收方拥有会话。会话收发和句柄关闭由控制 Actor 执行。
-module std_ws.
+module ws.
 export_all.
 
 /// 监听指定地址。

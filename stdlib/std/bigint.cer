@@ -1,5 +1,5 @@
 //! 任意精度十进制有符号大整数模块（低位在前的十进制数位数组表示）。
-module std_bigint.
+module bigint.
 export [BigInt, from_u64/1, parse/1, format/1, compare/2, add/2, subtract/2, multiply/2, shift_decimal/2, divmod/2].
 
 /// 任意精度十进制大整数。零值满足 `digits` 为空且 `negative` 为 `false`。

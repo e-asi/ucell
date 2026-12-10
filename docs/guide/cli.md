@@ -39,7 +39,7 @@ cel run examples/hello-stdout/main.cer --json
 'main(): i64 -> 42.' | cel run - --json
 ```
 
-文件参数后用 `--` 分隔启动参数。它们是字符串，用 `std_application:args()` 或 `std::env::args()` 读取。文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定根目录或 `--no-io` 关闭。
+文件参数后用 `--` 分隔启动参数。它们是字符串，用 `application:args()` 或 `std::env::args()` 读取。文件与网络 I/O 默认启用，可用 `--io-root DIR` 限定文件根目录或 `--no-io` 关闭。
 
 ### eval
 

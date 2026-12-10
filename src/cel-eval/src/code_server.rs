@@ -294,9 +294,14 @@ pub(crate) fn attach_live(
     registration
 }
 impl Server {
+    fn module_key<'a>(&self, name: &'a str) -> Result<&'a str> {
+        let local = self.dynamic_sources.contains_key(name)
+            || self.package.as_ref().is_some_and(|p| p.contains_key(name));
+        code_path::resolve(name, &self.dirs, local).map_err(|e|e.0)
+    }
     fn location(&self, name: &str) -> Result<String> {
-        if code_path::bundled(name) {
-            return Ok(format!("builtin:{name}"));
+        if code_path::is_bundled_key(name) {
+            return Ok(format!("builtin:{}", code_path::source_name(name)));
         }
         if self.dynamic_sources.contains_key(name) {
             return Ok(format!("dynamic:{name}"));
@@ -432,7 +437,7 @@ impl Server {
         self.build_image(ast, exports, dependencies)
     }
     fn compile_source(&self, name: &str, source: &str) -> Result<Image> {
-        if name.is_empty() || code_path::bundled(name) {
+        if name.is_empty() || code_path::is_bundled_key(name) {
             return Err(format!("invalid or reserved module name: {name}"));
         }
         let overlay = self.merged_sources(Some((name, source))).unwrap();
@@ -447,6 +452,7 @@ impl Server {
                 guard.insert(mod_atom, Arc::clone(&next));
             }
             for &alias in code_path::aliases(name) {
+                if self.module_key(alias).ok() != Some(name) { continue; }
                 if let Ok(alias_atom) = AtomId::try_intern(alias) {
                     guard.insert(alias_atom, Arc::clone(&next));
                 }
@@ -546,7 +552,7 @@ impl Server {
     ) -> Result<Value> {
         if op == "std::code::apply" {
             if let [Value::Atom(module_atom)] = args {
-                let name = code_path::canonical(module_atom.as_str());
+                let name = self.module_key(module_atom.as_str())?;
                 if !self.images.contains_key(name) {
                     let image = self.compile(name)?;
                     if options
@@ -566,7 +572,7 @@ impl Server {
                     "apply expects (module: atom, function: atom, arguments: Vec<Term>)".into(),
                 );
             };
-            let name = code_path::canonical(module_atom.as_str());
+            let name = self.module_key(module_atom.as_str())?;
             if !self.images.contains_key(name) {
                 let image = self.compile(name)?;
                 if options
@@ -624,13 +630,20 @@ impl Server {
                         .values()
                         .flat_map(|slot| &slot.current.dependencies),
                 )
+                .map(String::as_str)
                 .collect::<BTreeSet<_>>();
-            return Ok(strings(names.into_iter().cloned()));
+            let public = names.iter().map(|key| code_path::display_name(key, |s| names.contains(s)))
+                .collect::<BTreeSet<_>>();
+            return Ok(strings(public.into_iter().map(str::to_owned)));
         }
         let Some(Value::Text(module)) = args.first() else {
             return Err("expected module name".into());
         };
-        let name = code_path::canonical(module);
+        let name = if op == "std::code::load_source" {
+            code_path::resolve(module, &[], true).map_err(|e| e.0)?
+        } else {
+            self.module_key(module)?
+        };
         match op {
             "std::code::which" => return self.location(name).map(Value::Text),
             "std::code::is_loaded" => {
@@ -693,7 +706,7 @@ impl Server {
                         .values()
                         .any(|slot| slot.current.dependencies.iter().any(|s| s == name)) =>
             {
-                return Ok(Value::Text(name.to_owned()))
+                return Ok(Value::Text(code_path::source_name(name).to_owned()))
             }
             "std::code::ensure_loaded" | "std::code::load_file" => {}
             _ => return Err("unknown code operation".into()),
@@ -708,6 +721,6 @@ impl Server {
             }
             self.publish_image(name, image);
         }
-        Ok(Value::Text(name.to_owned()))
+        Ok(Value::Text(code_path::source_name(name).to_owned()))
     }
 }

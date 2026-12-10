@@ -1,5 +1,5 @@
 //! 仿 Erlang `lists` 的纯 `.cer` 序列操作模块（100% 走 Cranelift JIT）。
-module std_lists.
+module lists.
 export_all.
 
 /// 反转序列，对应 Erlang `lists:reverse/1`。

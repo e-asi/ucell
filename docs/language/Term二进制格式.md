@@ -1,16 +1,16 @@
 # Term 二进制格式 UCT v1
 
-`std_term:term_to_binary(value)` 将一个 `std_term::Term` 序列化为 `Result<Binary, String>`。`std_term:binary_to_term(bytes)` 校验整个输入并返回 `Result<Term, String>`。UCT 是 cel 自有格式。与其他语言交换数据时，双方需要采用相同的格式版本。
+`term:term_to_binary(value)` 将一个 `term::Term` 序列化为 `Result<Binary, String>`。`term:binary_to_term(bytes)` 校验整个输入并返回 `Result<Term, String>`。UCT 是 cel 自有格式。与其他语言交换数据时，双方需要采用相同的格式版本。
 
-`std_term:binary_to_term_with_atoms(bytes, allowed)` 接受额外的 `Vec<atom>`。默认允许 `'nil'`、`'true'`、`'false'`、`'ok'`、`'error'` 和 `'undefined'`。解码器只从已允许的 atom 中选取，遇到新名称返回 `Err`。这条规则同样适用于 Map 的键。编码时可写出任意已有 atom。
+`term:binary_to_term_with_atoms(bytes, allowed)` 接受额外的 `Vec<atom>`。默认允许 `'nil'`、`'true'`、`'false'`、`'ok'`、`'error'` 和 `'undefined'`。解码器只从已允许的 atom 中选取，遇到新名称返回 `Err`。这条规则同样适用于 Map 的键。编码时可写出任意已有 atom。
 
 ```cer
-restore(): Result<std_term::Term, String> ->
-    term = std_term:put(std_term:empty_map(), 'route', std_term:str("/health"))?,
-    bytes = std_term:term_to_binary(term)?,
+restore(): Result<term::Term, String> ->
+    term = term:put(term:empty_map(), 'route', term:str("/health"))?,
+    bytes = term:term_to_binary(term)?,
     allowed: Vec<atom> = vec:new(),
     vec:push(allowed, 'route'),
-    std_term:binary_to_term_with_atoms(bytes, allowed).
+    term:binary_to_term_with_atoms(bytes, allowed).
 ```
 
 ### 布局
@@ -40,8 +40,8 @@ restore(): Result<std_term::Term, String> ->
 
 | 表达式 | 完整编码（十六进制） |
 | --- | --- |
-| `std_term:u8(1)` | `55 43 54 01 0C 01` |
-| `std_term:uint(1)` | `55 43 54 01 03 01 00 00 00 00 00 00 00` |
+| `term:u8(1)` | `55 43 54 01 0C 01` |
+| `term:uint(1)` | `55 43 54 01 03 01 00 00 00 00 00 00 00` |
 
 ### 限额和所有权
 
@@ -54,7 +54,7 @@ restore(): Result<std_term::Term, String> ->
 
 解码遇到不支持的版本或标签、非法布尔或字符值、无效 UTF-8、非 atom 键、重复键、截断、尾随数据或超限时返回 `Err(String)`。读取不完整的网络帧时，调用方应先收齐帧再交给解码函数。
 
-编码按值访问 `Heap<Term>` 子节点，重复引用按出现次数编码。输出仅含数据。解码在当前执行器中重新构造容器和子节点，所得值归调用方所有。Actor 可以把编码后的 Binary 存入共享表。结构较大时，编解码的临时节点和集合仍占用调用方的逻辑内存。[标准库 API](../api/std_term.md) · [UCT 编解码器](../../src/celc-mir/src/codecs/term_wire.rs)
+编码按值访问 `Heap<Term>` 子节点，重复引用按出现次数编码。输出仅含数据。解码在当前执行器中重新构造容器和子节点，所得值归调用方所有。Actor 可以把编码后的 Binary 存入共享表。结构较大时，编解码的临时节点和集合仍占用调用方的逻辑内存。[标准库 API](../api/term.md) · [UCT 编解码器](../../src/celc-mir/src/codecs/term_wire.rs)
 
 例如，含 256 个 `UInt` 的 List 编码后为 2,313 字节，即 4 字节文件头、5 字节容器头和 256 个各 9 字节的子节点。实际解码内存还包括容器、堆值和临时结点。
 
@@ -66,12 +66,12 @@ Rust 宿主可指定 Cranelift JIT 直接调用 `binary_to_term`、`binary_to_te
 
 ```cer
 roundtrip(bytes: Binary): Result<Binary, String> ->
-    value = std_term:binary_to_term(bytes)?,
-    std_term:term_to_binary(value).
+    value = term:binary_to_term(bytes)?,
+    term:term_to_binary(value).
 ```
 
 ### 类型与升级
 
-UCT v1 给 21 个 Term 变体各分配一个标签。比如 `std_term:u8(1)` 和 `std_term:uint(1)` 解码后仍分别为 `U8(1)` 和 `UInt(1)`。调用带具体宽度的构造函数即可保留原类型。如果业务先显式转换为 u64 并构造 UInt，编码会保存转换后的值。
+UCT v1 给 21 个 Term 变体各分配一个标签。比如 `term:u8(1)` 和 `term:uint(1)` 解码后仍分别为 `U8(1)` 和 `UInt(1)`。调用带具体宽度的构造函数即可保留原类型。如果业务先显式转换为 u64 并构造 UInt，编码会保存转换后的值。
 
 新增公开枚举分支后，对旧 Term 做穷尽匹配的源码需要覆盖新增分支或使用通配分支。UCT 按这里的标签读写，不依赖进程内句柄、枚举布局或目标机器的指针宽度。已有服务若持久化了旧版 Actor 状态或 `Heap<Term>` 的内部格式，应按原有状态模式和迁移规则升级；UCT 的兼容性只适用于使用公开接口写出的 UCT 数据。

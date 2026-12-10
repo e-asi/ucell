@@ -1,5 +1,5 @@
 //! 仿 Erlang `calendar` 的纯 `.cer` 格里高利历法与时间戳换算模块（100% 走 Cranelift JIT）。
-module std_calendar.
+module calendar.
 export_all.
 
 /// 判断是否为闰年，对应 Erlang `calendar:is_leap_year/1`。

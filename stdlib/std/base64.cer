@@ -1,5 +1,5 @@
 //! 仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块。
-module std_base64.
+module base64.
 export_all.
 
 /// 将 `Binary` 编码为标准 Base64 字节串，对应 Erlang `base64:encode/1`。

@@ -1,5 +1,5 @@
 //! 仿 Erlang `maps` 的纯 `.cer` 映射操作模块（100% 走 Cranelift JIT）。
-module std_maps.
+module maps.
 export_all.
 
 /// 创建空 Map，对应 Erlang `maps:new/0`。

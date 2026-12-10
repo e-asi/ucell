@@ -405,8 +405,12 @@ fn metadata(session: &Session, definitions: bool, json: bool) -> bool {
     result.is_ok() && write_line(&writer.text)
 }
 fn module_metadata(session: &Session, json: bool) -> bool {
-    let imports = session.module_imports();
-    let modules = session.modules();
+    let keys = session.modules();
+    let has_local = |short: &str| keys.contains(&short);
+    let imports: Vec<_> = session.module_imports().iter()
+        .map(|key| celc_project::code_path::display_name(key, has_local)).collect();
+    let modules: Vec<_> = keys.iter()
+        .map(|key| celc_project::code_path::display_name(key, has_local)).collect();
     if !json {
         return write_line(&format!("imports: {}\nall modules: {}",
             if imports.is_empty() { "(none)".into() } else { imports.join(", ") },
@@ -1031,6 +1035,30 @@ mod tests {
         assert!(needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>\n").unwrap()));
         assert!(!needs_more_input(&tokenize("<<head, rest/binary>> = <<1, 2>>.").unwrap()));
         assert!(!needs_more_input(&tokenize("value: Option<Vec<i64>> = None.").unwrap()));
+    }
+
+    #[test]
+    fn shell_loads_io_and_node_libraries_without_executing_their_operations() {
+        use crate::shell::{Config, Session};
+        use celc_mir::sum_layout::Value;
+        let mut session = Session::new(Config { schedulers: 1, io: None, ..Config::default() }).unwrap();
+        session.load_module("math").unwrap();
+        session.submit("f = fn_ref(abs_f64).").unwrap();
+        for module in ["distributed", "dns", "fs", "http1", "http2", "http3", "node_message", "tcp", "tls", "ws"] {
+            session.load_module(module).unwrap_or_else(|e| panic!("load {module}: {e:?}"));
+        }
+        session.submit("packet = tcp::Packet::Packet4.").unwrap();
+        session.reload_modules().unwrap();
+        let reply = session.submit("case packet of tcp::Packet::Packet4 -> 42; _ -> 0 end.").unwrap();
+        assert_eq!(reply.outcome.reply, Some(Value::I64(42)));
+        for (expression, code) in [
+            ("fs:size(\"unused\").", "E_IO_DISABLED"),
+            ("distributed:self_node().", "E_NODE_DISABLED"),
+        ] {
+            let errors = session.submit(expression).err().expect("operation requires a host service");
+            assert!(errors.iter().any(|e| e.code == code), "{errors:?}");
+        }
+        assert_eq!(session.submit("f(-4.0) == 4.0.").unwrap().outcome.reply, Some(Value::Bool(true)));
     }
 
     #[test]

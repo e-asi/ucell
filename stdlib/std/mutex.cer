@@ -16,17 +16,17 @@
 //!
 //! ```cer
 //! fn update(m: u64) -> Result<bool, String> {
-//!     acquired = std_mutex:lock_timeout(m, 50)?;
+//!     acquired = mutex:lock_timeout(m, 50)?;
 //!     if acquired -> begin
 //!         // 在此读写所有参与方共同约定由 m 保护的资源。
-//!         std_mutex:unlock(m)?;
+//!         mutex:unlock(m)?;
 //!     end end
 //!     return Ok(acquired);
 //! }
 //! ```
 //!
 //! 持锁期间挂起会延后同一把锁的其他使用者。一个持锁 Handler 同步等待另一个也要取得该锁的 Handler 时，两者会互相等待，直至超时或取消。互斥只约束参与者的访问顺序，已经完成的表写入、计数和外部副作用会保留，后续失败不会自动回滚。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
-module std_mutex.
+module mutex.
 export_all.
 
 /// 创建一把未上锁的互斥锁。创建 Actor 负责关闭，退出时运行时自动关闭。

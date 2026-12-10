@@ -1,5 +1,5 @@
 //! 不可变单向链表模块，配合 `[a, b | tail]` 字面量与模式匹配使用。
-module std_list.
+module list.
 export [List, Link, new/0, cons/2, uncons/1].
 
 /// 递归单向链表：`Empty` 为空表，`Cons` 为表头与尾部链接。

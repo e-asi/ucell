@@ -1,5 +1,5 @@
 //! 单元测试断言辅助模块。
-module std_test.
+module test.
 export_all.
 
 /// 断言条件为 `true`，失败时返回 `Err(msg)`。

@@ -1,5 +1,5 @@
 //! 通用数学函数模块（支持 `i8`～`i128` / `u8`～`u128` 泛型整数与浮点极值）。
-module std_math.
+module math.
 export_all.
 
 /// 返回整数的绝对值。

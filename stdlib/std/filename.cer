@@ -1,5 +1,5 @@
 //! 仿 Erlang `filename` 的纯 `.cer` 路径处理模块（零 I/O，100% 走 Cranelift JIT）。
-module std_filename.
+module filename.
 export_all.
 
 is_sep(byte: u64): bool -> byte == 47 orelse byte == 92.

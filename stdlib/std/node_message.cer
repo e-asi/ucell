@@ -1,24 +1,24 @@
 //! 点对点消息。每条消息是四字节大端正文长度，随后是 Binary 或 UCT Term 正文。
-module std_node_message.
-import std.term;
+module node_message.
+import term;
 export [send_term/2, recv_term/2, recv_term_with_atoms/3, send_binary/2, recv_binary/2, send_batch/2, recv_batch/3, send_batch_timeout/3, recv_batch_timeout/4].
 
 /// 发送一个 UCT Term，返回写入的正文长度。
-send_term(socket: u64, message: std_term::Term): Result<u64, String> ->
-    body = std_term:term_to_binary(message)?,
+send_term(socket: u64, message: term::Term): Result<u64, String> ->
+    body = term:term_to_binary(message)?,
     send_binary(socket, body).
 
 /// 接收一个 UCT Term。连接在帧边界关闭时返回 None。
-recv_term(socket: u64, max_bytes: u64): Result<Option<std_term::Term>, String> ->
+recv_term(socket: u64, max_bytes: u64): Result<Option<term::Term>, String> ->
     case recv_binary(socket, max_bytes)? of
-        Some(bytes) -> value = std_term:binary_to_term(bytes)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term(bytes)?, Ok(Some(value));
         None -> Ok(None)
     end.
 
 /// 使用应用提供的 atom 白名单解码 UCT。
-recv_term_with_atoms(socket: u64, max_bytes: u64, allowed: Vec<atom>): Result<Option<std_term::Term>, String> ->
+recv_term_with_atoms(socket: u64, max_bytes: u64, allowed: Vec<atom>): Result<Option<term::Term>, String> ->
     case recv_binary(socket, max_bytes)? of
-        Some(bytes) -> value = std_term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
         None -> Ok(None)
     end.
 

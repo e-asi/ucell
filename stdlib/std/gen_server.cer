@@ -1,7 +1,7 @@
 //! OTP `GenServer` 通用有状态服务契约与辅助模块。
-//! 使用 `std_gen_server:call(actor, Actor::Handler(args))` 发起类型化请求，返回 `Result<R, CallError>`。
+//! 使用 `gen_server:call(actor, Actor::Handler(args))` 发起类型化请求，返回 `Result<R, CallError>`。
 //! 可传入第三个参数指定超时毫秒数，默认 5000 毫秒。编译器根据消息构造器推导回复类型。
-module std_gen_server.
+module gen_server.
 export_all.
 
 /// 同步调用（`handle_call`）标准返回值。

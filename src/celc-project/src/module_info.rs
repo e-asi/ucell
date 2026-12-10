@@ -82,7 +82,7 @@ pub(super) fn describe(module: &str, program: &Program) -> Result<Value> {
         .filter_map(|(key, &(_, count, public))| (public && count == 1).then_some(key))
         .collect();
     Ok(
-        json!({"module": module, "exports": exports, "functions": functions, "actors": actors,
+        json!({"module": super::code_path::source_name(module), "exports": exports, "functions": functions, "actors": actors,
         "compile": {"compiler": "celc-project", "version": env!("CARGO_PKG_VERSION"), "input": "cer"}}),
     )
 }
@@ -430,6 +430,9 @@ pub(super) fn validate(module: &str, program: &Program, stored: Option<&str>) ->
     if let Some(stored) = stored {
         let mut saved: Value = serde_json::from_str(stored)
             .map_err(|e| Error(format!("{module}: invalid .ccm reflection: {e}")))?;
+        if saved["module"].as_str() == Some(module) {
+            saved["module"] = info["module"].clone();
+        }
         if ["module", "exports", "functions", "actors"]
             .iter()
             .any(|key| info[key] != saved[key])
@@ -458,12 +461,11 @@ pub(super) fn validate(module: &str, program: &Program, stored: Option<&str>) ->
 
 pub(super) fn attach(module: &str, program: &mut Program, stored: Option<&str>) -> Result<()> {
     let info = validate(module, program, stored)?;
-    install(program, &info);
+    install(program, &info, module == "std.term");
     Ok(())
 }
 
-pub(super) fn install(program: &mut Program, info: &Value) {
-    let is_std_term = matches!(program.module.as_deref(), Some("std.term" | "std_term"));
+pub(super) fn install(program: &mut Program, info: &Value, is_std_term: bool) {
     let has_std_term_import = program.imports.iter().any(|m| m == "std.term");
     let term_type = if is_std_term {
         "Term"

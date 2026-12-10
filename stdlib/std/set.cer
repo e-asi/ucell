@@ -1,5 +1,5 @@
 //! 无重复元素集合（Set）模块。
-module std_set.
+module set.
 export [Set, new/0, size/1, contains/2, insert/2, remove/2].
 
 /// 基于有序 Map 实现的集合，支持 `i64`/`u64`/`bool`/`String`/`atom` 元素。

@@ -1,5 +1,5 @@
 //! 异步定时器与单调时钟模块（调用自动推导挂起）。
-module std_time.
+module time.
 export_all.
 
 /// 异步休眠指定的毫秒数（不阻塞调度器线程）。

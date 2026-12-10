@@ -128,8 +128,28 @@ pub(super) fn read_module(path: &Path, module: &str, limit: u64, directories: &[
 pub fn canonical(name: &str) -> &str {
     super::canonical_standard_name(name).unwrap_or(name)
 }
+/// Resolve a file-stem call against the project's code path before falling back
+/// to a bundled module. Explicit standard-library aliases select the builtin.
+pub fn resolve<'a>(name: &'a str, directories: &[PathBuf], in_package: bool) -> Result<&'a str> {
+    let key = canonical(name);
+    if key != name && source_name(key) == name && (in_package || which(directories, name)?.is_some()) {
+        return Ok(name);
+    }
+    Ok(key)
+}
+pub fn source_name(key: &str) -> &str {
+    super::standard_aliases(key).first().copied().unwrap_or(key)
+}
+/// Use the explicit standard-library path when a local module has the same stem.
+pub fn display_name(key: &str, has_local: impl FnOnce(&str) -> bool) -> &str {
+    let short = source_name(key);
+    if short != key && has_local(short) { key } else { short }
+}
+pub fn is_bundled_key(key: &str) -> bool {
+    super::standard_module(key).is_some()
+}
 pub fn bundled(name: &str) -> bool {
-    super::standard_module(name).is_some()
+    super::canonical_standard_name(name).is_some()
 }
 pub fn aliases(canonical_name: &str) -> &'static [&'static str] {
     super::standard_aliases(canonical_name)
@@ -145,7 +165,6 @@ pub fn library(
     std::collections::HashSet<String>,
     Vec<String>,
 )> {
-    let module = canonical(module);
     let mut loader = super::Loader {
         root: None,
         directories: directories.to_vec(),
@@ -156,6 +175,7 @@ pub fn library(
         exported_macros: Default::default(),
         needs_module_info: true,
     };
+    let module = loader.resolve(module)?;
     loader.visit(module)?;
     let root = &loader
         .modules

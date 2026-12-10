@@ -29,7 +29,7 @@ Copy-Item -Recurse docs/tutorial/examples/scheduler-project target/tutorial-stat
 
 ## 运行服务时的状态变化
 
-`Clock` 每轮检查后用 `send_after` 安排下一轮。它从 `std_time:unix_ms()` 读取 Unix 毫秒时刻，把时刻交给 `Scheduler::Tick`。检查间隔约为 25 毫秒，实际执行还要等该轮消息被处理。
+`Clock` 每轮检查后用 `send_after` 安排下一轮。它从 `time:unix_ms()` 读取 Unix 毫秒时刻，把时刻交给 `Scheduler::Tick`。检查间隔约为 25 毫秒，实际执行还要等该轮消息被处理。
 
 | 原状态 | 事件 | 下一步 |
 | --- | --- | --- |
@@ -47,11 +47,11 @@ Copy-Item -Recurse docs/tutorial/examples/scheduler-project target/tutorial-stat
 ## 保存一次，再启动一次
 
 ```text
-cel run-project target/tutorial-state/project main --allow-io --io-root target/tutorial-state --json -- seed schedule.json
-cel run-project target/tutorial-state/project main --allow-io --io-root target/tutorial-state --json -- resume schedule.json
+cel run-project target/tutorial-state/project main --io-root target/tutorial-state --json -- seed schedule.json
+cel run-project target/tutorial-state/project main --io-root target/tutorial-state --json -- resume schedule.json
 ```
 
-`--allow-io` 开启文件和网络 I/O。这里 `--io-root` 把文件操作范围设到练习目录，两个命令都使用该目录里的 `schedule.json`。`--` 后面的参数由 `std_application:args()` 读到。再次运行 `seed` 会覆盖这份练习快照。
+文件和网络 I/O 默认启用。这里 `--io-root` 把文件操作范围设到练习目录，两个命令都使用该目录里的 `schedule.json`。`--` 后面的参数由 `application:args()` 读到。再次运行 `seed` 会覆盖这份练习快照。
 
 `seed` 返回前三项为 `pending`、第四项为 `cancelled`，尝试次数全是 0。`resume` 从文件重建任务，等它们进入终态后再保存一次。检查报告中 `result.value.value` 的任务列表。
 

@@ -15,7 +15,7 @@ pub(super) fn lower(program:&ast::Program,source:&ast::Function,retained:&[Param
             },
             control::Exit::Complete=>{carried.extend_from_slice(retained);(Exit::Complete,source.output.clone())},
             control::Exit::Await{callee,arguments,result,carry,bind_result,next}=>{
-                if crate::builtins::is_io(&callee)||crate::builtins::is_local_actor(&callee)&&!crate::shared::external(&callee){return fail("async Shell currently supports ordinary async functions, timers and Shared cells, not arbitrary I/O or Actor operations");}
+                check_await_target(&callee)?;
                 let mut argument_shapes=Vec::new();
                 for (ordinal,(parameter,value)) in arguments.into_iter().enumerate(){
                     let name=format!("{PREFIX}argument{ordinal}");argument_shapes.push(shape(&parameter.ty,&program.types)?);

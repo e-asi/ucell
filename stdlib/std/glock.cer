@@ -1,5 +1,5 @@
 //! 基于 eGLock（AICells，MIT）的同域分槽键锁。
-module std_glock.
+module glock.
 export [LockPool, LockKey, LockRead, LockWrite, Txn, new/1, close/1, slot/2,
         key/1, table_key/2, try_lock/2, lock/2, lock_timeout/3, release/2,
         try_lock_many/2, lock_many/2, lock_many/3, release_many/2, holder/2, holders/2,
@@ -17,7 +17,7 @@ fn new(stripes: u64) -> Result<LockPool, String> {
     if stripes == 0 -> begin return Err("lock stripes must be positive"); end end
     slots: Vec<u64> = vec_with_capacity(stripes);
     while len(slots) < stripes {
-        case std_mutex:new() of
+        case mutex:new() of
             Ok(handle) -> vec_push(slots, handle);
             Err(error) -> begin _ = close(LockPool { slots: slots }); return Err(error); end
         end;
@@ -28,7 +28,7 @@ fn new(stripes: u64) -> Result<LockPool, String> {
 fn close(pool: LockPool) -> Result<bool, String> {
     changed = false;
     for handle in pool.slots {
-        if std_mutex:close(handle)? -> begin changed = true; end end
+        if mutex:close(handle)? -> begin changed = true; end end
     }
     return Ok(changed);
 }
@@ -61,7 +61,7 @@ fn key_bytes(target: LockKey) -> Binary {
 }
 
 fn try_lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
-    return std_mutex:try_lock(slot(pool, bytes)?);
+    return mutex:try_lock(slot(pool, bytes)?);
 }
 
 fn lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
@@ -69,15 +69,15 @@ fn lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
 }
 
 fn lock_timeout(pool: LockPool, bytes: Binary, timeout_ms: u64) -> Result<bool, String> {
-    return std_mutex:lock_timeout(slot(pool, bytes)?, timeout_ms);
+    return mutex:lock_timeout(slot(pool, bytes)?, timeout_ms);
 }
 
 fn release(pool: LockPool, bytes: Binary) -> Result<bool, String> {
-    return std_mutex:unlock(slot(pool, bytes)?);
+    return mutex:unlock(slot(pool, bytes)?);
 }
 
 fn holder(pool: LockPool, bytes: Binary) -> Result<Option<u64>, String> {
-    return std_mutex:holder(slot(pool, bytes)?);
+    return mutex:holder(slot(pool, bytes)?);
 }
 
 fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String> {
@@ -89,7 +89,7 @@ fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String
 fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
     handles: Vec<u64> = vec_with_capacity(len(keys));
     for bytes in keys { vec_push(handles, slot(clone(pool), bytes)?); }
-    return Ok(std_lists:usort(handles));
+    return Ok(lists:usort(handles));
 }
 
 fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
@@ -97,7 +97,7 @@ fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
     failure: Option<String> = None;
     while left > 0 {
         left -= 1;
-        case std_mutex:unlock(handles[left]) of
+        case mutex:unlock(handles[left]) of
             Ok(_) -> _ = 0;
             Err(error) -> failure = Some(error)
         end;
@@ -109,7 +109,7 @@ fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
     i: u64 = 0;
     while i < len(handles) {
         handle = handles[i];
-        case std_mutex:try_lock(handle) of
+        case mutex:try_lock(handle) of
             Ok(true) -> i += 1;
             Ok(false) -> begin release_prefix(handles, i)?; return Ok(Some(handle)); end;
             Err(error) -> begin _ = release_prefix(handles, i); return Err(error); end
@@ -120,19 +120,19 @@ fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
 
 fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
     start: u64 = 0;
-    if timeout_ms > 0 -> begin start = std_time:monotonic_ms(); end end
+    if timeout_ms > 0 -> begin start = time:monotonic_ms(); end end
     while true {
         case try_slots(clone(handles))? of
             None -> begin return Ok(true); end;
             Some(handle) -> begin
                 if timeout_ms == 0 -> begin return Ok(false); end end
-                elapsed = std_time:monotonic_ms() - start;
+                elapsed = time:monotonic_ms() - start;
                 if elapsed >= timeout_ms -> begin return Ok(false); end end
                 // All acquired slots were released. Park on the blocked slot,
                 // then return its grant before retrying the complete batch.
-                if not std_mutex:lock_timeout(handle, timeout_ms - elapsed)? -> begin return Ok(false); end end
-                std_mutex:unlock(handle)?;
-                if std_time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false); end end
+                if not mutex:lock_timeout(handle, timeout_ms - elapsed)? -> begin return Ok(false); end end
+                mutex:unlock(handle)?;
+                if time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false); end end
             end
         end;
     }
@@ -160,8 +160,8 @@ fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -
 
 fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
     handle = slot(pool, bytes)?;
-    if not std_mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
-    defer { _ = std_mutex:unlock(handle); }
+    if not mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
+    defer { _ = mutex:unlock(handle); }
     return action();
 }
 
@@ -184,7 +184,7 @@ fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
     for item in reads {
         value = case item.target.table of
             None -> item.fallback;
-            Some(table) -> case std_table:get(table, clone(item.target.bytes))? of
+            Some(table) -> case table:get(table, clone(item.target.bytes))? of
                 Some(bytes) -> Some(bytes);
                 None -> item.fallback
             end
@@ -219,7 +219,7 @@ fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
             _ -> false
         end;
         if same_table andalso len(this_bytes) == len(bytes)
-            andalso std_binary:starts_with(this_bytes, clone(bytes)) -> begin return true; end end
+            andalso binary:starts_with(this_bytes, clone(bytes)) -> begin return true; end end
     }
     return false;
 }
@@ -240,8 +240,8 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
                 case table_id of
                     None -> _ = 0;
                     Some(table) -> case write.value of
-                        None -> _ = std_table:remove(table, bytes)?;
-                        Some(value_bytes) -> _ = std_table:put(table, bytes, value_bytes)?
+                        None -> _ = table:remove(table, bytes)?;
+                        Some(value_bytes) -> _ = table:put(table, bytes, value_bytes)?
                     end
                 end;
             }

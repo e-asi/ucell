@@ -2,7 +2,7 @@
 //!
 //! 独立于 4 张核心 Erlang ETS 表，专用于排行榜、优先级队列和分数区间查询。
 //! 支持 O(1) 分数查询、O(log N) 增删改与分数区间扫描，以及访问控制、命名注册、heir 继承与 give_away 移交。
-module std_zset_table.
+module zset_table.
 export_all.
 
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->

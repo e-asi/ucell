@@ -1,5 +1,5 @@
 //! 双栈实现的先进先出（FIFO）双端队列模块（兼容既有 `push`/`pop` 与 Erlang `queue` 接口）。
-module std_queue.
+module queue.
 export [Queue, new/0, size/1, is_empty/1, push/2, pop/1,
         in_back/2, in_r/2, out/1, out_r/1, peek/1, peek_r/1,
         reverse/1, join/2, to_list/1, from_list/1, member/2].

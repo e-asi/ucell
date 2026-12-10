@@ -2,15 +2,15 @@
 
 ## 从字节流到服务
 
-TCP 提供字节流。应用可用 `std_tcp:recv` 进行有界读取，或用帧 API 按 `Packet2`、`Packet4`、`Line` 等应用边界收发。长度帧上限须由调用方按业务大小设置。正常 EOF、完整空帧、超时及截断应分别处理。TLS 连接仍通过持有的 TCP/TLS 句柄读写。HTTP/1 的头部和正文有各自读限和期限。用相应会话模块处理 HTTP/2、HTTP/3 和 WebSocket。
+TCP 提供字节流。应用可用 `tcp:recv` 进行有界读取，或用帧 API 按 `Packet2`、`Packet4`、`Line` 等应用边界收发。长度帧上限须由调用方按业务大小设置。正常 EOF、完整空帧、超时及截断应分别处理。TLS 连接仍通过持有的 TCP/TLS 句柄读写。HTTP/1 的头部和正文有各自读限和期限。用相应会话模块处理 HTTP/2、HTTP/3 和 WebSocket。
 
 | 工作 | 标准库与示例 |
 | --- | --- |
-| 监听、连接和分帧 | [TCP](../api/std_tcp.md) · [TCP 服务](../../examples/tcp-service/README.md) |
-| TLS、证书和 DNS | [TLS](../api/std_tls.md) · [DNS](../api/std_dns.md) · [HTTPS 客户端](../../examples/https-client/README.md) |
-| HTTP 报文及应用请求 | [HTTP 编解码](../api/std_http.md) · [HTTP/1 连接](../api/std_http1.md) · [HTTP 参考服务](../../examples/http-service/README.md) |
-| HTTP/2、HTTP/3、WebSocket | [HTTP/2](../api/std_http2.md) · [HTTP/3](../api/std_http3.md) · [WebSocket](../api/std_ws.md) |
-| 文件与配置 | [文件](../api/std_fs.md) · [配置](../api/std_config.md) |
+| 监听、连接和分帧 | [TCP](../api/tcp.md) · [TCP 服务](../../examples/tcp-service/README.md) |
+| TLS、证书和 DNS | [TLS](../api/tls.md) · [DNS](../api/dns.md) · [HTTPS 客户端](../../examples/https-client/README.md) |
+| HTTP 报文及应用请求 | [HTTP 编解码](../api/http.md) · [HTTP/1 连接](../api/http1.md) · [HTTP 参考服务](../../examples/http-service/README.md) |
+| HTTP/2、HTTP/3、WebSocket | [HTTP/2](../api/http2.md) · [HTTP/3](../api/http3.md) · [WebSocket](../api/ws.md) |
+| 文件与配置 | [文件](../api/fs.md) · [配置](../api/config.md) |
 
 ```powershell
 cel run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000

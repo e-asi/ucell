@@ -1,28 +1,28 @@
-//! Redis 风格共享表示例：`std_zset_table` 排行榜 + `std_cache_table` TTL/采样 LRU 缓存。
+//! Redis 风格共享表示例：`zset_table` 排行榜 + `cache_table` TTL/采样 LRU 缓存。
 
 main(): u64 ->
     // 1. ZSET 排行榜
-    board = case std_zset_table:new(64, 8192) of Ok(h) -> h; Err(_) -> 0 end,
-    _ = std_zset_table:zadd(board, <<"alice">>, 120.0),
-    _ = std_zset_table:zadd(board, <<"bob">>, 260.0),
-    _ = std_zset_table:zincrby(board, <<"alice">>, 200.0),
-    top_len = case std_zset_table:zrevrange(board, 0, 1) of Ok(v) -> len(v); Err(_) -> 0 end,
+    board = case zset_table:new(64, 8192) of Ok(h) -> h; Err(_) -> 0 end,
+    _ = zset_table:zadd(board, <<"alice">>, 120.0),
+    _ = zset_table:zadd(board, <<"bob">>, 260.0),
+    _ = zset_table:zincrby(board, <<"alice">>, 200.0),
+    top_len = case zset_table:zrevrange(board, 0, 1) of Ok(v) -> len(v); Err(_) -> 0 end,
     assert(top_len == 2),
-    _ = std_zset_table:close(board),
+    _ = zset_table:close(board),
 
     // 2. CacheTable：TTL 过期 + 采样近似 LRU 淘汰
-    cache = case std_cache_table:new(4, 4096) of Ok(h) -> h; Err(_) -> 0 end,
-    _ = std_cache_table:put_ex(cache, <<"otp:1">>, <<"123456">>, 20),
-    _ = std_cache_table:put(cache, <<"cfg:a">>, <<"1">>),
-    _ = std_cache_table:put(cache, <<"cfg:b">>, <<"2">>),
-    _ = std_cache_table:put(cache, <<"cfg:c">>, <<"3">>),
+    cache = case cache_table:new(4, 4096) of Ok(h) -> h; Err(_) -> 0 end,
+    _ = cache_table:put_ex(cache, <<"otp:1">>, <<"123456">>, 20),
+    _ = cache_table:put(cache, <<"cfg:a">>, <<"1">>),
+    _ = cache_table:put(cache, <<"cfg:b">>, <<"2">>),
+    _ = cache_table:put(cache, <<"cfg:c">>, <<"3">>),
     std::time::sleep_ms(30),
-    assert(case std_cache_table:get(cache, <<"otp:1">>) of Ok(None) -> true; _ -> false end),
-    _ = std_cache_table:put(cache, <<"cfg:d">>, <<"4">>),
-    _ = std_cache_table:put(cache, <<"cfg:e">>, <<"5">>),
-    sz = case std_cache_table:size(cache) of Ok(n) -> n; Err(_) -> 0 end,
+    assert(case cache_table:get(cache, <<"otp:1">>) of Ok(None) -> true; _ -> false end),
+    _ = cache_table:put(cache, <<"cfg:d">>, <<"4">>),
+    _ = cache_table:put(cache, <<"cfg:e">>, <<"5">>),
+    sz = case cache_table:size(cache) of Ok(n) -> n; Err(_) -> 0 end,
     assert(sz <= 4),
-    _ = std_cache_table:close(cache),
+    _ = cache_table:close(cache),
 
     print("redis-tables example passed\n"),
     sz.
