@@ -1290,6 +1290,15 @@ impl Registry {
     }
 
     #[inline]
+    pub(crate) fn table_whereis_raw(&self, module: &str, name: &str) -> Option<u64> {
+        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        state.names.get(name).copied().filter(|id| {
+            self.slots
+                .read(*id)
+                .is_some_and(|e| e.value().module() == module)
+        })
+    }
+    #[inline]
     pub(crate) fn mutex_arc(&self, id: u64) -> Option<Arc<ActorMutex>> {
         let slot_entry = self.slots.read(id)?;
         let Resource::Mutex(lock) = slot_entry.value() else {

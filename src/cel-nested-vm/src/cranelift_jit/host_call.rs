@@ -252,6 +252,7 @@ enum FastTableOp {
     TablePut { ordered: bool, if_absent: bool },
     TableRemove { ordered: bool },
     TableLen { ordered: bool },
+    TableWhereis { module: &'static str },
     TableScan,
     OrderedFirst,
     OrderedNext,
@@ -292,6 +293,13 @@ impl FastTableOp {
             "std::ordered_set_table::remove" => Self::TableRemove { ordered: true },
             "std::table::len" => Self::TableLen { ordered: false },
             "std::ordered_set_table::len" => Self::TableLen { ordered: true },
+            "std::table::whereis" => Self::TableWhereis { module: "table" },
+            "std::ordered_set_table::whereis" => Self::TableWhereis { module: "ordered_set_table" },
+            "std::cache_table::whereis" => Self::TableWhereis { module: "cache_table" },
+            "std::bag_table::whereis" => Self::TableWhereis { module: "bag_table" },
+            "std::duplicate_bag_table::whereis" => Self::TableWhereis { module: "duplicate_bag_table" },
+            "std::zset_table::whereis" => Self::TableWhereis { module: "zset_table" },
+            "std::ets::whereis" => Self::TableWhereis { module: "ets" },
             "std::table::scan" => Self::TableScan,
             "std::ordered_set_table::first" => Self::OrderedFirst,
             "std::ordered_set_table::next" => Self::OrderedNext,
@@ -1073,6 +1081,12 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                 host.table_len_raw(ordered, id)?
             };
             Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::TableWhereis { module } => {
+            let (_, reg) = ctx.table_registry?;
+            let name = super::text::resolve_str(ctx, ctx.arg_slots[0])?;
+            let found = reg.table_whereis_raw(module, name);
+            Some(finish_result_opt_u64(ctx, Ok(found)))
         }
         FastTableOp::TableScan => {
             let id = ctx.arg_slots[0];

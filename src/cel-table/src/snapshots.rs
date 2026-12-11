@@ -389,15 +389,21 @@ impl SnapshotTable {
 
     /// Delete a matching key. Supplying a revision also checks for intervening writes.
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
-        let shard_idx = self.shard(key);
+        let hash = self.shard_hash.hash_one(key);
+        let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let removed = {
             let mut shard = self.shards[shard_idx].0.write();
-            if version.is_some_and(|v| shard.entries.get(key).is_none_or(|row| row.version != v)) {
-                return false;
-            }
-            let Some((owned_key, row)) = shard.entries.swap_remove_entry(key) else {
+            let RawEntryMut::Occupied(slot) = shard
+                .entries
+                .raw_entry_mut_v1()
+                .from_key_hashed_nocheck(hash, key)
+            else {
                 return false;
             };
+            if version.is_some_and(|v| slot.get().version != v) {
+                return false;
+            }
+            let (owned_key, row) = slot.swap_remove_entry();
             let bytes = owned_key.len() + row.bytes.len();
             shard.payload_bytes -= bytes;
             let live_rows = shard.entries.len();

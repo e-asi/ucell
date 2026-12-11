@@ -619,9 +619,22 @@ pub struct Executable{
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
- pub(crate) fn is_direct_entry_eligible(&self)->bool{
+ pub(crate) fn is_inline_host_entry_eligible(&self)->bool{
   !self.native_enabled()
-   &&self.helper_jits.get(self.program.entry().name()).is_some_and(|hj|hj.direct_segment0_eligible())
+   &&self.helper_jits.get(self.program.entry().name()).is_some_and(|hj|{
+    hj.seg_meta.len()==1
+     &&matches!(hj.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete))
+     &&hj.seg_meta.first().is_some_and(|meta|{
+      matches!(
+       meta.kind,
+       HelperKind::Pure
+        |HelperKind::ClockOnly
+        |HelperKind::TablePointReadOnly
+        |HelperKind::TablePointBounded
+        |HelperKind::TablePoint
+      )&&!meta.has_print
+     })
+   })
  }
 
  /// All default Actor segments are compiled during preparation.
