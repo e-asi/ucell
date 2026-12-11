@@ -110,7 +110,7 @@ try {
     Copy-Item -Path 'stdlib/std/*.cer' -Destination $stdlibDir
     Copy-Item -LiteralPath 'stdlib/README.md' -Destination (Join-Path $staging 'stdlib/README.md')
     Copy-Item -LiteralPath 'examples/http-service/main.cer', 'examples/http-service/service.conf' -Destination $serviceDir
-    Copy-Item -LiteralPath 'docs/release/发布打包指南.md' -Destination (Join-Path $staging 'README.md')
+    Copy-Item -LiteralPath 'docs/deployment/发布打包指南.md' -Destination (Join-Path $staging 'README.md')
 
     if (-not $SkipTests) {
         Write-Host "==> Running stdlib smoke tests with packaged cel.exe..."

@@ -11,7 +11,7 @@ $cel = (Resolve-Path target/debug/cel.exe).Path
 & $cel run examples/hello-stdout/main.cer
 ```
 
-Linux 在同一目录执行 `target/debug/cel --version` 和 `target/debug/cel run examples/hello-stdout/main.cer`。用 `cargo build --release --locked -p cel -p cel-noded` 生成 Release 工具，产物位于 `target/release`。日常 JIT 执行使用程序内的 Cranelift。部署现成构建可参考[候选包说明](../release/Windows候选包.md)。
+Linux 在同一目录执行 `target/debug/cel --version` 和 `target/debug/cel run examples/hello-stdout/main.cer`。用 `cargo build --release --locked -p cel -p cel-noded` 生成 Release 工具，产物位于 `target/release`。日常 JIT 执行使用程序内的 Cranelift。部署现成构建可参考[候选包说明](../deployment/Windows候选包.md)。
 
 ## 第一个项目
 

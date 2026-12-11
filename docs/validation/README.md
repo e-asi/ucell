@@ -34,3 +34,18 @@
 | [CRUD 历史配对](../../tests/performance/measure/README.md) | 版本、实际后端、预热、各操作口径和原始样本。使用历史 `--fuel` 的脚本要在对应旧基线复现，或先按当前 CLI 调整参数。 |
 
 CI 的 Actor 性能冒烟用于发现功能和粗粒度回归。判断吞吐与尾延迟的变化应在固定机器、相同目标和实际并发下对照并保存原始样本。逻辑内存和 OS 工作集各自记录，`fuelUsed` 仅来自执行报告的工作量计数。不同版本的历史结果在发布时标明各自适用范围。[CI 性能门禁](../../.github/workflows/actor-runtime-perf-smoke.yml)
+
+## 1.0 发布范围与验收入口
+
+1.0 的业务参考场景为 [HTTP/JSON 服务](../../examples/http-service/README.md)。用同一份源程序验证受管执行、适用的原生计算段、业务请求、连接生命周期和优雅停机。
+
+| 交付项 | 验收入口 |
+| --- | --- |
+| 服务入口和 I/O | 健康检查、请求头及正文界限、TCP/TLS。[HTTP 验收脚本与配置](../../examples/http-service/README.md) |
+| 请求预算、监督与资源 | 请求期限和失败清理、连接关闭、Worker 重启。[资源检查](../../examples/http-service/resource-check.cjs) |
+| 热更新 | HTTP 业务状态、版本兼容和旧代码回收。[在线更新检查](../../examples/http-service/online-update-check.cjs) |
+| 分布式节点 | 发现、认证、远程消息、监视及跨节点更新预检。[节点检查](../../examples/http-service/node-check.cjs) · [协调发布示例](../../examples/publish-batch/README.md) |
+| 部署诊断 | 状态输出、解压后的运行、退出时端口释放。[部署检查](../../examples/http-service/deployment-check.cjs) |
+| 候选包复验 | Windows x64 归档和构建信息、原生值运行库与示例。[Windows 候选包](../deployment/Windows候选包.md) |
+
+具体支持范围以[后端契约](../architecture/执行器共同约束与后端契约.md)与[完整 CLI](../guide/cli.md)为准。

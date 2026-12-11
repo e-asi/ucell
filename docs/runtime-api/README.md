@@ -36,11 +36,11 @@ cargo doc --workspace --locked --all-features --no-deps --lib
 | [`cel_value_runtime::native`](../../target/doc/cel_value_runtime/native/index.html) | `Buffer` 与 `BorrowedBuffer` 按已知 `ValueShape` 管理原生值布局。跨调用传递原生指针时遵守对应类型的内存和所有权约束。 |
 | [`cel_table::snapshots::SnapshotTable`](../../src/cel-table/src/snapshots.rs) | `get` 取得不可变的 `Row` 快照。`put` 和 `remove` 在键所在的分片锁内检查 `Condition`，`update_counter` 对已有大端 i64 做检查溢出的加法。直接使用 Rust 表时由持有者负责释放；.cer 服务包装层管理域配额、Actor 所有权与后台释放。[.cer 表接口](../api/table.md) |
 
-架构文档补充 [I/O 与网络约束](../architecture/README.md)、[Actor 资源生命周期](../architecture/services/常驻Actor服务与请求隔离.md) 和 [TLS 集成](../architecture/services/TLS服务端.md)。仓库内部各 crate 的 `pub` 接口按当前源码版本文档化。C ABI 的版本和兼容性约束见下节。
+架构文档补充 [I/O 与节点通信](../architecture/io-distribution.md)、[运行时与资源生命周期](../architecture/runtime-design.md) 和 [网络服务指南](../services/network.md)。仓库内部各 crate 的 `pub` 接口按当前源码版本文档化。C ABI 的版本和兼容性约束见下节。
 
 ## C ABI
 
-- **访客入口** `cel_guest_v1` 与 `cel_guest_async_v1` 分别返回同步与异步描述符。查 [C 头文件](../../include/cel_guest_abi.h)、[同步 ABI](../architecture/runtime/原生ABI-v1.md)、[异步 ABI](../architecture/runtime/原生异步ABI.md) 和 [C 互操作示例](../architecture/runtime/原生ABI-C互操作.md)。
+- **访客入口** `cel_guest_v1` 与 `cel_guest_async_v1` 分别返回同步与异步描述符。查 [C 头文件](../../include/cel_guest_abi.h)、[宿主集成与原生扩展](../embedding/README.md#c-abi-与原生-actor) 和 [Rust ABI 定义](../../src/cel-abi/src/lib.rs)。
 - **NIF** `cel_nif_abi_version`、`cel_nif_<func>` 与可选的 `cel_nif_free` 由 NIF 库实现。签名、类型标签和输出缓冲区约定见 [NIF 宿主模块](../../src/cel-nested-vm/src/nif.rs)。
 - **原生值运行时** 下面这些链接符号供同一编译器/运行时版本生成的代码使用。指针对应当前镜像已验证的布局，调用方需要满足源码的 `Safety` 约束。
 

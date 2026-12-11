@@ -335,8 +335,7 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ## 行为细节与签名维护
 
-- [异步文件与 TCP](../architecture/services/标准库异步文件与TCP.md) · [持久 TCP](../architecture/services/持久TCP与cer服务.md) · [TLS](../architecture/services/TLS服务端.md) · [操作级超时](../architecture/services/操作级超时多路等待与监督连接池.md) · [控制权与停机](../architecture/services/启动参数连接控制权与优雅停机.md)
-- [JSON、文本和 DNS 限额](../architecture/services/文本帧JSON与DNS.md) · [HTTP/1.1 与配置](../architecture/services/服务配置与HTTP协议.md)
+- [网络、TLS、HTTP 与多节点服务](../services/network.md) · [Actor 与服务生命周期](../services/actor.md) · [I/O 与节点通信设计](../architecture/io-distribution.md) · [标准库使用约定](../api/使用约定.md)
 - [语言参考](../language/语言参考.md)说明集合原语、Actor 操作、`Heap<T>` 和其他语言级接口。此页对应 `std::...` 的两张编译器注册表。
 
 ### 新增原语或封装

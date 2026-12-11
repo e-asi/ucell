@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$OutputDirectory = 'target/windows-candidate'
 )
 
@@ -47,7 +47,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $release 'cel_value_runtime.lib') -Destination $library
     Copy-Item -LiteralPath 'examples/http-service/main.cer', 'examples/http-service/service.conf' -Destination $service
-    Copy-Item -LiteralPath 'docs/release/Windows候选包.md' -Destination (Join-Path $staging 'README.md')
+    Copy-Item -LiteralPath 'docs/deployment/Windows候选包.md' -Destination (Join-Path $staging 'README.md')
     Copy-CandidateNotices -Destination $staging -TargetTriple $targetTriple -Packages $packages
 
     $rustVersion = rustc -Vv

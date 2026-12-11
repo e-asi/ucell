@@ -73,6 +73,6 @@ Actor 工程热发布时，在工程根目录提供与节点一致的 [metadata/
 | [include/](include/) | 对外的 C ABI 头文件 |
 | [scripts/](scripts/) | 发布打包工具 |
 
-继续阅读[语言参考](docs/language/语言参考.md)、[标准库 API 文档](docs/api/README.md)、[Shell 指南](docs/guide/Shell.md)、[测试入口](tests/README.md)或[Windows 候选包使用说明](docs/release/Windows候选包.md)。
+继续阅读[语言参考](docs/language/语言参考.md)、[标准库 API 文档](docs/api/README.md)、[Shell 指南](docs/guide/Shell.md)、[测试入口](tests/README.md)或[Windows 候选包使用说明](docs/deployment/Windows候选包.md)。
 
 原生 Actor 单独编译新版本时，删除状态字段可以在原位置写一个 `reserved`，后续字段保持原有 ID。新字段追加到末尾。例如，`state { reserved, touched: bool = false, enabled: bool = false }` 保留第一个槽，两个现存字段的 ID 分别为 2 和 3。

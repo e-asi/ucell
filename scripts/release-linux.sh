@@ -151,7 +151,7 @@ cp "${RELEASE_DIR}/libcel_value_runtime.a" "${STAGING}/lib/libcel_value_runtime.
 cp stdlib/std/*.cer "${STAGING}/stdlib/std/"
 cp stdlib/README.md "${STAGING}/stdlib/README.md"
 cp examples/http-service/main.cer examples/http-service/service.conf "${STAGING}/examples/http-service/"
-cp docs/release/发布打包指南.md "${STAGING}/README.md"
+cp docs/deployment/发布打包指南.md "${STAGING}/README.md"
 
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
   echo "==> Running stdlib smoke tests with packaged cel..."

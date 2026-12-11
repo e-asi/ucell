@@ -138,7 +138,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 | P0/P2：内部 `send` 洪峰、100 万 Actor 密度、5,000 深度精确 `Ref` 与 200 持表者崩溃风暴（含 Erlang 对照） | `cargo run --release --locked -p cel-eval --example p0_p2_bench -- --workers 4 --million 1000000` |
 | P1：满载重计算公平抢占 P99 与 64 KiB / 256 KiB 大载荷跨 Actor 移交（含 Erlang 对照） | `cargo run --release --locked -p cel-eval --example p1_bench -- --workers 4` |
 
-跑分程序位于 [cel-eval 的 Actor 基准](../../src/cel-eval/examples/actor_bench.rs)、[cel-distributed 的网络基准](../../src/cel-distributed/examples/)和 [Erlang 对照源码](erlang/)。脚本支持调整预热、测量时长和重复次数。比较时保持这些设置和工作负载一致，并保留脚本输出的版本、协议配置和原始数据。[历史对照结果](../../docs/工程记录/Rust-Erlang-cel性能对照-2026-11-13.md)
+跑分程序位于 [cel-eval 的 Actor 基准](../../src/cel-eval/examples/actor_bench.rs)、[cel-distributed 的网络基准](../../src/cel-distributed/examples/)和 [Erlang 对照源码](erlang/)。脚本支持调整预热、测量时长和重复次数。比较时保持这些设置和工作负载一致，并保留脚本输出的版本、协议配置和原始数据。历史样本保存在 [measure/history](measure/history/)。
 
 ## 四语言基准
 

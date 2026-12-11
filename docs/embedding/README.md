@@ -7,9 +7,9 @@ Cel 有三种不同集成方向。Rust 程序可作为 Cel 的宿主，Cel 项�
 | Rust 执行 Cel 源码 | [`cel-eval`](../../src/cel-eval/src/lib.rs) 的 `evaluate`、`evaluate_with_runtime`、`evaluate_project_with_runtime` |
 | Rust 管理 Actor 或编排底层效果 | [运行时 API 和 crate 索引](../runtime-api/README.md) · [VM 与 Actor 桥](../../examples/vm-actor-bridge/) |
 | 为项目提供 Rust NIF | [Rust NIF 工程](../../examples/rust-nif/) · [加载与参数适配](../../src/cel-nested-vm/src/nif.rs) |
-| 同步原生 Actor | [C 头文件](../../include/cel_guest_abi.h) · [同步 ABI](../architecture/runtime/原生ABI-v1.md) · [原生访客](../../examples/native-guest/) |
-| 异步可恢复访客 | [异步 ABI](../architecture/runtime/原生异步ABI.md) · [异步访客](../../examples/native-async-guest/) |
-| 原生 C 接入 | [C 互操作](../architecture/runtime/原生ABI-C互操作.md) · [当前 Rust ABI 定义](../../src/cel-abi/src/lib.rs) |
+| 同步原生 Actor | [C 头文件](../../include/cel_guest_abi.h) · [原生访客](../../examples/native-guest/) |
+| 异步可恢复访客 | [运行时 ABI 与帧恢复](../architecture/runtime-design.md) · [异步访客](../../examples/native-async-guest/) |
+| 原生 C 接入 | [当前 Rust ABI 定义](../../src/cel-abi/src/lib.rs) · [后端契约](../architecture/执行器共同约束与后端契约.md) |
 
 ## Rust 宿主
 
