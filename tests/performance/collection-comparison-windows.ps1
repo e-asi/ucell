@@ -109,7 +109,10 @@ try {
     $summary | Export-Csv -NoTypeInformation (Join-Path $output 'summary.csv')
     @{
         timestampUtc = [DateTime]::UtcNow.ToString('o')
-        cpu = if ($IsWindows) { (Get-CimInstance Win32_Processor).Name } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+        cpu = if ($IsWindows) {
+            $processor = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue
+            if ($processor) { $processor.Name } else { $env:PROCESSOR_IDENTIFIER }
+        } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
         os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         rustc = (rustc --version | Out-String).Trim()
         clang = (& $clang --version | Select-Object -First 1)

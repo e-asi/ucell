@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, containers, tables, timers, handlers, shell };
+const suites = { language, actors, network, containers, tables, timers, handlers, shell, patterns };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--with-native] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -160,7 +160,8 @@ function containers() {
     for (const size of quick ? [64] : [64, 256, 1024]) {
         pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',
             '-Size', size, '-Trials', quick ? 1 : 6, '-Repetitions', quick ? 2 : 24,
-            '-Schedulers', 1, ...(quick ? [] : ['-MinBatchMs', 10]), '-Output', stamp(`crud-${size}.ndjson`)]);
+            '-Schedulers', 1, ...(quick ? [] : ['-MinBatchMs', 10]), '-Output', stamp(`crud-${size}.ndjson`)],
+            quick ? undefined : 2_700_000);
     }
     pwsh('paired-containers', 'measure/run-paired.ps1', ['-Cel', cel,
         '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
@@ -182,7 +183,7 @@ function timers() {
     buildExamples('timers-build', ['cel-eval', 'cel-timer'],
         ['million_timer_bench', 'timer_scale', 't26b_per_worker_bench']);
     const count = quick ? 1024 : 1000000;
-    if (process.platform === 'linux') {
+    if (process.platform === 'linux' || process.platform === 'win32') {
         const beam = compileBeam('timers-beam', ['timer_compare']);
         for (let trial = 1; trial <= trials; trial++) {
             for (const mode of ['long', 'zero', 'spread']) {
@@ -222,6 +223,13 @@ function shell() {
     run('ets-random-concurrency', example('ets_random_concurrency_bench'), args);
     run('actor-overload-timer', example('actor_overload_timer_bench'), args);
     run('service-soak-upgrade-observer', example('service_soak_upgrade_observer_bench'), args);
+}
+
+function patterns() {
+    buildExamples('pattern-build', ['cel-eval'], ['pattern_dispatch_bench']);
+    run('pattern-matching', process.execPath, [script('pattern-matching/run.cjs'),
+        '--worker', example('pattern_dispatch_bench'), '--output', stamp('pattern-matching'),
+        ...(quick ? ['--quick'] : [])]);
 }
 
 const failed = [];

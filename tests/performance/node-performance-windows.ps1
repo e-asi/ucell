@@ -20,8 +20,8 @@ try {
     foreach ($source in $sources) { $hashes[$source]=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash }
     $metadata=@{
         startedUtc=[DateTime]::UtcNow.ToString('o')
-        cpu=(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
-        os=(Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize)
+        cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+        os=(Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object Caption,Version,TotalVisibleMemorySize)
         rustc=(& rustc --version | Out-String).Trim()
         profile='release'; protocol='cel-actor-tcp-v6'; authentication='cookie-handshake-only'
         topology='same-process loopback; both endpoints and benchmark threads'

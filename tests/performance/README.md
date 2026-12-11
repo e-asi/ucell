@@ -11,10 +11,19 @@ node tests/performance/run.cjs --quick
 node tests/performance/run.cjs --suite language --with-native
 node tests/performance/run.cjs --suite actors --suite network
 node tests/performance/run.cjs --suite containers --suite tables --suite timers
-node tests/performance/run.cjs --suite all --output target/performance-full
+node tests/performance/run.cjs --suite patterns
+node tests/performance/run.cjs --suite all --with-native --output target/performance-full
 ```
 
-可选套件为 `language`、`actors`、`network`、`containers`、`tables`、`timers` 和 `handlers`。Linux x86-64 可运行全部入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用下面的入口，无需 PowerShell 或 Python。热点邮箱、私有 Erlang 分布节点和百万定时器跨运行时对照由统一入口在 Linux 上启动。仓库的 Windows 专项脚本仍可单独运行。
+可选套件为 `language`、`actors`、`network`、`containers`、`tables`、`timers`、`handlers`、`shell` 和 `patterns`。Linux x86-64 可运行全部统一入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用相应入口，无需 PowerShell 或 Python。热点邮箱和私有 Erlang 分布节点由统一入口在 Linux 上启动。百万定时器跨运行时对照可在 Linux 和 Windows 上运行。仓库的 Windows 专项脚本仍可单独运行。
+
+## 模式匹配与函数分派
+
+`--suite patterns` 用 Cel MIR、Cel Cranelift JIT 和单调度器 Erlang/OTP 对照 39 个场景。数字键使用 4、8、64、512 个字面量子句，测同等子句数下的稠密键和稀疏键，含全命中、范围外未命中和命中／未命中混合。稀疏键还测范围内空洞。其他用例包含多参数函数头与等价 `case` 的守卫命中、守卫失败和混合路径，字符串命中／未命中／混合、列表前缀、嵌套 Option、元组和列表解构。
+
+每个后端运行三个独立进程轮次，每轮预热两次、正式测量七次，单样本循环 16,384 次。循环包含固定种子输入生成、输入选择、分派和校验和累加。空洞用例的输入生成还包括一次范围内取模。列表和嵌套夹具在循环前按种子构造，构造时间包含在单样本内。各轮用独立的 JavaScript 校验值核对所有输出。若 JIT 无法进入指定后端，原因写入 `summary.json`。
+
+`pattern-matching/samples.jsonl` 保留逐轮数据，`summary.csv` 报告每操作耗时，`ratios.csv` 用同轮中位数计算倍数并保留各轮范围。`numerator / denominator` 大于 1 表示分子路径耗时更高。`--quick` 用于核验结果和入口。
 
 ## 单节点 Actor：多发送者打同一个邮箱
 

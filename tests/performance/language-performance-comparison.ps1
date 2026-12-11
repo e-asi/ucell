@@ -41,8 +41,8 @@ try {
  if($LASTEXITCODE -ne 0 -or $otpInfo.Count -ne 4){throw 'Could not read Erlang runtime version'}
  $otp=@{otp=$otpInfo[0];erts=$otpInfo[1];emu=$otpInfo[2];schedulers=[int]$otpInfo[3]}
  try {
-  $cpu=Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors
-  $os=Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version
+  $cpu=Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors
+  $os=Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object Caption,Version
  } catch {
   $processor=Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction SilentlyContinue
   $cpu=@{Name=([string]$processor.ProcessorNameString).Trim();NumberOfCores=$null;NumberOfLogicalProcessors=[Environment]::ProcessorCount}

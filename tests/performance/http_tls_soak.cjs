@@ -56,6 +56,17 @@ function parseArgs(argv) {
 }
 
 function sampleProcess(pid) {
+    const unavailable = { rssBytes: null, threads: null, handles: null };
+    if (process.platform === 'win32') {
+        if (!Number.isSafeInteger(pid) || pid <= 0) return unavailable;
+        const script = `$p = [Diagnostics.Process]::GetProcessById(${pid}); ` +
+            '@{ rssBytes = $p.WorkingSet64; threads = $p.Threads.Count; handles = $p.HandleCount } | ConvertTo-Json -Compress';
+        const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+            cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 5_000,
+        });
+        if (result.status !== 0) return unavailable;
+        try { return JSON.parse(result.stdout); } catch { return unavailable; }
+    }
     if (process.platform === 'linux') {
         let rssBytes = 0;
         let threads = 0;
@@ -72,7 +83,7 @@ function sampleProcess(pid) {
         }
         return { rssBytes, threads, handles: fds };
     }
-    return { rssBytes: 0, threads: 0, handles: 0 };
+    return unavailable;
 }
 
 function openPort() {
@@ -166,8 +177,13 @@ async function runHttpSoak(cfg, observerOn) {
         const beforeProc = sampleProcess(child.pid);
         const endAt = Date.now() + cfg.seconds * 1000;
         const lats = [];
+        const errorsByReason = new Map();
         let ok = 0;
         let errs = 0;
+        const recordError = reason => {
+            errs += 1;
+            errorsByReason.set(reason, (errorsByReason.get(reason) ?? 0) + 1);
+        };
 
         const workers = Array.from({ length: cfg.concurrency }, async () => {
             while (Date.now() < endAt) {
@@ -177,10 +193,10 @@ async function runHttpSoak(cfg, observerOn) {
                         ok += 1;
                         lats.push(res.us);
                     } else {
-                        errs += 1;
+                        recordError(`HTTP ${res.status}`);
                     }
-                } catch {
-                    errs += 1;
+                } catch (error) {
+                    recordError(error.code ?? error.message);
                 }
             }
         });
@@ -198,6 +214,7 @@ async function runHttpSoak(cfg, observerOn) {
             concurrency: cfg.concurrency,
             ok,
             errors: errs,
+            errors_by_reason: Object.fromEntries(errorsByReason),
             error_rate: Number(errorRate.toFixed(6)),
             ops_per_sec: Number(opsPerSec.toFixed(1)),
             p50_us: Number(percentile(lats, 50).toFixed(2)),
@@ -244,12 +261,16 @@ async function main() {
     if (!fs.existsSync(cfg.cel)) {
         throw new Error(`cel binary not found at ${cfg.cel}; build with cargo build -p cel`);
     }
-    await runHttpSoak(cfg, false);
-    if (cfg.withObserver) {
-        await runHttpSoak(cfg, true);
-    }
-    if (cfg.withH2H3) {
-        runH2H3Verification();
+    const cases = [() => runHttpSoak(cfg, false)];
+    if (cfg.withObserver) cases.push(() => runHttpSoak(cfg, true));
+    if (cfg.withH2H3) cases.push(runH2H3Verification);
+    for (const run of cases) {
+        try {
+            await run();
+        } catch (error) {
+            console.error(error.message);
+            process.exitCode = 1;
+        }
     }
 }
 

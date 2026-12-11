@@ -154,8 +154,14 @@ try {
     )
     cargo build --locked --release --target-dir $target -p cel-eval --example managed_table_crud @extraExamples
     if ($LASTEXITCODE) { throw 'Cargo build failed' }
+    $cpu = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    if ($IsWindows) {
+        $processor = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name
+        if ($processor) { $cpu = $processor.Trim() }
+        elseif ($env:PROCESSOR_IDENTIFIER) { $cpu = $env:PROCESSOR_IDENTIFIER }
+    }
     [ordered]@{utc=[datetime]::UtcNow.ToString('o'); erlang=$version; rust=(rustc -V); os=[Environment]::OSVersion.VersionString;
-        cpu=if ($IsWindows) { (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim() } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() };
+        cpu=$cpu;
         managed_exe_sha256=(Get-FileHash -LiteralPath "$examples/managed_table_crud$exe" -Algorithm SHA256).Hash;
         ets_source_sha256=(Get-FileHash -LiteralPath "$PSScriptRoot/erlang/ets_compare.erl" -Algorithm SHA256).Hash;
         with_ets=$withEts; actor_set_only=[bool]$ActorSetOnly; ordered_and_actor_set=[bool]$OrderedAndActorSet; counts=$Counts; actors=$Actors; managed_count=$ManagedCount; hot_count=$HotCount; trials=$Trials} |

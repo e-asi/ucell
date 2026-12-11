@@ -10,20 +10,20 @@ use std::time::{Duration, Instant};
 
 mod affinity;
 #[allow(dead_code)]
-#[path = "before_quota_fix.rs"]
-mod before;
-#[allow(dead_code)]
 #[path = "../../../src/cel-nested-vm/src/concurrent/slot_dir.rs"]
 mod current;
-#[allow(dead_code)]
-#[path = "before_scoped_read.rs"]
-mod strong;
 
-const MAX_RESOURCES: usize = 4096;
+const MAX_RESOURCES: usize = 65_536;
 const KEYS: usize = 1024;
 const BATCH: usize = 100;
 
 trait Directory: Default + Sync {
+    const SLOTS: u64;
+
+    fn first_id(slot: usize) -> u64 {
+        Self::SLOTS + slot as u64
+    }
+
     fn install(&self, slot: usize, id: u64);
     fn read(&self, id: u64) -> Option<u64>;
     fn rotate(&self, ids: &[AtomicU64], slot: usize, lock: &Mutex<()>);
@@ -34,12 +34,12 @@ trait Directory: Default + Sync {
 // happens after the writer lock is released, as in Registry. One logical write
 // replaces a live generation. Readers retry stale observations.
 macro_rules! rotation {
-    ($dir:expr, $ids:ident, $slot:ident, $lock:ident) => {{
+    ($dir:expr, $ids:ident, $slot:ident, $lock:ident, $slots:expr) => {{
         let (entry, old) = {
             let _guard = $lock.lock().unwrap();
             let old = $ids[$slot].load(Ordering::Relaxed);
             let entry = $dir.detach_slot($slot, old);
-            let new = old + MAX_RESOURCES as u64;
+            let new = old + $slots;
             $dir.install($slot, new, 1, new);
             $ids[$slot].store(new, Ordering::Release);
             (entry, old)
@@ -50,29 +50,13 @@ macro_rules! rotation {
     }};
 }
 
-#[derive(Default)]
-struct Epoch(before::SlotDirectory<u64>);
-impl Directory for Epoch {
-    fn install(&self, slot: usize, id: u64) {
-        self.0.install(slot, id, 1, id);
-    }
-    fn read(&self, id: u64) -> Option<u64> {
-        let pin = self.0.pin();
-        Some(self.0.get(&pin, id)?.value)
-    }
-    fn rotate(&self, ids: &[AtomicU64], slot: usize, lock: &Mutex<()>) {
-        rotation!(self.0, ids, slot, lock);
-    }
-    fn drain(&self) {
-        self.0.drain_all();
-    }
-}
-
 macro_rules! fixed_directory {
-    ($name:ident, $module:ident, $lookup:ident) => {
+    ($vis:vis $name:ident, $module:ident, $lookup:ident) => {
         #[derive(Default)]
-        struct $name($module::SlotDirectory<u64>);
+        $vis struct $name($module::SlotDirectory<u64>);
         impl Directory for $name {
+            const SLOTS: u64 = $module::MAX_SLOTS as u64;
+
             fn install(&self, slot: usize, id: u64) {
                 self.0.install(slot, id, 1, id);
             }
@@ -80,7 +64,7 @@ macro_rules! fixed_directory {
                 Some(*self.0.$lookup(id)?.value())
             }
             fn rotate(&self, ids: &[AtomicU64], slot: usize, lock: &Mutex<()>) {
-                rotation!(self.0, ids, slot, lock);
+                rotation!(self.0, ids, slot, lock, Self::SLOTS);
             }
             fn drain(&self) {
                 self.0.drain_all();
@@ -88,14 +72,53 @@ macro_rules! fixed_directory {
         }
     };
 }
-fixed_directory!(Strong, strong, get);
 fixed_directory!(Scoped, current, read);
+
+// The archived fixtures still encode the slot in 12 bits. Keep their source and
+// limit intact while using the production directory's layout for Scoped.
+#[path = "."]
+mod legacy {
+    use super::{AtomicU64, Directory, Mutex, Ordering};
+
+    const MAX_RESOURCES: usize = 4096;
+    #[allow(dead_code)]
+    #[path = "before_quota_fix.rs"]
+    mod before;
+    #[allow(dead_code)]
+    #[path = "before_scoped_read.rs"]
+    mod strong;
+
+    #[derive(Default)]
+    pub(super) struct Epoch(before::SlotDirectory<u64>);
+    impl Directory for Epoch {
+        const SLOTS: u64 = before::MAX_SLOTS as u64;
+
+        fn install(&self, slot: usize, id: u64) {
+            self.0.install(slot, id, 1, id);
+        }
+        fn read(&self, id: u64) -> Option<u64> {
+            let pin = self.0.pin();
+            Some(self.0.get(&pin, id)?.value)
+        }
+        fn rotate(&self, ids: &[AtomicU64], slot: usize, lock: &Mutex<()>) {
+            rotation!(self.0, ids, slot, lock, Self::SLOTS);
+        }
+        fn drain(&self) {
+            self.0.drain_all();
+        }
+    }
+
+    fixed_directory!(pub(super) Strong, strong, get);
+}
+use legacy::{Epoch, Strong};
 
 // Additional reference for the roadmap's original read target. This isolates
 // the RwLock + HashMap lookup shape at c74e9f21, not the complete old Registry.
 #[derive(Default)]
 struct Locked(RwLock<HashMap<u64, (u64, u64)>>);
 impl Directory for Locked {
+    const SLOTS: u64 = Strong::SLOTS;
+
     fn install(&self, _: usize, id: u64) {
         assert!(self.0.write().unwrap().insert(id, (1, id)).is_none());
     }
@@ -136,7 +159,7 @@ fn run<D: Directory>(cpus: &[usize], hot: bool, pct: usize, ms: u64) -> serde_js
     let n = if hot { 1 } else { KEYS };
     let ids: Vec<_> = (0..n)
         .map(|slot| {
-            let id = current::encode_handle(slot, 1);
+            let id = D::first_id(slot);
             dir.install(slot, id);
             AtomicU64::new(id)
         })
@@ -171,7 +194,7 @@ fn run<D: Directory>(cpus: &[usize], hot: bool, pct: usize, ms: u64) -> serde_js
                                 } else {
                                     loop {
                                         let id = if pct == 0 {
-                                            current::encode_handle(slot, 1)
+                                            D::first_id(slot)
                                         } else {
                                             ids[slot].load(Ordering::Acquire)
                                         };
@@ -217,10 +240,10 @@ fn run<D: Directory>(cpus: &[usize], hot: bool, pct: usize, ms: u64) -> serde_js
     for (slot, id) in ids.iter().enumerate() {
         let id = id.load(Ordering::Acquire);
         assert_eq!(dir.read(id), Some(id));
-        assert_eq!(current::slot_index(id), slot);
-        let replaced = id / MAX_RESOURCES as u64 - 1;
+        assert_eq!(id % D::SLOTS, slot as u64);
+        let replaced = id / D::SLOTS - 1;
         if replaced > 0 {
-            assert_eq!(dir.read(id - MAX_RESOURCES as u64), None);
+            assert_eq!(dir.read(id - D::SLOTS), None);
         }
         generations += replaced;
     }
