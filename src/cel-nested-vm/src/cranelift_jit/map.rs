@@ -338,12 +338,14 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
+        val_shape_id: u32,
         entries: Arc<ScalarTable>,
     },
     Multi {
         key_slots: usize,
         val_slots: usize,
         max_len: usize,
+        val_shape_id: u32,
         entries: Arc<OrderedTable<Vec<u64>, Vec<u64>>>,
     },
     Host {
@@ -384,16 +386,24 @@ impl JitMap {
             Self::Host { .. } => false,
         }
     }
+    pub(super) fn val_shape_id(&self) -> u32 {
+        match self {
+            Self::Scalar { val_shape_id, .. } | Self::Multi { val_shape_id, .. } => *val_shape_id,
+            Self::Host { .. } => u32::MAX,
+        }
+    }
     pub(super) fn shallow_clone(&self) -> Self {
         match self {
-            Self::Scalar { max_len, entries } => Self::Scalar {
+            Self::Scalar { max_len, val_shape_id, entries } => Self::Scalar {
                 max_len: *max_len,
+                val_shape_id: *val_shape_id,
                 entries: Arc::clone(entries),
             },
-            Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
+            Self::Multi { key_slots, val_slots, max_len, val_shape_id, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
+                val_shape_id: *val_shape_id,
                 entries: Arc::clone(entries),
             },
             Self::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => Self::Host {
@@ -408,14 +418,16 @@ impl JitMap {
     }
     pub(super) fn clone_map(&self) -> Self {
         match self {
-            Self::Scalar { max_len, entries } => Self::Scalar {
+            Self::Scalar { max_len, val_shape_id, entries } => Self::Scalar {
                 max_len: *max_len,
+                val_shape_id: *val_shape_id,
                 entries: Arc::new((**entries).clone()),
             },
-            Self::Multi { key_slots, val_slots, max_len, entries } => Self::Multi {
+            Self::Multi { key_slots, val_slots, max_len, val_shape_id, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
+                val_shape_id: *val_shape_id,
                 entries: Arc::new((**entries).clone()),
             },
             Self::Host { .. } => unreachable!("Host maps must be materialized via materialize_host"),
@@ -638,11 +650,13 @@ pub(super) extern "C" fn jit_map_new(
     key_slots: u32,
     val_slots: u32,
     max_len: u64,
+    val_shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let map = if key_slots == 1 && val_slots == 1 {
         JitMap::Scalar {
             max_len: max_len as usize,
+            val_shape_id,
             entries: Arc::new(ScalarTable::new()),
         }
     } else {
@@ -650,13 +664,14 @@ pub(super) extern "C" fn jit_map_new(
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
             max_len: max_len as usize,
+            val_shape_id,
             entries: Arc::new(OrderedTable::new()),
         }
     };
     ctx.push_map(map)
 }
 
-pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
+pub(super) fn budgeted_clone_shallow(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
     let Some(map) = ctx.maps.get(idx) else { ctx.fault = FAULT_INVALID_VALUE; return None; };
     if matches!(map, JitMap::Host { .. }) {
         return materialize_host(ctx, idx);
@@ -664,6 +679,22 @@ pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap>
     let bytes = map.estimated_bytes();
     if !check_mem(ctx, bytes) { return None; }
     Some(ctx.maps[idx].clone_map())
+}
+
+pub(super) fn budgeted_clone(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
+    let Some(map) = ctx.maps.get(idx) else { ctx.fault = FAULT_INVALID_VALUE; return None; };
+    if matches!(map, JitMap::Host { .. }) {
+        // materialize_host already encodes fresh owned handles for every value.
+        return materialize_host(ctx, idx);
+    }
+    let val_shape_id = map.val_shape_id();
+    let bytes = map.estimated_bytes();
+    if !check_mem(ctx, bytes) { return None; }
+    let mut cloned = ctx.maps[idx].clone_map();
+    if val_shape_id != u32::MAX && !super::deep_clone_map_values(ctx, val_shape_id, &mut cloned) {
+        return None;
+    }
+    Some(cloned)
 }
 
 fn ensure_writable(ctx: &mut JitContext, idx: usize, moved: u8) -> Option<usize> {
@@ -709,7 +740,7 @@ pub(super) extern "C" fn jit_map_put1(
     let ctx = unsafe { &mut *ctx };
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
-        JitMap::Scalar { max_len, entries } => {
+        JitMap::Scalar { max_len, entries, .. } => {
             let entries = Arc::get_mut(entries).expect("ensure_writable guarantees unique Arc");
             if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
                 if let Some(existing) = entries.get_mut(&key) {
@@ -940,12 +971,27 @@ pub(super) extern "C" fn jit_map_remove1(
 /// Multi-slot put: key in `ctx.map_key_tmp[..key_slots]`, value in `ctx.vec_tmp[..val_slots]`.
 pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
+    let idx = handle as usize;
+    let saved = match ctx.maps.get(idx) {
+        Some(m) if moved != 0 && m.is_unique() => None,
+        Some(JitMap::Multi { key_slots, val_slots, .. })
+        | Some(JitMap::Host { key_slots, val_slots, .. }) => Some((
+            ctx.map_key_tmp[..*key_slots].to_vec(),
+            ctx.vec_tmp[..*val_slots].to_vec(),
+        )),
+        Some(JitMap::Scalar { .. }) | None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    };
+    let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
-        JitMap::Multi { key_slots, val_slots, max_len, entries } => {
+        JitMap::Multi { key_slots, val_slots, max_len, entries, .. } => {
             let entries = Arc::get_mut(entries).expect("unique Arc");
-            let key = &ctx.map_key_tmp[..*key_slots];
-            let value = &ctx.vec_tmp[..*val_slots];
+            let (key, value): (&[u64], &[u64]) = match &saved {
+                Some((k, v)) => (k.as_slice(), v.as_slice()),
+                None => (&ctx.map_key_tmp[..*key_slots], &ctx.vec_tmp[..*val_slots]),
+            };
             if let Some(existing) = entries.get_mut(key) {
                 existing.copy_from_slice(value);
                 return target_idx as u64;
@@ -1012,11 +1058,26 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
 /// Multi-slot remove: key in `ctx.map_key_tmp[..key_slots]`; tag in `ctx.wide_tmp[0]`, value in `ctx.vec_tmp`.
 pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
+    let idx = handle as usize;
+    let saved_key = match ctx.maps.get(idx) {
+        Some(m) if moved != 0 && m.is_unique() => None,
+        Some(JitMap::Multi { key_slots, .. }) | Some(JitMap::Host { key_slots, .. }) => {
+            Some(ctx.map_key_tmp[..*key_slots].to_vec())
+        }
+        Some(JitMap::Scalar { .. }) | None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    };
+    let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     let key_tmp = &ctx.map_key_tmp;
     let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, entries, .. } => {
-            match Arc::get_mut(entries).expect("unique Arc").remove(&key_tmp[..*key_slots]) {
+            let key: &[u64] = match &saved_key {
+                Some(k) => k.as_slice(),
+                None => &key_tmp[..*key_slots],
+            };
+            match Arc::get_mut(entries).expect("unique Arc").remove(key) {
                 Some((v, work)) => (Some(v), work),
                 None => (None, 0),
             }

@@ -3126,3 +3126,369 @@ fn json_fast_paths_preflight_budget_before_work() {
         assert_eq!(jit_mem.stats.backend, "cranelift-jit", "{entry} mem");
     }
 }
+
+#[test]
+fn vec_cow_detach_deep_clones_nested_handles_across_mutators() {
+    use celc_mir::nested::{BasicBlock, Binary, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::{SumVariant, ValueShape};
+
+    let inner_ty = ValueShape::Vector(Box::new(ValueShape::U64));
+    let outer_ty = ValueShape::Vector(Box::new(inner_ty.clone()));
+    let opt_inner_ty = ValueShape::Option(Box::new(inner_ty.clone()));
+
+    let make_case = |name: &str, mode: u64| -> Function {
+        let mut kinds = vec![
+            ValueShape::U64,  // r0 = 0
+            ValueShape::U64,  // r1 = 1
+            ValueShape::U64,  // r2 = 10
+            ValueShape::U64,  // r3 = 20
+            ValueShape::U64,  // r4 = 99
+            inner_ty.clone(), // r5
+            inner_ty.clone(), // r6 = [10]
+            inner_ty.clone(), // r7
+            inner_ty.clone(), // r8 = [20]
+            outer_ty.clone(), // r9
+            outer_ty.clone(), // r10
+            outer_ty.clone(), // r11 = v0
+            inner_ty.clone(), // r12
+            inner_ty.clone(), // r13 = [99]
+        ];
+        let mut ops = vec![
+            Op::Const { dest: Reg(0), value: Value::U64(0) },
+            Op::Const { dest: Reg(1), value: Value::U64(1) },
+            Op::Const { dest: Reg(2), value: Value::U64(10) },
+            Op::Const { dest: Reg(3), value: Value::U64(20) },
+            Op::Const { dest: Reg(4), value: Value::U64(99) },
+            Op::VecNew { dest: Reg(5), capacity: Reg(0) },
+            Op::VecPush { dest: Reg(6), source: Reg(5), value: Reg(2) },
+            Op::VecNew { dest: Reg(7), capacity: Reg(0) },
+            Op::VecPush { dest: Reg(8), source: Reg(7), value: Reg(3) },
+            Op::VecNew { dest: Reg(9), capacity: Reg(0) },
+            Op::VecPush { dest: Reg(10), source: Reg(9), value: Reg(6) },
+            Op::VecPush { dest: Reg(11), source: Reg(10), value: Reg(8) },
+            Op::VecNew { dest: Reg(12), capacity: Reg(0) },
+            Op::VecPush { dest: Reg(13), source: Reg(12), value: Reg(4) },
+        ];
+        kinds.push(outer_ty.clone()); // r14 = v1
+        let popped_idx: usize;
+        match mode {
+            0 => {
+                ops.push(Op::VecPush { dest: Reg(14), source: Reg(11), value: Reg(13) });
+                popped_idx = 0;
+            }
+            1 => {
+                ops.push(Op::WithIndex { dest: Reg(14), source: Reg(11), index: Reg(1), value: Reg(13) });
+                popped_idx = 0;
+            }
+            2 => {
+                ops.push(Op::VecInsert { dest: Reg(14), source: Reg(11), index: Reg(1), value: Reg(13) });
+                popped_idx = 0;
+            }
+            3 => {
+                ops.push(Op::VecReserve { dest: Reg(14), source: Reg(11), additional: Reg(1) });
+                popped_idx = 0;
+            }
+            4 => {
+                ops.push(Op::VecTruncate { dest: Reg(14), source: Reg(11), length: Reg(1) });
+                popped_idx = 0;
+            }
+            5 => {
+                ops.push(Op::VecReverse { dest: Reg(14), source: Reg(11) });
+                popped_idx = 0;
+            }
+            6 => {
+                ops.push(Op::VecSwap { dest: Reg(14), source: Reg(11), left: Reg(0), right: Reg(1) });
+                popped_idx = 0;
+            }
+            7 => {
+                kinds.push(opt_inner_ty.clone()); // r15 = Option<inner>
+                ops.push(Op::VecPop { dest: Reg(15), updated: Reg(14), source: Reg(11) });
+                popped_idx = 15;
+            }
+            8 => {
+                kinds.push(inner_ty.clone()); // r15 = removed inner
+                ops.push(Op::VecRemove { dest: Reg(15), updated: Reg(14), source: Reg(11), index: Reg(0) });
+                popped_idx = 15;
+            }
+            _ => unreachable!(),
+        }
+
+        // Pop from v1 (moved==1 since v1 dies here) and mutate the popped inner Vec<u64> in-place.
+        let r_v1_after = Reg(kinds.len()); kinds.push(outer_ty.clone());
+        let r_v1_opt = Reg(kinds.len()); kinds.push(opt_inner_ty.clone());
+        let r_v1_inner = Reg(kinds.len()); kinds.push(inner_ty.clone());
+        let r_v1_mut = Reg(kinds.len()); kinds.push(inner_ty.clone());
+        ops.push(Op::VecPop { dest: r_v1_opt, updated: r_v1_after, source: Reg(14) });
+        ops.push(Op::Extract { dest: r_v1_inner, source: r_v1_opt, variant: SumVariant::Some });
+        ops.push(Op::VecPush { dest: r_v1_mut, source: r_v1_inner, value: Reg(4) });
+
+        // Also mutate the popped/removed element from mode 7 / 8!
+        let r_extra_len = if mode == 7 {
+            let r_unw = Reg(kinds.len()); kinds.push(inner_ty.clone());
+            let r_mut = Reg(kinds.len()); kinds.push(inner_ty.clone());
+            let r_len = Reg(kinds.len()); kinds.push(ValueShape::U64);
+            ops.push(Op::Extract { dest: r_unw, source: Reg(popped_idx), variant: SumVariant::Some });
+            ops.push(Op::VecPush { dest: r_mut, source: r_unw, value: Reg(4) });
+            ops.push(Op::Len { dest: r_len, source: r_mut });
+            Some(r_len)
+        } else if mode == 8 {
+            let r_mut = Reg(kinds.len()); kinds.push(inner_ty.clone());
+            let r_len = Reg(kinds.len()); kinds.push(ValueShape::U64);
+            ops.push(Op::VecPush { dest: r_mut, source: Reg(popped_idx), value: Reg(4) });
+            ops.push(Op::Len { dest: r_len, source: r_mut });
+            Some(r_len)
+        } else {
+            None
+        };
+
+        let r_orig0 = Reg(kinds.len()); kinds.push(inner_ty.clone());
+        let r_orig1 = Reg(kinds.len()); kinds.push(inner_ty.clone());
+        let r_l0 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_l1 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_lm = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_100 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_10 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_t0 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_t1 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_s0 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        let r_s1 = Reg(kinds.len()); kinds.push(ValueShape::U64);
+        ops.extend([
+            Op::Index { dest: r_orig0, source: Reg(11), index: Reg(0) },
+            Op::Index { dest: r_orig1, source: Reg(11), index: Reg(1) },
+            Op::Len { dest: r_l0, source: r_orig0 },
+            Op::Len { dest: r_l1, source: r_orig1 },
+            Op::Len { dest: r_lm, source: r_v1_mut },
+            Op::Const { dest: r_100, value: Value::U64(100) },
+            Op::Const { dest: r_10, value: Value::U64(10) },
+            Op::Binary { dest: r_t0, op: Binary::Multiply, left: r_l0, right: r_100 },
+            Op::Binary { dest: r_t1, op: Binary::Multiply, left: r_l1, right: r_10 },
+            Op::Binary { dest: r_s0, op: Binary::Add, left: r_t0, right: r_t1 },
+            Op::Binary { dest: r_s1, op: Binary::Add, left: r_s0, right: r_lm },
+        ]);
+        let ret_reg = if let Some(re) = r_extra_len {
+            let r_final = Reg(kinds.len()); kinds.push(ValueShape::U64);
+            ops.push(Op::Binary { dest: r_final, op: Binary::Add, left: r_s1, right: re });
+            r_final
+        } else {
+            r_s1
+        };
+
+        Function {
+            name: name.into(),
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+            signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
+            parameters: vec![],
+            kinds,
+            blocks: vec![BasicBlock { operations: ops, exit: Some(Exit::Return(ret_reg)) }],
+            captures: vec![],
+            recoverable: false,
+        }
+    };
+
+    let names = [
+        ("cow_push", 0u64, 112u64),
+        ("cow_set", 1, 112),
+        ("cow_insert", 2, 112),
+        ("cow_reserve", 3, 112),
+        ("cow_truncate", 4, 112),
+        ("cow_reverse", 5, 112),
+        ("cow_swap", 6, 112),
+        ("cow_pop", 7, 114),
+        ("cow_remove", 8, 114),
+    ];
+    let funcs: Vec<Function> = names.iter().map(|(n, m, _)| make_case(n, *m)).collect();
+    let program = Program::new(funcs).expect("prepare vec cow isolation program");
+    for (name, _, expected) in names {
+        let mir = program.run_with_engine(name, &[], Options::default(), Engine::Mir);
+        let jit = program.run_with_engine(name, &[], Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None, "{name} mir");
+        assert_eq!(jit.error, None, "{name} jit");
+        assert_eq!(jit.stats.backend, "cranelift-jit", "{name}");
+        assert_eq!(mir.reply, Some(Value::U64(expected)), "{name} mir reply");
+        assert_eq!(jit.reply, Some(Value::U64(expected)), "{name} jit reply");
+    }
+}
+
+#[test]
+fn map_cow_detach_deep_clones_nested_values() {
+    use celc_mir::nested::{BasicBlock, Binary, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::{SumVariant, ValueShape};
+
+    let make_map_shape = |k: ValueShape, v: ValueShape| {
+        ValueShape::Map(Box::new(ValueShape::Struct {
+            name: "__cel_map_entry".into(),
+            fields: vec![("key".into(), k), ("value".into(), v)],
+        }))
+    };
+
+    let inner_ty = ValueShape::Vector(Box::new(ValueShape::U64));
+    let opt_inner_ty = ValueShape::Option(Box::new(inner_ty.clone()));
+    let scalar_map_ty = make_map_shape(ValueShape::U64, inner_ty.clone());
+
+    let scalar_fn = Function {
+        name: "map_scalar_cow".into(),
+        file: None,
+        locations: vec![],
+        const_tables: Vec::new(),
+        signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
+        parameters: vec![],
+        kinds: vec![
+            ValueShape::U64,       // r0 = 0
+            ValueShape::U64,       // r1 = 1
+            ValueShape::U64,       // r2 = 2
+            ValueShape::U64,       // r3 = 3
+            ValueShape::U64,       // r4 = 10
+            ValueShape::U64,       // r5 = 20
+            ValueShape::U64,       // r6 = 30
+            inner_ty.clone(),      // r7
+            inner_ty.clone(),      // r8 = [10]
+            inner_ty.clone(),      // r9
+            inner_ty.clone(),      // r10 = [20]
+            inner_ty.clone(),      // r11
+            inner_ty.clone(),      // r12 = [30]
+            scalar_map_ty.clone(), // r13 = {}
+            scalar_map_ty.clone(), // r14 = {1: [10]}
+            scalar_map_ty.clone(), // r15 = m0 = {1: [10], 2: [20]}
+            scalar_map_ty.clone(), // r16 = m1 = put(m0, 3, [30]) (moved==0)
+            scalar_map_ty.clone(), // r17 = m2
+            opt_inner_ty.clone(),  // r18 = removed Option<[10]>
+            inner_ty.clone(),      // r19 = unwrapped [10]
+            inner_ty.clone(),      // r20 = mutated [10, 30]
+            opt_inner_ty.clone(),  // r21 = map_get(m0, 1)
+            inner_ty.clone(),      // r22 = orig [10]
+            ValueShape::U64,       // r23 = len(orig)
+            ValueShape::U64,       // r24 = len(mutated)
+            ValueShape::U64,       // r25 = 10
+            ValueShape::U64,       // r26 = r23 * 10
+            ValueShape::U64,       // r27 = r26 + r24 (expected 12)
+        ],
+        blocks: vec![BasicBlock {
+            operations: vec![
+                Op::Const { dest: Reg(0), value: Value::U64(0) },
+                Op::Const { dest: Reg(1), value: Value::U64(1) },
+                Op::Const { dest: Reg(2), value: Value::U64(2) },
+                Op::Const { dest: Reg(3), value: Value::U64(3) },
+                Op::Const { dest: Reg(4), value: Value::U64(10) },
+                Op::Const { dest: Reg(5), value: Value::U64(20) },
+                Op::Const { dest: Reg(6), value: Value::U64(30) },
+                Op::VecNew { dest: Reg(7), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(8), source: Reg(7), value: Reg(4) },
+                Op::VecNew { dest: Reg(9), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(10), source: Reg(9), value: Reg(5) },
+                Op::VecNew { dest: Reg(11), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(12), source: Reg(11), value: Reg(6) },
+                Op::MapNew { dest: Reg(13) },
+                Op::MapPut { dest: Reg(14), source: Reg(13), key: Reg(1), value: Reg(8) },
+                Op::MapPut { dest: Reg(15), source: Reg(14), key: Reg(2), value: Reg(10) },
+                Op::MapPut { dest: Reg(16), source: Reg(15), key: Reg(3), value: Reg(12) },
+                Op::MapRemove { dest: Reg(18), updated: Reg(17), source: Reg(16), key: Reg(1) },
+                Op::Extract { dest: Reg(19), source: Reg(18), variant: SumVariant::Some },
+                Op::VecPush { dest: Reg(20), source: Reg(19), value: Reg(6) },
+                Op::MapGet { dest: Reg(21), source: Reg(15), key: Reg(1) },
+                Op::Extract { dest: Reg(22), source: Reg(21), variant: SumVariant::Some },
+                Op::Len { dest: Reg(23), source: Reg(22) },
+                Op::Len { dest: Reg(24), source: Reg(20) },
+                Op::Const { dest: Reg(25), value: Value::U64(10) },
+                Op::Binary { dest: Reg(26), op: Binary::Multiply, left: Reg(23), right: Reg(25) },
+                Op::Binary { dest: Reg(27), op: Binary::Add, left: Reg(26), right: Reg(24) },
+            ],
+            exit: Some(Exit::Return(Reg(27))),
+        }],
+        captures: vec![],
+        recoverable: false,
+    };
+
+    let rec_ty = ValueShape::Struct {
+        name: "Boxed".into(),
+        fields: vec![
+            ("tag".into(), ValueShape::U64),
+            ("items".into(), inner_ty.clone()),
+        ],
+    };
+    let opt_rec_ty = ValueShape::Option(Box::new(rec_ty.clone()));
+    let multi_map_ty = make_map_shape(ValueShape::U64, rec_ty.clone());
+
+    let multi_fn = Function {
+        name: "map_multi_cow".into(),
+        file: None,
+        locations: vec![],
+        const_tables: Vec::new(),
+        signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
+        parameters: vec![],
+        kinds: vec![
+            ValueShape::U64,      // r0 = 0
+            ValueShape::U64,      // r1 = 1
+            ValueShape::U64,      // r2 = 2
+            ValueShape::U64,      // r3 = 10
+            ValueShape::U64,      // r4 = 20
+            inner_ty.clone(),     // r5
+            inner_ty.clone(),     // r6 = [10]
+            inner_ty.clone(),     // r7
+            inner_ty.clone(),     // r8 = [20]
+            rec_ty.clone(),       // r9 = Boxed(1, [10])
+            rec_ty.clone(),       // r10 = Boxed(2, [20])
+            multi_map_ty.clone(), // r11 = {}
+            multi_map_ty.clone(), // r12 = m0 = {1: Boxed(1, [10])}
+            multi_map_ty.clone(), // r13 = m1 = put(m0, 2, Boxed(2, [20])) (moved==0)
+            multi_map_ty.clone(), // r14 = m2
+            opt_rec_ty.clone(),   // r15 = removed Option<Boxed>
+            rec_ty.clone(),       // r16 = unwrapped Boxed
+            inner_ty.clone(),     // r17 = items [10]
+            inner_ty.clone(),     // r18 = mutated [10, 20]
+            opt_rec_ty.clone(),   // r19 = map_get(m0, 1)
+            rec_ty.clone(),       // r20 = orig Boxed
+            inner_ty.clone(),     // r21 = orig items [10]
+            ValueShape::U64,      // r22 = len(orig)
+            ValueShape::U64,      // r23 = len(mutated)
+            ValueShape::U64,      // r24 = 10
+            ValueShape::U64,      // r25 = r22 * 10
+            ValueShape::U64,      // r26 = r25 + r23 (expected 12)
+        ],
+        blocks: vec![BasicBlock {
+            operations: vec![
+                Op::Const { dest: Reg(0), value: Value::U64(0) },
+                Op::Const { dest: Reg(1), value: Value::U64(1) },
+                Op::Const { dest: Reg(2), value: Value::U64(2) },
+                Op::Const { dest: Reg(3), value: Value::U64(10) },
+                Op::Const { dest: Reg(4), value: Value::U64(20) },
+                Op::VecNew { dest: Reg(5), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(6), source: Reg(5), value: Reg(3) },
+                Op::VecNew { dest: Reg(7), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(8), source: Reg(7), value: Reg(4) },
+                Op::Record { dest: Reg(9), fields: vec![Reg(1), Reg(6)] },
+                Op::Record { dest: Reg(10), fields: vec![Reg(2), Reg(8)] },
+                Op::MapNew { dest: Reg(11) },
+                Op::MapPut { dest: Reg(12), source: Reg(11), key: Reg(1), value: Reg(9) },
+                Op::MapPut { dest: Reg(13), source: Reg(12), key: Reg(2), value: Reg(10) },
+                Op::MapRemove { dest: Reg(15), updated: Reg(14), source: Reg(13), key: Reg(1) },
+                Op::Extract { dest: Reg(16), source: Reg(15), variant: SumVariant::Some },
+                Op::Field { dest: Reg(17), source: Reg(16), index: 1 },
+                Op::VecPush { dest: Reg(18), source: Reg(17), value: Reg(4) },
+                Op::MapGet { dest: Reg(19), source: Reg(12), key: Reg(1) },
+                Op::Extract { dest: Reg(20), source: Reg(19), variant: SumVariant::Some },
+                Op::Field { dest: Reg(21), source: Reg(20), index: 1 },
+                Op::Len { dest: Reg(22), source: Reg(21) },
+                Op::Len { dest: Reg(23), source: Reg(18) },
+                Op::Const { dest: Reg(24), value: Value::U64(10) },
+                Op::Binary { dest: Reg(25), op: Binary::Multiply, left: Reg(22), right: Reg(24) },
+                Op::Binary { dest: Reg(26), op: Binary::Add, left: Reg(25), right: Reg(23) },
+            ],
+            exit: Some(Exit::Return(Reg(26))),
+        }],
+        captures: vec![],
+        recoverable: false,
+    };
+
+    let program = Program::new(vec![scalar_fn, multi_fn]).expect("prepare map cow isolation program");
+    for name in ["map_scalar_cow", "map_multi_cow"] {
+        let mir = program.run_with_engine(name, &[], Options::default(), Engine::Mir);
+        let jit = program.run_with_engine(name, &[], Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None, "{name} mir");
+        assert_eq!(jit.error, None, "{name} jit");
+        assert_eq!(jit.stats.backend, "cranelift-jit", "{name}");
+        assert_eq!(mir.reply, Some(Value::U64(12)), "{name} mir reply");
+        assert_eq!(jit.reply, Some(Value::U64(12)), "{name} jit reply");
+    }
+}

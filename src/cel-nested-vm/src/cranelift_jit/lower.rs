@@ -307,7 +307,7 @@ impl RuntimeHelperIds {
     }
     fn id_vec_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.vec_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_new", &[ptr_ty, types::I32, types::I64, types::I64, types::I8], &[types::I64]))
+        *self.vec_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_new", &[ptr_ty, types::I32, types::I64, types::I64, types::I8, types::I32], &[types::I64]))
     }
     fn id_vec_clone(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -399,7 +399,7 @@ impl RuntimeHelperIds {
     }
     fn id_map_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.map_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_new", &[ptr_ty, types::I32, types::I32, types::I64], &[types::I64]))
+        *self.map_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_new", &[ptr_ty, types::I32, types::I32, types::I64, types::I32], &[types::I64]))
     }
     fn id_map_clone(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -3289,6 +3289,9 @@ fn find_local_scratch_vec(
                 let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
                     continue;
                 };
+                if super::needs_deep_clone(elem) {
+                    continue;
+                }
                 let elem_slots = ShapeLayout::of(elem)?.slots.len() as u32;
                 let max_len = func.kinds[dest.0].sequence_capacity().ok()? as i64;
                 candidate = Some((0usize, op_idx, *dest, elem_slots, max_len));
@@ -3430,6 +3433,9 @@ fn find_extra_cached_vecs(
             let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
                 continue;
             };
+            if super::needs_deep_clone(elem) {
+                continue;
+            }
             let Some(layout) = ShapeLayout::of(elem) else { continue };
             let elem_slots = layout.slots.len() as u32;
             let Ok(max_len_u) = func.kinds[dest.0].sequence_capacity() else { continue };
@@ -6406,8 +6412,9 @@ pub(super) fn compile_function(
                     let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                     let max_val = builder.ins().iconst(types::I64, *max_len);
                     let s_flag = builder.ins().iconst(types::I8, is_signed);
+                    let shape_val = builder.ins().iconst(types::I32, i64::from(u32::MAX));
                     let call = helpers.call_vec_new(&mut builder,
-                        &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                        &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                     );
                     let new_h = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
@@ -6456,9 +6463,10 @@ pub(super) fn compile_function(
                         let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                         let max_val = builder.ins().iconst(types::I64, *max_len);
                         let s_flag = builder.ins().iconst(types::I8, is_signed);
+                        let shape_val = builder.ins().iconst(types::I32, i64::from(u32::MAX));
                         let call = helpers.call_vec_new(
                             &mut builder,
-                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                         );
                         let new_h = builder.inst_results(call)[0];
                         super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
@@ -6470,9 +6478,10 @@ pub(super) fn compile_function(
                         let slots_val = builder.ins().iconst(types::I32, i64::from(*elem_slots));
                         let max_val = builder.ins().iconst(types::I64, *max_len);
                         let s_flag = builder.ins().iconst(types::I8, is_signed);
+                        let shape_val = builder.ins().iconst(types::I32, i64::from(u32::MAX));
                         let call = helpers.call_vec_new(
                             &mut builder,
-                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                            &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                         );
                         let new_h = builder.inst_results(call)[0];
                         super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);

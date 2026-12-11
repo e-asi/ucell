@@ -209,6 +209,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) fiber_yielder: *const (),
     pub(in crate::cranelift_jit) last_yield_fuel: u64,
     pub(in crate::cranelift_jit) in_fiber: bool,
+    pub(in crate::cranelift_jit) runtime_clone_plans: Vec<Arc<ClonePlan>>,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
@@ -993,7 +994,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                 slots[0] = new_h;
                 return true;
             }
-            let Some(mut rebuilt) = map::budgeted_clone(ctx, slots[0] as usize) else { return false; };
+            let Some(mut rebuilt) = map::budgeted_clone_shallow(ctx, slots[0] as usize) else { return false; };
             // Keys are immutable. Detach only values, preserving the copied index and order.
             let ok = match &mut rebuilt {
                 map::JitMap::Scalar { entries, .. } => {
@@ -1024,6 +1025,159 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             };
             payload.as_ref().is_none_or(|child| deep_clone_slots(ctx, child, &mut slots[1..1 + child.width]))
         }
+    }
+}
+
+pub(super) const BINARY_PAIR_PLAN_ID: u32 = u32::MAX - 1;
+pub(super) const RUNTIME_PLAN_TAG: u32 = 1u32 << 31;
+
+pub(super) fn register_runtime_clone_plan(ctx: &mut JitContext, shape: &ValueShape) -> u32 {
+    if !needs_deep_clone(shape) {
+        return u32::MAX;
+    }
+    let Some(plan) = ClonePlan::new(shape) else {
+        return u32::MAX;
+    };
+    let idx = ctx.runtime_clone_plans.len();
+    ctx.runtime_clone_plans.push(Arc::new(plan));
+    RUNTIME_PLAN_TAG | (idx as u32)
+}
+
+#[inline]
+fn clone_binary_pair(ctx: &mut JitContext, slots: &mut [u64]) -> bool {
+    if slots.len() < 2 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return false;
+    }
+    let h0 = binary::jit_binary_clone(ctx as *mut JitContext, slots[0]);
+    if ctx.fault != FAULT_NONE {
+        return false;
+    }
+    let h1 = binary::jit_binary_clone(ctx as *mut JitContext, slots[1]);
+    if ctx.fault != FAULT_NONE {
+        return false;
+    }
+    slots[0] = h0;
+    slots[1] = h1;
+    true
+}
+
+pub(super) fn deep_clone_by_id(ctx: &mut JitContext, shape_id: u32, slots: &mut [u64]) -> bool {
+    if shape_id == u32::MAX {
+        return true;
+    }
+    if shape_id == BINARY_PAIR_PLAN_ID {
+        return clone_binary_pair(ctx, slots);
+    }
+    if (shape_id & RUNTIME_PLAN_TAG) != 0 {
+        let idx = (shape_id & !RUNTIME_PLAN_TAG) as usize;
+        let Some(plan) = ctx.runtime_clone_plans.get(idx).cloned() else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return false;
+        };
+        return deep_clone_slots(ctx, &plan, slots);
+    }
+    let shapes_ptr = ctx.clone_plans;
+    if shapes_ptr.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return false;
+    }
+    let Some(plan) = (unsafe { &*shapes_ptr }).get(shape_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return false;
+    };
+    deep_clone_slots(ctx, plan, slots)
+}
+
+pub(super) fn deep_clone_slice_by_id(
+    ctx: &mut JitContext,
+    shape_id: u32,
+    data: &mut [u64],
+    elem_slots: usize,
+) -> bool {
+    if shape_id == u32::MAX || data.is_empty() {
+        return true;
+    }
+    if shape_id == BINARY_PAIR_PLAN_ID {
+        for element in data.chunks_exact_mut(elem_slots) {
+            if !clone_binary_pair(ctx, element) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (shape_id & RUNTIME_PLAN_TAG) != 0 {
+        let idx = (shape_id & !RUNTIME_PLAN_TAG) as usize;
+        let Some(plan) = ctx.runtime_clone_plans.get(idx).cloned() else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return false;
+        };
+        for element in data.chunks_exact_mut(elem_slots) {
+            if !deep_clone_slots(ctx, &plan, element) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let shapes_ptr = ctx.clone_plans;
+    if shapes_ptr.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return false;
+    }
+    let Some(plan) = (unsafe { &*shapes_ptr }).get(shape_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return false;
+    };
+    for element in data.chunks_exact_mut(elem_slots) {
+        if !deep_clone_slots(ctx, plan, element) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(in crate::cranelift_jit) fn deep_clone_map_values(
+    ctx: &mut JitContext,
+    val_shape_id: u32,
+    rebuilt: &mut map::JitMap,
+) -> bool {
+    if val_shape_id == u32::MAX {
+        return true;
+    }
+    let runtime_plan;
+    let plan: &ClonePlan = if (val_shape_id & RUNTIME_PLAN_TAG) != 0 {
+        let idx = (val_shape_id & !RUNTIME_PLAN_TAG) as usize;
+        let Some(p) = ctx.runtime_clone_plans.get(idx).cloned() else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return false;
+        };
+        runtime_plan = p;
+        &runtime_plan
+    } else {
+        let shapes_ptr = ctx.clone_plans;
+        if shapes_ptr.is_null() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return false;
+        }
+        let Some(p) = (unsafe { &*shapes_ptr }).get(val_shape_id as usize) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return false;
+        };
+        p
+    };
+    match rebuilt {
+        map::JitMap::Scalar { entries, .. } => {
+            let st = Arc::get_mut(entries).expect("budgeted_clone returns unique Arc");
+            let ok = st.entries.iter_mut().flatten()
+                .all(|(_, value)| deep_clone_slots(ctx, plan, std::slice::from_mut(value)));
+            st.sync_flat();
+            ok
+        }
+        map::JitMap::Multi { entries, .. } => Arc::get_mut(entries)
+            .expect("budgeted_clone returns unique Arc")
+            .entries.iter_mut().flatten()
+            .all(|(_, value)| deep_clone_slots(ctx, plan, value)),
+        map::JitMap::Host { .. } => true,
     }
 }
 
@@ -2318,6 +2472,7 @@ impl CompiledProgram {
             fiber_yielder: fiber_cfg.map_or(std::ptr::null(), |(y, _)| y),
             last_yield_fuel: 0,
             in_fiber: fiber_cfg.is_some(),
+            runtime_clone_plans: Vec::new(),
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter().chain(params_tail.iter())) {
@@ -2528,12 +2683,14 @@ fn encode_entry_value(
         }
         (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
             let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
+            let elem_shape_id = register_runtime_clone_plan(ctx, elem);
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
             let logical_cap = (*capacity).max(elements.len());
             let id = vec::push_vec(
                 ctx,
                 vec::JitVec {
                     elem_slots,
+                    elem_shape_id,
                     max_len,
                     capacity: logical_cap,
                     data,
@@ -2545,11 +2702,13 @@ fn encode_entry_value(
         (ValueShape::Array(elem, _), Value::Array(elements))
         | (ValueShape::Slice(elem), Value::Slice(elements)) => {
             let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
+            let elem_shape_id = register_runtime_clone_plan(ctx, elem);
             let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
             let id = vec::push_vec(
                 ctx,
                 vec::JitVec {
                     elem_slots,
+                    elem_shape_id,
                     max_len,
                     capacity: elements.len(),
                     data,
@@ -2707,7 +2866,8 @@ fn materialize_host_map(
             hm.insert(k_slot, v_slot);
         }
         hm.sync_flat();
-        Some(map::JitMap::Scalar { max_len, entries: std::sync::Arc::new(hm) })
+        let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
+        Some(map::JitMap::Scalar { max_len, val_shape_id, entries: std::sync::Arc::new(hm) })
     } else {
         let mut hm = map::OrderedTable::new();
         let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
@@ -2721,10 +2881,12 @@ fn materialize_host_map(
             encode_entry_value(ctx, v_shape, v, &mut vs)?;
             hm.insert(ks, vs);
         }
+        let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
         Some(map::JitMap::Multi {
             key_slots: k_slots,
             val_slots: v_slots,
             max_len,
+            val_shape_id,
             entries: std::sync::Arc::new(hm),
         })
     }

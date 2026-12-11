@@ -570,11 +570,17 @@ fn lower_single_op(
                 .sequence_capacity()
                 .map_err(|e| e.0)? as i64;
             let is_signed = i64::from(matches!(func.kinds[capacity.0], ValueShape::I64));
+            let elem_shape_id = if needs_deep_clone(elem) {
+                intern_clone_shape(clone_shapes, elem)
+            } else {
+                u32::MAX
+            };
             let slots_val = builder.ins().iconst(types::I32, elem_slots);
             let max_val = builder.ins().iconst(types::I64, max_len);
             let s_flag = builder.ins().iconst(types::I8, is_signed);
+            let shape_val = builder.ins().iconst(types::I32, i64::from(elem_shape_id));
             let call = helpers.call_vec_new(builder,
-                &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag],
+                &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
             );
             let h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -723,11 +729,17 @@ fn lower_single_op(
                 return Err("Array dest is not Array".into());
             };
             let elem_layout = ShapeLayout::of(elem).ok_or("unsupported array elem")?;
+            let elem_shape_id = if needs_deep_clone(elem) {
+                intern_clone_shape(clone_shapes, elem)
+            } else {
+                u32::MAX
+            };
             let slots_val = builder.ins().iconst(types::I32, elem_layout.slots.len() as i64);
             let max_val = builder.ins().iconst(types::I64, (*len).max(elements.len()) as i64);
             let cap_val = builder.ins().iconst(types::I64, elements.len() as i64);
             let s_flag = builder.ins().iconst(types::I8, 0);
-            let call = helpers.call_vec_new(builder, &[ctx_ptr, slots_val, max_val, cap_val, s_flag]);
+            let shape_val = builder.ins().iconst(types::I32, i64::from(elem_shape_id));
+            let call = helpers.call_vec_new(builder, &[ctx_ptr, slots_val, max_val, cap_val, s_flag, shape_val]);
             let mut h = builder.inst_results(call)[0];
             check_ctx_fault(builder, ctx_ptr, fault_block);
             let m_flag = builder.ins().iconst(types::I8, 1);
@@ -930,10 +942,16 @@ fn lower_single_op(
             let k_slots = ShapeLayout::of(k_shape).ok_or("unsupported map key")?.slots.len() as i64;
             let v_slots = ShapeLayout::of(v_shape).ok_or("unsupported map val")?.slots.len() as i64;
             let max_len = map_shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items()) as i64;
+            let val_shape_id = if needs_deep_clone(v_shape) {
+                intern_clone_shape(clone_shapes, v_shape)
+            } else {
+                u32::MAX
+            };
             let ks = builder.ins().iconst(types::I32, k_slots);
             let vs = builder.ins().iconst(types::I32, v_slots);
             let ml = builder.ins().iconst(types::I64, max_len);
-            let call = helpers.call_map_new(builder, &[ctx_ptr, ks, vs, ml]);
+            let vs_id = builder.ins().iconst(types::I32, i64::from(val_shape_id));
+            let call = helpers.call_map_new(builder, &[ctx_ptr, ks, vs, ml, vs_id]);
             Ok(Some((*dest, vec![builder.inst_results(call)[0]])))
         }
         Op::MapPut { dest, source, key, value } => {

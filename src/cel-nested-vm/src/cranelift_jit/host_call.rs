@@ -833,6 +833,7 @@ fn push_pair_vec<K: AsRef<[u8]>>(
         ctx,
         super::vec::JitVec {
             elem_slots: 2,
+            elem_shape_id: super::BINARY_PAIR_PLAN_ID,
             max_len,
             capacity: count,
             data,
@@ -965,6 +966,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                     ctx,
                     super::vec::JitVec {
                         elem_slots: 2,
+                        elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                         max_len,
                         capacity: count,
                         data,
@@ -1129,6 +1131,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                 ctx,
                                 super::vec::JitVec {
                                     elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                                     max_len,
                                     capacity: count,
                                     data,
