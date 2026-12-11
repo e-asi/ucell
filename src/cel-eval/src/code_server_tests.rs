@@ -897,3 +897,63 @@ fn apply_p1_helper_isolation_fault_boundary_aliases_and_json_compat() {
         run.outcome.error
     );
 }
+
+#[test]
+fn soft_purge_respects_active_dynamic_module_execution_lease() {
+    let mut s = Server {
+        roots: vec![],
+        dirs: vec![],
+        package: None,
+        dynamic_sources: Default::default(),
+        linked: Default::default(),
+        images: Default::default(),
+        snapshot: Default::default(),
+    };
+    let v1 = "module lease_mod; pub fn calc(x: i64) -> i64 { return x + 1; }";
+    s.request(
+        "std::code::load_source",
+        &[text("lease_mod"), text(v1)],
+        Default::default(),
+        None,
+    )
+    .unwrap();
+
+    // Simulate fast-path DynamicApplyPlan::Call: clone only DynamicModule and drop Arc<Image>.
+    let lease_module = s
+        .images
+        .get("lease_mod")
+        .and_then(|slot| slot.current.dynamic.clone())
+        .expect("dynamic module compiled");
+    assert!(lease_module.is_in_use());
+
+    // Hot-reload v2 so v1 moves to slot.old with Arc::strong_count(old) == 1,
+    // while lease_module still represents an in-flight/executing v1 call frame.
+    let v2 = "module lease_mod; pub fn calc(x: i64) -> i64 { return x + 2; }";
+    s.request(
+        "std::code::load_source",
+        &[text("lease_mod"), text(v2)],
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let old = s.images.get("lease_mod").unwrap().old.as_ref().unwrap();
+    assert_eq!(Arc::strong_count(old), 1);
+
+    let purged_while_active = s
+        .request("std::code::soft_purge", &[text("lease_mod")], Default::default(), None)
+        .unwrap();
+    assert_eq!(
+        purged_while_active,
+        Value::Bool(false),
+        "soft_purge must refuse while an active DynamicModule execution lease exists"
+    );
+    assert!(s.images.get("lease_mod").unwrap().old.is_some());
+
+    // Once the active dynamic call finishes and releases its lease, soft_purge succeeds.
+    drop(lease_module);
+    let purged_after_release = s
+        .request("std::code::soft_purge", &[text("lease_mod")], Default::default(), None)
+        .unwrap();
+    assert_eq!(purged_after_release, Value::Bool(true));
+    assert!(s.images.get("lease_mod").unwrap().old.is_none());
+}

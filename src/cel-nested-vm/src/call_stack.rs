@@ -90,6 +90,9 @@ impl DynamicModule{
   Ok(Self{functions,targets,ids:Arc::new(ids),jit:Arc::default()})
  }
  pub fn target_id(&self,symbol:&str)->Option<usize>{self.ids.get(symbol).copied()}
+ /// Returns true while any in-flight `DynamicApplyPlan` or active/yielded actor call frame
+ /// holds a live lease on this compiled dynamic module generation.
+ pub fn is_in_use(&self)->bool{Arc::strong_count(&self.functions)>1}
 }
 pub(crate) struct Parent{
  target:usize,

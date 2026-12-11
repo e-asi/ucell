@@ -54,6 +54,10 @@ impl Image {
         let arity = u8::try_from(arity).ok()?;
         self.atom_exports.get(&(function, arity))
     }
+    fn is_in_use(this: &Arc<Self>) -> bool {
+        Arc::strong_count(this) > 1
+            || this.dynamic.as_ref().is_some_and(DynamicModule::is_in_use)
+    }
 }
 
 fn apply_image(
@@ -887,7 +891,7 @@ impl Server {
                     return Ok(Value::Bool(true));
                 };
                 if let Some(old) = slot.old.as_ref() {
-                    if Arc::strong_count(old) > 1 {
+                    if Image::is_in_use(old) {
                         return Ok(Value::Bool(false));
                     }
                     slot.old = None;
