@@ -113,7 +113,7 @@ fn timer_service_broad_real_deadlines_with_captures_deliver_once_and_never_early
         for _ in 0..per_bucket {
             let before = Instant::now();
             let delay = Duration::from_millis(ms);
-            let payload = vec![id as u8; 64]; // non-zero heap capture
+            let payload = [id as u8; 64]; // non-zero heap capture
             let guard = DropCounter(Arc::clone(&drops));
             let seen_ref = Arc::clone(&seen);
             let tx_clone = tx.clone();

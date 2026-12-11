@@ -62,7 +62,7 @@ fn main() {
     let pace = support::option("--pace-chunk", 0);
     let interval = Duration::from_millis(5);
     let admission = support::option("--admission", 0) != 0;
-    assert!((1..=8).contains(&producers) && n >= producers as u64 && n % producers as u64 == 0);
+    assert!((1..=8).contains(&producers) && n >= producers as u64 && n.is_multiple_of(producers as u64));
     let each = n / producers as u64;
     let (catalog, image) = compile_catalog(SOURCE);
     let mut vm = Vm::new(workers, 256).unwrap();
@@ -81,7 +81,7 @@ fn main() {
     let counter = read(observer.try_call(1, vec![]).unwrap());
     let address = || Value::Record(vec![Value::U64(vm.instance_id()), Value::U64(room.id())]);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    assert!(pace==0||each%pace==0);
+    assert!(pace==0||each.is_multiple_of(pace));
     cel_nested_vm::perf::reset();
     let t0 = Instant::now()+if pace>0{Duration::from_millis(30)}else{Duration::ZERO};
     let calls: Vec<_> = if pace==0 {senders.iter().map(|s| s.try_call(1, vec![address(), Value::U64(each)]).unwrap()).collect()}else{Vec::new()};
@@ -107,8 +107,8 @@ fn main() {
         })
     });
     let mut late_ns=Vec::new();
-    if pace==0{for c in calls{assert_eq!(read(c),each);}}else{
-        for i in 0..each/pace{
+    if let Some(rounds) = each.checked_div(pace) {
+        for i in 0..rounds{
             let planned=t0+interval.mul_f64(i as f64);
             std::thread::sleep(planned.saturating_duration_since(Instant::now()));
             let calls:Vec<_>=senders.iter().map(|a|{
@@ -117,7 +117,7 @@ fn main() {
             }).collect();
             for call in calls{assert_eq!(read(call),pace);}
         }
-    }
+    } else { for c in calls{assert_eq!(read(c),each);} }
     let sent = t0.elapsed();
     // The original sender publishes its own final marker, in its next turn.
     // No queries are sent to Room in the throughput run.

@@ -86,7 +86,7 @@ fn main() {
         }
         prev_k = Some(k);
         seq_count += 1;
-        let s0 = if seq_count % seq_stride == 0 { Some(Instant::now()) } else { None };
+        let s0 = if seq_count.is_multiple_of(seq_stride) { Some(Instant::now()) } else { None };
         cur = table.next(KeyRef::U64(k));
         if let Some(s) = s0 {
             seq_lat.push(s.elapsed().as_secs_f64() * 1e6);

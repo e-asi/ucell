@@ -815,7 +815,7 @@ impl Actor{
  }
  pub(crate) fn try_inline_scalar_wire_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
   ->Option<Invocation>{
-  if self.plan.signature(handler)?.output.is_none(){return None;}
+  self.plan.signature(handler)?.output.as_ref()?;
   let (val,stats)=self.try_inline_scalar_reply(handler,args,opts)?;
   let out_shape=self.plan.signature(handler)?.output.as_ref()?;
   let wire=encode_typed(out_shape,&val).ok()?;
@@ -1238,7 +1238,7 @@ impl Actor{
      let handler_id=queued.call.handler_id;
      let args=queued.direct_args.as_ref().map_or(queued.call.arguments.as_slice(),|a|a.as_slice());
      let outcome=if let Some(hot)=self.hot_state.as_mut(){
-      leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).map(|res|{hot.dirty=true;res})
+      leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).inspect(|_res|{hot.dirty=true;})
      }else{
       self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|
        leaf.eval(&self.image,state,args,budget,&queued.options))

@@ -21,8 +21,10 @@ const MAX_POOLED_CELLS: usize = 65_536;
 pub(super) const CONS_HANDLE_BIT: u64 = 1u64 << 63;
 pub(super) static EMPTY_CONS_SENTINEL: [u64; 2] = [0, 0];
 
+type CellPoolBufs = (Vec<[u64; INLINE_WORDS]>, Vec<u8>, Vec<[u64; 2]>);
+
 thread_local! {
-    static CELL_POOL: RefCell<Option<(Vec<[u64; INLINE_WORDS]>, Vec<u8>, Vec<[u64; 2]>)>> = const { RefCell::new(None) };
+    static CELL_POOL: RefCell<Option<CellPoolBufs>> = const { RefCell::new(None) };
 }
 
 pub(super) struct Cells {

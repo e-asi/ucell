@@ -679,6 +679,69 @@ impl SnapshotTable {
     }
 }
 
+const POOLED_SHARDS: usize = 32;
+const MAX_POOLED_TABLES: usize = 256;
+const MAX_RETAINED_SHARD_CAP: usize = 4096;
+
+struct PooledShards {
+    shards: Vec<StripedShard<SnapshotShard>>,
+    shard_hash: FastBuildHasher,
+    shard_live: Vec<ShardLive>,
+    revisions: Vec<Revision>,
+}
+
+fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+fn single_shard_pool() -> &'static Mutex<Vec<PooledShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+impl Drop for SnapshotTable {
+    fn drop(&mut self) {
+        let pool_ref = match self.shards.len() {
+            POOLED_SHARDS => shard_pool(),
+            1 => single_shard_pool(),
+            _ => return,
+        };
+        // Only recycle if pool has room; avoid contending on drop.
+        let Ok(pool) = pool_ref.try_lock() else {
+            return;
+        };
+        if pool.len() >= MAX_POOLED_TABLES {
+            return;
+        }
+        drop(pool);
+        for (i, shard) in self.shards.iter_mut().enumerate() {
+            let guard = shard.0.get_mut();
+            guard.entries.clear();
+            if guard.entries.capacity() > MAX_RETAINED_SHARD_CAP {
+                guard.entries.shrink_to(0);
+            }
+            guard.payload_bytes = 0;
+            guard.row_lease = ShardLease::default();
+            guard.byte_lease = ShardLease::default();
+            *self.shard_live[i].rows.get_mut() = 0;
+            *self.shard_live[i].bytes.get_mut() = 0;
+            *self.revisions[i].0.get_mut() = 0;
+        }
+        let pooled = PooledShards {
+            shards: std::mem::take(&mut self.shards),
+            shard_hash: self.shard_hash,
+            shard_live: std::mem::take(&mut self.shard_live),
+            revisions: std::mem::take(&mut self.revisions),
+        };
+        if let Ok(mut pool) = pool_ref.try_lock() {
+            if pool.len() < MAX_POOLED_TABLES {
+                pool.push(pooled);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,68 +894,5 @@ mod tests {
             cursor = next;
         }
         assert_eq!(seen.len(), 8_000);
-    }
-}
-
-const POOLED_SHARDS: usize = 32;
-const MAX_POOLED_TABLES: usize = 256;
-const MAX_RETAINED_SHARD_CAP: usize = 4096;
-
-struct PooledShards {
-    shards: Vec<StripedShard<SnapshotShard>>,
-    shard_hash: FastBuildHasher,
-    shard_live: Vec<ShardLive>,
-    revisions: Vec<Revision>,
-}
-
-fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
-    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
-}
-
-fn single_shard_pool() -> &'static Mutex<Vec<PooledShards>> {
-    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
-}
-
-impl Drop for SnapshotTable {
-    fn drop(&mut self) {
-        let pool_ref = match self.shards.len() {
-            POOLED_SHARDS => shard_pool(),
-            1 => single_shard_pool(),
-            _ => return,
-        };
-        // Only recycle if pool has room; avoid contending on drop.
-        let Ok(pool) = pool_ref.try_lock() else {
-            return;
-        };
-        if pool.len() >= MAX_POOLED_TABLES {
-            return;
-        }
-        drop(pool);
-        for (i, shard) in self.shards.iter_mut().enumerate() {
-            let guard = shard.0.get_mut();
-            guard.entries.clear();
-            if guard.entries.capacity() > MAX_RETAINED_SHARD_CAP {
-                guard.entries.shrink_to(0);
-            }
-            guard.payload_bytes = 0;
-            guard.row_lease = ShardLease::default();
-            guard.byte_lease = ShardLease::default();
-            *self.shard_live[i].rows.get_mut() = 0;
-            *self.shard_live[i].bytes.get_mut() = 0;
-            *self.revisions[i].0.get_mut() = 0;
-        }
-        let pooled = PooledShards {
-            shards: std::mem::take(&mut self.shards),
-            shard_hash: self.shard_hash,
-            shard_live: std::mem::take(&mut self.shard_live),
-            revisions: std::mem::take(&mut self.revisions),
-        };
-        if let Ok(mut pool) = pool_ref.try_lock() {
-            if pool.len() < MAX_POOLED_TABLES {
-                pool.push(pooled);
-            }
-        }
     }
 }

@@ -116,6 +116,7 @@ impl Resource {
         }
     }
 }
+#[derive(Default)]
 struct Resources {
     entries: HashMap<u64, (u64, usize)>,
     free_slots: Vec<usize>,
@@ -137,25 +138,6 @@ struct Resources {
     reserved: usize,
     rows: u128,
     bytes: u128,
-}
-impl Default for Resources {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            free_slots: Vec::new(),
-            next_fresh_slot: 0,
-            table_ids: std::collections::BTreeSet::new(),
-            by_owner: HashMap::new(),
-            known_live_actors: HashSet::new(),
-            heirs: HashMap::new(),
-            by_heir: HashMap::new(),
-            names: HashMap::new(),
-            by_id_name: HashMap::new(),
-            reserved: 0,
-            rows: 0,
-            bytes: 0,
-        }
-    }
 }
 impl Resources {
     fn release(&mut self, count: usize, (rows, bytes): (u128, u128)) {
@@ -192,6 +174,7 @@ struct Constants {
     bytes: usize,
 }
 struct LogHandler { minimum: u64, kind: u64, handle: u64 }
+#[derive(Default)]
 pub(crate) struct Registry {
     constants: RwLock<Constants>,
     log_handlers: RwLock<std::collections::BTreeMap<String, LogHandler>>,
@@ -201,18 +184,6 @@ pub(crate) struct Registry {
     reclaimer: Arc<reclaim::Reclaimer>,
 }
 
-impl Default for Registry {
-    fn default() -> Self {
-        Self {
-            constants: RwLock::default(),
-            log_handlers: RwLock::default(),
-            resources: Arc::default(),
-            slots: slot_dir::SlotDirectory::default(),
-            waiters: mutex::Waiters::default(),
-            reclaimer: Arc::default(),
-        }
-    }
-}
 
 pub(crate) enum Action {
     Reply(Value),
@@ -616,6 +587,7 @@ impl Registry {
         }).collect::<Option<Vec<_>>>()?;
         Some((state.table_ids.len(),rows))
     }
+    #[allow(clippy::type_complexity)]
     pub(crate) fn observer_rows(&self,id:u64,cursor:u64,limit:usize,key:Option<&[u8]>)->Result<Option<(Option<u64>,Vec<cel_table::snapshots::RowPreview>)>, &'static str>{
         let Some(slot_entry)=self.slots.read(id) else{return Err("Table closed")};
         let Resource::Table(entry)=slot_entry.value() else{return Err("Table closed")};
@@ -1354,12 +1326,12 @@ impl Registry {
         Ok(t.len() as u64)
     }
     #[inline]
-    fn bag_on_slot<'a>(
-        slot_entry: &'a slot_dir::SlotEntry<Resource>,
+    fn bag_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,
         duplicate: bool,
         write: bool,
-    ) -> Result<&'a cel_table::bag::BagTable, String> {
+    ) -> Result<&cel_table::bag::BagTable, String> {
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
@@ -1434,11 +1406,11 @@ impl Registry {
         Ok(t.len() as u64)
     }
     #[inline]
-    fn zset_on_slot<'a>(
-        slot_entry: &'a slot_dir::SlotEntry<Resource>,
+    fn zset_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,
         write: bool,
-    ) -> Result<&'a cel_table::zset::ZSetTable, String> {
+    ) -> Result<&cel_table::zset::ZSetTable, String> {
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };

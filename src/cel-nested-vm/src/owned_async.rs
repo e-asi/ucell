@@ -184,6 +184,7 @@ pub(crate) trait DirectSendHost{
  fn table_put_raw(&self,_ordered:bool,_id:u64,_key:&[u8],_val:&[u8],_if_absent:bool)->Option<Result<bool,String>>{None}
  fn table_remove_raw(&self,_ordered:bool,_id:u64,_key:&[u8])->Option<Result<bool,String>>{None}
  fn table_len_raw(&self,_ordered:bool,_id:u64)->Option<Result<u64,String>>{None}
+ #[allow(clippy::type_complexity)]
  fn table_scan_raw(&self,_id:u64,_cursor:u64,_limit:u64)->Option<Result<(u64,Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>),String>>{None}
  fn ordered_table_first_raw(&self,_id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn ordered_table_next_raw(&self,_id:u64,_key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
@@ -201,6 +202,7 @@ pub(crate) trait DirectSendHost{
  fn receive_inline(&self,_callee:&str,_reference:&Value,_timeout:&Value,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
+ #[allow(clippy::type_complexity)]
  fn packet4_read_inline(&self,_handle:u64,_limit:usize,_max_frames:usize)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{None}
  fn packet4_write_inline(&self,_handle:u64,_frames:&[Value])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
  fn call_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
@@ -509,8 +511,8 @@ impl HelperJit{
   }
   let local_acyclic: Vec<bool> = helper_meta.iter().map(|m| m.acyclic).collect();
   let mut dfs_state = vec![0u8; helpers.len()];
-  for i in 0..helpers.len() {
-   helper_meta[i].acyclic = check_call_graph_acyclic(i, &edges, &local_acyclic, &mut dfs_state);
+  for (i, meta) in helper_meta.iter_mut().enumerate().take(helpers.len()) {
+   meta.acyclic = check_call_graph_acyclic(i, &edges, &local_acyclic, &mut dfs_state);
   }
   // Propagate helper metadata along call edges (monotone fixed point).
   let mut changed=true;
@@ -882,7 +884,6 @@ impl Frame{
    max_output_bytes:options.max_output_bytes,
    cancel:None,
    deadline:options.deadline,
-   ..crate::eval::Options::default()
   };
   let host_arg=if needs_host{send_host}else{None};
   let quantum_limit=(!side_effectful).then_some(u64::from(budget));
@@ -1309,7 +1310,6 @@ impl Frame{
            max_output_bytes:self.options.available_output(self.output_used),
            cancel:self.options.cancel.clone(),
            deadline:self.options.deadline,
-           ..crate::eval::Options::default()
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
           let use_fiber=!meta.acyclic && seg_kind!=HelperKind::TablePointBounded;
@@ -1757,7 +1757,7 @@ impl FrameHost<'_>{
   };
   let &[id_reg,key_reg,val_reg]=args else{return None;};
   let host=self.send_host?;
-  if host.table_registry_owner().is_none(){return None;}
+  host.table_registry_owner()?;
   let machine=self.frame.machine.as_ref()?;
   let Value::U64(id)=*machine.read_ref(id_reg).ok()? else{return None;};
   let (Value::Bytes(_),Value::Bytes(_))=(machine.read_ref(key_reg).ok()?,machine.read_ref(val_reg).ok()?) else{return None;};
@@ -2306,7 +2306,6 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          max_output_bytes:self.frame.options.available_output(self.frame.output_used),
          cancel:self.frame.options.cancel.clone(),
          deadline:self.frame.options.deadline,
-         ..crate::eval::Options::default()
         };
         if can_fiber && !meta.acyclic {
          if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
@@ -2325,7 +2324,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
          error:Some(crate::eval::Error::InvalidPlan("stackless fallback".into())),
         });
         if let Some(outcome)=outcome{
-         if outcome.error.is_none(){
+         let Some(err_val) = outcome.error else {
           let fuel_used=outcome.stats.fuel_used;
           {
            let out_res=self.frame.merge_jit_output(&outcome.output);
@@ -2346,15 +2345,16 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
            self.after()?;
            return Ok(Some(fuel_used.min(u64::from(u32::MAX)) as u32));
           }
-         }else if non_replayable{
+         };
+         if non_replayable{
           let _=self.frame.merge_jit_output(&outcome.output);
-          if matches!(outcome.error,Some(crate::eval::Error::OutputExceeded)){
+          if matches!(err_val,crate::eval::Error::OutputExceeded){
            self.frame.options.fail_output_exceeded();
           }
           // Never replay a side-effectful helper after it started executing.
           let fuel_used=outcome.stats.fuel_used;
           let _=self.frame.charge(fuel_used);
-          let err=match outcome.error.unwrap(){
+          let err=match err_val{
            crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
            crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
            crate::eval::Error::OutputExceeded=>Error::OutputExceeded,

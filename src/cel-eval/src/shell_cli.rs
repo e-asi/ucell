@@ -178,7 +178,7 @@ fn plain_response(result: std::result::Result<Execution, Vec<Diagnostic>>, raw_s
     }
     output.flush()?; errors.flush()
 }
-fn display_value(writer:&mut Json,shape:&ValueShape,raw_shape:&ValueShape,value:&Value)->std::result::Result<(),()>{
+pub(super) fn display_value(writer:&mut Json,shape:&ValueShape,raw_shape:&ValueShape,value:&Value)->std::result::Result<(),()>{
     if crate::code_server::term::is_term_shape(raw_shape) || crate::code_server::term::is_term_shape(shape) {
         return display_term(writer, raw_shape, value);
     }
@@ -559,6 +559,7 @@ fn run_jcl_prompt(
 /// the caller thread monitors for Ctrl+G (0x07) / Ctrl+C (0x03) without blocking.
 /// Returns `(submission_result, quit_requested)`.
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 fn submit_with_job_control<F, R, W>(
     session: &mut Session,
     source: &str,
@@ -1205,8 +1206,10 @@ mod maybe_boundary_tests{
     fn ctrl_g_interrupts_long_foreground_eval_while_background_actor_keeps_responding() {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut cfg = crate::shell::Config::default();
-        cfg.request_timeout = std::time::Duration::from_secs(30);
+        let cfg = crate::shell::Config {
+            request_timeout: std::time::Duration::from_secs(30),
+            ..Default::default()
+        };
         let mut session = crate::shell::Session::new(cfg).unwrap();
         session.set_cancel_flag(Some(Arc::clone(&cancel)));
 

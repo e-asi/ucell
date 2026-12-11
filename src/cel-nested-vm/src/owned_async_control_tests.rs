@@ -1481,12 +1481,11 @@ fn scalar_leaf_slices_faults_and_frame_limits() {
             Poll::Failed(Error::Machine(Fault::Arithmetic))
         );
     }
-    for opts in [
-        Options {
+    {
+        let opts = Options {
             max_depth: 1,
             ..Default::default()
-        },
-    ] {
+        };
         assert!(matches!(
             compare_kernel(source, &[Value::U64(64)], opts, 7),
             Poll::Failed(_)

@@ -299,7 +299,7 @@ impl WaitRegistry{
    let mut other=lock(&self.shards[idx].state);
    let slack=other.quota.saturating_sub(other.entries.len());
    if slack>0{
-    let take=(slack+1)/2;
+    let take=slack.div_ceil(2);
     other.quota-=take;
     stolen+=take;
    }

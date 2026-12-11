@@ -41,7 +41,7 @@ impl RegisterFile<'_> {
                 values[index] = Some(value);
                 store(b, self.base, self.slots[index], value);
             }
-            Cache::Loop if self.slots[index].literal.is_some() => return,
+            Cache::Loop if self.slots[index].literal.is_some() => (),
             Cache::Loop => b.def_var(Self::variable(index), value),
         }
     }

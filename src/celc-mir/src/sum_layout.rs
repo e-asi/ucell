@@ -50,9 +50,10 @@ enum ByteStorage {
     BatchSlice { batch: Arc<SharedBatch>, index: u32 },
 }
 
+type BatchSliceEntry = (u32, u32, OnceLock<Arc<Vec<u8>>>);
 struct SharedBatch {
     backing: Arc<Vec<u8>>,
-    slices: Vec<(u32, u32, OnceLock<Arc<Vec<u8>>>)>,
+    slices: Vec<BatchSliceEntry>,
 }
 
 // Existing users can retain an Arc<Vec<u8>>. Build that representation only

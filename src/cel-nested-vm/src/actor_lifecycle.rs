@@ -98,7 +98,7 @@ impl Lifecycle{
   let mut links=Vec::new();
   for &(a,b) in &self.links{
    if a==id{if links.len()<48{links.push(b);}}
-   else if b==id{if links.len()<48{links.push(a);}}
+   else if b==id&& links.len()<48{links.push(a);}
   }
   let mut monitors_out=Vec::new();
   let mut monitored_by=Vec::new();

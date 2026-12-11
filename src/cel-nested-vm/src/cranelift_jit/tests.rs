@@ -3177,48 +3177,48 @@ fn vec_cow_detach_deep_clones_nested_handles_across_mutators() {
             Op::VecPush { dest: Reg(13), source: Reg(12), value: Reg(4) },
         ];
         kinds.push(outer_ty.clone()); // r14 = v1
-        let popped_idx: usize;
-        match mode {
+        
+        let popped_idx: usize = match mode {
             0 => {
                 ops.push(Op::VecPush { dest: Reg(14), source: Reg(11), value: Reg(13) });
-                popped_idx = 0;
+                0
             }
             1 => {
                 ops.push(Op::WithIndex { dest: Reg(14), source: Reg(11), index: Reg(1), value: Reg(13) });
-                popped_idx = 0;
+                0
             }
             2 => {
                 ops.push(Op::VecInsert { dest: Reg(14), source: Reg(11), index: Reg(1), value: Reg(13) });
-                popped_idx = 0;
+                0
             }
             3 => {
                 ops.push(Op::VecReserve { dest: Reg(14), source: Reg(11), additional: Reg(1) });
-                popped_idx = 0;
+                0
             }
             4 => {
                 ops.push(Op::VecTruncate { dest: Reg(14), source: Reg(11), length: Reg(1) });
-                popped_idx = 0;
+                0
             }
             5 => {
                 ops.push(Op::VecReverse { dest: Reg(14), source: Reg(11) });
-                popped_idx = 0;
+                0
             }
             6 => {
                 ops.push(Op::VecSwap { dest: Reg(14), source: Reg(11), left: Reg(0), right: Reg(1) });
-                popped_idx = 0;
+                0
             }
             7 => {
                 kinds.push(opt_inner_ty.clone()); // r15 = Option<inner>
                 ops.push(Op::VecPop { dest: Reg(15), updated: Reg(14), source: Reg(11) });
-                popped_idx = 15;
+                15
             }
             8 => {
                 kinds.push(inner_ty.clone()); // r15 = removed inner
                 ops.push(Op::VecRemove { dest: Reg(15), updated: Reg(14), source: Reg(11), index: Reg(0) });
-                popped_idx = 15;
+                15
             }
             _ => unreachable!(),
-        }
+        };
 
         // Pop from v1 (moved==1 since v1 dies here) and mutate the popped inner Vec<u64> in-place.
         let r_v1_after = Reg(kinds.len()); kinds.push(outer_ty.clone());
@@ -3823,8 +3823,7 @@ fn diff_random_mir_programs_vec_map_cow_phi_matches_mir() {
 
         // Every 20th program: also stress tight memory budget (must fault cleanly, never panic)
         if seed_idx % 20 == 0 {
-            let mut tight_mem = Options::default();
-            tight_mem.max_memory_bytes = 256;
+            let tight_mem = Options { max_memory_bytes: 256, ..Options::default() };
             let jit_mem = program.run_with_engine(&fname, &[Value::Bool(true)], tight_mem, Engine::CraneliftJit);
             assert!(jit_mem.error.is_some(), "seed={seed_idx} expected memory limit fault");
         }
@@ -3930,8 +3929,7 @@ fn mir_vs_cranelift_jit_differential_wide_ints_binary_text_and_fuel() {
         assert_eq!(jit.reply, mir.reply, "wide/bin/text mismatch on case={case_idx}");
 
         if case_idx % 12 == 0 {
-            let mut tight_mem = Options::default();
-            tight_mem.max_memory_bytes = 64;
+            let tight_mem = Options { max_memory_bytes: 64, ..Options::default() };
             let jit_mem = program.run_with_engine(&fname, &args, tight_mem, Engine::CraneliftJit);
             assert!(jit_mem.error.is_some(), "case={case_idx} expected memory limit fault");
         }

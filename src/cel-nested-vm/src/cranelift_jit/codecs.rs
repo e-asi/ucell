@@ -49,9 +49,7 @@ pub(super) fn operation(name: &str) -> Option<Codec> {
 }
 
 pub(super) fn preflight(ctx: &mut JitContext, op: Option<ValueBuiltin>, bytes: usize, work: u64) -> Result<(), u8> {
-    let (work, temporary) = value_call_budget(bytes, work).map_err(|error| match error {
-        _ => FAULT_MEMORY as u8,
-    })?;
+    let (work, temporary) = value_call_budget(bytes, work).map_err(|_error| FAULT_MEMORY as u8)?;
     ctx.slice_fuel = ctx
         .slice_fuel
         .saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));

@@ -92,7 +92,7 @@ fn main() {
 
     let t0 = Instant::now();
     for i in 0..n as u64 {
-        ord.insert(RowPayload::from_inline_mixed([i / 100, (i % 100) as u64, 0], payload.clone()));
+        ord.insert(RowPayload::from_inline_mixed([i / 100, i % 100, 0], payload.clone()));
     }
     println!("EtsOrderedSet insert (100K tuple key):  {}", fmt_rate(n, t0.elapsed().as_secs_f64()));
 
@@ -224,7 +224,7 @@ fn main() {
                     let base = (tid as u64) * (ops_per_thread as u64);
                     let name = SmallBytes::from_slice(b"player_x");
                     for i in 0..ops_per_thread as u64 {
-                        let row = RowPayload::build(&schema, &[base + i, i as i64 as u64, 1], &[name.clone()]).unwrap();
+                        let row = RowPayload::build(&schema, &[base + i, i as i64 as u64, 1], std::slice::from_ref(&name)).unwrap();
                         s.insert(row);
                     }
                 })

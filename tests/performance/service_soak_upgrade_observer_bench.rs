@@ -134,7 +134,7 @@ fn run_observer_ab(workers: usize, duration_ms: u64, observer_on: bool) -> (f64,
         polls.load(Ordering::Relaxed)
     );
     service.shutdown();
-    let _ = vm.shutdown();
+    vm.shutdown();
     (ops_per_sec, p50, p99, rss)
 }
 
@@ -289,7 +289,7 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
     );
 
     service.shutdown();
-    let _ = vm.shutdown();
+    vm.shutdown();
 }
 
 fn main() {

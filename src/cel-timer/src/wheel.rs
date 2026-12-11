@@ -65,7 +65,7 @@ impl<T> NodeSlab<T> {
     }
 
     fn push(&mut self, node: Node<T>) {
-        if self.len % NODES_PER_CHUNK == 0 {
+        if self.len.is_multiple_of(NODES_PER_CHUNK) {
             self.chunks.push(Vec::with_capacity(NODES_PER_CHUNK));
         }
         self.chunks.last_mut().unwrap().push(node);

@@ -131,9 +131,9 @@ impl ScalarTable {
     pub(super) fn update_flat_existing(&mut self, key: u64, val: u64) {
         if self.flat_len <= 8 {
             let n = self.flat_len as usize;
-            for i in 0..n {
-                if self.flat[i][0] == key {
-                    self.flat[i][1] = val;
+            for pair in &mut self.flat[..n] {
+                if pair[0] == key {
+                    pair[1] = val;
                     return;
                 }
             }
@@ -144,9 +144,9 @@ impl ScalarTable {
     pub(super) fn upsert_flat(&mut self, key: u64, val: u64) {
         if self.flat_len <= 8 {
             let n = self.flat_len as usize;
-            for i in 0..n {
-                if self.flat[i][0] == key {
-                    self.flat[i][1] = val;
+            for pair in &mut self.flat[..n] {
+                if pair[0] == key {
+                    pair[1] = val;
                     return;
                 }
             }
@@ -228,11 +228,9 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         if self.entries.len() <= 8 {
-            for slot in &self.entries {
-                if let Some((k, v)) = slot {
-                    if Borrow::<Q>::borrow(&*k) == key {
-                        return Some(v);
-                    }
+            for (k, v) in self.entries.iter().flatten() {
+                if Borrow::<Q>::borrow(k) == key {
+                    return Some(v);
                 }
             }
             return None;
@@ -248,11 +246,9 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         if self.entries.len() <= 8 {
-            for slot in &mut self.entries {
-                if let Some((k, v)) = slot {
-                    if Borrow::<Q>::borrow(&*k) == key {
-                        return Some(v);
-                    }
+            for (k, v) in self.entries.iter_mut().flatten() {
+                if Borrow::<Q>::borrow(&*k) == key {
+                    return Some(v);
                 }
             }
             return None;
@@ -600,6 +596,7 @@ impl<K: Clone, V: Clone> EntryTree<K, V> {
 }
 
 pub(super) struct EntryTreeIter<'a, K, V> {
+    #[allow(clippy::type_complexity)]
     stack: Vec<(&'a [Arc<EntryNode<K, V>>], usize)>,
     leaf: &'a [Option<(K, V)>],
     leaf_idx: usize,
@@ -719,9 +716,9 @@ impl PersistentScalarTable {
     fn update_flat_existing(&mut self, key: u64, val: u64) {
         if self.flat_len <= 8 {
             let n = self.flat_len as usize;
-            for i in 0..n {
-                if self.flat[i][0] == key {
-                    self.flat[i][1] = val;
+            for pair in &mut self.flat[..n] {
+                if pair[0] == key {
+                    pair[1] = val;
                     return;
                 }
             }
@@ -732,9 +729,9 @@ impl PersistentScalarTable {
     fn upsert_flat(&mut self, key: u64, val: u64) {
         if self.flat_len <= 8 {
             let n = self.flat_len as usize;
-            for i in 0..n {
-                if self.flat[i][0] == key {
-                    self.flat[i][1] = val;
+            for pair in &mut self.flat[..n] {
+                if pair[0] == key {
+                    pair[1] = val;
                     return;
                 }
             }
@@ -1844,6 +1841,8 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
     eq
 }
 
+const _: fn() = || { fn assert_send_sync<T: Send + Sync>() {} assert_send_sync::<JitMap>(); };
+
 #[cfg(test)]
 mod table_tests {
     use super::OrderedTable;
@@ -1908,5 +1907,3 @@ mod table_tests {
         assert_eq!(p1.at(424).unwrap().0, &(2000, 42));
     }
 }
-
-const _: fn() = || { fn assert_send_sync<T: Send + Sync>() {} assert_send_sync::<JitMap>(); };

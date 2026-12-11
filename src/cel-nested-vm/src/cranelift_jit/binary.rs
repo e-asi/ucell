@@ -32,6 +32,7 @@ unsafe impl Send for SharedBytes {}
 
 impl SharedBytes {
     #[inline]
+    #[allow(clippy::arc_with_non_send_sync)]
     fn new(bytes: Vec<u8>) -> Self {
         Self(Arc::new(SharedInner {
             buf: UnsafeCell::new(bytes),
@@ -294,7 +295,7 @@ fn try_reserve_checked(ctx: &mut JitContext, vec: &mut Vec<u8>, extra: usize, ch
 }
 
 #[inline]
-pub(super) fn binary_slice_headers<'a>(headers: &'a [super::vec::VecHeader<u8>], idx: usize) -> Option<&'a [u8]> {
+pub(super) fn binary_slice_headers(headers: &[super::vec::VecHeader<u8>], idx: usize) -> Option<&[u8]> {
     let hdr = headers.get(idx)?;
     if hdr.len == 0 {
         return Some(&[]);
@@ -1212,8 +1213,10 @@ pub(super) extern "C" fn jit_binary_slice_u64_moved(
 
 const MAX_POOLED_BINARIES: usize = 16_384;
 
+type BinaryPoolBufs = (Vec<CowBinary>, Vec<super::vec::VecHeader<u8>>, Vec<u64>);
+
 thread_local! {
-    static BINARY_POOL: std::cell::RefCell<Option<(Vec<CowBinary>, Vec<super::vec::VecHeader<u8>>, Vec<u64>)>> =
+    static BINARY_POOL: std::cell::RefCell<Option<BinaryPoolBufs>> =
         const { std::cell::RefCell::new(None) };
 }
 

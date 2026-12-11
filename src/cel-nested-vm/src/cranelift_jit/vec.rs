@@ -1080,8 +1080,10 @@ pub(super) extern "C" fn jit_vec_remove(
 
 const MAX_POOLED_VECS: usize = 4096;
 
+type VecPoolBufs = (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>);
+
 thread_local! {
-    static VEC_POOL: std::cell::RefCell<Option<(Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>)>> =
+    static VEC_POOL: std::cell::RefCell<Option<VecPoolBufs>> =
         const { std::cell::RefCell::new(None) };
 }
 

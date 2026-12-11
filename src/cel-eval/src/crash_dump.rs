@@ -648,7 +648,7 @@ fn opt_bytes(v: &Json) -> String {
     v.as_u64().map(format_bytes).unwrap_or_else(|| "-".into())
 }
 
-fn opt_str<'a>(v: &'a Json) -> &'a str {
+fn opt_str(v: &Json) -> &str {
     v.as_str().unwrap_or("-")
 }
 

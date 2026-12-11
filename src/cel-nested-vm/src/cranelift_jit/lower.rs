@@ -1,4 +1,5 @@
 //! Function, CFG, safepoint, call, and C-ABI trampoline lowering for Cranelift JIT.
+#![allow(clippy::type_complexity)]
 
 use std::collections::HashMap;
 
@@ -2275,7 +2276,7 @@ fn inline_binary_constructor_leaf(f: &Function) -> bool {
             _ => return false,
         }
     }
-    bin_lens.get(&ret).is_some_and(|&n| n >= 1 && n <= 8)
+    bin_lens.get(&ret).is_some_and(|&n| (1..=8).contains(&n))
 }
 
 fn inline_binary_loop_leaf(f: &Function, functions: &HashMap<&str, &Function>) -> bool {
@@ -3353,17 +3354,15 @@ fn find_local_scratch_vec(
             for op in &block.operations {
                 match op {
                     Op::Phi { dest, sources } => {
-                        if sources.iter().any(|(_, r)| aliases.contains(r)) {
-                            if aliases.insert(*dest) {
+                        if sources.iter().any(|(_, r)| aliases.contains(r))
+                            && aliases.insert(*dest) {
                                 changed = true;
                             }
-                        }
                     }
-                    Op::VecPush { dest, source, .. } | Op::WithIndex { dest, source, .. } if aliases.contains(source) => {
-                        if aliases.insert(*dest) {
+                    Op::VecPush { dest, source, .. } | Op::WithIndex { dest, source, .. } if aliases.contains(source)
+                        && aliases.insert(*dest) => {
                             changed = true;
                         }
-                    }
                     _ => {}
                 }
             }
@@ -3498,12 +3497,10 @@ fn find_extra_cached_vecs(
                                 }
                             }
                             Op::VecPush { dest: pd, source, .. } | Op::WithIndex { dest: pd, source, .. }
-                                if aliases.contains(source) =>
-                            {
-                                if aliases.insert(*pd) {
+                                if aliases.contains(source)
+                                && aliases.insert(*pd) => {
                                     changed = true;
                                 }
-                            }
                             _ => {}
                         }
                     }
@@ -3630,12 +3627,10 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
                     }
                     Op::Phi { dest, sources }
                         if !func.kinds[dest.0].is_copy_value()
-                            && sources.iter().any(|(_, s)| tainted.contains(s)) =>
-                    {
-                        if tainted.insert(*dest) {
+                            && sources.iter().any(|(_, s)| tainted.contains(s))
+                        && tainted.insert(*dest) => {
                             changed = true;
                         }
-                    }
                     _ => {}
                 }
             }
@@ -3765,12 +3760,10 @@ fn find_elided_clones(
                             }
                             Op::Phi { dest: d, sources }
                                 if !func.kinds[d.0].is_copy_value()
-                                    && sources.iter().any(|(_, s)| tainted.contains(s)) =>
-                            {
-                                if tainted.insert(*d) {
+                                    && sources.iter().any(|(_, s)| tainted.contains(s))
+                                && tainted.insert(*d) => {
                                     changed = true;
                                 }
-                            }
                             _ => {}
                         }
                     }
@@ -3866,12 +3859,10 @@ fn find_elided_clones(
                             Op::Phi { dest: d, sources }
                                 if !tainted.contains(d)
                                     && !func.kinds[d.0].is_copy_value()
-                                    && sources.iter().any(|(_, s)| src_aliases.contains(s)) =>
-                            {
-                                if src_aliases.insert(*d) {
+                                    && sources.iter().any(|(_, s)| src_aliases.contains(s))
+                                && src_aliases.insert(*d) => {
                                     schanged = true;
                                 }
-                            }
                             _ => {}
                         }
                     }
@@ -5175,6 +5166,7 @@ impl JitLowerStats {
     }
 }
 
+#[allow(clippy::vec_box)]
 pub(super) fn compile_function(
     module: &mut JITModule,
     ctx: &mut Context,
@@ -5709,8 +5701,7 @@ pub(super) fn compile_function(
         let mut clean_inner = true;
         let mut used_invs: Vec<Reg> = Vec::new();
         let mut seen_inv: std::collections::HashSet<Reg> = std::collections::HashSet::new();
-        for pos in t_pos..=max_rpo {
-            let bi = rpo[pos];
+        for &bi in &rpo[t_pos..=max_rpo] {
             if bi != t && max_back_rpo.contains_key(&bi) {
                 clean_inner = false;
                 break;
@@ -5745,14 +5736,13 @@ pub(super) fn compile_function(
             }
             if !clean_inner { break; }
             match &blk.exit {
-                Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. })
                     if def_rpo[r.0] < t_pos
                         && matches!(func.kinds[r.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Float(_) | ValueShape::Bool)
                         && seen_inv.insert(*r)
-                    {
+                    => {
                         used_invs.push(*r);
                     }
-                }
                 _ => {}
             }
         }
@@ -6682,7 +6672,7 @@ pub(super) fn compile_function(
                                 st.host_ephemeral_pack += 1;
                             }
                             if matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
-                                && dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0])
+                                && dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0])
                             {
                                 st.host_discard_ok += 1;
                             }
@@ -6700,13 +6690,13 @@ pub(super) fn compile_function(
                             DirectTableOp::PdictPut => {
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
                                 let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
+                                let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
                                 (helpers.call_pdict_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
                             }
                             DirectTableOp::PdictErase => {
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                let discard = dest.map_or(true, |d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
+                                let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
                                 (helpers.call_pdict_erase_bytes(&mut builder, &[ctx_ptr, kp, kl, dflag]), 2i64)
                             }
@@ -7020,7 +7010,7 @@ pub(super) fn compile_function(
                                 let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                                     .ok_or("unsupported list pattern_head dest shape")?;
                                 let n = dest_layout.slots.len();
-                                if regs[args[0].0].len() >= 1 + n {
+                                if regs[args[0].0].len() > n {
                                     let mut vals = Vec::with_capacity(n);
                                     for (i, &ty) in dest_layout.slots.iter().enumerate() {
                                         vals.push(unpack_slot_from_i64(&mut builder, regs[args[0].0][1 + i], ty));
@@ -7890,7 +7880,7 @@ pub(super) fn compile_function(
                                 builder.ins().store(MemFlags::new().with_notrap(), word, write_ptr, 0);
                                 let new_len = builder.ins().iadd_imm(fast_len, s.len() as i64);
                                 builder.ins().store(MemFlags::trusted(), new_len, ctx_ptr, super::OFF_TEXT_FAST_LEN);
-                                builder.ins().jump(join_blk, &[left_val.into()]);
+                                builder.ins().jump(join_blk, &[left_val]);
 
                                 builder.switch_to_block(slow_blk);
                                 builder.seal_block(slow_blk);
@@ -7898,7 +7888,7 @@ pub(super) fn compile_function(
                                 let call = helpers.call_text_append_word(&mut builder, &[ctx_ptr, left_val, word, len]);
                                 let slow_res = builder.inst_results(call)[0];
                                 super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
-                                builder.ins().jump(join_blk, &[slow_res.into()]);
+                                builder.ins().jump(join_blk, &[slow_res]);
 
                                 builder.switch_to_block(join_blk);
                                 builder.seal_block(join_blk);
@@ -8228,9 +8218,7 @@ pub(super) fn compile_function(
                             builder.ins().store(MemFlags::trusted(), final_len, ctx_ptr, OFF_HEAP_PURE_PREFIX);
                             let mut final_args = orig_args;
                             final_args[i_off] = builder.ins().iconst(types::I64, 0);
-                            for k in 0..list_len {
-                                final_args[list_off + k] = dp[1 + k];
-                            }
+                            final_args[list_off..(list_len + list_off)].copy_from_slice(&dp[1..(list_len + 1)]);
                             builder.ins().jump(mir_blocks[target.0], &final_args);
                             continue;
                         }
@@ -8531,7 +8519,7 @@ pub(super) fn compile_function(
 
     builder.seal_all_blocks();
     builder.finalize();
-    drop(helpers);
+    let _ = helpers;
 
     // The JIT allocator normally uses the minimum function alignment (one
     // byte on x64). Respect the ISA's preferred alignment for hot callees

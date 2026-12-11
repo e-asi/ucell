@@ -17,6 +17,7 @@ use std::{
 type Handler = Box<
     dyn FnMut(&str, &[Value], Options, Option<&ValueShape>) -> Result<Value, String> + Send,
 >;
+#[allow(clippy::large_enum_variant)]
 pub enum DynamicApplyPlan {
     Call {
         module: crate::call_stack::DynamicModule,

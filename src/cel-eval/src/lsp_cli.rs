@@ -518,11 +518,10 @@ impl ServerState {
     fn resolve_module_names(&self, mod_ref: &str, imports: &[String]) -> Vec<String> {
         let mut out = Vec::new();
         for imp in imports {
-            if imp == mod_ref || imp.rsplit('.').next() == Some(mod_ref) {
-                if !out.contains(imp) {
+            if (imp == mod_ref || imp.rsplit('.').next() == Some(mod_ref))
+                && !out.contains(imp) {
                     out.push(imp.clone());
                 }
-            }
         }
         if !out.iter().any(|m| m == mod_ref) {
             out.push(mod_ref.to_string());

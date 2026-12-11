@@ -240,7 +240,7 @@ fn unbox_term_heap(val: &Value) -> Result<Value, String> {
     }
 }
 
-fn unwrap_term_scalar<'a>(val: &'a Value) -> &'a Value {
+fn unwrap_term_scalar(val: &Value) -> &Value {
     match val {
         Value::Variant { tag: 1..=7 | 20, payload: Some(inner) } => inner.as_ref(),
         other => other,
@@ -1290,8 +1290,8 @@ mod tests {
         let jit_res = program
             .run_with_engine("check", &[], Options::default(), Engine::CraneliftJit)
             .reply.expect("eval check jit");
-        assert_eq!(mir_res, Value::U64(0 * 1000 + 1 * 100 + 2 * 10 + 3));
-        assert_eq!(jit_res, Value::U64(0 * 1000 + 1 * 100 + 2 * 10 + 3));
+        assert_eq!(mir_res, Value::U64(100 + 2 * 10 + 3));
+        assert_eq!(jit_res, Value::U64(100 + 2 * 10 + 3));
     }
 
     #[test]

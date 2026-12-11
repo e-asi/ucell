@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity)]
+
 use std::collections::HashSet;
 
 use super::ops::trap_if;
@@ -140,11 +142,11 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
         {
             continue;
         }
-        let is_one = |r: Reg| match (&f.kinds[lo_reg.0], definitions[r.0]) {
-            (ValueShape::I64, Some((_, Op::Const { value: Value::I64(1), .. }))) => true,
-            (ValueShape::U64, Some((_, Op::Const { value: Value::U64(1), .. }))) => true,
-            _ => false,
-        };
+        let is_one = |r: Reg| matches!(
+            (&f.kinds[lo_reg.0], definitions[r.0]),
+            (ValueShape::I64, Some((_, Op::Const { value: Value::I64(1), .. })))
+                | (ValueShape::U64, Some((_, Op::Const { value: Value::U64(1), .. })))
+        );
         let mut dom = vec![false; f.blocks.len()];
         dom[yes.0] = true;
         loop {
@@ -167,11 +169,10 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
                             safe.insert(*dest);
                         }
                     }
-                    Op::Binary { dest, op: Binary::Subtract, left, right } => {
-                        if *left == hi_reg && is_one(*right) {
+                    Op::Binary { dest, op: Binary::Subtract, left, right }
+                        if *left == hi_reg && is_one(*right) => {
                             safe.insert(*dest);
                         }
-                    }
                     _ => {}
                 }
             }
@@ -742,10 +743,10 @@ fn checked_u64_range_ops_inner(
                                             (l_lo.saturating_mul(r_lo), l_hi.saturating_mul(r_hi))
                                         }
                                         Binary::Divide => {
-                                            if r_lo > 0 {
-                                                (l_lo / r_hi, l_hi / r_lo)
-                                            } else if r_hi > 0 {
-                                                (l_lo / r_hi, l_hi)
+                                            if let (Some(q_lo), Some(q_hi)) = (l_lo.checked_div(r_hi), l_hi.checked_div(r_lo)) {
+                                                (q_lo, q_hi)
+                                            } else if let Some(q_lo) = l_lo.checked_div(r_hi) {
+                                                (q_lo, l_hi)
                                             } else {
                                                 (0, 0)
                                             }
@@ -1934,12 +1935,11 @@ pub(super) fn detect_int_dispatch_tables(
         let mut valid = true;
 
         while let Some((b, is_root)) = stack.pop() {
-            if !is_root {
-                if predecessors[b] != 1 || !block_phis[b].is_empty() || costs[b] != 0 {
+            if !is_root
+                && (predecessors[b] != 1 || !block_phis[b].is_empty() || costs[b] != 0) {
                     valid = false;
                     break;
                 }
-            }
             let Some((_, _, key, split, yes, no, ge_info)) = parse_node(func, b, is_root, Some(scrutinee)) else {
                 // Could be a bare Jump(default_block)
                 if !is_root && func.blocks[b].operations.is_empty() {

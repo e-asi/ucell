@@ -244,7 +244,7 @@ fn run_rate_step(
         "{{\"suite\":\"actors\",\"case\":\"overload_rate_{rate_per_sec}\",\"rate_per_sec\":{rate_per_sec},\"sent\":{s},\"succeeded\":{ok},\"cancelled\":{can},\"timed_out\":{to},\"rejected\":{rej},\"queue_peak\":{peak},\"drain_ms\":{drain_ms:.2},\"p99_us\":{rpc_p99:.2},\"timer_jitter_p99_us\":{timer_p99:.2},\"verified\":true}}"
     );
 
-    let _ = vm.shutdown();
+    vm.shutdown();
 }
 
 fn main() {

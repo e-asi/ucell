@@ -498,11 +498,10 @@ fn reg_used_in_blocks(func: &Function, reg: Reg, blocks: &HashSet<usize>) -> boo
         match &b.exit {
             Some(Exit::Branch { condition, .. }) if *condition == reg => return true,
             Some(Exit::Return(r)) if *r == reg => return true,
-            Some(Exit::ReturnCaptured { reply, values }) => {
-                if reply.is_some_and(|r| r == reg) || values.contains(&reg) {
+            Some(Exit::ReturnCaptured { reply, values })
+                if (reply.is_some_and(|r| r == reg) || values.contains(&reg)) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -834,7 +833,8 @@ fn cse_immutable_binary_const_index(func: &mut Function) -> bool {
 
     let mut replacements: Vec<(Reg, Reg)> = Vec::new();
     let mut to_remove: HashSet<(usize, usize)> = HashSet::new();
-    let mut stack: Vec<(usize, HashMap<(Reg, u64), Reg>)> =
+    type IndexCseStackEntry = (usize, HashMap<(Reg, u64), Reg>);
+    let mut stack: Vec<IndexCseStackEntry> =
         roots.into_iter().map(|r| (r, HashMap::new())).collect();
 
     while let Some((bi, mut seen)) = stack.pop() {

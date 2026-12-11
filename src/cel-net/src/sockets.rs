@@ -316,9 +316,8 @@ impl DirectTcp{
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0{
-      if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until{return None;}
-     }
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match try_once(stream,buffer){
       Some(Some(out))=>return Some(out),
       Some(None)=>continue,
@@ -372,7 +371,8 @@ impl DirectTcp{
   }
  }
   /// Attempt a zero-copy non-blocking Packet4 batch read returning a shared
- /// reference to the stream buffer and `(start, len)` payload ranges.
+  /// reference to the stream buffer and `(start, len)` payload ranges.
+ #[allow(clippy::type_complexity)]
  pub fn try_read_frames_slab(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{
   if actor_id==0||limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
@@ -385,16 +385,15 @@ impl DirectTcp{
    ||state.reactor_read_busy{return None;}
   let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
   match read_frames_slab(stream,buffer,limit,max_frames){
-   Ok(Some(res))=>return Some(res),
+   Ok(Some(res))=>Some(res),
    Ok(None) if brief_retry_us>0=>{
     let until=Instant::now()+Duration::from_micros(brief_retry_us);
     let mut spins=0u32;
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0{
-      if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until{return None;}
-     }
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match read_frames_slab(stream,buffer,limit,max_frames){
       Ok(Some(res))=>return Some(res),
       Ok(None)=>continue,
@@ -420,16 +419,15 @@ impl DirectTcp{
    ||state.reactor_read_busy{return None;}
   let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
   match read_frames(stream,buffer,limit,max_frames){
-   Ok(Progress::Complete(Value::Frames(frames)))=>return Some(frames),
+   Ok(Progress::Complete(Value::Frames(frames)))=>Some(frames),
    Ok(Progress::Blocked) if brief_retry_us>0=>{
     let until=Instant::now()+Duration::from_micros(brief_retry_us);
     let mut spins=0u32;
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0{
-      if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until{return None;}
-     }
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match read_frames(stream,buffer,limit,max_frames){
       Ok(Progress::Complete(Value::Frames(frames)))=>return Some(frames),
       Ok(Progress::Blocked)=>continue,
@@ -615,7 +613,7 @@ impl Reactor{
   let r=self.resources.get(&id)?;
   let (protocol,kind)=match &r.socket{Socket::Listener(_) =>(if r.tls.is_some(){"TLS"}else{"TCP"},"listener"),Socket::Stream(_)=>("TCP","stream"),Socket::Tls(_)=>("TLS","stream")};
   #[cfg(windows)]
-  fn descriptor(s:&impl std::os::windows::io::AsRawSocket)->u64{s.as_raw_socket() as u64}
+  fn descriptor(s:&impl std::os::windows::io::AsRawSocket)->u64{s.as_raw_socket()}
   #[cfg(unix)]
   fn descriptor(s:&impl std::os::fd::AsRawFd)->u64{s.as_raw_fd() as u64}
   let (descriptor,buffered)=match &r.socket{
@@ -1195,7 +1193,7 @@ fn write_vectored<W:Write>(stream:&mut W,chunks:&[Vec<u8>],chunk_idx:&mut usize,
 }
 fn write_frames<W:Write>(stream:&mut W,frames:&[Arc<Vec<u8>>],headers:&[[u8;4]],part_idx:&mut usize,offset:&mut usize,reported:usize)->io::Result<Progress>{
  let total_parts=frames.len()*2;
- let part_slice=|idx:usize|->&[u8]{if idx%2==0{&headers[idx/2]}else{frames[idx/2].as_slice()}};
+ let part_slice=|idx:usize|->&[u8]{if idx.is_multiple_of(2){&headers[idx/2]}else{frames[idx/2].as_slice()}};
  let mut written_this_turn=0usize;
  for _ in 0..TURN_CALLS{
   while *part_idx<total_parts&&*offset>=part_slice(*part_idx).len(){
@@ -1299,6 +1297,7 @@ impl Drop for Reactor{
   for resource in self.resources.values_mut(){Self::close_socket(registry,&mut resource.socket);}
  }
 }
+#[allow(clippy::type_complexity)]
 fn read_frames_slab<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frames:usize)->io::Result<Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>>{
  let mut read_bytes=0;
  loop{

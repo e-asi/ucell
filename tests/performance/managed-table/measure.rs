@@ -175,6 +175,7 @@ fn schedule(cpu: usize, keys: usize, pct: usize, len: usize) -> Vec<(usize, bool
     }
     ops
 }
+#[allow(clippy::too_many_arguments)]
 fn run(
     kind: Kind,
     cpus: &[usize],

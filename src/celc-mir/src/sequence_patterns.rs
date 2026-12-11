@@ -262,8 +262,8 @@ impl State {
         if arms.len() != cutoff_usize + 1 {
             return Ok(None);
         }
-        for i in 0..cutoff_usize {
-            if arms[i].pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
+        for (i, arm) in arms.iter().enumerate().take(cutoff_usize) {
+            if arm.pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
                 return Ok(None);
             }
         }
@@ -385,8 +385,8 @@ impl State {
         if arms.len() != cutoff_usize + 1 {
             return Ok(None);
         }
-        for i in 0..cutoff_usize {
-            if arms[i].pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
+        for (i, arm) in arms.iter().enumerate().take(cutoff_usize) {
+            if arm.pattern != celc_parser::Pattern::UnsignedInteger(i as u64) {
                 return Ok(None);
             }
         }

@@ -2103,6 +2103,60 @@ fn lower_wide_binary(
     }
 }
 
+fn emit_text_clone_fast(
+    builder: &mut FunctionBuilder,
+    ctx_ptr: ClifVal,
+    src: ClifVal,
+    fault_block: Block,
+    helpers: &mut RuntimeHelperRefs<'_>,
+) -> ClifVal {
+    // Const texts have bit 63 set (signed i64 < 0) and are immutable: clone is identity.
+    let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, src, 0);
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    builder.append_block_param(done_blk, types::I64);
+    builder.ins().brif(is_const, done_blk, &[src], slow_blk, &[]);
+    builder.switch_to_block(slow_blk);
+    builder.seal_block(slow_blk);
+    let call = helpers.call_text_clone(builder, &[ctx_ptr, src]);
+    let h = builder.inst_results(call)[0];
+    check_ctx_fault(builder, ctx_ptr, fault_block);
+    builder.ins().jump(done_blk, &[h]);
+    builder.switch_to_block(done_blk);
+    builder.seal_block(done_blk);
+    builder.block_params(done_blk)[0]
+}
+
+fn emit_text_eq_fast(
+    builder: &mut FunctionBuilder,
+    ctx_ptr: ClifVal,
+    lhs: ClifVal,
+    rhs: ClifVal,
+    helpers: &mut RuntimeHelperRefs<'_>,
+) -> ClifVal {
+    // Const texts are globally deduplicated per CompiledProgram:
+    // if both handles have CONST_TEXT_TAG (bit 63 set), handle equality == string equality.
+    // Identical live handles are also always equal.
+    let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+    let both_bits = builder.ins().band(lhs, rhs);
+    let both_const = builder.ins().icmp_imm(IntCC::SignedLessThan, both_bits, 0);
+    let fast = builder.ins().bor(same, both_const);
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    builder.append_block_param(done_blk, types::I8);
+    builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
+    builder.switch_to_block(slow_blk);
+    builder.seal_block(slow_blk);
+    let call = helpers.call_text_eq(builder, &[ctx_ptr, lhs, rhs]);
+    let eq = builder.inst_results(call)[0];
+    builder.ins().jump(done_blk, &[eq]);
+    builder.switch_to_block(done_blk);
+    builder.seal_block(done_blk);
+    builder.block_params(done_blk)[0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2201,58 +2255,4 @@ mod tests {
         variants.push(("64".into(), Some(ValueShape::U64)));
         assert_eq!(scalar_variant_mask(&variants), None);
     }
-}
-
-fn emit_text_clone_fast(
-    builder: &mut FunctionBuilder,
-    ctx_ptr: ClifVal,
-    src: ClifVal,
-    fault_block: Block,
-    helpers: &mut RuntimeHelperRefs<'_>,
-) -> ClifVal {
-    // Const texts have bit 63 set (signed i64 < 0) and are immutable: clone is identity.
-    let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, src, 0);
-    let slow_blk = builder.create_block();
-    let done_blk = builder.create_block();
-    builder.set_cold_block(slow_blk);
-    builder.append_block_param(done_blk, types::I64);
-    builder.ins().brif(is_const, done_blk, &[src], slow_blk, &[]);
-    builder.switch_to_block(slow_blk);
-    builder.seal_block(slow_blk);
-    let call = helpers.call_text_clone(builder, &[ctx_ptr, src]);
-    let h = builder.inst_results(call)[0];
-    check_ctx_fault(builder, ctx_ptr, fault_block);
-    builder.ins().jump(done_blk, &[h]);
-    builder.switch_to_block(done_blk);
-    builder.seal_block(done_blk);
-    builder.block_params(done_blk)[0]
-}
-
-fn emit_text_eq_fast(
-    builder: &mut FunctionBuilder,
-    ctx_ptr: ClifVal,
-    lhs: ClifVal,
-    rhs: ClifVal,
-    helpers: &mut RuntimeHelperRefs<'_>,
-) -> ClifVal {
-    // Const texts are globally deduplicated per CompiledProgram:
-    // if both handles have CONST_TEXT_TAG (bit 63 set), handle equality == string equality.
-    // Identical live handles are also always equal.
-    let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
-    let both_bits = builder.ins().band(lhs, rhs);
-    let both_const = builder.ins().icmp_imm(IntCC::SignedLessThan, both_bits, 0);
-    let fast = builder.ins().bor(same, both_const);
-    let slow_blk = builder.create_block();
-    let done_blk = builder.create_block();
-    builder.set_cold_block(slow_blk);
-    builder.append_block_param(done_blk, types::I8);
-    builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
-    builder.switch_to_block(slow_blk);
-    builder.seal_block(slow_blk);
-    let call = helpers.call_text_eq(builder, &[ctx_ptr, lhs, rhs]);
-    let eq = builder.inst_results(call)[0];
-    builder.ins().jump(done_blk, &[eq]);
-    builder.switch_to_block(done_blk);
-    builder.seal_block(done_blk);
-    builder.block_params(done_blk)[0]
 }

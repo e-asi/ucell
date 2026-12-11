@@ -37,7 +37,7 @@ fn is_vm_cell_handle_ptr(pointer: *const u8) -> bool {
 // bounds work; it does not turn arbitrary foreign pointers into a safe ABI.
 #[inline]
 pub(crate) unsafe fn load_refs(pointer: *const u8) -> Result<u64> {
-    if (pointer as usize) % std::mem::align_of::<u64>() != 0 {
+    if !(pointer as usize).is_multiple_of(std::mem::align_of::<u64>()) {
         return Err(());
     }
     Ok(std::sync::atomic::AtomicU64::from_ptr(pointer.cast_mut().cast::<u64>())

@@ -438,8 +438,10 @@ mod tests {
         fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.join("hello.txt"), "ok-io").unwrap();
 
-        let mut io_cfg = cel_nested_vm::std_io::Config::default();
-        io_cfg.root = dir.0.clone();
+        let io_cfg = cel_nested_vm::std_io::Config {
+            root: dir.0.clone(),
+            ..Default::default()
+        };
         let mut enabled = Session::new(Config {
             schedulers: 1,
             io: Some(io_cfg),

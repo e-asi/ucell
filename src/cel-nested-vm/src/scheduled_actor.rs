@@ -676,6 +676,7 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
+#[allow(clippy::box_collection)]
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
@@ -1344,7 +1345,7 @@ impl ScheduledActor{
    }else if module=="process_dict"{
     crate::process_dict::execute(&mut state.process_dict,op,&mut request.arguments).map(crate::concurrent::Action::Reply)
    }else{
-    let expected_shape = request.result_shape.as_deref().or_else(|| matches!(output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));
+    let expected_shape = request.result_shape.as_deref().or_else(|| matches!(output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(crate::concurrent::ets_bridge::default_term_shape));
     self.env.concurrent.execute_with_shape(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources,expected_shape)
    };
    let value=match action{
@@ -1886,7 +1887,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    if point.module=="mutex"&&scope_guard.is_none(){return Ok(None);}
    let scope=scope_guard.as_ref().unwrap_or(&EMPTY_SCOPE);
    let mut created=false;
-   let expected_shape = result.or_else(|| matches!(point.output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));
+   let expected_shape = result.or_else(|| matches!(point.output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(crate::concurrent::ets_bridge::default_term_shape));
    #[cfg(feature="actor-profile")]
    let out=crate::perf::request::table(false,||self.actor.env.concurrent.table_point(self.actor.id,scope,point,args,&mut created,expected_shape));
    #[cfg(not(feature="actor-profile"))]
@@ -2640,11 +2641,13 @@ impl Effect{
  pub(crate) fn take_arguments(&mut self)->Vec<Value>{std::mem::take(&mut self.request.arguments)}
  pub(crate) fn cancel_wait(&self){let _=self.waits.cancel_or_expire(self.ticket);}
  pub(crate) fn fail(self,fault:Fault){let _=self.waits.fail_rpc(self.ticket,self.id,fault);}
+ #[allow(clippy::result_large_err)]
  pub(crate) fn scalar_result(self,reply:LocalReply)->Result<Reply,(Fault,Self)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self));}
   if let Err(fault)=reply.into_value(self.request.result_shape.as_deref()){return Err((fault,self));}
   Ok(self.reply(WaitEvent::LocalReply(reply)))
  }
+ #[allow(clippy::result_large_err)]
  pub(crate) fn packet4_result(self,reply:Packet4Reply)->Result<Reply,(Fault,Self)>{
   if !self.submitted{return Err((invalid("effect has not begun submission"),self));}
   let Some(ValueShape::Result(ok,error))=self.request.result_shape.as_deref()else{

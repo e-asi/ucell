@@ -34,6 +34,7 @@ impl Dictionary {
         self.entries.iter()
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn observer_preview(
         &self,
         limit: usize,

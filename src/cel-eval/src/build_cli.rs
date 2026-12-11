@@ -288,7 +288,7 @@ fn run_check(args: &[String], json: bool) -> i32 {
             Ok(_) => {
                 if json {
                     println!(
-                        "{}", r#"{"ok":true,"command":"check","total":1,"checked":1,"cached":0,"diagnostics":[]}"#
+                        "{{\"ok\":true,\"command\":\"check\",\"total\":1,\"checked\":1,\"cached\":0,\"diagnostics\":[]}}"
                     );
                 } else {
                     println!("checked `{}` (ok)", path.display());

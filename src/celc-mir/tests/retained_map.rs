@@ -63,7 +63,7 @@ fn timed_retained_map() {
     let sizes = [64, 256, 1024];
     for j in 0..sizes.len() {
         let n = sizes[(j + trial) % sizes.len()];
-        for retained in [trial % 2 != 0, trial % 2 == 0] {
+        for retained in [!trial.is_multiple_of(2), trial.is_multiple_of(2)] {
             sample(n, 2 * n, retained);
             let updates = 16_384;
             let (elapsed, checksum) = sample(n, updates, retained);

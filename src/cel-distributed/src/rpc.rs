@@ -138,7 +138,7 @@ impl WaitingTable{
    let mut other=lock(&self.shards[idx].state);
    let slack=other.quota.saturating_sub(other.map.len());
    if slack>0{
-    let take=(slack+1)/2;
+    let take=slack.div_ceil(2);
     other.quota-=take;
     stolen+=take;
    }
@@ -563,7 +563,7 @@ if exports.contains_key(name){return Err(Error::Full);}
   if self.is_closed(){return Err(Error::Closed);}wire::valid(&packet)?;
   if reply_limit>MAX_BODY{return Err(Error::Limit);}
   let reserved=if matches!(packet.kind,Kind::Call|Kind::CallContinuation){
-   let target=if reply_limit==MAX_BODY{packet.body.len().max(DEFAULT_CALL_RESERVE).min(MAX_BODY)}else{reply_limit};
+   let target=if reply_limit==MAX_BODY{packet.body.len().clamp(DEFAULT_CALL_RESERVE,MAX_BODY)}else{reply_limit};
    target.max(wire::MAX_REJECTION)
   }else if packet.kind==Kind::GroupQuery{64*1024}else{512};
   let bytes=Bytes::reserve(&self.shared.request_bytes,reserved,self.shared.byte_budget)?;
@@ -577,9 +577,7 @@ if exports.contains_key(name){return Err(Error::Full);}
   let active = Arc::clone(&target.active);
   let mut metadata=packet.header();if packet.kind==Kind::Release{metadata.body=packet.body.clone();}
    active.fetch_add(1,Ordering::AcqRel);
-   if let Err(err)=self.shared.waiting.insert(reference,Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}}){
-    return Err(err);
-   }
+   self.shared.waiting.insert(reference,Waiting{peer:peer.clone(),session,packet:metadata,at,alive:Arc::clone(&alive),sender,bytes,reply_limit,wake,active:QueueSlot{used:active}})?;
   let measured = crate::perf::Marker::new();
   let mut payload = wire::encode_reusing_validated(&mut packet);
   measured.record(crate::perf::Stage::RequestEncode);

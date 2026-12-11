@@ -84,10 +84,8 @@ impl EntryNode {
     fn collect_some(&self, out: &mut Vec<Entry>) {
         match self {
             EntryNode::Leaf(items) => {
-                for entry in items {
-                    if let Some(pair) = entry {
-                        out.push(pair.clone());
-                    }
+                for pair in items.iter().flatten() {
+                    out.push(pair.clone());
                 }
             }
             EntryNode::Branch(children) => {

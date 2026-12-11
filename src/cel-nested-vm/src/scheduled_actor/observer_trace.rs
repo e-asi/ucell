@@ -111,6 +111,12 @@ impl TraceSession {
         Some((rows, self.0.lost.load(Ordering::Relaxed)))
     }
 }
+
+impl Drop for TraceSession {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,11 +146,5 @@ mod tests {
         trace.record(1, "exit", None);
         let fresh = trace.subscribe();
         assert!(fresh.page(None, None, 48).unwrap().0.is_empty());
-    }
-}
-
-impl Drop for TraceSession {
-    fn drop(&mut self) {
-        self.0.readers.fetch_sub(1, Ordering::Relaxed);
     }
 }

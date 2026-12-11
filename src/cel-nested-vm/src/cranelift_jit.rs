@@ -1659,6 +1659,7 @@ pub(crate) struct CompiledProgram {
     _module: CodeMemory,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
+    #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<branches::DispatchTable>>,
     clone_plans: Vec<ClonePlan>,
     host_heap_ops: host_heap::Operations,
@@ -2988,7 +2989,7 @@ fn decode_entry_value(
             let (k_shape, v_shape) = shape.map_parts().ok()?;
             let m = ctx.maps.get(*slots.first()? as usize)?;
             match m {
-                map::JitMap::Host { entries, .. } => return Some((Value::Map(entries.clone()), 1)),
+                map::JitMap::Host { entries, .. } => Some((Value::Map(entries.clone()), 1)),
                 map::JitMap::Scalar { entries: hm, .. } => {
                     let mut entries = Vec::with_capacity(hm.len());
                     for (k, v) in hm.iter() {

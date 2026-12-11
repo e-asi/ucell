@@ -648,7 +648,7 @@ fn desugar_actor_constructors(program:&mut Program)->Result<()>{
   celc_parser::ast_walk::children(expr,&mut |child|extract_ctor_spawn(child,ctor_actors,seq,err));
  }
 
- fn rewrite_block(body:&mut Vec<Statement>,ctor_actors:&BTreeMap<String,Vec<Parameter>>,seq:&mut usize,err:&mut Option<CodegenError>){
+ fn rewrite_block(body:&mut [Statement],ctor_actors:&BTreeMap<String,Vec<Parameter>>,seq:&mut usize,err:&mut Option<CodegenError>){
   for stmt in body.iter_mut(){
    match stmt{
     Statement::Let{value,..}|Statement::Expr(value)=>extract_ctor_spawn(value,ctor_actors,seq,err),

@@ -81,7 +81,7 @@ fn fast_slot_info(shape: &ValueShape) -> (u8, bool) {
         return (0, false);
     };
     let n = layout.slots.len();
-    if n >= 1 && n <= FAST_MAX_WORDS {
+    if (1..=FAST_MAX_WORDS).contains(&n) {
         (n as u8, false)
     } else if n == FAST_MAX_WORDS + 1 && is_compact_tag_shape(shape) {
         (n as u8, true)

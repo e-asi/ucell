@@ -133,6 +133,7 @@ impl Handle {
     pub fn trace(&self) -> Option<TraceSession> {
         Some(self.0.upgrade()?.env.trace.subscribe())
     }
+    #[allow(clippy::type_complexity)]
     pub fn detail(
         &self,
         id: u64,
@@ -221,6 +222,7 @@ impl Handle {
         actor.stop_with_reason(ExitReason::Stopped);
         Ok(true)
     }
+    #[allow(clippy::type_complexity)]
     pub fn supervision(
         &self,
         after: Option<u64>,
@@ -267,6 +269,7 @@ impl Handle {
             o.config.max_actors,
         ))
     }
+    #[allow(clippy::type_complexity)]
     pub fn io(&self) -> Option<Option<(crate::std_io::Stats, usize, usize, usize, usize)>> {
         let o = self.0.upgrade()?;
         let Some(io) = &o.env.io else {
@@ -466,6 +469,7 @@ impl Handle {
             .concurrent
             .observer_tables(after, limit.min(65))
     }
+    #[allow(clippy::type_complexity)]
     pub fn rows(
         &self,
         id: u64,

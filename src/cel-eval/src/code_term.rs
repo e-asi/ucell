@@ -109,7 +109,8 @@ fn fallback_codec() -> &'static Arc<TermCodecPair> {
 fn cached_codec_for_shape(shape: &ValueShape) -> Result<Arc<TermCodecPair>, String> {
     use std::collections::HashMap;
     use std::sync::RwLock;
-    static CACHE: OnceLock<RwLock<HashMap<(String, String), Arc<TermCodecPair>>>> = OnceLock::new();
+    type CodecCache = RwLock<HashMap<(String, String), Arc<TermCodecPair>>>;
+    static CACHE: OnceLock<CodecCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     let key = match shape {
         ValueShape::Enum { name, variants } => {

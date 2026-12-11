@@ -326,7 +326,7 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 }
                 if let Some((vr, k, lr)) = min_len_facts[block] {
                     let prev = active_min_len.get(&vr).copied();
-                    if prev.map_or(true, |(pk, _)| k > pk) {
+                    if prev.is_none_or(|(pk, _)| k > pk) {
                         min_undos.push((vr, active_min_len.insert(vr, (k, lr))));
                     }
                 }
@@ -750,14 +750,13 @@ impl VectorPlan {
                                 }
                             }
                         }
-                        Op::Extract { source, .. } => {
+                        Op::Extract { source, .. }
                             if is_tracked(*source)
                                 && owns_heap_container(&function.kinds[source.0])
                                 && !live.contains(source)
-                            {
+                            => {
                                 plan.call_moves.insert((index, operation), 1);
                             }
-                        }
                         _ => {}
                     }
                     for reg in operand_iter(op) {
