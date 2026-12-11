@@ -178,6 +178,32 @@ fn code_loads_managed_libraries_without_starting_actors() {
 }
 
 #[test]
+fn mixed_module_keeps_closure_helpers_and_rejects_transitive_driver_calls() {
+    let server = Server {
+        roots: vec![], dirs: vec![], package: None, dynamic_sources: Default::default(),
+        linked: Default::default(), images: Default::default(), snapshot: Default::default(),
+    };
+    let image = server.compile_source("mixed", r#"
+        module mixed;
+        export [pure/1, via_io/1, via_apply/0];
+        import std.term;
+        fn add(offset:i64, value:i64)->i64 { return offset + value; }
+        pub fn pure(value:i64)->i64 { f:Fn<i64,i64>=fn_ref(add,2); return f(value); }
+        fn path(s:String)->Result<String,String> { return std::fs::absname(s); }
+        pub fn via_io(s:String)->Result<String,String> { return path(s); }
+        fn dispatch()->Result<Term,String> { return std::code::apply('mixed','pure',[3]); }
+        pub fn via_apply()->Result<Term,String> { return dispatch(); }
+    "#).unwrap();
+    let call = |name, args: &[Value]| apply_image(&image, AtomId::try_intern(name).unwrap(), args, Default::default(), None);
+    assert_eq!(call("pure", &[term_int(40)]).unwrap(), term_int(42));
+    let string = Value::Variant { tag: term::TAG_STR, payload: Some(Box::new(text("."))) };
+    for (name, args) in [("via_io", vec![string]), ("via_apply", vec![])] {
+        assert_eq!(call(name, &args).unwrap_err(), "dynamic apply requires a synchronous module");
+    }
+    assert!(call("add", &[term_int(1), term_int(2)]).is_err());
+}
+
+#[test]
 fn managed_module_reflection_reports_actor_types_without_starting_them() {
     let modules = BTreeMap::from([
         (

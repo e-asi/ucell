@@ -254,10 +254,10 @@ use cel_abi::{
  ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,
  ASYNC_EVENT_CANCEL,ASYNC_STEP_WAITING,ASYNC_STEP_COMPLETE,ASYNC_STEP_FAILED,
 };
-use cel_schema::{Value,decode,encode,MAX_BYTES};
+use cel_schema::{Value,decode,encode};
 fn input(span:ByteSpan)->Result<Vec<u8>,String>{
  if span.len==0{return Ok(Vec::new());}
- if span.ptr.is_null()||span.len>MAX_BYTES{return Err("invalid guest input buffer".into());}
+ if span.ptr.is_null()||span.len>isize::MAX as usize{return Err("invalid guest input buffer".into());}
  Ok(unsafe{std::slice::from_raw_parts(span.ptr,span.len).to_vec()})
 }
 fn slot_i64(slots:&BTreeMap<u32,Value>,id:u32)->Result<i64,String>{

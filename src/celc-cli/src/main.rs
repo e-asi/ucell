@@ -414,7 +414,7 @@ fn actor_llvm_project(
 }
 fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool)->Result<(),String>{
  let source=fs::read_to_string(input).map_err(|e|format!("{}: {e}",input.display()))?;
- let ast=program(input)?;
+ let ast=checked_program(parsed_program(input)?)?;
  let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
   .map_err(|e|format!("cel workspace root: {e}"))?;
  let generated=if direct{
@@ -436,7 +436,7 @@ fn async_project(input:&Path,qualified:&str,version:u32,output:&Path,direct:bool
 /// Emit a complete experimental native GuestAsyncV1 cdylib project: direct
 /// LLVM native execution core, C ABI Rust bridge and clang link script.
 fn llvm_guest_project(input:&Path,qualified:&str,version:u32,output:&Path)->Result<(),String>{
- let ast=program(input)?;
+ let ast=checked_program(parsed_program(input)?)?;
  let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()
   .map_err(|e|format!("cel workspace root: {e}"))?;
  let project=celc_native_async::generate_llvm_guest(&ast,qualified,version,&root)
@@ -708,7 +708,12 @@ fn go()->Result<(),String>{
     (command=="build" && args.get(2).is_some_and(|input|Path::new(input).extension().is_some_and(|ext|ext=="cer")))){
   return celc::build_cli(&args[1..]);
  }
- if args.get(1).is_some_and(|command|cel_eval::cli::recognizes(command)){
+ // Source-file `celc check FILE.cer` uses the native compiler check below so it
+ // agrees with `celc build FILE.cer` on native entry contracts (e.g. MainFloatReturn).
+ let is_native_file_check = args.len() == 3
+  && args.get(1).is_some_and(|command| command == "check")
+  && args.get(2).is_some_and(|input| Path::new(input).extension().is_some_and(|ext| ext == "cer"));
+ if !is_native_file_check && args.get(1).is_some_and(|command|cel_eval::cli::recognizes(command)){
   process::exit(cel_eval::cli::run(&args[1..]));
  }
  if args.len()==2&&args[1]=="--help"{

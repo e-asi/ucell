@@ -1,5 +1,5 @@
 actor Counter version 2 {
-    state { balance: Option<u64> = None() }
+    state { reserved, balance: Option<u64> = None() }
 
     Put(next: u64): u64 ->
         previous = case state.balance of Some(value) -> value; None -> 0 end,

@@ -801,14 +801,14 @@ mod ucp_security_tests {
         assert_eq!(comp.compiled, 1);
 
         let lib_pkg = pack_project(&cfg, false, None).unwrap();
-        assert_eq!(lib_pkg.output, dir.join("dist/sample.cpl"));
+        assert_eq!(lib_pkg.output, cfg.root.join("dist/sample.cpl"));
         assert!(!lib_pkg.executable);
         let loaded_lib = load_package(&lib_pkg.output).unwrap();
         assert_eq!(loaded_lib.meta.app, "sample");
         assert!(!loaded_lib.meta.executable);
 
         let script_pkg = pack_project(&cfg, true, None).unwrap();
-        assert_eq!(script_pkg.output, dir.join("dist/sample.cps"));
+        assert_eq!(script_pkg.output, cfg.root.join("dist/sample.cps"));
         assert!(script_pkg.executable);
         let raw_cps = fs::read(&script_pkg.output).unwrap();
         assert!(raw_cps.starts_with(b"#!/usr/bin/env cel\nCPS1"));

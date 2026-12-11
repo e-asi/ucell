@@ -14,11 +14,12 @@ export CEL_CLANG="$CLANG_PATH"
 
 TIMEOUT_SECONDS="${CEL_NATIVE_TIMEOUT:-10}"
 
-cargo build --locked -p celc -p cel
+cargo build --locked -p celc -p cel -p cel-value-runtime
 
 TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 COMPILER="$TARGET_DIR/debug/celc"
 CEL="$TARGET_DIR/debug/cel"
+VALUE_RUNTIME="$TARGET_DIR/debug/libcel_value_runtime.a"
 OUT_DIR="$TARGET_DIR/compiler-smoke-linux"
 mkdir -p "$OUT_DIR"
 
@@ -29,7 +30,8 @@ run_case() {
   local level
   for level in 0 2; do
     local exe="$OUT_DIR/${name}-O${level}"
-    "$CLANG_PATH" -x ir -Wno-override-module "-O${level}" "$ll" -lm -o "$exe"
+    "$CLANG_PATH" -x ir -Wno-override-module "-O${level}" "$ll" \
+      -x none "$VALUE_RUNTIME" -ldl -lpthread -lm -o "$exe"
     set +e
     timeout "${TIMEOUT_SECONDS}s" "$exe" >/dev/null 2>&1
     local status=$?

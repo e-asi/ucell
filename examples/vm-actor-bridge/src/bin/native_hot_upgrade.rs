@@ -259,7 +259,7 @@ fn verify_code_change(
         assert_eq!(actor.actor().id(),identities[index]);
         assert_eq!(actor.current_code_image().version,2);
         let (_,state)=actor.store().snapshot();
-        assert_eq!(caller_plan.contract().read_state_field(&state,1).unwrap(),Value::Some(Box::new(Value::U64(value))));
+        assert_eq!(caller_plan.contract().read_state_field(&state,2).unwrap(),Value::Some(Box::new(Value::U64(value))));
     }
     vm.shutdown();
     println!("signed stackless code_change: rename and type change, group rollback/retry, FIFO and unread replies preserved");

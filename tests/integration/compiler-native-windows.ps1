@@ -28,11 +28,16 @@ namespace CelNativeGate {
     & $clangPath --version
     if ($LASTEXITCODE -ne 0) { throw 'Cannot run Clang' }
     & ./tests/integration/compiler-smoke-windows.ps1
+    & cargo build --locked -p cel -p cel-value-runtime
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot build cel and the native value runtime' }
 
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate build artifacts' }
     $metadata = $metadataJson | ConvertFrom-Json
     $compiler = Join-Path $metadata.target_directory 'debug/celc.exe'
+    $valueRuntime = Join-Path $metadata.target_directory 'debug/cel_value_runtime.lib'
+    $linkArgs = @('-x', 'none', $valueRuntime, '-fms-runtime-lib=dll',
+        '-lkernel32', '-luserenv', '-lws2_32', '-lbcrypt', '-lntdll', '-ladvapi32', '-lsynchronization')
     $output = Join-Path $metadata.target_directory 'compiler-smoke'
     $cases = @()
     $sources = Get-ChildItem examples/tagged-native, examples/mixed-native,
@@ -69,7 +74,7 @@ namespace CelNativeGate {
     foreach ($case in $cases) {
         foreach ($level in @(0, 2)) {
             $exe = Join-Path $output ($case.Name + "-O$level.exe")
-            & $clangPath -x ir "-O$level" (Join-Path $output ($case.Name + '.ll')) -o $exe
+            & $clangPath -x ir "-O$level" (Join-Path $output ($case.Name + '.ll')) @linkArgs -o $exe
             if ($LASTEXITCODE -ne 0) { throw "Native compilation failed: $($case.Name) -O$level" }
             $info = [Diagnostics.ProcessStartInfo]::new($exe)
             $info.UseShellExecute = $false
@@ -95,8 +100,6 @@ namespace CelNativeGate {
     $hello = Join-Path $output 'hello-cli.exe'
     & $compiler build examples/hello/main.cer $hello
     if ($LASTEXITCODE -ne 0) { throw 'celc build failed with CEL_CLANG' }
-    & cargo build --locked -p cel
-    if ($LASTEXITCODE -ne 0) { throw 'cel build command could not be built' }
     $runtime = Join-Path $metadata.target_directory 'debug/cel.exe'
     $deployment = Join-Path $output 'native-deployment'
     New-Item -ItemType Directory -Force -Path $deployment | Out-Null
@@ -115,12 +118,19 @@ namespace CelNativeGate {
     if ($LASTEXITCODE -ne 0) { throw 'celc check-project failed for inherent alias fixture' }
     $floatEntry = 'tests/integration/native-main-float.cer'
     $floatEntryExe = Join-Path $output 'invalid-float-main.exe'
-    $checked = (& $compiler check $floatEntry 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 1 -or !$checked.StartsWith('MainFloatReturn:')) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $checked = ((& $compiler check $floatEntry 2>&1 | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+    $checkedCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($checkedCode -ne 1 -or !$checked.StartsWith('MainFloatReturn:')) {
         throw "Expected native check to reject a floating-point main: $checked"
     }
-    $built = (& $compiler build $floatEntry $floatEntryExe 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 1 -or $built -cne $checked) {
+    $ErrorActionPreference = 'Continue'
+    $built = ((& $compiler build $floatEntry $floatEntryExe 2>&1 | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+    $builtCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($builtCode -ne 1 -or $built -cne $checked) {
         throw "Native check and build disagree on a floating-point main: $built"
     }
     $deployCases = @(

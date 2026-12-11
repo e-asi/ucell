@@ -225,7 +225,7 @@ use cel_abi::{
  ASYNC_EVENT_TIMEOUT,ASYNC_EVENT_CANCEL,
  ASYNC_STEP_YIELD,ASYNC_STEP_WAITING,ASYNC_STEP_COMPLETE,ASYNC_STEP_FAILED,
 };
-use cel_schema::{Value,decode,encode,MAX_BYTES};
+use cel_schema::{Value,decode,encode};
 use cel_coro::{Continuation,Event,Budget,Step};
 use cel_async_vm::PlanMachine;
 use celc_continuation::{ContinuationPlan,lower};
@@ -246,7 +246,7 @@ fn compiled_plan()->Arc<ContinuationPlan>{
 }
 fn input(span:ByteSpan)->Result<Vec<u8>,String>{
  if span.len==0{return Ok(Vec::new());}
- if span.ptr.is_null()||span.len>MAX_BYTES{
+ if span.ptr.is_null()||span.len>isize::MAX as usize{
   return Err("invalid native input span".into());
  }
  Ok(unsafe{std::slice::from_raw_parts(span.ptr,span.len).to_vec()})

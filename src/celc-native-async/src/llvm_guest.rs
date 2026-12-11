@@ -126,7 +126,7 @@ use cel_abi::{
  ASYNC_EVENT_CANCEL,
  ASYNC_STEP_WAITING,ASYNC_STEP_COMPLETE,ASYNC_STEP_FAILED,
 };
-use cel_schema::{Value,encode,decode,MAX_BYTES};
+use cel_schema::{Value,encode,decode};
 struct EffectMeta{
  ordinal:u32,state:u32,next_state:u32,callee:&'static str,
  argument_types:&'static [u32],result_slot:Option<u32>,
@@ -138,7 +138,7 @@ impl Outcome{
 }
 fn bytes(span:ByteSpan)->Result<Vec<u8>,String>{
  if span.len==0{return Ok(Vec::new());}
- if span.ptr.is_null()||span.len>MAX_BYTES{return Err("invalid guest buffer".into());}
+ if span.ptr.is_null()||span.len>isize::MAX as usize{return Err("invalid guest buffer".into());}
  Ok(unsafe{std::slice::from_raw_parts(span.ptr,span.len).to_vec()})
 }
 fn word(value:&Value,kind:u32)->Result<u64,String>{

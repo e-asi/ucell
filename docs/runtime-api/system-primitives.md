@@ -5,22 +5,20 @@
 ## 权限、挂起与错误
 
 - 文件和网络操作需要 `--allow-io`。文件路径受 `--io-root DIR` 限制，网络调用还受宿主配置的字节、套接字与在途操作限额约束。
-- 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
+- 支持操作超时的 I/O 原语另有 `_timeout` 版本，签名末尾增加 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。具体签名见下表。
 - 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `cel run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
 - TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
 - 纯值操作不需要 I/O 授权。类型、布局和逻辑内存限制按执行配置生效。
 
 ## Cranelift JIT 支持范围
 
-手册中的 `std::...` 签名分属以下三类。超时变体作为独立接口。
+| 类别 | 执行方式 |
+| --- | --- |
+| 纯值原语 | 例如文本分割、二进制编码和增量摘要。Cranelift 编译调用代码，经桥接执行与 MIR 共用的 Rust 实现。 |
+| 宿主 I/O | 例如文件读写、UDP 收发和 `std::crypto::strong_rand_bytes`。需要等待时，任务将执行权交还调度器，完成后恢复执行。 |
+| 共享资源与 Actor 服务 | 例如共享表、原子量、互斥锁及进程组。由运行时管理状态，需要等待的加锁操作可以挂起调用者。 |
 
-| 类别 | 数量 | 执行方式 |
-| --- | ---: | --- |
-| 纯值原语 | 57 | **全部可从 Cranelift JIT 调用。** 包括 `std::text`、`std::binary`、`std::json`、`std::config`、`std::http` 和 `std::term`。Cranelift 编译调用代码，通过桥接执行与 MIR 共用的 Rust codec。 |
-| 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器，等待前后的用户计算段由 Cranelift 编译。 |
-| 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 由 Actor 宿主执行。无竞争的操作在当前执行片内完成，需要等待的锁将任务挂起，恢复后继续运行编译好的代码。 |
-
-普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/cel-nested-vm/src/cranelift_jit/tests.rs)
+可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试遍历编译器注册的纯值原语，对照 JIT 和 MIR 的结果，并覆盖 TCP 挂起后的恢复执行。[JIT 原语与 TCP 恢复测试](../../src/cel-nested-vm/src/cranelift_jit/tests.rs)
 
 ## 封装示例
 
@@ -44,6 +42,28 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::time::monotonic_us() -> u64` | 返回当前进程上下文的单调微秒计数，用于计算间隔。 |
 | `std::time::unix_ms() -> i64` | 返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。 |
 
+### 日期、时间单位与数学函数
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::math::sin(x: f64) -> f64` | 计算以弧度表示的角的正弦。 |
+| `std::math::sqrt(x: f64) -> f64` | 计算平方根，负数会触发执行错误。 |
+| `std::math::log(x: f64) -> f64` | 计算自然对数，参数必须大于零且结果有限。 |
+| `std::calendar::parse_rfc3339(text: String, unit: atom) -> Result<i64, String>` | 按 RFC 3339 解析含时区的时间戳，返回指定单位的 Unix 时间。 |
+| `std::calendar::format_rfc3339(ticks: i64, unit: atom) -> Result<String, String>` | 将指定单位的 Unix 时间格式化为 UTC 的 RFC 3339 时间戳，保留该单位的精度。 |
+| `std::time::convert(ticks: i64, from: atom, to: atom) -> Result<i64, String>` | 在 `'second'`、`'millisecond'`、`'microsecond'`、`'nanosecond'` 间换算。降低精度时向下取整。 |
+
+### 标准输入、标准错误和环境变量
+
+先由宿主启用标准输入，`get_line` 和 `get_chars` 才能读取数据。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::io::get_line() -> Result<Option<String>, String>` | 从标准输入读取一行 UTF-8 文本，保留换行符。EOF 返回 `None`。 |
+| `std::io::get_chars(count: u64) -> Result<Option<String>, String>` | 读取至多 `count` 个 Unicode 标量，返回实际读到的文本。 |
+| `std::io::write_stderr(text: String) -> Result<bool, String>` | 将文本写入标准错误输出，成功返回 `true`。 |
+| `std::os::getenv(key: String) -> Result<Option<String>, String>` | 从宿主提供给程序的环境变量中取值，缺少该键时返回 `None`。 |
+
 ## 文件 I/O
 
 | 签名 | 行为 |
@@ -56,6 +76,57 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::fs::append_text(path: String, text: String) -> Result<u64, String>` | 追加 UTF-8 文本并返回本次写入的字节数，文件不存在时创建。 |
 | `std::fs::size(path: String) -> Result<u64, String>` | 返回普通文件当前的字节数。 |
 | `std::fs::read_range(path: String, offset: u64, max_bytes: u64) -> Result<Binary, String>` | 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。 |
+
+### 路径与目录
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::fs::absname(path: String) -> Result<String, String>` | 将相对路径转换为 I/O 根目录下的绝对路径。 |
+| `std::fs::list_dir(path: String) -> Result<Vec<String>, String>` | 返回目录下的直接子项名称，按名称排序。 |
+| `std::fs::read_file_info(path: String) -> Result<{String, u64}, String>` | 返回 `{类型, 字节数}`。类型为 `file`、`directory` 或 `other`。 |
+| `std::fs::is_regular(path: String) -> Result<bool, String>` | 检查路径是否为普通文件，路径不存在时返回 `false`。 |
+| `std::fs::is_dir(path: String) -> Result<bool, String>` | 检查路径是否为目录，路径不存在时返回 `false`。 |
+| `std::fs::make_dir(path: String) -> Result<bool, String>` | 创建一级目录，父目录必须存在。 |
+| `std::fs::ensure_dir(path: String) -> Result<bool, String>` | 递归创建给定路径所需的父目录。 |
+| `std::fs::del_dir(path: String) -> Result<bool, String>` | 删除一个空目录。 |
+| `std::fs::delete(path: String) -> Result<bool, String>` | 删除文件。 |
+| `std::fs::rename(path: String, destination: String) -> Result<bool, String>` | 在同一 I/O 根目录内移动文件或目录。 |
+| `std::fs::wildcard(pattern: String) -> Result<Vec<String>, String>` | 按通配模式在 I/O 根目录内查找，返回匹配的相对路径。 |
+
+### 文件句柄
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::file::open(path: String, mode: atom) -> Result<u64, String>` | 打开普通文件，返回句柄。模式为 `'read'`、`'write'`、`'append'` 或 `'read_write'`。`'write'` 会截断文件。 |
+| `std::file::read(handle: u64, bytes: u64) -> Result<Option<Binary>, String>` | 从当前位置读取至多 `bytes` 个字节。非零长度读取遇到 EOF 时返回 `None`。 |
+| `std::file::read_line(handle: u64) -> Result<Option<Binary>, String>` | 读取一行的原始字节，保留读到的换行符。EOF 返回 `None`。 |
+| `std::file::write(handle: u64, bytes: Binary) -> Result<u64, String>` | 写入全部字节并返回写入长度。 |
+| `std::file::position(handle: u64, offset: u64) -> Result<u64, String>` | 从文件开头定位到给定字节偏移，返回新的位置。 |
+| `std::file::sync(handle: u64) -> Result<bool, String>` | 将文件数据和元数据同步到存储设备。 |
+| `std::file::close(handle: u64) -> Result<bool, String>` | 关闭文件，返回是否移除了该句柄。 |
+
+### 磁盘键值表与顺序日志
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::store::open(path: String, mode: atom, keypos: u64) -> Result<u64, String>` | 打开或新建磁盘存储。`'set'` 为键值表，`'log'` 为顺序日志。重新打开时会校验模式及键位置。 |
+| `std::store::get(id: u64, key: Binary) -> Result<Option<Binary>, String>` | 按键读取键值表的记录，键不存在时返回 `None`。 |
+| `std::store::put(id: u64, key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换该键对应的二进制记录。 |
+| `std::store::remove(id: u64, key: Binary) -> Result<bool, String>` | 按键删除记录，返回是否删除了已有记录。 |
+| `std::store::append(id: u64, data: Binary) -> Result<u64, String>` | 向顺序日志追加记录并返回其索引，首条记录索引为 0。 |
+| `std::store::read(id: u64, index: u64) -> Result<Option<Binary>, String>` | 按索引读取日志记录，记录不存在时返回 `None`。 |
+| `std::store::sync(id: u64) -> Result<bool, String>` | 提交同步事务，成功返回 `true`。 |
+| `std::store::close(id: u64) -> Result<bool, String>` | 关闭存储句柄，返回是否移除了句柄。 |
+
+## UDP 数据报
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::udp::open(port: u64, ip: String) -> Result<u64, String>` | 绑定本地 IP 和端口，返回 UDP 套接字句柄。端口 0 由系统分配。 |
+| `std::udp::local_addr(socket: u64) -> Result<{String, u64}, String>` | 返回套接字绑定的本地 IP 与端口。 |
+| `std::udp::send(socket: u64, ip: String, port: u64, data: Binary) -> Result<u64, String>` | 向指定 IP 和端口发送一个数据报，返回发送的字节数。 |
+| `std::udp::recv(socket: u64, limit: u64) -> Result<{String, u64, Binary}, String>` | 接收一个数据报，返回 `{来源 IP, 来源端口, 内容}`。`limit` 为 0 时使用宿主上限，超限的数据报被丢弃并返回 `Err`。 |
+| `std::udp::close(socket: u64) -> Result<bool, String>` | 关闭 UDP 套接字，重复关闭返回 `false`。 |
 
 ## TCP、TLS 和 DNS
 
@@ -120,6 +191,31 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::text::lower_ascii(text: String) -> String` | 将 ASCII 大写字母转为小写，保留其他字符。 |
 | `std::text::upper_ascii(text: String) -> String` | 将 ASCII 小写字母转为大写，保留其他字符。 |
 
+### 字素、大小写与文本转换
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::text::split(text: String, separator: String, direction: atom) -> Vec<String>` | 按分隔串切分。`'leading'`、`'trailing'`、`'all'` 分别取首次、末次或全部匹配。 |
+| `std::text::replace(text: String, pattern: String, replacement: String, direction: atom) -> String` | 按 `'leading'`、`'trailing'` 或 `'all'` 替换首次、末次或全部匹配。空模式保留原文。 |
+| `std::text::lexemes(text: String, separators: Vec<String>) -> Vec<String>` | 按给定字素分词并丢弃空片段。每个分隔符必须恰好包含一个字素簇。 |
+| `std::text::to_integer(text: String) -> Result<{i64, String}, String>` | 解析有符号十进制整数前缀，返回数值和剩余文本。缺少数字或溢出时返回 `Err`。 |
+| `std::text::to_float(text: String) -> Result<{f64, String}, String>` | 解析带小数点的十进制浮点前缀，可带指数。返回数值和剩余文本。 |
+| `std::unicode::grapheme_length(text: String) -> u64` | 按 Unicode 扩展字素簇统计长度。 |
+| `std::unicode::graphemes(text: String) -> Vec<String>` | 将文本拆为 Unicode 扩展字素簇。 |
+| `std::unicode::next_grapheme(text: String) -> Option<{String, String}>` | 返回首个字素簇与剩余文本。空串返回 `None`。 |
+| `std::unicode::casefold(text: String) -> String` | 执行 Unicode 大小写折叠，适用于忽略大小写的比较。 |
+| `std::unicode::lowercase(text: String) -> String` | 返回 Unicode 小写文本。 |
+| `std::unicode::uppercase(text: String) -> String` | 返回 Unicode 大写文本。 |
+| `std::unicode::nfc(text: String) -> Binary` | 将文本规范化为 NFC，返回 UTF-8 字节。 |
+| `std::unicode::nfd(text: String) -> Binary` | 将文本规范化为 NFD，返回 UTF-8 字节。 |
+
+### URI 引用
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::uri::normalize(uri: String) -> Result<String, String>` | 按 RFC 3986 规范化绝对 URI，处理大小写、转义和点路径段。 |
+| `std::uri::resolve(reference: String, base: String) -> Result<String, String>` | 按 RFC 3986 将 URI 引用解析到不带片段的绝对基址上。 |
+
 ## JSON
 
 JSON 文本、嵌套深度与节点规模使用编解码、类型深度和 wire 节点预算。`Json` 的内部布局由运行时管理。[JSON 编解码](../../src/celc-mir/src/codecs.rs)
@@ -183,7 +279,7 @@ HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `UCELL_HT
 | `std::http::header(message: Json, name: String) -> Option<String>` | 按不区分 ASCII 大小写的名字读取已解析报文的头字段。 |
 | `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 MiB 的正文编码为分块正文，包含终止块。 |
 
-## 文件与网络超时变体
+## I/O 超时变体
 
 | 签名 | 行为 |
 | --- | --- |
@@ -228,6 +324,47 @@ HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `UCELL_HT
 | `std::net::tcp_set_nodelay_timeout(socket: u64, enabled: bool, timeout_ms: u64) -> Result<bool, String>` | 设置已连接 TCP 或 TLS 套接字的 TCP_NODELAY，成功返回 Ok(true)。使用毫秒超时。 |
 | `std::net::tcp_read_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。使用毫秒超时。 |
 | `std::net::tcp_set_active_timeout(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64, timeout_ms: u64) -> Result<bool, String>` | 以毫秒超时设置主动模式。 |
+
+### 标准流、文件、存储、UDP 与随机字节
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::io::get_line_timeout(timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::io::get_line` 设置操作超时。 |
+| `std::io::get_chars_timeout(count: u64, timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::io::get_chars` 设置操作超时。 |
+| `std::io::write_stderr_timeout(text: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::io::write_stderr` 设置操作超时。 |
+| `std::os::getenv_timeout(key: String, timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::os::getenv` 设置操作超时。 |
+| `std::fs::absname_timeout(path: String, timeout_ms: u64) -> Result<String, String>` | 为 `std::fs::absname` 设置操作超时。 |
+| `std::fs::list_dir_timeout(path: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 为 `std::fs::list_dir` 设置操作超时。 |
+| `std::fs::read_file_info_timeout(path: String, timeout_ms: u64) -> Result<{String, u64}, String>` | 为 `std::fs::read_file_info` 设置操作超时。 |
+| `std::fs::is_regular_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::is_regular` 设置操作超时。 |
+| `std::fs::is_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::is_dir` 设置操作超时。 |
+| `std::fs::make_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::make_dir` 设置操作超时。 |
+| `std::fs::ensure_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::ensure_dir` 设置操作超时。 |
+| `std::fs::del_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::del_dir` 设置操作超时。 |
+| `std::fs::delete_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::delete` 设置操作超时。 |
+| `std::fs::rename_timeout(path: String, destination: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::rename` 设置操作超时。 |
+| `std::fs::wildcard_timeout(pattern: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 为 `std::fs::wildcard` 设置操作超时。 |
+| `std::file::open_timeout(path: String, mode: atom, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::open` 设置操作超时。 |
+| `std::file::read_timeout(handle: u64, bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::file::read` 设置操作超时。 |
+| `std::file::read_line_timeout(handle: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::file::read_line` 设置操作超时。 |
+| `std::file::write_timeout(handle: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::write` 设置操作超时。 |
+| `std::file::position_timeout(handle: u64, offset: u64, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::position` 设置操作超时。 |
+| `std::file::sync_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::file::sync` 设置操作超时。 |
+| `std::file::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::file::close` 设置操作超时。 |
+| `std::store::open_timeout(path: String, mode: atom, keypos: u64, timeout_ms: u64) -> Result<u64, String>` | 为 `std::store::open` 设置操作超时。 |
+| `std::store::get_timeout(id: u64, key: Binary, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::store::get` 设置操作超时。 |
+| `std::store::put_timeout(id: u64, key: Binary, value: Binary, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::put` 设置操作超时。 |
+| `std::store::remove_timeout(id: u64, key: Binary, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::remove` 设置操作超时。 |
+| `std::store::append_timeout(id: u64, data: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::store::append` 设置操作超时。 |
+| `std::store::read_timeout(id: u64, index: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::store::read` 设置操作超时。 |
+| `std::store::sync_timeout(id: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::sync` 设置操作超时。 |
+| `std::store::close_timeout(id: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::close` 设置操作超时。 |
+| `std::udp::open_timeout(port: u64, ip: String, timeout_ms: u64) -> Result<u64, String>` | 为 `std::udp::open` 设置操作超时。 |
+| `std::udp::local_addr_timeout(socket: u64, timeout_ms: u64) -> Result<{String, u64}, String>` | 为 `std::udp::local_addr` 设置操作超时。 |
+| `std::udp::send_timeout(socket: u64, ip: String, port: u64, data: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::udp::send` 设置操作超时。 |
+| `std::udp::recv_timeout(socket: u64, limit: u64, timeout_ms: u64) -> Result<{String, u64, Binary}, String>` | 为 `std::udp::recv` 设置操作超时。 |
+| `std::udp::close_timeout(socket: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::udp::close` 设置操作超时。 |
+| `std::crypto::strong_rand_bytes_timeout(count: u64, timeout_ms: u64) -> Result<Binary, String>` | 为 `std::crypto::strong_rand_bytes` 设置操作超时。 |
 
 ## HTTP/2、HTTP/3 和 WebSocket 会话
 
@@ -374,6 +511,13 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::term::encode_tokens(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<Binary, String>` | 校验前序节点的结构、大小和深度并输出 UCT v1。 |
 | `std::term::decode_tokens(bytes: Binary, allowed: Vec<atom>) -> Result<Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>, String>` | 完整校验 UCT v1，按前序返回普通值节点，允许列表之外的自定义 atom 返回 Err。 |
 
+### I/O 列表
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::term::iolist_size(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<u64, String>` | 校验 I/O 列表的节点序列并统计展开后的字节数。 |
+| `std::term::iolist_to_binary(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<Binary, String>` | 按顺序将 I/O 列表的字节和二进制片段展开为一个 `Binary`。 |
+
 ## 分片共享表
 
 键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/table.md)
@@ -423,6 +567,15 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::crypto::aead_decrypt(alg: String, key: Binary, nonce: Binary, aad: Binary, ciphertext: Binary, tag: Binary) -> Result<Binary, String>` | AEAD 认证解密并校验标签。 |
 | `std::crypto::pbkdf2(alg: String, password: Binary, salt: Binary, iterations: u64, key_len: u64) -> Result<Binary, String>` | 使用 PBKDF2-HMAC 派生指定长度的密钥。 |
 
+### 随机字节与增量摘要
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::crypto::strong_rand_bytes(count: u64) -> Result<Binary, String>` | 从操作系统的随机数源读取 `count` 个字节，长度受 I/O 字节预算限制。 |
+| `std::crypto::hash_init(algorithm: String) -> Result<Binary, String>` | 初始化增量摘要状态，支持 `sha1`、`sha256`、`sha384`、`sha512`。 |
+| `std::crypto::hash_update(state: Binary, data: Binary) -> Result<Binary, String>` | 把新数据计入摘要并返回更新后的状态，供下一次更新或结束计算使用。 |
+| `std::crypto::hash_final(state: Binary) -> Result<Binary, String>` | 从增量状态生成最终摘要字节。 |
+
 ## 正则表达式（re）
 
 | 签名 | 行为 |
@@ -431,6 +584,13 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::re::find_all(subject: String, pattern: String) -> Result<Vec<String>, String>` | 返回所有匹配子串。 |
 | `std::re::replace(subject: String, pattern: String, replacement: String, global: bool) -> Result<String, String>` | 替换首个或全部匹配子串。 |
 | `std::re::split(subject: String, pattern: String) -> Result<Vec<String>, String>` | 按正则模式切分字符串。 |
+
+### 模式校验与捕获组
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::re::compile(pattern: String) -> Result<String, String>` | 校验并准备正则表达式，成功时返回模式文本，可交给 `captures`。 |
+| `std::re::captures(subject: String, pattern: String, offset: u64) -> Result<Option<Vec<Option<{u64, u64}>>>, String>` | 从 UTF-8 字符边界的字节偏移处搜索，返回整体及各捕获组的 `{字节起点, 字节数}`。未匹配的组及未命中的搜索各用对应层的 `None` 表示。 |
 
 ## 二进制检索与变换（binary）
 
@@ -448,6 +608,17 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
 | `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
 | `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+
+### 原子与整数编码
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::binary::atom_to_binary(value: atom) -> Binary` | 将 atom 名称编码为 UTF-8 字节。 |
+| `std::binary::binary_to_existing_atom(value: Binary) -> Result<atom, String>` | 查找 UTF-8 名称对应的已有 atom。名称未知或编码无效时返回 `Err`。 |
+| `std::binary::integer_to_binary(value: i64, base: u64) -> Result<Binary, String>` | 将有符号整数编码为 2 至 36 进制的 ASCII 数字，高于 9 的数码使用大写字母。 |
+| `std::binary::binary_to_integer(value: Binary, base: u64) -> Result<i64, String>` | 按 2 至 36 进制解析整段数字文本。数字无效或超出 `i64` 范围时返回 `Err`。 |
+| `std::binary::encode_unsigned(value: u64, order: atom) -> Result<Binary, String>` | 按 `'big'` 或 `'little'` 字节序编码无符号整数，使用最少字节。零编码为一个零字节。 |
+| `std::binary::decode_unsigned(value: Binary, order: atom) -> Result<u64, String>` | 按指定的大端或小端字节序解码无符号整数，溢出返回 `Err`。 |
 
 ## ETS 与 Redis 共享表扩展原语
 
@@ -602,12 +773,43 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
 | `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
 | `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
-| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 动态调用导出函数。已加载模块可进入当前 Actor 调用路径，首次加载可能挂起。支持字面量列表实参 `[20, 22]`。 |
+| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 动态调用公开的同步函数。目标或其调用链需要调度器时返回 `Err`，同模块的其他同步函数仍可调用。已加载的目标可在当前 Actor 中执行，首次加载可能挂起。支持字面量列表实参 `[20, 22]`。 |
 | `std::code::function_exported(module: String, function: String, arity: u64) -> Result<bool, String>` | 查询已加载模块是否导出指定名称与参数个数的函数。 |
 | `std::code::exports(module: String) -> Result<Vec<String>, String>` | 返回已加载模块的导出函数列表（`name/arity`）。 |
 | `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |
 | `std::code::soft_purge(module: String) -> Result<bool, String>` | 在无旧版本引用时清理模块上一代映像。 |
 | `std::code::eval(source: String) -> Result<String, String>` | 在沙箱中执行纯同步表达式并返回结果文本。 |
+
+### 进程组
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::pg::start(scope: atom) -> Result<bool, String>` | 启动命名作用域，可重复调用。 |
+| `std::pg::self_pid() -> Result<{String, u64, u64}, String>` | 返回当前 Actor 的 `{节点名, 节点实例号, Actor ID}`。 |
+| `std::pg::join(scope: atom, group: String, pid: Vec<u64>) -> Result<bool, String>` | 将给定的本地 Actor 加入组。重复加入会增加其成员记录次数。 |
+| `std::pg::leave(scope: atom, group: String, pid: Vec<u64>) -> Result<bool, String>` | 按传入的 Actor 列表撤销加入记录。最后一个成员退出后组消失。 |
+| `std::pg::members(scope: atom, group: String) -> Result<Vec<{String, u64, u64}>, String>` | 返回组中各成员的 `{节点名, 节点实例号, Actor ID}`，保留重复项。 |
+| `std::pg::local_members(scope: atom, group: String) -> Result<Vec<u64>, String>` | 列出本节点在该组中的 Actor ID。 |
+| `std::pg::local_groups(scope: atom) -> Result<Vec<String>, String>` | 列出该作用域内含本地成员的组名。 |
+| `std::pg::groups(scope: atom) -> Result<Vec<String>, String>` | 列出该作用域内所有非空组的名称。 |
+| `std::pg::monitor(scope: atom, group: String) -> Result<{u64, Vec<{String, u64, u64}>}, String>` | 订阅一个组的变更，返回 `{订阅句柄, 成员快照}`。 |
+| `std::pg::monitor_scope(scope: atom) -> Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String>` | 订阅整个作用域，返回订阅句柄及各组的成员快照。 |
+| `std::pg::poll(reference: u64) -> Result<Option<{String, String, {String, u64, u64}, u64}>, String>` | 读取下一条 `{变更类型, 组名, 成员身份, 次数}` 通知。没有变更时返回 `None`，订阅落后超过日志容量时返回 `Err`。 |
+| `std::pg::demonitor(reference: u64) -> Result<bool, String>` | 取消当前 Actor 持有的订阅。 |
+
+### Actor 状态、运行域共享值与日志目标
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::persistent_term::get(key: Binary) -> Result<Option<Binary>, String>` | 从运行域的共享存储读取二进制值。键不存在时返回 `None`。 |
+| `std::persistent_term::put(key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换运行域内共享的键值。超过存储预算时返回 `Err`。 |
+| `std::persistent_term::erase(key: Binary) -> Result<bool, String>` | 删除共享键，返回是否删除了已有键。 |
+| `std::sys::get_status(actor: u64) -> Result<String, String>` | 读取指定 Actor 的运行状态文本。 |
+| `std::sys::count_children(parent: u64) -> Result<{u64, u64}, String>` | 返回 `{子项总数, 处于 ready 状态的子项数}`。 |
+| `std::sys::which_children(parent: u64) -> Result<Vec<{u64, u64, String}>, String>` | 列出子项的 `{规格 ID, 当前 Actor ID, 阶段}`。无当前 Actor 时其 ID 为 0。 |
+| `std::logger::add(id: String, minimum: u64, kind: u64, handle: u64) -> Result<bool, String>` | 注册日志处理器。`kind` 为 0、1、2 时依次写到标准输出、标准错误、文件，文件目标使用 `handle`。 |
+| `std::logger::remove(id: String) -> Result<bool, String>` | 按名称移除日志处理器，返回是否移除了已有处理器。 |
+| `std::logger::targets(level: u64) -> Result<Vec<{u64, u64}>, String>` | 按最低日志级别筛选目标，返回 `{设备类型, 句柄}` 列表。 |
 
 ### 进程共享行表（`std::ets::*`，对齐 Erlang ETS 四表）
 

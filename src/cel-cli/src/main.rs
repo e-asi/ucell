@@ -55,7 +55,7 @@ fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),Str
   if meta.is_dir(){files(&item.path(),root,output)?;continue;}
   if !meta.is_file(){return Err("non-regular file in package".into());}
   let relative=item.path().strip_prefix(root).map_err(|e|e.to_string())?.to_path_buf();
-  if relative==*"cel.toml"||relative==*"cel.toml"{continue;}
+  if relative==*"cel.toml"{continue;}
   let name=relative.components().map(|c|c.as_os_str().to_string_lossy())
    .collect::<Vec<_>>().join("/");
   let path=item.path();
@@ -73,10 +73,7 @@ fn pack(args:&[String])->Result<(),String>{
  if root_meta.file_type().is_symlink()||!root_meta.is_dir(){
   return Err("symlink or non-directory package root forbidden".into());
  }
- let manifest_path={
-  let primary=root.join("cel.toml");
-  if primary.exists(){primary}else{root.join("cel.toml")}
- };
+ let manifest_path=root.join("cel.toml");
  let manifest_meta=fs::symlink_metadata(&manifest_path).map_err(|e|e.to_string())?;
  if manifest_meta.file_type().is_symlink()||!manifest_meta.is_file(){
   return Err("cel.toml must be a regular non-symlink file".into());
