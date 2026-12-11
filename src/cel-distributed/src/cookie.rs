@@ -71,8 +71,24 @@ impl Cookie {
     }
     /// Reads a cookie file, stripping trailing ASCII whitespace only.
     pub fn from_file(path: &Path) -> Result<Self, CookieError> {
-        let raw = fs::read(path).map_err(CookieError::Io)?;
-        Self::new(raw.trim_ascii_end())
+        use std::io::Read;
+        const MAX_COOKIE_FILE_BYTES: usize = MAX_COOKIE_BYTES + 4096;
+        let file = fs::File::open(path).map_err(CookieError::Io)?;
+        let mut raw = Vec::new();
+        let read_res = file
+            .take((MAX_COOKIE_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut raw);
+        let result = match read_res {
+            Err(err) => Err(CookieError::Io(err)),
+            Ok(_) if raw.len() > MAX_COOKIE_FILE_BYTES => Err(CookieError::TooLong),
+            Ok(_) => Self::new(raw.trim_ascii_end()),
+        };
+        for byte in &mut raw {
+            // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        result
     }
     pub fn len(&self) -> usize {
         self.length

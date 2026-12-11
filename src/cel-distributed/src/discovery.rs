@@ -283,7 +283,26 @@ impl DiscoveryServer {
         loop {
             let (stream, peer) = match self.listener.accept() {
                 Ok(connection) => connection,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) || matches!(error.raw_os_error(), Some(24 | 23 | 12 | 105)) =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             if !self.config.allow_remote_queries && !peer.ip().is_loopback() { continue; }

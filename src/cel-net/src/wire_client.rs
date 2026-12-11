@@ -501,7 +501,7 @@ fn run(
       write_blocked=false;
       write_ready = !pending.is_empty();
      }
-     Err(error) if error.kind()==io::ErrorKind::NotConnected=>{},
+     Err(error) if matches!(error.kind(),io::ErrorKind::NotConnected|io::ErrorKind::WouldBlock)=>{},
      Err(error)=>{
       let _=ready_tx.send(Err(error));
       fatal=true;break;

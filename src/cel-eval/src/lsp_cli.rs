@@ -86,10 +86,16 @@ fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, extra_roots: V
 
 fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+    const MAX_HEADER_LINES: usize = 256;
     const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
     let mut content_length: Option<usize> = None;
+    let mut header_lines: usize = 0;
     let mut line = String::new();
     loop {
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP header lines exceed limit"));
+        }
         line.clear();
         let bytes = io::Read::take(reader.by_ref(), (MAX_HEADER_LINE_BYTES + 1) as u64)
             .read_line(&mut line)?;
@@ -362,7 +368,7 @@ impl ServerState {
                     for name in exported_symbols_from_source(&src) {
                         exports.insert(name);
                     }
-                } else if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 1024 * 1024) {
+                } else if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 16 * 1024 * 1024) {
                     for name in found {
                         exports.insert(name);
                     }
@@ -540,8 +546,20 @@ impl ServerState {
             if let Some(open_src) = self.documents.get(&uri) {
                 return Some((uri, open_src.clone()));
             }
-            if let Ok(src) = std::fs::read_to_string(&path) {
-                return Some((uri, src));
+            const MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
+            if let Ok(file) = std::fs::File::open(&path) {
+                let mut raw = Vec::new();
+                if io::Read::read_to_end(
+                    &mut io::Read::take(file, (MAX_MODULE_BYTES + 1) as u64),
+                    &mut raw,
+                )
+                    .is_ok()
+                    && raw.len() <= MAX_MODULE_BYTES
+                {
+                    if let Ok(src) = String::from_utf8(raw) {
+                        return Some((uri, src));
+                    }
+                }
             }
         }
         // Check open in-memory documents whose `module <name>.` matches
@@ -559,19 +577,21 @@ fn build_diagnostics_notification(uri: &str, source: &str) -> Value {
     let path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from("buffer.cer"));
     let diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
         Ok(_) => Vec::new(),
-        Err(errs) => errs
-            .into_iter()
-            .map(|d| {
-                let start = d.span.start.min(source.len());
-                let end = d.span.end.max(start).min(source.len());
-                json!({
-                    "range": span_to_range(source, start, end),
-                    "severity": 1,
-                    "source": "cel-lsp",
-                    "message": d.message
+        Err(errs) => {
+            let line_index = LineIndex::new(source);
+            errs.into_iter()
+                .map(|d| {
+                    let start = d.span.start.min(source.len());
+                    let end = d.span.end.max(start).min(source.len());
+                    json!({
+                        "range": line_index.span_to_range(source, start, end),
+                        "severity": 1,
+                        "source": "cel-lsp",
+                        "message": d.message
+                    })
                 })
-            })
-            .collect(),
+                .collect()
+        }
     };
     json!({
         "jsonrpc": "2.0",

@@ -84,16 +84,18 @@ impl ReadHandle{
  /// Completion means socket bytes written, not peer delivery.
  pub fn send(&self,connection:u64,bytes:Vec<u8>)->Result<SendReceipt,ReadError>{
   if bytes.is_empty()||bytes.len()>MAX_SEND_BYTES{return Err(ReadError::TooLarge);}
+  const MAX_OUTBOUND_BYTES:usize=512*1024*1024;
+  const MAX_PER_CONNECTION_BYTES:usize=64*1024*1024;
   let size=bytes.len();
   self.shared.outbound_bytes.try_update(
    Ordering::AcqRel,Ordering::Acquire,
-   |used|used.checked_add(size)
+   |used|used.checked_add(size).filter(|total|*total<=MAX_OUTBOUND_BYTES)
   ).map_err(|_|ReadError::OutboundBudget)?;
   let per_connection={
    let mut budgets=self.shared.per_connection_bytes.lock()
     .unwrap_or_else(|error|error.into_inner());
    let current=budgets.get(&connection).copied().unwrap_or(0);
-   match current.checked_add(size){
+   match current.checked_add(size).filter(|total|*total<=MAX_PER_CONNECTION_BYTES){
     Some(total)=>{
      budgets.insert(connection,total);Ok(())
     }
@@ -371,8 +373,8 @@ fn close_session(
    *count-=1;
    if *count==0{peers.remove(&addr);}
   }
-  let _=pause(poll,&mut conn);
   fail_writes(shared,&mut conn,WriteFailure::Closed);
+  let _=pause(poll,&mut conn);
  }
 }
 fn run(
@@ -382,6 +384,7 @@ fn run(
  credit_controlled:bool,start_paused:bool,max_per_ip:usize
 ){
  let mut events=Events::with_capacity(EVENT_BATCH);
+ let mut scratch=vec![0u8;max_chunk];
  let mut sessions=HashMap::<u64,Connection>::new();
  let mut peer_counts=HashMap::<IpAddr,usize>::new();
  let mut token_owner=HashMap::<Token,u64>::new();
@@ -538,8 +541,7 @@ fn run(
    if conn.pending.is_some()||conn.closing||conn.paused{continue;}
    let mut used=0usize;
    loop{
-    let mut data=vec![0u8;max_chunk];
-    match conn.stream.read(&mut data){
+    match conn.stream.read(&mut scratch){
      Ok(0)=>{
       conn.closing=true;
       conn.closed_at=Some(Instant::now());
@@ -548,7 +550,7 @@ fn run(
       break;
      }
      Ok(n)=>{
-      data.truncate(n);
+      let data=scratch[..n].to_vec();
       conn.pending=Some(ReadEvent::Data{connection:id,bytes:data});
       used+=n;
       match deliver_pending(&poll,&actor,conn){
@@ -622,7 +624,16 @@ fn run(
      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
       accept_pending=false;break;
      }
-     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(e) if matches!(
+      e.kind(),
+      io::ErrorKind::Interrupted
+       | io::ErrorKind::ConnectionAborted
+       | io::ErrorKind::ConnectionReset
+       | io::ErrorKind::BrokenPipe
+     )=>continue,
+     Err(e) if matches!(e.raw_os_error(),Some(24|23|12|105))=>{
+      accept_pending=false;pending_exists=true;break;
+     }
      Err(_)=>{failed_actor=true;break;}
     };
     if peer_counts.get(&peer.ip()).copied().unwrap_or(0)>=max_per_ip{
@@ -696,8 +707,8 @@ fn run(
  };
  drop(sender);
  for (_,mut conn) in sessions.drain(){
-  let _=pause(&poll,&mut conn);
   fail_writes(&shared,&mut conn,WriteFailure::Closed);
+  let _=pause(&poll,&mut conn);
  }
  while let Ok(cmd)=rx.try_recv(){
   if let Command::Write(_,job)=cmd{

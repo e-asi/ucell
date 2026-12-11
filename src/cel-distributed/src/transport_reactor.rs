@@ -14,9 +14,10 @@ use std::sync::{
 };
 
 const WAKE: Token = Token(0);
-const MEMORY: usize = 32 * 1024 * 1024;
+const MEMORY: usize = 128 * 1024 * 1024;
 const TURN_BYTES: usize = 64 * 1024;
 const TURN_CALLS: usize = 32;
+const INITIAL_FRAME_CHUNK: usize = 64 * 1024;
 pub(crate) struct BufferPermit {
     used: Arc<AtomicUsize>,
     bytes: usize,
@@ -31,6 +32,18 @@ impl BufferPermit {
             used: Arc::clone(used),
             bytes,
         })
+    }
+    fn grow(&mut self, add: usize) -> Result<()> {
+        if add == 0 {
+            return Ok(());
+        }
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(add).filter(|n| *n <= MEMORY)
+            })
+            .map_err(|_| TransportError::Backpressure(Backpressure::Allocation))?;
+        self.bytes = self.bytes.saturating_add(add);
+        Ok(())
     }
 }
 impl Drop for BufferPermit {
@@ -555,6 +568,7 @@ struct Reading {
     prefix_at: usize,
     body: Vec<u8>,
     body_at: usize,
+    body_expected: usize,
     deadline: Option<Instant>,
     permit: Option<BufferPermit>,
 }
@@ -565,9 +579,32 @@ impl Reading {
             prefix_at: 0,
             body: vec![],
             body_at: 0,
+            body_expected: 0,
             deadline: None,
             permit: None,
         }
+    }
+    fn ensure_window(&mut self, needed_end: usize) -> Result<()> {
+        let target = needed_end.min(self.body_expected);
+        if target <= self.body.len() {
+            return Ok(());
+        }
+        let grown = self
+            .body
+            .len()
+            .saturating_mul(2)
+            .max(INITIAL_FRAME_CHUNK)
+            .max(target)
+            .min(self.body_expected);
+        let add = grown - self.body.len();
+        if let Some(permit) = self.permit.as_mut() {
+            permit.grow(add)?;
+        }
+        self.body
+            .try_reserve(add)
+            .map_err(|_| TransportError::Backpressure(Backpressure::Allocation))?;
+        self.body.resize(grown, 0);
+        Ok(())
     }
 }
 struct Active {
@@ -996,17 +1033,20 @@ fn consume(
             {
                 return Err(TransportError::Rejected(RejectReason::FrameLength));
             }
-            read.permit = Some(BufferPermit::reserve(&control.receive_bytes, length)?);
+            read.body_expected = length;
+            let initial = length.min(INITIAL_FRAME_CHUNK);
+            read.permit = Some(BufferPermit::reserve(&control.receive_bytes, initial)?);
             read.body
-                .try_reserve_exact(length)
+                .try_reserve(initial)
                 .map_err(|_| TransportError::Backpressure(Backpressure::Allocation))?;
-            read.body.resize(length, 0);
+            read.body.resize(initial, 0);
         }
-        let count = (read.body.len() - read.body_at).min(input.len());
+        let count = (read.body_expected - read.body_at).min(input.len());
+        read.ensure_window(read.body_at + count)?;
         read.body[read.body_at..read.body_at + count].copy_from_slice(&input[..count]);
         read.body_at += count;
         input = &input[count..];
-        if read.body_at == read.body.len() {
+        if read.body_at == read.body_expected {
             complete_frame(active, out)?;
         }
     }
@@ -1032,10 +1072,11 @@ fn service(
         // Small frames share a reusable read-ahead buffer. Large remaining
         // bodies are filled directly to avoid another full-payload copy.
         let direct =
-            read.prefix_at == FRAME_PREFIX && read.body.len() - read.body_at >= scratch.len();
+            read.prefix_at == FRAME_PREFIX && read.body_expected - read.body_at >= scratch.len();
         let target = if direct {
-            let left = read.body.len() - read.body_at;
+            let left = read.body_expected - read.body_at;
             let take = left.min(TURN_BYTES - bytes);
+            read.ensure_window(read.body_at + take)?;
             &mut read.body[read.body_at..read.body_at + take]
         } else {
             let take = scratch.len().min(TURN_BYTES - bytes);
@@ -1055,7 +1096,7 @@ fn service(
                 bytes += count;
                 if direct {
                     read.body_at += count;
-                    if read.body_at == read.body.len() {
+                    if read.body_at == read.body_expected {
                         complete_frame(active, out)?;
                     }
                 } else {

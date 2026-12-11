@@ -82,6 +82,34 @@ impl<S: Read + Write> Write for TlsStream<S> {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
+        let mut iter = bufs.iter().filter(|b| !b.is_empty());
+        let Some(first) = iter.next() else {
+            return Ok(0);
+        };
+        let Some(second) = iter.next() else {
+            return self.write(first);
+        };
+        if first.len() >= TLS_MAX_RECORD_PLAINTEXT {
+            return self.write(first);
+        }
+        let mut coalesced = [0u8; TLS_MAX_RECORD_PLAINTEXT];
+        let mut filled = 0usize;
+        for slice in std::iter::once(first).chain(std::iter::once(second)).chain(iter) {
+            let take = slice.len().min(TLS_MAX_RECORD_PLAINTEXT - filled);
+            if take == 0 {
+                break;
+            }
+            coalesced[filled..filled + take].copy_from_slice(&slice[..take]);
+            filled += take;
+            if filled == TLS_MAX_RECORD_PLAINTEXT {
+                break;
+            }
+        }
+        self.write(&coalesced[..filled])
+    }
+
     /// `flush` is where plaintext already accepted by the session is pushed
     /// onto the wire, so a `WouldBlock` here is meaningful: the caller still
     /// owes those bytes to the peer and retries instead of dropping them.

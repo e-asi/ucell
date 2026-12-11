@@ -382,10 +382,23 @@ impl PeerConnection{
    }
    let wire_bytes=FRAME_PREFIX+length;
    if !self.credit_stream.load(Ordering::Acquire){support::quota(&channel,limits,wire_bytes,Direction::Receive)?;}
-   let mut frame=Vec::new();frame.try_reserve_exact(length)
-    .map_err(|_|TransportError::Backpressure(Backpressure::Allocation))?;
-   frame.resize(length,0);
-   support::read_exact_open(&mut channel.stream,&mut frame,deadline,Operation::Receive,FRAME_PREFIX,Some(&self.open))?;
+   const RECEIVE_CHUNK:usize=64*1024;
+   let mut frame=Vec::new();
+   let mut received=0usize;
+   while received<length{
+    let step=(length-received).min(RECEIVE_CHUNK);
+    frame.try_reserve(step).map_err(|_|TransportError::Backpressure(Backpressure::Allocation))?;
+    frame.resize(received+step,0);
+    support::read_exact_open(
+     &mut channel.stream,
+     &mut frame[received..received+step],
+     deadline,
+     Operation::Receive,
+     FRAME_PREFIX+received,
+     Some(&self.open),
+    )?;
+    received+=step;
+   }
    let bytes=support::frame_payload(&frame,self.info.key)?;
    let message=decode_with(bytes,self.integrity()).map_err(|error|TransportError::Rejected(RejectReason::Codec(error)))?;
    if message.origin!=self.info.peer.id||message.destination.owner!=self.info.local.id{

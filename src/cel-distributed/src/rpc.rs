@@ -206,8 +206,11 @@ impl ExportTable{
  fn name_by_addr(&self,addr:&RemoteActor)->Option<&String>{self.by_addr.get(addr)}
  fn contains_key(&self,name:&str)->bool{self.by_name.contains_key(name)}
  fn insert(&mut self,name:String,export:Export){
-  self.by_addr.insert(export.binding.address,name.clone());
-  if let Some(old)=self.by_name.insert(name,export){self.by_addr.remove(&old.binding.address);}
+  let new_addr=export.binding.address;
+  if let Some(old)=self.by_name.insert(name.clone(),export){
+   if old.binding.address!=new_addr{self.by_addr.remove(&old.binding.address);}
+  }
+  self.by_addr.insert(new_addr,name);
  }
  fn remove(&mut self,name:&str)->Option<Export>{
   let removed=self.by_name.remove(name)?;
