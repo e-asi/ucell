@@ -267,6 +267,21 @@ enum FastTableOp {
     EtsUpdateElementU64,
     EtsMemberU64,
     EtsDeleteU64,
+    CacheGet,
+    CachePut,
+    CacheRemove,
+    CacheLen,
+    BagInsert { duplicate: bool },
+    BagContains { duplicate: bool },
+    BagCount { duplicate: bool },
+    BagDeleteKey { duplicate: bool },
+    BagDeleteObject { duplicate: bool },
+    BagLen { duplicate: bool },
+    ZSetZadd,
+    ZSetZincrby,
+    ZSetZscore,
+    ZSetZrem,
+    ZSetLen,
     MutexTryLock,
     MutexUnlock,
     Generic,
@@ -314,6 +329,27 @@ impl FastTableOp {
             "std::ets::update_element_u64" => Self::EtsUpdateElementU64,
             "std::ets::member_u64" => Self::EtsMemberU64,
             "std::ets::delete_u64" => Self::EtsDeleteU64,
+            "std::cache_table::get" => Self::CacheGet,
+            "std::cache_table::put" => Self::CachePut,
+            "std::cache_table::remove" => Self::CacheRemove,
+            "std::cache_table::len" => Self::CacheLen,
+            "std::bag_table::insert" => Self::BagInsert { duplicate: false },
+            "std::bag_table::contains" => Self::BagContains { duplicate: false },
+            "std::bag_table::count" => Self::BagCount { duplicate: false },
+            "std::bag_table::delete_key" => Self::BagDeleteKey { duplicate: false },
+            "std::bag_table::delete_object" => Self::BagDeleteObject { duplicate: false },
+            "std::bag_table::len" => Self::BagLen { duplicate: false },
+            "std::duplicate_bag_table::insert" => Self::BagInsert { duplicate: true },
+            "std::duplicate_bag_table::contains" => Self::BagContains { duplicate: true },
+            "std::duplicate_bag_table::count" => Self::BagCount { duplicate: true },
+            "std::duplicate_bag_table::delete_key" => Self::BagDeleteKey { duplicate: true },
+            "std::duplicate_bag_table::delete_object" => Self::BagDeleteObject { duplicate: true },
+            "std::duplicate_bag_table::len" => Self::BagLen { duplicate: true },
+            "std::zset_table::zadd" => Self::ZSetZadd,
+            "std::zset_table::zincrby" => Self::ZSetZincrby,
+            "std::zset_table::zscore" => Self::ZSetZscore,
+            "std::zset_table::zrem" => Self::ZSetZrem,
+            "std::zset_table::len" => Self::ZSetLen,
             "std::mutex::try_lock" => Self::MutexTryLock,
             "std::mutex::unlock" => Self::MutexUnlock,
             _ => Self::Generic,
@@ -1347,6 +1383,174 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
             let key = ctx.arg_slots[1];
             let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
                 crate::concurrent::Registry::ets_delete_u64_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheGet => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_get_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::CachePut => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheRemove => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::cache_len_on_slot(slot, owner)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagInsert { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_insert_on_slot(slot, owner, duplicate, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagContains { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_contains_on_slot(slot, owner, duplicate, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagCount { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::bag_count_on_slot(slot, owner, duplicate, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagDeleteKey { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::bag_delete_key_on_slot(slot, owner, duplicate, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagDeleteObject { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_delete_object_on_slot(slot, owner, duplicate, key, val)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagLen { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::bag_len_on_slot(slot, owner, duplicate)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZadd => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let score = f64::from_bits(ctx.arg_slots[2]);
+                crate::concurrent::Registry::zset_zadd_on_slot(slot, owner, member, score).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZincrby => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let delta = f64::from_bits(ctx.arg_slots[2]);
+                crate::concurrent::Registry::zset_zincrby_on_slot(slot, owner, member, delta).map(f64::to_bits)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZscore => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zscore_on_slot(slot, owner, member).map(|o| o.map(f64::to_bits))
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::ZSetZrem => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zrem_on_slot(slot, owner, member).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::zset_len_on_slot(slot, owner)
             } else {
                 Err("closed, foreign or incorrect shared resource handle".into())
             };

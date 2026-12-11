@@ -1290,6 +1290,207 @@ impl Registry {
     }
 
     #[inline]
+    pub(crate) fn cache_get_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+    ) -> Result<Option<cel_table::SmallBytes>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.get(key).map(cel_table::SmallBytes::from_arc))
+    }
+    #[inline]
+    pub(crate) fn cache_put_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<bool, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        t.put(key, val).map_err(table::message)
+    }
+    #[inline]
+    pub(crate) fn cache_remove_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+    ) -> Result<bool, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.remove(key))
+    }
+    #[inline]
+    pub(crate) fn cache_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+    ) -> Result<u64, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.len() as u64)
+    }
+    #[inline]
+    fn bag_on_slot<'a>(
+        slot_entry: &'a slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        write: bool,
+    ) -> Result<&'a cel_table::bag::BagTable, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, write)?;
+        match (&entry.table, duplicate) {
+            (reclaim::ManagedTable::Bag(t), false) => Ok(t),
+            (reclaim::ManagedTable::DuplicateBag(t), true) => Ok(t),
+            _ => Err("closed, foreign or incorrect shared resource handle".into()),
+        }
+    }
+    #[inline]
+    pub(crate) fn bag_insert_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<bool, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, true)?;
+        t.insert_bytes(std::borrow::Cow::Borrowed(key), val).map_err(table::message)
+    }
+    #[inline]
+    pub(crate) fn bag_contains_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<bool, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, false)?;
+        Ok(t.contains(key, val))
+    }
+    #[inline]
+    pub(crate) fn bag_count_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+    ) -> Result<u64, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, false)?;
+        Ok(t.count(key) as u64)
+    }
+    #[inline]
+    pub(crate) fn bag_delete_key_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+    ) -> Result<u64, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, true)?;
+        Ok(t.delete_key(key) as u64)
+    }
+    #[inline]
+    pub(crate) fn bag_delete_object_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<u64, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, true)?;
+        Ok(t.delete_object(key, val) as u64)
+    }
+    #[inline]
+    pub(crate) fn bag_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+    ) -> Result<u64, String> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, false)?;
+        Ok(t.len() as u64)
+    }
+    #[inline]
+    fn zset_on_slot<'a>(
+        slot_entry: &'a slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        write: bool,
+    ) -> Result<&'a cel_table::zset::ZSetTable, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, write)?;
+        let reclaim::ManagedTable::ZSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t)
+    }
+    #[inline]
+    pub(crate) fn zset_zadd_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        member: &[u8],
+        score: f64,
+    ) -> Result<bool, String> {
+        Self::zset_on_slot(slot_entry, owner, true)?.zadd(member, score)
+    }
+    #[inline]
+    pub(crate) fn zset_zincrby_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        member: &[u8],
+        delta: f64,
+    ) -> Result<f64, String> {
+        Self::zset_on_slot(slot_entry, owner, true)?.zincrby(member, delta)
+    }
+    #[inline]
+    pub(crate) fn zset_zscore_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        member: &[u8],
+    ) -> Result<Option<f64>, String> {
+        Ok(Self::zset_on_slot(slot_entry, owner, false)?.zscore(member))
+    }
+    #[inline]
+    pub(crate) fn zset_zrem_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        member: &[u8],
+    ) -> Result<bool, String> {
+        Ok(Self::zset_on_slot(slot_entry, owner, true)?.zrem(member))
+    }
+    #[inline]
+    pub(crate) fn zset_len_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+    ) -> Result<u64, String> {
+        Ok(Self::zset_on_slot(slot_entry, owner, false)?.len() as u64)
+    }
+    #[inline]
     pub(crate) fn table_whereis_raw(&self, module: &str, name: &str) -> Option<u64> {
         let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
         state.names.get(name).copied().filter(|id| {

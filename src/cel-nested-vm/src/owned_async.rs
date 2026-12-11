@@ -333,7 +333,7 @@ fn is_read_only_table_point(callee:&str)->bool{
   "table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"scan"),
   "ordered_set_table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"),
   "bag_table"|"duplicate_bag_table"=>matches!(point.operation,"contains"|"count"|"len"|"whereis"),
-  "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"zrank"|"zrange"|"whereis"),
+  "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"len"|"zrank"|"zrange"|"whereis"),
   "ets"=>matches!(point.operation,"lookup_element_u64"|"member_u64"|"info"|"size"|"whereis"),
   "atomic"=>matches!(point.operation,"load_u64"),
   "process_dict"=>matches!(point.operation,"get"|"size"),
