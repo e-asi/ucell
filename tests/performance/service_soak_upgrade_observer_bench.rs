@@ -75,7 +75,15 @@ fn run_observer_ab(workers: usize, duration_ms: u64, observer_on: bool) -> (f64,
     let window = Duration::from_millis(duration_ms);
     let start = Instant::now();
 
+    struct StopGuard<'a>(&'a AtomicBool);
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let mut lats = std::thread::scope(|scope| {
+        let _stop_guard = StopGuard(&stop);
         let stop_ref = &stop;
         let ops_ref = &ops;
         let polls_ref = &polls;
@@ -83,7 +91,7 @@ fn run_observer_ab(workers: usize, duration_ms: u64, observer_on: bool) -> (f64,
         let poller = if observer_on {
             let obs = service.observer();
             Some(scope.spawn(move || {
-                while !stop_ref.load(Ordering::Relaxed) {
+                while !stop_ref.load(Ordering::Acquire) {
                     let _ = obs.summary();
                     let _ = obs.actors(None, 64);
                     let _ = obs.scheduler();
@@ -253,7 +261,7 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
             assert!(Instant::now() < final_deadline, "timed out waiting for {final_target} calls");
             std::thread::sleep(Duration::from_millis(1));
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         traffic.join().expect("traffic")
     });
 

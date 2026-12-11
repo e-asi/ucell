@@ -53,3 +53,24 @@ test('run.cjs output directory bridges directly into compare.cjs with regression
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test('--fail-on-regression rejects empty current metrics against non-empty baseline', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ucell-compare-empty-'));
+    try {
+        const baseDir = path.join(root, 'base');
+        const curDir = path.join(root, 'cur');
+        fs.mkdirSync(baseDir, { recursive: true });
+        fs.mkdirSync(curDir, { recursive: true });
+        fs.writeFileSync(
+            path.join(baseDir, 'metrics.json'),
+            JSON.stringify({ 'ets/read/p50_us': { value: 1.5, unit: 'us', higher_is_better: false, suite: 'ets', label: 'read' } })
+        );
+        fs.writeFileSync(path.join(curDir, 'metrics.json'), JSON.stringify({}));
+        const res = spawnSync(process.execPath, [
+            COMPARE_SCRIPT, baseDir, curDir, '--fail-on-regression',
+        ], { encoding: 'utf8' });
+        assert.notEqual(res.status, 0, 'empty current metrics must fail --fail-on-regression');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

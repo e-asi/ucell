@@ -966,10 +966,10 @@ impl EtsSet {
         let mut replaced = 0usize;
         let schema = &self.schema;
         for s in self.shards.iter() {
-            let mut shard = s.0.write();
+            let mut shard_guard = s.0.write();
+            let shard = &mut *shard_guard;
             let mut delta_add = 0u64;
             let mut delta_sub = 0u64;
-            let mut local_ver = *shard.next_version.get_mut();
             for entry in shard.table.iter_mut() {
                 if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
                     let old_b = entry.row.approx_bytes() as u64;
@@ -982,12 +982,10 @@ impl EtsSet {
                     } else {
                         delta_sub += old_b - new_b;
                     }
-                    entry.set_version(local_ver);
-                    local_ver = local_ver.wrapping_add(1).max(1);
+                    entry.bump_version_in_epoch(&shard.next_version);
                     replaced += 1;
                 }
             }
-            *shard.next_version.get_mut() = local_ver;
             shard.adjust_bytes(delta_sub, delta_add);
         }
         Ok(replaced)

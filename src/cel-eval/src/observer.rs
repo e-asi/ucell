@@ -751,28 +751,38 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
     let host = host::sample();
     let mailbox = handle
         .actors_query(None, 256, ActorSort::Pending, true, None, None, names)
-        .map(|(actors, _)| {
+        .and_then(|(actors, _)| {
+            let mut sampled = 0usize;
             let mut pending_total = 0usize;
             let mut pending_max = 0usize;
             let mut bytes_total = 0usize;
             let mut bytes_max = 0usize;
             for a in &actors {
+                let mut got_data = false;
                 if let Some(p) = a.pending {
                     pending_total = pending_total.saturating_add(p);
                     pending_max = pending_max.max(p);
+                    got_data = true;
                 }
                 if let Some((_, bytes)) = a.mailbox {
                     bytes_total = bytes_total.saturating_add(bytes);
                     bytes_max = bytes_max.max(bytes);
+                    got_data = true;
+                }
+                if got_data {
+                    sampled += 1;
                 }
             }
-            MailboxSample {
-                actors_sampled: actors.len(),
+            if !actors.is_empty() && sampled == 0 {
+                return None;
+            }
+            Some(MailboxSample {
+                actors_sampled: sampled,
                 pending_total,
                 pending_max,
                 bytes_total,
                 bytes_max,
-            }
+            })
         });
 
     let scheduler_awake_workers = workers.iter().filter(|(_, idle)| !*idle).count();

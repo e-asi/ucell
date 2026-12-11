@@ -47,21 +47,84 @@ struct AlignedDupShard(StripedRwLock<DupShard>);
 
 struct DupShard {
     approx_bytes: u64,
-    table: HashTable<DupBucket>,
+    buckets: Vec<DupBucket>,
+    index: HashTable<usize>,
     live_rows: usize,
     has_tombstones: bool,
 }
 
 impl DupShard {
     fn new() -> Self {
-        Self { approx_bytes: 0, table: HashTable::new(), live_rows: 0, has_tombstones: false }
+        Self {
+            approx_bytes: 0,
+            buckets: Vec::new(),
+            index: HashTable::new(),
+            live_rows: 0,
+            has_tombstones: false,
+        }
+    }
+
+    #[inline(always)]
+    fn find_idx_row(&self, h: u64, schema: &RowSchema, row: &RowPayload) -> Option<usize> {
+        let buckets = &self.buckets;
+        self.index
+            .find(h, |&i| {
+                let b = &buckets[i];
+                b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, row)
+            })
+            .copied()
+    }
+
+    #[inline(always)]
+    fn find_idx_ref(&self, h: u64, schema: &RowSchema, key: KeyRef<'_>) -> Option<usize> {
+        let buckets = &self.buckets;
+        self.index
+            .find(h, |&i| {
+                let b = &buckets[i];
+                b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key)
+            })
+            .copied()
+    }
+
+    #[inline]
+    fn push_bucket(&mut self, h: u64, bucket: DupBucket) {
+        let idx = self.buckets.len();
+        self.buckets.push(bucket);
+        let buckets = &self.buckets;
+        self.index.insert_unique(h, idx, |&i| buckets[i].hash);
+    }
+
+    fn remove_bucket(&mut self, h: u64, idx: usize) -> DupBucket {
+        if let Ok(entry) = self.index.find_entry(h, |&i| i == idx) {
+            entry.remove();
+        }
+        let removed = self.buckets.swap_remove(idx);
+        if idx < self.buckets.len() {
+            let moved_hash = self.buckets[idx].hash;
+            let old_idx = self.buckets.len();
+            if let Some(slot) = self.index.find_mut(moved_hash, |&i| i == old_idx) {
+                *slot = idx;
+            }
+        }
+        removed
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        let buckets = &self.buckets;
+        for (i, b) in buckets.iter().enumerate() {
+            if !b.is_tombstone() {
+                self.index.insert_unique(b.hash, i, |&idx| buckets[idx].hash);
+            }
+        }
     }
 
     fn sweep_tombstones(&mut self) {
         if !self.has_tombstones {
             return;
         }
-        self.table.retain(|b| !b.is_tombstone());
+        self.buckets.retain(|b| !b.is_tombstone());
+        self.rebuild_index();
         self.has_tombstones = false;
     }
 }
@@ -134,15 +197,10 @@ impl EtsDuplicateBag {
         let new_bytes = row.approx_bytes() as u64;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
         let schema = &self.schema;
-        if let Some(bucket) = shard
-            .table
-            .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, &row))
-        {
-            bucket.rows.push(row);
+        if let Some(idx) = shard.find_idx_row(h, schema, &row) {
+            shard.buckets[idx].rows.push(row);
         } else {
-            shard
-                .table
-                .insert_unique(h, DupBucket::with_first(h, row), |b| b.hash);
+            shard.push_bucket(h, DupBucket::with_first(h, row));
         }
         shard.live_rows += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
@@ -155,16 +213,10 @@ impl EtsDuplicateBag {
         let new_bytes = row.approx_bytes() as u64;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
         let schema = &self.schema;
-        if shard
-            .table
-            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, &row))
-            .is_some()
-        {
+        if shard.find_idx_row(h, schema, &row).is_some() {
             return false;
         }
-        shard
-            .table
-            .insert_unique(h, DupBucket::with_first(h, row), |b| b.hash);
+        shard.push_bucket(h, DupBucket::with_first(h, row));
         shard.live_rows += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
         true
@@ -183,9 +235,8 @@ impl EtsDuplicateBag {
         let shard = self.shards[self.shard_idx(h)].0.read();
         let schema = &self.schema;
         Ok(shard
-            .table
-            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-            .map(|b| b.rows.clone())
+            .find_idx_ref(h, schema, key)
+            .map(|idx| shard.buckets[idx].rows.clone())
             .unwrap_or_default())
     }
 
@@ -198,12 +249,10 @@ impl EtsDuplicateBag {
         let h = self.hash_key_ref(key)?;
         let shard = self.shards[self.shard_idx(h)].0.read();
         let schema = &self.schema;
-        let Some(bucket) = shard
-            .table
-            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-        else {
+        let Some(idx) = shard.find_idx_ref(h, schema, key) else {
             return Ok(Vec::new());
         };
+        let bucket = &shard.buckets[idx];
         let mut out = Vec::with_capacity(bucket.rows.len());
         for r in &bucket.rows {
             out.push(r.get_col(schema, col)?);
@@ -216,10 +265,7 @@ impl EtsDuplicateBag {
         let h = self.hash_key_ref(key)?;
         let shard = self.shards[self.shard_idx(h)].0.read();
         let schema = &self.schema;
-        Ok(shard
-            .table
-            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-            .is_some())
+        Ok(shard.find_idx_ref(h, schema, key).is_some())
     }
 
     #[inline]
@@ -227,10 +273,7 @@ impl EtsDuplicateBag {
         let h = self.hash_key_ref(key)?;
         let shard = self.shards[self.shard_idx(h)].0.read();
         let schema = &self.schema;
-        Ok(shard
-            .table
-            .find(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-            .map_or(0, |b| b.rows.len()))
+        Ok(shard.find_idx_ref(h, schema, key).map_or(0, |idx| shard.buckets[idx].rows.len()))
     }
 
     pub fn take(&self, key: KeyRef<'_>) -> Result<Vec<RowPayload>, EtsError> {
@@ -238,27 +281,18 @@ impl EtsDuplicateBag {
         let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
         let schema = &self.schema;
+        let Some(idx) = shard.find_idx_ref(h, schema, key) else {
+            return Ok(Vec::new());
+        };
         if fixed {
-            let Some(bucket) = shard
-                .table
-                .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-            else {
-                return Ok(Vec::new());
-            };
-            let rows = std::mem::take(&mut bucket.rows);
+            let rows = std::mem::take(&mut shard.buckets[idx].rows);
             let freed: u64 = rows.iter().map(|r| r.approx_bytes() as u64).sum();
             shard.live_rows -= rows.len();
             shard.has_tombstones = true;
             shard.approx_bytes = shard.approx_bytes.saturating_sub(freed);
             return Ok(rows);
         }
-        let Ok(entry) = shard
-            .table
-            .find_entry(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_ref(schema, key))
-        else {
-            return Ok(Vec::new());
-        };
-        let (bucket, _) = entry.remove();
+        let bucket = shard.remove_bucket(h, idx);
         let freed: u64 = bucket.rows.iter().map(|r| r.approx_bytes() as u64).sum();
         shard.live_rows -= bucket.rows.len();
         shard.approx_bytes = shard.approx_bytes.saturating_sub(freed);
@@ -275,48 +309,26 @@ impl EtsDuplicateBag {
         let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
         let schema = &self.schema;
+        let Some(idx) = shard.find_idx_row(h, schema, row) else {
+            return 0;
+        };
         let mut freed = 0u64;
-        let removed;
-        if fixed {
-            let Some(bucket) = shard
-                .table
-                .find_mut(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, row))
-            else {
-                return 0;
-            };
-            let before = bucket.rows.len();
-            bucket.rows.retain(|r| {
-                if r.row_eq(schema, row) {
-                    freed += r.approx_bytes() as u64;
-                    false
-                } else {
-                    true
-                }
-            });
-            removed = before - bucket.rows.len();
-            if bucket.is_tombstone() {
-                shard.has_tombstones = true;
+        let bucket = &mut shard.buckets[idx];
+        let before = bucket.rows.len();
+        bucket.rows.retain(|r| {
+            if r.row_eq(schema, row) {
+                freed += r.approx_bytes() as u64;
+                false
+            } else {
+                true
             }
-        } else {
-            let Ok(mut entry) = shard
-                .table
-                .find_entry(h, |b| b.hash == h && !b.is_tombstone() && b.key_eq_row(schema, row))
-            else {
-                return 0;
-            };
-            let bucket = entry.get_mut();
-            let before = bucket.rows.len();
-            bucket.rows.retain(|r| {
-                if r.row_eq(schema, row) {
-                    freed += r.approx_bytes() as u64;
-                    false
-                } else {
-                    true
-                }
-            });
-            removed = before - bucket.rows.len();
-            if bucket.is_tombstone() {
-                entry.remove();
+        });
+        let removed = before - bucket.rows.len();
+        if bucket.is_tombstone() {
+            if fixed {
+                shard.has_tombstones = true;
+            } else {
+                shard.remove_bucket(h, idx);
             }
         }
         shard.live_rows -= removed;
@@ -329,7 +341,8 @@ impl EtsDuplicateBag {
         for s in self.shards.iter() {
             let mut shard = s.0.write();
             total += shard.live_rows;
-            shard.table.clear();
+            shard.buckets.clear();
+            shard.index.clear();
             shard.live_rows = 0;
             shard.approx_bytes = 0;
             shard.has_tombstones = false;
@@ -341,11 +354,24 @@ impl EtsDuplicateBag {
         if fix {
             self.fix_count.fetch_add(1, Ordering::AcqRel);
         } else {
-            let prev = self.fix_count.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                for s in self.shards.iter() {
-                    let mut shard = s.0.write();
-                    shard.sweep_tombstones();
+            let mut cur = self.fix_count.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.fix_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if cur == 1 {
+                            for s in self.shards.iter() {
+                                let mut shard = s.0.write();
+                                shard.sweep_tombstones();
+                            }
+                        }
+                        break;
+                    }
+                    Err(next) => cur = next,
                 }
             }
         }
@@ -366,10 +392,13 @@ impl EtsDuplicateBag {
     ) -> Option<(DupBagCursor, Vec<RowPayload>)> {
         for shard_idx in start_shard..self.shards.len() {
             let shard = self.shards[shard_idx].0.read();
-            let skip = if shard_idx == start_shard { start_bucket } else { 0 };
-            for (i, bucket) in shard.table.iter().enumerate().skip(skip) {
+            let b_start = if shard_idx == start_shard { start_bucket } else { 0 };
+            if b_start >= shard.buckets.len() {
+                continue;
+            }
+            for (rel, bucket) in shard.buckets[b_start..].iter().enumerate() {
                 if !bucket.is_tombstone() {
-                    return Some((DupBagCursor { shard: shard_idx, bucket: i }, bucket.rows.clone()));
+                    return Some((DupBagCursor { shard: shard_idx, bucket: b_start + rel }, bucket.rows.clone()));
                 }
             }
         }
@@ -382,7 +411,7 @@ impl EtsDuplicateBag {
     {
         for s in self.shards.iter() {
             let shard = s.0.read();
-            for bucket in shard.table.iter() {
+            for bucket in &shard.buckets {
                 for row in &bucket.rows {
                     acc = f(row, acc);
                 }
@@ -395,7 +424,7 @@ impl EtsDuplicateBag {
         let mut out = Vec::with_capacity(self.len());
         for s in self.shards.iter() {
             let shard = s.0.read();
-            for bucket in shard.table.iter() {
+            for bucket in &shard.buckets {
                 out.extend(bucket.rows.iter().cloned());
             }
         }
@@ -410,7 +439,7 @@ impl EtsDuplicateBag {
         let schema = &self.schema;
         for s in self.shards.iter() {
             let shard = s.0.read();
-            for bucket in shard.table.iter() {
+            for bucket in &shard.buckets {
                 for row in &bucket.rows {
                     if filter.matches(schema, row) {
                         out.push(row.clone());
@@ -425,24 +454,37 @@ impl EtsDuplicateBag {
     }
 
     /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at shard 0).
-    /// Cursor layout: `(shard_idx << 52) | (bucket_idx << 26) | row_in_bucket` for O(1) intra-bucket resume.
+    /// Cursor layout adapts shard bit-width to `self.shards.len()` (exact power-of-two) and uses O(1)
+    /// direct slice indexing into both `shard.buckets` and `bucket.rows`.
     pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
-        const BUCKET_MASK: u64 = (1 << 26) - 1;
         let mut out = Vec::new();
         if limit == 0 {
             return super::SelectPage { rows: out, continuation: None };
         }
-        let start_shard = (cursor >> 52) as usize;
-        let start_bucket = ((cursor >> 26) & BUCKET_MASK) as usize;
-        let start_row = (cursor & BUCKET_MASK) as usize;
-        let schema = &self.schema;
         let shard_count = self.shards.len();
+        let shard_bits = shard_count.trailing_zeros();
+        let rem_bits = 64 - shard_bits;
+        let bucket_bits = rem_bits / 2;
+        let row_bits = rem_bits - bucket_bits;
+        let shard_shift = bucket_bits + row_bits;
+        let bucket_mask = (1u64 << bucket_bits) - 1;
+        let row_mask = (1u64 << row_bits) - 1;
+        let encode_cursor = |s: usize, b: usize, r: usize| -> u64 {
+            let s_part = if shard_bits == 0 { 0 } else { (s as u64) << shard_shift };
+            s_part | ((b as u64) << row_bits) | (r as u64)
+        };
+        let start_shard = if shard_bits == 0 { 0 } else { (cursor >> shard_shift) as usize };
+        let start_bucket = ((cursor >> row_bits) & bucket_mask) as usize;
+        let start_row = (cursor & row_mask) as usize;
+        let schema = &self.schema;
         for s_idx in start_shard..shard_count {
             let shard = self.shards[s_idx].0.read();
-            let b_skip = if s_idx == start_shard { start_bucket } else { 0 };
-            let mut b_iter = shard.table.iter().skip(b_skip).enumerate().peekable();
-            while let Some((b_rel, bucket)) = b_iter.next() {
-                let b_idx = b_skip + b_rel;
+            let b_start = if s_idx == start_shard { start_bucket } else { 0 };
+            if b_start >= shard.buckets.len() {
+                continue;
+            }
+            for (b_rel, bucket) in shard.buckets[b_start..].iter().enumerate() {
+                let b_idx = b_start + b_rel;
                 let r_start = if s_idx == start_shard && b_rel == 0 { start_row } else { 0 };
                 if r_start >= bucket.rows.len() {
                     continue;
@@ -453,11 +495,11 @@ impl EtsDuplicateBag {
                         out.push(row.clone());
                         if out.len() >= limit {
                             let next_cursor = if r_idx + 1 < bucket.rows.len() {
-                                Some(((s_idx as u64) << 52) | ((b_idx as u64) << 26) | ((r_idx + 1) as u64))
-                            } else if b_iter.peek().is_some() {
-                                Some(((s_idx as u64) << 52) | (((b_idx + 1) as u64) << 26))
+                                Some(encode_cursor(s_idx, b_idx, r_idx + 1))
+                            } else if b_idx + 1 < shard.buckets.len() {
+                                Some(encode_cursor(s_idx, b_idx + 1, 0))
                             } else if s_idx + 1 < shard_count {
-                                Some(((s_idx + 1) as u64) << 52)
+                                Some(encode_cursor(s_idx + 1, 0, 0))
                             } else {
                                 None
                             };
@@ -486,7 +528,7 @@ impl EtsDuplicateBag {
         let schema = &self.schema;
         for s in self.shards.iter() {
             let shard = s.0.read();
-            for bucket in shard.table.iter() {
+            for bucket in &shard.buckets {
                 for row in &bucket.rows {
                     if filter.matches(schema, row) {
                         out.push(project_cols(schema, row, cols)?);
@@ -505,7 +547,7 @@ impl EtsDuplicateBag {
         let schema = &self.schema;
         for s in self.shards.iter() {
             let shard = s.0.read();
-            for bucket in shard.table.iter() {
+            for bucket in &shard.buckets {
                 for row in &bucket.rows {
                     if filter.matches(schema, row) {
                         count += 1;
@@ -524,7 +566,7 @@ impl EtsDuplicateBag {
             let mut shard = s.0.write();
             let mut local_freed = 0u64;
             let mut local_del = 0usize;
-            for bucket in shard.table.iter_mut() {
+            for bucket in &mut shard.buckets {
                 let before = bucket.rows.len();
                 bucket.rows.retain(|row| {
                     if filter.matches(schema, row) {
@@ -543,7 +585,8 @@ impl EtsDuplicateBag {
                 if fixed {
                     shard.has_tombstones = true;
                 } else {
-                    shard.table.retain(|b| !b.is_tombstone());
+                    shard.buckets.retain(|b| !b.is_tombstone());
+                    shard.rebuild_index();
                 }
             }
         }
@@ -573,5 +616,4 @@ impl EtsDuplicateBag {
             fixed: self.fix_count.load(Ordering::Acquire) > 0,
         }
     }
-
 }

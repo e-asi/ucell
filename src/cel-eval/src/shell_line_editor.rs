@@ -168,7 +168,7 @@ mod unix {
                 raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
                 raw.c_cc[libc::VMIN] = 1;
                 raw.c_cc[libc::VTIME] = 0;
-                if libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) != 0 {
+                if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(Self { fd, original: orig })
@@ -179,7 +179,7 @@ mod unix {
     impl Drop for RawModeGuard {
         fn drop(&mut self) {
             unsafe {
-                let _ = libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
             }
         }
     }

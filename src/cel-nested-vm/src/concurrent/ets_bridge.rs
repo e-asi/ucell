@@ -480,6 +480,11 @@ fn with_key_ref<R>(
     val: &Value,
     f: impl FnOnce(KeyRef<'_>) -> Result<R, String>,
 ) -> Result<R, String> {
+    if matches!(schema.key_kind, KeyKind::SingleTerm { .. }) {
+        let encoded = value_to_var(VarKind::Term, val)
+            .ok_or_else(|| "ets key type mismatch".to_string())?;
+        return f(KeyRef::Term(encoded.as_slice()));
+    }
     let decoded_tuple: Vec<Value>;
     let unwrapped_val: &Value = match val {
         Value::Variant { tag: 8 | 9, payload: Some(inner) } => {
@@ -506,26 +511,37 @@ fn with_key_ref<R>(
         }
         (KeyKind::SingleBytes { .. }, Value::Text(s)) => f(KeyRef::Bytes(s.as_bytes())),
         (KeyKind::SingleBytes { .. }, Value::Bytes(b)) => f(KeyRef::Bytes(b)),
-        (KeyKind::SingleTerm { .. }, Value::Bytes(b)) => f(KeyRef::Term(b)),
-        (KeyKind::SingleTerm { .. }, Value::Text(s)) => f(KeyRef::Term(s.as_bytes())),
         (KeyKind::Tuple(descs), Value::Record(items)) if descs.len() == items.len() => {
-            let mut atoms = Vec::with_capacity(items.len());
+            let mut term_bufs: Vec<Option<SmallBytes>> = Vec::with_capacity(items.len());
             for (desc, item) in descs.iter().zip(items.iter()) {
-                let atom = match (desc.slot, unwrap_term_scalar(item)) {
-                    (ColSlot::Fixed { kind: ScalarKind::I64, .. }, Value::I64(v)) => {
-                        KeyAtom::I64(*v)
+                if matches!(desc.slot, ColSlot::Var { kind: VarKind::Term, .. }) {
+                    let encoded = value_to_var(VarKind::Term, item)
+                        .ok_or_else(|| "ets composite tuple key element type mismatch".to_string())?;
+                    term_bufs.push(Some(encoded));
+                } else {
+                    term_bufs.push(None);
+                }
+            }
+            let mut atoms = Vec::with_capacity(items.len());
+            for (idx, (desc, item)) in descs.iter().zip(items.iter()).enumerate() {
+                let atom = if let Some(encoded) = term_bufs[idx].as_ref() {
+                    KeyAtom::Term(encoded.as_slice())
+                } else {
+                    match (desc.slot, unwrap_term_scalar(item)) {
+                        (ColSlot::Fixed { kind: ScalarKind::I64, .. }, Value::I64(v)) => {
+                            KeyAtom::I64(*v)
+                        }
+                        (ColSlot::Fixed { kind: ScalarKind::F64, .. }, Value::Float(FloatValue::F64(bits))) => {
+                            KeyAtom::F64(f64::from_bits(*bits))
+                        }
+                        (ColSlot::Fixed { .. }, Value::U64(v)) => KeyAtom::U64(*v),
+                        (ColSlot::Fixed { .. }, Value::Bool(b)) => KeyAtom::U64(u64::from(*b)),
+                        (ColSlot::Fixed { .. }, Value::Atom(a)) => KeyAtom::U64(a.raw()),
+                        (ColSlot::Fixed { .. }, Value::Char(c)) => KeyAtom::U64(*c as u64),
+                        (ColSlot::Var { .. }, Value::Bytes(b)) => KeyAtom::Bytes(b),
+                        (ColSlot::Var { .. }, Value::Text(s)) => KeyAtom::Bytes(s.as_bytes()),
+                        _ => return Err("ets composite tuple key element type mismatch".into()),
                     }
-                    (ColSlot::Fixed { kind: ScalarKind::F64, .. }, Value::Float(FloatValue::F64(bits))) => {
-                        KeyAtom::F64(f64::from_bits(*bits))
-                    }
-                    (ColSlot::Fixed { .. }, Value::U64(v)) => KeyAtom::U64(*v),
-                    (ColSlot::Fixed { .. }, Value::Bool(b)) => KeyAtom::U64(u64::from(*b)),
-                    (ColSlot::Fixed { .. }, Value::Atom(a)) => KeyAtom::U64(a.raw()),
-                    (ColSlot::Fixed { .. }, Value::Char(c)) => KeyAtom::U64(*c as u64),
-                    (ColSlot::Var { kind: VarKind::Term, .. }, Value::Bytes(b)) => KeyAtom::Term(b),
-                    (ColSlot::Var { .. }, Value::Bytes(b)) => KeyAtom::Bytes(b),
-                    (ColSlot::Var { .. }, Value::Text(s)) => KeyAtom::Bytes(s.as_bytes()),
-                    _ => return Err("ets composite tuple key element type mismatch".into()),
                 };
                 atoms.push(atom);
             }
@@ -593,6 +609,37 @@ fn split_outside_quotes<'a>(input: &'a str, sep: &str) -> Vec<&'a str> {
     parts
 }
 
+fn split_once_outside_quotes<'a>(input: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let mut quote: Option<u8> = None;
+    let bytes = input.as_bytes();
+    let sep_bytes = sep.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + sep_bytes.len() <= bytes.len() && &bytes[i..i + sep_bytes.len()] == sep_bytes {
+            return Some((&input[..i], &input[i + sep_bytes.len()..]));
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(super) fn parse_row_filter(schema: &RowSchema, spec: &str) -> Result<RowFilter, String> {
     let s = spec.trim();
     if s.is_empty() || s == "*" || s == "true" {
@@ -627,7 +674,7 @@ pub(super) fn parse_row_filter(schema: &RowSchema, spec: &str) -> Result<RowFilt
         (">", CmpOp::Gt),
     ];
     for (tok, op) in ops {
-        if let Some((lhs, rhs)) = s.split_once(tok) {
+        if let Some((lhs, rhs)) = split_once_outside_quotes(s, tok) {
             let col: usize = lhs
                 .trim()
                 .strip_prefix("col")
@@ -1160,7 +1207,12 @@ pub(super) fn execute_duplicate_bag(
             }
         }),
         ("delete_object", [row]) => {
-            Ok(Value::U64(table.delete_object(&value_to_row(schema, row)?) as u64))
+            let removed = table.delete_object(&value_to_row(schema, row)?);
+            if expects_bool_result(expected) {
+                Ok(Value::Bool(removed > 0))
+            } else {
+                Ok(Value::U64(removed as u64))
+            }
         }
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -1555,6 +1607,89 @@ mod tests {
             &mut owned, Some(&bool_res),
         ).unwrap() else { panic!("expected reply") };
         assert_eq!(del_miss, Value::Bool(false));
-        
+    }
+
+    #[test]
+    fn term_primary_key_duplicate_bag_delete_object_and_quoted_filter_ops() {
+        let reg = Registry::default();
+        let owner = 1u64;
+        use celc_mir::sum_layout::ValueShape;
+        let bool_res = ValueShape::Result(Box::new(ValueShape::Bool), Box::new(ValueShape::HeapText));
+        let scope = Weak::new();
+        let mut owned = false;
+
+        // 1. Single Term primary key (term:str("abc")) insert -> member & lookup succeed
+        let term_set = match exec(&reg, owner, "new_set", vec![Value::Text("Term,u64".into()), Value::U64(0)]) {
+            Value::U64(id) => id,
+            other => panic!("expected u64, got {other:?}"),
+        };
+        let key_abc = Value::Variant { tag: 6, payload: Some(Box::new(Value::Text("abc".into()))) };
+        assert_eq!(
+            exec(&reg, owner, "insert", vec![Value::U64(term_set), Value::Record(vec![key_abc.clone(), Value::U64(42)])]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            exec(&reg, owner, "member", vec![Value::U64(term_set), key_abc.clone()]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            exec(&reg, owner, "lookup_element", vec![Value::U64(term_set), key_abc.clone(), Value::U64(1)]),
+            Value::Some(Box::new(Value::U64(42)))
+        );
+
+        // 2. Composite tuple primary key containing a Term column
+        let comp_set = match exec(&reg, owner, "new_tuple_key", vec![
+            Value::Text("set".into()),
+            Value::Text("u64,Term,u64".into()),
+            Value::Vector { capacity: 2, elements: vec![Value::U64(0), Value::U64(1)].into() },
+        ]) {
+            Value::U64(id) => id,
+            other => panic!("expected u64, got {other:?}"),
+        };
+        let comp_key = Value::Record(vec![Value::U64(7), key_abc.clone()]);
+        assert_eq!(
+            exec(&reg, owner, "insert", vec![Value::U64(comp_set), Value::Record(vec![Value::U64(7), key_abc.clone(), Value::U64(99)])]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            exec(&reg, owner, "member", vec![Value::U64(comp_set), comp_key]),
+            Value::Bool(true)
+        );
+
+        // 3. duplicate_bag delete_object returns bool when stdlib signature expects Result<bool, String>
+        let dbag = match exec(&reg, owner, "new_duplicate_bag", vec![Value::Text("u64,u64".into()), Value::U64(0)]) {
+            Value::U64(id) => id,
+            other => panic!("expected u64, got {other:?}"),
+        };
+        let row = Value::Record(vec![Value::U64(1), Value::U64(10)]);
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(dbag), row.clone()]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(dbag), row.clone()]), Value::Bool(true));
+        let Action::Reply(del_hit) = reg.execute_with_shape(
+            owner, &scope, "ets", "delete_object",
+            &mut [Value::U64(dbag), row.clone()],
+            &mut owned, Some(&bool_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(del_hit, Value::Bool(true));
+        let Action::Reply(del_miss) = reg.execute_with_shape(
+            owner, &scope, "ets", "delete_object",
+            &mut [Value::U64(dbag), row],
+            &mut owned, Some(&bool_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(del_miss, Value::Bool(false));
+
+        // 4. ETS filter comparison operators inside quotes are not split
+        let schema = cel_table::ets::RowSchema::new(
+            &[
+                cel_table::ets::ColType::Fixed(cel_table::ets::ScalarKind::U64),
+                cel_table::ets::ColType::Var(cel_table::ets::VarKind::String),
+            ],
+            0,
+        );
+        let parsed = super::parse_row_filter(&schema, r#"col1 ^= "a==""#).expect("quoted == inside ^= literal");
+        assert!(matches!(
+            parsed,
+            cel_table::ets::RowFilter::ColBytes { col: 1, op: cel_table::ets::CmpOp::StartsWith, ref value }
+                if value.as_slice() == b"a=="
+        ));
     }
 }

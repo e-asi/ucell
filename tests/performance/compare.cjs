@@ -63,7 +63,16 @@ function compareRuns(baseDirInput, curDirInput, opts = {}) {
 
     const allKeys = [...new Set([...Object.keys(base.metrics), ...Object.keys(cur.metrics)])];
     const rows = [];
-    const summary = { improved: 0, regressed: 0, flat: 0, added: 0, removed: 0, total: allKeys.length };
+    const summary = {
+        improved: 0,
+        regressed: 0,
+        flat: 0,
+        added: 0,
+        removed: 0,
+        total: allKeys.length,
+        baseline_count: Object.keys(base.metrics).length,
+        current_count: Object.keys(cur.metrics).length,
+    };
 
     for (const key of allKeys) {
         const b = base.metrics[key] || null;
@@ -234,9 +243,20 @@ if (require.main === module) {
             fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
             fs.writeFileSync(opts.jsonOut, JSON.stringify(result, null, 2) + '\n', 'utf8');
         }
-        if (opts.failOnRegression && result.summary.regressed > 0) {
-            console.error(`compare.cjs: ${result.summary.regressed} metric(s) regressed beyond ${result.threshold_pct}%`);
-            process.exit(1);
+        if (opts.failOnRegression) {
+            if (result.summary.current_count === 0) {
+                console.error('compare.cjs: current run contains 0 metrics; refusing to pass regression gate');
+                process.exit(1);
+            }
+            const matched = result.summary.improved + result.summary.regressed + result.summary.flat;
+            if (result.summary.baseline_count > 0 && matched === 0) {
+                console.error('compare.cjs: 0 baseline metrics matched in current run; refusing to pass regression gate');
+                process.exit(1);
+            }
+            if (result.summary.regressed > 0) {
+                console.error(`compare.cjs: ${result.summary.regressed} metric(s) regressed beyond ${result.threshold_pct}%`);
+                process.exit(1);
+            }
         }
     } catch (err) {
         console.error(`compare.cjs error: ${err.message}`);

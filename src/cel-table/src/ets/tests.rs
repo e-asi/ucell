@@ -479,3 +479,78 @@ fn fixed_table_delete_and_reinsert_never_reuses_version() {
     assert!(set.compare_exchange(v2, RowPayload::build(&schema, &[1, 30], &[]).unwrap()));
     set.safe_fixtable(false);
 }
+
+#[test]
+fn select_replace_bumps_version_and_rejects_stale_cas() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    assert!(set.insert(RowPayload::build(&schema, &[1, 10], &[]).unwrap()));
+    assert!(set.update_element(KeyRef::U64(1), 1, CellValue::Scalar(20)).unwrap());
+    assert!(set.update_element(KeyRef::U64(1), 1, CellValue::Scalar(30)).unwrap());
+    let (v_before, _) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+
+    let replaced = set
+        .select_replace(
+            &RowFilter::ColScalar { col: 0, op: CmpOp::Eq, value: 1 },
+            &[(1, CellValue::Scalar(40))],
+        )
+        .unwrap();
+    assert_eq!(replaced, 1);
+
+    let (v_after, row_after) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+    assert_ne!(v_before, v_after, "select_replace must advance row version");
+    assert_eq!(row_after.fixed_at(1), 40);
+    assert!(
+        !set.compare_exchange(v_before, RowPayload::build(&schema, &[1, 999], &[]).unwrap()),
+        "stale version must not overwrite select_replace update"
+    );
+    assert!(set.compare_exchange(v_after, RowPayload::build(&schema, &[1, 50], &[]).unwrap()));
+}
+
+#[test]
+fn bag_and_duplicate_bag_select_page_with_8192_shards_no_wraparound() {
+    use std::collections::HashSet;
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)], 0));
+    let bag = EtsBag::with_shards(Arc::clone(&schema), 8192);
+    let dbag = EtsDuplicateBag::with_shards(Arc::clone(&schema), 8192);
+    for k in 1u64..=64 {
+        assert!(bag.insert(RowPayload::build(&schema, &[k, k * 10], &[]).unwrap()));
+        assert!(dbag.insert(RowPayload::build(&schema, &[k, k * 10], &[]).unwrap()));
+    }
+
+    let mut seen_bag = HashSet::new();
+    let mut cursor = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = bag.select_page(&RowFilter::True, 1, cursor);
+        pages += 1;
+        assert!(pages <= 80, "bag select_page wrapped around into infinite/repeated loop");
+        for r in &page.rows {
+            let k = r.fixed_at(0);
+            assert!(seen_bag.insert(k), "bag select_page returned duplicate key {k}");
+        }
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(seen_bag.len(), 64);
+
+    let mut seen_dbag = HashSet::new();
+    let mut cursor = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = dbag.select_page(&RowFilter::True, 1, cursor);
+        pages += 1;
+        assert!(pages <= 80, "duplicate_bag select_page wrapped around into infinite/repeated loop");
+        for r in &page.rows {
+            let k = r.fixed_at(0);
+            assert!(seen_dbag.insert(k), "duplicate_bag select_page returned duplicate key {k}");
+        }
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(seen_dbag.len(), 64);
+}

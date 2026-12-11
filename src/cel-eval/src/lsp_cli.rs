@@ -875,6 +875,24 @@ fn path_to_uri(path: &Path) -> String {
     format_path_as_file_uri(&abs.to_string_lossy())
 }
 
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-' | b'_' | b'.' | b'~' | b':' | b'@'
+                    | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn format_path_as_file_uri(raw: &str) -> String {
     let stripped = raw
         .strip_prefix(r"\\?\UNC\")
@@ -882,10 +900,13 @@ fn format_path_as_file_uri(raw: &str) -> String {
         .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
         .unwrap_or_else(|| raw.to_string());
     let s = stripped.replace('\\', "/");
-    if s.starts_with('/') {
-        format!("file://{s}")
+    let encoded = percent_encode_uri_path(&s);
+    if encoded.starts_with("//") {
+        format!("file:{encoded}")
+    } else if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{s}")
+        format!("file:///{encoded}")
     }
 }
 
@@ -1163,5 +1184,23 @@ mod tests {
         assert!(!labels.contains(&"hidden"), "private hidden leaked into {labels:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_path_as_file_uri_percent_encodes_hash_and_special_chars() {
+        assert_eq!(
+            format_path_as_file_uri("/tmp/proj#1/my file?.cer"),
+            "file:///tmp/proj%231/my%20file%3F.cer"
+        );
+        assert_eq!(
+            format_path_as_file_uri(r"\\?\C:\proj#1\helper.cer"),
+            "file:///C:/proj%231/helper.cer"
+        );
+        assert_eq!(
+            format_path_as_file_uri(r"\\?\UNC\srv\share#1\a.cer"),
+            "file://srv/share%231/a.cer"
+        );
+        let decoded = uri_to_path("file:///tmp/proj%231/helper.cer").unwrap();
+        assert_eq!(decoded, std::path::PathBuf::from("/tmp/proj#1/helper.cer"));
     }
 }

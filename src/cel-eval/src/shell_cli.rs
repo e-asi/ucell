@@ -617,18 +617,61 @@ where
     (result, quit_requested)
 }
 
+fn apply_type_ahead(
+    bytes: &[u8],
+    draft: &mut String,
+    requests: &mut std::collections::VecDeque<String>,
+    session: &Session,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut saw_newline = false;
+    for ch in decoded.chars() {
+        match ch {
+            '\r' | '\n' => {
+                draft.push('\n');
+                saw_newline = true;
+            }
+            '\x08' | '\x7f' => {
+                draft.pop();
+            }
+            '\t' => draft.push('\t'),
+            c if !c.is_control() => draft.push(c),
+            _ => {}
+        }
+    }
+    if saw_newline {
+        if input::in_legacy_block(draft) {
+            if input::legacy_body(draft).is_some() {
+                requests.push_back(std::mem::take(draft));
+            }
+        } else if input::line_command(draft, session) {
+            requests.push_back(std::mem::take(draft));
+        } else {
+            let parts = input::frames(draft, session);
+            for range in parts.requests {
+                requests.push_back(draft[range].trim_start().to_owned());
+            }
+            draft.drain(..parts.tail);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn submit_interactive_unix(
     session: &mut Session,
     source: &str,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>, bool) {
+) -> (std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>, bool, Vec<u8>) {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
     cancel.store(false, Ordering::Release);
     let running = AtomicBool::new(true);
     let started = std::time::Instant::now();
     let mut quit_requested = false;
+    let mut type_ahead = Vec::new();
     let stdin_fd = io::stdin().as_raw_fd();
 
     struct RunningGuard<'a>(&'a AtomicBool);
@@ -644,7 +687,8 @@ fn submit_interactive_unix(
             session.submit_with_shape(source)
         });
 
-        // Defer raw-mode entry briefly so fast submissions do not consume type-ahead input.
+        // Defer raw-mode entry briefly; once in raw mode (TCSANOW), buffer any non-control
+        // bytes so type-ahead input typed during long tasks is preserved for the next prompt.
         let mut raw_guard: Option<super::shell_line_editor::RawModeGuard> = None;
         while running.load(Ordering::Acquire) && !worker.is_finished() {
             if raw_guard.is_none() && started.elapsed() >= Duration::from_millis(120) {
@@ -660,7 +704,10 @@ fn submit_interactive_unix(
             let trigger = match byte {
                 0x07 => JclTrigger::CtrlG,
                 0x03 => JclTrigger::CtrlC,
-                _ => continue,
+                other => {
+                    type_ahead.push(other);
+                    continue;
+                }
             };
             // Drop raw mode while reading cooked JCL command lines.
             raw_guard = None;
@@ -695,7 +742,7 @@ fn submit_interactive_unix(
     });
 
     cancel.store(false, Ordering::Release);
-    (result, quit_requested)
+    (result, quit_requested, type_ahead)
 }
 
 pub(super) fn run(parsed: Arguments) -> i32 {
@@ -891,15 +938,18 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             _ if source.trim_start().starts_with(':') => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "unknown Shell command; use help()")]),
             _ => {
                 #[cfg(unix)]
-                let (sub_res, quit_after) = if interactive {
+                let (sub_res, quit_after, type_ahead) = if interactive {
                     submit_interactive_unix(&mut session, source, &eval_cancel)
                 } else {
-                    (session.submit_with_shape(source), false)
+                    (session.submit_with_shape(source), false, Vec::new())
                 };
                 #[cfg(not(unix))]
-                let (sub_res, quit_after) = (session.submit_with_shape(source), false);
+                let (sub_res, quit_after, type_ahead) = (session.submit_with_shape(source), false, Vec::new());
                 if quit_after {
                     return 0;
+                }
+                if !type_ahead.is_empty() {
+                    apply_type_ahead(&type_ahead, &mut draft, &mut requests, &session);
                 }
                 sub_res.map(|(execution, shape)| {
                     raw_shape = shape;
@@ -1247,5 +1297,23 @@ mod maybe_boundary_tests{
         let after_loop = session.submit("call(c, Counter::Inc()).").unwrap();
         assert_eq!(after_loop.outcome.error, None, "{:?}", after_loop.outcome);
         assert_eq!(after_loop.outcome.reply, Some(celc_mir::sum_layout::Value::U64(3)));
+    }
+
+    #[test]
+    fn apply_type_ahead_preserves_partial_and_complete_commands() {
+        let session = crate::shell::Session::new(crate::shell::Config::default()).unwrap();
+        let mut draft = String::new();
+        let mut requests = std::collections::VecDeque::new();
+
+        // Partial input stays in draft for the next line editor prompt.
+        super::apply_type_ahead(b"20 + ", &mut draft, &mut requests, &session);
+        assert_eq!(draft, "20 + ");
+        assert!(requests.is_empty());
+
+        // Backspace edits the draft, and Enter enqueues a complete request.
+        super::apply_type_ahead(b"23\x7f2.\r", &mut draft, &mut requests, &session);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].trim(), "20 + 22.");
+        assert!(draft.is_empty());
     }
 }
