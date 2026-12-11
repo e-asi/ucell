@@ -44,7 +44,7 @@ fn collect_expr_all_refs(expr: &Expr, out: &mut HashSet<String>) {
             out.insert(name.clone());
             for (_, v) in fields { collect_expr_all_refs(v, out); }
         }
-        Expr::Array(vals) => { for v in vals { collect_expr_all_refs(v, out); } }
+        Expr::Array(vals) => { out.insert("List".into()); for v in vals { collect_expr_all_refs(v, out); } }
         Expr::Group(v) => collect_expr_all_refs(v, out),
         Expr::Typed { ty, expression } => {
             collect_type_names(ty, out);
@@ -72,7 +72,7 @@ fn collect_expr_all_refs(expr: &Expr, out: &mut HashSet<String>) {
         Expr::BinaryLiteral(elems) => { for e in elems { collect_expr_all_refs(e, out); } }
         Expr::Comprehension { output, qualifiers, .. } => {
             match output {
-                celc_parser::ComprehensionOutput::List(e) => collect_expr_all_refs(e, out),
+                celc_parser::ComprehensionOutput::List(e) => { out.insert("List".into()); collect_expr_all_refs(e, out); }
                 celc_parser::ComprehensionOutput::Map { key, value } => {
                     collect_expr_all_refs(key, out);
                     collect_expr_all_refs(value, out);
