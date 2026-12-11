@@ -130,6 +130,8 @@ fn filename(root:&Path,module:&str)->Result<PathBuf>{
 struct Module{
  name:String,
  program:Program,
+ artifact_info:Option<String>,
+ module_info_attached:bool,
 }
 struct Loader<'a>{
  root:Option<PathBuf>,
@@ -214,6 +216,23 @@ impl<'a> Loader<'a>{
   }
   Ok(false)
  }
+ fn finalize_module_info(&mut self)->Result<()>{
+  if !self.needs_module_info{return Ok(());}
+  if !self.loaded.contains("std.term") && self.module_exists("std.term")? {
+   self.visit("std.term")?;
+  }
+  let has_term=self.loaded.contains("std.term");
+  for m in &mut self.modules{
+   if valid_module(&m.name) && !m.module_info_attached {
+    if has_term && m.name != "std.term" && !m.program.imports.iter().any(|i|i=="std.term") {
+     m.program.imports.push("std.term".into());
+    }
+    module_info::attach(&m.name,&mut m.program,m.artifact_info.as_deref())?;
+    m.module_info_attached=true;
+   }
+  }
+  Ok(())
+ }
  fn add_module(&mut self,module:&str,mut parsed:Program,artifact_info:Option<&str>)->Result<()>{
   let resolve = |name: &str| -> Result<String> {
    if standard_module(module).is_some() {
@@ -244,16 +263,18 @@ impl<'a> Loader<'a>{
    self.visit(dependency)?;
   }
   self.visiting.remove(module);
+  let mut module_info_attached=false;
   if valid_module(module) {
    if self.needs_module_info {
     module_info::attach(module,&mut parsed,artifact_info)?;
+    module_info_attached=true;
    } else {
     let _ = module_info::validate(module,&parsed,artifact_info)?;
    }
   }
   self.loaded.insert(module.into());
   self.modules.push(Module{
-   name:module.into(),program:parsed
+   name:module.into(),program:parsed,artifact_info:artifact_info.map(str::to_owned),module_info_attached
   });
   Ok(())
  }
@@ -868,12 +889,14 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
  let entry=module.as_deref().unwrap_or(anonymous);
  let mut loader=Loader{root:None,directories,in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.add_module(entry,program,None)?;
+ loader.finalize_module_info()?;
  let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
  Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
 }
 pub(crate) fn load_memory_library(modules:&BTreeMap<String,String>,root:&str)->Result<(Program,Vec<String>)>{
  let mut loader=Loader::from_sources(modules);
  loader.visit(root)?;
+ loader.finalize_module_info()?;
  let linked=link_modules(&loader.modules,root,false,Some(root))?;
  Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
@@ -888,7 +911,8 @@ pub fn load_memory_image(modules:&BTreeMap<String,String>,entry:&str,native_entr
  if !valid_module(entry){return fail("invalid root module");}
  let mut loader=Loader::from_sources(modules);
  loader.visit(entry)?;
- let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
+ loader.finalize_module_info()?;
+ let root_module=loader.modules.iter().rev().find(|m|m.name==entry).ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|
   match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
  ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
@@ -910,7 +934,8 @@ pub fn load_path_image(root:&Path,entry:&str,native_entry:bool,path:&code_path::
  if !root.is_dir(){return fail("project root must be a directory");}
  let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.visit(entry)?;
- let root_module=loader.modules.last().ok_or_else(||Error("empty module project".into()))?;
+ loader.finalize_module_info()?;
+ let root_module=loader.modules.iter().rev().find(|m|m.name==entry).ok_or_else(||Error("empty module project".into()))?;
  let entry_main=root_module.program.items.iter().find_map(|item|
   match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
  ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;

@@ -16,7 +16,8 @@ fn work(expr:&Expr)->bool{
  }
  has_try(expr)||matches!(bare(expr),Expr::Comprehension{..}if has_await(expr))||children(expr).into_iter().any(work)
 }
-pub(super) fn needed(body:&[Statement])->bool{body.iter().any(|s|expressions(s).into_iter().any(work)||needed(&bodies(s).into_iter().cloned().collect::<Vec<_>>()))}
+fn needed_stmt(s:&Statement)->bool{expressions(s).into_iter().any(work)||bodies(s).into_iter().any(needed_stmt)}
+pub(super) fn needed(body:&[Statement])->bool{body.iter().any(needed_stmt)}
 enum Action{Statement(Statement),Try{input:Expr,success:String,payload:String,failure:ast::MatchArm}}
 fn materialize(actions:Vec<Action>,mut rest:Vec<Statement>)->Vec<Statement>{for action in actions.into_iter().rev(){match action{
  Action::Statement(statement)=>rest.insert(0,statement),

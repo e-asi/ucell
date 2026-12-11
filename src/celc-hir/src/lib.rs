@@ -1522,8 +1522,9 @@ impl Context<'_>{
        }
       }
       Pattern::Integer(value)=>{
-       if !scrutinee_ty.is_integer()||(scrutinee_ty==Ty::U64&&*value<0)||
-        matches!(scrutinee_ty,Ty::Narrow(kind) if !kind.contains(i128::from(*value))){
+       if !scrutinee_ty.is_integer()
+        || (matches!(scrutinee_ty,Ty::U64|Ty::Wide(WideInt::U128))&&*value<0)
+        || matches!(scrutinee_ty,Ty::Narrow(kind) if !kind.contains(i128::from(*value))){
         self.diagnostics.push(err("PatternTypeMismatch",
          format!("integer pattern {value} for {scrutinee_ty:?}")));
        }
@@ -1533,7 +1534,7 @@ impl Context<'_>{
        }
       }
       Pattern::UnsignedInteger(value)=>{
-       if scrutinee_ty!=Ty::U64{
+       if !matches!(scrutinee_ty,Ty::U64|Ty::Wide(WideInt::U128|WideInt::I128)){
         self.diagnostics.push(err("PatternTypeMismatch",
          format!("unsigned integer pattern {value} for {scrutinee_ty:?}")));
        }
@@ -1946,15 +1947,36 @@ fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Ve
  if !diagnostics.is_empty(){return Err(diagnostics);}
  // Expression branches may check their locals while inferring an enclosing
  // statement. Annotate statement bodies by identity rather than visit order.
+ fn annotate_expr(expr:&mut Expr,types:&mut HashMap<*const Statement,Type>){
+  if let Expr::Case{scrutinee,arms}=expr{
+   annotate_expr(scrutinee,types);
+   for arm in arms{annotate(&mut arm.body,types);}
+   return;
+  }
+  celc_parser::ast_walk::children(expr,&mut |child|annotate_expr(child,types));
+ }
  fn annotate(body:&mut [Statement],types:&mut HashMap<*const Statement,Type>){
   for statement in body{
    let key=std::ptr::from_ref(&*statement);
    match statement{
-    Statement::Let{ty,..}=>{if ty.is_none(){*ty=types.remove(&key);}},
-    Statement::Block(body)|Statement::While{body,..}|Statement::For{body,..}=>annotate(body,types),
-    Statement::If{then_body,else_body,..}=>{annotate(then_body,types);annotate(else_body,types);},
-    Statement::Match{arms,..}=>for arm in arms{annotate(&mut arm.body,types);},
-    _=>{},
+    Statement::Let{ty,value,..}=>{
+     if ty.is_none(){*ty=types.remove(&key);}
+     annotate_expr(value,types);
+    }
+    Statement::Expr(value)|Statement::Return(Some(value))=>annotate_expr(value,types),
+    Statement::Block(body)=>annotate(body,types),
+    Statement::While{condition,body}=>{annotate_expr(condition,types);annotate(body,types);}
+    Statement::For{iterable,body,..}=>{annotate_expr(iterable,types);annotate(body,types);}
+    Statement::If{condition,then_body,else_body}=>{
+     annotate_expr(condition,types);
+     annotate(then_body,types);
+     annotate(else_body,types);
+    }
+    Statement::Match{scrutinee,arms}=>{
+     annotate_expr(scrutinee,types);
+     for arm in arms{annotate(&mut arm.body,types);}
+    }
+    Statement::Return(None)|Statement::Break|Statement::Continue=>{},
    }
   }
  }

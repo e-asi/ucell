@@ -226,6 +226,11 @@ fn transitive_fingerprint(loaded: &[String], sources: &BTreeMap<String, String>)
     names.dedup();
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in env!("CARGO_PKG_VERSION").as_bytes().iter().chain(std::iter::once(&0xfeu8)) {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b).wrapping_add(0x9e3779b97f4a7c15);
+    }
     let mut total_bytes: u64 = 0;
     for dep in names {
         let src = sources.get(dep).map(String::as_str).unwrap_or("");

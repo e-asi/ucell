@@ -83,7 +83,8 @@ pub fn interpolation_end(input:&str,start:usize)->Result<usize,&'static str>{
       else{pos+=1;}
      }
      if comments!=0{return Err("unterminated comment in string interpolation");}
-    }else if tail.starts_with(b"r\""){
+    }else if tail.starts_with(b"r\"")
+     && (pos==start||!(bytes[pos-1].is_ascii_alphanumeric()||bytes[pos-1]==b'_')){
      stack.push(Mode::Quoted(b"\"",true));pos+=2;
     }else if tail.starts_with(b"\"\"\""){
      stack.push(Mode::Quoted(b"\"\"\"",false));pos+=3;

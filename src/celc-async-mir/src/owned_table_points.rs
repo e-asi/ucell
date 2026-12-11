@@ -261,8 +261,7 @@ fn collect_helper_awaits(
             return;
         }
     }
-    let mut clone_expr = expr.clone();
-    ast::ast_walk::children(&mut clone_expr, &mut |child| {
+    ast::ast_walk::visit_children(expr, &mut |child| {
         collect_helper_awaits(child, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
     });
 }
@@ -276,8 +275,7 @@ fn body_only_inline_awaits(
     let mut ok = true;
     let mut found_point = false;
     let mut found_non_close = false;
-    let mut body_copy = body.to_vec();
-    ast::ast_walk::block(&mut body_copy, &mut |expr| {
+    ast::ast_walk::visit_block(body, &mut |expr| {
         collect_helper_awaits(expr, table_forwarders, p4_forwarders, inline_helpers, &mut ok, &mut found_point, &mut found_non_close);
     });
     (ok && found_point, found_non_close)

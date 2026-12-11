@@ -247,7 +247,7 @@ impl<'a> SnapshotLoader<'a> {
         } else {
             let _ = module_info::validate(module,&program,artifact_info.as_deref())?;
         }
-        self.modules.push(Module { name: module.into(), program });
+        self.modules.push(Module { name: module.into(), program, artifact_info: None, module_info_attached: false });
         Ok(())
     }
 }
@@ -633,7 +633,7 @@ impl Snapshot {
         }
         let mut shell_program = program.clone();
         shell_program.imports = self.imports.clone();
-        let module = Module { name: SHELL_MODULE.into(), program: shell_program };
+        let module = Module { name: SHELL_MODULE.into(), program: shell_program, artifact_info: None, module_info_attached: false };
         let resolver = Resolver { module: &module, functions: &self.functions, types: &self.types,
             allow_async: true, trusted_types: Some(&self.trusted_types),
             local_functions: Some(&function_table), local_types: Some(&type_table),

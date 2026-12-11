@@ -1544,24 +1544,53 @@ fn specialize_inner(program:&Program)->Result<Program>{
   )).collect::<Result<Vec<_>>>()?;
   instance.output=original.output.as_ref()
    .map(|ty|substitute(ty,&bindings)).transpose()?;
+  fn substitute_expr_types(
+   expr:&mut Expr,bindings:&HashMap<String,String>
+  )->Result<()>{
+   if let Expr::Case{scrutinee,arms}=expr{
+    substitute_expr_types(scrutinee,bindings)?;
+    for arm in arms{substitute_body_types(&mut arm.body,bindings)?;}
+    return Ok(());
+   }
+   let mut err:Option<Error>=None;
+   celc_parser::ast_walk::children(expr,&mut |child|{
+    if err.is_none(){
+     if let Err(e)=substitute_expr_types(child,bindings){err=Some(e);}
+    }
+   });
+   if let Some(e)=err{return Err(e);}
+   Ok(())
+  }
   fn substitute_body_types(
    body:&mut [Statement],bindings:&HashMap<String,String>
   )->Result<()>{
    for stmt in body{
     match stmt{
-      Statement::Let{ty:Some(t),..}=>{
-       *t=substitute(t,bindings)?;
+      Statement::Let{ty,value,..}=>{
+       if let Some(t)=ty{*t=substitute(t,bindings)?;}
+       substitute_expr_types(value,bindings)?;
       }
-     Statement::Block(body)|Statement::While{body,..}|Statement::For{body,..}=>
-      substitute_body_types(body,bindings)?,
-     Statement::If{then_body,else_body,..}=>{
+     Statement::Expr(value)|Statement::Return(Some(value))=>
+      substitute_expr_types(value,bindings)?,
+     Statement::Block(body)=>substitute_body_types(body,bindings)?,
+     Statement::While{condition,body}=>{
+      substitute_expr_types(condition,bindings)?;
+      substitute_body_types(body,bindings)?;
+     }
+     Statement::For{iterable,body,..}=>{
+      substitute_expr_types(iterable,bindings)?;
+      substitute_body_types(body,bindings)?;
+     }
+     Statement::If{condition,then_body,else_body}=>{
+      substitute_expr_types(condition,bindings)?;
       substitute_body_types(then_body,bindings)?;
       substitute_body_types(else_body,bindings)?;
      }
-     Statement::Match{arms,..}=>{
+     Statement::Match{scrutinee,arms}=>{
+      substitute_expr_types(scrutinee,bindings)?;
       for arm in arms{substitute_body_types(&mut arm.body,bindings)?;}
      }
-     _=>{},
+     Statement::Return(None)|Statement::Break|Statement::Continue=>{},
     }
    }
    Ok(())

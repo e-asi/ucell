@@ -288,7 +288,14 @@ impl Scanner{
     match name.as_str(){
      "clone"=>first(),"str_concat"|"str_slice"|"str_clone"|"str_remove_range"=>Kind::Owned,
      "vec_new"|"vec_with_capacity"=>Kind::Vector(Box::new(Kind::Owned)),
-     "vec_from"=>Kind::Vector(Box::new(Kind::Copy)),"vec_clone"=>first(),
+     "vec_from"=>{
+      let element=match first(){
+       Kind::Vector(element)=>*element,
+       Kind::Copy|Kind::Bytes=>Kind::Copy,
+       _=>Kind::Owned,
+      };
+      Kind::Vector(Box::new(element))
+     },"vec_clone"=>first(),
      "vec_pop"|"vec_remove"=>{
       let element=match first(){Kind::Vector(element)=>*element,_=>Kind::Owned};
       if name=="vec_remove"{element}else if element==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(element))}
@@ -719,7 +726,14 @@ impl Scanner{
       return kinds.into_iter().next().filter(|kind|matches!(kind,Kind::Vector(_)))
        .unwrap_or(Kind::Vector(Box::new(Kind::Owned)));
      }
-     if name=="vec_from"{return Kind::Vector(Box::new(Kind::Copy));}
+     if name=="vec_from"{
+      let element=match kinds.into_iter().next(){
+       Some(Kind::Vector(element))=>*element,
+       Some(Kind::Copy|Kind::Bytes)=>Kind::Copy,
+       _=>Kind::Owned,
+      };
+      return Kind::Vector(Box::new(element));
+     }
      if matches!(name.as_str(),"vec_new"|"vec_with_capacity"){return Kind::Vector(Box::new(Kind::Owned));}
      if name=="Some"&&kinds.len()==1{
       let value=kinds.remove(0);return if value==Kind::Copy{Kind::Copy}else{Kind::Option(Box::new(value))};
@@ -775,8 +789,15 @@ impl Scanner{
         format!("cannot mutate {root} while a local reference borrows it"));
       }
       if let Some(existing)=self.bindings.get_mut(&root){
+       let ancestor_moved=existing.moved_fields.iter().any(|existing_path|{
+        path.len()>existing_path.len()
+         && path.starts_with(existing_path.as_str())
+         && path.as_bytes()[existing_path.len()]==b'.'
+       });
        if existing.moved{
         self.diagnose("UseAfterMove",format!("use of moved value: {root}"));
+       }else if ancestor_moved{
+        self.diagnose("UseAfterMove",format!("cannot assign field {root}.{path} through moved parent field"));
        }else{
         existing.moved_fields.retain(|existing_path|{
          !(existing_path==&path
@@ -1104,6 +1125,9 @@ impl Scanner{
       continues
      }else{self.block(&arm.body)};
      if continues{
+      let visible:HashSet<String>=initial.keys().cloned().collect();
+      let after=self.bindings.clone();
+      self.warn_escaping_roots(&after,&visible);
       self.bindings.retain(|name,_|initial.contains_key(name));
       let state=self.bindings.clone();
       if let Some(join)=live.as_mut(){
@@ -1255,7 +1279,7 @@ fn param_is_strictly_readonly_with_tail(param:&str,body:&[Statement],tail:Option
      for a in arguments{self.expr(a,!ro);}
     }
     Expr::Field{base,..}=>self.expr(base,consume),
-    Expr::Index{base,index}=>{self.expr(base,false);self.expr(index,false);}
+    Expr::Index{base,index}=>{self.expr(base,consume);self.expr(index,false);}
     Expr::Slice{base,start,end}=>{
      self.expr(base,false);
      if let Some(s)=start{self.expr(s,false);}

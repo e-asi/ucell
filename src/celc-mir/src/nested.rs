@@ -2005,16 +2005,17 @@ impl<'program> Lower<'program>{
     }
     Pattern::Integer(n)=>{
      if !source_kind.is_integer()||
-       matches!(&source_kind,ValueShape::U64)&&*n<0||
+       matches!(&source_kind,ValueShape::U64|ValueShape::Wide(celc_parser::wide::WideInt::U128))&&*n<0||
        matches!(&source_kind,ValueShape::Narrow(kind) if !kind.contains(i128::from(*n)))||
        !integers.insert(*n)||
-       matches!(&source_kind,ValueShape::U64)&&
-        wide_integers.contains(&(*n as u64)){
+       matches!(&source_kind,ValueShape::U64|ValueShape::Wide(celc_parser::wide::WideInt::U128|celc_parser::wide::WideInt::I128))&&
+        *n>=0&&wide_integers.contains(&(*n as u64)){
       return fail("invalid or duplicate nested signed integer pattern");
      }
     }
     Pattern::UnsignedInteger(n)=>{
-     if source_kind!=ValueShape::U64||!wide_integers.insert(*n)||
+     if !matches!(&source_kind,ValueShape::U64|ValueShape::Wide(celc_parser::wide::WideInt::U128|celc_parser::wide::WideInt::I128))||
+       !wide_integers.insert(*n)||
        *n<=i64::MAX as u64&&integers.contains(&(*n as i64)){
       return fail("invalid or duplicate nested unsigned integer pattern");
      }

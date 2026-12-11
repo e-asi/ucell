@@ -170,6 +170,23 @@ impl Parser<'_> {
             }
         }
 
+        if is_segmented {
+            let mut non_unsigned_bindings = std::collections::HashSet::new();
+            for seg in &segments {
+                if let MatchSegment::Binding { name, spec } = seg {
+                    if let Some(SegSize::Var(var)) = &spec.size {
+                        if non_unsigned_bindings.contains(var.as_str()) {
+                            return self.fail("binary pattern size variable must be an unsigned integer binding");
+                        }
+                    }
+                    if spec.kind != SegKind::Integer || spec.signed {
+                        non_unsigned_bindings.insert(name.as_str());
+                    } else {
+                        non_unsigned_bindings.remove(name.as_str());
+                    }
+                }
+            }
+        }
         Ok(BinaryPattern {
             prefix,
             tail,

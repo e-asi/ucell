@@ -524,7 +524,12 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
         }
     }
 
+    let mut changed = false;
+    let mut touched_blocks = HashSet::new();
     for m in (1..func.blocks.len()).rev() {
+        if touched_blocks.contains(&m) {
+            continue;
+        }
         let Some(Exit::Branch { condition, yes, no }) = func.blocks[m].exit else {
             continue;
         };
@@ -560,7 +565,11 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
             continue;
         }
 
+        let mut reach_cache: [Option<HashSet<usize>>; 2] = [None, None];
         for &p in &preds[m] {
+            if p == m || touched_blocks.contains(&p) {
+                continue;
+            }
             // Determine if `condition` is known constant on edge `p -> m`.
             let edge_val = if let Some(ref sources) = cond_phi_sources {
                 sources
@@ -585,11 +594,12 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
             // Ensure no Phi defined in `m` is used anywhere reachable from `target`.
             let needs_reach_check = phi_dests.iter().any(|d| used_outside_def[d.0]);
             if needs_reach_check {
-                let reach = reachable_from(func, target.0);
+                let slot = usize::from(val);
+                let reach = reach_cache[slot].get_or_insert_with(|| reachable_from(func, target.0));
                 if reach.contains(&m)
                     || phi_dests
                         .iter()
-                        .any(|&d| used_outside_def[d.0] && reg_used_in_blocks(func, d, &reach))
+                        .any(|&d| used_outside_def[d.0] && reg_used_in_blocks(func, d, reach))
                 {
                     continue;
                 }
@@ -616,12 +626,15 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
             }
             if redirected {
                 remove_phi_pred(func, m, p);
-                return true;
+                touched_blocks.insert(p);
+                touched_blocks.insert(m);
+                touched_blocks.insert(target.0);
+                changed = true;
             }
         }
     }
 
-    false
+    changed
 }
 
 fn collapse_empty_jumps(func: &mut Function) -> bool {
@@ -821,8 +834,34 @@ fn cse_immutable_binary_const_index(func: &mut Function) -> bool {
             keep
         });
     }
+    let mut map: Vec<Reg> = (0..func.kinds.len()).map(Reg).collect();
     for (old, new) in replacements {
-        replace_reg_uses(func, old, new);
+        let mut root = new;
+        while map[root.0] != root {
+            root = map[root.0];
+        }
+        map[old.0] = root;
+    }
+    for i in 0..map.len() {
+        let mut root = map[i];
+        while map[root.0] != root {
+            root = map[root.0];
+        }
+        map[i] = root;
+    }
+    for b in &mut func.blocks {
+        for op in &mut b.operations {
+            remap_reg_in_op(op, &map);
+        }
+        match &mut b.exit {
+            Some(Exit::Branch { condition, .. }) => *condition = map[condition.0],
+            Some(Exit::Return(r)) => *r = map[r.0],
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                if let Some(r) = reply { *r = map[r.0]; }
+                for v in values { *v = map[v.0]; }
+            }
+            _ => {}
+        }
     }
     true
 }
