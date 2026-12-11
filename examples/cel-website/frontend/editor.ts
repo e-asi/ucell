@@ -28,7 +28,7 @@
   interface RunReport {
     ok: boolean;
     stdout?: string;
-    result?: { type: string; value?: unknown } | null;
+    result?: { type: string; value?: unknown; display?: string } | null;
     diagnostics?: { code?: string; message: string; location?: { line?: number; column?: number } | null }[];
     localError?: LocalError;
   }
@@ -106,6 +106,156 @@
     lines.textContent = Array.from({ length: source.value.split('\n').length }, (_, i) => i + 1).join('\n');
     lines.scrollTop = source.scrollTop;
   }
+  const intTypes = new Set(['i8', 'i16', 'i32', 'i64', 'i128', 'u8', 'u16', 'u32', 'u64', 'u128']);
+  const floatTypes = new Set(['f32', 'f64']);
+  const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  function quoteSingle(text: string): string {
+    return "'" + text
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\t/g, '\\t')
+      .replace(/\0/g, '\\0') + "'";
+  }
+  function formatBinaryHex(hex: string): string {
+    if (!hex || hex.length % 2 !== 0) return '<<>>';
+    const bytes: number[] = [];
+    for (let i = 0; i < hex.length; i += 2) {
+      const byte = parseInt(hex.slice(i, i + 2), 16);
+      if (Number.isNaN(byte)) return '<<>>';
+      bytes.push(byte);
+    }
+    return '<<' + bytes.join(', ') + '>>';
+  }
+  function splitTopLevel(text: string, sep: string): string[] {
+    const parts: string[] = [];
+    let angle = 0;
+    let brace = 0;
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '<') angle++;
+      else if (ch === '>') angle = Math.max(0, angle - 1);
+      else if (ch === '{') brace++;
+      else if (ch === '}') brace = Math.max(0, brace - 1);
+      else if (ch === sep && angle === 0 && brace === 0) {
+        parts.push(text.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    const tail = text.slice(start).trim();
+    if (tail || parts.length > 0) parts.push(tail);
+    return parts;
+  }
+  function genericArgs(typeName: string, prefix: string): string | null {
+    return typeName.startsWith(prefix + '<') && typeName.endsWith('>')
+      ? typeName.slice(prefix.length + 1, -1).trim()
+      : null;
+  }
+  function isMapEntry(v: unknown): v is { key: unknown; value: unknown } {
+    if (!isRecord(v)) return false;
+    const keys = Object.keys(v);
+    return keys.length === 2 && 'key' in v && 'value' in v;
+  }
+  function formatTerm(value: unknown): string | null {
+    if (!isRecord(value) || typeof value.variant !== 'string') return null;
+    const v = value.value;
+    switch (value.variant) {
+      case 'Nil': return 'nil';
+      case 'Bool': return typeof v === 'boolean' ? (v ? 'true' : 'false') : null;
+      case 'Int': case 'I8': case 'I16': case 'I32':
+      case 'UInt': case 'U8': case 'U16': case 'U32':
+      case 'I128': case 'U128': case 'Float': case 'F32':
+        return typeof v === 'string' || typeof v === 'number' ? String(v) : null;
+      case 'Atom': return formatCelValue(v, 'atom');
+      case 'Str': return formatCelValue(v, 'String');
+      case 'Bin': return formatCelValue(v, 'Binary');
+      case 'Char': return formatCelValue(v, 'char');
+      case 'List': return Array.isArray(v) ? '[' + v.map(item => formatCelValue(item, 'Term')).join(', ') + ']' : null;
+      case 'Tuple': return Array.isArray(v) ? '{' + v.map(item => formatCelValue(item, 'Term')).join(', ') + '}' : null;
+      case 'Map': return Array.isArray(v) && v.every(isMapEntry)
+        ? '#{' + v.map(entry => formatCelValue(entry.key, 'atom') + ' => ' + formatCelValue(entry.value, 'Term')).join(', ') + '}'
+        : null;
+      default: return null;
+    }
+  }
+  function formatCelValue(value: unknown, typeName?: string): string {
+    const t = (typeName || '').trim();
+    if (t === 'void' && value === null) return 'void';
+    if (t === 'Json') return JSON.stringify(value, null, 2);
+    if (intTypes.has(t) && (typeof value === 'string' || typeof value === 'number')) return String(value);
+    if (floatTypes.has(t) && (typeof value === 'number' || typeof value === 'string')) return String(value);
+    if (t === 'bool' && typeof value === 'boolean') return value ? 'true' : 'false';
+    if (t === 'String' && typeof value === 'string') return JSON.stringify(value);
+    if (t === 'char' && typeof value === 'string') return 'c' + quoteSingle(value);
+    if (t === 'atom' && isRecord(value) && typeof value.atom === 'string') return quoteSingle(value.atom);
+    if (t === 'Binary' && isRecord(value) && value.encoding === 'hex' && typeof value.data === 'string') {
+      return formatBinaryHex(value.data);
+    }
+    const mapInner = genericArgs(t, 'Map');
+    if (mapInner !== null && Array.isArray(value) && value.every(isMapEntry)) {
+      const [keyType, valType] = splitTopLevel(mapInner, ',');
+      return '#{' + value.map(entry => formatCelValue(entry.key, keyType) + ' => ' + formatCelValue(entry.value, valType)).join(', ') + '}';
+    }
+    const seqInner = genericArgs(t, 'Vec') ?? genericArgs(t, 'Slice')
+      ?? (() => { const a = genericArgs(t, 'Array'); return a !== null ? splitTopLevel(a, ';')[0] : null; })();
+    if (seqInner !== null && Array.isArray(value)) {
+      return '[' + value.map(item => formatCelValue(item, seqInner)).join(', ') + ']';
+    }
+    if (t.startsWith('{') && t.endsWith('}') && Array.isArray(value)) {
+      const fieldTypes = splitTopLevel(t.slice(1, -1), ',');
+      return '{' + value.map((item, i) => formatCelValue(item, fieldTypes[i])).join(', ') + '}';
+    }
+    const optInner = genericArgs(t, 'Option');
+    if (optInner !== null && isRecord(value)) {
+      if (value.variant === 'None') return 'None';
+      if (value.variant === 'Some') return 'Some(' + formatCelValue(value.value, optInner) + ')';
+    }
+    const resInner = genericArgs(t, 'Result');
+    if (resInner !== null && isRecord(value)) {
+      const [okType, errType] = splitTopLevel(resInner, ',');
+      if (value.variant === 'Ok') return 'Ok(' + formatCelValue(value.value, okType) + ')';
+      if (value.variant === 'Err') return 'Err(' + formatCelValue(value.value, errType) + ')';
+    }
+    const listMatch = /(?:^|::)List<(.+)>$/.exec(t);
+    if (listMatch && isRecord(value) && (value.variant === 'Nil' || value.variant === 'Cons')) {
+      const elemType = listMatch[1].trim();
+      const items: string[] = [];
+      let cur: unknown = value;
+      let valid = true;
+      while (isRecord(cur) && cur.variant === 'Cons') {
+        if (!isRecord(cur.value) || !('head' in cur.value) || !('tail' in cur.value)) { valid = false; break; }
+        items.push(formatCelValue(cur.value.head, elemType));
+        cur = cur.value.tail;
+      }
+      if (valid && isRecord(cur) && cur.variant === 'Nil') return '[' + items.join(', ') + ']';
+    }
+    if (t === 'Term' || t.endsWith('::Term')) {
+      const rendered = formatTerm(value);
+      if (rendered !== null) return rendered;
+    }
+    if (value === null) return 'null';
+    if (typeof value === 'boolean') return value ? 'true' : 'false';
+    if (typeof value === 'number') return String(value);
+    if (typeof value === 'string') return value === '<function>' ? value : JSON.stringify(value);
+    if (Array.isArray(value)) {
+      if (value.length > 0 && value.every(isMapEntry)) {
+        return '#{' + value.map(entry => formatCelValue(entry.key) + ' => ' + formatCelValue(entry.value)).join(', ') + '}';
+      }
+      return '[' + value.map(item => formatCelValue(item)).join(', ') + ']';
+    }
+    if (isRecord(value)) {
+      const keys = Object.keys(value);
+      if (keys.length === 1 && typeof value.atom === 'string') return quoteSingle(value.atom);
+      if (keys.length === 2 && value.encoding === 'hex' && typeof value.data === 'string') return formatBinaryHex(value.data);
+      if (keys.length === 1 && 'Owned' in value) return formatCelValue(value.Owned);
+      if (typeof value.variant === 'string' && keys.every(k => k === 'variant' || k === 'value')) {
+        return 'value' in value ? value.variant + '(' + formatCelValue(value.value) + ')' : value.variant;
+      }
+    }
+    return JSON.stringify(value, null, 2);
+  }
   function section(parent: HTMLElement, title: string, value: string) {
     const heading = document.createElement('h4');
     heading.textContent = title;
@@ -136,8 +286,8 @@
     }
     if (report.stdout) section(box, t('stdout'), report.stdout);
     if (report.result) {
-      const { type, value } = report.result;
-      const shown = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      const { type, value, display } = report.result;
+      const shown = typeof display === 'string' ? display : formatCelValue(value, type);
       section(box, t('result') + (type ? ' · ' + type : ''), shown ?? type ?? '');
     }
     if (!report.ok) {
