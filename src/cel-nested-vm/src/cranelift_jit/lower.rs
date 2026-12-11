@@ -7563,6 +7563,7 @@ pub(super) fn compile_function(
                             };
                             let call = helpers.call_binary_pack_u64(&mut builder, &[ctx_ptr, word, little]);
                             let handle = builder.inst_results(call)[0];
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                             regs[dest.0] = vec![handle];
                             continue;
                         }

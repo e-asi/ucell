@@ -1255,19 +1255,23 @@ fn lower_single_op(
                 let call = helpers.call_vec_eq(builder,
                     &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
                 );
-                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+                let eq = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                return Ok(Some((*dest, vec![eq])));
             }
             if matches!(shape, ValueShape::Map(_)) {
                 let call = helpers.call_map_eq(builder,
                     &[ctx_ptr, regs[left.0][0], regs[right.0][0]],
                 );
-                return Ok(Some((*dest, vec![builder.inst_results(call)[0]])));
+                let eq = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                return Ok(Some((*dest, vec![eq])));
             }
             if matches!(shape, ValueShape::Text | ValueShape::HeapText) {
                 let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], helpers);
                 return Ok(Some((*dest, vec![eq])));
             }
-            let eq = lower_equal(builder, ctx_ptr, helpers, shape, &regs[left.0], &regs[right.0]);
+            let eq = lower_equal(builder, ctx_ptr, helpers, fault_block, shape, &regs[left.0], &regs[right.0]);
             Ok(Some((*dest, vec![eq])))
         }
         Op::Unary { dest, op, value } => {
@@ -1341,10 +1345,17 @@ fn lower_single_op(
 
 fn shape_has_handle_eq(shape: &ValueShape) -> bool {
     match shape {
-        ValueShape::Text | ValueShape::HeapText | ValueShape::Binary => true,
+        ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Binary
+        | ValueShape::Vector(_)
+        | ValueShape::Array(_, _)
+        | ValueShape::Slice(_)
+        | ValueShape::Map(_) => true,
         ValueShape::Struct { fields, .. } => fields.iter().any(|(_, f)| shape_has_handle_eq(f)),
         ValueShape::Option(inner) => shape_has_handle_eq(inner),
         ValueShape::Result(ok, err) => shape_has_handle_eq(ok) || shape_has_handle_eq(err),
+        ValueShape::Enum { variants, .. } => variants.iter().any(|(_, p)| p.as_ref().is_some_and(shape_has_handle_eq)),
         _ => false,
     }
 }
@@ -1374,6 +1385,7 @@ fn lower_equal(
     builder: &mut FunctionBuilder,
     ctx_ptr: ClifVal,
     helpers: &mut RuntimeHelperRefs<'_>,
+    fault_block: Block,
     shape: &ValueShape,
     lhs: &[ClifVal],
     rhs: &[ClifVal],
@@ -1392,6 +1404,18 @@ fn lower_equal(
             let call = helpers.call_binary_eq(builder, &[ctx_ptr, lhs[0], rhs[0]]);
             builder.inst_results(call)[0]
         }
+        ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => {
+            let call = helpers.call_vec_eq(builder, &[ctx_ptr, lhs[0], rhs[0]]);
+            let eq = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            eq
+        }
+        ValueShape::Map(_) => {
+            let call = helpers.call_map_eq(builder, &[ctx_ptr, lhs[0], rhs[0]]);
+            let eq = builder.inst_results(call)[0];
+            check_ctx_fault(builder, ctx_ptr, fault_block);
+            eq
+        }
         ValueShape::Struct { fields, .. } => {
             let mut acc = builder.ins().iconst(types::I8, 1);
             let mut offset = 0usize;
@@ -1401,6 +1425,7 @@ fn lower_equal(
                     builder,
                     ctx_ptr,
                     helpers,
+                    fault_block,
                     field_shape,
                     &lhs[offset..offset + n],
                     &rhs[offset..offset + n],
@@ -1420,7 +1445,7 @@ fn lower_equal(
             builder.ins().brif(check_payload, payload_blk, &[], done_blk, &[tag_eq]);
             builder.switch_to_block(payload_blk);
             let n = super::slot_count(inner).unwrap_or(1);
-            let eq = lower_equal(builder, ctx_ptr, helpers, inner, &lhs[1..1 + n], &rhs[1..1 + n]);
+            let eq = lower_equal(builder, ctx_ptr, helpers, fault_block, inner, &lhs[1..1 + n], &rhs[1..1 + n]);
             builder.ins().jump(done_blk, &[eq]);
             builder.switch_to_block(done_blk);
             builder.block_params(done_blk)[0]
@@ -1439,12 +1464,47 @@ fn lower_equal(
             builder.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
             builder.switch_to_block(ok_blk);
             let n_ok = super::slot_count(ok).unwrap_or(1);
-            let eq_ok = lower_equal(builder, ctx_ptr, helpers, ok, &lhs[1..1 + n_ok], &rhs[1..1 + n_ok]);
+            let eq_ok = lower_equal(builder, ctx_ptr, helpers, fault_block, ok, &lhs[1..1 + n_ok], &rhs[1..1 + n_ok]);
             builder.ins().jump(done_blk, &[eq_ok]);
             builder.switch_to_block(err_blk);
             let n_err = super::slot_count(err).unwrap_or(1);
-            let eq_err = lower_equal(builder, ctx_ptr, helpers, err, &lhs[1..1 + n_err], &rhs[1..1 + n_err]);
+            let eq_err = lower_equal(builder, ctx_ptr, helpers, fault_block, err, &lhs[1..1 + n_err], &rhs[1..1 + n_err]);
             builder.ins().jump(done_blk, &[eq_err]);
+            builder.switch_to_block(done_blk);
+            builder.block_params(done_blk)[0]
+        }
+        ValueShape::Enum { variants, .. } => {
+            let tag_eq = builder.ins().icmp(IntCC::Equal, lhs[0], rhs[0]);
+            let done_blk = builder.create_block();
+            builder.append_block_param(done_blk, types::I8);
+            let zero = builder.ins().iconst(types::I8, 0);
+            let one = builder.ins().iconst(types::I8, 1);
+            if variants.is_empty() {
+                builder.ins().jump(done_blk, &[tag_eq]);
+                builder.switch_to_block(done_blk);
+                return builder.block_params(done_blk)[0];
+            }
+            let mut next_blk = builder.create_block();
+            builder.ins().brif(tag_eq, next_blk, &[], done_blk, &[zero]);
+            for (idx, (_, payload)) in variants.iter().enumerate() {
+                builder.switch_to_block(next_blk);
+                let is_last = idx + 1 == variants.len();
+                if !is_last {
+                    let arm_blk = builder.create_block();
+                    let fall_blk = builder.create_block();
+                    let is_tag = builder.ins().icmp_imm(IntCC::Equal, lhs[0], idx as i64);
+                    builder.ins().brif(is_tag, arm_blk, &[], fall_blk, &[]);
+                    next_blk = fall_blk;
+                    builder.switch_to_block(arm_blk);
+                }
+                let eq = if let Some(p) = payload {
+                    let n = super::slot_count(p).unwrap_or(1);
+                    lower_equal(builder, ctx_ptr, helpers, fault_block, p, &lhs[1..1 + n], &rhs[1..1 + n])
+                } else {
+                    one
+                };
+                builder.ins().jump(done_blk, &[eq]);
+            }
             builder.switch_to_block(done_blk);
             builder.block_params(done_blk)[0]
         }

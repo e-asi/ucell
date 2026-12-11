@@ -410,7 +410,7 @@ pub(super) unsafe fn execute(plan: &'static Plan, input: *const u8, output: *mut
         let blob = ptr::read_unaligned(input.cast::<*const u8>());
         if blob.is_null()
             || is_vm_cell_handle_ptr(blob)
-            || blob.cast::<u64>().read() & SNAPSHOT == 0
+            || crate::load_refs(blob).map_or(true, |r| r & SNAPSHOT == 0)
             || plan_of(blob).digest != plan.digest
         {
             return Err(());

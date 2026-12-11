@@ -142,6 +142,8 @@ impl<'a> BorrowedBuffer<'a>{
    _=>{}
   }
   shape.validate_value(value).map_err(|e|e.0)?;
+  let required=shape.layout().map_err(|e|e.0)?.size;
+  if size<required{return Err("native input buffer too small".into());}
   let mut buffer=Self::empty_with_size(shape,size);
   let mut allocations=Allocations::default();
   unsafe{super::encode(buffer.shape,value,buffer.as_mut_ptr(),&mut allocations).map_err(|_|"native input encoding failed")?;}

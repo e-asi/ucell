@@ -175,7 +175,38 @@ impl Scanner{
    }
    Expr::Variable(name)=>self.bindings.get(name)
     .map(|binding|binding.borrowed_from.clone()).unwrap_or_default(),
-   Expr::Group(inner)=>self.borrow_roots(inner),
+   Expr::Group(inner)|Expr::Typed{expression:inner,..}=>self.borrow_roots(inner),
+   Expr::Case{arms,..}=>{
+    let mut roots=Vec::new();
+    for arm in arms{
+     if let Some(Statement::Expr(value))=arm.body.last(){
+      let mut local_aliases:HashMap<&str,Vec<String>>=HashMap::new();
+      for stmt in &arm.body[..arm.body.len()-1]{
+       if let Statement::Let{name,value:init,..}=stmt{
+        let mut init_roots=self.borrow_roots(init);
+        if init_roots.is_empty(){
+         if let Expr::Variable(src)=init{
+          if let Some(aliased)=local_aliases.get(src.as_str()){
+           init_roots=aliased.clone();
+          }
+         }
+        }
+        if !init_roots.is_empty(){
+         local_aliases.insert(name.as_str(),init_roots);
+        }
+       }
+      }
+      let arm_roots=match value{
+       Expr::Variable(name) if local_aliases.contains_key(name.as_str())=>local_aliases[name.as_str()].clone(),
+       _=>self.borrow_roots(value),
+      };
+      for root in arm_roots{
+       if !roots.contains(&root){roots.push(root);}
+      }
+     }
+    }
+    roots
+   }
    _=>Vec::new(),
   }
  }

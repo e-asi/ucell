@@ -270,6 +270,30 @@ fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
 }
 
 #[inline]
+fn try_alloc_vec(ctx: &mut JitContext, cap: usize) -> Option<Vec<u8>> {
+    if !check_alloc(ctx, cap) {
+        return None;
+    }
+    let mut owned = Vec::new();
+    if owned.try_reserve(cap).is_err() {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(cap);
+        ctx.fault = FAULT_MEMORY;
+        return None;
+    }
+    Some(owned)
+}
+
+#[inline]
+fn try_reserve_checked(ctx: &mut JitContext, vec: &mut Vec<u8>, extra: usize, charged: usize) -> bool {
+    if vec.try_reserve(extra).is_err() {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(charged);
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    true
+}
+
+#[inline]
 pub(super) fn binary_slice_headers<'a>(headers: &'a [super::vec::VecHeader<u8>], idx: usize) -> Option<&'a [u8]> {
     let hdr = headers.get(idx)?;
     if hdr.len == 0 {
@@ -332,9 +356,13 @@ pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
     let wcap = compute_write_cap(&view);
     if id == ctx.binaries.capacity() {
         let extra = if id == 0 { 64 } else { id };
-        ctx.binaries.reserve(extra);
-        ctx.binary_headers.reserve(extra);
-        ctx.binary_caps.reserve(extra);
+        if ctx.binaries.try_reserve(extra).is_err()
+            || ctx.binary_headers.try_reserve(extra).is_err()
+            || ctx.binary_caps.try_reserve(extra).is_err()
+        {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
         ctx.binaries.push(view);
         for (i, bin) in ctx.binaries.iter().enumerate().take(id) {
             if matches!(bin, CowBinary::Inline { .. }) {
@@ -621,7 +649,12 @@ unsafe fn append_bytes_persistent_raw(
             let needed = end.saturating_add(extra_len);
             if needed > old_cap {
                 let est_new_cap = needed.max(old_cap.saturating_mul(2));
-                if !check_alloc(ctx, est_new_cap - old_cap) {
+                let delta = est_new_cap - old_cap;
+                if !check_alloc(ctx, delta) {
+                    return 0;
+                }
+                let vec = unsafe { &mut *data_rc.get() };
+                if !try_reserve_checked(ctx, vec, extra_len, delta) {
                     return 0;
                 }
             }
@@ -645,10 +678,9 @@ unsafe fn append_bytes_persistent_raw(
         }
     }
     let alloc_cap = total.max(32);
-    if !check_alloc(ctx, alloc_cap) {
+    let Some(mut owned) = try_alloc_vec(ctx, alloc_cap) else {
         return 0;
-    }
-    let mut owned = Vec::with_capacity(alloc_cap);
+    };
     owned.extend_from_slice(ctx.binaries[idx].as_slice());
     if extra_len > 0 {
         owned.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
@@ -702,10 +734,9 @@ pub(super) extern "C" fn jit_binary_push(
                 let old_len = *ilen as usize;
                 let old_buf = *buf;
                 let req_cap = total.max(128);
-                if !check_alloc(ctx, req_cap) {
+                let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
                     return 0;
-                }
-                let mut owned = Vec::with_capacity(req_cap);
+                };
                 owned.extend_from_slice(&old_buf[..old_len]);
                 owned.push(byte);
                 let cap = owned.capacity();
@@ -732,7 +763,9 @@ pub(super) extern "C" fn jit_binary_push(
                         if !check_alloc(ctx, grow) {
                             return 0;
                         }
-                        unsafe { (*data_ptr).reserve(grow); }
+                        if !try_reserve_checked(ctx, unsafe { &mut *data_ptr }, grow, grow) {
+                            return 0;
+                        }
                     }
                     let (new_cap, new_ptr) = unsafe {
                         let vec = &mut *data_ptr;
@@ -805,10 +838,9 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
             let old_len = *ilen as usize;
             let old_buf = *buf;
             let req_cap = total.max(128);
-            if !check_alloc(ctx, req_cap) {
+            let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
                 return Some(0);
-            }
-            let mut owned = Vec::with_capacity(req_cap);
+            };
             owned.extend_from_slice(&old_buf[..old_len]);
             owned.extend_from_slice(extra);
             let cap = owned.capacity();
@@ -834,7 +866,9 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
                     if !check_alloc(ctx, grow) {
                         return Some(0);
                     }
-                    unsafe { (*data_ptr).reserve(grow); }
+                    if !try_reserve_checked(ctx, unsafe { &mut *data_ptr }, grow, grow) {
+                        return Some(0);
+                    }
                 }
                 let (new_cap, new_ptr) = unsafe {
                     let vec = &mut *data_ptr;
@@ -956,13 +990,12 @@ pub(super) extern "C" fn jit_binary_from_u64_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
-    let mut owned = Vec::with_capacity(total.max(128));
+    let req_cap = total.max(128);
+    let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
+        return 0;
+    };
     owned.extend_from_slice(&prefix[..len]);
     owned.extend_from_slice(ctx.binaries[r_idx].as_slice());
-    let cap = owned.capacity();
-    if !check_alloc(ctx, cap) {
-        return 0;
-    }
     push_view(ctx, CowBinary::Shared {
         data: SharedBytes::new(owned),
         start: 0,

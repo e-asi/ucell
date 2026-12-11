@@ -91,8 +91,10 @@ fn expressions(statement: &Statement) -> Vec<&Expr> {
 pub fn statement_await(statement: &Statement) -> bool {
     expressions(statement).into_iter().any(has_await) || bodies(statement).into_iter().any(statement_await)
 }
-fn returns(statement: &Statement) -> bool {
-    matches!(statement, Statement::Return(_)) || bodies(statement).into_iter().any(returns)
+pub(crate) fn returns(statement: &Statement) -> bool {
+    matches!(statement, Statement::Return(_))
+        || expressions(statement).into_iter().any(expr_has_return)
+        || bodies(statement).into_iter().any(returns)
 }
 fn rewrite_sync_loop_returns(body: &[Statement], early: &str) -> Option<Vec<Statement>> {
     let mut out = Vec::with_capacity(body.len());
@@ -596,14 +598,70 @@ fn reserved(body: &[Statement]) -> bool {
 // A collection for loop owns one snapshot, reads each element as an independent
 // value and advances its private cursor before user code (including continue).
 // All generated names remain inside a lexical block and never become Shell bindings.
+fn expand_for_expr(expr: &mut Expr, ordinal: &mut usize) -> Result<()> {
+    match expr {
+        Expr::Case { scrutinee, arms } => {
+            expand_for_expr(scrutinee, ordinal)?;
+            for arm in arms { expand_for(&mut arm.body, ordinal)?; }
+        }
+        Expr::Unary { operand, .. } | Expr::Group(operand) | Expr::Field { base: operand, .. }
+        | Expr::Typed { expression: operand, .. } => expand_for_expr(operand, ordinal)?,
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            expand_for_expr(left, ordinal)?; expand_for_expr(right, ordinal)?;
+        }
+        Expr::Call { callee, arguments } => {
+            expand_for_expr(callee, ordinal)?;
+            for arg in arguments { expand_for_expr(arg, ordinal)?; }
+        }
+        Expr::Record { fields, .. } => for (_, v) in fields { expand_for_expr(v, ordinal)?; },
+        Expr::Array(values) => for v in values { expand_for_expr(v, ordinal)?; },
+        Expr::Slice { base, start, end } => {
+            expand_for_expr(base, ordinal)?;
+            if let Some(s) = start { expand_for_expr(s, ordinal)?; }
+            if let Some(e) = end { expand_for_expr(e, ordinal)?; }
+        }
+        Expr::MapLiteral(entries) => for (k, v) in entries { expand_for_expr(k, ordinal)?; expand_for_expr(v, ordinal)?; },
+        Expr::BinaryLiteral(values) => for v in values { expand_for_expr(v, ordinal)?; },
+        Expr::Comprehension { output, qualifiers } => {
+            match output {
+                ast::ComprehensionOutput::List(value) => expand_for_expr(value, ordinal)?,
+                ast::ComprehensionOutput::Map { key, value } => {
+                    expand_for_expr(key, ordinal)?;
+                    expand_for_expr(value, ordinal)?;
+                }
+                ast::ComprehensionOutput::Binary(values) => for v in values { expand_for_expr(v, ordinal)?; },
+            }
+            for qualifier in qualifiers {
+                match qualifier {
+                    ast::Qualifier::Generate { iterable, .. }
+                    | ast::Qualifier::MapGenerate { iterable, .. }
+                    | ast::Qualifier::BinaryGenerate { iterable, .. } => expand_for_expr(iterable, ordinal)?,
+                    ast::Qualifier::Filter(condition) => expand_for_expr(condition, ordinal)?,
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 fn expand_for(body: &mut Vec<Statement>, ordinal: &mut usize) -> Result<()> {
     for statement in body {
         match statement {
-            Statement::Block(body) | Statement::While { body, .. } => expand_for(body, ordinal)?,
-            Statement::If { then_body, else_body, .. } => { expand_for(then_body, ordinal)?; expand_for(else_body, ordinal)?; },
-            Statement::Match { arms, .. } => for arm in arms { expand_for(&mut arm.body, ordinal)?; },
+            Statement::Let { value, .. } | Statement::Expr(value) | Statement::Return(Some(value)) => expand_for_expr(value, ordinal)?,
+            Statement::Block(body) => expand_for(body, ordinal)?,
+            Statement::While { condition, body } => { expand_for_expr(condition, ordinal)?; expand_for(body, ordinal)?; },
+            Statement::If { condition, then_body, else_body } => {
+                expand_for_expr(condition, ordinal)?;
+                expand_for(then_body, ordinal)?;
+                expand_for(else_body, ordinal)?;
+            }
+            Statement::Match { scrutinee, arms } => {
+                expand_for_expr(scrutinee, ordinal)?;
+                for arm in arms { expand_for(&mut arm.body, ordinal)?; }
+            }
             Statement::For { name, iterable, body } => {
                 if has_await(iterable) { return fail("await in a for iterable is not supported"); }
+                expand_for_expr(iterable, ordinal)?;
                 let snapshot = format!("{PREFIX}collection{ordinal}");
                 let cursor = format!("{PREFIX}cursor{ordinal}"); *ordinal += 1;
                 expand_for(body, ordinal)?;

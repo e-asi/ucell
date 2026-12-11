@@ -260,15 +260,7 @@ fn statement_has_await(statement:&Statement)->bool{
   Statement::Break|Statement::Continue=>false,
  }
 }
-fn has_return(statement:&Statement)->bool{
- match statement{
-  Statement::Return(_)=>true,
-  Statement::Block(body)|Statement::While{body,..}|Statement::For{body,..}=>body.iter().any(has_return),
-  Statement::If{then_body,else_body,..}=>then_body.iter().chain(else_body).any(has_return),
-  Statement::Match{arms,..}=>arms.iter().any(|arm|arm.body.iter().any(has_return)),
-  _=>false,
- }
-}
+fn has_return(statement:&Statement)->bool{crate::control::returns(statement)}
 fn verify_segment_calls(function:&Function,helpers:&[ast::Function])->Result<()>{
  if function.blocks.iter().any(|block|block.operations.iter().any(|op|
   matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helpers.iter().any(|helper|&helper.name==name)))){

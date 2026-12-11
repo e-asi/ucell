@@ -213,15 +213,7 @@ fn statement_has_await(statement: &Statement) -> bool {
     }
 }
 
-fn has_return(statement: &Statement) -> bool {
-    match statement {
-        Statement::Return(_) => true,
-        Statement::Block(body) | Statement::While { body, .. } | Statement::For { body, .. } => body.iter().any(has_return),
-        Statement::If { then_body, else_body, .. } => then_body.iter().chain(else_body).any(has_return),
-        Statement::Match { arms, .. } => arms.iter().any(|arm| arm.body.iter().any(has_return)),
-        _ => false,
-    }
-}
+fn has_return(statement: &Statement) -> bool { crate::control::returns(statement) }
 
 // Conservative source liveness. Names in nested scopes may retain an extra
 // outer value, but a value with no later reference need not cross an await.

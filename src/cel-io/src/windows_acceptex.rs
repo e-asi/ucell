@@ -99,7 +99,7 @@ struct AcceptContext{
     accepted:Option<TcpStream>,
     // Zero first-receive bytes: do not delay accepting clients until they
     // send data. The two address blocks still need valid stable storage.
-    addresses:Box<[u8]>,
+    addresses:Box<[UnsafeCell<u8>]>,
     token:AcceptToken,
 }
 impl AcceptContext{
@@ -109,7 +109,7 @@ impl AcceptContext{
         Box::new(Self{
             overlapped:UnsafeCell::new(unsafe{mem::zeroed()}),
             listener,accepted:Some(accepted),
-            addresses:vec![0u8;ACCEPT_BUFFER_BYTES].into_boxed_slice(),
+            addresses:(0..ACCEPT_BUFFER_BYTES).map(|_|UnsafeCell::new(0u8)).collect::<Vec<_>>().into_boxed_slice(),
             token,
         })
     }
@@ -244,7 +244,7 @@ impl IocpAcceptor{
             (self.accept_ex)(
                 ctx.listener.as_raw_socket() as usize,
                 ctx.accepted.as_ref().expect("socket").as_raw_socket() as usize,
-                ctx.addresses.as_mut_ptr() as *mut c_void,
+                ctx.addresses.as_ptr() as *mut c_void,
                 0,ACCEPT_ADDR_BYTES,ACCEPT_ADDR_BYTES,
                 &mut bytes,ctx.overlapped.get(),
             )

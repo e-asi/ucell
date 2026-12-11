@@ -82,7 +82,7 @@ struct IoContext{
     socket_id:SocketId,
     direction:IoDirection,
     send_bytes:Option<KernelBuffer>,
-    recv_bytes:Option<Box<[u8]>>,
+    recv_bytes:Option<Box<[UnsafeCell<u8>]>>,
     socket:Arc<TcpStream>,
 }
 impl IoContext{
@@ -114,18 +114,23 @@ impl IoContext{
             wsabuf:WSABUF{len,buf:ptr::null_mut()},
             token,socket_id,direction:IoDirection::Receive,
             send_bytes:None,
-            recv_bytes:Some(vec![0u8;capacity].into_boxed_slice()),
+            recv_bytes:Some((0..capacity).map(|_|UnsafeCell::new(0u8)).collect::<Vec<_>>().into_boxed_slice()),
             socket
         });
-        ctx.wsabuf.buf=ctx.recv_bytes.as_mut().unwrap().as_mut_ptr();
+        ctx.wsabuf.buf=ctx.recv_bytes.as_ref().unwrap().as_ptr() as *mut u8;
         Ok(ctx)
     }
     fn overlapped_ptr(&mut self)->*mut OVERLAPPED{self.overlapped.get()}
     /// Convert the completed owned receive buffer into a Vec in place.
     /// No borrowed kernel-writable alias can escape the final packet.
     fn take_received(&mut self,count:usize)->Option<Vec<u8>>{
-        let mut bytes=self.recv_bytes.take()?.into_vec();
-        bytes.truncate(count.min(bytes.len()));
+        let raw=self.recv_bytes.take()?;
+        let len=raw.len();
+        let ptr=Box::into_raw(raw) as *mut u8;
+        // SAFETY: `raw` was created from `Vec<UnsafeCell<u8>>::into_boxed_slice()` (len == cap),
+        // `UnsafeCell<u8>` is `#[repr(transparent)]`, and the I/O operation has completed.
+        let mut bytes=unsafe{Vec::from_raw_parts(ptr,len,len)};
+        bytes.truncate(count.min(len));
         Some(bytes)
     }
 }

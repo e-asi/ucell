@@ -3492,3 +3492,334 @@ fn map_cow_detach_deep_clones_nested_values() {
         assert_eq!(jit.reply, Some(Value::U64(12)), "{name} jit reply");
     }
 }
+
+#[test]
+fn diff_nested_struct_enum_vec_map_roundtrip_and_text_eq_matches_mir() {
+    use celc_mir::nested::{BasicBlock, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::{SumVariant, ValueShape};
+
+    let vec_u64 = ValueShape::Vector(Box::new(ValueShape::U64));
+    let map_u64 = ValueShape::Map(Box::new(ValueShape::Struct {
+        name: "__cel_map_entry".into(),
+        fields: vec![("key".into(), ValueShape::U64), ("value".into(), ValueShape::U64)],
+    }));
+    let rec_ty = ValueShape::Struct {
+        name: "Pair".into(),
+        fields: vec![("v".into(), vec_u64.clone()), ("m".into(), map_u64.clone())],
+    };
+    let enum_ty = ValueShape::Enum {
+        name: "Payload".into(),
+        variants: vec![
+            ("Empty".into(), None),
+            ("WithVec".into(), Some(vec_u64.clone())),
+            ("WithMap".into(), Some(map_u64.clone())),
+        ],
+    };
+    let out_ty = ValueShape::Struct {
+        name: "EqOut".into(),
+        fields: vec![
+            ("pair".into(), rec_ty.clone()),
+            ("e_vec".into(), enum_ty.clone()),
+            ("e_map".into(), enum_ty.clone()),
+            ("e_empty".into(), enum_ty.clone()),
+            ("t_eq".into(), ValueShape::Bool),
+            ("t_ne".into(), ValueShape::Bool),
+        ],
+    };
+
+    let func = Function {
+        name: "nested_agg".into(),
+        file: None,
+        locations: vec![],
+        const_tables: Vec::new(),
+        signature: Signature { parameters: vec![], result: Some(out_ty.clone()) },
+        parameters: vec![],
+        kinds: vec![
+            ValueShape::U64,   // r0 = 0
+            ValueShape::U64,   // r1 = 1
+            ValueShape::U64,   // r2 = 7
+            ValueShape::U64,   // r3 = 9
+            vec_u64.clone(),   // r4
+            vec_u64.clone(),   // r5 = [7]
+            map_u64.clone(),   // r6
+            map_u64.clone(),   // r7 = {1: 9}
+            rec_ty.clone(),    // r8 = Pair([7], {1: 9})
+            enum_ty.clone(),   // r9 = WithVec([7])
+            enum_ty.clone(),   // r10 = WithMap({1: 9})
+            enum_ty.clone(),   // r11 = Empty
+            ValueShape::Text,  // r12 = "hello"
+            ValueShape::Text,  // r13 = "hello"
+            ValueShape::Text,  // r14 = "world"
+            ValueShape::Bool,  // r15 = (r12 == r13) -> true
+            ValueShape::Bool,  // r16 = (r12 == r14) -> false
+            out_ty,            // r17
+        ],
+        blocks: vec![BasicBlock {
+            operations: vec![
+                Op::Const { dest: Reg(0), value: Value::U64(0) },
+                Op::Const { dest: Reg(1), value: Value::U64(1) },
+                Op::Const { dest: Reg(2), value: Value::U64(7) },
+                Op::Const { dest: Reg(3), value: Value::U64(9) },
+                Op::VecNew { dest: Reg(4), capacity: Reg(0) },
+                Op::VecPush { dest: Reg(5), source: Reg(4), value: Reg(2) },
+                Op::MapNew { dest: Reg(6) },
+                Op::MapPut { dest: Reg(7), source: Reg(6), key: Reg(1), value: Reg(3) },
+                Op::Record { dest: Reg(8), fields: vec![Reg(5), Reg(7)] },
+                Op::Make { dest: Reg(9), variant: SumVariant::Named(1), payload: Some(Reg(5)) },
+                Op::Make { dest: Reg(10), variant: SumVariant::Named(2), payload: Some(Reg(7)) },
+                Op::Make { dest: Reg(11), variant: SumVariant::Named(0), payload: None },
+                Op::Const { dest: Reg(12), value: Value::Text("hello".into()) },
+                Op::Const { dest: Reg(13), value: Value::Text("hello".into()) },
+                Op::Const { dest: Reg(14), value: Value::Text("world".into()) },
+                Op::Equal { dest: Reg(15), left: Reg(12), right: Reg(13) },
+                Op::Equal { dest: Reg(16), left: Reg(12), right: Reg(14) },
+                Op::Record {
+                    dest: Reg(17),
+                    fields: vec![Reg(8), Reg(9), Reg(10), Reg(11), Reg(15), Reg(16)],
+                },
+            ],
+            exit: Some(Exit::Return(Reg(17))),
+        }],
+        captures: vec![],
+        recoverable: false,
+    };
+
+    let program = Program::new(vec![func]).expect("prepare nested_agg");
+    let mir = program.run_with_engine("nested_agg", &[], Options::default(), Engine::Mir);
+    let jit = program.run_with_engine("nested_agg", &[], Options::default(), Engine::CraneliftJit);
+    assert_eq!(mir.error, None);
+    assert_eq!(jit.error, None);
+    assert_eq!(jit.stats.backend, "cranelift-jit");
+    assert_eq!(jit.reply, mir.reply);
+}
+
+#[test]
+fn diff_random_mir_programs_vec_map_cow_phi_matches_mir() {
+    use celc_mir::nested::{BasicBlock, Binary, Block, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::ValueShape;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    let vec_u64 = ValueShape::Vector(Box::new(ValueShape::U64));
+    let nested_vec = ValueShape::Vector(Box::new(vec_u64.clone()));
+    let map_nested = ValueShape::Map(Box::new(ValueShape::Struct {
+        name: "__cel_map_entry".into(),
+        fields: vec![("key".into(), ValueShape::U64), ("value".into(), vec_u64.clone())],
+    }));
+    let summary_ty = ValueShape::Struct {
+        name: "Summary".into(),
+        fields: vec![
+            ("orig_ov".into(), nested_vec.clone()),
+            ("phi_ov".into(), nested_vec.clone()),
+            ("post_ov".into(), nested_vec.clone()),
+            ("orig_m".into(), map_nested.clone()),
+            ("phi_m".into(), map_nested.clone()),
+            ("post_m".into(), map_nested.clone()),
+            ("sum".into(), ValueShape::U64),
+        ],
+    };
+
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+
+    // 200 deterministic random MIR programs (400 executions across flag=true/false) covering:
+    // - nested Vec<Vec<u64>> and Map<u64, Vec<u64>> mutations
+    // - live aliases (moved == 0) + CoW detach isolation
+    // - diamond branch + Phi merges
+    // - full deep-value structural equality of returned nested containers between MIR and CraneliftJit
+    // - tight memory budgets (must fault cleanly, never panic)
+    for seed_idx in 0..200usize {
+        let mut kinds: Vec<ValueShape> = Vec::new();
+        let mut add_reg = |shape: ValueShape| -> Reg {
+            let r = Reg(kinds.len());
+            kinds.push(shape);
+            r
+        };
+
+        let flag = add_reg(ValueShape::Bool);
+        let mut bb0_ops = Vec::new();
+        let mut consts = Vec::new();
+        for c in 0u64..8 {
+            let r = add_reg(ValueShape::U64);
+            bb0_ops.push(Op::Const { dest: r, value: Value::U64(c) });
+            consts.push(r);
+        }
+
+        let mut inner_vecs = Vec::new();
+        for _ in 0..3 {
+            let v0 = add_reg(vec_u64.clone());
+            bb0_ops.push(Op::VecNew { dest: v0, capacity: consts[0] });
+            let mut cur = v0;
+            let init_len = 1 + rng.range(3);
+            for _ in 0..init_len {
+                let next = add_reg(vec_u64.clone());
+                let val = consts[rng.range(consts.len())];
+                bb0_ops.push(Op::VecPush { dest: next, source: cur, value: val });
+                cur = next;
+            }
+            inner_vecs.push(cur);
+        }
+
+        let mut outer_vecs = Vec::new();
+        let ov0 = add_reg(nested_vec.clone());
+        bb0_ops.push(Op::VecNew { dest: ov0, capacity: consts[0] });
+        let mut cur_ov = ov0;
+        for _ in 0..2 {
+            let next = add_reg(nested_vec.clone());
+            let iv = inner_vecs[rng.range(inner_vecs.len())];
+            bb0_ops.push(Op::VecPush { dest: next, source: cur_ov, value: iv });
+            cur_ov = next;
+        }
+        outer_vecs.push(cur_ov);
+
+        let mut maps = Vec::new();
+        let m0 = add_reg(map_nested.clone());
+        bb0_ops.push(Op::MapNew { dest: m0 });
+        let mut cur_m = m0;
+        for _ in 0..3 {
+            let next = add_reg(map_nested.clone());
+            let k = consts[rng.range(4)];
+            let iv = inner_vecs[rng.range(inner_vecs.len())];
+            bb0_ops.push(Op::MapPut { dest: next, source: cur_m, key: k, value: iv });
+            cur_m = next;
+            maps.push(cur_m);
+        }
+
+        let steps = 4 + rng.range(6);
+        for _ in 0..steps {
+            match rng.range(5) {
+                0 => {
+                    let src = inner_vecs[rng.range(inner_vecs.len())];
+                    let dst = add_reg(vec_u64.clone());
+                    let val = consts[rng.range(consts.len())];
+                    bb0_ops.push(Op::VecPush { dest: dst, source: src, value: val });
+                    inner_vecs.push(dst);
+                }
+                1 => {
+                    let src = outer_vecs[rng.range(outer_vecs.len())];
+                    let dst = add_reg(nested_vec.clone());
+                    let iv = inner_vecs[rng.range(inner_vecs.len())];
+                    bb0_ops.push(Op::VecPush { dest: dst, source: src, value: iv });
+                    outer_vecs.push(dst);
+                }
+                2 => {
+                    let src = outer_vecs[rng.range(outer_vecs.len())];
+                    let dst = add_reg(nested_vec.clone());
+                    bb0_ops.push(Op::VecReverse { dest: dst, source: src });
+                    outer_vecs.push(dst);
+                }
+                3 => {
+                    let src = maps[rng.range(maps.len())];
+                    let dst = add_reg(map_nested.clone());
+                    let k = consts[rng.range(5)];
+                    let iv = inner_vecs[rng.range(inner_vecs.len())];
+                    bb0_ops.push(Op::MapPut { dest: dst, source: src, key: k, value: iv });
+                    maps.push(dst);
+                }
+                _ => {
+                    let src = inner_vecs[rng.range(inner_vecs.len())];
+                    let dst = add_reg(vec_u64.clone());
+                    let length = consts[rng.range(3)];
+                    bb0_ops.push(Op::VecTruncate { dest: dst, source: src, length });
+                    inner_vecs.push(dst);
+                }
+            }
+        }
+
+        let mut bb1_ops = Vec::new();
+        let ov_yes_src = outer_vecs[rng.range(outer_vecs.len())];
+        let ov_yes = add_reg(nested_vec.clone());
+        let iv_yes = inner_vecs[rng.range(inner_vecs.len())];
+        bb1_ops.push(Op::VecPush { dest: ov_yes, source: ov_yes_src, value: iv_yes });
+        let m_yes_src = maps[rng.range(maps.len())];
+        let m_yes = add_reg(map_nested.clone());
+        bb1_ops.push(Op::MapPut { dest: m_yes, source: m_yes_src, key: consts[6], value: iv_yes });
+
+        let mut bb2_ops = Vec::new();
+        let ov_no_src = outer_vecs[rng.range(outer_vecs.len())];
+        let ov_no = add_reg(nested_vec.clone());
+        bb2_ops.push(Op::VecReverse { dest: ov_no, source: ov_no_src });
+        let m_no_src = maps[rng.range(maps.len())];
+        let m_no = add_reg(map_nested.clone());
+        let iv_no = inner_vecs[rng.range(inner_vecs.len())];
+        bb2_ops.push(Op::MapPut { dest: m_no, source: m_no_src, key: consts[7], value: iv_no });
+
+        let mut bb3_ops = Vec::new();
+        let ov_phi = add_reg(nested_vec.clone());
+        bb3_ops.push(Op::Phi { dest: ov_phi, sources: vec![(Block(1), ov_yes), (Block(2), ov_no)] });
+        let m_phi = add_reg(map_nested.clone());
+        bb3_ops.push(Op::Phi { dest: m_phi, sources: vec![(Block(1), m_yes), (Block(2), m_no)] });
+
+        let ov_post = add_reg(nested_vec.clone());
+        bb3_ops.push(Op::VecPush { dest: ov_post, source: ov_phi, value: inner_vecs[0] });
+        let m_post = add_reg(map_nested.clone());
+        bb3_ops.push(Op::MapPut { dest: m_post, source: m_phi, key: consts[5], value: inner_vecs[0] });
+
+        let mut acc = add_reg(ValueShape::U64);
+        bb3_ops.push(Op::Len { dest: acc, source: outer_vecs[0] });
+        for &iv in &inner_vecs {
+            let l = add_reg(ValueShape::U64);
+            bb3_ops.push(Op::Len { dest: l, source: iv });
+            let next = add_reg(ValueShape::U64);
+            bb3_ops.push(Op::Binary { dest: next, op: Binary::Add, left: acc, right: l });
+            acc = next;
+        }
+        let out = add_reg(summary_ty.clone());
+        bb3_ops.push(Op::Record {
+            dest: out,
+            fields: vec![outer_vecs[0], ov_phi, ov_post, maps[0], m_phi, m_post, acc],
+        });
+
+        let func = Function {
+            name: format!("diff_prog_{seed_idx}"),
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+            signature: Signature { parameters: vec![ValueShape::Bool], result: Some(summary_ty.clone()) },
+            parameters: vec![flag],
+            kinds,
+            blocks: vec![
+                BasicBlock { operations: bb0_ops, exit: Some(Exit::Branch { condition: flag, yes: Block(1), no: Block(2) }) },
+                BasicBlock { operations: bb1_ops, exit: Some(Exit::Jump(Block(3))) },
+                BasicBlock { operations: bb2_ops, exit: Some(Exit::Jump(Block(3))) },
+                BasicBlock { operations: bb3_ops, exit: Some(Exit::Return(out)) },
+            ],
+            captures: vec![],
+            recoverable: false,
+        };
+
+        let fname = func.name.clone();
+        let program = Program::new(vec![func]).expect("valid generated MIR program");
+        for b in [true, false] {
+            let mir = program.run_with_engine(&fname, &[Value::Bool(b)], Options::default(), Engine::Mir);
+            let jit = program.run_with_engine(&fname, &[Value::Bool(b)], Options::default(), Engine::CraneliftJit);
+            assert_eq!(mir.error, None, "seed={seed_idx} flag={b} mir error");
+            assert_eq!(jit.error, None, "seed={seed_idx} flag={b} jit error");
+            assert_eq!(jit.stats.backend, "cranelift-jit", "seed={seed_idx} flag={b}");
+            assert_eq!(
+                jit.reply, mir.reply,
+                "MIR vs CraneliftJit mismatch on seed={seed_idx} flag={b}"
+            );
+        }
+
+        // Every 20th program: also stress tight memory budget (must fault cleanly, never panic)
+        if seed_idx % 20 == 0 {
+            let mut tight_mem = Options::default();
+            tight_mem.max_memory_bytes = 256;
+            let jit_mem = program.run_with_engine(&fname, &[Value::Bool(true)], tight_mem, Engine::CraneliftJit);
+            assert!(jit_mem.error.is_some(), "seed={seed_idx} expected memory limit fault");
+        }
+    }
+}

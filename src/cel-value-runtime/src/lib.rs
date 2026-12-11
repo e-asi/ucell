@@ -35,10 +35,18 @@ fn is_vm_cell_handle_ptr(pointer: *const u8) -> bool {
 }
 // All reads below require a live compiler-created allocation. Header validation
 // bounds work; it does not turn arbitrary foreign pointers into a safe ABI.
+#[inline]
+pub(crate) unsafe fn load_refs(pointer: *const u8) -> Result<u64> {
+    if (pointer as usize) % std::mem::align_of::<u64>() != 0 {
+        return Err(());
+    }
+    Ok(std::sync::atomic::AtomicU64::from_ptr(pointer.cast_mut().cast::<u64>())
+        .load(std::sync::atomic::Ordering::Acquire))
+}
 unsafe fn header(source: *const u8, stride: usize, budget: &mut Budget) -> Result<(*const u8, usize)> {
     let pointer = ptr::read_unaligned(source.cast::<*const u8>());
     if pointer.is_null() || is_vm_cell_handle_ptr(pointer) { return Err(()); }
-    let refs = ptr::read_unaligned(pointer.cast::<u64>());
+    let refs = load_refs(pointer)?;
     let len = usize::try_from(ptr::read_unaligned(pointer.add(8).cast::<u64>())).map_err(|_| ())?;
     let cap = usize::try_from(ptr::read_unaligned(pointer.add(16).cast::<u64>())).map_err(|_| ())?;
     if refs == 0 || len > cap || cap.checked_mul(stride).ok_or(())? > max_work() { return Err(()); }
@@ -99,16 +107,17 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         ValueShape::HeapText | ValueShape::Atom | ValueShape::Binary => {
             let (data, len) = header(source, 1, budget)?;
             if len > max_work() || *shape == ValueShape::Atom && len > MAX_ATOM_BYTES { return Err(()); }
-            let bytes = slice::from_raw_parts(data, len);
             if matches!(shape, ValueShape::Binary) {
                 let blob = ptr::read_unaligned(source.cast::<*const u8>());
-                if blob.cast::<u64>().read() & heap_fast::SNAPSHOT != 0 {
+                if load_refs(blob)? & heap_fast::SNAPSHOT != 0 {
                     Value::Bytes(heap_fast::materialize(blob, budget)?.into())
                 } else {
+                    let bytes = slice::from_raw_parts(data, len);
                     Value::Bytes(bytes.to_vec().into())
                 }
             }
             else {
+                let bytes = slice::from_raw_parts(data, len);
                 let text = std::str::from_utf8(bytes).map_err(|_| ())?;
                 if *shape == ValueShape::Atom { Value::atom(text).map_err(|_| ())? }
                 else { Value::Text(text.to_owned()) }
@@ -125,7 +134,7 @@ unsafe fn decode(shape: &ValueShape, source: *const u8, budget: &mut Budget) -> 
         }
         ValueShape::Map(child) => {
             let pointer = ptr::read_unaligned(source.cast::<*const u8>());
-            if pointer.is_null() || is_vm_cell_handle_ptr(pointer) || ptr::read_unaligned(pointer.cast::<u64>()) == 0 { return Err(()); }
+            if pointer.is_null() || is_vm_cell_handle_ptr(pointer) || load_refs(pointer)? == 0 { return Err(()); }
             let stride = child.layout().map_err(|_| ())?.size;
             let storage = MapStorage::read(pointer, stride)?;
             budget.take(storage.used.checked_mul(stride).ok_or(())?)?;

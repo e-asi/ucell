@@ -9,6 +9,7 @@ pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error
   match expr{
    Expr::Call{callee,arguments}=>{
     if let Expr::Variable(name)=callee.as_ref(){names.push(name.clone());}
+    else{expression(callee,names,depth+1)?;}
     for value in arguments{expression(value,names,depth+1)?;}
    }
    Expr::Unary{operator,operand} if operator=="await"=>{
@@ -18,7 +19,7 @@ pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error
      for value in arguments{expression(value,names,depth+1)?;}
     }
    },
-   Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>expression(operand,names,depth+1)?,
+   Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}|Expr::Typed{expression:operand,..}=>expression(operand,names,depth+1)?,
    Expr::Case{scrutinee,arms}=>{
     expression(scrutinee,names,depth+1)?;
     for arm in arms{body(&arm.body,names,depth+1)?;}
