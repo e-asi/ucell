@@ -473,7 +473,7 @@ fn run_test_file(
 
     // Fast path: compile pure synchronous test files ONCE and invoke every test_*
     // entry directly on the shared Program (avoids re-parsing/re-linking stdlib).
-    let shared_sync = if !has_actors && !allow_io {
+    let shared_sync = if !has_actors && selected.iter().all(|(_, _, is_async)| !*is_async) {
         let compile_res = if let Some(mods) = project_modules {
             let mut linked = mods.clone();
             let entry_src = if has_main {

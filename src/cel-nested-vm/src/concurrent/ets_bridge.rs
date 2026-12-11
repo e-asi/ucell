@@ -399,14 +399,34 @@ fn scalar_to_value(kind: ScalarKind, word: u64) -> Result<Value, String> {
     })
 }
 
+const TERM_COL_MAGIC: &[u8; 4] = b"CTRM";
+
 fn value_to_var(kind: VarKind, val: &Value) -> Option<SmallBytes> {
-    match (kind, unwrap_term_scalar(val)) {
-        (VarKind::String, Value::Text(s)) => Some(SmallBytes::from_slice(s.as_bytes())),
-        (VarKind::Binary | VarKind::Term | VarKind::Encoded, Value::Bytes(b)) => {
-            Some(SmallBytes::from_slice(b))
+    match kind {
+        VarKind::Term => {
+            // Preserve exact Term variant (Int/UInt/Float/Bool/Atom/Str/Bin/List/Tuple/Map/Nil/...)
+            // while keeping raw Value::Bytes backwards-compatible for direct Rust callers.
+            if let Value::Bytes(b) = val {
+                return Some(SmallBytes::from_slice(b));
+            }
+            let term_val = match val {
+                Value::Variant { tag: 0..=20, .. } => val.clone(),
+                other => raw_to_term(other.clone()),
+            };
+            let wire = celc_mir::value_wire::encode(default_term_shape(), &term_val).ok()?;
+            let mut buf = Vec::with_capacity(TERM_COL_MAGIC.len() + wire.len());
+            buf.extend_from_slice(TERM_COL_MAGIC);
+            buf.extend_from_slice(&wire);
+            Some(SmallBytes::from_slice(&buf))
         }
-        (VarKind::Term, Value::Text(s)) => Some(SmallBytes::from_slice(s.as_bytes())),
-        _ => None,
+        VarKind::String => match unwrap_term_scalar(val) {
+            Value::Text(s) => Some(SmallBytes::from_slice(s.as_bytes())),
+            _ => None,
+        },
+        VarKind::Binary | VarKind::Encoded => match unwrap_term_scalar(val) {
+            Value::Bytes(b) => Some(SmallBytes::from_slice(b)),
+            _ => None,
+        },
     }
 }
 
@@ -417,7 +437,14 @@ fn var_to_value(kind: VarKind, sb: &SmallBytes) -> Result<Value, String> {
                 .map_err(|_| "invalid utf-8 in ets string column".to_string())?;
             Value::Text(s.to_owned())
         }
-        VarKind::Binary | VarKind::Term | VarKind::Encoded => Value::Bytes(shared_bytes(sb)),
+        VarKind::Term => {
+            if let Some(rest) = sb.as_slice().strip_prefix(TERM_COL_MAGIC) {
+                celc_mir::value_wire::decode(default_term_shape(), rest).map_err(|e| e.0)?
+            } else {
+                Value::Bytes(shared_bytes(sb))
+            }
+        }
+        VarKind::Binary | VarKind::Encoded => Value::Bytes(shared_bytes(sb)),
     })
 }
 
@@ -948,6 +975,73 @@ pub(super) fn execute_ordered_set(
     }
 }
 
+fn expects_option_result(expected: Option<&ValueShape>) -> bool {
+    matches!(expected, Some(ValueShape::Result(ok, _)) if matches!(ok.as_ref(), ValueShape::Option(_)))
+}
+
+fn expects_bool_result(expected: Option<&ValueShape>) -> bool {
+    matches!(expected, Some(ValueShape::Result(ok, _)) if **ok == ValueShape::Bool)
+}
+
+fn bag_rows_to_value(
+    schema: &RowSchema,
+    rows: Vec<RowPayload>,
+    expected: Option<&ValueShape>,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
+    if expects_option_result(expected) {
+        if rows.is_empty() {
+            return Ok(Value::None);
+        }
+        let ts = term_shape.unwrap_or_else(|| default_term_shape());
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rv = row_to_value(schema, &row, Some(ts))?;
+            items.push(box_term_heap(ts, &rv)?);
+        }
+        return Ok(Value::Some(Box::new(Value::Variant {
+            tag: 8,
+            payload: Some(Box::new(Value::Vector {
+                capacity: items.len(),
+                elements: items.into(),
+            })),
+        })));
+    }
+    row_vec_to_value(schema, rows, term_shape)
+}
+
+fn bag_cells_to_value(
+    schema: &RowSchema,
+    col: usize,
+    cells: Vec<CellValue>,
+    expected: Option<&ValueShape>,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
+    if expects_option_result(expected) {
+        if cells.is_empty() {
+            return Ok(Value::None);
+        }
+        let ts = term_shape.unwrap_or_else(|| default_term_shape());
+        let mut items = Vec::with_capacity(cells.len());
+        for c in cells {
+            let cv = cell_to_value(schema, col, c, Some(ts))?;
+            items.push(box_term_heap(ts, &cv)?);
+        }
+        return Ok(Value::Some(Box::new(Value::Variant {
+            tag: 8,
+            payload: Some(Box::new(Value::Vector {
+                capacity: items.len(),
+                elements: items.into(),
+            })),
+        })));
+    }
+    let mut elements = Vec::with_capacity(cells.len());
+    for c in cells {
+        elements.push(cell_to_value(schema, col, c, term_shape)?);
+    }
+    Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+}
+
 pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value], expected: Option<&ValueShape>) -> Result<Value, String> {
     let schema = table.schema();
     let term_shape = extract_term_shape(expected);
@@ -969,16 +1063,12 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value], expected
             Ok(Value::U64(table.insert_many(rows) as u64))
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?, term_shape)
+            bag_rows_to_value(schema, table.lookup(k).map_err(err_msg)?, expected, term_shape)
         }),
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             let cells = table.lookup_element(k, col).map_err(err_msg)?;
-            let mut elements = Vec::with_capacity(cells.len());
-            for c in cells {
-                elements.push(cell_to_value(schema, col, c, term_shape)?);
-            }
-            Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+            bag_cells_to_value(schema, col, cells, expected, term_shape)
         }),
         ("member", [key]) => with_key_ref(schema, key, |k| {
             Ok(Value::Bool(table.member(k).map_err(err_msg)?))
@@ -987,10 +1077,15 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value], expected
             Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
         }),
         ("take", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.take(k).map_err(err_msg)?, term_shape)
+            bag_rows_to_value(schema, table.take(k).map_err(err_msg)?, expected, term_shape)
         }),
         ("delete", [key]) => with_key_ref(schema, key, |k| {
-            Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
+            let removed = table.delete(k).map_err(err_msg)?;
+            if expects_bool_result(expected) {
+                Ok(Value::Bool(removed > 0))
+            } else {
+                Ok(Value::U64(removed as u64))
+            }
         }),
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
@@ -1040,16 +1135,12 @@ pub(super) fn execute_duplicate_bag(
             Ok(Value::U64(table.insert_many(rows) as u64))
         }
         ("lookup", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.lookup(k).map_err(err_msg)?, term_shape)
+            bag_rows_to_value(schema, table.lookup(k).map_err(err_msg)?, expected, term_shape)
         }),
         ("lookup_element", [key, Value::U64(col)]) => with_key_ref(schema, key, |k| {
             let col = *col as usize;
             let cells = table.lookup_element(k, col).map_err(err_msg)?;
-            let mut elements = Vec::with_capacity(cells.len());
-            for c in cells {
-                elements.push(cell_to_value(schema, col, c, term_shape)?);
-            }
-            Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
+            bag_cells_to_value(schema, col, cells, expected, term_shape)
         }),
         ("member", [key]) => with_key_ref(schema, key, |k| {
             Ok(Value::Bool(table.member(k).map_err(err_msg)?))
@@ -1058,10 +1149,15 @@ pub(super) fn execute_duplicate_bag(
             Ok(Value::U64(table.count(k).map_err(err_msg)? as u64))
         }),
         ("take", [key]) => with_key_ref(schema, key, |k| {
-            row_vec_to_value(schema, table.take(k).map_err(err_msg)?, term_shape)
+            bag_rows_to_value(schema, table.take(k).map_err(err_msg)?, expected, term_shape)
         }),
         ("delete", [key]) => with_key_ref(schema, key, |k| {
-            Ok(Value::U64(table.delete(k).map_err(err_msg)? as u64))
+            let removed = table.delete(k).map_err(err_msg)?;
+            if expects_bool_result(expected) {
+                Ok(Value::Bool(removed > 0))
+            } else {
+                Ok(Value::U64(removed as u64))
+            }
         }),
         ("delete_object", [row]) => {
             Ok(Value::U64(table.delete_object(&value_to_row(schema, row)?) as u64))
@@ -1385,5 +1481,80 @@ mod tests {
             }
             assert_eq!(total, 7);
         }
+    }
+
+    #[test]
+    fn bag_stdlib_return_shapes_and_dynamic_term_column_preserve_types() {
+        let reg = Registry::default();
+        let owner = 1u64;
+        use celc_mir::sum_layout::ValueShape;
+        let term_shape = super::default_term_shape().clone();
+        let opt_term_res = ValueShape::Result(
+            Box::new(ValueShape::Option(Box::new(term_shape.clone()))),
+            Box::new(ValueShape::HeapText),
+        );
+        let bool_res = ValueShape::Result(Box::new(ValueShape::Bool), Box::new(ValueShape::HeapText));
+
+        // 1. Dynamic Term column preserves Str, Int, Bool variants without degrading to Bytes
+        let set_id = match exec(&reg, owner, "new_set", vec![Value::Text("u64,Term".into()), Value::U64(0)]) {
+            Value::U64(id) => id,
+            other => panic!("expected u64, got {other:?}"),
+        };
+        let str_term = Value::Variant { tag: 6, payload: Some(Box::new(Value::Text("hello".into()))) };
+        let int_term = Value::Variant { tag: 2, payload: Some(Box::new(Value::I64(-42))) };
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(set_id), Value::Record(vec![Value::U64(1), str_term.clone()])]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(set_id), Value::Record(vec![Value::U64(2), int_term.clone()])]), Value::Bool(true));
+
+        let scope = Weak::new();
+        let mut owned = false;
+        let Action::Reply(el1) = reg.execute_with_shape(
+            owner, &scope, "ets", "lookup_element",
+            &mut [Value::U64(set_id), Value::U64(1), Value::U64(1)],
+            &mut owned, Some(&opt_term_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(el1, Value::Some(Box::new(str_term)));
+        let Action::Reply(el2) = reg.execute_with_shape(
+            owner, &scope, "ets", "lookup_element",
+            &mut [Value::U64(set_id), Value::U64(2), Value::U64(1)],
+            &mut owned, Some(&opt_term_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(el2, Value::Some(Box::new(int_term)));
+
+        // 2. Bag lookup/delete with stdlib expected shapes return Option<Term> (Term::List) and bool
+        let bag_id = match exec(&reg, owner, "new_bag", vec![Value::Text("u64,u64".into()), Value::U64(0)]) {
+            Value::U64(id) => id,
+            other => panic!("expected u64, got {other:?}"),
+        };
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(bag_id), Value::Record(vec![Value::U64(7), Value::U64(10)])]), Value::Bool(true));
+        assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(bag_id), Value::Record(vec![Value::U64(7), Value::U64(20)])]), Value::Bool(true));
+
+        let Action::Reply(bag_hit) = reg.execute_with_shape(
+            owner, &scope, "ets", "lookup",
+            &mut [Value::U64(bag_id), Value::U64(7)],
+            &mut owned, Some(&opt_term_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert!(matches!(bag_hit, Value::Some(inner) if matches!(inner.as_ref(), Value::Variant { tag: 8, .. })));
+
+        let Action::Reply(bag_miss) = reg.execute_with_shape(
+            owner, &scope, "ets", "lookup",
+            &mut [Value::U64(bag_id), Value::U64(999)],
+            &mut owned, Some(&opt_term_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(bag_miss, Value::None);
+
+        let Action::Reply(del_ok) = reg.execute_with_shape(
+            owner, &scope, "ets", "delete",
+            &mut [Value::U64(bag_id), Value::U64(7)],
+            &mut owned, Some(&bool_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(del_ok, Value::Bool(true));
+
+        let Action::Reply(del_miss) = reg.execute_with_shape(
+            owner, &scope, "ets", "delete",
+            &mut [Value::U64(bag_id), Value::U64(7)],
+            &mut owned, Some(&bool_res),
+        ).unwrap() else { panic!("expected reply") };
+        assert_eq!(del_miss, Value::Bool(false));
+        
     }
 }

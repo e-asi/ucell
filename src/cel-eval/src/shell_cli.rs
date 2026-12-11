@@ -631,19 +631,29 @@ fn submit_interactive_unix(
     let mut quit_requested = false;
     let stdin_fd = io::stdin().as_raw_fd();
 
+    struct RunningGuard<'a>(&'a AtomicBool);
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     let result = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let out = session.submit_with_shape(source);
-            running.store(false, Ordering::Release);
-            out
+            let _guard = RunningGuard(&running);
+            session.submit_with_shape(source)
         });
 
-        let mut raw_guard = super::shell_line_editor::RawModeGuard::enter(stdin_fd).ok();
-        while running.load(Ordering::Acquire) {
+        // Defer raw-mode entry briefly so fast submissions do not consume type-ahead input.
+        let mut raw_guard: Option<super::shell_line_editor::RawModeGuard> = None;
+        while running.load(Ordering::Acquire) && !worker.is_finished() {
+            if raw_guard.is_none() && started.elapsed() >= Duration::from_millis(120) {
+                raw_guard = super::shell_line_editor::RawModeGuard::enter(stdin_fd).ok();
+            }
             let byte = if raw_guard.is_some() {
                 super::shell_line_editor::poll_raw_byte(stdin_fd, 15).ok().flatten()
             } else {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(10));
                 None
             };
             let Some(byte) = byte else { continue; };

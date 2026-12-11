@@ -33,6 +33,14 @@ jobs:
             --example ets_random_concurrency_bench \
             --example actor_overload_timer_bench \
             --example service_soak_upgrade_observer_bench
+      - name: Restore previous nightly performance baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: target/perf-runs/baseline
+          key: perf-nightly-baseline-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            perf-nightly-baseline-${{ github.ref_name }}-
+            perf-nightly-baseline-
       - name: Run formal shell, ETS, overload, and service soak benchmarks
         shell: bash
         run: |
@@ -46,6 +54,14 @@ jobs:
           if [ -f target/perf-runs/baseline/metrics.json ]; then
             node tests/performance/compare.cjs target/perf-runs/baseline target/perf-nightly --fail-on-regression
           fi
+          mkdir -p target/perf-runs/baseline
+          cp target/perf-nightly/metrics.json target/perf-runs/baseline/metrics.json
+      - name: Save updated nightly performance baseline
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: target/perf-runs/baseline
+          key: perf-nightly-baseline-${{ github.ref_name }}-${{ github.run_id }}
       - name: Upload nightly metrics artifacts
         if: always()
         uses: actions/upload-artifact@v4

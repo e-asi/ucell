@@ -173,14 +173,24 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
     let errors = AtomicU64::new(0);
     let max_seen_ver = AtomicU64::new(1);
 
+    struct AliveGuard<'a>(&'a AtomicBool);
+    impl Drop for AliveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let traffic_alive = AtomicBool::new(true);
+
     let mut lats = std::thread::scope(|scope| {
         let stop_ref = &stop;
+        let alive_ref = &traffic_alive;
         let actor_ref = &actor;
         let completed_ref = &completed;
         let errors_ref = &errors;
         let max_ver_ref = &max_seen_ver;
 
         let traffic = scope.spawn(move || {
+            let _alive = AliveGuard(alive_ref);
             let mut samples = Vec::new();
             let mut prev_count = 0i64;
             let mut prev_ver = 1i64;
@@ -217,7 +227,10 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
 
         for next_ver in 2..=upgrades {
             let target_calls = (next_ver as u64 - 1) * calls_per_version;
+            let wait_deadline = Instant::now() + Duration::from_secs(30);
             while completed.load(Ordering::Relaxed) < target_calls {
+                assert!(traffic_alive.load(Ordering::Acquire), "traffic thread exited before reaching {target_calls} calls");
+                assert!(Instant::now() < wait_deadline, "timed out waiting for {target_calls} calls");
                 std::thread::sleep(Duration::from_millis(1));
             }
             let (next_plan, next_image) = compile_versioned_plan(next_ver);
@@ -234,7 +247,10 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
         }
 
         let final_target = (upgrades as u64) * calls_per_version;
+        let final_deadline = Instant::now() + Duration::from_secs(30);
         while completed.load(Ordering::Relaxed) < final_target {
+            assert!(traffic_alive.load(Ordering::Acquire), "traffic thread exited before reaching {final_target} calls");
+            assert!(Instant::now() < final_deadline, "timed out waiting for {final_target} calls");
             std::thread::sleep(Duration::from_millis(1));
         }
         stop.store(true, Ordering::Relaxed);
