@@ -7,6 +7,7 @@ use celc_mir::sum_layout::{Value, ValueShape};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
+        Arc,
         mpsc::{self, SyncSender},
         Mutex, OnceLock,
     },
@@ -39,7 +40,7 @@ struct State {
 pub(super) struct Driver {
     state: Mutex<State>,
     fast: OnceLock<FastHandler>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 impl Service {
     pub fn set_code_handler(
@@ -97,6 +98,7 @@ impl Driver {
                 .take()
                 .ok_or_else(|| Fault::InvalidValue("module loader unavailable".into()))?;
             let (tx, rx) = mpsc::sync_channel::<Effect>(64);
+            let closed = Arc::clone(&self.closed);
             thread::Builder::new()
                 .name("cel-code".into())
                 .spawn(move || {
@@ -124,6 +126,9 @@ impl Driver {
                             }
                         };
                         while let Err((WaitError::BufferFull, pending)) = reply.try_deliver() {
+                            if closed.load(Ordering::Acquire) {
+                                break;
+                            }
                             reply = pending;
                             thread::sleep(Duration::from_millis(1));
                         }

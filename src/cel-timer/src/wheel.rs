@@ -360,12 +360,11 @@ impl<T> HierarchicalWheel<T> {
             *earliest = NONE;
         }
         let node = &mut self.nodes[id as usize];
-        if let Some(generation) = node.generation.checked_add(1) {
-            node.generation = generation;
-            self.highest_generation = self.highest_generation.max(generation);
-            node.next = self.free;
-            self.free = id;
-        }
+        let generation = node.generation.checked_add(1).unwrap_or(1);
+        node.generation = generation;
+        self.highest_generation = self.highest_generation.max(generation);
+        node.next = self.free;
+        self.free = id;
         self.len -= 1;
         node.payload.take().unwrap()
     }
@@ -376,13 +375,12 @@ impl<T> HierarchicalWheel<T> {
             self.current_tick = 0;
             self.bitmaps = [0; LEVELS];
             if self.nodes.capacity() >= 4096 {
-                if let Some(generation) = self.highest_generation.checked_add(1) {
-                    self.first_generation = generation;
-                    self.highest_generation = generation;
-                    self.nodes = NodeSlab::new();
-                    self.free = NONE;
-                    self.order = 0;
-                }
+                let generation = self.highest_generation.checked_add(1).unwrap_or(1);
+                self.first_generation = generation;
+                self.highest_generation = generation;
+                self.nodes = NodeSlab::new();
+                self.free = NONE;
+                self.order = 0;
             }
         }
     }

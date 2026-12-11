@@ -5,8 +5,7 @@ pub mod sharded;
 pub mod wheel;
 use clock::DeadlineParker;
 use wheel::{HierarchicalWheel, TimerHandle};
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
@@ -28,7 +27,7 @@ struct State{
  stopping:bool,
 }
 struct Shared{
- state:Mutex<State>,wake:DeadlineParker,capacity:usize,
+ state:Mutex<State>,wake:DeadlineParker,capacity:usize,stopping:AtomicBool,
 }
 pub struct TimerService{shared:Arc<Shared>,worker:Option<JoinHandle<()>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -39,7 +38,7 @@ impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
    state:Mutex::new(State{wheel:HierarchicalWheel::new(),stopping:false}),
-   wake:DeadlineParker::default(),capacity,
+   wake:DeadlineParker::default(),capacity,stopping:AtomicBool::new(false),
   });
   let context=Arc::clone(&shared);
   let worker=thread::spawn(move||worker_loop(context));
@@ -119,6 +118,7 @@ impl TimerService{
   let pending={
    let mut state=lock(&self.shared.state);
    state.stopping=true;
+   self.shared.stopping.store(true,Ordering::Release);
    self.shared.wake.notify();
    // Take all callback captures out of the lock. They may own native
    // CodeImage pins and their destructors can re-enter TimerService.
@@ -142,24 +142,28 @@ impl TimerService{
 }
 impl Drop for TimerService{fn drop(&mut self){self.shutdown();}}
 fn worker_loop(shared:Arc<Shared>){
- let mut fired=Vec::with_capacity(1);
+ const BATCH_LIMIT:usize=64;
+ let mut fired=Vec::with_capacity(BATCH_LIMIT);
  loop{
-  let action={
+  fired.clear();
+  {
    let mut state=lock(&shared.state);
    if state.stopping { return; }
    let next=state.wheel.next_due();
    let now=Instant::now();
    if next.is_some_and(|at|at<=now) {
-    fired.clear();
-    state.wheel.expire_due(now,1,&mut fired);
-    fired.pop()
+    state.wheel.expire_due(now,BATCH_LIMIT,&mut fired);
    } else {
     drop(state);
     shared.wake.wait_until(next);
-    None
+    continue;
    }
-  };
-  if let Some(action)=action{
+  }
+  for action in fired.drain(..){
+   if shared.stopping.load(Ordering::Acquire){
+    discard_untrusted(action);
+    continue;
+   }
    // Timer closure panics should not kill the timer service.
    if let Err(payload)=catch_unwind(AssertUnwindSafe(action)){
     discard_untrusted(payload);

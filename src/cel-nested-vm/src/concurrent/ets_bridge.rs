@@ -534,10 +534,10 @@ fn with_key_ref<R>(
                         (ColSlot::Fixed { kind: ScalarKind::F64, .. }, Value::Float(FloatValue::F64(bits))) => {
                             KeyAtom::F64(f64::from_bits(*bits))
                         }
-                        (ColSlot::Fixed { .. }, Value::U64(v)) => KeyAtom::U64(*v),
-                        (ColSlot::Fixed { .. }, Value::Bool(b)) => KeyAtom::U64(u64::from(*b)),
-                        (ColSlot::Fixed { .. }, Value::Atom(a)) => KeyAtom::U64(a.raw()),
-                        (ColSlot::Fixed { .. }, Value::Char(c)) => KeyAtom::U64(*c as u64),
+                        (ColSlot::Fixed { kind: ScalarKind::U64, .. }, Value::U64(v)) => KeyAtom::U64(*v),
+                        (ColSlot::Fixed { kind: ScalarKind::Bool, .. }, Value::Bool(b)) => KeyAtom::U64(u64::from(*b)),
+                        (ColSlot::Fixed { kind: ScalarKind::Atom, .. }, Value::Atom(a)) => KeyAtom::U64(a.raw()),
+                        (ColSlot::Fixed { kind: ScalarKind::Char, .. }, Value::Char(c)) => KeyAtom::U64(*c as u64),
                         (ColSlot::Var { .. }, Value::Bytes(b)) => KeyAtom::Bytes(b),
                         (ColSlot::Var { .. }, Value::Text(s)) => KeyAtom::Bytes(s.as_bytes()),
                         _ => return Err("ets composite tuple key element type mismatch".into()),
@@ -818,8 +818,11 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
         }),
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
-            if schema.var_count != 0 || schema.fixed_count != 4 {
-                return Err("ets insert_u64_4 requires a 4-column fixed scalar schema".into());
+            if schema.var_count != 0
+                || schema.fixed_count != 4
+                || !schema.cols.iter().all(|c| matches!(c.slot, ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. }))
+            {
+                return Err("ets insert_u64_4 requires a 4-column u64/i64 fixed scalar schema".into());
             }
             Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
         }
@@ -838,8 +841,15 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
             Ok(Value::I64(next))
         }
         ("update_element_u64", [Value::U64(key), Value::U64(col), Value::U64(val)]) => {
+            let col_idx = *col as usize;
+            if !matches!(
+                schema.cols.get(col_idx).map(|c| c.slot),
+                Some(ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. })
+            ) {
+                return Err(format!("ets column {col_idx} is not a u64/i64 scalar"));
+            }
             let ok = table
-                .update_element(KeyRef::U64(*key), *col as usize, CellValue::Scalar(*val))
+                .update_element(KeyRef::U64(*key), col_idx, CellValue::Scalar(*val))
                 .map_err(err_msg)?;
             Ok(Value::Bool(ok))
         }
@@ -935,6 +945,15 @@ pub(super) fn execute_ordered_set(
                 Ok(Value::I64(table.update_counter(k, op).map_err(err_msg)?))
             })
         }
+        (
+            "update_counter_capped",
+            [key, Value::U64(col), Value::I64(delta), Value::I64(thresh), Value::I64(set_val)],
+        ) => {
+            let op = CounterOp::with_threshold(*col as usize, *delta, *thresh, *set_val);
+            with_key_ref(schema, key, |k| {
+                Ok(Value::I64(table.update_counter(k, op).map_err(err_msg)?))
+            })
+        }
         ("update_counter_default", [key, Value::U64(col), Value::I64(delta), default_row]) => {
             let op = CounterOp::add(*col as usize, *delta);
             let def = value_to_row(schema, default_row)?;
@@ -974,8 +993,11 @@ pub(super) fn execute_ordered_set(
             with_key_ref(schema, end, |e| Ok(Value::U64(table.remove_range(s, e) as u64)))
         }),
         ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
-            if schema.var_count != 0 || schema.fixed_count != 4 {
-                return Err("ets insert_u64_4 requires a 4-column fixed scalar schema".into());
+            if schema.var_count != 0
+                || schema.fixed_count != 4
+                || !schema.cols.iter().all(|c| matches!(c.slot, ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. }))
+            {
+                return Err("ets insert_u64_4 requires a 4-column u64/i64 fixed scalar schema".into());
             }
             Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
         }
@@ -994,8 +1016,15 @@ pub(super) fn execute_ordered_set(
             Ok(Value::I64(next))
         }
         ("update_element_u64", [Value::U64(key), Value::U64(col), Value::U64(val)]) => {
+            let col_idx = *col as usize;
+            if !matches!(
+                schema.cols.get(col_idx).map(|c| c.slot),
+                Some(ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. })
+            ) {
+                return Err(format!("ets column {col_idx} is not a u64/i64 scalar"));
+            }
             let ok = table
-                .update_element(KeyRef::U64(*key), *col as usize, CellValue::Scalar(*val))
+                .update_element(KeyRef::U64(*key), col_idx, CellValue::Scalar(*val))
                 .map_err(err_msg)?;
             Ok(Value::Bool(ok))
         }

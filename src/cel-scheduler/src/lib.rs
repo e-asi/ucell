@@ -3,7 +3,7 @@
 //! This is not CPU preemption; long native handlers can still block a worker.
 use crossbeam_deque::{Injector,Steal,Stealer,Worker};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::sync::{Arc,OnceLock};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::thread::{self,JoinHandle,Thread};
@@ -100,6 +100,10 @@ struct Shared{
  threads:OnceLock<Vec<Thread>>,
  observer_queues:OnceLock<Vec<Stealer<Job>>>,
  observer_clocks:OnceLock<Vec<observer_clock::Clock>>,
+ // 256-bit bitmask of non-empty external shards (race-free Dekker double-check).
+ external_nonempty:[AtomicU64;4],
+ // Rotating cursor for unpreferred idle wakeups so worker 0 is not always targeted.
+ wake_cursor:AtomicUsize,
  // One bit per worker between its last ready-queue check and parking.
  idle:CachePadded<Vec<AtomicUsize>>,
 }
@@ -108,8 +112,33 @@ impl Shared{
  fn is_stopped(&self)->bool{
   self.stopped.load(Ordering::Acquire)
  }
+ #[inline]
+ fn mark_external_nonempty(&self,shard_idx:usize){
+  let word=&self.external_nonempty[shard_idx>>6];
+  let bit=1u64<<(shard_idx&63);
+  if (word.load(Ordering::Relaxed)&bit)==0{
+   word.fetch_or(bit,Ordering::SeqCst);
+  }
+ }
+ #[inline]
+ fn clear_external_if_empty(&self,shard_idx:usize){
+  let word=&self.external_nonempty[shard_idx>>6];
+  let bit=1u64<<(shard_idx&63);
+  if (word.load(Ordering::Relaxed)&bit)!=0{
+   word.fetch_and(!bit,Ordering::SeqCst);
+   if !self.external[shard_idx].injector.is_empty(){
+    word.fetch_or(bit,Ordering::Release);
+   }
+  }
+ }
+ #[inline]
+ fn has_external_work(&self)->bool{
+  self.external_nonempty.iter().any(|w|w.load(Ordering::Acquire)!=0)
+ }
  fn wake_idle(&self)->bool{
-  self.wake_idle_preferred(0)
+  let n=self.threads.get().map_or(1,|t|t.len().max(1));
+  let start=self.wake_cursor.fetch_add(1,Ordering::Relaxed)%n;
+  self.wake_idle_preferred(start)
  }
  fn wake_idle_preferred(&self,preferred:usize)->bool{
   let Some(threads)=self.threads.get() else{return false};
@@ -199,6 +228,7 @@ impl SchedulerHandle{
    return false;
   }
   shard.injector.push(job);
+  self.shared.mark_external_nonempty(shard_idx);
   shard.admission.fetch_sub(1,Ordering::Release);
   self.shared.wake_idle_preferred(shard_idx);
   true
@@ -216,6 +246,7 @@ impl SchedulerHandle{
   }
   let wake = self.shared.threads.get().map_or(0, |workers| workers.len().min(jobs.len()));
   for job in jobs.drain(..) { shard.injector.push(job); }
+  self.shared.mark_external_nonempty(shard_idx);
   shard.admission.fetch_sub(1, Ordering::Release);
   for i in 0..wake {
    if !self.shared.wake_idle_preferred(shard_idx.wrapping_add(i)) { break; }
@@ -228,7 +259,7 @@ impl SchedulerHandle{
   let local=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr))).ok().flatten();
   // The TLS pointer is installed only during this thread's worker run.
   local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})
-   ||self.shared.external.iter().any(|s|!s.injector.is_empty())
+   ||self.shared.has_external_work()
  }
  pub fn is_stopped(&self)->bool{self.shared.is_stopped()}
 }
@@ -249,6 +280,8 @@ impl Scheduler{
    ext_mask:ext_shards-1,
    stopped:AtomicBool::new(false),
    threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
+   external_nonempty:[AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0)],
+   wake_cursor:AtomicUsize::new(0),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -337,12 +370,17 @@ fn try_steal(
  const MAX_RETRY_ROUNDS:usize=3;
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
-  for offset in 0..ext_len{
-   let shard_idx=(home_ext+round+offset)&shared.ext_mask;
-   match shared.external[shard_idx].injector.steal_batch_and_pop(local){
-    Steal::Success(task)=>return Some(task),
-    Steal::Retry=>contested=true,
-    Steal::Empty=>{},
+  if shared.has_external_work(){
+   for offset in 0..ext_len{
+    let shard_idx=(home_ext+round+offset)&shared.ext_mask;
+    if (shared.external_nonempty[shard_idx>>6].load(Ordering::Relaxed)&(1u64<<(shard_idx&63)))==0{
+     continue;
+    }
+    match shared.external[shard_idx].injector.steal_batch_and_pop(local){
+     Steal::Success(task)=>return Some(task),
+     Steal::Retry=>contested=true,
+     Steal::Empty=>shared.clear_external_if_empty(shard_idx),
+    }
    }
   }
   // Start after the current worker and rotate the peer priority on a
@@ -389,11 +427,13 @@ fn worker_loop(
     if spin_us>0{
      let until=std::time::Instant::now()+Duration::from_micros(spin_us);
      let mut spins=0u32;
+     let mut pause_iters=1u32;
      while !shared.is_stopped(){
       if let Some(t)=try_steal(index,&local,&peers,&shared,true,None){return Some(t);}
-      std::hint::spin_loop();
+      for _ in 0..pause_iters{std::hint::spin_loop();}
+      pause_iters=(pause_iters<<1).min(32);
       spins=spins.wrapping_add(1);
-      if spins&31==0&&std::time::Instant::now()>=until{break;}
+      if spins&7==0&&std::time::Instant::now()>=until{break;}
      }
     }
     ran_last=false;
@@ -410,7 +450,7 @@ fn worker_loop(
    ran_last=true;
    // A batch steal can expose work just before this worker enters a long
    // handler. Let an idle peer claim that backlog while we are running.
-   if peers.len()>1&&!local.is_empty(){shared.wake_idle();}
+   if peers.len()>1&&!local.is_empty(){shared.wake_idle_preferred((index+1)%peers.len());}
    local_slices+=1;
    if peers.len()>1{balance_slices+=1;}
    // One bad native Runnable must not permanently kill a scheduler

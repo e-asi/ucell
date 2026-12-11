@@ -270,6 +270,8 @@ impl Owner{
    // before executing the already-admitted turn under the Actor lock.
    target.admit_unguarded_then(handler,arguments,&mut options,false,64,true,||drop(state))?
   }else{
+   let target=Arc::clone(target);
+   drop(state);
    target.admit_unguarded(handler,arguments,&mut options,false,0)?
   };
   call.isolated|=options.shared.as_ref().is_some_and(|budget|budget.is_scoped_work());
@@ -922,6 +924,7 @@ impl ScheduledActor{
    }else if state.core.is_inline_host_eligible(handler){
     let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take());
     let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
+    if send_ctx.created_resources.get(){state.owns_resources=true;}
     if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
     state.process_dict=send_ctx.take_process_dict();
     state.cached_table=send_ctx.take_cached_table();
@@ -1393,15 +1396,29 @@ impl ScheduledActor{
           };
          }
          Ok(LocalRequestResult::Queued)=>{
-          let now=Instant::now();
-          let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
-          let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
-          let id=fresh()?;
-          let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
-          let image=state.core.code_image();
-          let timer=Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
-          state.direct_receive=Some(Box::new(DirectReceiveWait{reference,actor_type:target_type,handler,unwrap:true,deadline:at,await_ticket:request.ticket,timer}));
-          return Ok(());
+          let setup=(||->Result<(Instant,Option<WaitTicket>),Fault>{
+           let now=Instant::now();
+           let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
+           let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
+           let id=fresh()?;
+           let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
+           let image=state.core.code_image();
+           let timer=Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
+           Ok((at,timer))
+          })();
+          match setup{
+           Ok((at,timer))=>{
+            state.direct_receive=Some(Box::new(DirectReceiveWait{reference,actor_type:target_type,handler,unwrap:true,deadline:at,await_ticket:request.ticket,timer}));
+            return Ok(());
+           }
+           Err(fault)=>{
+            if let Some(refs)=self.direct_refs.get(){
+             let entry=lock(refs).remove_entry(&reference);
+             if let Some(entry)=entry{entry.cancel();}
+            }
+            return Err(fault);
+           }
+          }
          }
          Ok(LocalRequestResult::BusyFallback)=>{
           if inserted_ref{if let Some(refs)=self.direct_refs.get(){lock(refs).remove_entry(&reference);}}
@@ -1518,12 +1535,21 @@ impl ScheduledActor{
         }
         entry.waiting=true;
         drop(guard);
-        let timer=if milliseconds<86_400_000{
-         let id=fresh()?;
-         let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
-         let image=state.core.code_image();
-         Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?)
-        }else{None};
+        let timer_res:Result<Option<WaitTicket>,Fault>=if milliseconds<86_400_000{
+         (||->Result<Option<WaitTicket>,Fault>{
+          let id=fresh()?;
+          let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
+          let image=state.core.code_image();
+          Ok(Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?))
+         })()
+        }else{Ok(None)};
+        let timer=match timer_res{
+         Ok(t)=>t,
+         Err(fault)=>{
+          if let Some(e)=lock(refs).entries.get_mut(&selected){e.waiting=false;}
+          return Err(fault);
+         }
+        };
         state.direct_receive=Some(Box::new(DirectReceiveWait{reference:selected,actor_type:target_type,handler,unwrap,deadline:at,await_ticket:request.ticket,timer}));
         return Ok(());
        }
@@ -2345,8 +2371,14 @@ impl ScheduledActor{
     if !state.stopping&&at_boundary&&
      (self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)){
      if let Some(ctx)=&send_ctx{
+      if ctx.created_resources.get(){state.owns_resources=true;}
       if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
       state.process_dict=ctx.take_process_dict();
+      if let Some(slot)=ctx.take_cached_table(){state.cached_table=Some(slot);}
+     }
+     if popped_direct>0{
+      let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
+      unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
      }
      drop(burst);state.core.flush_hot_state();
      state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
@@ -2395,10 +2427,17 @@ impl ScheduledActor{
     burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
    }
    if matches!(polled,Poll::Finished{has_waiter:true,..}){notify_local=true;}
+   if let Some(ctx)=&send_ctx{
+    if ctx.created_resources.get(){state.owns_resources=true;}
+   }
    if self.close_failed_turn(state){
     if let Some(ctx)=&send_ctx{
-     if ctx.created_resources.get(){state.owns_resources=true;}
      let _=ctx.take_process_dict();
+     let _=ctx.take_cached_table();
+    }
+    if popped_direct>0{
+     let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
+     unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
     }
     return (false,true);
    }
@@ -2483,9 +2522,24 @@ impl ScheduledActor{
 impl Runnable for ScheduledActor{
  fn run(&self,budget:usize)->bool{
   self.env.trace.record(self.id,"schedule",None);
-  let(again,notify_local)=self.drive_locked(&mut lock(&self.state),budget);
-  if notify_local{self.wake_local();}
-  again
+  match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+   self.drive_locked(&mut lock(&self.state),budget)
+  })){
+   Ok((again,notify_local))=>{
+    if notify_local{self.wake_local();}
+    again
+   }
+   Err(payload)=>{
+    {
+     let mut state=lock(&self.state);
+     state.scheduled=false;
+     self.scheduled_atomic.store(false,Ordering::SeqCst);
+     self.close_locked(&mut state);
+    }
+    self.wake_local();
+    std::panic::resume_unwind(payload);
+   }
+  }
  }
 }
 impl Drop for ScheduledActor{fn drop(&mut self){self.close_locked(&mut lock(&self.state));}}

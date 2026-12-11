@@ -1605,6 +1605,14 @@ impl Frame{
   }
   if waiting.inline_dest.is_some()||waiting.inline_unit{
    let dest=waiting.inline_dest;
+   let bytes=boundary_bytes(reply.iter())?;
+   let loading=1+(bytes as u64)/64;
+   let memory=bytes.checked_add(self.ancestor_bytes().ok().unwrap_or(0)).ok_or(Error::MemoryExceeded)?;
+   if memory>self.options.max_memory_bytes{
+    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+   }
+   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
    let _waiting=self.waiting.take().unwrap();
    let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
    if let (Some(dest),Some(val))=(dest,reply){
