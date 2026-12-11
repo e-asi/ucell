@@ -45,6 +45,7 @@
             file: "stock.cer", pattern: '#{"stock" := n}',
             summary: ["用 => 构造 Map，用 := 在函数头匹配已存在的键。第一条子句只接受库存为 0 的记录，第二条把库存绑定到 n。记录可以带有额外的键。", "Build a map with => and match an existing key with :=. The first clause requires zero stock. The second binds the stock count to n. Extra keys are allowed."],
             exercise: ['默认返回 “in stock: 3”。把库存从 3 改成 0 得到 “sold out”。只保留 "aisle" 键则进入兜底子句，得到 “unknown”。', 'The result is “in stock: 3”. Change the stock to 0 for “sold out”. Keep only the "aisle" key to reach the fallback and get “unknown”.'],
+            expected: "\"in stock: 3\"",
             source: `stock(#{"stock" := 0}: Map<String, i64>): String ->
     "sold out";
 stock(#{"stock" := n}: Map<String, i64>): String ->
@@ -58,6 +59,7 @@ main(): String -> stock(#{"stock" => 3, "aisle" => 2}).`
             file: "list_sum.cer", pattern: "[head | tail]",
             summary: ["[] 匹配空链表。[head | tail] 匹配非空链表，把第一个数绑定到 head，剩余的链表绑定到 tail。每次递归都少处理一个元素，直到遇到 []。", "[] matches an empty list. [head | tail] matches a nonempty list, binding the first number to head and the remaining list to tail. Each recursive call consumes one element until [] supplies the base case."],
             exercise: ["[4, 5, 6] 返回 15。把输入改为 [8]，观察最后一步是 8 + 0。再试 []，函数直接返回 0。", "[4, 5, 6] returns 15. Try [8] and trace the last step, 8 + 0. With [], the function returns 0 immediately."],
+            expected: "15",
             source: `import std.list;
 
 list_sum([]: List<i64>): i64 -> 0;
@@ -71,6 +73,7 @@ main(): i64 -> list_sum([4, 5, 6]).`
             file: "point.cer", pattern: "Point { x: 0 }",
             summary: ["结构体按字段名匹配。原点同时满足 x 为 0 和 y 为 0，所以先检查两个字段。后面的子句各检查一个字段，省略的字段可以取任意值。", "Struct patterns select fields by name. The origin has both x and y equal to zero, so match both fields first. The following clauses each test one field and accept any value for the omitted field."],
             exercise: ["点 (0, 7) 得到 “y-axis”。把 y 改为 0，第一条子句返回 “origin”。两个坐标都改成非零值，结果为 “off-axis”。", "The point (0, 7) gives “y-axis”. Set y to 0 and the first clause returns “origin”. Set both coordinates to nonzero values for “off-axis”."],
+            expected: "\"y-axis\"",
             source: `struct Point { x: i64, y: i64 }
 
 axis(Point { x: 0, y: 0 }: Point): String -> "origin";
@@ -85,6 +88,7 @@ main(): String -> axis(Point { x: 0, y: 7 }).`
             file: "retry_delay.cer", pattern: "{'retry', n}",
             summary: ["元组按位置匹配。第一项的原子标签决定消息种类，第二项可以绑定为 n，也可以用 _ 忽略。when 守卫检查已绑定的 n，条件不成立就尝试下一条子句。", "Tuple patterns match by position. An atom in the first slot identifies the message. Bind the second slot to n or ignore it with _. The when guard tests the bound n. If the guard fails, matching continues with the next clause."],
             exercise: ["{'retry', 3} 返回 300 毫秒。改用 {'done', 3} 得到 0。试试 {'retry', 0}，标签虽然匹配，但守卫未通过，最终返回表示输入无效的 -1。", "{'retry', 3} returns a delay of 300 ms. Try {'done', 3} to get 0. With {'retry', 0}, the tag matches but the guard fails, so the fallback returns -1 for invalid input."],
+            expected: "300",
             source: `delay({'retry', n}: {atom, i64}): i64 when n > 0 -> n * 100;
 delay({'done', _}: {atom, i64}): i64 -> 0;
 delay(_: {atom, i64}): i64 -> -1.
@@ -92,39 +96,294 @@ delay(_: {atom, i64}): i64 -> -1.
 main(): i64 -> delay({'retry', 3}).`
         }
     };
-    const samples = {
-        deadline: {
-            title: ["到期时间", "Deadlines"], file: "deadline.cer",
-            summary: ["声明两个带类型的参数，让函数的最后一个表达式成为返回值。把延迟改成 500，比较结果。", "Declare two typed parameters. The last expression is the return value. Change the delay to 500 and compare the result."],
-            source: "deadline(now: u64, delay: u64): u64 ->\n    now + delay.\n\nmain(): u64 ->\n    deadline(1000, 250)."
+    const exampleTopics = [
+        {
+            id: "expressions", title: ["表达式与管道", "Expressions and pipelines"],
+            entries: {
+                pipeline: {
+                    title: ["管道 · 把标题转成网址片段", "Pipelines · Turn a title into a URL slug"], file: "title_slug.cer",
+                    summary: ["每个 |> 都把左边的结果传给右边函数的第一个参数。标题依次去掉首尾空白、转成小写，再用连字符替换空格。把连字符换成下划线再运行。",
+                        "Each |> passes its result as the first argument of the next call. Trim the title, lowercase it, then replace spaces with hyphens. Try underscores instead."],
+                    source: `main(): String ->
+    "  Cel Release Notes  "
+    |> string:trim()
+    |> string:lower_ascii()
+    |> string:replace(" ", "-", 'all').`,
+                    expected: '"cel-release-notes"'
+                },
+                interpolation: {
+                    title: ["字符串插值 · 拼出服务标签", "String interpolation · Build a service label"],
+                    file: "service_label.cer",
+                    summary: ["region 和 service 绑定到两个字符串。插值把它们嵌进同一个标签。把 eu 改成 ap，结果是 ap/orders。",
+                        "Bind region and service to strings, then interpolate them into one label. Change eu to ap to get ap/orders."],
+                    source: `main(): String ->
+    region = "eu",
+    service = "orders",
+    "\${region}/\${service}".`,
+                    expected: "\"eu/orders\""
+                },
+                expressionBlock: {
+                    title: ["用表达式块算出折后小计", "Calculate a discounted subtotal in an expression block"],
+                    file: "invoice_block.cer",
+                    summary: ["括号内先算三件商品的小计，再减去折扣。最后一个表达式的值与运费相加。将折扣从 4 改为 0，总额变为 41。",
+                        "The block computes the subtotal for three items and subtracts the discount. Its last expression supplies the amount to add to shipping. Change the discount from 4 to 0 to get 41."],
+                    source: `main(): i64 ->
+    shipping = 5,
+    shipping + (
+        subtotal = 3 * 12,
+        discount = 4,
+        subtotal - discount
+    ).`,
+                    expected: "37"
+                },
+                loopValues: {
+                    title: ["用 while 装满整箱", "Pack full boxes with a while loop"],
+                    file: "pack_boxes.cer",
+                    summary: ["每箱装 5 件。每装满一箱，就减去 5 件并增加箱数，最后返回箱数和余量。把起始数量从 17 改成 20，结果是 {4, 0}。",
+                        "Each full box holds five items. Subtract five and count a box on every iteration, then return the box count and the leftovers. Start with 20 instead of 17 to get {4, 0}."],
+                    source: `main(): {i64, i64} ->
+    remaining = 17,
+    boxes = 0,
+    while remaining >= 5 {
+        remaining -= 5;
+        boxes += 1;
+    },
+    {boxes, remaining}.`,
+                    expected: "{3, 2}"
+                }
+            }
         },
-        deadlineBlock: {
-            title: ["用花括号写到期时间函数", "Calculate a deadline with a brace body"], file: "deadline_block.cer",
-            summary: ["用 Rust 风格的花括号组织函数体，末尾的加法表达式给出到期时间。把延迟改成 500，再运行一次。", "Write the function body in Rust-style braces and use the final sum as its result. Change the delay to 500 and run it again."],
-            source: "deadline(now: u64, delay: u64) -> u64 {\n    now + delay\n}\n\nmain() -> u64 {\n    deadline(1000, 250)\n}"
+        {
+            id: "comprehensions", title: ["集合与推导式", "Collections and comprehensions"],
+            entries: {
+                listComprehension: {
+                    title: ["列表推导 · 算出迟到多久", "List comprehension · Find late arrivals"], file: "late_arrivals.cer",
+                    summary: ["t <- arrivals 逐个取出到达时刻。只保留晚于截止时间的记录，把迟到的分钟数收进一个 Vec。把 > 换成 >=，准点的记录也会出现在结果里，延迟为 0。",
+                        "Take each arrival time with t <- arrivals, keep the late ones and collect their delays in minutes into a Vec. Change > to >= to include the on-time arrival."],
+                    source: `main(): Vec<i64> ->
+    deadline = 100,
+    arrivals = [94, 100, 104, 112],
+    [t - deadline || t <- arrivals, t > deadline].`,
+                    expected: "[4, 12]"
+                },
+                mapComprehension: {
+                    title: ["Map 推导 · 生成补货清单", "Map comprehension · Build a restock list"], file: "restock.cer",
+                    summary: ["用 := 读出商品与库存，用 => 把商品和缺货数量写入新 Map。把目标库存从 5 改成 2，看看还要补哪种商品。",
+                        "Read each item and its stock level with :=. Use => to put the item and its shortfall in a new map. Lower the target from 5 to 2 and see which item still needs restocking."],
+                    source: `main(): Map<atom, i64> ->
+    target = 5,
+    stock = #{'tea' => 2, 'coffee' => 8, 'milk' => 0},
+    #{item => target - n
+      || item := n <- stock, n < target}.`,
+                    expected: "#{'tea' => 3, 'milk' => 5}"
+                },
+                binaryComprehension: {
+                    title: ["二进制推导 · 取出标签上的数字", "Binary comprehensions · Extract digits from a label"], file: "label_digits.cer",
+                    summary: ["<<b>> 逐字节读取标签，48 到 57 是 ASCII 数字的范围。把 rack-17B 改成 A03-B5，观察前导零如何保留下来。",
+                        "<<b>> reads the label byte by byte. ASCII digits range from 48 to 57. Change rack-17B to A03-B5 and see how the zero is preserved."],
+                    source: `main(): Result<String, String> ->
+    raw = string:to_binary("rack-17B"),
+    digits = <<b || <<b>> <= raw, b >= 48, b <= 57>>,
+    string:from_binary(digits).`,
+                    expected: "Ok(\"17\")"
+                },
+                sums: {
+                    title: ["序列求和", "Summing a sequence"], file: "sequence.cer",
+                    summary: ["用 lists 模块生成一段连续整数，再求和。把上界从 5 改成 10。", "Build a sequence of consecutive integers with the lists module, then add them up. Change the upper bound from 5 to 10."],
+                    expected: "15",
+                    source: "main(): i64 ->\n    numbers = lists:seq(1, 5),\n    lists:sum(numbers)."
+                }
+            }
         },
-        sums: {
-            title: ["序列求和", "Summing a sequence"], file: "sequence.cer",
-            summary: ["用 lists 模块生成一段连续整数，再求和。把上界从 5 改成 10。", "Build a sequence of consecutive integers with the lists module, then add them up. Change the upper bound from 5 to 10."],
-            source: "main(): i64 ->\n    numbers = lists:seq(1, 5),\n    lists:sum(numbers)."
+        {
+            id: "patterns", title: ["元组与模式匹配", "Tuples and pattern matching"],
+            entries: {
+                tupleValues: {
+                    title: ["元组 · 拆出小时和分钟", "Tuples · Split minutes into hours and minutes"], file: "tuple_minutes.cer",
+                    summary: ["split_minutes 返回一对数值，{hours, minutes} 按位置取出它们。把 135 改成 59，观察不足一小时的结果。",
+                        "split_minutes returns a pair. The pattern {hours, minutes} binds both values by position. Change 135 to 59 to see a duration under one hour."],
+                    source: `split_minutes(total: u64): {u64, u64} ->
+    {total / 60, total % 60}.
+
+main(): String ->
+    {hours, minutes} = split_minutes(135),
+    io_lib:format("~Bh ~Bm", [hours, minutes]).`,
+                    expected: "\"2h 15m\""
+                },
+                matching: {
+                    title: ["匹配任务状态", "Matching task states"], file: "status.cer",
+                    summary: ["用 case 为不同输入选择结果。修改传入的布尔值，观察状态文字。", "Choose a result with case. Change the boolean argument to see how the status changes."],
+                    expected: "\"pending\"",
+                    source: 'status(done: bool): String ->\n    case done of\n        true -> "complete";\n        false -> "pending"\n    end.\n\nmain(): String -> status(false).'
+                },
+                tuple: headPatterns.tuple,
+                map: headPatterns.map,
+                list: headPatterns.list,
+                struct: headPatterns.struct,
+                rangeMatch: {
+                    title: ["用整数区间判断电量", "Classify battery levels with range patterns"],
+                    file: "battery_band.cer",
+                    summary: ["0..=15 包含 15，16..80 到 79 为止，80..=100 包含 100。把输入从 79 改成 80，结果从 normal 变为 high。",
+                        "0..=15 includes 15, 16..80 ends at 79, and 80..=100 includes 100. Change the input from 79 to 80 to move from normal to high."],
+                    source: `level(percent: i64): String ->
+    case percent of
+        0..=15 -> "low";
+        16..80 -> "normal";
+        80..=100 -> "high";
+        _ -> "out of range"
+    end.
+
+main(): String -> level(79).`,
+                    expected: "\"normal\""
+                }
+            }
         },
-        matching: {
-            title: ["匹配任务状态", "Matching task states"], file: "status.cer",
-            summary: ["用 case 为不同输入选择结果。修改传入的布尔值，观察状态文字。", "Choose a result with case. Change the boolean argument to see how the status changes."],
-            source: 'status(done: bool): String ->\n    case done of\n        true -> "complete";\n        false -> "pending"\n    end.\n\nmain(): String -> status(false).'
+        {
+            id: "functions", title: ["函数与类型", "Functions and types"],
+            entries: {
+                deadline: {
+                    title: ["到期时间", "Deadlines"], file: "deadline.cer",
+                    summary: ["声明两个带类型的参数，让函数的最后一个表达式成为返回值。把延迟改成 500，比较结果。", "Declare two typed parameters. The last expression is the return value. Change the delay to 500 and compare the result."],
+                    expected: "1250",
+                    source: "deadline(now: u64, delay: u64): u64 ->\n    now + delay.\n\nmain(): u64 ->\n    deadline(1000, 250)."
+                },
+                deadlineBlock: {
+                    title: ["用花括号写到期时间函数", "Calculate a deadline with a brace body"], file: "deadline_block.cer",
+                    summary: ["用 Rust 风格的花括号组织函数体，末尾的加法表达式给出到期时间。把延迟改成 500，再运行一次。", "Write the function body in Rust-style braces and use the final sum as its result. Change the delay to 500 and run it again."],
+                    expected: "1250",
+                    source: "deadline(now: u64, delay: u64) -> u64 {\n    now + delay\n}\n\nmain() -> u64 {\n    deadline(1000, 250)\n}"
+                },
+                namedDefaults: {
+                    title: ["命名参数与默认值 · 比较两份报价", "Named and default arguments · Compare two quotes"], file: "seat_quote.cer",
+                    summary: ["第一份报价使用默认单价和手续费，第二份用命名参数免去手续费。把默认单价从 12 改成 10，比较两份报价。",
+                        "The first quote uses the default price and fee. The second passes a named argument to waive the fee. Change the default price from 12 to 10 and compare the quotes."],
+                    source: `quote(seats: u64, price: u64 = 12, fee: u64 = 3): u64 ->
+    seats * price + fee.
+
+main(): {u64, u64} ->
+    {quote(2), quote(fee => 0, seats => 2)}.`,
+                    expected: "{27, 24}"
+                },
+                genericFunction: {
+                    title: ["泛型函数 · 给空列表选个默认值", "Generic functions · Pick a default for an empty list"], file: "first_or.cer",
+                    summary: ["first_or<T> 要求列表元素、备用值和返回值使用同一类型 T。两次调用分别选出地区名和重试次数。把空列表改成 [1, 2]，重试次数就取首项 1。",
+                        "In first_or<T>, the list elements, fallback, and return value all have type T. Use it for both a region name and a retry count. Replace the empty list with [1, 2] to take the first count, 1."],
+                    source: `import std.list;
+
+first_or<T>(items: List<T>, fallback: T): T ->
+    case items of
+        [first | _] -> first;
+        [] -> fallback
+    end.
+
+main(): {String, i64} ->
+    region = first_or(["east", "west"], "local"),
+    retries = first_or([], 3),
+    {region, retries}.`,
+                    expected: "{\"east\", 3}"
+                },
+                partialApplication: {
+                    title: ["部分应用 · 固定每箱的件数", "Partial application · Fix the number of pieces per box"], file: "pieces_per_box.cer",
+                    summary: ["fn_ref 绑定第一个参数 12，把剩下的单参数函数交给 lists:map，计算一到三箱的件数。把每箱 12 件改成 6 件，再运行一次。",
+                        "fn_ref binds 12 as the first argument. lists:map uses the remaining one-argument function to count pieces in one, two, and three boxes. Change 12 pieces per box to 6 and run again."],
+                    source: `pieces(per_box: i64, boxes: i64): i64 ->
+    per_box * boxes.
+
+main(): Vec<i64> ->
+    count_pieces: Fn<i64, i64> = fn_ref(pieces, 12),
+    lists:map(count_pieces, lists:seq(1, 3)).`,
+                    expected: "[12, 24, 36]"
+                },
+                structUpdate: {
+                    title: ["结构体更新 · 给包裹加上包装重量", "Struct updates · Add packaging weight"], file: "parcel_update.cer",
+                    summary: ["..parcel 沿用原包裹的目的地，weight_g 单独加上包装重量。把 20 克改成 50 克，再看返回的两个字段。",
+                        "..parcel carries over the destination while weight_g adds the packaging. Change the extra 20 grams to 50 and inspect the two returned fields."],
+                    source: `struct Parcel {
+    destination: String,
+    weight_g: u64,
+}
+
+main(): {String, u64} ->
+    parcel = Parcel { destination: "Oslo", weight_g: 300 },
+    packed = Parcel { weight_g: parcel.weight_g + 20, ..parcel },
+    {packed.destination, packed.weight_g}.`,
+                    expected: "{\"Oslo\", 320}"
+                }
+            }
         },
-        matchResult: {
-            title: ["匹配查询结果", "Match a query result"], file: "queue_status.cer",
-            summary: ["用三个模式处理空队列、待处理任务数和查询失败。把 Ok(3) 换成 Ok(0) 或 Err(\"offline\")，观察选中了哪一行。", "Use three patterns for an empty queue, a pending task count, and a failed lookup. Replace Ok(3) with Ok(0) or Err(\"offline\") and see which branch runs."],
-            source: 'status(result: Result<u64, String>): String ->\n    case result of\n        Ok(0) -> "empty";\n        Ok(count) -> io_lib:format("pending: ~B", [count]);\n        Err(reason) -> reason\n    end.\n\nmain(): String -> status(Ok(3)).'
+        {
+            id: "errors", title: ["条件匹配与错误处理", "Conditional matching and error handling"],
+            entries: {
+                maybeChain: {
+                    title: ["用 maybe 连续检查地址字段", "Check two address fields with maybe"],
+                    file: "address_chain.cer",
+                    summary: ["两次 ?= 依次取出城市和街道。任何一个是 None，就走同一个 else 分支。把 Some(\"Queen St\") 改为 None，返回 \"Missing address\"。",
+                        "Each ?= unwraps one address field. If either is None, the chain takes the same else branch. Replace Some(\"Queen St\") with None to get \"Missing address\"."],
+                    source: `address(city: Option<String>, street: Option<String>): String ->
+    maybe
+        Some(city_name) ?= city,
+        Some(street_name) ?= street,
+        "\${street_name}, \${city_name}"
+    else
+        None -> "Missing address"
+    end.
+
+main(): String ->
+    address(Some("Bath"), Some("Queen St")).`,
+                    expected: "\"Queen St, Bath\""
+                },
+                matchResult: {
+                    title: ["匹配查询结果", "Match a query result"], file: "queue_status.cer",
+                    summary: ["用三个模式处理空队列、待处理任务数和查询失败。把 Ok(3) 换成 Ok(0) 或 Err(\"offline\")，观察选中了哪一行。", "Use three patterns for an empty queue, a pending task count, and a failed lookup. Replace Ok(3) with Ok(0) or Err(\"offline\") and see which branch runs."],
+                    expected: "\"pending: 3\"",
+                    source: 'status(result: Result<u64, String>): String ->\n    case result of\n        Ok(0) -> "empty";\n        Ok(count) -> io_lib:format("pending: ~B", [count]);\n        Err(reason) -> reason\n    end.\n\nmain(): String -> status(Ok(3)).'
+                },
+                resultFallback: {
+                    title: ["错误传播与默认值 · 统计 JSON 元素", "Error propagation and defaults · Count JSON items"], file: "count_items.cer",
+                    summary: ["? 会把解析错误传给调用方。输入 \"42\" 时，数字没有元素个数，?? 给出默认值 0，函数返回 Ok(0)。再试试不完整的数组 \"[\"，观察返回的 Err。",
+                        'The ? passes a parsing error back to the caller. Try "42": a number has no item count, so ?? supplies 0 and the function returns Ok(0). Then try the incomplete array "[" to see Err.'],
+                    source: `count_items(text: String): Result<u64, String> ->
+    data = json:parse(text)?,
+    Ok(json:size(data) ?? 0).
+
+main(): Result<u64, String> ->
+    count_items("[7, 8, 9]").`,
+                    expected: "Ok(3)"
+                }
+            }
         },
-        ...headPatterns,
-        actors: {
-            title: ["有状态的计数器", "A stateful counter"], file: "counter.cer",
-            summary: ["用两次消息调用同一个 Actor，然后读取累计值。将第二条消息的参数改成 10。", "Send two messages to the same actor and read the accumulated value. Change the second message argument to 10."],
-            source: "actor Counter {\n    state { total: i64 = 0 }\n    Add(n: i64): i64 ->\n        state.total += n,\n        state.total.\n}\n\nmain(): i64 ->\n    counter = spawn(Counter),\n    call(counter, Counter::Add(2)),\n    total = call(counter, Counter::Add(3)),\n    stop(counter, Counter),\n    total."
+        {
+            id: "actors", title: ["Actor 与消息", "Actors and messages"],
+            entries: {
+                actors: {
+                    title: ["有状态的计数器", "A stateful counter"], file: "counter.cer",
+                    summary: ["用两次消息调用同一个 Actor，然后读取累计值。将第二条消息的参数改成 10。", "Send two messages to the same actor and read the accumulated value. Change the second message argument to 10."],
+                    expected: "5",
+                    source: "actor Counter {\n    state { total: i64 = 0 }\n    Add(n: i64): i64 ->\n        state.total += n,\n        state.total.\n}\n\nmain(): i64 ->\n    counter = spawn(Counter),\n    call(counter, Counter::Add(2)),\n    total = call(counter, Counter::Add(3)),\n    stop(counter, Counter),\n    total."
+                },
+                actorMailbox: {
+                    title: ["Actor 邮箱 · 读回最新温度设定", "Actor mailboxes · Read the latest setpoint"], file: "thermostat.cer",
+                    summary: ["同一个发送者用 send 连续发出两次调温指令，再用 call 等待温控器读回设定值。它按入箱顺序处理这三条消息。交换两行 send，看看哪一次设定生效。",
+                        "The same sender queues two temperature settings with send, then waits for a reading with call. The thermostat handles the three messages in arrival order. Swap the two send lines and see which setting wins."],
+                    source: `actor Thermostat {
+    state { target: i64 = 18 }
+    Set(value: i64) -> state.target = value.
+    Read(): i64 -> state.target.
+}
+
+main(): i64 ->
+    room = spawn(Thermostat),
+    send(room, Thermostat::Set(20)),
+    send(room, Thermostat::Set(23)),
+    target = call(room, Thermostat::Read()),
+    stop(room, Thermostat),
+    target.`,
+                    expected: "23"
+                }
+            }
         }
-    };
+    ];
+    const samples = Object.fromEntries(exampleTopics.flatMap(topic => Object.entries(topic.entries)));
     let lang = "zh";
     let path = "";
     let disposeMap = null;
@@ -143,11 +402,11 @@ main(): i64 -> delay({'retry', 3}).`
         return `<a class="site-brand" href="${href()}" aria-label="${t("Cel 首页", "Cel home")}"><cel-signal aria-hidden="true"></cel-signal><span class="brand-word" aria-hidden="true">Cel</span></a>`;
     }
     function code(source) {
-        const tokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|\b(?:actor|case|of|end|state|module|export|import|struct|enum|if|else|when|while|for|in|return|defer|receive|after|andalso|orelse|true|false|main|[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref|[0-9]+)\b)/g;
+        const tokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|\|\||\|>|<-|:=|=>|\?=|\?{1,2}|\.\.=?|<<|>>|<=|>=|\b(?:actor|case|of|end|state|module|export|import|struct|enum|if|else|when|while|for|in|maybe|fn_ref|return|defer|receive|after|andalso|orelse|true|false|main|[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref|Fn|[0-9]+)\b)/g;
         return source.split(tokens).map((part, index) => {
             if (!(index % 2))
                 return esc(part);
-            const type = part.startsWith("//") ? "comment" : /^(?:[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref)$/.test(part) ? "type" : /^(?:[0-9"']|true$|false$)/.test(part) ? "value" : "key";
+            const type = part.startsWith("//") ? "comment" : /^(?:[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref|Fn)$/.test(part) ? "type" : /^(?:[0-9"']|true$|false$)/.test(part) ? "value" : "key";
             return `<span class="syntax-${type}">${esc(part)}</span>`;
         }).join("");
     }
@@ -155,7 +414,9 @@ main(): i64 -> delay({'retry', 3}).`
     function codeCard(id, label) {
         const sample = samples[id];
         const caption = label ?? sample.file;
-        return `<div class="code-card"><div class="code-top"><span>${esc(caption)}</span><button class="code-edit" type="button" data-sample="${id}" aria-label="${esc(t("在编辑器中打开", "Open in editor") + " · " + caption)}">${t("在编辑器中打开", "Open in editor")} <span aria-hidden="true">↗</span></button></div><pre class="site-code"><code>${code(sample.source)}</code></pre></div>`;
+        const result = page.dataset.section !== "examples" ? "" :
+            `<div class="example-result"><span>${t("默认结果（Cel 写法）", "Default result (Cel notation)")}</span><code>${esc(sample.expected)}</code></div>`;
+        return `<div class="code-card"><div class="code-top"><span>${esc(caption)}</span><button class="code-edit" type="button" data-sample="${id}" aria-label="${esc(t("在编辑器中打开", "Open in editor") + " · " + caption)}">${t("在编辑器中打开", "Open in editor")} <span aria-hidden="true">↗</span></button></div><pre class="site-code"><code>${code(sample.source)}</code></pre>${result}</div>`;
     }
     function cmd(value) {
         return `<div class="command-card"><div class="command-head"><span>${t("终端", "Terminal")}</span>
@@ -903,9 +1164,21 @@ main(): i64 -> delay({'retry', 3}).`
         if (moduleName)
             void loadHelp(moduleName);
     }
-    function examples() {
+    function examples(topic) {
         const title = t("代码示例", "Code examples");
-        page.innerHTML = `<div class="site-wrap sub-wrap">${crumbs(title)}${pageHead(title, t("打开任一示例，修改输入，在右侧编辑器里比较实际运行结果。", "Open an example, change its input, and compare results in the editor."))}<div class="example-grid">${Object.entries(samples).map(([id, sample]) => `<article class="example-card"><h2>${esc(pair(sample.title))}</h2><p>${esc(pair(sample.summary))}</p>${codeCard(id)}</article>`).join("")}</div></div>`;
+        const links = exampleTopics.map(({ id, title }) => `<a href="${href("examples?topic=" + id)}" data-jump="examples-${id}"${topic === id ? ' aria-current="location"' : ""}>${esc(pair(title))}</a>`).join("");
+        const sections = exampleTopics.map(({ id, title, entries }) => {
+            const cards = Object.entries(entries).map(([sampleId, sample]) => `<article class="example-card"><h3>${esc(pair(sample.title))}</h3><p>${esc(pair(sample.summary))}</p>${codeCard(sampleId)}</article>`).join("");
+            return `<section class="example-section" aria-labelledby="examples-${id}"><div class="section-title">
+        <h2 id="examples-${id}" tabindex="-1">${esc(pair(title))}</h2>
+        <a class="section-link" href="${href("examples")}" data-jump="example-topics">${t("返回目录", "Back to topics")} <span aria-hidden="true">↑</span></a></div>
+        <div class="example-grid">${cards}</div></section>`;
+        }).join("");
+        page.innerHTML = `<div class="site-wrap sub-wrap">${crumbs(title)}
+      <div class="examples-intro">${pageHead(title, t("每个示例都是一段完整的 Cel 程序。在右侧编辑器里改一行，看看结果怎么变。", "Each example is a complete Cel program. Open one in the editor, change a line, and see how the result changes."))}
+        <a class="section-link" href="${href("docs/read/language-reference")}">${t("完整语法参考", "Full language reference")} ${arrow}</a></div>
+      <nav class="start-steps" id="example-topics" tabindex="-1" aria-label="${t("示例目录", "Example topics")}">${links}</nav>
+      ${sections}</div>`;
     }
     function missing() {
         const title = t("找不到此页", "Page not found");
@@ -965,7 +1238,7 @@ main(): i64 -> delay({'retry', 3}).`
         else if (section === "stdlib")
             library(part, query);
         else if (section === "examples" && !part)
-            examples();
+            examples(new URLSearchParams(query).get("topic"));
         else
             missing();
         const title = page.querySelector("h1")?.textContent?.trim();
@@ -985,6 +1258,11 @@ main(): i64 -> delay({'retry', 3}).`
             const example = new URLSearchParams(query).get("example");
             if (example)
                 scrollToSection("pattern-" + example);
+        }
+        else if (route === "examples") {
+            const topic = new URLSearchParams(query).get("topic");
+            if (topic)
+                scrollToSection("examples-" + topic);
         }
         mounted = true;
     }

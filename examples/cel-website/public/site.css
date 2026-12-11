@@ -241,15 +241,21 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
   color: var(--ink); font-size: 14px; text-decoration: none;
 }
 .start-steps a:hover, .start-steps a[aria-current] { color: var(--link); border-color: var(--link); background: var(--surface); }
-.doc-block[id] { scroll-margin-block-start: 90px; }
+.doc-block[id], #example-topics, .example-section h2 { scroll-margin-block-start: 90px; }
+.examples-intro { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 24px; }
+.examples-intro .page-head { margin: 0; }
+.examples-intro .section-link, .example-section .section-link { white-space: nowrap; }
+.example-section + .example-section { margin-top: clamp(32px, 4vw, 52px); }
 .example-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .example-card {
   display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: 9px;
   min-width: 0; padding: clamp(13px, 2vw, 21px);
   border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
 }
-.example-card h2 { margin: 0; font-size: clamp(19px,2vw,23px); letter-spacing: -.03em; }
-.example-card .code-card { margin-top: 3px; }
+.example-card h3 { margin: 0; font-size: clamp(19px,2vw,23px); letter-spacing: -.03em; }
+.example-card .code-card { display: flex; flex-direction: column; margin-top: 3px; }
+.example-result { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin-top: auto; padding: 9px 16px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.example-result code { color: var(--ink); overflow-wrap: anywhere; }
 .stdlib-page .crumbs { flex-wrap: wrap; overflow-wrap: anywhere; }
 .stdlib-search { display: grid; gap: 7px; margin-bottom: 22px; }
 .stdlib-search[hidden],.api-clear[hidden] { display: none; }
