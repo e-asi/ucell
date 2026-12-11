@@ -310,6 +310,7 @@ pub(super) const OFF_HEAP_CELLS_LEN: i32 = offset_of!(JitContext, heap_cells_len
 pub(super) const OFF_HEAP_CELLS_CAP: i32 = offset_of!(JitContext, heap_cells_cap) as i32;
 pub(super) const OFF_HEAP_PURE_PREFIX: i32 = offset_of!(JitContext, heap_pure_prefix) as i32;
 pub(super) const OFF_HEAP_PURE_CAP: i32 = offset_of!(JitContext, heap_pure_cap) as i32;
+pub(super) const OFF_HEAP_PURE_BASE_LEN: i32 = offset_of!(JitContext, heap_pure_base_len) as i32;
 pub(super) const OFF_CONS_CELLS_PTR: i32 = offset_of!(JitContext, cons_cells_ptr) as i32;
 pub(super) const OFF_CONS_BYTES_LEN: i32 = offset_of!(JitContext, cons_bytes_len) as i32;
 pub(super) const OFF_CONS_BYTES_CAP: i32 = offset_of!(JitContext, cons_bytes_cap) as i32;
@@ -1983,7 +1984,7 @@ impl CompiledProgram {
                                 callee != fname
                                     && by_name
                                         .get(callee)
-                                        .is_some_and(|f| lower::inline_scalar_leaf(f))
+                                        .is_some_and(|f| lower::inline_scalar_leaf(f) || lower::is_pure_copy_leaf(f))
                             },
                         ) {
                             break;

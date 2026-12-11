@@ -365,20 +365,24 @@ pub(super) extern "C" fn jit_heap_rewind(
             ctx.cons_bytes_cap = phys_bytes.min(saved_cons_bytes.saturating_add(mem_room));
         }
     }
-    if ctx.heap_pure_cap != 0 && saved_len <= ctx.heap_cells_len {
+    if saved_len <= ctx.heap_cells_len && (ctx.heap_pure_cap != 0 || ctx.heap_cell_words.is_empty()) {
         let freed = (ctx.heap_cells_len - saved_len) as usize;
         ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed.saturating_mul(33));
         ctx.heap_cells_len = saved_len;
-        ctx.heap_pure_prefix = saved_len;
-        ctx.heap_pure_base_len = saved_len;
+        ctx.heap_pure_prefix = ctx.heap_pure_prefix.min(saved_len);
+        ctx.heap_pure_base_len = ctx.heap_pure_base_len.min(saved_len);
         if (saved_len as usize) < ctx.heap_cells.inline_data.len() {
             ctx.heap_cells.inline_data.truncate(saved_len as usize);
         }
         if (saved_len as usize) < ctx.heap_cells.meta.len() {
             ctx.heap_cells.meta.truncate(saved_len as usize);
         }
-        let phys = ctx.heap_cells.inline_data.capacity().min(ctx.heap_cells.meta.capacity()) as u64;
-        let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) / 33) as u64;
-        ctx.heap_pure_cap = phys.min(saved_len.saturating_add(mem_room));
+        if ctx.heap_pure_prefix == saved_len {
+            let phys = ctx.heap_cells.inline_data.capacity().min(ctx.heap_cells.meta.capacity()) as u64;
+            let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) / 33) as u64;
+            ctx.heap_pure_cap = phys.min(saved_len.saturating_add(mem_room));
+        } else {
+            ctx.heap_pure_cap = 0;
+        }
     }
 }

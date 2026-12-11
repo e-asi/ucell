@@ -22,7 +22,7 @@ use super::{
     intern_clone_shape, needs_deep_clone, print_builtin_kind, ShapeLayout, FAULT_DEPTH,
     FAULT_TRAP, OFF_ARG_SLOTS, OFF_BINARY_HEADERS_PTR, OFF_CONS_BYTES_CAP, OFF_CONS_BYTES_LEN,
     OFF_CONS_CELLS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP, OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR,
-    OFF_HEAP_META_PTR, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
+    OFF_HEAP_META_PTR, OFF_HEAP_PURE_BASE_LEN, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
     OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_SCRATCH_VEC_HANDLE2, OFF_SCRATCH_VEC_SLOTS2, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
     OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
     OFF_STACK_FLOOR, OFF_VEC_TMP,
@@ -2100,6 +2100,49 @@ pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
         && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
 }
 
+pub(crate) fn is_pure_copy_leaf(f: &Function) -> bool {
+    if f.recoverable
+        || !f.captures.is_empty()
+        || f.signature.result.is_none()
+        || f.blocks.len() > 16
+        || !f.kinds.iter().all(|s| s.is_copy_value())
+        || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 64
+    {
+        return false;
+    }
+    for (i, b) in f.blocks.iter().enumerate() {
+        let forward = match b.exit {
+            Some(Exit::Jump(t)) => t.0 > i,
+            Some(Exit::Branch { yes, no, .. }) => yes.0 > i && no.0 > i,
+            Some(Exit::Return(_) | Exit::Trap) => true,
+            _ => false,
+        };
+        if !forward {
+            return false;
+        }
+        let ops_ok = b.operations.iter().all(|op| {
+            matches!(
+                op,
+                Op::Const { .. }
+                    | Op::Phi { .. }
+                    | Op::Clone { .. }
+                    | Op::Field { .. }
+                    | Op::Extract { .. }
+                    | Op::Test { .. }
+                    | Op::Make { .. }
+                    | Op::Record { .. }
+                    | Op::Binary { .. }
+                    | Op::Unary { .. }
+                    | Op::Equal { .. }
+            )
+        });
+        if !ops_ok {
+            return false;
+        }
+    }
+    true
+}
+
 const INLINE_BUDGET: usize = 640;
 
 fn inline_match_leaf(f: &Function) -> bool {
@@ -3542,7 +3585,11 @@ fn shape_contains_binary(shape: &ValueShape) -> bool {
         | ValueShape::Slice(e)
         | ValueShape::Option(e) => shape_contains_binary(e),
         ValueShape::Result(ok, err) => shape_contains_binary(ok) || shape_contains_binary(err),
-        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, f)| shape_contains_binary(f)),
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, f)| shape_contains_binary(f))
+        }
         ValueShape::Enum { variants, .. } => {
             variants.iter().any(|(_, v)| v.as_ref().is_some_and(shape_contains_binary))
         }
@@ -4136,10 +4183,9 @@ fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) 
             for op in &block.operations {
                 if let Op::Call { name, args, .. } | Op::CallUnit { name, args } = op {
                     match classify_heap_intrinsic(name) {
-                        Some(HeapIntrinsic::HeapPack) => {
+                        Some(HeapIntrinsic::HeapPack | HeapIntrinsic::OwnedPack) => {
                             uses_heap_pack = true;
                         }
-                        Some(HeapIntrinsic::OwnedPack) => return false,
                         Some(HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack) => {}
                         None => {
                             if print_builtin_kind(name).is_some()
@@ -7418,6 +7464,9 @@ pub(super) fn compile_function(
                                         builder.ins().store(MemFlags::trusted(), next_p, ctx_ptr, OFF_HEAP_PURE_PREFIX);
                                     }
                                     builder.ins().store(MemFlags::trusted(), next_live, ctx_ptr, OFF_LIVE_BYTES);
+                                    let pure_base = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_BASE_LEN);
+                                    let next_base = builder.ins().iadd_imm(pure_base, 1);
+                                    builder.ins().store(MemFlags::trusted(), next_base, ctx_ptr, OFF_HEAP_PURE_BASE_LEN);
                                     builder.ins().jump(done_blk, &[cur_len]);
                                     builder.switch_to_block(slow_blk);
                                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[arg_reg.0], &arg_layout.slots);
