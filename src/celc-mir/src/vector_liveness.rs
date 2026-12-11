@@ -16,12 +16,17 @@ pub use private_vec::private_vec_resets;
 /// The forest walk is linear in CFG size and uses an undoable proof map.
 pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     let mut definitions = vec![None; f.kinds.len()];
+    let mut def_block: Vec<Option<usize>> = vec![None; f.kinds.len()];
     let mut predecessors = vec![0usize; f.blocks.len()];
+    let mut all_preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     let mut parent=vec![0usize;f.blocks.len()];
     let mut alias: Vec<Reg> = (0..f.kinds.len()).map(Reg).collect();
     for (from,block) in f.blocks.iter().enumerate() {
         for op in &block.operations {
-            for r in nested::defined_register_iter(op) { definitions[r.0] = Some(op); }
+            for r in nested::defined_register_iter(op) {
+                definitions[r.0] = Some(op);
+                def_block[r.0] = Some(from);
+            }
             if let Op::WithIndex { dest, source, .. } = op {
                 // In-place/copy element update preserves vector length.
                 alias[dest.0] = *source;
@@ -35,7 +40,7 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 }
             }
         }
-        let mut edge=|to:nested::Block|{predecessors[to.0]+=1;parent[to.0]=from;};
+        let mut edge=|to:nested::Block|{predecessors[to.0]+=1;all_preds[to.0].push(from);parent[to.0]=from;};
         match block.exit {
             Some(Exit::Jump(to))=>edge(to),
             Some(Exit::Branch{yes,no,..})=>{edge(yes);edge(no);}
@@ -216,26 +221,51 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                         }
                     } else if let Some(Op::Phi{sources,..}) = definitions[idx_reg.0] {
                         // Case B: `i = len(v); while i > 0 { i -= 1; v[i] }`
+                        // Also handles short-circuit `while pos > 0 andalso v[pos - 1] > x { pos -= 1; }`
+                        // where the back-edge `pos - 1` is a separate register from `sub_dest`.
                         if sources.len() == 2 {
-                            let (mut init_len, mut has_back_sub) = (None, false);
-                            for &(_, src) in sources {
-                                if src == sub_dest {
-                                    has_back_sub = true;
+                            let (mut init_len, mut back_pred) = (None, None);
+                            for &(pred_blk, src) in sources {
+                                let is_dec = src == sub_dest || matches!(
+                                    definitions[src.0],
+                                    Some(Op::Binary { op: nested::Binary::Subtract, left, right, .. })
+                                        if left == idx_reg && const_u64[right.0] == Some(1)
+                                );
+                                if is_dec {
+                                    back_pred = Some(pred_blk.0);
                                 } else if let Some(Op::Len{dest:len_reg,source:vector}) = definitions[src.0] {
                                     if matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary) {
                                         init_len = Some((*vector, *len_reg));
                                     }
                                 }
                             }
-                            if has_back_sub {
-                                if let Some((vector, len_reg)) = init_len {
-                                    // Ensure `vector` is not mutated anywhere in `block`.
-                                    let mutated = f.blocks[block].operations.iter().any(|op| {
-                                        updated_source(op) == Some(vector)
-                                    });
-                                    if !mutated {
-                                        facts[block] = Some(((vector, sub_dest), len_reg));
+                            if let (Some(bp), Some((vector, len_reg))) = (back_pred, init_len) {
+                                // Collect all blocks in the natural loop of `idx_reg`'s Phi header
+                                // (plus `block`) and verify `vector` has no length-changing mutation.
+                                let vroot = resolve_root(&alias, vector);
+                                let mut loop_blks = HashSet::new();
+                                loop_blks.insert(block);
+                                if let Some(phi_blk) = def_block[idx_reg.0] {
+                                    loop_blks.insert(phi_blk);
+                                    let mut stack = vec![bp];
+                                    while let Some(b) = stack.pop() {
+                                        if loop_blks.insert(b) && b != phi_blk {
+                                            for &p in &all_preds[b] {
+                                                if !loop_blks.contains(&p) {
+                                                    stack.push(p);
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                                let mutated = loop_blks.iter().any(|&b| {
+                                    f.blocks[b].operations.iter().any(|op| {
+                                        !matches!(op, Op::Clone { .. } | Op::VecClone { .. } | Op::WithIndex { .. })
+                                            && updated_source(op).is_some_and(|s| s == vector || resolve_root(&alias, s) == vroot)
+                                    })
+                                });
+                                if !mutated {
+                                    facts[block] = Some(((vroot, sub_dest), len_reg));
                                 }
                             }
                         }

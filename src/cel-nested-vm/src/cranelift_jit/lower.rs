@@ -6253,7 +6253,7 @@ pub(super) fn compile_function(
                     let layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec element")?;
                     let n_slots = layout.slots.len();
                     let idx_val = regs[index.0][0];
-                    if !loaded_elem.contains_key(&(*source, *index)) && !guarded_indices.contains_key(dest) {
+                    if !loaded_elem.contains_key(&(*source, *index)) && !guarded_indices.contains_key(dest) && !guarded_safe_ops.is_some_and(|gs| gs.contains(dest)) {
                         let len = builder.use_var(*sv_len);
                         let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
                         super::ops::trap_if(&mut builder, oob, fault_block, super::FAULT_INVALID_VALUE);
@@ -7887,14 +7887,16 @@ pub(super) fn compile_function(
                                 });
                             super::ops::IndexRead {
                                 view: hoisted_view,
-                                guarded: guarded_indices.contains_key(dest),
+                                guarded: guarded_indices.contains_key(dest)
+                                    || guarded_safe_ops.is_some_and(|gs| gs.contains(dest)),
                                 same_elem_base: None,
                                 elide_clone: elided_clones.contains(dest),
                             }
                         }
                         Op::WithIndex { dest, source, index, .. } => super::ops::IndexRead {
                             view: None,
-                            guarded: guarded_indices.contains_key(dest),
+                            guarded: guarded_indices.contains_key(dest)
+                                || guarded_safe_ops.is_some_and(|gs| gs.contains(dest)),
                             same_elem_base: loaded_elem.get(&(*source, *index)).copied(),
                             elide_clone: false,
                         },

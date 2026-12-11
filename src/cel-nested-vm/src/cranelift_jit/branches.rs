@@ -94,13 +94,16 @@ pub(super) fn checked_midpoint_ops(f: &Function, predecessors: &[usize]) -> Hash
     safe
 }
 
-/// When a single-predecessor block `yes` is entered only on `cl < cr` for `i64`/`u64`,
-/// `cl <= MAX - 1` throughout the region dominated by `yes`, so `cl + 1` cannot overflow.
+/// When a single-predecessor block `yes` is entered only on `lo < hi` (or `hi > lo`)
+/// for `i64`/`u64`, throughout the region dominated by `yes`:
+/// - `lo <= MAX - 1`, so `lo + 1` cannot overflow;
+/// - `hi >= MIN + 1`, so `hi - 1` cannot underflow.
 pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> HashSet<Reg> {
     let mut safe = HashSet::new();
-    let has_add = f.blocks.iter().flat_map(|block| &block.operations).any(|op|
-        matches!(op, Op::Binary { op: Binary::Add, .. }));
-    if !has_add {
+    let has_add_or_sub = f.blocks.iter().flat_map(|block| &block.operations).any(|op| {
+        matches!(op, Op::Binary { op: Binary::Add | Binary::Subtract, .. })
+    });
+    if !has_add_or_sub {
         return safe;
     }
     let mut definitions = vec![None; f.kinds.len()];
@@ -127,13 +130,17 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
         if yes.0 == 0 || predecessors[yes.0] != 1 {
             continue;
         }
-        let Some((_, Op::Binary { op: Binary::Less, left: cl, .. })) = definitions[condition.0] else {
-            continue;
+        let (lo_reg, hi_reg) = match definitions[condition.0] {
+            Some((_, Op::Binary { op: Binary::Less, left, right, .. })) => (*left, *right),
+            Some((_, Op::Binary { op: Binary::Greater, left, right, .. })) => (*right, *left),
+            _ => continue,
         };
-        if !matches!(f.kinds[cl.0], ValueShape::I64 | ValueShape::U64) {
+        if !matches!(f.kinds[lo_reg.0], ValueShape::I64 | ValueShape::U64)
+            || f.kinds[lo_reg.0] != f.kinds[hi_reg.0]
+        {
             continue;
         }
-        let is_one = |r: Reg| match (&f.kinds[cl.0], definitions[r.0]) {
+        let is_one = |r: Reg| match (&f.kinds[lo_reg.0], definitions[r.0]) {
             (ValueShape::I64, Some((_, Op::Const { value: Value::I64(1), .. }))) => true,
             (ValueShape::U64, Some((_, Op::Const { value: Value::U64(1), .. }))) => true,
             _ => false,
@@ -154,10 +161,18 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
         for (bi, &in_dom) in dom.iter().enumerate() {
             if !in_dom { continue; }
             for op in &f.blocks[bi].operations {
-                if let Op::Binary { dest, op: Binary::Add, left, right } = op {
-                    if (*left == *cl && is_one(*right)) || (*right == *cl && is_one(*left)) {
-                        safe.insert(*dest);
+                match op {
+                    Op::Binary { dest, op: Binary::Add, left, right } => {
+                        if (*left == lo_reg && is_one(*right)) || (*right == lo_reg && is_one(*left)) {
+                            safe.insert(*dest);
+                        }
                     }
+                    Op::Binary { dest, op: Binary::Subtract, left, right } => {
+                        if *left == hi_reg && is_one(*right) {
+                            safe.insert(*dest);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2045,6 +2060,10 @@ pub(super) fn version_u64_overflow_guarded_loops(
                 | Op::Unary { .. }
                 | Op::Phi { .. }
                 | Op::Index { .. }
+                | Op::WithIndex { .. }
+                | Op::BinaryPush { .. }
+                | Op::VecPush { .. }
+                | Op::Call { .. }
                 | Op::Len { .. }
                 | Op::Capacity { .. }
                 | Op::Field { .. }
@@ -2085,6 +2104,24 @@ pub(super) fn version_u64_overflow_guarded_loops(
                 remap_reg(dest, map);
                 remap_reg(source, map);
                 remap_reg(index, map);
+            }
+            Op::WithIndex { dest, source, index, value } => {
+                remap_reg(dest, map);
+                remap_reg(source, map);
+                remap_reg(index, map);
+                remap_reg(value, map);
+            }
+            Op::BinaryPush { dest, source, value }
+            | Op::VecPush { dest, source, value } => {
+                remap_reg(dest, map);
+                remap_reg(source, map);
+                remap_reg(value, map);
+            }
+            Op::Call { dest, args, .. } => {
+                remap_reg(dest, map);
+                for a in args {
+                    remap_reg(a, map);
+                }
             }
             Op::Make { dest, payload, .. } => {
                 remap_reg(dest, map);
@@ -2439,7 +2476,6 @@ pub(super) fn version_u64_overflow_guarded_loops(
             }
 
             // Scan for guardable U64 additions inside the loop.
-            let mut inv_guards: Vec<Reg> = Vec::new();
             let mut acc_min_limit: Option<u64> = None;
             let mut fast_guarded_dests: Vec<Reg> = Vec::new();
             let mut always_safe_dests: Vec<Reg> = Vec::new();
@@ -2548,6 +2584,28 @@ pub(super) fn version_u64_overflow_guarded_loops(
                 }
             }
 
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum PreheaderGuard {
+                AddInv(Reg),
+                MaxN(u64),
+                MulAddInv { k: u64, inv: Reg },
+                SeqLenDiv { seq: Reg, k: u64 },
+            }
+            let mut pre_guards: Vec<PreheaderGuard> = Vec::new();
+            let push_guard = |guards: &mut Vec<PreheaderGuard>, g: PreheaderGuard| {
+                if !guards.contains(&g) {
+                    guards.push(g);
+                }
+            };
+            if let Some(lim) = acc_min_limit {
+                push_guard(&mut pre_guards, PreheaderGuard::MaxN(lim));
+            }
+            let push_fast = |dests: &mut Vec<Reg>, r: Reg| {
+                if !dests.contains(&r) {
+                    dests.push(r);
+                }
+            };
+
             // Case A: i_phi + inv
             for &b in &sorted_loop {
                 for op in &func.blocks[b].operations {
@@ -2556,21 +2614,226 @@ pub(super) fn version_u64_overflow_guarded_loops(
                         continue;
                     }
                     if *left == i_phi && is_loop_inv(*right) {
-                        if !inv_guards.contains(right) {
-                            inv_guards.push(*right);
-                        }
-                        if !fast_guarded_dests.contains(dest) {
-                            fast_guarded_dests.push(*dest);
-                        }
+                        push_guard(&mut pre_guards, PreheaderGuard::AddInv(*right));
+                        push_fast(&mut fast_guarded_dests, *dest);
                     } else if *right == i_phi && is_loop_inv(*left) {
-                        if !inv_guards.contains(left) {
-                            inv_guards.push(*left);
+                        push_guard(&mut pre_guards, PreheaderGuard::AddInv(*left));
+                        push_fast(&mut fast_guarded_dests, *dest);
+                    }
+                }
+            }
+
+            // Build length-preserving sequence alias map inside this loop (WithIndex + Phi).
+            let mut seq_alias: HashMap<Reg, Reg> = HashMap::new();
+            let mut seq_len_mutated: HashSet<Reg> = HashSet::new();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    match op {
+                        Op::WithIndex { dest, source, .. }
+                            if matches!(func.kinds[source.0], ValueShape::Vector(_) | ValueShape::Binary) =>
+                        {
+                            seq_alias.insert(*dest, *source);
                         }
-                        if !fast_guarded_dests.contains(dest) {
-                            fast_guarded_dests.push(*dest);
+                        Op::VecPush { source, .. } | Op::BinaryPush { source, .. } => {
+                            seq_len_mutated.insert(*source);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let resolve_seq_alias = |map: &HashMap<Reg, Reg>, mut r: Reg| -> Reg {
+                for _ in 0..8 {
+                    if let Some(&next) = map.get(&r) {
+                        if next == r { break; }
+                        r = next;
+                    } else {
+                        break;
+                    }
+                }
+                r
+            };
+            for op in &func.blocks[h].operations {
+                if let Op::Phi { dest, sources } = op {
+                    if matches!(func.kinds[dest.0], ValueShape::Vector(_) | ValueShape::Binary) {
+                        let mut outside = None;
+                        let mut ok = true;
+                        for &(pb, sr) in sources {
+                            if pb.0 == pre {
+                                outside = Some(sr);
+                            } else if loop_set.contains(&pb.0) {
+                                let root = resolve_seq_alias(&seq_alias, sr);
+                                if root != *dest {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(root) = outside {
+                                if is_loop_inv(root) && !seq_len_mutated.contains(dest) {
+                                    seq_alias.insert(*dest, root);
+                                }
+                            }
                         }
                     }
                 }
+            }
+            let inv_seq_root = |r: Reg| -> Option<Reg> {
+                if !matches!(func.kinds[r.0], ValueShape::Vector(_) | ValueShape::Binary) {
+                    return None;
+                }
+                let root = resolve_seq_alias(&seq_alias, r);
+                if is_loop_inv(root) && !seq_len_mutated.contains(&r) && !seq_len_mutated.contains(&root) {
+                    Some(root)
+                } else {
+                    None
+                }
+            };
+
+            // Collect `mul_dest = i_phi * k` (constant k >= 2),
+            // `add_const = mul_dest + c` (constant c), and `rem_n = expr % n_reg`.
+            let mut mul_i_const: HashMap<Reg, u64> = HashMap::new();
+            let mut affine_i_const: HashMap<Reg, (Reg, u64, u64)> = HashMap::new(); // dest -> (mul_dest, k, c)
+            let mut rem_by_n: HashSet<Reg> = HashSet::new();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    match op {
+                        Op::Binary { dest, op: Binary::Multiply, left, right }
+                            if func.kinds[dest.0] == ValueShape::U64 =>
+                        {
+                            if *left == i_phi {
+                                if let Some(k) = const_u64[right.0] {
+                                    if k >= 2 { mul_i_const.insert(*dest, k); }
+                                }
+                            } else if *right == i_phi {
+                                if let Some(k) = const_u64[left.0] {
+                                    if k >= 2 { mul_i_const.insert(*dest, k); }
+                                }
+                            }
+                        }
+                        Op::Binary { dest, op: Binary::Remainder, right, .. }
+                            if func.kinds[dest.0] == ValueShape::U64 && *right == n_reg =>
+                        {
+                            rem_by_n.insert(*dest);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    if let Op::Binary { dest, op: Binary::Add, left, right } = op {
+                        if func.kinds[dest.0] == ValueShape::U64 {
+                            if let (Some(&k), Some(c)) = (mul_i_const.get(left), const_u64[right.0]) {
+                                affine_i_const.insert(*dest, (*left, k, c));
+                            } else if let (Some(&k), Some(c)) = (mul_i_const.get(right), const_u64[left.0]) {
+                                affine_i_const.insert(*dest, (*right, k, c));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Case D: strided sequence indexing `seq[k * i_phi + c]` (0 <= c < k, k >= 2)
+            // Single guard `n <= len(seq) / k` proves both arithmetic no-overflow and bounds safety.
+            let mut strided_covered_arith: HashSet<Reg> = HashSet::new();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    let idx_access = match op {
+                        Op::Index { dest, source, index } => Some((*dest, *source, *index)),
+                        Op::WithIndex { dest, source, index, .. } => Some((*dest, *source, *index)),
+                        _ => None,
+                    };
+                    let Some((dest, source, index)) = idx_access else { continue; };
+                    let Some(seq_root) = inv_seq_root(source) else { continue; };
+                    if let Some(&k) = mul_i_const.get(&index) {
+                        push_guard(&mut pre_guards, PreheaderGuard::SeqLenDiv { seq: seq_root, k });
+                        if !already_safe.contains(&index) {
+                            push_fast(&mut fast_guarded_dests, index);
+                        }
+                        strided_covered_arith.insert(index);
+                        push_fast(&mut fast_guarded_dests, dest);
+                    } else if let Some(&(mul_r, k, c)) = affine_i_const.get(&index) {
+                        if c < k {
+                            push_guard(&mut pre_guards, PreheaderGuard::SeqLenDiv { seq: seq_root, k });
+                            if !already_safe.contains(&mul_r) {
+                                push_fast(&mut fast_guarded_dests, mul_r);
+                            }
+                            if !already_safe.contains(&index) {
+                                push_fast(&mut fast_guarded_dests, index);
+                            }
+                            strided_covered_arith.insert(mul_r);
+                            strided_covered_arith.insert(index);
+                            push_fast(&mut fast_guarded_dests, dest);
+                        }
+                    } else if rem_by_n.contains(&index) {
+                        // Case E: `seq[expr % n]` with `n <= len(seq)`
+                        push_guard(&mut pre_guards, PreheaderGuard::SeqLenDiv { seq: seq_root, k: 1 });
+                        push_fast(&mut fast_guarded_dests, dest);
+                    }
+                }
+            }
+
+            // Case C: `(i_phi * k) + inv` and standalone `i_phi * k` (constant k >= 2)
+            let mut mul_covered_by_add: HashSet<Reg> = HashSet::new();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    let Op::Binary { dest, op: Binary::Add, left, right } = op else { continue; };
+                    if func.kinds[dest.0] != ValueShape::U64
+                        || already_safe.contains(dest)
+                        || strided_covered_arith.contains(dest)
+                    {
+                        continue;
+                    }
+                    let matched = if let Some(&k) = mul_i_const.get(left) {
+                        is_loop_inv(*right).then_some((*left, k, *right))
+                    } else if let Some(&k) = mul_i_const.get(right) {
+                        is_loop_inv(*left).then_some((*right, k, *left))
+                    } else {
+                        None
+                    };
+                    if let Some((mul_r, k, inv)) = matched {
+                        if let Some(c) = const_u64[inv.0] {
+                            push_guard(&mut pre_guards, PreheaderGuard::MaxN((u64::MAX - c) / k));
+                        } else {
+                            push_guard(&mut pre_guards, PreheaderGuard::MulAddInv { k, inv });
+                        }
+                        if !already_safe.contains(&mul_r) && !strided_covered_arith.contains(&mul_r) {
+                            push_fast(&mut fast_guarded_dests, mul_r);
+                        }
+                        mul_covered_by_add.insert(mul_r);
+                        push_fast(&mut fast_guarded_dests, *dest);
+                    }
+                }
+            }
+            for (&mul_r, &k) in &mul_i_const {
+                if !already_safe.contains(&mul_r)
+                    && !strided_covered_arith.contains(&mul_r)
+                    && !mul_covered_by_add.contains(&mul_r)
+                {
+                    push_guard(&mut pre_guards, PreheaderGuard::MaxN(u64::MAX / k));
+                    push_fast(&mut fast_guarded_dests, mul_r);
+                }
+            }
+
+            // Merge multiple MaxN guards into their minimum.
+            let mut min_max_n: Option<u64> = None;
+            pre_guards.retain(|g| {
+                if let PreheaderGuard::MaxN(lim) = *g {
+                    min_max_n = Some(match min_max_n {
+                        Some(prev) => prev.min(lim),
+                        None => lim,
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(lim) = min_max_n {
+                pre_guards.push(PreheaderGuard::MaxN(lim));
             }
 
             for &r in &always_safe_dests {
@@ -2578,7 +2841,7 @@ pub(super) fn version_u64_overflow_guarded_loops(
             }
             handled_headers.insert(h);
 
-            if fast_guarded_dests.is_empty() {
+            if fast_guarded_dests.is_empty() || pre_guards.is_empty() {
                 continue;
             }
 
@@ -2628,10 +2891,10 @@ pub(super) fn version_u64_overflow_guarded_loops(
             func.blocks.extend(fast_blocks_vec);
 
             // Emit preheader guard block chain.
-            let total_guards = inv_guards.len() + usize::from(acc_min_limit.is_some());
+            let total_guards = pre_guards.len();
             let first_guard_idx = func.blocks.len();
             let mut guard_indices = Vec::with_capacity(total_guards);
-            for gi in 0..total_guards {
+            for (gi, &guard) in pre_guards.iter().enumerate() {
                 let gb_idx = first_guard_idx + gi;
                 guard_indices.push(gb_idx);
                 let next_yes = if gi + 1 < total_guards {
@@ -2640,27 +2903,70 @@ pub(super) fn version_u64_overflow_guarded_loops(
                     MirBlock(fast_h)
                 };
                 let mut ops = Vec::new();
-                let cond_reg = if gi < inv_guards.len() {
-                    let inv = inv_guards[gi];
-                    let r_max = Reg(func.kinds.len());
-                    func.kinds.push(ValueShape::U64);
-                    let r_rem = Reg(func.kinds.len());
-                    func.kinds.push(ValueShape::U64);
-                    let r_ok = Reg(func.kinds.len());
-                    func.kinds.push(ValueShape::Bool);
-                    ops.push(Op::Const { dest: r_max, value: Value::U64(u64::MAX) });
-                    ops.push(Op::Binary { dest: r_rem, op: Binary::Subtract, left: r_max, right: inv });
-                    ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_rem });
-                    r_ok
-                } else {
-                    let lim = acc_min_limit.unwrap();
-                    let r_lim = Reg(func.kinds.len());
-                    func.kinds.push(ValueShape::U64);
-                    let r_ok = Reg(func.kinds.len());
-                    func.kinds.push(ValueShape::Bool);
-                    ops.push(Op::Const { dest: r_lim, value: Value::U64(lim) });
-                    ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_lim });
-                    r_ok
+                let cond_reg = match guard {
+                    PreheaderGuard::AddInv(inv) => {
+                        let r_max = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_rem = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_ok = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::Bool);
+                        ops.push(Op::Const { dest: r_max, value: Value::U64(u64::MAX) });
+                        ops.push(Op::Binary { dest: r_rem, op: Binary::Subtract, left: r_max, right: inv });
+                        ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_rem });
+                        guarded_safe.insert(r_rem);
+                        r_ok
+                    }
+                    PreheaderGuard::MaxN(lim) => {
+                        let r_lim = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_ok = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::Bool);
+                        ops.push(Op::Const { dest: r_lim, value: Value::U64(lim) });
+                        ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_lim });
+                        r_ok
+                    }
+                    PreheaderGuard::MulAddInv { k, inv } => {
+                        let r_max = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_rem = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_k = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_lim = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        let r_ok = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::Bool);
+                        ops.push(Op::Const { dest: r_max, value: Value::U64(u64::MAX) });
+                        ops.push(Op::Binary { dest: r_rem, op: Binary::Subtract, left: r_max, right: inv });
+                        ops.push(Op::Const { dest: r_k, value: Value::U64(k) });
+                        ops.push(Op::Binary { dest: r_lim, op: Binary::Divide, left: r_rem, right: r_k });
+                        ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_lim });
+                        guarded_safe.insert(r_rem);
+                        guarded_safe.insert(r_lim);
+                        r_ok
+                    }
+                    PreheaderGuard::SeqLenDiv { seq, k } => {
+                        let r_len = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::U64);
+                        ops.push(Op::Len { dest: r_len, source: seq });
+                        let r_lim = if k == 1 {
+                            r_len
+                        } else {
+                            let r_k = Reg(func.kinds.len());
+                            func.kinds.push(ValueShape::U64);
+                            let r_div = Reg(func.kinds.len());
+                            func.kinds.push(ValueShape::U64);
+                            ops.push(Op::Const { dest: r_k, value: Value::U64(k) });
+                            ops.push(Op::Binary { dest: r_div, op: Binary::Divide, left: r_len, right: r_k });
+                            guarded_safe.insert(r_div);
+                            r_div
+                        };
+                        let r_ok = Reg(func.kinds.len());
+                        func.kinds.push(ValueShape::Bool);
+                        ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_lim });
+                        r_ok
+                    }
                 };
                 func.blocks.push(BasicBlock {
                     operations: ops,
