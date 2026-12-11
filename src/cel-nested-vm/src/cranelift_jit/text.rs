@@ -38,6 +38,18 @@ fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String
     }
 }
 
+fn precheck_mem(ctx: &mut JitContext, needed_bytes: usize) -> bool {
+    if needed_bytes == 0 || ctx.max_memory_bytes == usize::MAX {
+        return true;
+    }
+    ctx.sync_pure_heap_bytes();
+    if ctx.heap_bytes.saturating_add(needed_bytes) > ctx.max_memory_bytes {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    true
+}
+
 fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     if ctx.max_memory_bytes == usize::MAX {
         ctx.heap_bytes = ctx.heap_bytes.saturating_add(extra_bytes);
@@ -75,10 +87,14 @@ pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u6
     if handle == ctx.text_fast_handle {
         ctx.sync_text_fast();
     }
-    let Some(cloned) = ctx.texts.get(handle as usize).cloned() else {
+    let Some(src_len) = ctx.texts.get(handle as usize).map(String::len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if !precheck_mem(ctx, src_len) {
+        return 0;
+    }
+    let cloned = ctx.texts[handle as usize].clone();
     if !check_mem(ctx, cloned.capacity()) {
         return 0;
     }
@@ -131,6 +147,14 @@ pub(super) extern "C" fn jit_text_concat(
             return 0;
         }
         let old_cap = dst.capacity();
+        let needed_grow = (dst.len() + suffix.len()).saturating_sub(old_cap);
+        if needed_grow > 0 && ctx.max_memory_bytes != usize::MAX {
+            let projected = ctx.heap_bytes.saturating_add(needed_grow);
+            if projected > ctx.max_memory_bytes {
+                ctx.fault = FAULT_MEMORY;
+                return 0;
+            }
+        }
         dst.push_str(suffix);
         let extra = dst.capacity() - old_cap;
         ctx.string_key_cache[idx % super::map::KEY_CACHE_SIZE] = None;
@@ -145,6 +169,9 @@ pub(super) extern "C" fn jit_text_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if !precheck_mem(ctx, total) {
+        return 0;
+    }
     let mut out = String::with_capacity(total);
     if let Some(l) = resolve_str(ctx, left) {
         out.push_str(l);
@@ -234,11 +261,15 @@ pub(super) extern "C" fn jit_text_slice(
     ) else {
         return 0;
     };
-    let Some(sliced) = resolve_str(ctx, handle).and_then(|s| s.get(start..end)).map(str::to_owned)
+    let Some(slice_len) = resolve_str(ctx, handle).and_then(|s| s.get(start..end)).map(str::len)
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if !precheck_mem(ctx, slice_len) {
+        return 0;
+    }
+    let sliced = resolve_str(ctx, handle).unwrap()[start..end].to_owned();
     if !check_mem(ctx, sliced.capacity()) {
         return 0;
     }
@@ -280,6 +311,13 @@ pub(super) extern "C" fn jit_text_splice(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if !precheck_mem(ctx, length) {
+        return 0;
+    }
+    let (Some(src), Some(rep)) = (resolve_str(ctx, handle), resolve_str(ctx, replacement)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
     let mut out = String::with_capacity(length);
     out.push_str(&src[..start]);
     out.push_str(rep);
@@ -307,10 +345,14 @@ pub(super) extern "C" fn jit_text_truncate(
         return 0;
     };
     let actual = req_len.min(src.len());
-    let Some(prefix) = src.get(..actual).map(str::to_owned) else {
+    if src.get(..actual).is_none() {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
-    };
+    }
+    if !precheck_mem(ctx, actual) {
+        return 0;
+    }
+    let prefix = resolve_str(ctx, handle).unwrap()[..actual].to_owned();
     if !check_mem(ctx, prefix.capacity()) {
         return 0;
     }

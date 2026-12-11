@@ -8,8 +8,10 @@ is_unreserved(b: u64): bool ->
     orelse (b >= 48 andalso b <= 57)
     orelse b == 45 orelse b == 46 orelse b == 95 orelse b == 126.
 
-hex_digit(v: u64): String ->
-    str:slice("0123456789ABCDEF", v, v + 1).
+hex_byte(v: u64): u64 ->
+    if v < 10 -> 48 + v;
+       _ -> 55 + v
+    end.
 
 from_hex_byte(b: u64): Option<u64> ->
     if
@@ -21,28 +23,31 @@ from_hex_byte(b: u64): Option<u64> ->
 
 /// RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。
 percent_encode(text: String): String ->
-    bytes = std::text::encode_utf8(clone(text)),
+    bytes = std::text::encode_utf8(text),
     n = len(bytes),
-    out = "",
+    out = binary:new(),
     i: u64 = 0,
     while i < n {
         b = bytes[i];
         if is_unreserved(b) ->
-            out = str:concat(out, str:slice(clone(text), i, i + 1))
-        ; _ ->
-            hi = hex_digit(b / 16),
-            lo = hex_digit(b % 16),
-            out = str:concat(out, str:concat("%", str:concat(hi, lo)))
-         end
+            binary:push(out, b)
+        ; _ -> begin
+            binary:push(out, 37);
+            binary:push(out, hex_byte(b / 16));
+            binary:push(out, hex_byte(b % 16));
+        end end
         i += 1;
     },
-    out.
+    case std::text::decode_utf8(out) of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end.
 
 /// RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。
 percent_decode(text: String): Result<String, String> ->
     bytes = std::text::encode_utf8(text),
     n = len(bytes),
-    hex_str = "",
+    out = binary:new(),
     i: u64 = 0,
     while i < n {
         b = bytes[i];
@@ -54,20 +59,19 @@ percent_decode(text: String): Result<String, String> ->
                 Some(v1) ->
                     case h2 of
                         Some(v2) -> {
-                            hex_str = str:concat(hex_str, str:concat(hex_digit(v1), hex_digit(v2)));
+                            binary:push(out, v1 * 16 + v2);
                             i += 3;
                         };
                         None -> { return Err("invalid percent escape"); }
                     end;
                 None -> { return Err("invalid percent escape"); }
             end
-        end; _ ->
-            hex_str = str:concat(hex_str, str:concat(hex_digit(b / 16), hex_digit(b % 16))),
-            i += 1
-         end
+        end; _ -> begin
+            binary:push(out, b);
+            i += 1;
+        end end
     },
-    raw = std::binary::hex_decode(hex_str)?,
-    std::text::decode_utf8(raw).
+    std::text::decode_utf8(out).
 
 /// 解析 URI 为键值映射（含 `"scheme"`/`"userinfo"`/`"host"`/`"port"`/`"path"`/`"query"`/`"fragment"`），对应 Erlang `uri_string:parse/1`。
 parse(uri: String): Map<String, String> ->
@@ -178,16 +182,28 @@ recompose(parts: Map<String, String>): String ->
 
 /// 将 `{Key, Value}` 列表编码为查询字符串，对应 Erlang `uri_string:compose_query/1`。
 compose_query(params: Vec<{String, String}>): String ->
-    out = "",
     n = len(params),
+    if n == 0 -> return ""; end,
+    chunks: Vec<Binary> = vec:new(),
+    amp = std::text::encode_utf8("&"),
+    eq = std::text::encode_utf8("="),
     i: u64 = 0,
     while i < n {
+        if i > 0 -> vec:push(chunks, clone(amp)) end
         {k, v} = clone(params[i]);
-        pair = str:concat(percent_encode(k), str:concat("=", percent_encode(v)));
-        out = if i > 0 -> str:concat(out, str:concat("&", pair)); _ -> pair end;
+        vec:push(chunks, std::text::encode_utf8(percent_encode(k)));
+        vec:push(chunks, clone(eq));
+        vec:push(chunks, std::text::encode_utf8(percent_encode(v)));
         i += 1;
     },
-    out.
+    case std::binary::concat_parts(chunks) of
+        Ok(joined) ->
+            case std::text::decode_utf8(joined) of
+                Ok(s) -> s;
+                Err(_) -> ""
+            end;
+        Err(_) -> ""
+    end.
 
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->

@@ -59,7 +59,10 @@ get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
         m = len(out);
         j: u64 = 0;
         while j < m {
-            if out[j] == k -> found = true end
+            if out[j] == k -> begin
+                found = true;
+                break;
+            end end
             j += 1;
         }
         if not found -> vec:push(out, k) end

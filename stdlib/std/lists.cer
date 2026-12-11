@@ -259,9 +259,19 @@ uniq<T>(xs: Vec<T>): Vec<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if not member(clone(xs[i]), clone(out)) ->
+        found = false;
+        m = len(out);
+        j: u64 = 0;
+        while j < m {
+            if out[j] == xs[i] -> begin
+                found = true;
+                break;
+            end end
+            j += 1;
+        }
+        if not found ->
             vec:push(out, clone(xs[i]))
-         end
+        end
         i += 1;
     },
     out.

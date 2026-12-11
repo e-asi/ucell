@@ -179,7 +179,7 @@ impl Parser<'_> {
                             return self.fail("binary pattern size variable must be an unsigned integer binding");
                         }
                     }
-                    if spec.kind != SegKind::Integer || spec.signed {
+                    if !matches!(spec.kind, SegKind::Integer | SegKind::Utf8) || spec.signed {
                         non_unsigned_bindings.insert(name.as_str());
                     } else {
                         non_unsigned_bindings.remove(name.as_str());

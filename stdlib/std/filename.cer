@@ -84,10 +84,13 @@ extension(path: String): String ->
 
 /// 去掉扩展名后的路径，对应 Erlang `filename:rootname/1`。
 rootname(path: String): String ->
+    bytes = std::text::encode_utf8(clone(path)),
+    n = len(bytes),
+    if n == 0 orelse is_sep(bytes[n - 1]) -> return path; end,
     ext = extension(clone(path)),
     ext_len = str:len(ext),
     if ext_len == 0 -> path;
-       _ -> str:slice(clone(path), 0, str:len(path) - ext_len)
+       _ -> str:slice(clone(path), 0, n - ext_len)
     end.
 
 /// 将路径按分隔符拆分为片段列表，对应 Erlang `filename:split/1`。
