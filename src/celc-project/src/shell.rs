@@ -138,6 +138,15 @@ fn shell_identifier(name: &str) -> bool {
 
 /// An owned module graph. Transitive dependencies remain private to their
 /// importers; only `imports()` participate in Shell name resolution.
+fn collect_bound_names(bound: &str, out: &mut HashSet<String>) {
+    for part in bound.split('+') {
+        let name = part.trim().split('<').next().unwrap_or("").trim();
+        if !name.is_empty() {
+            out.insert(name.to_owned());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     root: PathBuf,
@@ -163,6 +172,18 @@ pub struct Snapshot {
     linked_type_index: HashMap<String, usize>,
     linked_type_refs: Vec<Vec<usize>>,
     linked_base_type_roots: Vec<usize>,
+    linked_trait_index: HashMap<String, usize>,
+    linked_trait_item_refs: Vec<Vec<usize>>,
+    linked_trait_type_refs: Vec<Vec<usize>>,
+    linked_trait_trait_refs: Vec<Vec<usize>>,
+    linked_item_trait_refs: Vec<Vec<usize>>,
+    linked_impl_item_refs: Vec<Vec<usize>>,
+    linked_impl_type_refs: Vec<Vec<usize>>,
+    linked_impl_trait: Vec<Option<usize>>,
+    linked_type_impls: Vec<Vec<usize>>,
+    linked_trait_impls: Vec<Vec<usize>>,
+    linked_method_impls: HashMap<String, Vec<usize>>,
+    external_nominal: HashMap<String, usize>,
     trusted_types: HashMap<String, TypeExport>,
     display_types: HashMap<String, String>,
 }
@@ -402,15 +423,37 @@ impl Snapshot {
                 Item::Actor(a) => { linked_item_index.insert(a.name.clone(), idx); }
             }
         }
+        let mut linked_trait_index = previous.map(|p| p.linked_trait_index.clone()).unwrap_or_default();
+        for (tr_idx, tr) in linked_traits.iter().enumerate().skip(old_traits_len) {
+            linked_trait_index.insert(tr.name.clone(), tr_idx);
+        }
+
+        let mut external_nominal = previous.map(|p| p.external_nominal.clone()).unwrap_or_default();
+        for decl in &linked_types[old_types_len..] {
+            match decl.as_ref() {
+                TypeDecl::Struct(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+                TypeDecl::Enum(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+            }
+        }
+        for item in &linked_items[old_items_len..] {
+            if let Item::Actor(actor) = item.as_ref() {
+                external_nominal.insert(actor.name.clone(), actor.type_params.len());
+            }
+        }
+
         let mut linked_item_refs = previous.map(|p| p.linked_item_refs.clone()).unwrap_or_default();
         let mut linked_item_type_refs = previous.map(|p| p.linked_item_type_refs.clone()).unwrap_or_default();
+        let mut linked_item_trait_refs = previous.map(|p| p.linked_item_trait_refs.clone()).unwrap_or_default();
         linked_item_refs.reserve(linked_items.len() - old_items_len);
         linked_item_type_refs.reserve(linked_items.len() - old_items_len);
+        linked_item_trait_refs.reserve(linked_items.len() - old_items_len);
         let mut refs_buf = HashSet::new();
         for item in &linked_items[old_items_len..] {
             refs_buf.clear();
             match item.as_ref() {
                 Item::Function(f) => {
+                    for b in f.type_bounds.iter().flatten() { collect_bound_names(b, &mut refs_buf); }
+                    for w in &f.where_clause { collect_type_names(&w.ty, &mut refs_buf); collect_bound_names(&w.bound, &mut refs_buf); }
                     for p in &f.params { collect_type_names(&p.ty, &mut refs_buf); }
                     if let Some(o) = &f.output { collect_type_names(o, &mut refs_buf); }
                     collect_stmts_all_refs(&f.body, &mut refs_buf);
@@ -437,6 +480,70 @@ impl Snapshot {
             tedges.sort_unstable();
             tedges.dedup();
             linked_item_type_refs.push(tedges);
+            let mut tredges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_trait_index.get(r).copied()).collect();
+            tredges.sort_unstable();
+            tredges.dedup();
+            linked_item_trait_refs.push(tredges);
+        }
+
+        let mut linked_trait_item_refs = previous.map(|p| p.linked_trait_item_refs.clone()).unwrap_or_default();
+        let mut linked_trait_type_refs = previous.map(|p| p.linked_trait_type_refs.clone()).unwrap_or_default();
+        let mut linked_trait_trait_refs = previous.map(|p| p.linked_trait_trait_refs.clone()).unwrap_or_default();
+        let mut linked_trait_impls = previous.map(|p| p.linked_trait_impls.clone()).unwrap_or_default();
+        linked_trait_impls.resize(linked_traits.len(), Vec::new());
+        for tr in &linked_traits[old_traits_len..] {
+            refs_buf.clear();
+            if let Some(sup) = &tr.supertraits { collect_bound_names(sup, &mut refs_buf); }
+            for w in &tr.where_clause { collect_type_names(&w.ty, &mut refs_buf); collect_bound_names(&w.bound, &mut refs_buf); }
+            for at in &tr.associated_types { if let Some(b) = &at.bound { collect_bound_names(b, &mut refs_buf); } }
+            for m in &tr.methods {
+                for p in &m.function.params { collect_type_names(&p.ty, &mut refs_buf); }
+                if let Some(o) = &m.function.output { collect_type_names(o, &mut refs_buf); }
+                collect_stmts_all_refs(&m.function.body, &mut refs_buf);
+            }
+            let mut iedges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_item_index.get(r).copied()).collect();
+            iedges.sort_unstable(); iedges.dedup();
+            linked_trait_item_refs.push(iedges);
+            let mut tedges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_type_index.get(r).copied()).collect();
+            tedges.sort_unstable(); tedges.dedup();
+            linked_trait_type_refs.push(tedges);
+            let mut tredges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_trait_index.get(r).copied()).collect();
+            tredges.sort_unstable(); tredges.dedup();
+            linked_trait_trait_refs.push(tredges);
+        }
+
+        let mut linked_impl_item_refs = previous.map(|p| p.linked_impl_item_refs.clone()).unwrap_or_default();
+        let mut linked_impl_type_refs = previous.map(|p| p.linked_impl_type_refs.clone()).unwrap_or_default();
+        let mut linked_impl_trait = previous.map(|p| p.linked_impl_trait.clone()).unwrap_or_default();
+        let mut linked_type_impls = previous.map(|p| p.linked_type_impls.clone()).unwrap_or_default();
+        linked_type_impls.resize(linked_types.len(), Vec::new());
+        let mut linked_method_impls = previous.map(|p| p.linked_method_impls.clone()).unwrap_or_default();
+        for (imp_idx, imp) in linked_impls.iter().enumerate().skip(old_impls_len) {
+            refs_buf.clear();
+            collect_type_names(&imp.for_type, &mut refs_buf);
+            for b in imp.type_bounds.iter().flatten() { collect_bound_names(b, &mut refs_buf); }
+            for w in &imp.where_clause { collect_type_names(&w.ty, &mut refs_buf); collect_bound_names(&w.bound, &mut refs_buf); }
+            for at in &imp.associated_types { collect_type_names(&at.ty, &mut refs_buf); }
+            for m in &imp.methods {
+                for p in &m.params { collect_type_names(&p.ty, &mut refs_buf); }
+                if let Some(o) = &m.output { collect_type_names(o, &mut refs_buf); }
+                collect_stmts_all_refs(&m.body, &mut refs_buf);
+                linked_method_impls.entry(m.name.clone()).or_default().push(imp_idx);
+            }
+            let mut iedges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_item_index.get(r).copied()).collect();
+            iedges.sort_unstable(); iedges.dedup();
+            linked_impl_item_refs.push(iedges);
+            let mut tedges: Vec<usize> = refs_buf.iter().filter_map(|r| linked_type_index.get(r).copied()).collect();
+            tedges.sort_unstable(); tedges.dedup();
+            linked_impl_type_refs.push(tedges);
+            let tr_opt = if imp.trait_name.is_empty() { None } else { linked_trait_index.get(&imp.trait_name).copied() };
+            linked_impl_trait.push(tr_opt);
+            if let Some(tr_idx) = tr_opt {
+                linked_trait_impls[tr_idx].push(imp_idx);
+            }
+            if let Some(&tidx) = linked_type_index.get(&imp.for_type.name) {
+                linked_type_impls[tidx].push(imp_idx);
+            }
         }
 
         let mut linked_list_helpers = previous.map(|p| p.linked_list_helpers.clone()).unwrap_or_default();
@@ -453,8 +560,7 @@ impl Snapshot {
         }
 
         let has_new_non_bundled = new_modules.iter().any(|m| !code_path::is_bundled_key(&m.name));
-        let has_new_traits_or_impls = linked_impls.len() > old_impls_len || linked_traits.len() > old_traits_len;
-        let (linked_base_roots, linked_base_type_roots) = if !has_new_non_bundled && !has_new_traits_or_impls {
+        let (linked_base_roots, linked_base_type_roots) = if !has_new_non_bundled {
             (
                 previous.map(|p| p.linked_base_roots.clone()).unwrap_or_default(),
                 previous.map(|p| p.linked_base_type_roots.clone()).unwrap_or_default(),
@@ -493,30 +599,7 @@ impl Snapshot {
                     }
                 }
             }
-            let mut extra_refs = HashSet::new();
-            for imp in &linked_impls[old_impls_len..] {
-                collect_type_names(&imp.for_type, &mut extra_refs);
-                for m in &imp.methods {
-                    for p in &m.params { collect_type_names(&p.ty, &mut extra_refs); }
-                    if let Some(o) = &m.output { collect_type_names(o, &mut extra_refs); }
-                    collect_stmts_all_refs(&m.body, &mut extra_refs);
-                }
-            }
-            for tr in &linked_traits[old_traits_len..] {
-                for m in &tr.methods {
-                    for p in &m.function.params { collect_type_names(&p.ty, &mut extra_refs); }
-                    if let Some(o) = &m.function.output { collect_type_names(o, &mut extra_refs); }
-                    collect_stmts_all_refs(&m.function.body, &mut extra_refs);
-                }
-            }
-            for name in extra_refs {
-                if let Some(&idx) = linked_item_index.get(&name) {
-                    seed_idx(idx, &mut base_visited, &mut base_queue);
-                }
-                if let Some(&tidx) = linked_type_index.get(&name) {
-                    seed_idx(tidx, &mut base_type_visited, &mut base_type_queue);
-                }
-            }
+
             while let Some(idx) = base_queue.pop() {
                 for &tidx in &linked_item_type_refs[idx] {
                     seed_idx(tidx, &mut base_type_visited, &mut base_type_queue);
@@ -585,6 +668,18 @@ impl Snapshot {
             linked_type_index,
             linked_type_refs,
             linked_base_type_roots,
+            linked_trait_index,
+            linked_trait_item_refs,
+            linked_trait_type_refs,
+            linked_trait_trait_refs,
+            linked_item_trait_refs,
+            linked_impl_item_refs,
+            linked_impl_type_refs,
+            linked_impl_trait,
+            linked_type_impls,
+            linked_trait_impls,
+            linked_method_impls,
+            external_nominal,
             trusted_types,
             display_types,
         })
@@ -694,19 +789,7 @@ impl Snapshot {
         }
         for selector in selectors.values_mut() { *selector = rewrite_expr(selector, &resolver)?; }
         if !shell_linked.aliases.is_empty() {
-            let mut external_nominal = HashMap::with_capacity(self.linked_types.len());
-            for decl in &self.linked_types {
-                match decl.as_ref() {
-                    TypeDecl::Struct(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
-                    TypeDecl::Enum(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
-                }
-            }
-            for item in &self.linked_items {
-                if let Item::Actor(actor) = item.as_ref() {
-                    external_nominal.insert(actor.name.clone(), actor.type_params.len());
-                }
-            }
-            type_aliases::expand_with_nominal(&mut shell_linked, selectors, &external_nominal).map_err(Error)?;
+            type_aliases::expand_with_nominal(&mut shell_linked, selectors, &self.external_nominal).map_err(Error)?;
         }
         if !shell_linked.impls.is_empty() {
             for implementation in shell_linked.impls.iter().filter(|imp| imp.is_inherent()) {
@@ -722,12 +805,18 @@ impl Snapshot {
         let mut queue = Vec::new();
         for &idx in &self.linked_base_roots {
             visited[idx] = true;
+            queue.push(idx);
         }
         let mut type_visited = vec![false; self.linked_types.len()];
         let mut type_queue = Vec::new();
         for &tidx in &self.linked_base_type_roots {
             type_visited[tidx] = true;
+            type_queue.push(tidx);
         }
+        let mut trait_visited = vec![false; self.linked_traits.len()];
+        let mut trait_queue = Vec::new();
+        let mut impl_visited = vec![false; self.linked_impls.len()];
+        let mut impl_queue = Vec::new();
         let mut shell_refs = HashSet::new();
         for name in retained {
             if let Some(&idx) = self.linked_item_index.get(&name) {
@@ -746,6 +835,8 @@ impl Snapshot {
         for item in &shell_linked.items {
             match item {
                 Item::Function(f) => {
+                    for b in f.type_bounds.iter().flatten() { collect_bound_names(b, &mut shell_refs); }
+                    for w in &f.where_clause { collect_type_names(&w.ty, &mut shell_refs); collect_bound_names(&w.bound, &mut shell_refs); }
                     for p in &f.params { collect_type_names(&p.ty, &mut shell_refs); }
                     if let Some(o) = &f.output { collect_type_names(o, &mut shell_refs); }
                     collect_stmts_all_refs(&f.body, &mut shell_refs);
@@ -766,6 +857,7 @@ impl Snapshot {
             }
         }
         for imp in &shell_linked.impls {
+            if !imp.trait_name.is_empty() { shell_refs.insert(imp.trait_name.clone()); }
             collect_type_names(&imp.for_type, &mut shell_refs);
             for m in &imp.methods {
                 for p in &m.params { collect_type_names(&p.ty, &mut shell_refs); }
@@ -790,28 +882,63 @@ impl Snapshot {
             if let Some(&tidx) = self.linked_type_index.get(&name) {
                 if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
             }
+            if let Some(&tr_idx) = self.linked_trait_index.get(&name) {
+                if !trait_visited[tr_idx] { trait_visited[tr_idx] = true; trait_queue.push(tr_idx); }
+            }
+            if let Some(imps) = self.linked_method_impls.get(&name) {
+                for &imp_idx in imps {
+                    if !impl_visited[imp_idx] { impl_visited[imp_idx] = true; impl_queue.push(imp_idx); }
+                }
+            }
         }
         if uses_list {
             for &idx in &self.linked_list_helpers {
                 if !visited[idx] { visited[idx] = true; queue.push(idx); }
             }
         }
-        while let Some(idx) = queue.pop() {
-            for &tidx in &self.linked_item_type_refs[idx] {
-                if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
-            }
-            for &next in &self.linked_item_refs[idx] {
-                if !visited[next] {
-                    visited[next] = true;
-                    queue.push(next);
+        while !queue.is_empty() || !type_queue.is_empty() || !trait_queue.is_empty() || !impl_queue.is_empty() {
+            while let Some(idx) = queue.pop() {
+                for &tidx in &self.linked_item_type_refs[idx] {
+                    if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+                }
+                for &tr_idx in &self.linked_item_trait_refs[idx] {
+                    if !trait_visited[tr_idx] { trait_visited[tr_idx] = true; trait_queue.push(tr_idx); }
+                }
+                for &next in &self.linked_item_refs[idx] {
+                    if !visited[next] { visited[next] = true; queue.push(next); }
                 }
             }
-        }
-        while let Some(tidx) = type_queue.pop() {
-            for &next in &self.linked_type_refs[tidx] {
-                if !type_visited[next] {
-                    type_visited[next] = true;
-                    type_queue.push(next);
+            while let Some(tidx) = type_queue.pop() {
+                for &next in &self.linked_type_refs[tidx] {
+                    if !type_visited[next] { type_visited[next] = true; type_queue.push(next); }
+                }
+                for &imp_idx in &self.linked_type_impls[tidx] {
+                    if !impl_visited[imp_idx] { impl_visited[imp_idx] = true; impl_queue.push(imp_idx); }
+                }
+            }
+            while let Some(tr_idx) = trait_queue.pop() {
+                for &idx in &self.linked_trait_item_refs[tr_idx] {
+                    if !visited[idx] { visited[idx] = true; queue.push(idx); }
+                }
+                for &tidx in &self.linked_trait_type_refs[tr_idx] {
+                    if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+                }
+                for &next_tr in &self.linked_trait_trait_refs[tr_idx] {
+                    if !trait_visited[next_tr] { trait_visited[next_tr] = true; trait_queue.push(next_tr); }
+                }
+                for &imp_idx in &self.linked_trait_impls[tr_idx] {
+                    if !impl_visited[imp_idx] { impl_visited[imp_idx] = true; impl_queue.push(imp_idx); }
+                }
+            }
+            while let Some(imp_idx) = impl_queue.pop() {
+                for &idx in &self.linked_impl_item_refs[imp_idx] {
+                    if !visited[idx] { visited[idx] = true; queue.push(idx); }
+                }
+                for &tidx in &self.linked_impl_type_refs[imp_idx] {
+                    if !type_visited[tidx] { type_visited[tidx] = true; type_queue.push(tidx); }
+                }
+                if let Some(tr_idx) = self.linked_impl_trait[imp_idx] {
+                    if !trait_visited[tr_idx] { trait_visited[tr_idx] = true; trait_queue.push(tr_idx); }
                 }
             }
         }
@@ -837,9 +964,11 @@ impl Snapshot {
             }
         }
         items.extend(shell_linked.items);
-        let mut traits: Vec<_> = self.linked_traits.iter().map(|t| (**t).clone()).collect();
+        let mut traits: Vec<_> = self.linked_traits.iter().enumerate()
+            .filter_map(|(i, t)| trait_visited[i].then(|| (**t).clone())).collect();
         traits.extend(shell_linked.traits);
-        let mut impls: Vec<_> = self.linked_impls.iter().map(|i| (**i).clone()).collect();
+        let mut impls: Vec<_> = self.linked_impls.iter().enumerate()
+            .filter_map(|(i, imp)| impl_visited[i].then(|| (**imp).clone())).collect();
         impls.extend(shell_linked.impls);
         Ok(Program {
             module: None,

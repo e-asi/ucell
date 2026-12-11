@@ -13,52 +13,127 @@ use std::sync::{Arc, OnceLock};
 pub const SMALL_MAP_LIMIT: usize = 8;
 const EMPTY: u32 = 0;
 const DELETED: u32 = u32::MAX;
-const RADIX_BITS: u32 = 4;
+const RADIX_BITS: u32 = 3;
 const RADIX_SIZE: usize = 1 << RADIX_BITS;
 const RADIX_MASK: usize = RADIX_SIZE - 1;
 type Entry = (Value, Value);
 
 #[derive(Clone)]
+struct LeafNode {
+    len: u8,
+    items: [Option<Entry>; RADIX_SIZE],
+}
+
+impl LeafNode {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            items: std::array::from_fn(|_| None),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<Entry>] {
+        &self.items[..self.len as usize]
+    }
+
+    #[inline]
+    fn push(&mut self, value: Option<Entry>) {
+        let idx = self.len as usize;
+        debug_assert!(idx < RADIX_SIZE);
+        self.items[idx] = value;
+        self.len += 1;
+    }
+
+    fn remove(&mut self, index: usize) -> Option<Entry> {
+        let len = self.len as usize;
+        debug_assert!(index < len);
+        let removed = self.items[index].take();
+        for i in index..len - 1 {
+            self.items[i] = self.items[i + 1].take();
+        }
+        self.len -= 1;
+        removed
+    }
+}
+
+#[derive(Clone)]
+struct BranchNode {
+    len: u8,
+    children: [Option<EntryNode>; RADIX_SIZE],
+}
+
+impl BranchNode {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            children: std::array::from_fn(|_| None),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<EntryNode>] {
+        &self.children[..self.len as usize]
+    }
+
+    #[inline]
+    fn push(&mut self, child: EntryNode) {
+        let idx = self.len as usize;
+        debug_assert!(idx < RADIX_SIZE);
+        self.children[idx] = Some(child);
+        self.len += 1;
+    }
+}
+
+#[derive(Clone)]
 enum EntryNode {
-    Leaf(Vec<Option<Entry>>),
-    Branch(Vec<Arc<EntryNode>>),
+    Leaf(Arc<LeafNode>),
+    Branch(Arc<BranchNode>),
 }
 
 impl EntryNode {
     fn storage_bytes(&self) -> usize {
         match self {
-            EntryNode::Leaf(items) => {
-                std::mem::size_of::<EntryNode>()
-                    + items.capacity() * std::mem::size_of::<Option<Entry>>()
-            }
-            EntryNode::Branch(children) => {
-                std::mem::size_of::<EntryNode>()
-                    + children.capacity() * std::mem::size_of::<Arc<EntryNode>>()
-                    + children.iter().map(|c| c.storage_bytes()).sum::<usize>()
+            EntryNode::Leaf(_) => std::mem::size_of::<LeafNode>(),
+            EntryNode::Branch(branch) => {
+                std::mem::size_of::<BranchNode>()
+                    + branch
+                        .as_slice()
+                        .iter()
+                        .flatten()
+                        .map(|c| c.storage_bytes())
+                        .sum::<usize>()
             }
         }
     }
 
     fn push_at(&mut self, index: usize, shift: u32, value: Option<Entry>) {
         match self {
-            EntryNode::Leaf(items) => {
+            EntryNode::Leaf(leaf) => {
                 debug_assert_eq!(shift, 0);
-                debug_assert_eq!(items.len(), index & RADIX_MASK);
-                items.push(value);
+                let leaf = Arc::make_mut(leaf);
+                debug_assert_eq!(leaf.len as usize, index & RADIX_MASK);
+                leaf.push(value);
             }
-            EntryNode::Branch(children) => {
+            EntryNode::Branch(branch) => {
+                let branch = Arc::make_mut(branch);
                 let sub = (index >> shift) & RADIX_MASK;
                 let next_shift = shift - RADIX_BITS;
-                if sub == children.len() {
+                if sub == branch.len as usize {
                     let mut child = if next_shift == 0 {
-                        EntryNode::Leaf(Vec::with_capacity(RADIX_SIZE))
+                        EntryNode::Leaf(Arc::new(LeafNode::new()))
                     } else {
-                        EntryNode::Branch(Vec::with_capacity(4))
+                        EntryNode::Branch(Arc::new(BranchNode::new()))
                     };
                     child.push_at(index, next_shift, value);
-                    children.push(Arc::new(child));
+                    branch.push(child);
                 } else {
-                    Arc::make_mut(&mut children[sub]).push_at(index, next_shift, value);
+                    branch.children[sub]
+                        .as_mut()
+                        .unwrap()
+                        .push_at(index, next_shift, value);
                 }
             }
         }
@@ -66,16 +141,22 @@ impl EntryNode {
 
     fn collect_values_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Value>) {
         match self {
-            EntryNode::Leaf(items) => {
-                for entry in items.iter_mut() {
+            EntryNode::Leaf(leaf) => {
+                let leaf = Arc::make_mut(leaf);
+                let len = leaf.len as usize;
+                for entry in &mut leaf.items[..len] {
                     if let Some((_, value)) = entry.as_mut() {
                         out.push(value);
                     }
                 }
             }
-            EntryNode::Branch(children) => {
-                for child in children.iter_mut() {
-                    Arc::make_mut(child).collect_values_mut(out);
+            EntryNode::Branch(branch) => {
+                let branch = Arc::make_mut(branch);
+                let len = branch.len as usize;
+                for child in &mut branch.children[..len] {
+                    if let Some(child) = child.as_mut() {
+                        child.collect_values_mut(out);
+                    }
                 }
             }
         }
@@ -83,13 +164,13 @@ impl EntryNode {
 
     fn collect_some(&self, out: &mut Vec<Entry>) {
         match self {
-            EntryNode::Leaf(items) => {
-                for pair in items.iter().flatten() {
+            EntryNode::Leaf(leaf) => {
+                for pair in leaf.as_slice().iter().flatten() {
                     out.push(pair.clone());
                 }
             }
-            EntryNode::Branch(children) => {
-                for child in children {
+            EntryNode::Branch(branch) => {
+                for child in branch.as_slice().iter().flatten() {
                     child.collect_some(out);
                 }
             }
@@ -99,7 +180,7 @@ impl EntryNode {
 
 #[derive(Clone)]
 struct EntryTree {
-    root: Arc<EntryNode>,
+    root: EntryNode,
     len: usize,
     shift: u32,
 }
@@ -107,7 +188,7 @@ struct EntryTree {
 impl Default for EntryTree {
     fn default() -> Self {
         Self {
-            root: Arc::new(EntryNode::Leaf(Vec::new())),
+            root: EntryNode::Leaf(Arc::new(LeafNode::new())),
             len: 0,
             shift: 0,
         }
@@ -134,10 +215,10 @@ impl EntryTree {
         let mut shift = self.shift;
         loop {
             match node {
-                EntryNode::Leaf(items) => return items.get(index & RADIX_MASK),
-                EntryNode::Branch(children) => {
+                EntryNode::Leaf(leaf) => return leaf.as_slice().get(index & RADIX_MASK),
+                EntryNode::Branch(branch) => {
                     let sub = (index >> shift) & RADIX_MASK;
-                    node = children.get(sub)?;
+                    node = branch.as_slice().get(sub)?.as_ref()?;
                     shift -= RADIX_BITS;
                 }
             }
@@ -149,14 +230,20 @@ impl EntryTree {
         if index >= self.len {
             return None;
         }
-        let mut node: &mut EntryNode = Arc::make_mut(&mut self.root);
+        let mut node: &mut EntryNode = &mut self.root;
         let mut shift = self.shift;
         loop {
             match node {
-                EntryNode::Leaf(items) => return items.get_mut(index & RADIX_MASK),
-                EntryNode::Branch(children) => {
+                EntryNode::Leaf(leaf) => {
+                    let leaf = Arc::make_mut(leaf);
+                    let len = leaf.len as usize;
+                    return leaf.items[..len].get_mut(index & RADIX_MASK);
+                }
+                EntryNode::Branch(branch) => {
+                    let branch = Arc::make_mut(branch);
                     let sub = (index >> shift) & RADIX_MASK;
-                    node = Arc::make_mut(children.get_mut(sub)?);
+                    let len = branch.len as usize;
+                    node = branch.children[..len].get_mut(sub)?.as_mut()?;
                     shift -= RADIX_BITS;
                 }
             }
@@ -167,44 +254,52 @@ impl EntryTree {
         let index = self.len;
         let capacity = RADIX_SIZE << self.shift;
         if index == capacity {
-            let old_root = Arc::clone(&self.root);
-            let mut branch = Vec::with_capacity(4);
+            let old_root = self.root.clone();
+            let mut branch = BranchNode::new();
             branch.push(old_root);
-            self.root = Arc::new(EntryNode::Branch(branch));
+            self.root = EntryNode::Branch(Arc::new(branch));
             self.shift += RADIX_BITS;
         }
         let shift = self.shift;
-        Arc::make_mut(&mut self.root).push_at(index, shift, value);
+        self.root.push_at(index, shift, value);
         self.len += 1;
     }
 
     fn remove_small(&mut self, index: usize) -> Option<Entry> {
         debug_assert_eq!(self.shift, 0);
-        let EntryNode::Leaf(items) = Arc::make_mut(&mut self.root) else {
+        let EntryNode::Leaf(leaf) = &mut self.root else {
             unreachable!("small map is always a single leaf");
         };
-        let removed = items.remove(index);
-        self.len = items.len();
+        let leaf = Arc::make_mut(leaf);
+        let removed = leaf.remove(index);
+        self.len = leaf.len as usize;
         removed
     }
 
     fn from_entries(entries: Vec<Entry>) -> Self {
         let len = entries.len();
         if len <= RADIX_SIZE {
+            let mut leaf = LeafNode::new();
+            for entry in entries {
+                leaf.push(Some(entry));
+            }
             return Self {
-                root: Arc::new(EntryNode::Leaf(entries.into_iter().map(Some).collect())),
+                root: EntryNode::Leaf(Arc::new(leaf)),
                 len,
                 shift: 0,
             };
         }
-        let mut level: Vec<Arc<EntryNode>> = Vec::with_capacity(len.div_ceil(RADIX_SIZE));
+        let mut level: Vec<EntryNode> = Vec::with_capacity(len.div_ceil(RADIX_SIZE));
         let mut iter = entries.into_iter();
         loop {
-            let chunk: Vec<Option<Entry>> = iter.by_ref().take(RADIX_SIZE).map(Some).collect();
-            if chunk.is_empty() {
+            let mut leaf = LeafNode::new();
+            for entry in iter.by_ref().take(RADIX_SIZE) {
+                leaf.push(Some(entry));
+            }
+            if leaf.len == 0 {
                 break;
             }
-            level.push(Arc::new(EntryNode::Leaf(chunk)));
+            level.push(EntryNode::Leaf(Arc::new(leaf)));
         }
         let mut shift = 0u32;
         while level.len() > 1 {
@@ -212,11 +307,14 @@ impl EntryTree {
             let mut next = Vec::with_capacity(level.len().div_ceil(RADIX_SIZE));
             let mut liter = level.into_iter();
             loop {
-                let chunk: Vec<Arc<EntryNode>> = liter.by_ref().take(RADIX_SIZE).collect();
-                if chunk.is_empty() {
+                let mut branch = BranchNode::new();
+                for child in liter.by_ref().take(RADIX_SIZE) {
+                    branch.push(child);
+                }
+                if branch.len == 0 {
                     break;
                 }
-                next.push(Arc::new(EntryNode::Branch(chunk)));
+                next.push(EntryNode::Branch(Arc::new(branch)));
             }
             level = next;
         }
@@ -244,28 +342,7 @@ impl EntryTree {
         if (self.len & RADIX_MASK) == 0 && self.len > 0 {
             return true;
         }
-        let mut node = self.root.as_ref();
-        let mut shift = self.shift;
-        let idx = self.len;
-        while shift > 0 {
-            match node {
-                EntryNode::Branch(children) => {
-                    let child_idx = (idx >> shift) & RADIX_MASK;
-                    match children.get(child_idx) {
-                        Some(child) => {
-                            node = child.as_ref();
-                            shift -= RADIX_BITS;
-                        }
-                        None => return true,
-                    }
-                }
-                EntryNode::Leaf(_) => return true,
-            }
-        }
-        match node {
-            EntryNode::Leaf(items) => items.len() == items.capacity(),
-            EntryNode::Branch(_) => true,
-        }
+        false
     }
 }
 
@@ -369,7 +446,7 @@ impl OrderedMap {
         if let Some(arc) = self.inner.as_mut() {
             let inner = Arc::make_mut(arc);
             out.reserve(inner.entries.len());
-            Arc::make_mut(&mut inner.entries.root).collect_values_mut(&mut out);
+            inner.entries.root.collect_values_mut(&mut out);
         }
         out.into_iter()
     }
@@ -528,9 +605,10 @@ impl OrderedMapInner {
     /// and the number of slots visited.
     fn probe(&self, key: &Value) -> (Option<usize>, usize, usize) {
         let Some(index) = &self.index else {
-            let EntryNode::Leaf(items) = self.entries.root.as_ref() else {
+            let EntryNode::Leaf(leaf) = &self.entries.root else {
                 unreachable!("unindexed small map is always a single leaf");
             };
+            let items = leaf.as_slice();
             let position = items
                 .iter()
                 .filter_map(Option::as_ref)
@@ -560,10 +638,11 @@ impl OrderedMapInner {
 
     fn probe_text(&self, key: &str) -> Option<usize> {
         let Some(index) = &self.index else {
-            let EntryNode::Leaf(items) = self.entries.root.as_ref() else {
+            let EntryNode::Leaf(leaf) = &self.entries.root else {
                 unreachable!("unindexed small map is always a single leaf");
             };
-            return items
+            return leaf
+                .as_slice()
                 .iter()
                 .filter_map(Option::as_ref)
                 .position(|(candidate, _)| matches!(candidate, Value::Text(t) if t == key));
@@ -716,7 +795,7 @@ impl std::fmt::Debug for OrderedMap {
 }
 
 pub struct MapIter<'a> {
-    stack: [(&'a [Arc<EntryNode>], usize); 8],
+    stack: [(&'a [Option<EntryNode>], usize); 12],
     depth: u8,
     leaf: &'a [Option<Entry>],
     leaf_idx: usize,
@@ -726,7 +805,7 @@ impl<'a> MapIter<'a> {
     #[inline]
     fn empty() -> Self {
         Self {
-            stack: [(&[], 0); 8],
+            stack: [(&[], 0); 12],
             depth: 0,
             leaf: &[],
             leaf_idx: 0,
@@ -735,25 +814,26 @@ impl<'a> MapIter<'a> {
 
     #[inline]
     fn from_root(mut node: &'a EntryNode) -> Self {
-        let mut stack: [(&'a [Arc<EntryNode>], usize); 8] = [(&[], 0); 8];
+        let mut stack: [(&'a [Option<EntryNode>], usize); 12] = [(&[], 0); 12];
         let mut depth = 0u8;
         loop {
             match node {
-                EntryNode::Leaf(items) => {
+                EntryNode::Leaf(leaf) => {
                     return Self {
                         stack,
                         depth,
-                        leaf: items.as_slice(),
+                        leaf: leaf.as_slice(),
                         leaf_idx: 0,
                     };
                 }
-                EntryNode::Branch(children) => {
+                EntryNode::Branch(branch) => {
+                    let children = branch.as_slice();
                     if children.is_empty() {
                         return Self::empty();
                     }
-                    stack[depth as usize] = (children.as_slice(), 1);
+                    stack[depth as usize] = (children, 1);
                     depth += 1;
-                    node = &children[0];
+                    node = children[0].as_ref().unwrap();
                 }
             }
         }
@@ -780,29 +860,30 @@ impl<'a> Iterator for MapIter<'a> {
                 let top = (self.depth - 1) as usize;
                 let (children, idx) = &mut self.stack[top];
                 if *idx < children.len() {
-                    let child = &children[*idx];
+                    let child = children[*idx].as_ref().unwrap();
                     *idx += 1;
-                    break child.as_ref();
+                    break child;
                 }
                 self.depth -= 1;
             };
             let mut node = next_node;
             loop {
                 match node {
-                    EntryNode::Leaf(items) => {
-                        self.leaf = items.as_slice();
+                    EntryNode::Leaf(leaf) => {
+                        self.leaf = leaf.as_slice();
                         self.leaf_idx = 0;
                         break;
                     }
-                    EntryNode::Branch(children) => {
+                    EntryNode::Branch(branch) => {
+                        let children = branch.as_slice();
                         if children.is_empty() {
                             self.leaf = &[];
                             self.leaf_idx = 0;
                             break;
                         }
-                        self.stack[self.depth as usize] = (children.as_slice(), 1);
+                        self.stack[self.depth as usize] = (children, 1);
                         self.depth += 1;
-                        node = &children[0];
+                        node = children[0].as_ref().unwrap();
                     }
                 }
             }

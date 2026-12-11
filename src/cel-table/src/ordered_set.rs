@@ -15,13 +15,16 @@ use std::sync::{
 
 type Tree = BTreeMap<SmallBytes, Row>;
 // A split is structural, and infrequent. Small tables keep a single tree.
-const SPLIT_ROWS: usize = 65536;
+const SPLIT_ROWS: usize = 16384;
+const VERSION_LEASE_CHUNK: u64 = 1024;
 
 struct PartitionTree {
     tree: Tree,
     payload_bytes: usize,
     row_lease: ShardLease,
     byte_lease: ShardLease,
+    version_next: u64,
+    version_limit: u64,
 }
 
 impl PartitionTree {
@@ -31,6 +34,8 @@ impl PartitionTree {
             payload_bytes,
             row_lease: ShardLease::default(),
             byte_lease: ShardLease::default(),
+            version_next: 0,
+            version_limit: 0,
         }
     }
 }
@@ -108,10 +113,11 @@ thread_local! {
 
 pub struct OrderedSetTable {
     table_id: u64,
+    walk_cache_used: AtomicBool,
     mutation_epoch: AtomicU64,
     root: Arc<Partition>,
     has_split: AtomicBool,
-    index: AlignedShard<Vec<Arc<Partition>>>,
+    index: crate::StripedRwLock<Vec<Arc<Partition>>>,
     row_quota: ChunkedQuota,
     byte_quota: ChunkedQuota,
     max_entries: usize,
@@ -124,8 +130,9 @@ impl OrderedSetTable {
         let root = Arc::new(Partition::new(SmallBytes::new(), Tree::new(), 0));
         Self {
             table_id: NEXT_ORDERED_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            walk_cache_used: AtomicBool::new(false),
             mutation_epoch: AtomicU64::new(0),
-            index: AlignedShard(RwLock::new(vec![Arc::clone(&root)])),
+            index: crate::StripedRwLock::new(vec![Arc::clone(&root)]),
             root,
             has_split: AtomicBool::new(false),
             row_quota: ChunkedQuota::new(max_entries, 16, ROW_LEASE_CHUNK),
@@ -137,7 +144,9 @@ impl OrderedSetTable {
     }
     #[inline(always)]
     fn bump_epoch(&self) {
-        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        if self.walk_cache_used.load(Ordering::Acquire) {
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
+        }
     }
     pub fn limits(&self) -> (usize, usize) {
         (self.max_entries, self.max_bytes)
@@ -146,14 +155,14 @@ impl OrderedSetTable {
         if !self.has_split.load(Ordering::Acquire) {
             return self.root.live.rows.load(Ordering::Acquire);
         }
-        read(&self.index.0)
+        self.index.read()
             .iter()
             .map(|p| p.live.rows.load(Ordering::Acquire))
             .sum()
     }
     /// The cursor addresses a partition and a position in that partition.
     pub fn preview(&self,cursor:u64,limit:usize)->Option<(Option<u64>,Vec<crate::snapshots::RowPreview>)>{
-        let index=self.index.0.try_read().ok()?;let start=(cursor>>32) as usize;
+        let index=self.index.try_read()?;let start=(cursor>>32) as usize;
         let mut offset=cursor as u32 as usize;let limit=limit.clamp(1,64);let mut rows=Vec::with_capacity(limit);
         for (i,partition) in index.iter().enumerate().skip(start){
             // Empty partitions may survive large delete bursts. Bound work even on an empty page.
@@ -168,7 +177,7 @@ impl OrderedSetTable {
         Some((None,rows))
     }
     pub fn try_usage(&self) -> Option<(usize,usize)> {
-        let index = self.index.0.try_read().ok()?;
+        let index = self.index.try_read()?;
         let mut rows = 0usize;
         let mut bytes = 0usize;
         for p in index.iter() {
@@ -184,30 +193,43 @@ impl OrderedSetTable {
         if !self.has_split.load(Ordering::Acquire) {
             return self.root.live.bytes.load(Ordering::Acquire);
         }
-        read(&self.index.0)
+        self.index.read()
             .iter()
             .map(|p| p.live.bytes.load(Ordering::Acquire))
             .sum()
     }
     pub fn reclamation_size(&mut self) -> (usize, usize) {
-        let idx = self.index.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        let idx = self.index.get_mut();
         let rows = idx.iter().map(|p| p.live.rows.load(Ordering::Relaxed)).sum();
         let bytes = idx.iter().map(|p| p.live.bytes.load(Ordering::Relaxed)).sum();
         (rows, bytes)
     }
 
     #[inline(always)]
-    fn next_version(&self) -> Result<u64, Error> {
-        let prev = self.revision.fetch_add(1, Ordering::Relaxed);
-        if prev == u64::MAX {
+    fn next_version_leased(&self, version_next: &mut u64, version_limit: &mut u64) -> Result<u64, Error> {
+        if *version_next < *version_limit {
+            let v = *version_next;
+            *version_next = v + 1;
+            return Ok(v);
+        }
+        self.refill_version_lease(version_next, version_limit)
+    }
+
+    #[cold]
+    fn refill_version_lease(&self, version_next: &mut u64, version_limit: &mut u64) -> Result<u64, Error> {
+        let prev = self.revision.fetch_add(VERSION_LEASE_CHUNK, Ordering::Relaxed);
+        if prev > u64::MAX - VERSION_LEASE_CHUNK {
             self.revision.store(u64::MAX, Ordering::Relaxed);
             return Err(Error::VersionExhausted);
         }
-        Ok(prev + 1)
+        let first = prev + 1;
+        *version_next = first + 1;
+        *version_limit = prev + VERSION_LEASE_CHUNK + 1;
+        Ok(first)
     }
 
     fn reclaim_leases(&self) {
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         for p in idx.iter() {
             let mut pt = write(&p.state.0);
             self.row_quota.flush(&mut pt.row_lease);
@@ -222,7 +244,7 @@ impl OrderedSetTable {
                 return pt.tree.get(key).cloned();
             }
         }
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
         pt.tree.get(key).cloned()
     }
@@ -236,7 +258,7 @@ impl OrderedSetTable {
                 return pt.tree.get(key).map(|row| row.bytes.len());
             }
         }
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
         pt.tree.get(key).map(|row| row.bytes.len())
     }
@@ -257,7 +279,7 @@ impl OrderedSetTable {
                 return pt.tree.get(key).map(decode);
             }
         }
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
         pt.tree.get(key).map(decode)
     }
@@ -293,13 +315,13 @@ impl OrderedSetTable {
                     pt_guard = g;
                 } else {
                     drop(g);
-                    idx_guard = Some(read(&self.index.0));
+                    idx_guard = Some(self.index.read());
                     let idx_ref = idx_guard.as_ref().unwrap();
                     page = &idx_ref[partition(idx_ref, owned_key.as_deref().unwrap())];
                     pt_guard = write(&page.state.0);
                 }
             } else {
-                idx_guard = Some(read(&self.index.0));
+                idx_guard = Some(self.index.read());
                 let idx_ref = idx_guard.as_ref().unwrap();
                 page = &idx_ref[partition(idx_ref, owned_key.as_deref().unwrap())];
                 pt_guard = write(&page.state.0);
@@ -310,6 +332,8 @@ impl OrderedSetTable {
                 payload_bytes,
                 row_lease,
                 byte_lease,
+                version_next,
+                version_limit,
             } = &mut *pt_guard;
             let key_sb = SmallBytes::from_cow(owned_key.take().unwrap());
             let key_len = key_sb.len();
@@ -328,7 +352,7 @@ impl OrderedSetTable {
                         if delta > self.max_bytes {
                             return Err(Error::ByteLimit);
                         }
-                        let version = self.next_version()?;
+                        let version = self.next_version_leased(version_next, version_limit)?;
                         if self.byte_quota.try_take(byte_lease, delta, greedy).is_err() {
                             let k = occ.key().as_slice().to_vec();
                             drop(pt_guard);
@@ -349,7 +373,7 @@ impl OrderedSetTable {
                         drop(retired);
                         return Ok(true);
                     } else {
-                        let version = self.next_version()?;
+                        let version = self.next_version_leased(version_next, version_limit)?;
                         self.byte_quota.release(byte_lease, old_len - new_len);
                         row.version = version;
                         let retired = if old_len == new_len && row.bytes.try_overwrite_in_place(bytes) {
@@ -376,7 +400,7 @@ impl OrderedSetTable {
                     if added > self.max_bytes {
                         return Err(Error::ByteLimit);
                     }
-                    let version = self.next_version()?;
+                    let version = self.next_version_leased(version_next, version_limit)?;
                     if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
                         let k = vac.into_key().as_slice().to_vec();
                         drop(pt_guard);
@@ -421,7 +445,7 @@ impl OrderedSetTable {
         unreachable!()
     }
     fn split(&self, lower: &[u8]) {
-        let mut idx = write(&self.index.0);
+        let mut idx = self.index.write();
         let i = partition(&idx, lower);
         let page = Arc::clone(&idx[i]);
         let mut pt = write(&page.state.0);
@@ -459,14 +483,14 @@ impl OrderedSetTable {
                 pt = g;
             } else {
                 drop(g);
-                idx_guard = Some(read(&self.index.0));
+                idx_guard = Some(self.index.read());
                 let idx_ref = idx_guard.as_ref().unwrap();
                 i = partition(idx_ref, key);
                 page = &idx_ref[i];
                 pt = write(&page.state.0);
             }
         } else {
-            idx_guard = Some(read(&self.index.0));
+            idx_guard = Some(self.index.read());
             let idx_ref = idx_guard.as_ref().unwrap();
             i = partition(idx_ref, key);
             page = &idx_ref[i];
@@ -492,7 +516,7 @@ impl OrderedSetTable {
         drop(idx_guard);
         drop(removed);
         if prune {
-            let mut idx = write(&self.index.0);
+            let mut idx = self.index.write();
             let i = partition(&idx, key);
             if i != 0 && read(&idx[i].state.0).tree.is_empty() {
                 let dead = idx.remove(i);
@@ -507,12 +531,13 @@ impl OrderedSetTable {
         true
     }
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let mut pt = write(&idx[partition(&idx, key)].state.0);
         self.bump_epoch();
-        let row = pt.tree.get_mut(key).ok_or(Error::InvalidCounter)?;
+        let PartitionTree { tree, version_next, version_limit, .. } = &mut *pt;
+        let row = tree.get_mut(key).ok_or(Error::InvalidCounter)?;
         let next = row.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
-        row.version = self.next_version()?;
+        row.version = self.next_version_leased(version_next, version_limit)?;
         let encoded = next.to_be_bytes();
         if !row.bytes.try_overwrite_in_place(&encoded) {
             row.bytes = SmallBytes::from_slice(&encoded);
@@ -523,7 +548,7 @@ impl OrderedSetTable {
         self.clear_detached().0
     }
     pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
-        let mut idx = write(&self.index.0);
+        let mut idx = self.index.write();
         let mut root_pt = write(&self.root.state.0);
         self.bump_epoch();
         let old_root_tree = std::mem::take(&mut root_pt.tree);
@@ -585,14 +610,14 @@ impl OrderedSetTable {
             })
         };
         {
-            let idx = read(&self.index.0);
+            let idx = self.index.read();
             let i = start(&idx);
             let found = candidate(&read(&idx[i].state.0).tree, key, reverse);
             if found.is_some() || (reverse && i == 0) || (!reverse && i + 1 == idx.len()) {
                 return found;
             }
         }
-        let idx = write(&self.index.0);
+        let idx = self.index.write();
         let mut i = start(&idx);
         let mut bound = key;
         loop {
@@ -637,6 +662,9 @@ impl OrderedSetTable {
     }
 
     fn next_refill(&self, key: &[u8]) -> Option<KeyedRow> {
+        if !self.walk_cache_used.load(Ordering::Relaxed) {
+            self.walk_cache_used.store(true, Ordering::SeqCst);
+        }
         let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<KeyedRow> {
             let mut iter = tree.range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded));
             let first = iter.next()?;
@@ -667,7 +695,7 @@ impl OrderedSetTable {
             }
         }
         {
-            let idx = read(&self.index.0);
+            let idx = self.index.read();
             let i = partition(&idx, key);
             let pt = read(&idx[i].state.0);
             let epoch = self.mutation_epoch.load(Ordering::Acquire);
@@ -708,7 +736,7 @@ impl OrderedSetTable {
             })
         };
         {
-            let idx = read(&self.index.0);
+            let idx = self.index.read();
             let i = start(&idx);
             let found = candidate(&read(&idx[i].state.0).tree, key, reverse);
             if found.is_some() || (reverse && i == 0) || (!reverse && i + 1 == idx.len()) {
@@ -717,7 +745,7 @@ impl OrderedSetTable {
         }
         // Recheck both sides of a boundary under one directory guard. Never take
         // a second partition lock in reverse order while an ascending scan holds one.
-        let idx = write(&self.index.0);
+        let idx = self.index.write();
         let mut i = start(&idx);
         let mut bound = key;
         loop {
@@ -764,7 +792,7 @@ impl OrderedSetTable {
                 return Ok(out);
             }
         }
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let begin = partition(&idx, start);
         let last = partition(&idx, end);
         let mut held = Vec::new();
@@ -817,7 +845,7 @@ impl OrderedSetTable {
         if limit == 0 {
             return Ok(out);
         }
-        let idx = read(&self.index.0);
+        let idx = self.index.read();
         let begin = partition(&idx, start);
         let last = end.map_or(idx.len() - 1, |key| partition(&idx, key));
         let mut held = Vec::new();
@@ -848,7 +876,7 @@ impl OrderedSetTable {
         if start > end {
             return 0;
         }
-        let mut idx = write(&self.index.0);
+        let mut idx = self.index.write();
         self.bump_epoch();
         let begin = partition(&idx, start);
         let last = partition(&idx, end);
@@ -918,7 +946,7 @@ mod tests {
             }
         });
         assert_eq!((table.len(), table.used_bytes()), (count, count * 16));
-        let pivot = read(&table.index.0)[1].lower.to_boxed();
+        let pivot = table.index.read()[1].lower.to_boxed();
         let middle = u64::from_be_bytes((&*pivot).try_into().unwrap()) as usize;
         assert_eq!(table.prev(&pivot).unwrap().0.as_ref(), &key(middle - 1));
         assert_eq!(table.next(&key(middle - 1)).unwrap().0, pivot);

@@ -15,9 +15,10 @@ use std::sync::{
 
 const WAKE: Token = Token(0);
 const MEMORY: usize = 128 * 1024 * 1024;
-const TURN_BYTES: usize = 64 * 1024;
+const TURN_BYTES: usize = 512 * 1024;
 const TURN_CALLS: usize = 32;
-const INITIAL_FRAME_CHUNK: usize = 64 * 1024;
+const INITIAL_FRAME_CHUNK: usize = 256 * 1024;
+const WRITE_SLICE_CAP: usize = 64;
 pub(crate) struct BufferPermit {
     used: Arc<AtomicUsize>,
     bytes: usize,
@@ -456,15 +457,16 @@ struct PendingWrite {
     _flight: Option<WriteFlight>,
 }
 impl PendingWrite {
-    fn advance_connection(&mut self, count: usize, connection: &PeerConnection) {
+    fn advance_connection(&mut self, count: usize, connection: &PeerConnection) -> usize {
         // The flight gate excludes submitters while the reactor owns writes;
         // the reactor itself is single-threaded. Counters remain continuous
         // when a connection switches between immediate and queued writes.
         let mut frames = connection.counters.sent_frames.load(Ordering::Acquire);
         let mut bytes = connection.counters.sent_bytes.load(Ordering::Acquire);
-        self.advance(count, connection.info.key, &mut frames, &mut bytes);
+        let leftover = self.advance(count, connection.info.key, &mut frames, &mut bytes);
         connection.counters.sent_frames.store(frames, Ordering::Release);
         connection.counters.sent_bytes.store(bytes, Ordering::Release);
+        leftover
     }
     fn immediate_error(self, error: &TransportError) -> Immediate {
         Immediate { ack: self.ack, result: Err(BatchFailure {
@@ -473,8 +475,7 @@ impl PendingWrite {
             completed: self.completed.into_vec(),
         }) }
     }
-    fn advance(&mut self, count: usize, key: SessionKey, frames: &mut u64, bytes: &mut u64) {
-        self.written += count;
+    fn advance(&mut self, count: usize, key: SessionKey, frames: &mut u64, bytes: &mut u64) -> usize {
         let mut advance = count;
         while let Some(frame) = self.frames.front_mut() {
             let remaining = frame.len() - frame.offset;
@@ -496,7 +497,8 @@ impl PendingWrite {
                 wire_bytes: wire,
             });
         }
-        debug_assert_eq!(advance, 0);
+        self.written += count - advance;
+        advance
     }
     fn fail(self, error: &TransportError) {
         let result = BatchFailure {
@@ -629,7 +631,7 @@ pub(crate) struct Reactor {
     active: HashMap<Token, Active>,
     ids: HashMap<(NodeName, u64), Token>,
     dirty: VecDeque<Token>,
-    scratch: [u8; 16 * 1024],
+    scratch: [u8; 64 * 1024],
 }
 impl Reactor {
     pub fn new() -> io::Result<Self> {
@@ -670,7 +672,7 @@ impl Reactor {
             active: HashMap::new(),
             ids: HashMap::new(),
             dirty: VecDeque::new(),
-            scratch: [0; 16 * 1024],
+            scratch: [0; 64 * 1024],
         })
     }
     pub fn handle(&self) -> Handle {
@@ -1130,49 +1132,62 @@ fn service(
         && calls < TURN_CALLS
         && bytes < TURN_BYTES
     {
-        let write = active.writes.front_mut().unwrap();
-        if Instant::now() >= write.deadline {
+        let now = Instant::now();
+        let front = active.writes.front().unwrap();
+        if now >= front.deadline {
             return Err(TransportError::Timeout {
                 operation: Operation::Send,
-                transferred: write.written,
+                transferred: front.written,
             });
         }
-        let offset = write.frames.front().unwrap().offset;
-        let mut slices: [IoSlice<'_>; MAX_BATCH_MESSAGES * 2] = std::array::from_fn(|_| IoSlice::new(&[]));
+        let mut slices: [IoSlice<'_>; WRITE_SLICE_CAP] = [IoSlice::new(&[]); WRITE_SLICE_CAP];
         let mut slice_count = 0;
         let mut left = TURN_BYTES - bytes;
-        for (index, frame) in write.frames.iter().enumerate() {
-            let mut at = if index == 0 { offset } else { 0 };
-            for part in [&frame.prefix[..], &frame.payload[..]] {
-                if at >= part.len() {
-                    at -= part.len();
-                    continue;
-                }
-                let take = (part.len() - at).min(left);
-                if take > 0 {
-                    slices[slice_count] = IoSlice::new(&part[at..at + take]);
-                    slice_count += 1;
-                    left -= take;
-                }
-                at = 0;
-                if left == 0 {
-                    break;
-                }
-            }
-            if left == 0 {
+        'gather: for (w_idx, write) in active.writes.iter().enumerate() {
+            if w_idx > 0 && now >= write.deadline {
                 break;
+            }
+            let offset = write.frames.front().map_or(0, |f| f.offset);
+            for (index, frame) in write.frames.iter().enumerate() {
+                let mut at = if index == 0 { offset } else { 0 };
+                for part in [&frame.prefix[..], &frame.payload[..]] {
+                    if at >= part.len() {
+                        at -= part.len();
+                        continue;
+                    }
+                    let take = (part.len() - at).min(left);
+                    if take > 0 {
+                        if slice_count == WRITE_SLICE_CAP {
+                            break 'gather;
+                        }
+                        slices[slice_count] = IoSlice::new(&part[at..at + take]);
+                        slice_count += 1;
+                        left -= take;
+                    }
+                    at = 0;
+                    if left == 0 {
+                        break 'gather;
+                    }
+                }
             }
         }
         calls += 1;
         control.write_calls.fetch_add(1, Ordering::Relaxed);
         match active.stream.write_vectored(&slices[..slice_count]) {
-            Ok(0) => return Err(disconnected(Operation::Send, write.written)),
+            Ok(0) => {
+                let written = active.writes.front().unwrap().written;
+                return Err(disconnected(Operation::Send, written));
+            }
             Ok(count) => {
                 bytes += count;
-                write.advance_connection(count, &active.connection);
-                if write.frames.is_empty() {
-                    let write = active.writes.pop_front().unwrap();
-                    write.ack.success(write.completed);
+                let mut remaining = count;
+                while remaining > 0 {
+                    let write = active.writes.front_mut().unwrap();
+                    remaining = write.advance_connection(remaining, &active.connection);
+                    if write.frames.is_empty() {
+                        let write = active.writes.pop_front().unwrap();
+                        write.ack.success(write.completed);
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1180,7 +1195,10 @@ fn service(
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(support::io_error(error, Operation::Send, write.written)),
+            Err(error) => {
+                let written = active.writes.front().unwrap().written;
+                return Err(support::io_error(error, Operation::Send, written));
+            }
         }
     }
     if active.writes.is_empty() {
