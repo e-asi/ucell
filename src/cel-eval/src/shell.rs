@@ -12,6 +12,8 @@ use crate::{Diagnostic, Execution, Options, Result, MAX_SOURCE_BYTES};
 
 const PREFIX: &str = "__cel_shell_";
 const RESULT: &str = "__cel_shell_result";
+const OBSERVER_SLOTS: usize = 128;
+const OBSERVER_DEFINITION_BYTES: usize = 32 * 1024;
 #[path="shell_callables.rs"]mod callables;
 #[path="shell_completion.rs"]mod completion;
 pub(crate) use completion::completion_start;
@@ -52,6 +54,7 @@ impl StoredDefinition {
     }
 }
 pub struct Session {
+    pure_observer: bool,
     code_names: std::sync::Arc<std::sync::RwLock<std::sync::Arc<[String]>>>,
     config: Config,
     bindings: Vec<Binding>,
@@ -193,6 +196,33 @@ fn parse(source: &str, original: &str, declarations: bool, existing: (&[Function
 fn has_async(program: &Program) -> bool {
     program.items.iter().any(|item| matches!(item, Item::Function(function) if function.is_async))
 }
+/// Checked on the linked graph (and again after callable lowering), before installing
+/// definitions or creating any managed, shared, native-extension or host backend.
+fn check_observer_functions(program: &Program) -> Result<()> {
+    fn permitted(expr: &Expr) -> bool {
+        if let Expr::Variable(name) = expr {
+            if celc_parser::runtime_primitives::source_effect(name).is_some()
+                || cel_nested_vm::nif::parse_nif_callee(name).is_some()
+                || matches!(name.as_str(), "eval" | "apply" | "await" | "nif_call")
+            { return false; }
+            if name.starts_with("std::") {
+                let pure = name.starts_with("std::text::") || name.starts_with("std::unicode::")
+                    || name.starts_with("std::math::") || name == "std::binary::concat_parts";
+                if !pure || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_none() { return false; }
+            }
+        }
+        let mut ok = true;
+        celc_parser::ast_walk::visit_children(expr, &mut |child| ok &= permitted(child));
+        ok
+    }
+    for item in &program.items {
+        let Item::Function(f) = item else { return error("E_SHELL_PROFILE", "Actors are unavailable in the Observer shell"); };
+        let mut ok = !f.is_async;
+        celc_parser::ast_walk::visit_block(&f.body, &mut |expr| ok &= permitted(expr));
+        if !ok { return error("E_SHELL_PROFILE", "Observer accepts pure synchronous Cel only"); }
+    }
+    Ok(())
+}
 fn specialize(program: &Program) -> Result<Program> {
     if !program.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty())){return Ok(program.clone());}
     celc_mir::monomorphize::specialize(program)
@@ -204,7 +234,19 @@ fn async_entry(program: &mut Program) {
         function.is_async = true;
     }
 }
-fn verified(candidate: &Candidate, allow_io: bool, allow_node: bool) -> Result<Option<crate::asynchronous::Prepared>> {
+fn check_observer_mir(functions: &[celc_mir::nested::Function]) -> Result<()> {
+    use celc_mir::nested::Op;
+    for op in functions.iter().flat_map(|f| &f.blocks).flat_map(|block| &block.operations) {
+        if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+            if cel_nested_vm::nif::parse_nif_callee(name).is_some()
+                || celc_parser::runtime_primitives::source_effect(name).is_some() {
+                return error("E_SHELL_PROFILE", "Host calls are unavailable in the Observer shell");
+            }
+        }
+    }
+    Ok(())
+}
+fn verified(candidate: &Candidate, allow_io: bool, allow_node: bool, pure_observer: bool) -> Result<Option<crate::asynchronous::Prepared>> {
     let program = &candidate.program;
     if let Some(actors) = &candidate.actors {
         let function = program.items.iter().find_map(|item| match item {
@@ -221,6 +263,7 @@ fn verified(candidate: &Candidate, allow_io: bool, allow_node: bool) -> Result<O
     crate::check_specialized(program)?;
     let functions = celc_mir::nested::lower(program)
         .map_err(|error| vec![Diagnostic::new("lower", "E_MIR", error.0)])?;
+    if pure_observer { check_observer_mir(&functions)?; }
     let program = cel_nested_vm::eval::Program::new(functions)
         .map_err(|error| vec![Diagnostic::new("verify", error.code(), error.to_string())])?;
     program.prepare_jit(ENTRY)
@@ -234,6 +277,7 @@ enum SessionProgram {
     Managed { prepared: Box<crate::asynchronous::Prepared>, packed: bool, has_output: bool },
 }
 impl SessionProgram {
+    #[allow(clippy::too_many_arguments)]
     fn run(self, parameters: Vec<Value>, options: Options,backend:Option<&mut cel_nested_vm::shared_session::Backend>,
         runtime: &mut Option<actors::Runtime>,schedulers:usize,max_actors:usize,io:Option<cel_nested_vm::std_io::Config>,attach:impl FnOnce(&cel_nested_vm::scheduled_actor::Service)->crate::observer::Registration) -> Result<cel_nested_vm::eval::SessionOutcome> {
         Ok(match self {
@@ -283,7 +327,7 @@ fn verified_async_session(program: Program, bindings: &[Parameter],effects:BTree
     cel_nested_vm::async_session::Program::new_with_effects(plan,effects)
         .map_err(|error| vec![Diagnostic::new("verify", error.code(), error.to_string())])
 }
-fn verified_session(program: Program, bindings: &[Parameter],effects:BTreeMap<String,cel_nested_vm::async_session::EffectSignature>) -> Result<SessionProgram> {
+fn verified_session(program: Program, bindings: &[Parameter],effects:BTreeMap<String,cel_nested_vm::async_session::EffectSignature>, pure_observer: bool) -> Result<SessionProgram> {
     if has_async(&program) {
         return verified_async_session(program, bindings,effects).map(SessionProgram::Asynchronous);
     }
@@ -291,6 +335,7 @@ fn verified_session(program: Program, bindings: &[Parameter],effects:BTreeMap<St
     crate::check_specialized(&program)?;
     let plan = celc_mir::nested::session::lower(&program, ENTRY, bindings)
         .map_err(|error| vec![Diagnostic::new("lower", "E_MIR", error.0)])?;
+    if pure_observer { check_observer_mir(&plan.functions)?; }
     cel_nested_vm::eval::SessionProgram::new(plan)
         .map(SessionProgram::Synchronous)
         .map_err(|error| vec![Diagnostic::new("verify", error.code(), error.to_string())])
@@ -305,7 +350,12 @@ impl Session {
         if config.options.max_depth == 0 || config.options.max_memory_bytes == 0 || config.options.max_output_bytes == 0 {
             return error("E_ARGUMENTS", "Shell budgets must be positive");
         }
-        Ok(Self { code_names:Default::default(), config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })
+        Ok(Self { pure_observer:false, code_names:Default::default(), config, bindings: Vec::new(), values: Vec::new(), definitions: BTreeMap::new(), macros: MacroDefinitions::default(), stored_bytes: 0, modules: None, callables:Default::default(),shared:Default::default(),shared_backend:None,actor_runtime:None,reply_selectors:ReplySelectors::new() })
+    }
+    pub(crate) fn pure_observer(config: Config) -> Result<Self> {
+        let mut session = Self::new(config)?;
+        session.pure_observer = true;
+        Ok(session)
     }
     pub fn check_only(&self) -> bool { self.config.check_only }
     pub fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -400,11 +450,14 @@ impl Session {
     fn replace_modules(&mut self, imports: &[String], extend:bool) -> Result<Execution> {
         // Once a load succeeds, subsequent reloads use that canonical root.
         let root = self.modules.as_ref().map_or(self.config.module_root.as_path(), |modules| modules.root());
-        let candidate = celc_project::shell::Snapshot::load_on_path(root, &self.config.code_path, imports, &|source| {
+        let previous = if extend { self.modules.as_ref() } else { None };
+        let candidate = if self.pure_observer {
+            celc_project::shell::Snapshot::load_bundled(imports, previous)
+        } else { celc_project::shell::Snapshot::load_on_path(root, &self.config.code_path, imports, &|source| {
             crate::source_tokens(source).and_then(|tokens| shell_tokens(source, &tokens, &MacroDefinitions::default()).map(|_| ()))
                 .map_err(|diagnostics| diagnostics.into_iter()
                 .map(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message)).collect::<Vec<_>>().join("\n"))
-        }, if extend{self.modules.as_ref()}else{None}).map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
+        }, previous) }.map_err(|error| vec![Diagnostic::new("link", "E_SHELL_MODULE", error.0)])?;
         let mut program = self.program();
         program.items.push(Item::Function(entry(self.bindings.iter().map(|b|b.parameter.clone()).collect(), Vec::new())));
         self.restore_parameters(&mut program);
@@ -429,7 +482,7 @@ impl Session {
         }
     }
     fn verify_candidate(&self, candidate: &Candidate) -> Result<()> {
-        let prepared = verified(candidate, self.config.io.is_some(), self.config.allow_node)?;
+        let prepared = verified(candidate, self.config.io.is_some(), self.config.allow_node, self.pure_observer)?;
         if let (Some(runtime), Some(prepared)) = (&self.actor_runtime, prepared) {
             let deadline = Instant::now().checked_add(self.config.request_timeout).ok_or_else(|| vec![
                 Diagnostic::new("shell", "E_ARGUMENTS", "per-submission timeout is too large")])?;
@@ -439,6 +492,9 @@ impl Session {
     }
     fn restore_parameters(&self,program:&mut Program){for item in &mut program.items{if let Item::Function(f)=item{for p in &mut f.params{p.ty=self.callables.restore(&self.shared.restore(&restore_actor_type(&p.ty)));}}}}
     fn prepare_candidate(&self,mut program:Program)->Result<Candidate>{
+        if self.pure_observer {
+            check_observer_functions(&program)?;
+        }
         let actors = program.items.iter().filter_map(|item| match item { Item::Actor(actor) => Some(actor), _ => None });
         let has_actors = actors.clone().next().is_some();
         if has_actors {
@@ -472,6 +528,9 @@ impl Session {
         celc_async_mir::shared::validate_source(&program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
         let mut prepared=celc_async_mir::callables::prepare_registered(&program,&self.callables).map_err(|e|vec![Diagnostic::new("type","E_SHELL_CALLABLE",e.0)])?;
         let managed = has_actors || celc_actor::local_actor::uses_select_tasks(&prepared.program)||celc_actor::local_actor::uses_shell_service(&prepared.program);
+        if self.pure_observer && (managed || celc_async_mir::shared::needed(&prepared.program) || has_async(&prepared.program)) {
+            return error("E_SHELL_PROFILE", "Observer accepts pure synchronous Cel only");
+        }
         if managed || celc_async_mir::shared::needed(&prepared.program){
             let (mut program,mut shared)=celc_async_mir::shared::expand_registered(&prepared.program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_SHARED",e.0)])?;
             if let Some(runtime)=&self.actor_runtime{runtime.align_member_ids(&mut program);}
@@ -490,6 +549,7 @@ impl Session {
             return Ok(Candidate{program,registry:prepared.registry,shared,backend:Some(backend),actors:None});
         }
         celc_actor::local_actor::infer_suspension(&mut prepared.program).map_err(|e|vec![Diagnostic::new("type","E_SHELL_EFFECT",e.0)])?;
+        if self.pure_observer { check_observer_functions(&prepared.program)?; }
         Ok(Candidate{program:prepared.program,registry:prepared.registry,shared:self.shared.clone(),backend:None,actors:None})
     }
     fn validate_bindings(&self, program: &Program) -> Result<Vec<Binding>> {
@@ -601,6 +661,15 @@ impl Session {
     }
     pub(crate) fn submit_with_shape(&mut self, source: &str) -> Result<(Execution, Option<ValueShape>)> {
         let raw_tokens = crate::source_tokens(source)?;
+        if self.pure_observer && raw_tokens.windows(3).enumerate().any(|(i, head)| {
+            use celc_lexer::Kind;
+            (i == 0 || raw_tokens[i-1].kind == Kind::Symbol("."))
+                && head[0].kind == Kind::Symbol("-") && head[0].span.end == head[1].span.start
+                && matches!(&head[1].kind, Kind::Ident(n) if matches!(n.as_str(),"include"|"include_lib"|"define"|"ifdef"|"ifndef"|"undef"))
+                && head[2].kind == Kind::Symbol("(")
+        }) {
+            return error("E_SHELL_PROFILE", "Observer does not accept preprocessor directives");
+        }
         let tokens = shell_tokens(source, &raw_tokens, &self.macros)?;
         let declarations = is_declaration(&tokens);
         let selected = active_source(source, tokens);
@@ -614,16 +683,28 @@ impl Session {
             _ => None,
         }).collect();
         let (parsed, macros, mut selectors) = parse(&selected, source, declarations, (&constants, &aliases), &self.macros, parameters, &self.reply_selectors)?;
+        if self.pure_observer && macros.source_bytes() != 0 {
+            return error("E_SHELL_PROFILE", "Observer does not accept macro declarations");
+        }
+        if self.pure_observer && (!parsed.traits.is_empty() || !parsed.impls.is_empty()) {
+            return error("E_SHELL_PROFILE", "Observer does not accept trait or impl declarations");
+        }
         let source = selected.as_ref();
         let mut imports=self.module_imports().to_vec();
         let old_count=imports.len();
         let candidates=celc_project::code_path::referenced(&parsed);
         if !candidates.is_empty(){
-            let dirs=self.config.code_path.directories(Some(&self.config.module_root)).map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
+            let dirs = if self.pure_observer { Vec::new() } else {
+                self.config.code_path.directories(Some(&self.config.module_root)).map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?
+            };
             for candidate in candidates {
                 let module=celc_project::code_path::resolve(&candidate,&dirs,false)
                     .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
                 if imports.iter().any(|name|name==module){continue;}
+                if self.pure_observer && celc_project::code_path::bundled(module)
+                    && !matches!(module, "std.lists" | "std.maps" | "std.math" | "std.string") {
+                    return error("E_SHELL_PROFILE", "Observer supports the pure lists, maps, math and string modules");
+                }
                 if celc_project::code_path::bundled(module)||celc_project::code_path::which(&dirs,module)
                     .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?.is_some(){
                     imports.push(module.to_owned());
@@ -645,7 +726,7 @@ impl Session {
         if celc_parser::block_has_return(&function.body) {
             return error("E_SHELL_RETURN", "use a final expression in Shell snippets; return is allowed inside defined functions");
         }
-        if self.rewrite_dynamic_calls(&mut function.body) {
+        if !self.pure_observer && self.rewrite_dynamic_calls(&mut function.body) {
             let mut imports = self.module_imports().to_vec();
             if !imports.iter().any(|name| name == "std.term") {
                 imports.push("std.term".to_owned());
@@ -653,6 +734,10 @@ impl Session {
             }
         }
         let source_bytes = self.definitions.values().map(|definition| definition.source.len()).sum::<usize>();
+        if self.pure_observer && (self.definitions.len() + pending_lambdas.len() > OBSERVER_SLOTS
+            || source_bytes + source.len() * pending_lambdas.len() > OBSERVER_DEFINITION_BYTES) {
+            return error("E_SOURCE_LIMIT", "Observer shell definition budget reached");
+        }
         if source_bytes.saturating_add(source.len()).saturating_add(self.macros.source_bytes()) > MAX_SOURCE_BYTES {
             return error("E_SOURCE_LIMIT", "active declarations and submission exceed source size limit");
         }
@@ -696,6 +781,9 @@ impl Session {
             parameters.push(parameter.clone());
             shapes.push(shape);
         }
+        if self.pure_observer && parameters.len() > OBSERVER_SLOTS {
+            return error("E_SHELL_LIMIT", "Observer shell binding budget reached");
+        }
         selectors.retain(|name, _| parameters.iter().any(|p| p.name == *name && p.ty.name == celc_actor::local_actor::REF_TYPE));
         let function = program.items.iter_mut().find_map(|item| match item {
             Item::Function(function) if function.name == ENTRY => Some(function), _ => None,
@@ -737,7 +825,7 @@ impl Session {
         let executable = if let Some(actors) = &prepared.actors {
             managed_session(program, actors, &captures, self.config.io.is_some(), self.config.allow_node)?
         } else {
-            verified_session(program, &captures,effects)?
+            verified_session(program, &captures,effects,self.pure_observer)?
         };
         if self.config.check_only {
             self.bindings = parameters.into_iter().zip(shapes).map(|(parameter, shape)| Binding { parameter, shape }).collect();
@@ -878,6 +966,9 @@ impl Session {
             }
         }
         let keys = self.definitions.keys().chain(additions.keys()).collect::<BTreeSet<_>>();
+        if self.pure_observer && keys.len() > OBSERVER_SLOTS {
+            return error("E_SOURCE_LIMIT", "Observer shell definition budget reached");
+        }
         let mut program = empty_program();
         let mut combined = String::new();
         let macro_bytes = macros.source_bytes();
@@ -885,6 +976,9 @@ impl Session {
         for key in keys {
             let definition = additions.get(key).unwrap_or_else(|| &self.definitions[key]);
             combined.push_str(&definition.source); combined.push('\n');
+            if self.pure_observer && combined.len().saturating_add(macro_bytes) > OBSERVER_DEFINITION_BYTES {
+                return error("E_SOURCE_LIMIT", "Observer shell definition budget reached");
+            }
             if combined.len().saturating_add(macro_bytes) > MAX_SOURCE_BYTES {
                 return error("E_SOURCE_LIMIT", "active declaration source exceeds source size limit");
             }
@@ -1444,12 +1538,12 @@ fn rewrite_dyn_expr(
             if let Expr::Variable(name) = callee.as_ref() {
                 if name == "eval" && arguments.len() == 1 && !shadowed.contains("eval") {
                     arguments[0] = clone_if_var(std::mem::replace(&mut arguments[0], Expr::Boolean(false)));
-                    *callee = Box::new(Expr::Variable("std::code::eval".into()));
+                    **callee = Expr::Variable("std::code::eval".into());
                     return;
                 }
                 if name == "apply" && arguments.len() == 3 && !shadowed.contains("apply") {
                     *used_term = true;
-                    *callee = Box::new(Expr::Variable("std::code::apply".into()));
+                    **callee = Expr::Variable("std::code::apply".into());
                     return;
                 }
             }

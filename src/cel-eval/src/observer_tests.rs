@@ -171,7 +171,7 @@ async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["cells"][0] == id.to_string())
+            .find(|r| r["cells"][0] == id)
             .expect("live handle")["cells"];
         if view == "sockets" {
             assert_eq!(cells[1], actor);
@@ -232,6 +232,41 @@ async fn request_view(
         assert!(page["error"].as_str().unwrap().contains("busy"), "{page}");
     }
     panic!("busy for eight consecutive samples of {}", query["view"])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn web_shell_keeps_definitions_on_one_authenticated_connection() {
+    let mut vm = Vm::new(1, 128).unwrap();
+    let service = Service::attach(&vm, Default::default()).unwrap();
+    let owner = Registration::new(&service, None);
+    let url = owner.starter()(0).unwrap();
+    let (addr, token) = parts(&url);
+    let connect = || async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/stream"))
+            .await.unwrap();
+        socket.send(Message::text(json!({"token": token}).to_string())).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap().to_text().unwrap(), r#"{"auth":true}"#);
+        socket
+    };
+    let eval = |source: &str| json!({"v": 2, "view": "shell", "op": "eval", "source": source});
+    let mut first = connect().await;
+    let mut second = connect().await;
+    let definition = eval("double(n: i64): i64 -> n * 2.");
+    assert_eq!(request_view(&mut first, &definition).await["ok"], true);
+    let call = eval("double(21).");
+    assert_eq!(request_view(&mut second, &call).await["ok"], false);
+
+    // A normal sample or an over-length input must not lose successful definitions.
+    assert!(request_view(&mut first, &json!({"v":2,"view":"system"})).await["groups"].is_array());
+    assert_eq!(request_view(&mut first, &eval(&"长".repeat(683))).await["ok"], false);
+    let result = request_view(&mut first, &call).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("42"));
+    assert_eq!(request_view(&mut first, &json!({"v":2,"view":"shell","op":"reset"})).await["ok"], true);
+    assert_eq!(request_view(&mut first, &call).await["ok"], false);
+    drop(owner);
+    service.shutdown();
+    vm.shutdown();
 }
 #[test]
 fn concurrent_start_shares_one_listener_and_cannot_restart_a_stopped_vm() {
@@ -425,6 +460,9 @@ async fn v2_rich_views_sorting_detail_state_trace_filter_and_stop_actor() {
     )
     .await;
     let state_fields = detail["state"].as_array().unwrap();
+    assert_eq!(detail["stackStatus"]["state"], "idle");
+    assert_eq!(detail["stackStatus"]["depth"], 0);
+    assert_eq!(detail["rows"], json!([]));
     assert!(state_fields
         .iter()
         .any(|f| f[0] == "count" && f[1] == "42"));

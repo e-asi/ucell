@@ -2,6 +2,53 @@ use super::*;
 use celc_mir::sum_layout::Value;
 fn run(source:&str)->Outcome{evaluate(source,Mode::Program,Options::default()).unwrap().outcome}
 #[test]
+fn linked_actors_with_the_same_handler_keep_their_own_await_locations() {
+    let source = r#"module main;
+actor Alpha {
+    async Hold(ms: u64) ->
+        await std::time::sleep_ms(ms).
+}
+actor Beta {
+    async Hold(ms: u64) ->
+            await std::time::sleep_ms(ms).
+}
+actor Generic<T> {
+    async Hold(ms: u64) ->
+      await std::time::sleep_ms(ms).
+}
+main(): i64 -> 0."#;
+    let modules = std::collections::BTreeMap::from([("main".to_string(), source.to_string())]);
+    let linked = celc_project::load_in_memory_dynamic(&modules, "main").unwrap();
+    let name = |actor| celc_project::resident_actor_symbol(&format!("main::{actor}"), &["main".into()]).unwrap();
+    let (linked, instance) = celc_mir::monomorphize::nominal::actor_entry(&linked, &format!("{}<u64>", name("Generic"))).unwrap();
+    let local = celc_actor::local_actor::prepare(&linked).unwrap();
+    for (actor, line) in [(name("Alpha"), 4), (name("Beta"), 8), (instance, 12)] {
+        let expected = celc_parser::SourceLoc {
+            line,
+            column: source.lines().nth(line as usize - 1).unwrap().find("sleep_ms").unwrap() as u32 + 1,
+        };
+        let (_, handlers) = celc_actor::async_actor::lower_programs(local.program(), &actor, 1, &[]).unwrap();
+        let wait = handlers[&1].entry().segments().iter().find(|segment| {
+            matches!(&segment.exit, celc_async_mir::owned::SegmentExit::Await {callee, ..} if callee == "std::time::sleep_ms")
+        }).expect("timer await segment");
+        assert_eq!(wait.function.file.as_deref(), Some("main.cer"));
+        assert_eq!(wait.await_loc, Some(expected));
+        let (_, managed) = celc_actor::async_actor::lower_managed_programs(local.program(), &actor, 1).unwrap();
+        let mut inline = Vec::new();
+        for segment in managed[&1].entry().segments() {
+            for (block, body) in segment.function.blocks.iter().enumerate() {
+                for (op, operation) in body.operations.iter().enumerate() {
+                    use celc_mir::nested::Op::{Call, CallUnit};
+                    if matches!(operation, Call{name,..}|CallUnit{name,..} if celc_async_mir::owned::inline_packet4_callee(name) == Some("std::time::sleep_ms")) {
+                        inline.push((segment.function.file.as_deref(), segment.function.location(block, op)));
+                    }
+                }
+            }
+        }
+        assert_eq!(inline, [(Some("main.cer"), Some(expected))]);
+    }
+}
+#[test]
 fn case_expressions_only_run_the_selected_branch_and_keep_evaluation_order(){
  let result=run(r#"
   probe(label:String,n:i64)->i64 { print(label); std::time::sleep_ms(0); n }

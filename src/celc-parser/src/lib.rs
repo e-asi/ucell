@@ -85,6 +85,8 @@ pub struct FunctionSpans{
  pub calls:Vec<(String,SourceLoc)>,
  pub statements:Vec<SourceLoc>,
 }
+/// Handlers in different Actors can share a name and arity.
+pub fn actor_handler_span_key(actor:&str,handler:&str)->String{format!("{actor}::{handler}")}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Diagnostic{pub span:Range<usize>,pub message:String}
 #[derive(Clone,Debug,Eq)]
@@ -592,10 +594,11 @@ impl Parser<'_>{
    }self.type_close()?;
   }Ok((names,bounds))
  }
- fn function(&mut self,public:bool,async_flag:bool,on:bool)->Result<Function,Diagnostic>{
-  self.function_with_receiver(public,async_flag,on,false,!on)
+ fn function(&mut self,public:bool,async_flag:bool,actor:Option<&str>)->Result<Function,Diagnostic>{
+  self.function_with_receiver(public,async_flag,actor,false,actor.is_none())
  }
- fn function_with_receiver(&mut self,public:bool,async_flag:bool,on:bool,inherent:bool,allow_defaults:bool)->Result<Function,Diagnostic>{
+ fn function_with_receiver(&mut self,public:bool,async_flag:bool,actor:Option<&str>,inherent:bool,allow_defaults:bool)->Result<Function,Diagnostic>{
+  let on=actor.is_some();
   if on&&self.at("@"){return self.fail("Actor Handler IDs are assigned by the compiler");}
   let named_source=self.current().span.start>=self.macros.source_start;
   let decl_loc=self.source_loc(self.current().span.start).unwrap_or_default();
@@ -650,7 +653,13 @@ impl Parser<'_>{
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   self.type_scope=previous;self.where_scope=previous_where;let body=body?;
-  if let Some(spans)=finished_spans{self.function_spans.insert(format!("{}__cel_arity_{}",name,params.len()),spans.clone());self.function_spans.entry(name.clone()).or_insert(spans);}
+  if let Some(spans)=finished_spans{
+   if let Some(owner)=actor{self.function_spans.insert(actor_handler_span_key(owner,&name),spans);}
+   else{
+    self.function_spans.insert(format!("{}__cel_arity_{}",name,params.len()),spans.clone());
+    self.function_spans.entry(name.clone()).or_insert(spans);
+   }
+  }
   Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output,body})
  }
  fn legacy_function_arrow(&self)->bool{
@@ -1152,7 +1161,7 @@ impl Parser<'_>{
    }else if self.eat("async"){
     // Tolerate the retired `on` keyword so pre-v2 sources still parse.
     let _=self.eat("on");
-    handlers.push(self.function(false,true,true)?);
+    handlers.push(self.function(false,true,Some(&name))?);
    }else if self.eat("code_change"){
     self.expect("(")?;
     let from=self.integer()?;
@@ -1179,7 +1188,7 @@ impl Parser<'_>{
     // `on` used to be mandatory here but carried no disambiguation;
     // it is still accepted so pre-v2 sources keep parsing.
     let _=self.eat("on");
-    handlers.push(self.function(false,false,true)?);
+    handlers.push(self.function(false,false,Some(&name))?);
    }
   }
   self.expect("}")?;
@@ -2127,7 +2136,7 @@ if !self.eat(","){break;}}
      if async_flag{return self.fail("const cannot be async");}
      Ok(Declaration::Item(Item::Function(self.constant_decl()?)))
     }else if self.eat("fn"){
-     Ok(Declaration::Item(Item::Function(self.function(true,async_flag,false)?)))
+     Ok(Declaration::Item(Item::Function(self.function(true,async_flag,None)?)))
     }else if self.eat("trait"){
      if async_flag{return self.fail("trait cannot be async");}Ok(Declaration::Trait(self.trait_decl()?))
     }else if self.eat("impl"){
@@ -2164,7 +2173,7 @@ if !self.eat(","){break;}}
      }
      Ok(Declaration::Item(Item::Actor(actor)))
     }else if matches!(self.current().kind,Kind::Ident(_)){
-     Ok(Declaration::Item(Item::Function(self.function(true,async_flag,false)?)))
+     Ok(Declaration::Item(Item::Function(self.function(true,async_flag,None)?)))
     }else{self.fail("expected function, actor, struct, enum or type alias")}
    })();
    match result{

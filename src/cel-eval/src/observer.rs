@@ -33,6 +33,8 @@ pub(crate) fn host_sample() -> host::Host {
 }
 #[path = "observer_views.rs"]
 mod views;
+#[path = "observer_shell.rs"]
+mod shell;
 pub(crate) struct Modules {
     pub(crate) app: Option<(String, String)>,
     linked: Arc<dyn Fn() -> Arc<[String]> + Send + Sync>,
@@ -255,18 +257,36 @@ fn listen(
         let _scope = rt.enter();
         tokio::net::TcpListener::from_std(tcp)?
     };
-    let thread=thread::Builder::new().name("cel-observer".into()).spawn(move||rt.block_on(async move{
-        let slots=Arc::new(Semaphore::new(16));
-        let metrics_gate=Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
-        loop{tokio::select!{
-            _=&mut stopped=>break,
-            result=listener.accept()=>match result{
-                Ok((socket,_))=>{let Ok(slot)=slots.clone().try_acquire_owned() else{continue};
-                    let (handle,token,names,html,modules,metrics_gate)=(handle.clone(),token.clone(),names.clone(),html.clone(),modules.clone(),metrics_gate.clone());tokio::spawn(async move{let _slot=slot;let _=client(socket,&html,&token,handle,names,modules,metrics_gate).await;});}
-                Err(_)=>tokio::time::sleep(Duration::from_millis(50)).await,
+    let clients = Arc::new(ClientContext {
+        html,
+        token,
+        handle,
+        names,
+        modules,
+        metrics_gate: std::sync::Mutex::new(tokio::time::Instant::now()),
+        eval_slots: Arc::new(Semaphore::new(2)),
+    });
+    let thread = thread::Builder::new().name("cel-observer".into()).spawn(move || {
+        rt.block_on(async move {
+            let slots = Arc::new(Semaphore::new(16));
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    result = listener.accept() => match result {
+                        Ok((socket, _)) => {
+                            let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                            let clients = clients.clone();
+                            tokio::spawn(async move {
+                                let _slot = slot;
+                                let _ = client(socket, clients).await;
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                }
             }
-        }}
-    }))?;
+        });
+    })?;
     Ok(Server {
         address,
         url,
@@ -290,15 +310,17 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-async fn client(
-    socket: TcpStream,
-    html: &str,
-    token: &str,
+struct ClientContext {
+    html: Arc<str>,
+    token: Arc<str>,
     handle: Handle,
     names: Arc<Names>,
     modules: Arc<Modules>,
-    metrics_gate: Arc<std::sync::Mutex<tokio::time::Instant>>,
-) -> NetResult<()> {
+    metrics_gate: std::sync::Mutex<tokio::time::Instant>,
+    eval_slots: Arc<Semaphore>,
+}
+async fn client(socket: TcpStream, context: Arc<ClientContext>) -> NetResult<()> {
+    let ClientContext { html, token, handle, names, modules, metrics_gate, eval_slots } = context.as_ref();
     let local = socket.local_addr()?;
     let peer = socket.peer_addr()?;
     let mut trace = None;
@@ -342,7 +364,7 @@ async fn client(
             })
         };
         let (status, content_type, body): (&str, &str, String) = match route_path {
-            "/" => ("200 OK", "text/html; charset=utf-8", html.to_owned()),
+            "/" => ("200 OK", "text/html; charset=utf-8", html.to_string()),
             "/metrics" => {
                 if !authorized() {
                     ("401 Unauthorized", "text/plain; charset=utf-8", "Unauthorized
@@ -356,7 +378,7 @@ async fn client(
                     if at > now {
                         tokio::time::sleep_until(at).await;
                     }
-                    if let Some(snap) = collect_metrics(&handle, &names) {
+                    if let Some(snap) = collect_metrics(handle, names) {
                         ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
                     } else {
                         ("503 Service Unavailable", "text/plain; charset=utf-8", "VM unavailable
@@ -376,7 +398,7 @@ async fn client(
                     if at > now {
                         tokio::time::sleep_until(at).await;
                     }
-                    if let Some(snap) = collect_metrics(&handle, &names) {
+                    if let Some(snap) = collect_metrics(handle, names) {
                         ("200 OK", "application/json; charset=utf-8", render_metrics_json(&snap).to_string())
                     } else {
                         ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned())
@@ -416,12 +438,13 @@ async fn client(
     }
     hdr.push_str("\r\n");
     timeout(Duration::from_secs(5), io.write_all(hdr.as_bytes())).await??;
+    // Leave room for JSON escaping around a 2 KiB UTF-8 Shell submission.
     let config = WebSocketConfig::default()
-        .max_message_size(Some(2048))
-        .max_frame_size(Some(2048));
+        .max_message_size(Some(16 * 1024))
+        .max_frame_size(Some(16 * 1024));
     let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
     let auth = timeout(Duration::from_secs(5), ws.next()).await?;
-    let authenticated = matches!(auth,Some(Ok(Message::Text(s))) if serde_json::from_str::<Json>(&s).ok().is_some_and(|j|j["token"].as_str().is_some_and(|t| ct_eq_str(t, token))));
+    let authenticated = matches!(auth,Some(Ok(Message::Text(s))) if s.len() <= 2048 && serde_json::from_str::<Json>(&s).ok().is_some_and(|j|j["token"].as_str().is_some_and(|t| ct_eq_str(t, token))));
     if !authenticated {
         let _ = timeout(
             Duration::from_secs(5),
@@ -435,7 +458,10 @@ async fn client(
     }
     timeout(Duration::from_secs(5), ws.send(Message::text("{\"auth\":true}"))).await??;
     let mut next_sample = tokio::time::Instant::now();
-    while let Some(message) = timeout(Duration::from_secs(180), ws.next()).await? {
+    let mut shell = None;
+    loop {
+        let idle = if shell.is_some() { 1800 } else { 180 };
+        let Some(message) = timeout(Duration::from_secs(idle), ws.next()).await? else { break };
         let text = match message? {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -452,15 +478,20 @@ async fn client(
             tokio::time::sleep_until(at).await;
         }
         let result = match serde_json::from_str::<Json>(&text) {
+            Ok(q) if q["v"] == 2 && q["view"] == "shell" => {
+                trace = None;
+                Ok(Some(shell_request(&q, &mut shell, eval_slots).await))
+            }
+            Ok(_) if text.len() > 2048 => Err("Observer request exceeds 2 KiB"),
             Ok(q) if q["v"] == 2 => {
                 if q["view"] != "trace" || q["watch"] != true {
                     trace = None;
                 }
-                views::sample(&handle, &q, &names, &modules, local, peer, &mut trace).await
+                views::sample(handle, &q, names, modules, local, peer, &mut trace).await
             }
             Ok(q) => {
                 trace = None;
-                sample(&handle, &q, &names)
+                sample(handle, &q, names)
             }
             Err(_) => Err("Invalid JSON"),
         };
@@ -476,6 +507,49 @@ async fn client(
         .await??;
     }
     Ok(())
+}
+
+async fn shell_request(
+    q: &Json,
+    session: &mut Option<shell::WebShell>,
+    slots: &Arc<Semaphore>,
+) -> Json {
+    let reply = |ok: bool, output: &str| json!({"view": "shell", "ok": ok, "output": output});
+    match q["op"].as_str() {
+        Some("open") => reply(true, ""),
+        Some("reset") => {
+            *session = None;
+            reply(true, "会话已重置")
+        }
+        Some("eval") => {
+            let Some(source) = q["source"].as_str() else {
+                return reply(false, "请输入 Cel 代码");
+            };
+            if source.trim().is_empty() || source.len() > shell::SOURCE_BYTES {
+                return reply(false, "每次提交需要 1 到 2048 字节的 Cel 代码");
+            }
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                return reply(false, "Shell 正忙，请稍后再次运行");
+            };
+            let source = source.to_owned();
+            let mut state = session.take().unwrap_or_default();
+            // The observer socket loop also serves live metrics and other clients.
+            match tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let result = state.submit(&source);
+                (state, result)
+            })
+            .await
+            {
+                Ok((state, result)) => {
+                    *session = Some(state);
+                    result
+                }
+                Err(_) => reply(false, "Shell 执行中断，会话已重置"),
+            }
+        }
+        _ => reply(false, "未知 Shell 操作"),
+    }
 }
 fn cursor(q: &Json) -> Result<Option<u64>, &'static str> {
     Ok(match &q["cursor"] {
@@ -644,7 +718,7 @@ fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &
                         let o = a.bytes.cmp(&b.bytes);
                         if desc { o.reverse() } else { o }.then_with(|| a.id.cmp(&b.id))
                     }),
-                    _ if desc => page.sort_unstable_by(|a, b| b.id.cmp(&a.id)),
+                    _ if desc => page.sort_unstable_by_key(|a| std::cmp::Reverse(a.id)),
                     _ => {}
                 }
             }

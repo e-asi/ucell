@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { profiles, scaleLab, startLab } from './launch.mjs';
@@ -102,9 +103,20 @@ try {
   await lab.command('queue', { ms: 4000, count: 120 });
   for (let attempt = 0; attempt < 10; attempt++) {
     detail = await sample('detail', { actor: worker });
-    if (detail.queue.length && detail.rows.length) break;
+    if (detail.queue.length && detail.stackStatus?.state === 'waiting') break;
   }
-  assert(detail.queue.length && detail.rows.length, 'a genuine queued mailbox and suspended stack');
+  assert(detail.queue.length, 'a genuine queued mailbox');
+  const stack = await sample('detail', { actor: worker, section: 'stack' });
+  assert.equal(stack.stackStatus.state, 'waiting');
+  assert.equal(stack.stackStatus.handler, 'Hold');
+  assert.equal(stack.rows.length, stack.stackStatus.depth);
+  assert(stack.rows.some(row => row.handlerFrame), 'the current handler has a display name');
+  const [, file, line, column, waiting] = stack.rows.at(-1).cells;
+  assert.equal(waiting, 'std::time::sleep_ms');
+  assert.equal(file, 'lab.actors.cer');
+  const workerSource = await readFile(new URL('./src/lab/actors.cer', import.meta.url), 'utf8');
+  assert(workerSource.split(/\r?\n/)[line - 1]?.slice(column - 1).startsWith('sleep_ms(milliseconds)'),
+    'stack coordinates point at the suspended call in SampleWorker.Hold');
 
   await sample('trace', { watch: true });
   const sent = await lab.command('burst', { count: 30 });

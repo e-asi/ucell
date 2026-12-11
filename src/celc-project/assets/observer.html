@@ -72,6 +72,14 @@ button:hover:not(:disabled) { background: var(--hover); }
 #tabs button { flex: none; padding: 8px 12px 7px; background: transparent; border: 1px solid transparent; border-bottom-width: 2px; border-radius: 4px 4px 0 0; }
 #tabs button[aria-selected="true"] { border-color: var(--soft-line); border-bottom-color: var(--accent); background: var(--surface); color: var(--accent); font-weight: 650; }
 #tabs :focus-visible { outline-offset: -3px; }
+#view-picker { display: none; }
+@media (max-width: 1120px) {
+  .workspace-header:not(.inspector) #tabs { display: none; }
+  .workspace-header:not(.inspector) #view-picker { display: block; flex: 1; width: 0; min-width: 0; margin: 4px; padding: 5px; }
+}
+@media (max-width: 520px) {
+  .workspace-header:not(.inspector) #endpoint { display: none; }
+}
 main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; padding: 8px 12px 12px; }
 .toolbar, .controls, .pager, .subtools, .filterbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .toolbar { justify-content: space-between; min-height: 31px; }
@@ -179,6 +187,30 @@ main[data-view="tree"] > .groups { order: 1; }
 .chip { padding: 2px 5px; border: 1px solid var(--soft-line); border-radius: 3px; background: var(--well); font: 12px var(--mono); }
 .sub-text { display: block; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 pre { margin: 0; padding: 9px; max-height: 44dvh; overflow: auto; font: 12px/1.5 var(--mono); }
+.shell-intro { margin: 0 0 12px; color: var(--muted); }
+.shell-layout { display: grid; grid-template-columns: minmax(0,.9fr) minmax(0,1.1fr); align-items: start; gap: 12px; }
+.shell-card { min-width: 0; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 5px; }
+.shell-card h3 { margin: 0; font-size: 14px; }
+.shell-topline, .shell-actions, .shell-examples { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.shell-topline { justify-content: space-between; margin-bottom: 10px; }
+.shell-examples { margin: 9px 0 13px; }
+.shell-examples span, #shell-bytes, #shell-shortcut, #shell-empty, #shell-state { color: var(--muted); font-size: 12px; }
+#shell-source { display: block; width: 100%; min-height: 8em; padding: 10px; resize: vertical; border: 1px solid var(--line); border-radius: 4px; background: var(--well); color: var(--ink); font: 13px/1.6 var(--mono); }
+#shell-bytes[data-over="true"], .shell-record[data-level="error"] .shell-out { color: var(--bad); }
+.shell-actions { margin-top: 8px; }
+#shell-run { background: var(--accent-wash); color: var(--accent); border-color: var(--accent); font-weight: 650; }
+#shell-records { max-height: min(65dvh, 700px); overflow-y: auto; }
+.shell-record { border-top: 1px solid var(--soft-line); padding: 10px 0; }
+.shell-record:last-child { padding-bottom: 0; }
+.shell-record .shell-topline { margin-bottom: 5px; color: var(--muted); font-size: 12px; }
+.shell-record pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.shell-in { background: var(--well); }
+.shell-out { border: 0; padding: 5px 0 0; color: var(--ink); }
+.stack-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: var(--muted); font-size: 12px; }
+.stack-current td:first-child { border-left: 3px solid var(--accent); font-weight: 650; }
+.stack-current .badge { margin-right: 6px; }
+main[data-view="shell"] .controls, body:has(main[data-view="shell"]) footer .hint { display: none; }
+@media (max-width: 780px) { .shell-layout { grid-template-columns: minmax(0,1fr); } }
 
 @media (max-width: 760px) {
   main { padding: 7px; }
@@ -199,6 +231,7 @@ pre { margin: 0; padding: 9px; max-height: 44dvh; overflow: auto; font: 12px/1.5
 <div class="workspace-tabs">
   <h1 id="heading" hidden></h1>
   <nav id="tabs" role="tablist" aria-label="Observer 页签"></nav>
+  <select id="view-picker" aria-label="选择 Observer 页签"></select>
   <div class="connection-info">
     <span id="endpoint"></span>
     <span class="connection"><i id="light" aria-hidden="true"></i><span id="state" role="status">连接中</span></span>
@@ -209,6 +242,23 @@ pre { margin: 0; padding: 9px; max-height: 44dvh; overflow: auto; font: 12px/1.5
 <main id="panel" role="tabpanel">
 <div class="toolbar"><h2 id="title"></h2><div class="controls"><label for="rate">采样间隔</label><select id="rate"><option value="1000">1 秒</option><option value="3000">3 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option></select><button id="refresh" type="button">刷新</button><button id="pause" type="button">暂停</button></div></div>
 <div class="subtools" id="actions"></div>
+<section id="shell-panel" aria-label="Cel Shell 工作区" hidden>
+  <p class="shell-intro">在独立的 Cel 会话中试写函数、闭包和表达式。绑定保存在当前浏览器连接中，与正在观察的应用状态分开。</p>
+  <div class="shell-layout">
+    <form id="shell-form" class="shell-card">
+      <div class="shell-topline"><h3><label for="shell-source">Cel 输入</label></h3><span id="shell-bytes"></span></div>
+      <textarea id="shell-source" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="shell-bytes shell-shortcut" placeholder="例如：21 * 2."></textarea>
+      <div class="shell-actions"><button type="submit" id="shell-run">执行</button><span id="shell-shortcut">Ctrl / ⌘ + Enter</span></div>
+      <div class="shell-examples" id="shell-examples"><span>依次试试</span></div>
+      <button type="button" id="shell-reset">重置会话绑定</button>
+    </form>
+    <section class="shell-card" aria-labelledby="shell-history-title">
+      <div class="shell-topline"><h3 id="shell-history-title">执行记录</h3><span id="shell-state" role="status"></span></div>
+      <p id="shell-empty">执行代码后可在这里查看结果，或重新载入输入。</p>
+      <div id="shell-records"></div>
+    </section>
+  </div>
+</section>
 <div id="detail-tabs" role="group" aria-label="Actor 详情" hidden></div>
 <div class="filterbar" id="filterbar"></div>
 <form id="bag-filter" hidden><select id="bag-mode"><option value="utf8">UTF-8 文本</option><option value="hex">十六进制 Hex</option></select><label>键 <input id="bag-key" maxlength="1536" autocomplete="off" placeholder="输入键值查询"></label><button>查询</button></form>
@@ -231,7 +281,7 @@ const tabs=[
  ['system','System','系统'],['load','Load Charts','负载曲线'],['memory','Memory Allocators','内存分配'],
  ['applications','Applications','应用与监督'],['actors','Processes','Actor 进程'],['ports','Ports','驱动与协议句柄'],
  ['sockets','Sockets','网络套接字'],['tables','Table Viewer','共享表'],['trace','Trace Overview','事件追踪'],
- ['crashdump','Crash Dump','快照与崩溃转储']
+ ['crashdump','Crash Dump','快照与崩溃转储'],['shell','Cel Shell','Cel Shell']
 ];
 const columns={
  load:[['调度器'],['状态'],['本地就绪队列'],['线程 CPU']],
@@ -336,17 +386,82 @@ let groupCache='',rowCache='',treeCache='',detailCache='',lastTrace=[],lastRowsD
 let filterTimer,detailTab='overview',detailData,treeRoot;
 const breadcrumbs=[];
 let pendingAction=null,detailGone=false,loadedDump=null,renderedDump=undefined;
+let shellNeedsOpen=false,shellAvailable=false,shellOp='',shellRecord=null,shellTouched=false,shellLost=false;
+let shellMessage='等待连接';
+const shellExamples=[
+ ['定义函数','double(x: i64): i64 -> x * 2.'],
+ ['绑定闭包','f: Fn<i64, i64> = fn (x: i64): i64 -> x + 1 end.'],
+ ['调用两者','double(f(20)).']
+];
+function useSource(source){
+ $('shell-source').value=source;$('shell-source').focus();updateShellControls();
+}
+for(const [label,source] of shellExamples){
+ const example=button(label,()=>useSource(source));example.title=source;$('shell-examples').append(example);
+}
+function updateShellControls(){
+ const source=$('shell-source').value,bytes=new TextEncoder().encode(source).length;
+ const busy=!ready||!shellAvailable||inflight||!!pendingAction||document.hidden;
+ $('shell-bytes').textContent=bytes+' / 2048 字节';
+ $('shell-bytes').dataset.over=String(bytes>2048);
+ $('shell-source').setAttribute('aria-invalid',String(bytes>2048));
+ $('shell-run').disabled=busy||!source.trim()||bytes>2048;
+ $('shell-reset').disabled=busy;
+ $('shell-state').textContent=shellMessage;
+}
+function appendShellRecord(label,source,output,level=''){
+ const host=$('shell-records'),record=node('div'),head=node('div'),result=node('pre',output);
+ record.className='shell-record';record.dataset.level=level;head.className='shell-topline';
+ head.append(node('strong',label));record.append(head);
+ if(source){
+  const input=node('pre',source);input.className='shell-in';record.append(input);
+  head.append(button('载入输入',()=>useSource(source),'link-btn'));
+ }
+ result.className='shell-out';record.append(result);host.prepend(record);
+ if(host.children.length>60)host.lastElementChild.remove();
+ host.scrollTop=0;$('shell-empty').hidden=true;
+ return result;
+}
+function submitShell(op){
+ const source=$('shell-source').value;
+ if(view!=='shell'||$(op==='eval'?'shell-run':'shell-reset').disabled)return;
+ const payload=op==='eval'?{v:2,view:'shell',op,source}:{v:2,view:'shell',op};
+ if(!request(true,payload))return;
+ shellTouched=true;shellMessage=op==='eval'?'正在执行…':'正在重置…';
+ shellRecord=appendShellRecord(op==='eval'?'执行输入':'重置会话',op==='eval'?source:'',shellMessage);
+ updateShellControls();
+}
+function completeShell(ok,output){
+ if(shellRecord){
+  shellRecord.textContent=output||(ok?'ok':'执行失败');
+  shellRecord.parentElement.dataset.level=ok?'ok':'error';
+  shellRecord=null;
+ }
+}
+$('shell-source').oninput=updateShellControls;
+$('shell-source').onkeydown=e=>{
+ if(!e.isComposing&&e.key==='Enter'&&(e.ctrlKey||e.metaKey)){
+  e.preventDefault();if(!e.repeat)submitShell('eval');
+ }
+};
+$('shell-form').onsubmit=e=>{e.preventDefault();submitShell('eval')};
+$('shell-reset').onclick=()=>submitShell('reset');
 
 function status(text,online){$('state').textContent=text;$('light').classList.toggle('online',online)}
 function schedule(){
  clearTimeout(timer);
  if(pendingAction){request(true);return}
+ if(view==='shell')return;
  if(!paused&&ready&&!document.hidden&&!detailGone)timer=setTimeout(request,Number($('rate').value));
 }
-function request(manual=false){
- clearTimeout(timer);if(!ready||socket?.readyState!==WebSocket.OPEN||inflight||document.hidden||detailGone||paused&&!manual)return;
+function request(manual=false,command=null){
+ clearTimeout(timer);if(!ready||socket?.readyState!==WebSocket.OPEN||inflight||document.hidden||detailGone||paused&&!manual)return false;
+ if(view==='shell'&&!command&&!pendingAction){
+  if(!shellNeedsOpen)return false;
+  command={v:2,view:'shell',op:'open'};shellNeedsOpen=false;
+ }
  inflight=true;sent=generation;
- const payload=pendingAction?{v:2,...pendingAction}:{
+ const payload=command||(pendingAction?{v:2,...pendingAction}:{
   v:2,view,cursor,table,key,keyMode,
   actor:view==='trace'?traceId:actor,
   ...(view==='detail'?{section:detailTab}:{}),
@@ -356,10 +471,12 @@ function request(manual=false){
   sort:sortBy,dir:sortDir,
   q:queryText||null,
   status:view==='actors'&&statusFilter?statusFilter:null
- };
+ });
  pendingAction=null;
+ shellOp=payload.view==='shell'?payload.op:'';
  socket.send(JSON.stringify(payload));
  deadline=setTimeout(()=>socket?.close(),10000);
+ return true;
 }
 function sendAction(payload){
  if(!ready||socket?.readyState!==WebSocket.OPEN)return;
@@ -437,19 +554,29 @@ function buildFilters(){
    view==='modules'?'搜索模块名…':view==='names'?'搜索注册名 / Actor ID…':'搜索句柄 / 地址 / 所有者…';
   inp.value=queryText;inp.style.minWidth='210px';
   inp.setAttribute('aria-label','筛选当前列表');
-  inp.oninput=()=>{clearTimeout(filterTimer);filterTimer=setTimeout(()=>{queryText=inp.value.trim();reset();invalidate()},180)};
   fb.append(inp);
- }
- if(view==='actors'){
-  const sel=node('select');
-  for(const [v,l] of [['','全部状态'],['runnable','runnable'],['waiting','waiting'],['idle','idle'],['busy','busy'],['starting','starting'],['stopping','stopping']]){
-   const o=node('option',l);o.value=v;if(v===statusFilter)o.selected=true;sel.append(o);
+  const sortable=columns[view].some(([,sortKey])=>sortKey);
+  const clear=button(sortable?'重置筛选/排序':'清除筛选',()=>{
+   clearTimeout(filterTimer);
+   inp.value=queryText='';statusFilter='';sortBy='id';sortDir='asc';
+   if(statusSelect)statusSelect.value='';
+   showClear();inp.focus();reset();invalidate();
+  });
+  function showClear(){clear.hidden=!inp.value&&!statusFilter&&sortBy==='id'&&sortDir==='asc'}
+  inp.oninput=()=>{
+   clearTimeout(filterTimer);queryText=inp.value.trim();showClear();
+   filterTimer=setTimeout(()=>{reset();invalidate()},180);
+  };
+  let statusSelect=null;
+  if(view==='actors'){
+   statusSelect=node('select');statusSelect.setAttribute('aria-label','筛选 Actor 状态');
+   for(const [v,l] of [['','全部状态'],['runnable','runnable'],['waiting','waiting'],['idle','idle'],['busy','busy'],['starting','starting'],['stopping','stopping']]){
+    const o=node('option',l);o.value=v;if(v===statusFilter)o.selected=true;statusSelect.append(o);
+   }
+   statusSelect.onchange=()=>{clearTimeout(filterTimer);statusFilter=statusSelect.value;showClear();reset();invalidate()};
+   fb.append(statusSelect);
   }
-  sel.onchange=()=>{statusFilter=sel.value;reset();invalidate()};
-  fb.append(sel);
-  if(sortBy!=='id'||sortDir!=='asc'||queryText||statusFilter){
-   fb.append(button('重置筛选/排序',()=>{sortBy='id';sortDir='asc';queryText='';statusFilter='';reset();buildFilters();invalidate()}));
-  }
+  showClear();fb.append(clear);
  }
  if(view==='rows'){
   const tb=button(rowTextMode?'切换为 Hex':'显示文本和 Hex',()=>{rowTextMode=!rowTextMode;rowCache='';buildFilters();renderRowsOnly()});
@@ -515,6 +642,13 @@ function navigate(t,v=t==='applications'?'tree':t,restore=null,childView=false){
  if(!restore&&!childView)breadcrumbs.length=0;
  const prevView=view;
  tab=t;view=v;reset();
+ $('view-picker').value=tab;
+ $('shell-panel').hidden=view!=='shell';
+ if(view==='shell'&&(prevView!=='shell'||!shellAvailable)){
+  shellNeedsOpen=true;shellAvailable=false;
+  shellMessage=ready?'正在进入 Shell…':'等待连接';
+ }else if(view!=='shell')shellNeedsOpen=false;
+ updateShellControls();
  $('panel').dataset.view=view;
  if(prevView!==view){sortBy='id';sortDir='asc';queryText='';statusFilter=''}
  if(restore){
@@ -530,10 +664,12 @@ function navigate(t,v=t==='applications'?'tree':t,restore=null,childView=false){
  $('panel').setAttribute('aria-labelledby',inspectorId?'heading':tab);tools();invalidate();
 }
 for(const [id,en,cn] of tabs){
+ const option=node('option',cn===en?en:en+' · '+cn);option.value=id;$('view-picker').append(option);
  const b=button(en,()=>navigate(id));b.title=cn;b.id=id;b.setAttribute('role','tab');b.setAttribute('aria-controls','panel');
  b.onkeydown=e=>{const ix=tabs.findIndex(t=>t[0]===id);const move={ArrowRight:(ix+1)%tabs.length,ArrowLeft:(ix+tabs.length-1)%tabs.length,Home:0,End:tabs.length-1}[e.key];
  if(move!=null){e.preventDefault();navigate(tabs[move][0]);$(tabs[move][0]).focus()}};$('tabs').append(b);
 }
+$('view-picker').onchange=()=>navigate($('view-picker').value);
 function child(v,row){
  if(v==='detail'){openActor(row.actor||row.id);return}
  rememberView();
@@ -925,19 +1061,44 @@ function dictPreview(text,hex){
  const cell=node('span'),sub=node('span',hex);sub.className='sub-text';
  cell.append(text,sub);return cell;
 }
+function stackEmpty(status){
+ if(status?.state==='idle'&&!status.handler)return 'Actor 空闲，当前没有正在执行的消息处理器。';
+ if(status?.state==='busy')return 'Actor 状态暂时无法读取，本次采样未取得调用帧。可刷新或等待下一次采样。';
+ if(status?.state==='waiting')return 'Actor 正在等待，本次采样未取得可展开的调用帧。';
+ return '本次采样没有可展开的调用帧。';
+}
+function stackRow(frame,index,status){
+ const tr=node('tr'),[raw,file,line,column,wait]=frame.cells,fn=tr.insertCell();
+ if(index===0){
+  tr.className='stack-current';const current=node('span','当前帧');current.className='badge b-wait';fn.append(current);
+ }
+ const label=frame.handlerFrame&&status?.handler&&status.actorType?actorType(status.actorType)+'::'+status.handler:raw;
+ fn.append(document.createTextNode(label||'—'));fn.title=raw||'';
+ for(const item of [file??'源码位置未记录',line??'—',column??'—',wait??'—']){
+  const cell=tr.insertCell();cell.textContent=item;cell.title=String(item);
+ }
+ return tr;
+}
 function renderDetail(){
  const data=detailData,host=$('extra');
  $('grid').hidden=detailTab!=='stack';
  if(!data)return;
  groups(detailTab==='overview'?data.groups:[]);
- const items={overview:data.relations,messages:data.queue,dictionary:data.pdict,state:data.state}[detailTab];
+ const items={overview:data.relations,messages:data.queue,dictionary:data.pdict,state:data.state,stack:data.stackStatus}[detailTab];
  const mark=JSON.stringify([detailTab,items]);if(mark===detailCache)return;
  detailCache=mark;host.replaceChildren();
  if(detailTab==='overview'){
   if(items)host.append(renderRelations(items));
   return;
  }
- if(detailTab==='stack')return;
+ if(detailTab==='stack'){
+  if(items){
+   const summary=node('div');summary.className='stack-summary';summary.append(makeBadge(items.state));
+   if(items.depth>0)summary.append(node('span',items.depth+' 个已采集栈帧 · 由内向外'));
+   host.append(summary);
+  }
+  return;
+ }
  const empty={
   messages:'当前没有可预览的待处理消息',dictionary:'当前没有字典条目',state:'当前没有可预览的状态字段'
  };
@@ -1120,10 +1281,13 @@ function render(data){
  $('report').hidden=!data.report;if(data.report)$('report').textContent=data.report;
  if(columns[view]&&(view!=='detail'||detailTab==='stack')){
   const rows=data.rows||[];lastRowsData=rows;
-  const mark=JSON.stringify(rows)+(view==='rows'?rowTextMode:'');
+  const isStack=view==='detail'&&detailTab==='stack';
+  const mark=JSON.stringify(isStack?[rows,data.stackStatus]:rows)+(view==='rows'?rowTextMode:'');
   if(mark!==rowCache){
    rowCache=mark;
-   if(view==='rows'){renderRowsOnly()}
+   if(isStack){
+    $('body').replaceChildren(...rows.slice().reverse().map((frame,index)=>stackRow(frame,index,data.stackStatus)));
+   }else if(view==='rows'){renderRowsOnly()}
    else{
     const fragment=document.createDocumentFragment();
     rows.forEach((r,idx)=>{
@@ -1171,7 +1335,7 @@ function render(data){
     $('body').replaceChildren(fragment);
    }
   }
-  $('empty').hidden=rows.length!==0;$('empty').textContent=emptyText[view]||'暂无记录';
+  $('empty').hidden=rows.length!==0;$('empty').textContent=isStack?stackEmpty(data.stackStatus):emptyText[view]||'暂无记录';
  }
  if(!$('pager').hidden){
   const count=(view==='tree'?data.tree:data.rows)?.length??0;
@@ -1191,10 +1355,11 @@ $('pause').onclick=()=>{paused=!paused;if(view==='trace')generation++;$('pause')
  if(!paused||view==='trace')request(true)};
 $('refresh').onclick=()=>request(true);$('rate').onchange=schedule;
 document.addEventListener('keydown',e=>{
- if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)){if(e.key==='Escape')e.target.blur();return}
- if(!inspectorId&&e.key>='1'&&e.key<='9'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){navigate(tabs[Number(e.key)-1][0]);return}
- if(e.key==='r'||e.key==='R'){e.preventDefault();request(true)}
- else if(e.key===' '&&!e.target.closest('button')){e.preventDefault();$('pause').click()}
+ if(e.defaultPrevented||e.isComposing||e.ctrlKey||e.metaKey||e.altKey||(e.shiftKey&&e.key!=='/'))return;
+ if(e.target.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)){if(e.key==='Escape')e.target.blur();return}
+ if(!inspectorId&&e.key>='1'&&e.key<='9'){navigate(tabs[Number(e.key)-1][0]);return}
+ if(view!=='shell'&&(e.key==='r'||e.key==='R')){e.preventDefault();request(true)}
+ else if(view!=='shell'&&e.key===' '&&!e.target.closest('button')){e.preventDefault();$('pause').click()}
  else if(e.key==='/'){const s=$('search-box');if(s){e.preventDefault();s.focus()}}
  else if(e.key==='Escape'&&breadcrumbs.length)goBack();
 });
@@ -1202,15 +1367,43 @@ function connect(){
  if(document.hidden||denied||socket||detailGone)return;
  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/stream');socket=ws;
  ws.onopen=()=>ws.send(JSON.stringify({token}));
- ws.onmessage=e=>{if(ws!==socket||document.hidden)return;const data=JSON.parse(e.data);if(data.auth){ready=true;status('已连接',true);if(!paused||!$('updated').textContent)request(true);return}
+ ws.onmessage=e=>{if(ws!==socket||document.hidden)return;const data=JSON.parse(e.data);
+ if(data.auth){
+  ready=true;status('已连接',true);
+  if(view==='shell')shellNeedsOpen=true;
+  if(view==='shell'||!paused||!$('updated').textContent)request(true);
+  return;
+ }
  clearTimeout(deadline);inflight=false;
+ const op=shellOp;shellOp='';
+ if(op){
+  const ok=data.view==='shell'&&data.ok===true;
+  const output=typeof data.output==='string'?data.output:data.error||'收到无效的 Shell 回应';
+  if(op==='open'){
+   shellAvailable=ok;
+   shellMessage=ok?(shellLost?'已重新连接 · 请重新执行旧定义':'会话就绪'):output;
+   if(ok)shellLost=false;
+  }else{
+   shellMessage=ok?(op==='reset'?'会话已重置':'执行完成'):'执行失败';
+   completeShell(ok,op==='reset'&&ok?'已清除当前会话绑定。':output);
+  }
+ }
+ if(view==='shell')updateShellControls();
  if(sent!==generation){request(true);return}
+ if(op){schedule();return}
  $('notice').textContent=data.error||'';
  if(inspectorId&&view==='detail'&&data.error==='Actor 已退出'){
   detailGone=true;$('pause').disabled=$('refresh').disabled=true;ws.close();return;
  }
  if(!data.error)render(data);schedule()};
  ws.onclose=e=>{if(ws!==socket)return;socket=pendingAction=null;ready=inflight=false;clearTimeout(timer);clearTimeout(deadline);denied=e.code===1008;
+  if(shellRecord)completeShell(false,'连接中断，本次操作的结果未知。');
+  if(shellTouched){
+   appendShellRecord('连接已断开','','先前绑定已失效。重连后可从记录载入并重新执行输入。');
+   shellLost=true;shellTouched=false;
+  }
+  shellOp='';shellAvailable=false;shellMessage=denied?'访问凭据无效':'等待重新连接';
+  if(view==='shell')updateShellControls();
  status(detailGone?'Actor 已退出':denied?'访问凭据无效':document.hidden?'后台暂停':'正在重新连接',false);
  if(!detailGone&&!denied&&!document.hidden)reconnect=setTimeout(connect,1500)};
 }

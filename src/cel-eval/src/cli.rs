@@ -512,11 +512,16 @@ pub(crate) fn json_result(shape:&ValueShape,value:&Value)->std::result::Result<S
  json.value(shape,value).map_err(|_|"cannot encode dynamic call result".to_string())?;
  Ok(json.text)
 }
-struct Json{text:String}
+pub(crate) fn shell_value_text(shape: &ValueShape, raw: &ValueShape, value: &Value, limit: usize) -> std::result::Result<String, ()> {
+ let mut writer = Json { text: String::new(), limit };
+ shell::display_value(&mut writer, shape, raw, value)?;
+ Ok(writer.text)
+}
+struct Json{text:String,limit:usize}
 impl Json{
- fn new()->Self{Self{text:String::new()}}
+ fn new()->Self{Self{text:String::new(),limit:usize::MAX}}
  fn raw(&mut self,value:&str)->std::result::Result<(),()>{
-  if self.text.len().checked_add(value.len()).is_none(){return Err(());}
+  if value.len()>self.limit.saturating_sub(self.text.len()){return Err(());}
   self.text.push_str(value);Ok(())
  }
  fn string(&mut self,value:&str)->std::result::Result<(),()>{

@@ -1317,6 +1317,19 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
  let mut impl_modules=Vec::new();let mut spans=HashMap::new();
  for module in modules{
   let resolver=Resolver{module,functions,types,allow_async,trusted_types:None,local_functions:None,local_types:None,locals:HashSet::new(),parameters:Vec::new()};
+  let mut link_spans=|original:&str,linked:String|{
+   if let Some(source)=module.program.spans.get(original){
+    let mut source=source.clone();
+    for (name,_) in &mut source.calls{
+     if let Some(export)=functions[&module.name].get(name){*name=export.symbol.clone();}
+     else if name.contains("::"){
+      let parts=name.split("::").map(str::to_owned).collect::<Vec<_>>();
+      if let Ok(symbol)=resolver.function(&parts){*name=symbol;}
+     }
+    }
+    spans.insert(linked,source);
+   }
+  };
   for declaration in &module.program.types{declarations.push(rewrite_declaration(declaration,&resolver)?);}
   for alias in &module.program.aliases{aliases.push(rewrite_alias(alias,&resolver)?);}
   let(t,i)=rewrite_traits(module,&resolver)?;
@@ -1324,7 +1337,12 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
   traits.extend(t);impls.extend(i);
   for item in &module.program.items{
    if let Item::Actor(actor)=item{
-    items.push(Item::Actor(rewrite_actor(actor,&resolver)?));continue;
+    let emitted=rewrite_actor(actor,&resolver)?;
+    for handler in &actor.handlers{
+     link_spans(&celc_parser::actor_handler_span_key(&actor.name,&handler.name),
+      celc_parser::actor_handler_span_key(&emitted.name,&handler.name));
+    }
+    items.push(Item::Actor(emitted));continue;
    }
    let Item::Function(function)=item else{unreachable!()};
    let mut emitted:Function=function.clone();emitted.type_bounds=resolver.bounds(&function.type_bounds,&function.type_params)?;emitted.where_clause=resolver.predicates(&function.where_clause,&function.type_params)?;
@@ -1332,11 +1350,7 @@ fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExport
    for parameter in &mut emitted.params{parameter.ty=resolver.ty(&parameter.ty,&function.type_params)?;}
    emitted.output=function.output.as_ref().map(|ty|resolver.ty(ty,&function.type_params)).transpose()?;
    emitted.body=rewrite_function_body(function,&resolver)?;
-   if let Some(source)=module.program.spans.get(&function.name){
-    let mut source=source.clone();
-    for (name,_) in &mut source.calls{if let Some(export)=functions[&module.name].get(name){*name=export.symbol.clone();}}
-    spans.insert(emitted.name.clone(),source);
-   }
+   link_spans(&function.name,emitted.name.clone());
    items.push(Item::Function(emitted));
   }
  }

@@ -158,7 +158,7 @@ impl Parser<'_> {
             }
             let is_async = self.eat("async");
             self.eat("fn");
-            let f = self.function_with_receiver(true, is_async, false, inherent,false)?;
+            let f = self.function_with_receiver(true, is_async, None, inherent,false)?;
             if !f.where_clause.is_empty() && f.type_params.is_empty() {
                 return self
                     .fail("impl methods inherit impl where constraints");

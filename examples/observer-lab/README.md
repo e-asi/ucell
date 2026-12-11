@@ -18,8 +18,11 @@ node examples/observer-lab/launch.mjs
 | Ports、Sockets | 应用的 WebSocket 监听器、TCP 监听器、8 对空闲连接及 1 对流量连接。流量连接的读取端在等待时显示挂起。 |
 | Table Viewer | 57 张表，包含普通、Ordered Set、Bag 和 Duplicate Bag。搜索 `obs_sessions` 可翻 192 行，查看文本与 Hex 预览。私有表 `obs_private` 可验证浏览权限。 |
 | Trace Overview | 实际的 Actor 创建、消息投递、接收、处理和退出事件，可按 Actor ID 与事件过滤。 |
+| Cel Shell | 在当前浏览器连接中定义并调用 Cel 函数。依次载入并执行“定义函数”“绑定闭包”“调用两者”，最后一次返回 `42`。 |
 
 点击 Actor ID 或「详情」会打开独立窗口，可把不同 Actor 拖到不同屏幕同时查看。再次点击同一个 Actor 会聚焦已有窗口。每个窗口可以单独调整采样间隔或暂停。
+
+要观察调用栈，可以先打开 `obs.jobs.worker.0` 的「详情 → 调用栈」，再在验收终端输入 `queue 8000 15`。在这 8 秒里点击「刷新」，当前帧会显示 `SampleWorker::Hold` 正在等待 `std::time::sleep_ms`。处理完排队消息后，Actor 回到空闲状态，实时栈也会清空。
 
 在 Load Charts 中，「总利用率」按全部调度线程的 CPU 时间和采样间隔计算。点击图例中的线程编号可查看该线程的独立曲线，再点一次可收起。调度总览和单线程图的纵轴各自按最近 60 秒的峰值调整，最高为 100%。
 

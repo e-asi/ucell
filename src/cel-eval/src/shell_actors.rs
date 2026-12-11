@@ -52,6 +52,7 @@ impl Runtime {
     pub(super) fn observer_handle(&self) -> cel_nested_vm::scheduled_actor::observer::Handle { self.service.observer() }
     pub(super) fn align_member_ids(&self, program: &mut celc_parser::Program) { self.service.align_shell_member_ids(program); }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(runtime: &mut Option<Self>, prepared: &Prepared, parameters: Vec<Value>, options: Options, schedulers: usize, max_actors: usize, io: Option<cel_nested_vm::std_io::Config>, attach:impl FnOnce(&Service)->crate::observer::Registration) -> Result<Outcome> {
         let mut outcome = asynchronous::empty_outcome();
         let control = || {

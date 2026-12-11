@@ -61,13 +61,32 @@ Startup writes the URL to stderr. The page loads over HTTP and authenticates its
 
 | Tab | View |
 | --- | --- |
-| System and Load Charts | VM version, target, CPU, memory, scheduler queues, I/O, uptime, and sampled trends. |
+| System | VM version and target, CPU and scheduler threads, process memory, uptime, ready queues, I/O, actors, atoms, tables, and resource limits. |
+| Load Charts | Sampled process CPU, ready queues, resident memory, I/O rates and wait counts, plus CPU, parked state and local queues for the visible scheduler threads. |
 | Memory Allocators | Live and peak memory, byte budgets, atom and reply data, and table payload. |
-| Applications and Processes | Versions, module lists, supervision, actor status, mailbox, call stack, and selected state metadata. |
-| Ports and Sockets | Owner, protocol, driver state, addresses, pending operations, and buffers. |
+| Applications | Application versions and entry points, linked and dynamically loaded modules, supervisors and child actors, restart policies and counters. |
+| Processes | Actor types, status, queues, call fuel, peak call memory and code versions. Open an actor to inspect its handler, deadline, stack, state field names and mailbox preview. |
+| Ports | Protocol-driver handles, owners and parent handles, I/O driver limits and request counts, and the current Observer connection. |
+| Sockets | TCP/TLS listeners and connections, descriptors, address families, endpoints, pending reads and writes, handshakes and buffers. |
 | Table Viewer | Type, owner, access, entry counts, payload bytes, and paged previews. |
 | Trace Overview | Optional recent lifecycle and message events, with a 512-event shared ring and loss counters. |
+| Crash Dump | Capture a live snapshot of actors, tables and memory, or load a local `.dump` to inspect a crash location and backtrace. Download the report currently on screen to keep a copy. |
+| Shell | Evaluate pure Cel expressions, functions and closures. Each submission can use bindings created earlier on the same browser connection. |
+
+The web Shell has its own evaluation session. Call functions defined in that session or supported pure functions from `lists`, `maps`, `math`, and `string`. Each submission accepts up to 2048 bytes of source.
+
+In Shell, enter the following lines one at a time. Submit each line with `Ctrl+Enter` (`⌘+Enter` on macOS) or the Run button. The second line captures the current value of `base`. The third calls the closure and returns `42`. Use the reset button to clear your session bindings. Reconnecting also starts a fresh session.
+
+```cel
+base = 2.
+adjust = fn[base: i64](n: i64): i64 -> n + base end.
+adjust(40).
+```
+
+In Processes, open an actor's details and select the call stack. The innermost frame appears first. When a handler suspends, the waiting-operation column shows the function it is waiting for. Once the actor finishes its message and becomes idle, its live stack is empty.
+
+In Processes, press `/` to focus the search field. Enter an actor ID, registered name or type, and choose a status if needed. Click the message queue column to bring the largest backlogs to the top. The reset button clears the filters, restores ascending ID order, returns to the first page and focuses the search field. On sampling tabs, press `R` to refresh or Space to pause and resume when the cursor is outside an input field.
 
 The browser has one in-flight query per connection. Sampling intervals are 1, 3, 5, or 10 seconds. Trends keep up to 90 points. Hidden pages disconnect sampling. Each connection can fetch an initial four-page burst, then at most one request every 250 ms. The service supports 16 clients.
 
-Each page contains up to 48 rows. Actor and table directories page by ID. Set and Cache page by shard, OrderedSet by partition, and ZSet by rank. Bag and DuplicateBag accept a hexadecimal key. Private tables show metadata only. Previews show up to 32 bytes of each key and value and report their original length. Live data can move between pages, and an empty page can still have a continuation. Payload size and process memory measure different quantities.
+Each page contains up to 48 rows. Actor and table directories page by ID by default. Set and Cache page by shard, OrderedSet by partition, and ZSet by rank. In Bag and DuplicateBag, enter the full key to see matching objects. Enter a text key directly as UTF-8, or select Hex and use two hexadecimal digits for each byte of a binary key. Both modes accept keys up to 768 bytes. Private tables show metadata only. Previews show up to 32 bytes of each key and value and report their original length. Live data can move between pages, and an empty page can still have a continuation. Payload size and process memory measure different quantities.

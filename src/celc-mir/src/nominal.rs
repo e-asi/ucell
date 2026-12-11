@@ -292,6 +292,18 @@ pub fn prepare_registered(p:&Program)->Result<(Program,Registry)>{
  loop{let mut source=p.clone();source.items.extend(actors.iter().cloned().map(Item::Actor));
   let specialized=specialize_inner(&source)?;let mut expansion=Expansion::new(p);let mut result=expansion.finish(&specialized)?;result.traits.clear();result.impls.clear();
   let mut added=false;for a in expansion.actors{if !actors.iter().any(|old|old.name==a.name){actors.push(a);added=true;}}
-  if !added{let origins=expansion.identities.into_iter().map(|(name,descriptor)|Ok((name,concrete(&descriptor)?))).collect::<Result<_>>()?;return Ok((result,Registry{origins}));}
+  if !added{
+   let origins=expansion.identities.into_iter().map(|(name,descriptor)|Ok((name,concrete(&descriptor)?))).collect::<Result<HashMap<_,_>>>()?;
+   for actor in &actors{
+    let Some(template)=origins.get(&actor.name)else{continue};
+    for handler in &actor.handlers{
+     let original=celc_parser::actor_handler_span_key(&template.name,&handler.name);
+     if let Some(spans)=p.spans.get(&original){
+      result.spans.insert(celc_parser::actor_handler_span_key(&actor.name,&handler.name),spans.clone());
+     }
+    }
+   }
+   return Ok((result,Registry{origins}));
+  }
  }
 }

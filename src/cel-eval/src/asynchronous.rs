@@ -21,17 +21,18 @@ fn prepare(ast:Program,mode:Mode,entry:&str,runtime:&Runtime)->Result<Prepared>{
  prepare_image(ast,mode,entry,runtime,Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,())))
 }
 pub(crate) fn prepare_image(ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>)->Result<Prepared>{
- prepare_image_inner(ast,mode,entry,runtime,image,false)
+ prepare_image_inner(ast,mode,entry,runtime,image,false).map(|(prepared,_)|prepared)
 }
 pub(super) fn check_linked_project(ast:Program)->Result<()>{
  let runtime=Runtime{check_only:true,..Runtime::default()};
  let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,()));
  prepare_image_inner(ast,Mode::Program,"main",&runtime,image,true).map(|_|())
 }
-pub(crate) fn check_library(ast:Program,entry:&str,runtime:&Runtime)->Result<()>{
- prepare_image_inner(ast,Mode::Program,entry,runtime,Arc::new(CodeImage::new(1,[0;32],1,())),true).map(|_|())
+/// Return the checked, specialized call graph, including inferred suspension and lowered callable dispatch.
+pub(crate) fn check_library(ast:Program,entry:&str,runtime:&Runtime)->Result<Program>{
+ prepare_image_inner(ast,Mode::Program,entry,runtime,Arc::new(CodeImage::new(1,[0;32],1,())),true).map(|(_,program)|program)
 }
-fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>,build:bool)->Result<Prepared>{
+fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>,build:bool)->Result<(Prepared,Program)>{
  if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
  if runtime.actor.is_some()&&mode==Mode::Snippet{return Err(error("entry","E_ENTRY","Actor selection requires a complete program"));}
  if ast.items.iter().any(|item|match item{Item::Function(function)=>function.name.starts_with(ENTRY_ACTOR),Item::Actor(actor)=>actor.name.starts_with(ENTRY_ACTOR)}){
@@ -106,7 +107,7 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
    cel_nested_vm::native_segments::PrepareOutcome::Fallback{..}=>None,
   }
  }else{None};
- Ok(Prepared{plan,handler,arguments:values,result,catalog,image,native,service})
+ Ok((Prepared{plan,handler,arguments:values,result,catalog,image,native,service},ast))
 }
 fn entry_actor(name:&str,mut function:Function)->Item{
  function.is_async=true;

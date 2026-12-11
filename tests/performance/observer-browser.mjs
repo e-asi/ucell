@@ -153,8 +153,24 @@ async fn main()->Result<u64,String>{
     const screenshot=await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:true},sessionId);
     writeFileSync(process.env.CEL_OBSERVER_SCREENSHOT,Buffer.from(screenshot.data,'base64'));
   }
-  assert.equal(await evaluate("document.querySelectorAll('[role=tab]').length"),9);
   const click=id=>evaluate("document.getElementById("+JSON.stringify(id)+").click()");
+  assert(await evaluate("!!document.querySelector('#tabs #crashdump[role=tab]') && !!document.querySelector('#tabs #shell[role=tab]')"));
+  await click('shell');
+  for (const [index, source] of [
+    'twice: Fn<i64, i64> = fn (n: i64): i64 -> n * 2 end.',
+    'twice(21).'
+  ].entries()) {
+    await evaluate(`(() => {
+      const input = document.getElementById('shell-source');
+      input.value = ${JSON.stringify(source)};
+      input.dispatchEvent(new Event('input'));
+    })()`);
+    await until(()=>evaluate("!document.getElementById('shell-run').disabled"),'Shell ready');
+    await click('shell-run');
+    await until(()=>evaluate(`document.querySelectorAll('.shell-record').length === ${index+1}
+      && !!document.querySelector('.shell-record').dataset.level`),'Shell response');
+  }
+  assert.match(await evaluate("document.querySelector('.shell-record .shell-out').textContent"),/\b42\b/);
   for(const [id,condition] of [
     ['load',"document.querySelectorAll('#charts canvas').length===7 && document.querySelectorAll('#body tr').length===48 && document.querySelector('.chart-legend').textContent.includes('总利用率')"],
     ['memory',"document.querySelectorAll('#charts canvas').length===2 && document.querySelector('#allocator-table')?.textContent.includes('待收回复') && document.querySelectorAll('#body tr').length>0"],
@@ -306,7 +322,7 @@ async fn main()->Result<u64,String>{
   const beforeClose=inspectorRequests.get(detached.sessionId).length;
   await command('Target.closeTarget',{targetId});
   await until(()=>inspectorRequests.get(detached.sessionId).length>beforeClose,'inspector continues after the main page closes');
-  console.log(`Packaged Observer: HTTP 101, nine live views, independent Actor windows and active sampling; table rows=${rowCount}, DOM rows=48; largest table page frame=${maxRowsFrame} bytes; next page observed in ${Math.round(latency)} ms.`);
+  console.log(`Packaged Observer: HTTP 101, interactive Cel Shell, live views and independent Actor windows; table rows=${rowCount}, DOM rows=48; largest table page frame=${maxRowsFrame} bytes; next page observed in ${Math.round(latency)} ms.`);
 } finally {
   if(closeBrowser)await closeBrowser();
   for(const proc of children.reverse()){

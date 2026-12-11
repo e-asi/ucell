@@ -113,10 +113,9 @@ pub(super) async fn sample(
                 .map(|w| w.0)
                 .fold(injector, usize::saturating_add);
             let pct = |used: usize, lim: usize| -> String {
-                if lim == 0 {
-                    format!("{used} / {lim}")
-                } else {
-                    format!("{used} / {lim} ({} % used)", used.saturating_mul(100) / lim)
+                match used.saturating_mul(100).checked_div(lim) {
+                    None => format!("{used} / {lim}"),
+                    Some(ratio) => format!("{used} / {lim} ({ratio} % used)"),
                 }
             };
             let atom_cnt = celc_mir::atom::atom_count();
@@ -561,11 +560,21 @@ pub(super) async fn sample(
                     .collect::<Vec<_>>());
             }
             if includes(Stack) {
+                let handler_function = a.handler.as_ref().map(|handler|
+                    celc_actor::async_actor::handler_function_name(&full.name, handler));
+                data["stackStatus"] = json!({
+                    "state": a.status, "handler": a.handler,
+                    "actorType": full.name.as_ref(), "depth": a.stack.len()
+                });
+                // The VM already bounds this snapshot to the innermost 64 frames.
+                // A directory page limit would hide the currently waiting call.
                 data["rows"] = json!(a
                     .stack
                     .iter()
-                    .take(PAGE)
-                    .map(|f| json!({"cells":[f.function,f.file,f.line,f.column,f.waiting_for]}))
+                    .map(|f| json!({
+                        "cells":[f.function,f.file,f.line,f.column,f.waiting_for],
+                        "handlerFrame": handler_function.as_deref() == Some(f.function.as_str())
+                    }))
                     .collect::<Vec<_>>());
             }
         }

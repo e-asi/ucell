@@ -45,6 +45,10 @@ fn returns(body:&[Statement],name:&str,fields:&[Parameter],reply:&Option<Type>,t
  }
  Ok(output)
 }
+/// Compiler symbol for the function that executes an Actor handler.
+pub fn handler_function_name(actor: &str, handler: &str) -> String {
+    format!("__cel_actor_async_{actor}_{handler}")
+}
 /// All selected Handlers use the async segment protocol, including synchronous
 /// Handlers which complete without an await. Constructors/upgrades remain
 /// outside this first profile, as in ActorTypeContract.
@@ -86,7 +90,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
  for handler in &actor.handlers{
   if !handler.type_params.is_empty(){return fail("async Actor Handlers must be concrete");}
   let id=handler.message_id.ok_or_else(||CodegenError("async Handler requires stable ID".into()))?;
-  let name=format!("__cel_actor_async_{}_{}",actor.name,handler.name);
+  let name=handler_function_name(&actor.name,&handler.name);
   let result_name=format!("{name}_result");
   let mut fields=Vec::new();if let Some(reply)=&handler.output{fields.push(Parameter{name:"reply".into(),ty:reply.clone()});}
   fields.extend(state.clone());if fields.is_empty(){fields.push(Parameter{name:"unit".into(),ty:Type{name:"bool".into(),arguments:Vec::new()}});}
@@ -113,7 +117,15 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
    type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,body};
   let mut items=program.items.iter().filter_map(|item|match item{Item::Function(function)=>Some(Item::Function(function.clone())),_=>None}).collect::<Vec<_>>();
   items.push(Item::Function(function));
-  let source=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans:program.spans.clone()};
+  let mut spans=program.spans.clone();
+  if let Some(handler_spans)=spans.remove(&celc_parser::actor_handler_span_key(&actor.name,&handler.name)){
+   // Rewriting a handler synthesizes state loads and returns. Its original statement
+   // indices no longer align, but calls still carry their own source locations.
+   spans.insert(name.clone(),celc_parser::FunctionSpans{
+    file:handler_spans.file,calls:handler_spans.calls,..Default::default()
+   });
+  }
+  let source=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans};
   plans.insert(id,(source,name));
  }
  Ok((contract,plans))
