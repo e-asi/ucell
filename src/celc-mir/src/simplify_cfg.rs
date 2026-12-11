@@ -24,19 +24,51 @@ pub fn simplify_function(func: &mut Function) {
     }
 }
 
-/// Simplifies forward-only (acyclic) CFGs for JIT lowering while preserving `func.kinds`
-/// so logical frame-size metering matches the original MIR function.
+/// Simplifies CFGs (including functions with loops) for JIT lowering while preserving
+/// `func.kinds` (logical frame-size metering) and loop-header structure (safepoints/backedges).
 pub fn simplify_acyclic_for_jit(func: &mut Function) -> bool {
-    let is_forward_only = func.blocks.iter().enumerate().all(|(i, b)| match b.exit {
-        Some(Exit::Jump(t)) => t.0 > i,
-        Some(Exit::Branch { yes, no, .. }) => yes.0 > i && no.0 > i,
-        Some(Exit::Return(_) | Exit::ReturnUnit | Exit::ReturnCaptured { .. } | Exit::Trap) => true,
-        None => false,
-    });
-    if !is_forward_only {
-        return false;
-    }
     simplify_function_inner(func)
+}
+
+fn find_loop_headers(func: &Function) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut headers = vec![false; n];
+    if n == 0 {
+        return headers;
+    }
+    // 0 = unvisited, 1 = on stack, 2 = done
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, u8)> = vec![(0, 0)];
+    state[0] = 1;
+    while let Some((b, phase)) = stack.pop() {
+        let next_target = match (phase, &func.blocks[b].exit) {
+            (0, Some(Exit::Jump(t))) => {
+                stack.push((b, 2));
+                Some(t.0)
+            }
+            (0, Some(Exit::Branch { yes, .. })) => {
+                stack.push((b, 1));
+                Some(yes.0)
+            }
+            (1, Some(Exit::Branch { no, .. })) => {
+                stack.push((b, 2));
+                Some(no.0)
+            }
+            _ => {
+                state[b] = 2;
+                None
+            }
+        };
+        if let Some(t) = next_target {
+            if state[t] == 1 {
+                headers[t] = true;
+            } else if state[t] == 0 {
+                state[t] = 1;
+                stack.push((t, 0));
+            }
+        }
+    }
+    headers
 }
 
 fn simplify_function_inner(func: &mut Function) -> bool {
@@ -524,10 +556,11 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
         }
     }
 
+    let loop_headers = find_loop_headers(func);
     let mut changed = false;
     let mut touched_blocks = HashSet::new();
     for m in (1..func.blocks.len()).rev() {
-        if touched_blocks.contains(&m) {
+        if touched_blocks.contains(&m) || loop_headers[m] {
             continue;
         }
         let Some(Exit::Branch { condition, yes, no }) = func.blocks[m].exit else {
@@ -638,9 +671,10 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
 }
 
 fn collapse_empty_jumps(func: &mut Function) -> bool {
+    let loop_headers = find_loop_headers(func);
     let mut changed = false;
     for m in 1..func.blocks.len() {
-        if !func.blocks[m].operations.is_empty() {
+        if loop_headers[m] || !func.blocks[m].operations.is_empty() {
             continue;
         }
         let Some(Exit::Jump(target)) = func.blocks[m].exit else {

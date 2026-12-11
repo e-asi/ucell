@@ -5146,6 +5146,7 @@ pub(super) fn compile_function(
     clone_shapes: &mut Vec<ValueShape>,
     mut host_heap_ops: Option<&mut super::host_heap::Operations>,
     host_calls: &mut super::host_call::Calls,
+    guarded_safe_ops: Option<&std::collections::HashSet<Reg>>,
 ) -> Result<usize, String> {
     module.clear_context(ctx);
     ctx.func.signature = internal_signature(module, func)?;
@@ -5582,6 +5583,9 @@ pub(super) fn compile_function(
     safe_midpoint_ops.extend(super::branches::checked_induction_ops(func, &predecessors));
     let (u64_range_safe, u64_ranges) = super::branches::checked_u64_range_ops(func, functions);
     safe_midpoint_ops.extend(u64_range_safe);
+    if let Some(gs) = guarded_safe_ops {
+        safe_midpoint_ops.extend(gs.iter().copied());
+    }
     let reverse_cons_loop = if host_heap_ops.is_none() {
         local_scratch_vec.as_ref().and_then(|sv| {
             find_reverse_cons_loop(func, &block_phis, &predecessors, &costs, &sv.8)

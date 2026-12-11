@@ -923,7 +923,7 @@ pub(super) fn select_diamond(
     let find_join = |start: MirBlock| -> Option<MirBlock> {
         let mut cur = start;
         for _ in 0..16 {
-            if predecessors[cur.0] != 1 {
+            if predecessors[cur.0] != 1 && !block_phis[cur.0].is_empty() {
                 return Some(cur);
             }
             match f.blocks[cur.0].exit.as_ref()? {
@@ -1018,11 +1018,13 @@ pub(super) fn select_diamond(
     let mut seen: HashSet<usize> = HashSet::new();
     let mut local_consts: std::collections::HashMap<Reg, u64> = std::collections::HashMap::new();
     let mut leaf_preds: Vec<MirBlock> = Vec::new();
+    let mut shared_leaf_visits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
 
     #[allow(clippy::too_many_arguments)]
     fn build_node(
         f: &Function,
         join: MirBlock,
+        allow_shared_leaves: bool,
         parent_blk: usize,
         target: MirBlock,
         predecessors: &[usize],
@@ -1036,6 +1038,7 @@ pub(super) fn select_diamond(
         seen: &mut HashSet<usize>,
         local_consts: &mut std::collections::HashMap<Reg, u64>,
         leaf_preds: &mut Vec<MirBlock>,
+        shared_leaf_visits: &mut std::collections::HashMap<usize, usize>,
         op_admissible: &dyn Fn(&Op, &std::collections::HashMap<Reg, u64>) -> bool,
         is_scalar_cmp: &dyn Fn(&ValueShape) -> bool,
     ) -> Option<RegionNode> {
@@ -1047,6 +1050,48 @@ pub(super) fn select_diamond(
             return Some(RegionNode::Leaf { pred_block: MirBlock(parent_blk) });
         }
         let b = target.0;
+        if allow_shared_leaves
+            && predecessors[b] >= 2
+            && !safepoints[b]
+            && costs[b] == 0
+            && block_phis[b].is_empty()
+            && !copies.contains_key(&(parent_blk, b))
+            && !copies.contains_key(&(b, join.0))
+            && !threaded_targets[b]
+            && !is_split_loop(b)
+            && matches!(f.blocks[b].exit, Some(Exit::Jump(next)) if next == join)
+            && f.blocks[b].operations.len() <= 8
+            && f.blocks[b].operations.iter().all(|op| matches!(
+                op,
+                Op::Const { dest, value }
+                    if matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
+                        && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_))
+            ))
+        {
+            *shared_leaf_visits.entry(b).or_insert(0) += 1;
+            if seen.insert(b) {
+                if interior.len() >= 16 {
+                    return None;
+                }
+                for op in &f.blocks[b].operations {
+                    if let Op::Const { dest, value } = op {
+                        match value {
+                            Value::I64(v) => { local_consts.insert(*dest, *v as u64); }
+                            Value::U64(v) => { local_consts.insert(*dest, *v); }
+                            Value::Bool(v) => { local_consts.insert(*dest, u64::from(*v)); }
+                            _ => {}
+                        }
+                    }
+                }
+                interior.push(b);
+                leaf_preds.push(MirBlock(b));
+                return Some(RegionNode::Jump {
+                    block: b,
+                    next: Box::new(RegionNode::Leaf { pred_block: MirBlock(b) }),
+                });
+            }
+            return Some(RegionNode::Leaf { pred_block: MirBlock(b) });
+        }
         if interior.len() >= 16
             || !seen.insert(b)
             || predecessors[b] != 1
@@ -1080,8 +1125,8 @@ pub(super) fn select_diamond(
         match blk.exit.as_ref()? {
             Exit::Jump(next) => {
                 let child = build_node(
-                    f, join, b, *next, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                    is_split_loop, interior, seen, local_consts, leaf_preds, op_admissible, is_scalar_cmp,
+                    f, join, allow_shared_leaves, b, *next, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    is_split_loop, interior, seen, local_consts, leaf_preds, shared_leaf_visits, op_admissible, is_scalar_cmp,
                 )?;
                 Some(RegionNode::Jump { block: b, next: Box::new(child) })
             }
@@ -1117,12 +1162,12 @@ pub(super) fn select_diamond(
                     {
                         let mut sub_leaves = Vec::new();
                         let y = build_node(
-                            f, sub_join, b, *yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                            is_split_loop, interior, seen, local_consts, &mut sub_leaves, op_admissible, is_scalar_cmp,
+                            f, sub_join, false, b, *yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                            is_split_loop, interior, seen, local_consts, &mut sub_leaves, shared_leaf_visits, op_admissible, is_scalar_cmp,
                         )?;
                         let n = build_node(
-                            f, sub_join, b, *no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                            is_split_loop, interior, seen, local_consts, &mut sub_leaves, op_admissible, is_scalar_cmp,
+                            f, sub_join, false, b, *no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                            is_split_loop, interior, seen, local_consts, &mut sub_leaves, shared_leaf_visits, op_admissible, is_scalar_cmp,
                         )?;
                         if sub_leaves.len() != predecessors[sj] || !seen.insert(sj) {
                             return None;
@@ -1158,8 +1203,8 @@ pub(super) fn select_diamond(
                         interior.push(sj);
                         let cont = match sj_blk.exit.as_ref()? {
                             Exit::Jump(next) => build_node(
-                                f, join, sj, *next, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                                is_split_loop, interior, seen, local_consts, leaf_preds, op_admissible, is_scalar_cmp,
+                                f, join, allow_shared_leaves, sj, *next, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                                is_split_loop, interior, seen, local_consts, leaf_preds, shared_leaf_visits, op_admissible, is_scalar_cmp,
                             )?,
                             _ => return None,
                         };
@@ -1174,12 +1219,12 @@ pub(super) fn select_diamond(
                     }
                 }
                 let y = build_node(
-                    f, join, b, *yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                    is_split_loop, interior, seen, local_consts, leaf_preds, op_admissible, is_scalar_cmp,
+                    f, join, allow_shared_leaves, b, *yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    is_split_loop, interior, seen, local_consts, leaf_preds, shared_leaf_visits, op_admissible, is_scalar_cmp,
                 )?;
                 let n = build_node(
-                    f, join, b, *no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-                    is_split_loop, interior, seen, local_consts, leaf_preds, op_admissible, is_scalar_cmp,
+                    f, join, allow_shared_leaves, b, *no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+                    is_split_loop, interior, seen, local_consts, leaf_preds, shared_leaf_visits, op_admissible, is_scalar_cmp,
                 )?;
                 Some(RegionNode::Branch { block: b, cond_reg: *condition, yes: Box::new(y), no: Box::new(n) })
             }
@@ -1188,16 +1233,21 @@ pub(super) fn select_diamond(
     }
 
     let yes_node = build_node(
-        f, join, root_idx, yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-        is_split_loop, &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &op_admissible, &is_scalar_cmp,
+        f, join, true, root_idx, yes, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+        is_split_loop, &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &mut shared_leaf_visits, &op_admissible, &is_scalar_cmp,
     )?;
     let no_node = build_node(
-        f, join, root_idx, no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
-        is_split_loop, &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &op_admissible, &is_scalar_cmp,
+        f, join, true, root_idx, no, predecessors, safepoints, costs, block_phis, copies, threaded_targets,
+        is_split_loop, &mut interior, &mut seen, &mut local_consts, &mut leaf_preds, &mut shared_leaf_visits, &op_admissible, &is_scalar_cmp,
     )?;
 
     if interior.is_empty() {
         return None;
+    }
+    for (&b, &visits) in &shared_leaf_visits {
+        if visits != predecessors[b] {
+            return None;
+        }
     }
 
     for (dest, sources) in &block_phis[join.0] {
@@ -1217,6 +1267,7 @@ pub(super) fn select_diamond(
         taken: ClifVal,
         safe_ops: &HashSet<Reg>,
         const_ints: &mut [Option<u64>],
+        const_i64: &mut std::collections::HashMap<ClifVal, u64>,
         builder: &mut FunctionBuilder,
         regs: &mut [Vec<ClifVal>],
         any_ov: &mut Option<ClifVal>,
@@ -1228,8 +1279,18 @@ pub(super) fn select_diamond(
             match op {
                 Op::Const { dest, value } => {
                     let v = match value {
-                        Value::I64(x) => { const_ints[dest.0] = Some(*x as u64); builder.ins().iconst(types::I64, *x) }
-                        Value::U64(x) => { const_ints[dest.0] = Some(*x); builder.ins().iconst(types::I64, *x as i64) }
+                        Value::I64(x) => {
+                            const_ints[dest.0] = Some(*x as u64);
+                            let v = builder.ins().iconst(types::I64, *x);
+                            const_i64.insert(v, *x as u64);
+                            v
+                        }
+                        Value::U64(x) => {
+                            const_ints[dest.0] = Some(*x);
+                            let v = builder.ins().iconst(types::I64, *x as i64);
+                            const_i64.insert(v, *x);
+                            v
+                        }
                         Value::Bool(x) => { const_ints[dest.0] = Some(u64::from(*x)); builder.ins().iconst(types::I8, i64::from(*x)) }
                         _ => unreachable!(),
                     };
@@ -1332,29 +1393,70 @@ pub(super) fn select_diamond(
         }
     }
 
+    fn emit_smart_select(
+        builder: &mut FunctionBuilder,
+        cond: ClifVal,
+        vy: ClifVal,
+        vn: ClifVal,
+        const_i64: &std::collections::HashMap<ClifVal, u64>,
+        bool01: &mut std::collections::HashMap<ClifVal, ClifVal>,
+    ) -> ClifVal {
+        if vy == vn {
+            return vy;
+        }
+        let cy = const_i64.get(&vy).copied();
+        let cn = const_i64.get(&vn).copied();
+        if cy == Some(1) && cn == Some(0) {
+            let u = builder.ins().uextend(types::I64, cond);
+            bool01.insert(u, cond);
+            return u;
+        }
+        if cy == Some(0) && cn == Some(1) {
+            let inv = builder.ins().bxor_imm(cond, 1);
+            let u = builder.ins().uextend(types::I64, inv);
+            bool01.insert(u, inv);
+            return u;
+        }
+        if cn == Some(0) {
+            if let Some(&by) = bool01.get(&vy) {
+                let both = builder.ins().band(cond, by);
+                let u = builder.ins().uextend(types::I64, both);
+                bool01.insert(u, both);
+                return u;
+            }
+        }
+        if cy == Some(1) {
+            if let Some(&bn) = bool01.get(&vn) {
+                let either = builder.ins().bor(cond, bn);
+                let u = builder.ins().uextend(types::I64, either);
+                bool01.insert(u, either);
+                return u;
+            }
+        }
+        builder.ins().select(cond, vy, vn)
+    }
+
     fn eval_phi(
         node: &RegionNode,
         sources: &[(MirBlock, Reg)],
         builder: &mut FunctionBuilder,
         regs: &[Vec<ClifVal>],
+        const_i64: &std::collections::HashMap<ClifVal, u64>,
+        bool01: &mut std::collections::HashMap<ClifVal, ClifVal>,
     ) -> ClifVal {
         match node {
             RegionNode::Leaf { pred_block } => {
                 let r = sources.iter().find(|(b, _)| *b == *pred_block).unwrap().1;
                 regs[r.0][0]
             }
-            RegionNode::Jump { next, .. } => eval_phi(next, sources, builder, regs),
+            RegionNode::Jump { next, .. } => eval_phi(next, sources, builder, regs, const_i64, bool01),
             RegionNode::Branch { cond_reg, yes, no, .. } => {
-                let vy = eval_phi(yes, sources, builder, regs);
-                let vn = eval_phi(no, sources, builder, regs);
-                if vy == vn {
-                    vy
-                } else {
-                    let c = regs[cond_reg.0][0];
-                    builder.ins().select(c, vy, vn)
-                }
+                let vy = eval_phi(yes, sources, builder, regs, const_i64, bool01);
+                let vn = eval_phi(no, sources, builder, regs, const_i64, bool01);
+                let c = regs[cond_reg.0][0];
+                emit_smart_select(builder, c, vy, vn, const_i64, bool01)
             }
-            RegionNode::SubDiamond { cont, .. } => eval_phi(cont, sources, builder, regs),
+            RegionNode::SubDiamond { cont, .. } => eval_phi(cont, sources, builder, regs, const_i64, bool01),
         }
     }
 
@@ -1364,6 +1466,8 @@ pub(super) fn select_diamond(
         taken: ClifVal,
         safe_ops: &HashSet<Reg>,
         const_ints: &mut [Option<u64>],
+        const_i64: &mut std::collections::HashMap<ClifVal, u64>,
+        bool01: &mut std::collections::HashMap<ClifVal, ClifVal>,
         builder: &mut FunctionBuilder,
         regs: &mut [Vec<ClifVal>],
         any_ov: &mut Option<ClifVal>,
@@ -1371,38 +1475,34 @@ pub(super) fn select_diamond(
         match node {
             RegionNode::Leaf { .. } => {}
             RegionNode::Jump { block, next } => {
-                emit_block_ops(f, *block, taken, safe_ops, const_ints, builder, regs, any_ov);
-                emit_region(f, next, taken, safe_ops, const_ints, builder, regs, any_ov);
+                emit_block_ops(f, *block, taken, safe_ops, const_ints, const_i64, builder, regs, any_ov);
+                emit_region(f, next, taken, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
             }
             RegionNode::Branch { block, cond_reg, yes, no } => {
-                emit_block_ops(f, *block, taken, safe_ops, const_ints, builder, regs, any_ov);
+                emit_block_ops(f, *block, taken, safe_ops, const_ints, const_i64, builder, regs, any_ov);
                 let c = regs[cond_reg.0][0];
                 let taken_yes = builder.ins().band(taken, c);
                 let not_c = builder.ins().bxor_imm(c, 1);
                 let taken_no = builder.ins().band(taken, not_c);
-                emit_region(f, yes, taken_yes, safe_ops, const_ints, builder, regs, any_ov);
-                emit_region(f, no, taken_no, safe_ops, const_ints, builder, regs, any_ov);
+                emit_region(f, yes, taken_yes, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
+                emit_region(f, no, taken_no, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
             }
             RegionNode::SubDiamond { block, cond_reg, yes, no, sub_join, cont } => {
-                emit_block_ops(f, *block, taken, safe_ops, const_ints, builder, regs, any_ov);
+                emit_block_ops(f, *block, taken, safe_ops, const_ints, const_i64, builder, regs, any_ov);
                 let c = regs[cond_reg.0][0];
                 let taken_yes = builder.ins().band(taken, c);
                 let not_c = builder.ins().bxor_imm(c, 1);
                 let taken_no = builder.ins().band(taken, not_c);
-                emit_region(f, yes, taken_yes, safe_ops, const_ints, builder, regs, any_ov);
-                emit_region(f, no, taken_no, safe_ops, const_ints, builder, regs, any_ov);
+                emit_region(f, yes, taken_yes, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
+                emit_region(f, no, taken_no, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
                 for op in &f.blocks[*sub_join].operations {
                     let Op::Phi { dest, sources } = op else { break };
-                    let vy = eval_phi(yes, sources, builder, regs);
-                    let vn = eval_phi(no, sources, builder, regs);
-                    regs[dest.0] = vec![if vy == vn {
-                        vy
-                    } else {
-                        builder.ins().select(c, vy, vn)
-                    }];
+                    let vy = eval_phi(yes, sources, builder, regs, const_i64, bool01);
+                    let vn = eval_phi(no, sources, builder, regs, const_i64, bool01);
+                    regs[dest.0] = vec![emit_smart_select(builder, c, vy, vn, const_i64, bool01)];
                 }
-                emit_block_ops(f, *sub_join, taken, safe_ops, const_ints, builder, regs, any_ov);
-                emit_region(f, cont, taken, safe_ops, const_ints, builder, regs, any_ov);
+                emit_block_ops(f, *sub_join, taken, safe_ops, const_ints, const_i64, builder, regs, any_ov);
+                emit_region(f, cont, taken, safe_ops, const_ints, const_i64, bool01, builder, regs, any_ov);
             }
         }
     }
@@ -1410,21 +1510,19 @@ pub(super) fn select_diamond(
     let taken_yes = root_cond;
     let taken_no = builder.ins().bxor_imm(root_cond, 1);
     let mut any_ov: Option<ClifVal> = None;
-    emit_region(f, &yes_node, taken_yes, safe_ops, const_ints, builder, regs, &mut any_ov);
-    emit_region(f, &no_node, taken_no, safe_ops, const_ints, builder, regs, &mut any_ov);
+    let mut const_i64: std::collections::HashMap<ClifVal, u64> = std::collections::HashMap::new();
+    let mut bool01: std::collections::HashMap<ClifVal, ClifVal> = std::collections::HashMap::new();
+    emit_region(f, &yes_node, taken_yes, safe_ops, const_ints, &mut const_i64, &mut bool01, builder, regs, &mut any_ov);
+    emit_region(f, &no_node, taken_no, safe_ops, const_ints, &mut const_i64, &mut bool01, builder, regs, &mut any_ov);
     if let Some(bad) = any_ov {
         trap_if(builder, bad, fault, FAULT_ARITHMETIC);
     }
 
     let mut args = Vec::new();
     for (_, sources) in &block_phis[join.0] {
-        let vy = eval_phi(&yes_node, sources, builder, regs);
-        let vn = eval_phi(&no_node, sources, builder, regs);
-        args.push(if vy == vn {
-            vy
-        } else {
-            builder.ins().select(root_cond, vy, vn)
-        });
+        let vy = eval_phi(&yes_node, sources, builder, regs, &const_i64, &mut bool01);
+        let vn = eval_phi(&no_node, sources, builder, regs, &const_i64, &mut bool01);
+        args.push(emit_smart_select(builder, root_cond, vy, vn, &const_i64, &mut bool01));
     }
 
     Some((join, args, interior))
@@ -1923,4 +2021,707 @@ pub(super) fn detect_int_dispatch_tables(
     }
 
     (plans, skipped)
+}
+
+/// Duplicates small, call-free `while i < n` loops that contain unguarded `u64`
+/// additions (`i + inv` or `acc + term` with bounded `term`) behind a preheader
+/// overflow guard, returning the set of `Op::Binary` destination registers proven
+/// overflow-free in the fast version (plus any unconditionally safe `max_term == 1`
+/// accumulators).
+pub(super) fn version_u64_overflow_guarded_loops(
+    func: &mut Function,
+    functions: &std::collections::HashMap<&str, &Function>,
+) -> HashSet<Reg> {
+    use celc_mir::nested::{operand_iter, BasicBlock};
+    use std::collections::{HashMap, VecDeque};
+
+    fn is_remappable_op(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Const { .. }
+                | Op::Clone { .. }
+                | Op::Equal { .. }
+                | Op::Binary { .. }
+                | Op::Unary { .. }
+                | Op::Phi { .. }
+                | Op::Index { .. }
+                | Op::Len { .. }
+                | Op::Capacity { .. }
+                | Op::Field { .. }
+                | Op::Make { .. }
+                | Op::Extract { .. }
+                | Op::Test { .. }
+        )
+    }
+
+    fn remap_reg(r: &mut Reg, map: &HashMap<Reg, Reg>) {
+        if let Some(&nr) = map.get(r) {
+            *r = nr;
+        }
+    }
+
+    fn remap_op_regs(op: &mut Op, map: &HashMap<Reg, Reg>, block_map: Option<&HashMap<usize, usize>>) {
+        match op {
+            Op::Const { dest, .. } => remap_reg(dest, map),
+            Op::Clone { dest, source }
+            | Op::Len { dest, source }
+            | Op::Capacity { dest, source }
+            | Op::Field { dest, source, .. }
+            | Op::Test { dest, source, .. }
+            | Op::Extract { dest, source, .. } => {
+                remap_reg(dest, map);
+                remap_reg(source, map);
+            }
+            Op::Unary { dest, value, .. } => {
+                remap_reg(dest, map);
+                remap_reg(value, map);
+            }
+            Op::Equal { dest, left, right } | Op::Binary { dest, left, right, .. } => {
+                remap_reg(dest, map);
+                remap_reg(left, map);
+                remap_reg(right, map);
+            }
+            Op::Index { dest, source, index } => {
+                remap_reg(dest, map);
+                remap_reg(source, map);
+                remap_reg(index, map);
+            }
+            Op::Make { dest, payload, .. } => {
+                remap_reg(dest, map);
+                if let Some(p) = payload {
+                    remap_reg(p, map);
+                }
+            }
+            Op::Phi { dest, sources } => {
+                remap_reg(dest, map);
+                for (b, s) in sources {
+                    if let Some(bm) = block_map {
+                        if let Some(&nb) = bm.get(&b.0) {
+                            *b = MirBlock(nb);
+                        }
+                    }
+                    remap_reg(s, map);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replace_uses_in_block(blk: &mut BasicBlock, skip_prefix_ops: usize, map: &HashMap<Reg, Reg>) {
+        for op in blk.operations.iter_mut().skip(skip_prefix_ops) {
+            match op {
+                Op::Const { .. } | Op::MapNew { .. } | Op::BinaryNew { .. } => {}
+                Op::Array { elements, .. } | Op::Record { fields: elements, .. } => {
+                    for e in elements { remap_reg(e, map); }
+                }
+                Op::Index { source, index, .. } => { remap_reg(source, map); remap_reg(index, map); }
+                Op::WithIndex { source, index, value, .. } => {
+                    remap_reg(source, map); remap_reg(index, map); remap_reg(value, map);
+                }
+                Op::Slice { source, start, end, .. } => {
+                    remap_reg(source, map); remap_reg(start, map); remap_reg(end, map);
+                }
+                Op::Len { source, .. }
+                | Op::TextClone { source, .. }
+                | Op::Clone { source, .. }
+                | Op::VecFrom { source, .. }
+                | Op::VecClear { source, .. }
+                | Op::VecClone { source, .. }
+                | Op::VecReverse { source, .. }
+                | Op::VecPop { source, .. }
+                | Op::Capacity { source, .. }
+                | Op::Field { source, .. }
+                | Op::Test { source, .. }
+                | Op::Extract { source, .. } => remap_reg(source, map),
+                Op::TextConcat { left, right, .. }
+                | Op::BinaryConcat { left, right, .. }
+                | Op::Equal { left, right, .. }
+                | Op::Binary { left, right, .. } => { remap_reg(left, map); remap_reg(right, map); }
+                Op::TextSplice { source, start, end, replacement, .. } => {
+                    remap_reg(source, map); remap_reg(start, map); remap_reg(end, map); remap_reg(replacement, map);
+                }
+                Op::TextTruncate { source, length, .. } | Op::VecTruncate { source, length, .. } => {
+                    remap_reg(source, map); remap_reg(length, map);
+                }
+                Op::TextQuery { source, needle, .. } => { remap_reg(source, map); remap_reg(needle, map); }
+                Op::MapPut { source, key, value, .. } => {
+                    remap_reg(source, map); remap_reg(key, map); remap_reg(value, map);
+                }
+                Op::MapGet { source, key, .. } | Op::MapRemove { source, key, .. } => {
+                    remap_reg(source, map); remap_reg(key, map);
+                }
+                Op::BinaryPush { source, value, .. }
+                | Op::VecPush { source, value, .. }
+                | Op::WithField { source, value, .. } => { remap_reg(source, map); remap_reg(value, map); }
+                Op::VecNew { capacity, .. } => remap_reg(capacity, map),
+                Op::VecInsert { source, index, value, .. } => {
+                    remap_reg(source, map); remap_reg(index, map); remap_reg(value, map);
+                }
+                Op::VecReserve { source, additional, .. } => { remap_reg(source, map); remap_reg(additional, map); }
+                Op::VecExtend { source, other, .. } => { remap_reg(source, map); remap_reg(other, map); }
+                Op::VecSwap { source, left, right, .. } => {
+                    remap_reg(source, map); remap_reg(left, map); remap_reg(right, map);
+                }
+                Op::VecRemove { source, index, .. } => { remap_reg(source, map); remap_reg(index, map); }
+                Op::Make { payload, .. } => { if let Some(p) = payload { remap_reg(p, map); } }
+                Op::Unary { value, .. } => remap_reg(value, map),
+                Op::Call { args, .. } | Op::CallUnit { args, .. } => {
+                    for a in args { remap_reg(a, map); }
+                }
+                Op::Phi { sources, .. } => {
+                    for (_, s) in sources { remap_reg(s, map); }
+                }
+            }
+        }
+        match &mut blk.exit {
+            Some(Exit::Branch { condition, .. }) => remap_reg(condition, map),
+            Some(Exit::Return(r)) => remap_reg(r, map),
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                if let Some(r) = reply { remap_reg(r, map); }
+                for v in values { remap_reg(v, map); }
+            }
+            _ => {}
+        }
+    }
+
+    let mut guarded_safe = HashSet::new();
+    let mut handled_headers = HashSet::new();
+
+    for _round in 0..4 {
+        let nb = func.blocks.len();
+        if nb < 3 {
+            break;
+        }
+        let mut all_preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            match blk.exit {
+                Some(Exit::Jump(t)) => {
+                    if !all_preds[t.0].contains(&bi) { all_preds[t.0].push(bi); }
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    if !all_preds[yes.0].contains(&bi) { all_preds[yes.0].push(bi); }
+                    if !all_preds[no.0].contains(&bi) { all_preds[no.0].push(bi); }
+                }
+                _ => {}
+            }
+        }
+        let predecessors: Vec<usize> = all_preds.iter().map(Vec::len).collect();
+
+        // Compute RPO to detect backedges.
+        let mut seen = vec![false; nb];
+        let mut order = Vec::with_capacity(nb);
+        let mut stack = vec![(0usize, false)];
+        while let Some((b, exiting)) = stack.pop() {
+            if exiting {
+                order.push(b);
+                continue;
+            }
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            stack.push((b, true));
+            match func.blocks[b].exit {
+                Some(Exit::Jump(t)) => stack.push((t.0, false)),
+                Some(Exit::Branch { yes, no, .. }) => {
+                    stack.push((no.0, false));
+                    stack.push((yes.0, false));
+                }
+                _ => {}
+            }
+        }
+        order.reverse();
+        let mut rpo_pos = vec![usize::MAX; nb];
+        for (pos, &b) in order.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+
+        let mut back_preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for &b in &order {
+            let mut check = |t: usize| {
+                if rpo_pos[t] <= rpo_pos[b] {
+                    back_preds[t].push(b);
+                }
+            };
+            match func.blocks[b].exit {
+                Some(Exit::Jump(t)) => check(t.0),
+                Some(Exit::Branch { yes, no, .. }) => {
+                    check(yes.0);
+                    check(no.0);
+                }
+                _ => {}
+            }
+        }
+
+        let mut already_safe = checked_midpoint_ops(func, &predecessors);
+        already_safe.extend(checked_induction_ops(func, &predecessors));
+        let (u64_safe, u64_ranges) = checked_u64_range_ops(func, functions);
+        already_safe.extend(u64_safe);
+        already_safe.extend(guarded_safe.iter().copied());
+
+        let mut const_u64: Vec<Option<u64>> = vec![None; func.kinds.len()];
+        let mut def_block: Vec<Option<usize>> = vec![None; func.kinds.len()];
+        let mut add_defs: HashMap<Reg, (Reg, Reg)> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for op in &blk.operations {
+                for r in defined_register_iter(op) {
+                    def_block[r.0] = Some(bi);
+                }
+                match op {
+                    Op::Const { dest, value: Value::U64(v) } => const_u64[dest.0] = Some(*v),
+                    Op::Binary { dest, op: Binary::Add, left, right } if func.kinds[dest.0] == ValueShape::U64 => {
+                        add_defs.insert(*dest, (*left, *right));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut versioned_any = false;
+        for &h in &order {
+            if h == 0 || back_preds[h].is_empty() || handled_headers.contains(&h) {
+                continue;
+            }
+            // Collect natural loop blocks.
+            let mut loop_set: HashSet<usize> = HashSet::new();
+            loop_set.insert(h);
+            let mut q = VecDeque::new();
+            for &bp in &back_preds[h] {
+                if loop_set.insert(bp) {
+                    q.push_back(bp);
+                }
+            }
+            while let Some(b) = q.pop_front() {
+                for &p in &all_preds[b] {
+                    if loop_set.insert(p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+            if loop_set.len() > 10 {
+                continue;
+            }
+            let total_ops: usize = loop_set.iter().map(|&b| func.blocks[b].operations.len()).sum();
+            if total_ops > 64 {
+                continue;
+            }
+
+            // Single outside preheader jumping unconditionally to `h`.
+            let outside_preds: Vec<usize> = all_preds[h]
+                .iter()
+                .copied()
+                .filter(|p| !loop_set.contains(p))
+                .collect();
+            if outside_preds.len() != 1 {
+                continue;
+            }
+            let pre = outside_preds[0];
+            if func.blocks[pre].exit != Some(Exit::Jump(MirBlock(h))) {
+                continue;
+            }
+
+            // Check header exits to (body_entry in loop, exit_block outside loop).
+            let Some(Exit::Branch { condition, yes: body_entry, no: exit_block }) = func.blocks[h].exit else {
+                continue;
+            };
+            if !loop_set.contains(&body_entry.0) || loop_set.contains(&exit_block.0) {
+                continue;
+            }
+            if all_preds[exit_block.0].len() != 1 {
+                continue;
+            }
+
+            // Validate single-entry, single-exit, innermost, remappable ops only.
+            let mut valid = true;
+            for &b in &loop_set {
+                if b != h {
+                    if !back_preds[b].is_empty() || all_preds[b].iter().any(|p| !loop_set.contains(p)) {
+                        valid = false;
+                        break;
+                    }
+                    match func.blocks[b].exit {
+                        Some(Exit::Jump(t)) if loop_set.contains(&t.0) => {}
+                        Some(Exit::Branch { yes, no, .. })
+                            if loop_set.contains(&yes.0) && loop_set.contains(&no.0) => {}
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !func.blocks[b].operations.iter().all(is_remappable_op) {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+
+            // Match header condition `i_phi < n_reg` (U64).
+            let mut cmp_match = None;
+            for op in &func.blocks[h].operations {
+                if let Op::Binary { dest, op: Binary::Less, left, right } = op {
+                    if *dest == condition
+                        && func.kinds[left.0] == ValueShape::U64
+                        && func.kinds[right.0] == ValueShape::U64
+                    {
+                        cmp_match = Some((*left, *right));
+                        break;
+                    }
+                }
+            }
+            let Some((i_phi, n_reg)) = cmp_match else { continue; };
+            let is_loop_inv = |r: Reg| -> bool {
+                def_block[r.0].is_none_or(|b| !loop_set.contains(&b))
+            };
+            if !is_loop_inv(n_reg) {
+                continue;
+            }
+
+            // Verify `i_phi` is a step-1 induction Phi in `h`.
+            let mut i_init_is_zero = false;
+            let mut i_phi_ok = false;
+            for op in &func.blocks[h].operations {
+                if let Op::Phi { dest, sources } = op {
+                    if *dest == i_phi {
+                        let mut outside_src = None;
+                        let mut back_ok = true;
+                        for &(pb, sr) in sources {
+                            if pb.0 == pre {
+                                outside_src = Some(sr);
+                            } else if loop_set.contains(&pb.0) {
+                                let step_ok = add_defs.get(&sr).is_some_and(|&(a, b)| {
+                                    (a == i_phi && const_u64[b.0] == Some(1))
+                                        || (b == i_phi && const_u64[a.0] == Some(1))
+                                });
+                                if !step_ok {
+                                    back_ok = false;
+                                    break;
+                                }
+                            } else {
+                                back_ok = false;
+                                break;
+                            }
+                        }
+                        if let Some(init_r) = outside_src {
+                            if back_ok {
+                                i_phi_ok = true;
+                                i_init_is_zero = const_u64[init_r.0] == Some(0);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if !i_phi_ok {
+                continue;
+            }
+
+            // Collect candidate zero-initialized accumulator Phis in `h`:
+            // maps `acc_phi -> single_backedge_update_reg`.
+            let mut zero_acc_phis: HashMap<Reg, Reg> = HashMap::new();
+            if i_init_is_zero {
+                for op in &func.blocks[h].operations {
+                    if let Op::Phi { dest, sources } = op {
+                        if func.kinds[dest.0] != ValueShape::U64 || *dest == i_phi {
+                            continue;
+                        }
+                        let mut init_zero = false;
+                        let mut back_reg: Option<Reg> = None;
+                        let mut ok = true;
+                        for &(pb, sr) in sources {
+                            if pb.0 == pre {
+                                init_zero = const_u64[sr.0] == Some(0);
+                            } else if loop_set.contains(&pb.0) {
+                                match back_reg {
+                                    None => back_reg = Some(sr),
+                                    Some(prev) if prev == sr => {}
+                                    _ => { ok = false; break; }
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && init_zero {
+                            if let Some(br) = back_reg {
+                                zero_acc_phis.insert(*dest, br);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scan for guardable U64 additions inside the loop.
+            let mut inv_guards: Vec<Reg> = Vec::new();
+            let mut acc_min_limit: Option<u64> = None;
+            let mut fast_guarded_dests: Vec<Reg> = Vec::new();
+            let mut always_safe_dests: Vec<Reg> = Vec::new();
+
+            let mut sorted_loop: Vec<usize> = loop_set.iter().copied().collect();
+            sorted_loop.sort_unstable();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    let Op::Binary { dest, op: Binary::Add, left, right } = op else { continue; };
+                    if func.kinds[dest.0] != ValueShape::U64 || already_safe.contains(dest) {
+                        continue;
+                    }
+                    // Case A: i_phi + inv
+                    if *left == i_phi && is_loop_inv(*right) {
+                        if !inv_guards.contains(right) {
+                            inv_guards.push(*right);
+                        }
+                        fast_guarded_dests.push(*dest);
+                        continue;
+                    }
+                    if *right == i_phi && is_loop_inv(*left) {
+                        if !inv_guards.contains(left) {
+                            inv_guards.push(*left);
+                        }
+                        fast_guarded_dests.push(*dest);
+                        continue;
+                    }
+                    // Case B: acc_phi + term
+                    let acc_term = if zero_acc_phis.get(left) == Some(dest) {
+                        Some(*right)
+                    } else if zero_acc_phis.get(right) == Some(dest) {
+                        Some(*left)
+                    } else {
+                        None
+                    };
+                    if let Some(term) = acc_term {
+                        if let Some((_, max_term)) = u64_ranges.regs[term.0] {
+                            if max_term == 1 {
+                                always_safe_dests.push(*dest);
+                            } else if max_term > 1 && max_term < u64::MAX {
+                                let lim = u64::MAX / max_term;
+                                acc_min_limit = Some(match acc_min_limit {
+                                    Some(prev) => prev.min(lim),
+                                    None => lim,
+                                });
+                                fast_guarded_dests.push(*dest);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &r in &always_safe_dests {
+                guarded_safe.insert(r);
+            }
+            handled_headers.insert(h);
+
+            if fast_guarded_dests.is_empty() {
+                continue;
+            }
+
+            // Duplicate loop blocks for the guarded fast path.
+            let mut block_map: HashMap<usize, usize> = HashMap::new();
+            let mut reg_map: HashMap<Reg, Reg> = HashMap::new();
+            for &b in &sorted_loop {
+                let new_b = func.blocks.len() + block_map.len();
+                block_map.insert(b, new_b);
+                for op in &func.blocks[b].operations {
+                    for r in defined_register_iter(op) {
+                        let nr = Reg(func.kinds.len());
+                        func.kinds.push(func.kinds[r.0].clone());
+                        reg_map.insert(r, nr);
+                    }
+                }
+            }
+            let fast_h = block_map[&h];
+            handled_headers.insert(fast_h);
+
+            let mut fast_blocks_vec: Vec<BasicBlock> = Vec::with_capacity(sorted_loop.len());
+            for &b in &sorted_loop {
+                let mut cloned_blk = func.blocks[b].clone();
+                for op in &mut cloned_blk.operations {
+                    remap_op_regs(op, &reg_map, Some(&block_map));
+                }
+                match &mut cloned_blk.exit {
+                    Some(Exit::Jump(t)) => {
+                        if let Some(&nt) = block_map.get(&t.0) {
+                            *t = MirBlock(nt);
+                        }
+                    }
+                    Some(Exit::Branch { condition, yes, no }) => {
+                        remap_reg(condition, &reg_map);
+                        if let Some(&ny) = block_map.get(&yes.0) {
+                            *yes = MirBlock(ny);
+                        }
+                        if let Some(&nn) = block_map.get(&no.0) {
+                            *no = MirBlock(nn);
+                        }
+                    }
+                    _ => {}
+                }
+                fast_blocks_vec.push(cloned_blk);
+            }
+            let fast_block_set: HashSet<usize> = block_map.values().copied().collect();
+            func.blocks.extend(fast_blocks_vec);
+
+            // Emit preheader guard block chain.
+            let total_guards = inv_guards.len() + usize::from(acc_min_limit.is_some());
+            let first_guard_idx = func.blocks.len();
+            let mut guard_indices = Vec::with_capacity(total_guards);
+            for gi in 0..total_guards {
+                let gb_idx = first_guard_idx + gi;
+                guard_indices.push(gb_idx);
+                let next_yes = if gi + 1 < total_guards {
+                    MirBlock(first_guard_idx + gi + 1)
+                } else {
+                    MirBlock(fast_h)
+                };
+                let mut ops = Vec::new();
+                let cond_reg = if gi < inv_guards.len() {
+                    let inv = inv_guards[gi];
+                    let r_max = Reg(func.kinds.len());
+                    func.kinds.push(ValueShape::U64);
+                    let r_rem = Reg(func.kinds.len());
+                    func.kinds.push(ValueShape::U64);
+                    let r_ok = Reg(func.kinds.len());
+                    func.kinds.push(ValueShape::Bool);
+                    ops.push(Op::Const { dest: r_max, value: Value::U64(u64::MAX) });
+                    ops.push(Op::Binary { dest: r_rem, op: Binary::Subtract, left: r_max, right: inv });
+                    ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_rem });
+                    r_ok
+                } else {
+                    let lim = acc_min_limit.unwrap();
+                    let r_lim = Reg(func.kinds.len());
+                    func.kinds.push(ValueShape::U64);
+                    let r_ok = Reg(func.kinds.len());
+                    func.kinds.push(ValueShape::Bool);
+                    ops.push(Op::Const { dest: r_lim, value: Value::U64(lim) });
+                    ops.push(Op::Binary { dest: r_ok, op: Binary::LessEqual, left: n_reg, right: r_lim });
+                    r_ok
+                };
+                func.blocks.push(BasicBlock {
+                    operations: ops,
+                    exit: Some(Exit::Branch {
+                        condition: cond_reg,
+                        yes: next_yes,
+                        no: MirBlock(h),
+                    }),
+                });
+            }
+
+            // Redirect preheader -> first guard block.
+            func.blocks[pre].exit = Some(Exit::Jump(MirBlock(guard_indices[0])));
+
+            // Patch slow_h Phis: replace `(pre, src)` with `(gb, src)` for each guard block.
+            for op in &mut func.blocks[h].operations {
+                if let Op::Phi { sources, .. } = op {
+                    let mut new_sources = Vec::with_capacity(sources.len() + guard_indices.len());
+                    for &(pb, sr) in sources.iter() {
+                        if pb.0 == pre {
+                            for &gb in &guard_indices {
+                                new_sources.push((MirBlock(gb), sr));
+                            }
+                        } else {
+                            new_sources.push((pb, sr));
+                        }
+                    }
+                    *sources = new_sources;
+                }
+            }
+
+            // Patch fast_h Phis: replace `(pre, src)` with `(last_guard, src)`.
+            let last_guard = *guard_indices.last().unwrap();
+            for op in &mut func.blocks[fast_h].operations {
+                if let Op::Phi { sources, .. } = op {
+                    for (pb, _) in sources.iter_mut() {
+                        if pb.0 == pre {
+                            *pb = MirBlock(last_guard);
+                        }
+                    }
+                }
+            }
+
+            // Patch existing Phis in exit_block to include `fast_h`.
+            for op in &mut func.blocks[exit_block.0].operations {
+                if let Op::Phi { sources, .. } = op {
+                    if let Some(&(_, sr)) = sources.iter().find(|(pb, _)| pb.0 == h) {
+                        let fast_sr = reg_map.get(&sr).copied().unwrap_or(sr);
+                        sources.push((MirBlock(fast_h), fast_sr));
+                    }
+                }
+            }
+
+            // Find any loop-defined registers used outside both loop versions and merge them at exit_block.
+            let mut live_out: Vec<Reg> = Vec::new();
+            let mut live_out_seen: HashSet<Reg> = HashSet::new();
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                if loop_set.contains(&bi) || fast_block_set.contains(&bi) || guard_indices.contains(&bi) {
+                    continue;
+                }
+                for op in &blk.operations {
+                    if matches!(op, Op::Phi { .. }) && bi == exit_block.0 {
+                        continue;
+                    }
+                    for r in operand_iter(op) {
+                        if reg_map.contains_key(&r) && live_out_seen.insert(r) {
+                            live_out.push(r);
+                        }
+                    }
+                }
+                match &blk.exit {
+                    Some(Exit::Branch { condition, .. }) if reg_map.contains_key(condition) => {
+                        if live_out_seen.insert(*condition) { live_out.push(*condition); }
+                    }
+                    Some(Exit::Return(r)) if reg_map.contains_key(r) => {
+                        if live_out_seen.insert(*r) { live_out.push(*r); }
+                    }
+                    Some(Exit::ReturnCaptured { reply, values }) => {
+                        for r in reply.iter().chain(values.iter()) {
+                            if reg_map.contains_key(r) && live_out_seen.insert(*r) {
+                                live_out.push(*r);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !live_out.is_empty() {
+                let mut merge_map: HashMap<Reg, Reg> = HashMap::new();
+                let mut new_phis: Vec<Op> = Vec::with_capacity(live_out.len());
+                for r in live_out {
+                    let r_merged = Reg(func.kinds.len());
+                    func.kinds.push(func.kinds[r.0].clone());
+                    merge_map.insert(r, r_merged);
+                    new_phis.push(Op::Phi {
+                        dest: r_merged,
+                        sources: vec![(MirBlock(h), r), (MirBlock(fast_h), reg_map[&r])],
+                    });
+                }
+                let added = new_phis.len();
+                let mut existing = std::mem::take(&mut func.blocks[exit_block.0].operations);
+                new_phis.append(&mut existing);
+                func.blocks[exit_block.0].operations = new_phis;
+
+                for (bi, blk) in func.blocks.iter_mut().enumerate() {
+                    if loop_set.contains(&bi) || fast_block_set.contains(&bi) || guard_indices.contains(&bi) {
+                        continue;
+                    }
+                    let skip = if bi == exit_block.0 { added } else { 0 };
+                    replace_uses_in_block(blk, skip, &merge_map);
+                }
+            }
+
+            for r in fast_guarded_dests {
+                guarded_safe.insert(reg_map[&r]);
+            }
+            for r in always_safe_dests {
+                if let Some(&fr) = reg_map.get(&r) {
+                    guarded_safe.insert(fr);
+                }
+            }
+            versioned_any = true;
+            break;
+        }
+        if !versioned_any {
+            break;
+        }
+    }
+
+    guarded_safe
 }

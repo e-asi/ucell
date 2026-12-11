@@ -1969,6 +1969,7 @@ impl CompiledProgram {
         // Simplify multi-block CFGs (jump-threading boolean Phi chains, binary const-index CSE)
         // before Cranelift lowering so inlining and bounds-check elision see tight dominator chains.
         let mut simplified_storage: HashMap<&str, Function> = HashMap::new();
+        let mut guarded_safe_map: HashMap<&str, std::collections::HashSet<celc_mir::nested::Reg>> = HashMap::new();
         for (&fname, &orig) in &by_name {
             if orig.blocks.len() >= 3 {
                 let mut cloned = orig.clone();
@@ -1988,6 +1989,11 @@ impl CompiledProgram {
                         }
                         changed = true;
                     }
+                }
+                let guarded = branches::version_u64_overflow_guarded_loops(&mut cloned, &by_name);
+                if !guarded.is_empty() {
+                    changed = true;
+                    guarded_safe_map.insert(fname, guarded);
                 }
                 if changed {
                     simplified_storage.insert(fname, cloned);
@@ -2060,6 +2066,7 @@ impl CompiledProgram {
                 &mut clone_shapes,
                 use_host_cells.then_some(&mut host_heap_ops),
                 &mut host_calls,
+                guarded_safe_map.get(name),
             )?;
             frame_sizes.insert(name, frame_bytes);
             // Both ABIs use one slot per carrier, but only the host ABI retains
