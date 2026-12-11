@@ -93,7 +93,9 @@ impl Parser<'_> {
             }
             Expr::Call { callee, arguments } if arguments.is_empty() => {
                 let Expr::Variable(symbol) = callee.as_ref() else { return Err("const requires a compile-time expression".into()); };
-                let getter = self.constants.values().find(|function| function.name == *symbol)
+                let getter = crate::constant_name(symbol)
+                    .and_then(|name| self.constants.get(name))
+                    .filter(|function| function.name == *symbol)
                     .ok_or("const cannot call a function")?;
                 let [Statement::Return(Some(value))] = getter.body.as_slice() else { return Err("invalid constant definition".into()); };
                 (getter.output.clone().ok_or("missing constant type")?, value.clone())
@@ -141,6 +143,21 @@ impl Parser<'_> {
                 let inferred_left = wide::inferred_kind(right).map(|width| kind(width.name()));
                 let hint = hint.or_else(|| wide::is_literal(left).then_some(inferred_left.as_ref()).flatten());
                 let (ty, left) = self.fold_constant(left, hint)?;
+                if (operator == "&&" && matches!(left, Expr::Boolean(false)))
+                    || (operator == "||" && matches!(left, Expr::Boolean(true)))
+                {
+                    match self.fold_constant(right, Some(&ty)) {
+                        Ok(_) => return Ok((kind("bool"), left)),
+                        Err(e) if e.contains("division by zero")
+                            || e.contains("remainder by zero")
+                            || e.contains("arithmetic overflow")
+                            || e.contains("shift") =>
+                        {
+                            return Ok((kind("bool"), left));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 let (_, right) = self.fold_constant(right, Some(&ty))?;
                 Self::fold_constant_binary(operator, ty, left, right)?
             }

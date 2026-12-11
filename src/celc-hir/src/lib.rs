@@ -1068,6 +1068,13 @@ impl Context<'_>{
     let Expr::Variable(name)=callee.as_ref() else{
      self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
     };
+    if name==celc_parser::list_patterns::VARIANT_PROBE{
+     if let [value]=arguments.as_slice(){
+      return self.resolve(value);
+     }
+     self.diagnostics.push(err("PatternTypeMismatch","variant probe requires a single subject"));
+     return Ty::Other("<error>".into());
+    }
     if name==celc_parser::list_patterns::MATCH_UNWRAP{
      if let Some((value,variant))=celc_parser::list_patterns::unwrap_arguments(arguments){
       let ty=self.resolve(value);

@@ -818,10 +818,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
         }),
         ("delete_object", [row]) => Ok(Value::Bool(table.delete_object(&value_to_row(schema, row)?))),
         ("insert_u64_4", [Value::U64(c0), Value::U64(c1), Value::U64(c2), Value::U64(c3)]) => {
-            if schema.var_count != 0
-                || schema.fixed_count != 4
-                || !schema.cols.iter().all(|c| matches!(c.slot, ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. }))
-            {
+            if !table.is_u64_4_schema() {
                 return Err("ets insert_u64_4 requires a 4-column u64/i64 fixed scalar schema".into());
             }
             Ok(Value::Bool(table.insert(RowPayload::from_inline_fixed([*c0, *c1, *c2, *c3]))))
@@ -842,10 +839,7 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
         }
         ("update_element_u64", [Value::U64(key), Value::U64(col), Value::U64(val)]) => {
             let col_idx = *col as usize;
-            if !matches!(
-                schema.cols.get(col_idx).map(|c| c.slot),
-                Some(ColSlot::Fixed { kind: ScalarKind::U64 | ScalarKind::I64, .. })
-            ) {
+            if !table.is_u64_scalar_col(col_idx) {
                 return Err(format!("ets column {col_idx} is not a u64/i64 scalar"));
             }
             let ok = table

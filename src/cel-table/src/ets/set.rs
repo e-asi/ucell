@@ -57,7 +57,7 @@ impl SetShard {
         loop {
             let e = next_version.fetch_add(1, Ordering::Relaxed);
             if e != 0 {
-                return (e << 32) | 1;
+                return (e << 32) | 2;
             }
         }
     }
@@ -211,17 +211,44 @@ impl EtsSet {
         )
     }
 
-    /// Direct-JIT single-u64-key lock-free scalar column update under shared read lock.
+    /// Shared schema check for 4-column fixed `u64`/`i64` rows (`insert_u64_4`).
+    #[inline]
+    pub fn is_u64_4_schema(&self) -> bool {
+        self.schema.var_count == 0
+            && self.schema.fixed_count == 4
+            && self.schema.cols.iter().all(|c| {
+                matches!(
+                    c.slot,
+                    ColSlot::Fixed {
+                        kind: crate::ets::ScalarKind::U64 | crate::ets::ScalarKind::I64,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Shared schema check for a single `u64`/`i64` fixed scalar column (`update_element_u64`).
+    #[inline]
+    pub fn is_u64_scalar_col(&self, col: usize) -> bool {
+        matches!(
+            self.schema.cols.get(col).map(|c| c.slot),
+            Some(ColSlot::Fixed {
+                kind: crate::ets::ScalarKind::U64 | crate::ets::ScalarKind::I64,
+                ..
+            })
+        )
+    }
+
+    /// Direct-JIT single-u64-key scalar column update under shared read lock + per-row seqlock.
     #[inline]
     pub fn update_element_u64_col(&self, key: u64, col: usize, val: u64) -> Option<bool> {
         let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
             return None;
         };
-        if self.schema.is_key_col(col) {
+        if self.schema.is_key_col(col) || !self.is_u64_scalar_col(col) {
             return None;
         }
-        let desc = self.schema.cols.get(col)?;
-        let ColSlot::Fixed { slot: val_slot, .. } = desc.slot else {
+        let ColSlot::Fixed { slot: val_slot, .. } = self.schema.cols.get(col)?.slot else {
             return None;
         };
         let h = hash_u64(key, self.seed);
@@ -233,8 +260,9 @@ impl EtsSet {
         else {
             return Some(false);
         };
+        let prev = existing.lock_seqlock();
         existing.row.fixed_atomic(val_slot as usize).store(val, Ordering::Release);
-        existing.bump_version_in_epoch(&shard.next_version);
+        existing.commit_seqlock(prev, &shard.next_version);
         Some(true)
     }
 
@@ -261,34 +289,26 @@ impl EtsSet {
         let existing = shard
             .table
             .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)?;
-        let cell = existing.row.fixed_atomic(val_slot);
-        let mut cur = cell.load(Ordering::Acquire);
-        loop {
-            let next_i64 = match kind {
-                crate::ets::ScalarKind::I64 => (cur as i64).checked_add(delta)?,
-                crate::ets::ScalarKind::U64 => {
-                    let next_u64 = if delta >= 0 {
-                        cur.checked_add(delta as u64)?
-                    } else {
-                        cur.checked_sub(delta.unsigned_abs())?
-                    };
-                    i64::try_from(next_u64).ok()?
-                }
-                _ => return None,
-            };
-            match cell.compare_exchange_weak(
-                cur,
-                next_i64 as u64,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    existing.bump_version_in_epoch(&shard.next_version);
-                    return Some(next_i64);
-                }
-                Err(actual) => { std::hint::spin_loop(); cur = actual; }
-            }
-        }
+        existing
+            .try_seqlock_write(&shard.next_version, || {
+                let cell = existing.row.fixed_atomic(val_slot);
+                let cur = cell.load(Ordering::Acquire);
+                let next_i64 = match kind {
+                    crate::ets::ScalarKind::I64 => (cur as i64).checked_add(delta).ok_or(())?,
+                    crate::ets::ScalarKind::U64 => {
+                        let next_u64 = if delta >= 0 {
+                            cur.checked_add(delta as u64).ok_or(())?
+                        } else {
+                            cur.checked_sub(delta.unsigned_abs()).ok_or(())?
+                        };
+                        i64::try_from(next_u64).map_err(|_| ())?
+                    }
+                    _ => return Err(()),
+                };
+                cell.store(next_i64 as u64, Ordering::Release);
+                Ok(next_i64)
+            })
+            .ok()
     }
 
     /// Direct-JIT 4-column fixed u64 row insert (zero `RowPayload` dispatch).
@@ -297,7 +317,7 @@ impl EtsSet {
         let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
             return None;
         };
-        if self.schema.fixed_count != 4 || self.schema.var_count != 0 {
+        if !self.is_u64_4_schema() {
             return None;
         }
         let ks = key_slot as usize;
@@ -502,8 +522,9 @@ impl EtsSet {
             else {
                 return Ok(false);
             };
+            let prev = existing.lock_seqlock();
             existing.row.fixed_atomic(slot as usize).store(*v, Ordering::Release);
-            existing.bump_version_in_epoch(&shard.next_version);
+            existing.commit_seqlock(prev, &shard.next_version);
             return Ok(true);
         }
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
@@ -577,9 +598,9 @@ impl EtsSet {
         else {
             return Err(EtsError::KeyNotFound);
         };
-        let next = existing.row.apply_counter_atomic(schema, op)?;
-        existing.bump_version_in_epoch(&shard.next_version);
-        Ok(next)
+        existing.try_seqlock_write(&shard.next_version, || {
+            existing.row.apply_counter_atomic(schema, op)
+        })
     }
 
     /// Atomic multi-column counter update with optional `default_row` inserted when key is absent
@@ -598,8 +619,9 @@ impl EtsSet {
                 .table
                 .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
             {
-                let next = existing.row.apply_counter_atomic(schema, ops[0])?;
-                existing.bump_version_in_epoch(&shard.next_version);
+                let next = existing.try_seqlock_write(&shard.next_version, || {
+                    existing.row.apply_counter_atomic(schema, ops[0])
+                })?;
                 return Ok(vec![next]);
             }
         }

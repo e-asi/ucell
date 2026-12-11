@@ -67,29 +67,50 @@ fn p1_actor_ctor_preserves_short_circuit_order() {
 }
 
 #[test]
-fn p2_map_dynamic_key_evaluated_once() {
-    let (reply, stdout) = run_program(
-        r#"
-        fn key() -> i64 {
-            print("99");
-            return 1;
-        }
+fn p2_map_dynamic_key_expression_rejected() {
+    let dynamic_case = r#"
+        fn key() -> i64 { return 1; }
         fn main() -> i64 {
             m: Map<i64, i64> = #{1 => 77};
-            r1 = case m of
+            return case m of
                 #{(key()) := v} -> v;
                 _ -> 0
             end;
-            #{(key()) := v2} = m;
-            return r1 + v2;
+        }
+    "#;
+    assert!(
+        celc_parser::parse(dynamic_case).is_err(),
+        "dynamic call expression in Map case pattern key must be rejected"
+    );
+    let dynamic_multi_col = r#"
+        key(): i64 -> 1.
+        choose(#{(key()) := v}: Map<i64, i64>, true: bool): i64 -> v;
+        choose(_: Map<i64, i64>, _: bool): i64 -> 0.
+        main(): i64 -> choose(#{1 => 42}, true).
+    "#;
+    assert!(
+        celc_parser::parse(dynamic_multi_col).is_err(),
+        "dynamic call expression in multi-column Map pattern key must be rejected"
+    );
+    // Bound variable and literal keys remain supported in both case and multi-column heads.
+    let (reply, _) = run_program(
+        r#"
+        const KEY: i64 = 1;
+        choose(#{KEY := v}: Map<i64, i64>, true: bool): i64 -> v;
+        choose(_: Map<i64, i64>, _: bool): i64 -> 0.
+        fn main() -> i64 {
+            k: i64 = 1;
+            m: Map<i64, i64> = #{1 => 77};
+            r1 = case m of
+                #{k := v} -> v;
+                _ -> 0
+            end;
+            r2 = choose(m, true);
+            return r1 + r2;
         }
         "#,
     );
     assert_eq!(reply, Some(Value::I64(154)));
-    assert_eq!(
-        stdout, "9999",
-        "each dynamic key pattern must evaluate key() once, not twice"
-    );
 }
 
 #[test]
@@ -131,4 +152,41 @@ fn lifted_generic_function_over_eight_type_params() {
         "#,
     );
     assert_eq!(reply, Some(Value::I64(100)));
+}
+
+#[test]
+fn p1_multi_col_variant_payload_head() {
+    let (reply, _) = run_program(
+        r#"
+        choose(Some(n): Option<i64>, true: bool): i64 -> n;
+        choose(Some(_): Option<i64>, false: bool): i64 -> -1;
+        choose(_: Option<i64>, _: bool): i64 -> 0.
+        main(): i64 -> choose(Some(42), true) + choose(None, true) + choose(Some(5), false) + 1.
+        "#,
+    );
+    assert_eq!(reply, Some(Value::I64(42)));
+}
+
+#[test]
+fn p2_const_bool_short_circuit_and_generic_array_33() {
+    let (reply, _) = run_program(
+        r#"
+        const A: bool = false andalso (1 / 0 == 0);
+        const B: bool = true orelse (1 / 0 == 0);
+        fn first<T>(xs: Array<T, 33>) -> T {
+            return xs[0];
+        }
+        fn main() -> i64 {
+            v = first([42; 33]);
+            if (not A) andalso B -> return v; end
+            return 0;
+        }
+        "#,
+    );
+    assert_eq!(reply, Some(Value::I64(42)));
+    // RHS type error must still be rejected even when LHS short-circuits.
+    assert!(
+        celc_parser::parse("const BAD: bool = false andalso 123; fn main() -> i64 { return 0; }").is_err(),
+        "const short-circuit must still reject non-bool RHS"
+    );
 }

@@ -94,8 +94,8 @@ fn validate_profile_type(
    celc_parser::TUPLE_TYPE if ty.arguments.len()<=celc_parser::MAX_TUPLE_FIELDS=>ty.arguments.len(),
    "Array"=>{
     if ty.arguments.len()!=2||!ty.arguments[1].arguments.is_empty()||
-      ty.arguments[1].name.parse::<usize>().map_or(true,|n|n>32){
-     return fail("generic Array requires an element and length 0..32");
+      ty.arguments[1].name.parse::<usize>().is_err(){
+     return fail("generic Array requires an element type and non-negative integer length");
     }
     return validate(&ty.arguments[0],declared,used,definitions,traits,depth+1);
    },

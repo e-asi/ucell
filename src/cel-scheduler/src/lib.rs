@@ -356,10 +356,18 @@ fn try_steal(
  // external injector. Keep local FIFO throughput, but bound consecutive local slices.
  let ext_len=shared.external.len();
  let home_ext=current&shared.ext_mask;
- if poll_external{
-  for _ in 0..3{match shared.external[home_ext].injector.steal_batch_and_pop(local){
-   Steal::Success(task)=>return Some(task),Steal::Retry=>continue,Steal::Empty=>break,
-  }}
+ if poll_external && shared.has_external_work(){
+  for offset in 0..ext_len{
+   let shard_idx=(home_ext+offset)&shared.ext_mask;
+   if (shared.external_nonempty[shard_idx>>6].load(Ordering::Relaxed)&(1u64<<(shard_idx&63)))==0{
+    continue;
+   }
+   for _ in 0..3{match shared.external[shard_idx].injector.steal_batch_and_pop(local){
+    Steal::Success(task)=>return Some(task),
+    Steal::Retry=>continue,
+    Steal::Empty=>{shared.clear_external_if_empty(shard_idx);break;}
+   }}
+  }
  }
  // When every worker has a continuously runnable task, waiting until the
  // local FIFO empties can preserve a 1-versus-many split indefinitely.
@@ -758,5 +766,34 @@ mod tests{
   }
   scheduler.shutdown();
   assert!(!scheduler.handle().enqueue(Arc::new(Counter(total))));
+ }
+
+ #[test]
+ fn three_busy_workers_do_not_starve_fourth_external_shard() {
+  struct YieldUntilStop(Arc<AtomicBool>);
+  impl Runnable for YieldUntilStop {
+   fn run(&self, _budget: usize) -> bool {
+    !self.0.load(Ordering::Relaxed)
+   }
+  }
+  let mut scheduler = Scheduler::new(3, 4);
+  let handle = scheduler.handle();
+  let stop = Arc::new(AtomicBool::new(false));
+  for _ in 0..3 {
+   assert!(handle.enqueue(Arc::new(YieldUntilStop(Arc::clone(&stop)))));
+  }
+  // Enqueue 32 external jobs across all 4 external shards (including shard 3).
+  let done = Arc::new(AtomicUsize::new(0));
+  for _ in 0..32 {
+   assert!(handle.enqueue(Arc::new(Counter(Arc::clone(&done)))));
+  }
+  let deadline = Instant::now() + Duration::from_secs(3);
+  while done.load(Ordering::Acquire) < 32 && Instant::now() < deadline {
+   thread::sleep(Duration::from_millis(5));
+  }
+  stop.store(true, Ordering::Release);
+  let completed = done.load(Ordering::Acquire);
+  scheduler.shutdown();
+  assert_eq!(completed, 32, "external jobs in non-power-of-two shards must not starve");
  }
 }

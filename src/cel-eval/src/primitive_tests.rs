@@ -1581,8 +1581,9 @@ fn main() -> i64 {
         #{k2 := v} -> v;
         _ -> 0
     end;
+    k_ab = str_concat("a", "b");
     c = case #{"ab" => 7} of
-        #{str_concat("a", "b") := v} -> v;
+        #{k_ab := v} -> v;
         _ -> 0
     end;
     assert(c == 7);

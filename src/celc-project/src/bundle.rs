@@ -220,26 +220,55 @@ pub struct CheckReport {
     pub diagnostics: Vec<CheckDiagnostic>,
 }
 
+fn hash_bytes(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h1 ^= u64::from(b);
+        *h1 = h1.wrapping_mul(0x100000001b3);
+        *h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b).wrapping_add(0x9e3779b97f4a7c15);
+    }
+}
+
 fn transitive_fingerprint(loaded: &[String], sources: &BTreeMap<String, String>) -> String {
     let mut names: Vec<&str> = loaded.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
-    for &b in env!("CARGO_PKG_VERSION").as_bytes().iter().chain(std::iter::once(&0xfeu8)) {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b).wrapping_add(0x9e3779b97f4a7c15);
+    hash_bytes(&mut h1, &mut h2, env!("CARGO_PKG_VERSION").as_bytes());
+    hash_bytes(&mut h1, &mut h2, &[0xfeu8]);
+    // Include effective layout/compiler budget configuration so changing compile limits invalidates cache.
+    const CONFIG_VARS: &[&str] = &[
+        "CEL_MAX_INLINE_BYTES",
+        "CEL_MAX_NATIVE_STACK_BYTES",
+        "CEL_MAX_HEAP_BYTES",
+        "CEL_MAX_CONTAINER_ITEMS",
+        "CEL_MAX_TYPE_DEPTH",
+        "CEL_MAX_WIRE_BYTES",
+        "CEL_MAX_WIRE_DESCRIPTOR_BYTES",
+        "CEL_MAX_WIRE_NODES",
+        "CEL_MAX_SPECIALIZATIONS",
+        "CEL_MAX_CODEC_BYTES",
+    ];
+    for var in CONFIG_VARS {
+        hash_bytes(&mut h1, &mut h2, var.as_bytes());
+        hash_bytes(&mut h1, &mut h2, b"=");
+        if let Ok(val) = std::env::var(var) {
+            hash_bytes(&mut h1, &mut h2, val.as_bytes());
+        }
+        hash_bytes(&mut h1, &mut h2, &[0xfdu8]);
     }
     let mut total_bytes: u64 = 0;
     for dep in names {
-        let src = sources.get(dep).map(String::as_str).unwrap_or("");
+        let src = sources
+            .get(dep)
+            .map(String::as_str)
+            .or_else(|| crate::standard_module(dep))
+            .unwrap_or("");
         total_bytes = total_bytes.saturating_add(src.len() as u64);
-        for &b in dep.as_bytes().iter().chain(std::iter::once(&0u8)).chain(src.as_bytes()).chain(std::iter::once(&0xffu8)) {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b).wrapping_add(0x9e3779b97f4a7c15);
-        }
+        hash_bytes(&mut h1, &mut h2, dep.as_bytes());
+        hash_bytes(&mut h1, &mut h2, &[0u8]);
+        hash_bytes(&mut h1, &mut h2, src.as_bytes());
+        hash_bytes(&mut h1, &mut h2, &[0xffu8]);
     }
     format!("{h1:016x}{h2:016x}-{total_bytes:x}")
 }

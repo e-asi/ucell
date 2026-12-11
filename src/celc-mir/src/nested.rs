@@ -311,21 +311,49 @@ fn vector_element(shape:&ValueShape)->Result<&ValueShape>{
 }
 /// Compiler-owned numeric output signatures, shared by MIR verification
 /// and native emission. These names cannot be redefined by user functions.
-pub fn intrinsic_signatures()->HashMap<String,Signature>{
+pub fn try_intrinsic_signatures()->Result<HashMap<String,Signature>>{
  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
    (name.to_owned(),Signature{parameters:vec![kind],result:None})
   ).collect();
  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
- signatures.extend(value_intrinsic_signatures());signatures
+ signatures.extend(try_value_intrinsic_signatures()?);
+ Ok(signatures)
+}
+pub fn intrinsic_signatures()->HashMap<String,Signature>{
+ try_intrinsic_signatures().unwrap_or_else(|_|{
+  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
+   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
+    (name.to_owned(),Signature{parameters:vec![kind],result:None})
+   ).collect();
+  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+  signatures.extend(value_intrinsic_signatures());
+  signatures
+ })
+}
+pub fn try_value_intrinsic_signature(name:&str)->Result<Option<Signature>>{
+ if crate::heap_codec::is_builtin(name){return Ok(crate::heap_codec::signature(name));}
+ if let Some(sig)=crate::const_table::signature(name){return Ok(Some(sig));}
+ let Some((args,result))=celc_parser::value_builtins::signature(name) else { return Ok(None); };
+ let parameters=args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().map_err(|e|Error(e.0))?;
+ let res=ValueShape::parse(&result).map_err(|e|Error(e.0))?;
+ Ok(Some(Signature{parameters,result:Some(res)}))
 }
 pub fn value_intrinsic_signature(name:&str)->Option<Signature>{
- if crate::heap_codec::is_builtin(name){return crate::heap_codec::signature(name);}
- if let Some(sig)=crate::const_table::signature(name){return Some(sig);}
- let(args,result)=celc_parser::value_builtins::signature(name)?;
- Some(Signature{parameters:args.iter().map(ValueShape::parse).collect::<std::result::Result<_,_>>().unwrap(),result:Some(ValueShape::parse(&result).unwrap())})
+ try_value_intrinsic_signature(name).ok().flatten()
 }
-pub fn value_intrinsic_signatures()->HashMap<String,Signature>{celc_parser::value_builtins::NAMES.iter().map(|name|((*name).into(),value_intrinsic_signature(name).unwrap())).collect()}
+pub fn try_value_intrinsic_signatures()->Result<HashMap<String,Signature>>{
+ let mut map=HashMap::with_capacity(celc_parser::value_builtins::NAMES.len());
+ for &name in celc_parser::value_builtins::NAMES{
+  if let Some(sig)=try_value_intrinsic_signature(name)?{
+   map.insert(name.into(),sig);
+  }
+ }
+ Ok(map)
+}
+pub fn value_intrinsic_signatures()->HashMap<String,Signature>{
+ celc_parser::value_builtins::NAMES.iter().filter_map(|&name|value_intrinsic_signature(name).map(|sig|(name.into(),sig))).collect()
+}
 /// One bounded concrete-type cache for the entire lowering unit. Type
 /// keys are structural and scoped to this program's nominal definitions.
 type ShapeCache=std::cell::RefCell<HashMap<celc_parser::Type,std::sync::Arc<ValueShape>>>;
@@ -347,7 +375,7 @@ fn signature_table(program:&Program,cache:&ShapeCache)->Result<HashMap<String,Si
   };
   cached_shape(cache,&celc_parser::Type{name:name.clone(),arguments:Vec::new()},&program.types)?;
  }
- let mut table=intrinsic_signatures();
+ let mut table=try_intrinsic_signatures()?;
  for item in &program.items{
   let Item::Function(f)=item else{
    return fail("nested native profile does not support Actor declarations");
@@ -1365,6 +1393,9 @@ impl<'program> Lower<'program>{
       }
       return Ok(dest);
      }
+     (celc_parser::list_patterns::VARIANT_PROBE,[argument])=>{
+      return self.expr(argument,expected);
+     }
      (celc_parser::list_patterns::MATCH_UNWRAP,arguments)=>{
       let (argument,name)=celc_parser::list_patterns::unwrap_arguments(arguments)
        .ok_or_else(||Error("invalid pattern extraction arguments".into()))?;
@@ -1692,6 +1723,10 @@ impl<'program> Lower<'program>{
        ValueShape::Slice(_)|ValueShape::Binary|ValueShape::Vector(_)=>kind,
        _=>return fail("indexed pattern tail requires Array, Vec, Slice or Binary"),
       });
+     }
+     celc_parser::list_patterns::VARIANT_PROBE=>{
+      let [argument]=arguments.as_slice() else { return fail("variant probe requires one argument"); };
+      return self.infer(argument);
      }
      celc_parser::list_patterns::MATCH_UNWRAP=>{
       let (argument,name)=celc_parser::list_patterns::unwrap_arguments(arguments)

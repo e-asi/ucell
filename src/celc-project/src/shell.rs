@@ -320,8 +320,23 @@ impl Snapshot {
         let mut imported_aliases = previous.map(|p| p.imported_aliases.clone()).unwrap_or_default();
         imported_aliases.extend(new_linked.aliases.iter().cloned());
         if !imported_aliases.is_empty() {
+            let mut external_nominal = HashMap::new();
+            if let Some(prev) = previous {
+                external_nominal.reserve(prev.linked_types.len());
+                for decl in &prev.linked_types {
+                    match decl.as_ref() {
+                        TypeDecl::Struct(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+                        TypeDecl::Enum(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+                    }
+                }
+                for item in &prev.linked_items {
+                    if let Item::Actor(actor) = item.as_ref() {
+                        external_nominal.insert(actor.name.clone(), actor.type_params.len());
+                    }
+                }
+            }
             new_linked.aliases = imported_aliases.clone();
-            type_aliases::expand(&mut new_linked, &mut celc_parser::ReplySelectors::new()).map_err(Error)?;
+            type_aliases::expand_with_nominal(&mut new_linked, &mut celc_parser::ReplySelectors::new(), &external_nominal).map_err(Error)?;
         }
         check_inherent_impls(new_linked.impls.iter().zip(impl_modules), &types)?;
         let prev_types_slice: &[Arc<TypeDecl>] = previous.map_or(&[], |p| p.linked_types.as_slice());
@@ -670,7 +685,19 @@ impl Snapshot {
         }
         for selector in selectors.values_mut() { *selector = rewrite_expr(selector, &resolver)?; }
         if !shell_linked.aliases.is_empty() {
-            type_aliases::expand(&mut shell_linked, selectors).map_err(Error)?;
+            let mut external_nominal = HashMap::with_capacity(self.linked_types.len());
+            for decl in &self.linked_types {
+                match decl.as_ref() {
+                    TypeDecl::Struct(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+                    TypeDecl::Enum(d) => { external_nominal.insert(d.name.clone(), d.type_params.len()); }
+                }
+            }
+            for item in &self.linked_items {
+                if let Item::Actor(actor) = item.as_ref() {
+                    external_nominal.insert(actor.name.clone(), actor.type_params.len());
+                }
+            }
+            type_aliases::expand_with_nominal(&mut shell_linked, selectors, &external_nominal).map_err(Error)?;
         }
         if !shell_linked.impls.is_empty() {
             for implementation in shell_linked.impls.iter().filter(|imp| imp.is_inherent()) {

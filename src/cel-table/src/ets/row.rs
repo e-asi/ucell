@@ -641,9 +641,85 @@ impl RowEntry {
     }
 
     #[inline(always)]
+    fn next_even_version(cur: u64, next_epoch: &AtomicU64) -> u64 {
+        let base = cur & !1u64;
+        if base == 0 || (base & 0xFFFF_FFFF) >= 0xFFFF_FFFE {
+            let e = next_epoch.fetch_add(1, AtomicOrdering::Relaxed);
+            let epoch = if e == 0 { next_epoch.fetch_add(1, AtomicOrdering::Relaxed) } else { e };
+            (epoch << 32) | 2
+        } else {
+            base + 2
+        }
+    }
+
+    /// Acquire per-row seqlock (odd version bit = write in progress) so concurrent
+    /// `snapshot_versioned()` readers never observe a new value paired with an old version
+    /// or a torn multi-column state.
+    #[inline(always)]
+    pub fn lock_seqlock(&self) -> u64 {
+        let mut cur = self.version.load(AtomicOrdering::Acquire);
+        loop {
+            if (cur & 1) != 0 {
+                std::hint::spin_loop();
+                cur = self.version.load(AtomicOrdering::Acquire);
+                continue;
+            }
+            match self.version.compare_exchange_weak(
+                cur,
+                cur | 1,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return cur,
+                Err(actual) => {
+                    std::hint::spin_loop();
+                    cur = actual;
+                }
+            }
+        }
+    }
+
+    /// Commit a seqlock-protected write by publishing the next even non-zero version.
+    #[inline(always)]
+    pub fn commit_seqlock(&self, prev_even: u64, next_epoch: &AtomicU64) {
+        let next = Self::next_even_version(prev_even, next_epoch);
+        self.version.store(next, AtomicOrdering::Release);
+    }
+
+    /// Abort a seqlock-protected write without mutating the row, restoring the prior even version.
+    #[inline(always)]
+    pub fn abort_seqlock(&self, prev_even: u64) {
+        self.version.store(prev_even, AtomicOrdering::Release);
+    }
+
+    /// Execute a fallible in-place update under the per-row seqlock.
+    #[inline(always)]
+    pub fn try_seqlock_write<T, E>(
+        &self,
+        next_epoch: &AtomicU64,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let prev = self.lock_seqlock();
+        match f() {
+            Ok(v) => {
+                self.commit_seqlock(prev, next_epoch);
+                Ok(v)
+            }
+            Err(e) => {
+                self.abort_seqlock(prev);
+                Err(e)
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn snapshot_versioned(&self) -> (u64, RowPayload) {
         loop {
             let v1 = self.version.load(AtomicOrdering::Acquire);
+            if (v1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
             let payload = self.row.to_payload();
             std::sync::atomic::fence(AtomicOrdering::Acquire);
             let v2 = self.version.load(AtomicOrdering::Acquire);
@@ -658,13 +734,7 @@ impl RowEntry {
     pub fn bump_version_in_epoch(&self, next_epoch: &AtomicU64) {
         let mut cur = self.version.load(AtomicOrdering::Acquire);
         loop {
-            let next = if cur == 0 || (cur & 0xFFFF_FFFF) == 0xFFFF_FFFF {
-                let e = next_epoch.fetch_add(1, AtomicOrdering::Relaxed);
-                let epoch = if e == 0 { next_epoch.fetch_add(1, AtomicOrdering::Relaxed) } else { e };
-                (epoch << 32) | 1
-            } else {
-                cur + 1
-            };
+            let next = Self::next_even_version(cur, next_epoch);
             match self.version.compare_exchange_weak(
                 cur,
                 next,
@@ -679,17 +749,19 @@ impl RowEntry {
 
     #[inline(always)]
     pub fn bump_version_atomic(&self) -> u64 {
-        let prev = self.version.fetch_add(1, AtomicOrdering::AcqRel);
-        if prev == u64::MAX {
-            let _ = self.version.compare_exchange(
-                0,
-                1,
+        let mut cur = self.version.load(AtomicOrdering::Acquire);
+        loop {
+            let base = cur & !1u64;
+            let next = if base >= u64::MAX - 2 { 2 } else { base + 2 };
+            match self.version.compare_exchange_weak(
+                cur,
+                next,
                 AtomicOrdering::AcqRel,
-                AtomicOrdering::Relaxed,
-            );
-            1
-        } else {
-            prev + 1
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
         }
     }
 }

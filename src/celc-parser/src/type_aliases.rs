@@ -250,15 +250,32 @@ pub(super) fn constant_type<'a>(ty: &Type, aliases: impl Iterator<Item = &'a Typ
 
 /// Resolve all type occurrences after name resolution and erase aliases.
 pub fn expand(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(), String> {
+    expand_with_nominal(program, selectors, &HashMap::new())
+}
+
+/// Resolve all type occurrences with additional pre-loaded nominal types (e.g. Shell snapshot).
+pub fn expand_with_nominal(
+    program: &mut Program,
+    selectors: &mut ReplySelectors,
+    external_nominal: &HashMap<String, usize>,
+) -> Result<(), String> {
     super::call_lowering::finalize_calls(program)?;
-    expand_after_calls(program, selectors)
+    expand_after_calls_with_nominal(program, selectors, external_nominal)
 }
 
 pub(super) fn expand_after_calls(program: &mut Program, selectors: &mut ReplySelectors) -> Result<(), String> {
+    expand_after_calls_with_nominal(program, selectors, &HashMap::new())
+}
+
+fn expand_after_calls_with_nominal(
+    program: &mut Program,
+    selectors: &mut ReplySelectors,
+    external_nominal: &HashMap<String, usize>,
+) -> Result<(), String> {
     ast_budget::validate_program(program).map_err(|e|e.message)?;
     if program.aliases.is_empty() { super::record_lowering::finalize_records(program)?;return super::lc_sugar_ext::finalize_defers(program); }
     let definitions = std::mem::take(&mut program.aliases);
-    let mut nominal = HashMap::new();
+    let mut nominal: HashMap<String, usize> = external_nominal.clone();
     for decl in &program.types {
         match decl {
             TypeDecl::Struct(decl) => nominal.insert(decl.name.clone(), decl.type_params.len()),

@@ -36,6 +36,7 @@ struct Image {
     atom_exports: HashMap<(AtomId, u8), AtomExport>,
     exports: Vec<String>,
     managed: Option<celc_parser::Program>,
+    managed_exports: std::collections::HashSet<(String, usize)>,
     dependencies: Vec<String>,
 }
 impl Image {
@@ -62,12 +63,17 @@ fn apply_image(
     options: owned_async::Options,
     result_shape: Option<&ValueShape>,
 ) -> Result<Value> {
-    if image.managed.is_some() && function.as_str() != "module_info" {
-        return Err("dynamic apply requires a synchronous module".into());
-    }
-    let entry = image
-        .resolve_atom(function, elements.len())
-        .ok_or("function is private, generic, missing or arity differs")?;
+    let entry = match image.resolve_atom(function, elements.len()) {
+        Some(entry) => entry,
+        None => {
+            if image.managed.is_some()
+                && image.managed_exports.contains(&(function.as_str().to_owned(), elements.len()))
+            {
+                return Err("dynamic apply requires a synchronous module".into());
+            }
+            return Err("function is private, generic, missing or arity differs".into());
+        }
+    };
     let (symbol, sig) = (entry.symbol.as_str(), &entry.sig);
     let flavor = term::TermFlavor::from_result_shape(result_shape);
     let mut call_args = Vec::with_capacity(elements.len());
@@ -93,6 +99,138 @@ fn apply_image(
         (None, None) => Ok(term::term_nil()),
         _ => Err("invalid return value".into()),
     }
+}
+
+fn collect_stmt_refs(stmts: &[celc_parser::Statement], out: &mut std::collections::HashSet<String>) {
+    fn walk_expr(expr: &celc_parser::Expr, out: &mut std::collections::HashSet<String>) {
+        if let celc_parser::Expr::Variable(name) = expr {
+            out.insert(name.clone());
+        }
+        let mut cloned = expr.clone();
+        celc_parser::ast_walk::children(&mut cloned, &mut |child| walk_expr(child, out));
+    }
+    for stmt in stmts {
+        match stmt {
+            celc_parser::Statement::Let { value, .. }
+            | celc_parser::Statement::Return(Some(value))
+            | celc_parser::Statement::Expr(value) => walk_expr(value, out),
+            celc_parser::Statement::Return(None)
+            | celc_parser::Statement::Break
+            | celc_parser::Statement::Continue => {}
+            celc_parser::Statement::If { condition, then_body, else_body } => {
+                walk_expr(condition, out);
+                collect_stmt_refs(then_body, out);
+                collect_stmt_refs(else_body, out);
+            }
+            celc_parser::Statement::While { condition, body } => {
+                walk_expr(condition, out);
+                collect_stmt_refs(body, out);
+            }
+            celc_parser::Statement::For { iterable, body, .. } => {
+                walk_expr(iterable, out);
+                collect_stmt_refs(body, out);
+            }
+            celc_parser::Statement::Match { scrutinee, arms } => {
+                walk_expr(scrutinee, out);
+                for arm in arms {
+                    collect_stmt_refs(&arm.body, out);
+                }
+            }
+            celc_parser::Statement::Block(inner) => collect_stmt_refs(inner, out),
+        }
+    }
+}
+
+fn extract_sync_subgraph(
+    ast: &celc_parser::Program,
+    exports_set: &std::collections::HashSet<String>,
+) -> (celc_parser::Program, std::collections::HashSet<(String, usize)>) {
+    let mut non_sync: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut reverse_edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &ast.items {
+        match item {
+            Item::Actor(a) => {
+                all_syms.insert(a.name.clone());
+                non_sync.insert(a.name.clone());
+            }
+            Item::Function(f) => {
+                if f.name == "__cel_code_check" {
+                    continue;
+                }
+                all_syms.insert(f.name.clone());
+            }
+        }
+    }
+    for item in &ast.items {
+        let Item::Function(f) = item else { continue };
+        if f.name == "__cel_code_check" {
+            continue;
+        }
+        let mut refs = std::collections::HashSet::new();
+        collect_stmt_refs(&f.body, &mut refs);
+        for target in refs {
+            if all_syms.contains(&target) {
+                reverse_edges.entry(target).or_default().push(f.name.clone());
+            }
+        }
+        if f.is_async {
+            non_sync.insert(f.name.clone());
+            continue;
+        }
+        let probe = celc_parser::Program {
+            module: None,
+            imports: Vec::new(),
+            types: Vec::new(),
+            aliases: Vec::new(),
+            traits: Vec::new(),
+            impls: Vec::new(),
+            items: vec![Item::Function(f.clone())],
+            spans: Default::default(),
+        };
+        if celc_actor::local_actor::uses_operations(&probe, false) {
+            non_sync.insert(f.name.clone());
+        }
+    }
+    let mut worklist: Vec<String> = non_sync.iter().cloned().collect();
+    while let Some(sym) = worklist.pop() {
+        if let Some(callers) = reverse_edges.get(&sym) {
+            for caller in callers {
+                if non_sync.insert(caller.clone()) {
+                    worklist.push(caller.clone());
+                }
+            }
+        }
+    }
+    let mut managed_exports = std::collections::HashSet::new();
+    let mut sync_items = Vec::new();
+    for item in &ast.items {
+        let Item::Function(f) = item else { continue };
+        if f.name == "__cel_code_check" {
+            continue;
+        }
+        if non_sync.contains(&f.name) {
+            if exports_set.contains(&f.name) {
+                managed_exports.insert((
+                    celc_parser::call_lowering::base_name(&f.name).to_owned(),
+                    f.params.len(),
+                ));
+            }
+        } else {
+            sync_items.push(Item::Function(f.clone()));
+        }
+    }
+    let sync_prog = celc_parser::Program {
+        module: ast.module.clone(),
+        imports: Vec::new(),
+        types: ast.types.clone(),
+        aliases: ast.aliases.clone(),
+        traits: ast.traits.clone(),
+        impls: ast.impls.clone(),
+        items: sync_items,
+        spans: ast.spans.clone(),
+    };
+    (sync_prog, managed_exports)
 }
 
 struct ModuleSlot {
@@ -174,12 +312,14 @@ pub(crate) fn attach_live(
         }) else {
             return DynamicApplyPlan::LoadNeeded;
         };
-        if image.managed.is_some() && fn_atom.as_str() != "module_info" {
-            return DynamicApplyPlan::Immediate(Err(
-                "dynamic apply requires a synchronous module".into(),
-            ));
-        }
         let Some(entry) = image.resolve_atom(*fn_atom, elements.len()) else {
+            if image.managed.is_some()
+                && image.managed_exports.contains(&(fn_atom.as_str().to_owned(), elements.len()))
+            {
+                return DynamicApplyPlan::Immediate(Err(
+                    "dynamic apply requires a synchronous module".into(),
+                ));
+            }
             return DynamicApplyPlan::Immediate(Err(
                 "function is private, generic, missing or arity differs".into(),
             ));
@@ -331,6 +471,7 @@ impl Server {
         exports_set: std::collections::HashSet<String>,
         dependencies: Vec<String>,
     ) -> Result<Image> {
+        let mut managed_exports = std::collections::HashSet::new();
         let managed = if ast.items.iter().any(|i| {
             matches!(
                 i,
@@ -349,25 +490,57 @@ impl Server {
             };
             crate::asynchronous::check_library(ast.clone(), "__cel_code_check", &runtime)
                 .map_err(diagnostics)?;
-            // Metadata functions are pure and can be called without a scheduler or live Actor.
-            let mut reflection =
-                celc_parser::parse("").map_err(|_| "invalid reflection image")?;
-            reflection.types = ast.types.clone();
-            reflection.items.extend(
-                ast.items
-                    .iter()
-                    .filter(|item| {
-                        matches!(item, Item::Function(f)
-                            if celc_parser::call_lowering::base_name(&f.name) == "module_info" && f.params.len() <= 1)
-                    })
-                    .cloned(),
-            );
-            Some(std::mem::replace(&mut ast, reflection))
+            // Partition module functions by reachability to async/actor/IO operations so pure
+            // synchronous exports (e.g. filename:basename) remain dynamically callable via apply.
+            let (sync_prog, non_sync_exports) = extract_sync_subgraph(&ast, &exports_set);
+            managed_exports = non_sync_exports;
+            Some(std::mem::replace(&mut ast, sync_prog))
         } else {
             None
         };
-        let ast = crate::prepare(ast, crate::Mode::Program, false).map_err(diagnostics)?;
-        let mir = celc_mir::nested::lower(&ast).map_err(|e| e.0)?;
+        let (ast, mir) = match crate::prepare(ast, crate::Mode::Program, false)
+            .map_err(diagnostics)
+            .and_then(|prepared| {
+                let mir = celc_mir::nested::lower(&prepared).map_err(|e| e.0)?;
+                Ok((prepared, mir))
+            }) {
+            Ok(pair) => pair,
+            Err(_err) if managed.is_some() => {
+                // Fallback for mixed modules whose synchronous subgraph contains constructs
+                // unsupported by the sync-only lowering: keep module_info reflection callable.
+                let full = managed.as_ref().unwrap();
+                for item in &full.items {
+                    if let Item::Function(f) = item {
+                        if exports_set.contains(&f.name)
+                            && celc_parser::call_lowering::base_name(&f.name) != "module_info"
+                        {
+                            managed_exports.insert((
+                                celc_parser::call_lowering::base_name(&f.name).to_owned(),
+                                f.params.len(),
+                            ));
+                        }
+                    }
+                }
+                let mut reflection =
+                    celc_parser::parse("").map_err(|_| "invalid reflection image")?;
+                reflection.types = full.types.clone();
+                reflection.items.extend(
+                    full.items
+                        .iter()
+                        .filter(|item| {
+                            matches!(item, Item::Function(f)
+                                if celc_parser::call_lowering::base_name(&f.name) == "module_info" && f.params.len() <= 1)
+                        })
+                        .cloned(),
+                );
+                let prepared =
+                    crate::prepare(reflection, crate::Mode::Program, false).map_err(diagnostics)?;
+                let mir = celc_mir::nested::lower(&prepared).map_err(|e| e.0)?;
+                (prepared, mir)
+            }
+            Err(err) => return Err(err),
+        };
+        let _ = ast;
         let signatures: HashMap<String, Signature> = mir
             .iter()
             .filter(|f| exports_set.contains(&f.name))
@@ -417,6 +590,7 @@ impl Server {
             atom_exports,
             exports,
             managed,
+            managed_exports,
             dependencies,
         })
     }
@@ -667,17 +841,46 @@ impl Server {
                     return Err("function_exported expects module, function and arity".into());
                 };
                 let arity = usize::try_from(*arity).unwrap_or(usize::MAX);
-                let found = self
-                    .images
-                    .get(name)
-                    .is_some_and(|slot| slot.current.resolve_symbol(function, arity).is_some());
+                if !self.images.contains_key(name)
+                    && (self.linked.iter().any(|s| s == name)
+                        || self
+                            .images
+                            .values()
+                            .any(|slot| slot.current.dependencies.iter().any(|s| s == name)))
+                {
+                    if let Ok(image) = self.compile(name) {
+                        self.publish_image(name, image);
+                    }
+                }
+                let found = self.images.get(name).is_some_and(|slot| {
+                    slot.current.resolve_symbol(function, arity).is_some()
+                        || slot
+                            .current
+                            .managed_exports
+                            .contains(&(function.clone(), arity))
+                });
                 return Ok(Value::Bool(found));
             }
             "std::code::exports" => {
+                if !self.images.contains_key(name)
+                    && (self.linked.iter().any(|s| s == name)
+                        || self
+                            .images
+                            .values()
+                            .any(|slot| slot.current.dependencies.iter().any(|s| s == name)))
+                {
+                    if let Ok(image) = self.compile(name) {
+                        self.publish_image(name, image);
+                    }
+                }
                 let Some(slot) = self.images.get(name) else {
                     return Err(format!("module not loaded: {name}"));
                 };
-                return Ok(strings(slot.current.exports.iter().cloned()));
+                let mut all: BTreeSet<String> = slot.current.exports.iter().cloned().collect();
+                for (fname, arity) in &slot.current.managed_exports {
+                    all.insert(format!("{fname}/{arity}"));
+                }
+                return Ok(strings(all.into_iter()));
             }
             "std::code::soft_purge" => {
                 let Some(slot) = self.images.get_mut(name) else {

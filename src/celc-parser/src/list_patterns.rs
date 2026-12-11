@@ -831,6 +831,9 @@ impl Parser<'_> {
             while !self.eat("}") {
                 let raw = self.expression(3)?;
                 let key = literal_key(raw.clone()).unwrap_or(raw);
+                if !is_allowed_map_pattern_key(&key) {
+                    return self.fail("Map pattern key must be a literal, constant, or bound variable; dynamic expressions are not allowed");
+                }
                 if entries.iter().any(|(old, _)| old == &key) { return self.fail("duplicate Map pattern key"); }
                 self.expect(":=")?;
                 entries.push((key, self.list_element_pattern(depth + 1)?));
@@ -1954,6 +1957,29 @@ fn hoist_dynamic_map_keys(element: &mut ListElement, prefix: &mut Vec<Statement>
         | ListElement::String(_)
         | ListElement::Char(_)
         | ListElement::Binary(_) => {}
+    }
+}
+
+fn is_allowed_map_pattern_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_)
+        | Expr::UnsignedInteger(_)
+        | Expr::WideInteger(_)
+        | Expr::Float(_)
+        | Expr::Boolean(_)
+        | Expr::String(_)
+        | Expr::Atom(_)
+        | Expr::Char(_)
+        | Expr::Variable(_) => true,
+        Expr::Group(inner) => is_allowed_map_pattern_key(inner),
+        Expr::Call { callee, arguments } if arguments.is_empty() => {
+            matches!(callee.as_ref(), Expr::Variable(sym) if crate::constant_name(sym).is_some())
+        }
+        Expr::Unary { operator, operand } if operator == "-" || operator == "+" => matches!(
+            operand.as_ref(),
+            Expr::Integer(_) | Expr::UnsignedInteger(_) | Expr::WideInteger(_) | Expr::Float(_)
+        ),
+        _ => false,
     }
 }
 

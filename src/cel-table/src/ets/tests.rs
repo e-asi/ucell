@@ -622,3 +622,43 @@ fn ordered_set_concurrent_delete_all_objects_preserves_len_and_consistency() {
     let walked = tbl.select(&RowFilter::True, 100_000).len();
     assert_eq!(tbl.len(), walked);
 }
+
+#[test]
+fn seqlock_versioned_read_never_pairs_new_value_with_old_version() {
+    let schema = Arc::new(RowSchema::new(
+        &[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)],
+        0,
+    ));
+    let set = Arc::new(EtsSet::new(Arc::clone(&schema)));
+    set.insert(RowPayload::build(&schema, &[1, 0], &[]).unwrap());
+    let writer_set = Arc::clone(&set);
+    let writer = std::thread::spawn(move || {
+        for v in 1u64..=50_000 {
+            assert_eq!(writer_set.update_element_u64_col(1, 1, v), Some(true));
+        }
+    });
+    let mut last_ver = 0u64;
+    let mut last_val = 0u64;
+    let mut seen = std::collections::HashMap::new();
+    while !writer.is_finished() {
+        let (ver, row) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+        let val = row.fixed_at(1);
+        assert_eq!(ver & 1, 0, "published version must be even");
+        if let Some(&prev_val) = seen.get(&ver) {
+            assert_eq!(
+                prev_val, val,
+                "same version {ver} observed two different values: {prev_val} vs {val}"
+            );
+        } else {
+            seen.insert(ver, val);
+        }
+        if ver == last_ver {
+            assert_eq!(val, last_val, "value changed without version bump");
+        } else {
+            assert!(val >= last_val, "value regressed across newer version");
+        }
+        last_ver = ver;
+        last_val = val;
+    }
+    writer.join().unwrap();
+}
