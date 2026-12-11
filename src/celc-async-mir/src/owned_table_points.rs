@@ -15,6 +15,12 @@ const POINTS: &[TablePoint] = &[
     // std::table point operations
     TablePoint { name: "std::table::new", stub: "__cel_owned_async_table_new", module: "table", operation: "new", arguments: 2, output: "u64" },
     TablePoint { name: "std::table::new_unbounded", stub: "__cel_owned_async_table_new_unbounded", module: "table", operation: "new_unbounded", arguments: 0, output: "u64" },
+    TablePoint { name: "std::table::whereis", stub: "__cel_owned_async_table_whereis", module: "table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::ordered_set_table::whereis", stub: "__cel_owned_async_ord_whereis", module: "ordered_set_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::cache_table::whereis", stub: "__cel_owned_async_cache_whereis", module: "cache_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::bag_table::whereis", stub: "__cel_owned_async_bag_whereis", module: "bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::duplicate_bag_table::whereis", stub: "__cel_owned_async_dbag_whereis", module: "duplicate_bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::zset_table::whereis", stub: "__cel_owned_async_zset_whereis", module: "zset_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
     TablePoint { name: "std::table::close", stub: "__cel_owned_async_table_close", module: "table", operation: "close", arguments: 1, output: "bool" },
     TablePoint { name: "std::table::scan", stub: "__cel_owned_async_table_scan", module: "table", operation: "scan", arguments: 3, output: "{u64, Vec<{Binary, Binary}>}" },
     TablePoint { name: "std::table::get", stub: "__cel_owned_async_table_get", module: "table", operation: "get", arguments: 2, output: "Option<Binary>" },
@@ -522,11 +528,13 @@ mod tests {
         }"#).unwrap();
         let managed=lower_managed_program(&source,"entry").unwrap();
         let segments=managed.entry().segments();
-        assert!(segments.iter().any(|s|matches!(&s.exit,SegmentExit::Await{callee,..} if callee=="std::table::whereis")));
-        let point=segments.iter().find(|s|s.function.blocks.iter().flat_map(|b|&b.operations).any(
-            |op|matches!(op,Op::Call{name,..} if table_point_callee(name).is_some()))).unwrap();
-        assert_eq!(point.exit,SegmentExit::Complete);
-        assert!(point.function.blocks.len()>1);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].exit,SegmentExit::Complete);
+        let calls: Vec<_> = segments[0].function.blocks.iter().flat_map(|b|&b.operations).filter_map(
+            |op| match op { Op::Call{name,..} => table_point_callee(name), _ => None }).collect();
+        assert!(calls.contains(&"std::table::whereis"));
+        assert!(calls.contains(&"std::table::put"));
+        assert!(segments[0].function.blocks.len()>1);
     }
 
     #[test]

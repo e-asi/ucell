@@ -620,6 +620,18 @@ impl Registry {
                 _ => Err("unexpected wait in table_point".into()),
             };
         }
+        if point.operation == "whereis" && is_table_module(point.module) {
+            let [Value::Text(name)] = args else {
+                return Err("whereis expects a table name string".into());
+            };
+            let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+            let found = state.names.get(name.as_str()).copied().filter(|id| {
+                self.slots
+                    .read(*id)
+                    .is_some_and(|e| e.value().module() == point.module)
+            });
+            return Ok(found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))));
+        }
         let Some((Value::U64(id), args)) = args.split_first_mut() else {
             return Err("expected a shared resource handle".into());
         };
