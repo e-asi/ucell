@@ -759,7 +759,10 @@ fn check_public_interfaces(types:&[TypeDecl],items:&[Item])->Result<()>{
  check_public_interfaces_with_context(types,types,items)
 }
 fn check_public_interfaces_with_context(all_types:&[TypeDecl],checked_types:&[TypeDecl],items:&[Item])->Result<()>{
- let definitions=all_types.iter().map(|declaration|(declaration_name(declaration).0,declaration))
+ check_public_interfaces_with_refs(all_types.iter(),checked_types,items)
+}
+fn check_public_interfaces_with_refs<'a>(all_types:impl Iterator<Item=&'a TypeDecl>,checked_types:&[TypeDecl],items:&[Item])->Result<()>{
+ let definitions=all_types.map(|declaration|(declaration_name(declaration).0,declaration))
   .collect::<HashMap<_,_>>();
  fn check_type(ty:&Type,parameters:&[String],definitions:&HashMap<&str,&TypeDecl>,seen:&mut HashSet<String>)->Result<()>{
   // Nominal reference chains can be much deeper than a single parsed
@@ -1071,6 +1074,10 @@ fn public_function(module:&str,function:&Function)->bool {
 }
 fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>)->Result<(Exports,TypeExports)>{
  let mut functions=Exports::new();let mut types=TypeExports::new();let mut symbols=HashSet::new();
+ exports_for_into(modules,entry,native_entry,unmangled,&mut functions,&mut types,&mut symbols)?;
+ Ok((functions,types))
+}
+fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&str>,functions:&mut Exports,types:&mut TypeExports,symbols:&mut HashSet<String>)->Result<()>{
  for module in modules{
   let preserve_names=unmangled==Some(module.name.as_str());
   let type_symbol=|name:&str|if preserve_names{Ok(name.to_owned())}else{mangle_type(&module.name,name)};
@@ -1144,7 +1151,7 @@ fn exports_for(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<&
   }
   functions.insert(module.name.clone(),function_table);types.insert(module.name.clone(),type_table);
  }
- Ok((functions,types))
+ Ok(())
 }
 fn rewrite_traits(module:&Module,resolver:&Resolver<'_>)->Result<(Vec<celc_parser::TraitDecl>,Vec<celc_parser::ImplDecl>)>{
  let mut traits=Vec::new();let mut impls=Vec::new();

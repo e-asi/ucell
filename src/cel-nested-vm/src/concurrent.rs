@@ -1515,7 +1515,7 @@ mod reclaim_tests {
         let point = celc_async_mir::owned::table_point("std::table::put").unwrap();
         let check = |key: &[u8], value: &[u8], expected: &str| {
             let mut args = [Value::U64(id), Value::bytes(key.to_vec()), Value::bytes(value.to_vec())];
-            assert_eq!(pool.table_point(owner, point, &mut args, &mut false, expected).unwrap_err(), expected);
+            assert_eq!(pool.table_point(owner, point, &mut args, &mut false, None).unwrap_err(), expected);
             assert_eq!(pool.table_put_raw(owner, false, id, key, value, false).unwrap_err(), expected);
         };
 
@@ -1616,7 +1616,7 @@ mod reclaim_tests {
         }).join().unwrap());
         assert_eq!(slot_dir::slot_index(old), slot_dir::slot_index(new));
         assert!(pool.slots.read(old).is_none());
-        assert_eq!(lock.holder(), expected);
+        assert_eq!(lock.holder(), None);
         assert!(lock.try_lock(&Arc::downgrade(&live), 2).is_err());
         assert_eq!(quotas(&pool), (2, 2, 8));
         drop(reader);
@@ -1705,7 +1705,7 @@ mod reclaim_tests {
                 .unwrap();
         }
         for i in 0..8192u64 {
-            assert!(table.remove(&i.to_be_bytes(), expected));
+            assert!(table.remove(&i.to_be_bytes(), None));
         }
         let Value::U64(id) = pool
             .insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(table)))))

@@ -936,7 +936,7 @@ pub(super) fn select_diamond(
     };
 
     let join = find_join(yes).or_else(|| find_join(no))?;
-    if join.0 == root_idx || block_phis[join.0].is_empty() || is_split_loop(join.0) {
+    if join.0 == root_idx || block_phis[join.0].is_empty() {
         return None;
     }
 

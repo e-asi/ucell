@@ -8260,21 +8260,43 @@ pub(super) fn compile_function(
                     _ => false,
                 };
                 if !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
-                    if let Some((join, args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
+                    if let Some((join, mut args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
                         &needs_safepoint, &block_phis, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
                         selected[yes.0] = true;
                         selected[no.0] = true;
+                        if let Some(info) = split_loops.get(&join.0) {
+                            if rpo_pos[b_idx] >= rpo_pos[join.0] {
+                                for &inv in &info.invariants {
+                                    args.extend_from_slice(&regs[inv.0]);
+                                }
+                                let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[join.0]);
+                                let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
+                                builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
+                                continue;
+                            }
+                        }
                         builder.ins().jump(mir_blocks[join.0], &args);
                         continue;
                     }
                     let is_split_loop = |b: usize| split_loops.contains_key(&b);
-                    if let Some((join, args, interior)) = super::branches::select_diamond(
+                    if let Some((join, mut args, interior)) = super::branches::select_diamond(
                         func, b_idx, *yes, *no, &predecessors, &needs_safepoint, &costs,
                         &block_phis, &copies, &threaded_targets, &is_split_loop, &safe_midpoint_ops, &mut const_ints,
                         &mut builder, cond, &mut regs, fault_block,
                     ) {
                         for b in interior {
                             selected[b] = true;
+                        }
+                        if let Some(info) = split_loops.get(&join.0) {
+                            if rpo_pos[b_idx] >= rpo_pos[join.0] {
+                                for &inv in &info.invariants {
+                                    args.extend_from_slice(&regs[inv.0]);
+                                }
+                                let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[join.0]);
+                                let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
+                                builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
+                                continue;
+                            }
                         }
                         builder.ins().jump(mir_blocks[join.0], &args);
                         continue;

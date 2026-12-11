@@ -388,8 +388,9 @@ impl Session {
     /// successful publication never executes a module's main or any initializer.
     pub fn load_module(&mut self, module: &str) -> Result<Execution> {
         let mut imports = self.module_imports().to_vec();
-        if !imports.iter().any(|name| name == module) { imports.push(module.into()); }
-        self.replace_modules(&imports, false)
+        let is_new = !imports.iter().any(|name| name == module);
+        if is_new { imports.push(module.into()); }
+        self.replace_modules(&imports, is_new)
     }
     pub fn reload_modules(&mut self) -> Result<Execution> {
         let imports = self.module_imports().to_vec();
