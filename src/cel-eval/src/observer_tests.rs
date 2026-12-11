@@ -167,11 +167,12 @@ async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
             "{events:?}"
         );
         let resources = request_view(&mut ws, &json!({"v":2,"view":view})).await;
+        let id_text = id.to_string();
         let cells = &resources["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["cells"][0] == id)
+            .find(|r| r["cells"][0] == id_text)
             .expect("live handle")["cells"];
         if view == "sockets" {
             assert_eq!(cells[1], actor);

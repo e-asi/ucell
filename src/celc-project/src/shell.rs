@@ -281,11 +281,20 @@ impl Snapshot {
             .map_err(|error| Error(format!("cannot canonicalize project root: {error}")))?;
         if !root.is_dir() { return fail("project root must be a directory"); }
         let directories=path.directories(Some(&root))?;
+        Self::load_from_directories(root, &directories, imports, validate_source, previous)
+    }
+    /// Resolve exclusively from embedded standard-library sources, including transitive imports.
+    pub fn load_bundled(imports: &[String], previous: Option<&Self>) -> Result<Self> {
+        Self::load_from_directories(PathBuf::new(), &[], imports, &|_| Ok(()),
+            previous.filter(|snapshot| snapshot.root.as_os_str().is_empty()))
+    }
+    fn load_from_directories(root: PathBuf, directories: &[PathBuf], imports: &[String],
+        validate_source: &dyn Fn(&str) -> std::result::Result<(), String>, previous: Option<&Self>) -> Result<Self> {
         let mut unique = HashSet::new();
         let mut resolved = Vec::new();
         for name in imports {
             if !valid_module(name) { return fail("unsafe or invalid module name"); }
-            let key=code_path::resolve(name,&directories,false)?;
+            let key=code_path::resolve(name,directories,false)?;
             if unique.insert(key){resolved.push(key.to_owned());}
         }
         let imports = resolved;
@@ -297,7 +306,7 @@ impl Snapshot {
                 return Ok(reused);
             }
         }
-        let mut loader = SnapshotLoader::new(&directories, validate_source, previous);
+        let mut loader = SnapshotLoader::new(directories, validate_source, previous);
         for module in &imports { loader.visit(module)?; }
         let new_modules = loader.modules;
         if let Some(prev) = previous {
