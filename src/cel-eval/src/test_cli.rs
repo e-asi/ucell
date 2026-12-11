@@ -225,14 +225,17 @@ fn collect_cer_files(dir: &Path, require_suffix: bool, out: &mut Vec<PathBuf>) -
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if path.is_dir() {
+        if file_type.is_dir() {
             if matches!(name, "target" | ".git" | "vendor" | "node_modules" | "cbin" | "ebin") {
                 continue;
             }
             collect_cer_files(&path, require_suffix, out)?;
-        } else if path.is_file()
+        } else if file_type.is_file()
             && name.ends_with(".cer")
             && (!require_suffix || name.ends_with("_test.cer"))
         {

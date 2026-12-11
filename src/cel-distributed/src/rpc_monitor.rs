@@ -161,7 +161,9 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
    if let Some(remote)=book.remote.get_mut(&key){links::publish(remote,MonitorReason::Remote(RemoteExit::from_code(packet.body[0]).ok_or(Error::Protocol)?),&mut wakes);}
   }
   else if !book.remote.contains_key(&key){
-   let export=exports.values().find(|export|export.binding.address==packet.route);
+   const MAX_REMOTE_MONITORS:usize=65_536;
+   if book.remote.len()>=MAX_REMOTE_MONITORS{return Err(Error::Limit);}
+   let export=exports.get_by_addr(&packet.route);
    let down=match export{
     Some(export) if export.binding.actor_type==packet.actor&&export.binding.version==packet.version&&export.binding.directory==packet.directory=>None,
     Some(_)=>Some(RemoteExit::Rejected),None=>Some(RemoteExit::NoProcess),

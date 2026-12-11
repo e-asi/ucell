@@ -81,17 +81,23 @@ fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, extra_roots: V
             return code;
         }
     }
-    if state.shutdown_requested { 0 } else { 0 }
+    if state.shutdown_requested { 0 } else { 1 }
 }
 
 fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+    const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
     let mut content_length: Option<usize> = None;
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = reader.read_line(&mut line)?;
+        let bytes = io::Read::take(reader.by_ref(), (MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
         if bytes == 0 {
             return Ok(None);
+        }
+        if bytes > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP header line exceeds limit"));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -109,7 +115,13 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
-    let mut body = vec![0u8; len];
+    if len > MAX_CONTENT_LENGTH {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP Content-Length exceeds limit"));
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "LSP payload allocation failed"))?;
+    body.resize(len, 0);
     reader.read_exact(&mut body)?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -350,7 +362,7 @@ impl ServerState {
                     for name in exported_symbols_from_source(&src) {
                         exports.insert(name);
                     }
-                } else if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 256) {
+                } else if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 1024 * 1024) {
                     for name in found {
                         exports.insert(name);
                     }
@@ -481,10 +493,11 @@ impl ServerState {
         let Some(text) = self.documents.get(uri) else {
             return json!([]);
         };
+        let line_index = LineIndex::new(text);
         let symbols: Vec<Value> = scan_declarations(text)
             .into_iter()
             .map(|decl| {
-                let range = span_to_range(text, decl.start_offset, decl.end_offset);
+                let range = line_index.span_to_range(text, decl.start_offset, decl.end_offset);
                 json!({
                     "name": decl.name,
                     "kind": decl.kind,
@@ -575,6 +588,40 @@ fn location_json(uri: &str, source: &str, start: usize, end: usize) -> Value {
         "uri": uri,
         "range": span_to_range(source, start, end)
     })
+}
+
+struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (idx, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(idx + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn offset_to_position(&self, source: &str, byte_offset: usize) -> (usize, usize) {
+        let clamped = byte_offset.min(source.len());
+        let line = self.starts.partition_point(|&start| start <= clamped).saturating_sub(1);
+        let line_start = self.starts[line];
+        let slice = source.get(line_start..clamped).unwrap_or("");
+        let utf16_col: usize = slice.chars().map(char::len_utf16).sum();
+        (line, utf16_col)
+    }
+
+    fn span_to_range(&self, source: &str, start: usize, end: usize) -> Value {
+        let (sl, sc) = self.offset_to_position(source, start);
+        let (el, ec) = self.offset_to_position(source, end.max(start));
+        json!({
+            "start": { "line": sl, "character": sc },
+            "end": { "line": el, "character": ec }
+        })
+    }
 }
 
 fn span_to_range(source: &str, start: usize, end: usize) -> Value {
@@ -789,6 +836,11 @@ fn scan_declarations(source: &str) -> Vec<DeclInfo> {
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
+    let rest = if rest.len() >= 10 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' {
+        &rest[9..]
+    } else {
+        rest
+    };
     let decoded = percent_decode(rest);
     // Handle Windows file:///C:/...
     let bytes = decoded.as_bytes();

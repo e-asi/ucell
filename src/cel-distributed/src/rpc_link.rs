@@ -11,7 +11,7 @@ pub(super) fn publish(remote:&mut Remote,reason:MonitorReason,wakes:&mut Vec<Com
 }
 impl Handle{
  pub fn unpublish_address(&self,address:RemoteActor,reason:RemoteExit){
-  let name=lock(&self.shared.exports).iter().find(|(_,export)|export.binding.address==address).map(|(name,_)|name.clone());
+  let name=lock(&self.shared.exports).name_by_addr(&address).cloned();
   if let Some(name)=name{self.remove_export(&name,Some(address),reason);}
  }
  /// The embedding supplies its real observer Actor slot, never caller text.

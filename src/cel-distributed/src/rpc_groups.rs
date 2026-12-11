@@ -2,19 +2,26 @@
 //! removed only when its exact local export retires, never from a log event.
 use super::*;
 use std::collections::HashSet;
+const MAX_GROUPS:usize=4096;
+const MAX_GROUP_MEMBERS:usize=128;
 #[derive(Default)]
 pub(super) struct Book{members:BTreeMap<String,HashSet<RemoteActor>>}
 pub(super) fn forget(shared:&Shared,address:RemoteActor){let mut book=lock(&shared.groups);book.members.retain(|_,members|{members.remove(&address);!members.is_empty()});}
 fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Error>{
  if !valid_name(name){return Err(Error::Protocol);}let exports=lock(&shared.exports);
- let export=exports.values().find(|export|export.binding.address==binding.address).ok_or(Error::UnknownExport)?;
+ let export=exports.get_by_addr(&binding.address).ok_or(Error::UnknownExport)?;
  if export.binding.actor_type!=binding.actor_type||export.binding.version!=binding.version||export.binding.directory!=binding.directory{return Err(Error::Schema);}
  let mut book=lock(&shared.groups);
  if !join{
   let changed=book.members.get_mut(name).is_some_and(|members|members.remove(&binding.address));
   if book.members.get(name).is_some_and(HashSet::is_empty){book.members.remove(name);}return Ok(changed);
  }
- if book.members.get(name).is_some_and(|members|members.contains(&binding.address)){return Ok(false);}
+ if let Some(members)=book.members.get(name){
+  if members.contains(&binding.address){return Ok(false);}
+  if members.len()>=MAX_GROUP_MEMBERS{return Err(Error::Limit);}
+ }else if book.members.len()>=MAX_GROUPS{
+  return Err(Error::Limit);
+ }
  book.members.entry(name.into()).or_default().insert(binding.address);Ok(true)
 }
 fn snapshot(shared:&Shared,name:&str,actor:u128,version:u32,directory:[u8;32])->Vec<Binding>{

@@ -108,8 +108,12 @@ impl fmt::Debug for Cookie {
 }
 impl Drop for Cookie {
     fn drop(&mut self) {
-        self.bytes.fill(0);
-        self.length = 0;
+        for slot in &mut self.bytes {
+            // SAFETY: `slot` is a valid, aligned mutable reference to a byte inside `self.bytes`.
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        unsafe { std::ptr::write_volatile(&mut self.length, 0) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 

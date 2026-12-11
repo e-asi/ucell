@@ -241,11 +241,12 @@ fn listen(
     };
     let thread=thread::Builder::new().name("cel-observer".into()).spawn(move||rt.block_on(async move{
         let slots=Arc::new(Semaphore::new(16));
+        let metrics_gate=Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
         loop{tokio::select!{
             _=&mut stopped=>break,
             result=listener.accept()=>match result{
                 Ok((socket,_))=>{let Ok(slot)=slots.clone().try_acquire_owned() else{continue};
-                    let (handle,token,names,html,modules)=(handle.clone(),token.clone(),names.clone(),html.clone(),modules.clone());tokio::spawn(async move{let _slot=slot;let _=client(socket,&html,&token,handle,names,modules).await;});}
+                    let (handle,token,names,html,modules,metrics_gate)=(handle.clone(),token.clone(),names.clone(),html.clone(),modules.clone(),metrics_gate.clone());tokio::spawn(async move{let _slot=slot;let _=client(socket,&html,&token,handle,names,modules,metrics_gate).await;});}
                 Err(_)=>tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }}
@@ -257,6 +258,15 @@ fn listen(
         thread: Some(thread),
     })
 }
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..ab.len().min(bb.len()) {
+        diff |= usize::from(ab[i] ^ bb[i]);
+    }
+    diff == 0
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -271,6 +281,7 @@ async fn client(
     handle: Handle,
     names: Arc<Names>,
     modules: Arc<Modules>,
+    metrics_gate: Arc<std::sync::Mutex<tokio::time::Instant>>,
 ) -> NetResult<()> {
     let local = socket.local_addr()?;
     let peer = socket.peer_addr()?;
@@ -306,12 +317,12 @@ async fn client(
                     None
                 }
             });
-            if bearer == Some(token) {
+            if bearer.is_some_and(|b| ct_eq_str(b, token)) {
                 return true;
             }
             query_str.split('&').any(|pair| {
                 pair.split_once('=')
-                    .is_some_and(|(k, v)| k == "token" && v == token)
+                    .is_some_and(|(k, v)| k == "token" && ct_eq_str(v, token))
             })
         };
         let (status, content_type, body): (&str, &str, String) = match route_path {
@@ -320,20 +331,40 @@ async fn client(
                 if !authorized() {
                     ("401 Unauthorized", "text/plain; charset=utf-8", "Unauthorized
 ".to_owned())
-                } else if let Some(snap) = collect_metrics(&handle, &names) {
-                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
                 } else {
-                    ("503 Service Unavailable", "text/plain; charset=utf-8", "VM unavailable
+                    let now = tokio::time::Instant::now();
+                    let at = {
+                        let mut gate = metrics_gate.lock().unwrap_or_else(|p| p.into_inner());
+                        reserve_sample(&mut gate, now)
+                    };
+                    if at > now {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    if let Some(snap) = collect_metrics(&handle, &names) {
+                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
+                    } else {
+                        ("503 Service Unavailable", "text/plain; charset=utf-8", "VM unavailable
 ".to_owned())
+                    }
                 }
             }
             "/metrics.json" => {
                 if !authorized() {
                     ("401 Unauthorized", "application/json; charset=utf-8", r#"{"error":"unauthorized"}"#.to_owned())
-                } else if let Some(snap) = collect_metrics(&handle, &names) {
-                    ("200 OK", "application/json; charset=utf-8", render_metrics_json(&snap).to_string())
                 } else {
-                    ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned())
+                    let now = tokio::time::Instant::now();
+                    let at = {
+                        let mut gate = metrics_gate.lock().unwrap_or_else(|p| p.into_inner());
+                        reserve_sample(&mut gate, now)
+                    };
+                    if at > now {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    if let Some(snap) = collect_metrics(&handle, &names) {
+                        ("200 OK", "application/json; charset=utf-8", render_metrics_json(&snap).to_string())
+                    } else {
+                        ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned())
+                    }
                 }
             }
             _ => ("404 Not Found", "text/html; charset=utf-8", "Not found".to_owned()),
@@ -374,23 +405,26 @@ async fn client(
         .max_frame_size(Some(2048));
     let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
     let auth = timeout(Duration::from_secs(5), ws.next()).await?;
-    let authenticated = matches!(auth,Some(Ok(Message::Text(s))) if serde_json::from_str::<Json>(&s).ok().is_some_and(|j|j["token"].as_str()==Some(token)));
+    let authenticated = matches!(auth,Some(Ok(Message::Text(s))) if serde_json::from_str::<Json>(&s).ok().is_some_and(|j|j["token"].as_str().is_some_and(|t| ct_eq_str(t, token))));
     if !authenticated {
-        ws.close(Some(CloseFrame {
-            code: CloseCode::Policy,
-            reason: "invalid credential".into(),
-        }))
-        .await?;
+        let _ = timeout(
+            Duration::from_secs(5),
+            ws.close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "invalid credential".into(),
+            })),
+        )
+        .await;
         return Ok(());
     }
-    ws.send(Message::text("{\"auth\":true}")).await?;
+    timeout(Duration::from_secs(5), ws.send(Message::text("{\"auth\":true}"))).await??;
     let mut next_sample = tokio::time::Instant::now();
     while let Some(message) = timeout(Duration::from_secs(180), ws.next()).await? {
         let text = match message? {
             Message::Text(t) => t,
             Message::Close(_) => break,
             Message::Ping(_) => {
-                ws.flush().await?;
+                timeout(Duration::from_secs(5), ws.flush()).await??;
                 continue;
             }
             Message::Pong(_) => continue,

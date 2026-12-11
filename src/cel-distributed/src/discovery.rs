@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45_369;
 pub const MAX_NAME_BYTES: usize = crate::node::MAX_NODE_NAME_BYTES;
 pub const MAX_LIST_ENTRIES: usize = u16::MAX as usize;
-pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: usize = 1024 * 1024;
+const MAX_REQUEST_PAYLOAD: usize = 64 * 1024;
 const MAGIC: &[u8; 8] = b"CELDIS01";
 const VERSION: u16 = 1;
 const REGISTER: u8 = 1;
@@ -572,9 +573,18 @@ fn read_frame_before(stream: &mut TcpStream, deadline: Instant) -> Result<(u8, V
         return Err(Error::Protocol("unknown frame operation"));
     }
     let length = u32::from_be_bytes(header[12..16].try_into().unwrap()) as usize;
-    if length > MAX_FRAME_PAYLOAD { return Err(Error::Protocol("frame limit exceeded")); }
-    let mut payload = vec![0u8; length];
-    read_until(stream, &mut payload, deadline)?;
+    let limit = if (header[10] & RESPONSE) == 0 { MAX_REQUEST_PAYLOAD } else { MAX_FRAME_PAYLOAD };
+    if length > limit { return Err(Error::Protocol("frame limit exceeded")); }
+    let mut payload = Vec::new();
+    let mut remaining_bytes = length;
+    let mut chunk = [0u8; 8192];
+    while remaining_bytes > 0 {
+        let take = remaining_bytes.min(chunk.len());
+        read_until(stream, &mut chunk[..take], deadline)?;
+        payload.try_reserve(take).map_err(|_| Error::Protocol("frame allocation failed"))?;
+        payload.extend_from_slice(&chunk[..take]);
+        remaining_bytes -= take;
+    }
     Ok((header[10], payload))
 }
 fn remaining(deadline: Instant) -> Result<Duration, io::Error> {

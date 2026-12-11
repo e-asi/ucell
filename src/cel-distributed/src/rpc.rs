@@ -193,7 +193,32 @@ impl WaitingTable{
   self.lock_shard(reference).map.remove(&reference)
  }
 }
-struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<BTreeMap<String,Export>>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
+#[derive(Default)]
+struct ExportTable{
+ by_name:BTreeMap<String,Export>,
+ by_addr:HashMap<RemoteActor,String>,
+}
+impl ExportTable{
+ fn get(&self,name:&str)->Option<&Export>{self.by_name.get(name)}
+ fn get_mut(&mut self,name:&str)->Option<&mut Export>{self.by_name.get_mut(name)}
+ fn get_by_addr(&self,addr:&RemoteActor)->Option<&Export>{self.by_addr.get(addr).and_then(|n|self.by_name.get(n))}
+ fn get_by_addr_mut(&mut self,addr:&RemoteActor)->Option<&mut Export>{self.by_addr.get(addr).cloned().and_then(|n|self.by_name.get_mut(&n))}
+ fn name_by_addr(&self,addr:&RemoteActor)->Option<&String>{self.by_addr.get(addr)}
+ fn contains_key(&self,name:&str)->bool{self.by_name.contains_key(name)}
+ fn insert(&mut self,name:String,export:Export){
+  self.by_addr.insert(export.binding.address,name.clone());
+  if let Some(old)=self.by_name.insert(name,export){self.by_addr.remove(&old.binding.address);}
+ }
+ fn remove(&mut self,name:&str)->Option<Export>{
+  let removed=self.by_name.remove(name)?;
+  self.by_addr.remove(&removed.binding.address);
+  Some(removed)
+ }
+ fn clear(&mut self){self.by_name.clear();self.by_addr.clear();}
+ fn values(&self)->std::collections::btree_map::Values<'_,String,Export>{self.by_name.values()}
+ fn iter(&self)->std::collections::btree_map::Iter<'_,String,Export>{self.by_name.iter()}
+}
+struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
  request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
@@ -270,7 +295,7 @@ impl Incoming{
  /// Recheck after business-queue handoff; an export may have changed schema
  /// since this packet was admitted by the receive thread.
  pub fn export_current(&self)->bool{
-  lock(&self.shared.exports).values().any(|export|export.binding==self.binding)
+  lock(&self.shared.exports).get_by_addr(&self.binding.address).is_some_and(|export|export.binding==self.binding)
  }
  /// A replacement can only be installed after this exact lease has closed.
  pub fn session_open(&self)->bool{
@@ -373,7 +398,7 @@ impl Endpoint{
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
   let byte_budget=usize::try_from(credit.bytes).unwrap_or(usize::MAX).saturating_mul(peers.len().max(1)).max(BYTE_BUDGET);
-  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:Mutex::new(BTreeMap::new()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
+  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:Mutex::new(ExportTable::default()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
    request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
@@ -456,7 +481,7 @@ impl Handle{
  pub fn unbound_exports(&self)->Vec<Binding>{lock(&self.shared.exports).values().filter(|export|export.owner.is_none()).map(|export|export.binding.clone()).collect()}
  pub fn bind_export_context(&self,address:RemoteActor,owner:u64)->Result<(),Error>{
   if owner==0{return Err(Error::Protocol);}
-  let mut exports=lock(&self.shared.exports);let export=exports.values_mut().find(|export|export.binding.address==address).ok_or(Error::UnknownExport)?;
+  let mut exports=lock(&self.shared.exports);let export=exports.get_by_addr_mut(&address).ok_or(Error::UnknownExport)?;
   if export.owner.is_some_and(|old|old!=owner){return Err(Error::Full);}
   export.owner=Some(owner);export.wake=self.callback();let wake=export.wake.clone();drop(exports);
   monitor::bind_waker(&self.shared,address,wake);Ok(())

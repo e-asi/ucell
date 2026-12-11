@@ -311,7 +311,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
    let mut found=packet;found.kind=Kind::Found;found.ttl=0;found.name.clear();found.route=export.binding.address;drop(exports);return enqueue_credited(shared,name,session,&found,None,None,Some(credit.clone()));
   }drop(exports);return reject(shared,name,session,packet,"remote export not found",&credit);
  }
- let Some(export)=exports.values().find(|export|export.binding.address==packet.route) else{drop(exports);return reject(shared,name,session,packet,"remote route is stale",&credit);};
+ let Some(export)=exports.get_by_addr(&packet.route) else{drop(exports);return reject(shared,name,session,packet,"remote route is stale",&credit);};
  if export.binding.actor_type!=packet.actor||export.binding.version!=packet.version||export.binding.directory!=packet.directory||(packet.kind!=Kind::Stop&&!export.handlers.contains(&packet.handler)){drop(exports);return reject(shared,name,session,packet,"remote handler rejected",&credit);}
  let binding=export.binding.clone();drop(exports);
  let operation=if packet.kind==Kind::Stop{IncomingKind::Stop}else{IncomingKind::Call};
