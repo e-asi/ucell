@@ -37,10 +37,11 @@ fn close(pool: LockPool) -> Result<bool, String> {
 fn slot(pool: LockPool, bytes: Binary) -> Result<u64, String> {
     count = len(pool.slots);
     if count == 0 -> begin return Err("empty lock pool"); end end
-    hash: u64 = 0;
+    hash: u64 = 2166136261;
     i: u64 = 0;
-    while i < len(bytes) {
-        hash = (hash * 257 + bytes[i] + 1) % 4294967291;
+    n = len(bytes);
+    while i < n {
+        hash = ((hash bxor bytes[i]) * 16777619) band 4294967295;
         i += 1;
     }
     return Ok(pool.slots[hash % count]);
@@ -92,11 +93,11 @@ fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
     if count == 0 -> begin return Err("empty lock pool"); end end
     handles: Vec<u64> = vec_with_capacity(len(keys));
     for bytes in keys {
-        hash: u64 = 0;
+        hash: u64 = 2166136261;
         i: u64 = 0;
         n = len(bytes);
         while i < n {
-            hash = (hash * 257 + bytes[i] + 1) % 4294967291;
+            hash = ((hash bxor bytes[i]) * 16777619) band 4294967295;
             i += 1;
         }
         handle = slots[hash % count];

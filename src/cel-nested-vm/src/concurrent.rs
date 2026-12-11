@@ -3,6 +3,7 @@
 mod atomic;
 pub(crate) use atomic::AtomicU64Op;
 mod mutex;
+pub(crate) use mutex::ActorMutex;
 mod reclaim;
 mod slot_dir;
 pub(crate) mod ets_bridge;
@@ -1266,6 +1267,14 @@ impl Registry {
         Some((slot, closed_ptr, val_ptr))
     }
 
+    #[inline]
+    pub(crate) fn mutex_arc(&self, id: u64) -> Option<Arc<ActorMutex>> {
+        let slot_entry = self.slots.read(id)?;
+        let Resource::Mutex(lock) = slot_entry.value() else {
+            return None;
+        };
+        Some(Arc::clone(lock))
+    }
     #[inline]
     pub(crate) fn mutex_try_lock(&self, owner: u64, scope: &Weak<AtomicBool>, id: u64) -> Result<bool, String> {
         let Some(slot_entry) = self.slots.read(id) else {

@@ -96,6 +96,9 @@ impl State {
     }
 
     fn grant_next(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
         while !alive(&self.holder) {
             let Some(waiter) = self.queue.pop_front() else {
                 break;
@@ -168,12 +171,49 @@ impl ActorMutex {
         if alive(&state.holder) { state.holder_id } else { None }
     }
 
+    pub(crate) fn try_lock_with_live(
+        &self,
+        scope: &Scope,
+        live: &AtomicBool,
+        owner: u64,
+    ) -> Result<bool, String> {
+        let mut state = lock(&self.0);
+        if state.closed {
+            return Err(CLOSED.into());
+        }
+        if !live.load(Ordering::Acquire) {
+            return Err("mutex caller has exited".into());
+        }
+        if state.holder.ptr_eq(scope) {
+            return Err(REENTRANT.into());
+        }
+        let acquired = state.queue.is_empty() && !alive(&state.holder);
+        if acquired {
+            state.holder = scope.clone();
+            state.holder_id = Some(owner);
+        }
+        Ok(acquired)
+    }
+
     pub(super) fn unlock(&self, scope: &Scope) -> Result<bool, String> {
         let mut state = lock(&self.0);
         if state.closed {
             return Err(CLOSED.into());
         }
         if !state.holder.ptr_eq(scope) || !alive(scope) {
+            return Err("mutex unlock requires the holding Handler turn".into());
+        }
+        state.holder = Weak::new();
+        state.grant_next();
+        Ok(true)
+    }
+
+    pub(crate) fn unlock_with_live(&self, scope: &Scope, live: &AtomicBool) -> Result<bool, String> {
+        let mut state = lock(&self.0);
+        if state.closed {
+            return Err(CLOSED.into());
+        }
+        if !state.holder.ptr_eq(scope) || !live.load(Ordering::Acquire) {
             return Err("mutex unlock requires the holding Handler turn".into());
         }
         state.holder = Weak::new();

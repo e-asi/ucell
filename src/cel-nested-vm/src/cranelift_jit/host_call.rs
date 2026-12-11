@@ -1340,19 +1340,68 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
         }
         FastTableOp::MutexTryLock => {
             let (owner, reg) = ctx.table_registry?;
-            let scope_opt = host.mutex_scope();
-            let scope = scope_opt.as_ref()?;
-            let res = reg.mutex_try_lock(owner, scope, ctx.arg_slots[0]);
+            if ctx.cached_mutex_scope.is_none() {
+                let scope = host.mutex_scope()?;
+                let Some(live) = scope.upgrade() else {
+                    return Some(finish_result_u64(ctx, Err("mutex caller has exited".into())));
+                };
+                ctx.cached_mutex_scope = Some((scope, live));
+            }
+            let id = ctx.arg_slots[0];
+            if ctx.cached_mutex.as_ref().is_none_or(|(cid, _)| *cid != id) {
+                if let Some(arc) = reg.mutex_arc(id) {
+                    ctx.cached_mutex = Some((id, arc));
+                } else {
+                    ctx.cached_mutex = None;
+                    return Some(finish_result_u64(ctx, Err("closed, foreign or incorrect shared resource handle".into())));
+                }
+            }
+            let (scope, live) = ctx.cached_mutex_scope.as_ref().unwrap();
+            let (_, arc) = ctx.cached_mutex.as_ref().unwrap();
+            let res = match arc.try_lock_with_live(scope, live, owner) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    let scope_clone = scope.clone();
+                    ctx.cached_mutex = None;
+                    reg.mutex_try_lock(owner, &scope_clone, id)
+                }
+            };
             Some(finish_result_u64(ctx, res.map(u64::from)))
         }
         FastTableOp::MutexUnlock => {
             let (_, reg) = ctx.table_registry?;
-            let scope_opt = host.mutex_scope();
-            let scope = scope_opt.as_ref()?;
-            let res = reg.mutex_unlock(scope, ctx.arg_slots[0]);
+            if ctx.cached_mutex_scope.is_none() {
+                let scope = host.mutex_scope()?;
+                let Some(live) = scope.upgrade() else {
+                    return Some(finish_result_u64(ctx, Err("mutex unlock requires the holding Handler turn".into())));
+                };
+                ctx.cached_mutex_scope = Some((scope, live));
+            }
+            let id = ctx.arg_slots[0];
+            if ctx.cached_mutex.as_ref().is_none_or(|(cid, _)| *cid != id) {
+                if let Some(arc) = reg.mutex_arc(id) {
+                    ctx.cached_mutex = Some((id, arc));
+                } else {
+                    ctx.cached_mutex = None;
+                    return Some(finish_result_u64(ctx, Err("closed, foreign or incorrect shared resource handle".into())));
+                }
+            }
+            let (scope, live) = ctx.cached_mutex_scope.as_ref().unwrap();
+            let (_, arc) = ctx.cached_mutex.as_ref().unwrap();
+            let res = match arc.unlock_with_live(scope, live) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    let scope_clone = scope.clone();
+                    ctx.cached_mutex = None;
+                    reg.mutex_unlock(&scope_clone, id)
+                }
+            };
             Some(finish_result_u64(ctx, res.map(u64::from)))
         }
-        FastTableOp::Generic => None,
+        FastTableOp::Generic => {
+            ctx.cached_mutex = None;
+            None
+        }
     }
 }
 

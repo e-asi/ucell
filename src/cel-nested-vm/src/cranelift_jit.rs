@@ -210,6 +210,8 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) last_yield_fuel: u64,
     pub(in crate::cranelift_jit) in_fiber: bool,
     pub(in crate::cranelift_jit) runtime_clone_plans: Vec<Arc<ClonePlan>>,
+    pub(in crate::cranelift_jit) cached_mutex_scope: Option<(std::sync::Weak<AtomicBool>, Arc<AtomicBool>)>,
+    pub(in crate::cranelift_jit) cached_mutex: Option<(u64, Arc<crate::concurrent::ActorMutex>)>,
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
@@ -2473,6 +2475,8 @@ impl CompiledProgram {
             last_yield_fuel: 0,
             in_fiber: fiber_cfg.is_some(),
             runtime_clone_plans: Vec::new(),
+            cached_mutex_scope: None,
+            cached_mutex: None,
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes.iter().zip(parameters.iter().chain(params_tail.iter())) {
