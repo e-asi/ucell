@@ -1,0 +1,102 @@
+{
+  "zip:create/1": {
+    "description": {
+      "zh": "将 `{文件名, 内容}` 列表打包为 ZIP 二进制归档，对应 Erlang `zip:create/2`。",
+      "en": "Build a ZIP archive in memory from filename and content pairs."
+    },
+    "example": {
+      "source": "main() -> Result<Binary, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    return zip:create(files);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:zip/1": {
+    "description": {
+      "zh": "`create/1` 的别名，对应 Erlang `zip:zip/2`（内存模式）。",
+      "en": "Build an in-memory ZIP archive from filename and content pairs. Equivalent to create/1."
+    },
+    "example": {
+      "source": "main() -> Result<Binary, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    return zip:zip(files);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:extract/1": {
+    "description": {
+      "zh": "解压 ZIP 归档为 `{文件名, 内容}` 列表，对应 Erlang `zip:extract/1`。",
+      "en": "Read a ZIP archive into filename and uncompressed content pairs."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<{String, Binary}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract(archive);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:unzip/1": {
+    "description": {
+      "zh": "`extract/1` 的别名，对应 Erlang `zip:unzip/1`（内存模式）。",
+      "en": "Extract filename and content pairs in memory. Equivalent to extract/1."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<{String, Binary}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:unzip(archive);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:list_dir/1": {
+    "description": {
+      "zh": "列出 ZIP 归档条目：`{文件名, 原始字节数, 压缩字节数, CRC32}`，对应 Erlang `zip:list_dir/1`。",
+      "en": "List each entry's name, uncompressed size in bytes, compressed size in bytes, and CRC-32."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<{String, u64, u64, u64}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:list_dir(archive);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:table/1": {
+    "description": {
+      "zh": "`list_dir/1` 的别名，对应 Erlang `zip:table/1`。",
+      "en": "Read the entry names, byte sizes, and CRC-32 checksums. Equivalent to list_dir/1."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<{String, u64, u64, u64}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:table(archive);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:entry_names/1": {
+    "description": {
+      "zh": "返回 ZIP 归档中所有条目的文件名列表。",
+      "en": "Return the filenames of the entries in the archive."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<String>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:entry_names(archive);\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:contains/2": {
+    "description": {
+      "zh": "判断 ZIP 归档是否包含指定文件名。",
+      "en": "Test whether the ZIP archive contains an entry with the supplied filename."
+    },
+    "example": {
+      "source": "main() -> Result<bool, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:contains(archive, \"intro.txt\");\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:extract_file/2": {
+    "description": {
+      "zh": "从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。",
+      "en": "Read one entry by filename. Return Ok(None) when the name is absent."
+    },
+    "example": {
+      "source": "main() -> Result<Option<Binary>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract_file(archive, \"intro.txt\");\n}\n",
+      "execution": "online"
+    }
+  },
+  "zip:extract_text/2": {
+    "description": {
+      "zh": "从 ZIP 归档中按文件名提取单个条目并按 UTF-8 解码为 `String`。",
+      "en": "Read the named entry and decode its uncompressed bytes as UTF-8 text."
+    },
+    "example": {
+      "source": "main() -> Result<Option<String>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract_text(archive, \"intro.txt\");\n}\n",
+      "execution": "online"
+    }
+  }
+}

@@ -23,6 +23,7 @@
 | 链表构造与类型上下文 | [list_literals](data-structures/list_literals.cer) | `cel run-project examples/data-structures list_literals` |
 | Shell 定义与模块 | [shell](shell/README.md) | `cel shell` |
 | Web Observer 交互验收 | [observer-lab](observer-lab/README.md) | `node examples/observer-lab/launch.mjs` |
+| Cel 中英文语言官网 | [cel-website](cel-website/README.md) | `node examples/cel-website/serve.mjs` |
 | OTP 综合（GenServer/Supervisor/App/Distributed） | [otp-demo](otp-demo/src/main.cer) | `cel run-project examples/otp-demo main --json` |
 | Rust NIF 原生扩展（`cdylib` 直调） | [rust-nif](rust-nif/src/main.cer) | `cel compile examples/rust-nif && cel run-project examples/rust-nif main --json` |
 | Actor 请求与回复 | [receive-ref](receive-ref/README.md) | `cel run examples/receive-ref/clauses.cer --json` |

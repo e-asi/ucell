@@ -1,0 +1,211 @@
+{
+  "duplicate_bag_table:new/0": {
+    "description": {
+      "zh": "创建按需增长的表，容量由可用内存决定。",
+      "en": "Create an actor-owned table that grows on demand within available memory."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new()?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "1o2qcsf",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:new/2": {
+    "description": {
+      "zh": "创建有条目数和逻辑字节数上限的 DuplicateBag 表，可重复保存相同的键值对。",
+      "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "hjh751",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:close/1": {
+    "description": {
+      "zh": "由所有者关闭表，使原句柄和已登记的名称失效。",
+      "en": "Close the table and invalidate its handles. Closing a table already closed returns false."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    duplicate_bag_table:close(t).\n",
+      "previousDefault": "1yoodfy",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:size/1": {
+    "description": {
+      "zh": "返回目前登记的条目数。",
+      "en": "Return the current number of entries."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "pavs0g",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:used_bytes/1": {
+    "description": {
+      "zh": "返回表为数据负载记账的逻辑字节数。",
+      "en": "Return the number of logical bytes occupied by the stored keys and values."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:used_bytes(t).\n",
+      "previousDefault": "1bwazf8",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:clear/1": {
+    "description": {
+      "zh": "删除表内所有条目，返回实际删除的数量，表句柄仍然有效。",
+      "en": "Remove all entries and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:clear(t).\n",
+      "previousDefault": "1esjo6o",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:set_access/2": {
+    "description": {
+      "zh": "由所有者设置表的访问模式，可取 public、protected 或 private。",
+      "en": "Set access to public, protected or private. Only the owner can change the mode."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:set_access(t, \"private\").\n",
+      "previousDefault": "kc5u41",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:register_name/2": {
+    "description": {
+      "zh": "为表登记域内名称。名称已被占用时返回 false。",
+      "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "1d2g1do",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:lookup_name/1": {
+    "description": {
+      "zh": "按名称查找同一运行域内的表句柄，未登记时返回 None。",
+      "en": "Look up a registered table of this kind in the current runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:register_name(t, \"scoreboard\")?,\n    duplicate_bag_table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "16hef24",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:insert/3": {
+    "description": {
+      "zh": "追加插入 `(key, value)`，允许重复值。",
+      "en": "Append a key and value pair. Identical pairs may occur more than once."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1h3eo9o",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:lookup/2": {
+    "description": {
+      "zh": "返回 `key` 下的全部值快照（含重复值）。",
+      "en": "Read snapshots of all values under the key, including duplicates."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Binary>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:lookup(t, <<\"score\">>).\n",
+      "previousDefault": "1ni1i59",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:contains/3": {
+    "description": {
+      "zh": "判断 `(key, value)` 是否存在。",
+      "en": "Test whether the exact key and value pair exists."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:contains(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1fld0u1",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:count/2": {
+    "description": {
+      "zh": "返回 `key` 下关联的值个数（含重复值）。",
+      "en": "Count every value under the key, including duplicates."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:count(t, <<\"score\">>).\n",
+      "previousDefault": "atbpkq",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:delete_key/2": {
+    "description": {
+      "zh": "删除 `key` 及全部关联值，返回删除条数。",
+      "en": "Remove the key and all of its values. Return the number of entries removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_key(t, <<\"score\">>).\n",
+      "previousDefault": "9fwbpi",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:delete_object/3": {
+    "description": {
+      "zh": "删除所有匹配的 `(key, value)`（与 Erlang `ets:delete_object/2` 一致），返回删除条数。",
+      "en": "Remove every occurrence of the matching key and value pair and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_object(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "awor6o",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:self_id/0": {
+    "description": {
+      "zh": "返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。",
+      "en": "Return the current actor’s domain-local ID and register it as eligible to receive table ownership."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    duplicate_bag_table:self_id().\n",
+      "previousDefault": "ub29p6",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:owner_id/1": {
+    "description": {
+      "zh": "返回当前表的所有者 Actor ID。",
+      "en": "Return the domain-local ID of the actor that currently owns the table."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:owner_id(t).\n",
+      "previousDefault": "lbwipx",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:set_heir/2": {
+    "description": {
+      "zh": "设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。",
+      "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    duplicate_bag_table:set_heir(t, peer_id).\n",
+      "previousDefault": "1rvs03c",
+      "execution": "online"
+    }
+  },
+  "duplicate_bag_table:give_away/2": {
+    "description": {
+      "zh": "立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。",
+      "en": "Transfer ownership immediately to another live actor in this runtime domain."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = duplicate_bag_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "yduka5",
+      "execution": "online"
+    }
+  }
+}

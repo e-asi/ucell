@@ -1,0 +1,94 @@
+#cel-editor {
+  --ce-width: clamp(340px, 35vw, 620px);
+  font-family: var(--sans, Inter, "Segoe UI", sans-serif);
+  color: var(--ink);
+}
+#cel-editor [hidden] { display: none !important; }
+#cel-editor * { box-sizing: border-box; }
+#cel-editor button, #cel-editor select { font: inherit; }
+#cel-editor button { cursor: pointer; }
+#cel-editor :focus-visible { outline-offset: 2px; }
+.ce-edge {
+  position: fixed; inset: 56% 0 auto auto; z-index: 40;
+  display: flex; align-items: center; gap: 9px;
+  padding: 13px 9px; border: 1px solid var(--edge); border-right: 0;
+  border-radius: 6px 0 0 6px; background: var(--panel); color: var(--ink);
+  writing-mode: vertical-rl; letter-spacing: .02em; font-size: 12px !important;
+}
+.ce-edge span:first-child { font-family: var(--mono); font-weight: 700; color: var(--accent); }
+.ce-edge:hover { background: var(--surface); }
+.ce-backdrop { position: fixed; inset: 0; z-index: 55; background: #09061299; }
+body.ce-modal-open { overflow: hidden; }
+#ce-drawer {
+  position: fixed; inset: 0 0 0 auto; z-index: 60; width: var(--ce-width);
+  display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--panel); border-left: 1px solid var(--edge);
+  font-size: 14px; line-height: 1.5; box-shadow: -8px 0 32px #02051080;
+}
+@media (min-width: 1100px) {
+  body.cel-editor-visible #site-shell { margin-inline-end: clamp(340px, 35vw, 620px); }
+}
+.ce-head, .ce-runbar, .ce-output-head { display: flex; align-items: center; justify-content: space-between; }
+.ce-head { padding: 14px 20px; min-height: 64px; border-bottom: 1px solid var(--line); flex: none; }
+#ce-heading { font-size: 19px; margin: 0; font-weight: 650; letter-spacing: -.035em; }
+.ce-hide { height: 34px; width: 34px; font-size: 24px !important; line-height: 1; border: 1px solid var(--edge); border-radius: 50%; background: transparent; color: inherit; }
+.ce-hide:hover { background: var(--surface); border-color: var(--accent); }
+.ce-controls { display: grid; grid-template-columns: minmax(0,1fr) minmax(0, .68fr); gap: 12px; padding: 14px 18px; }
+.ce-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 550; color: var(--muted); }
+.ce-controls select { min-width: 0; width: 100%; border: 1px solid var(--edge); background: var(--code); border-radius: 4px; color: var(--ink); padding: 6px; }
+.ce-code {
+  min-height: 80px; flex: 3 1 160px; display: flex; overflow: hidden;
+  background: var(--code); border-block: 1px solid var(--line);
+  --ce-codefont: 13px/22px var(--mono, "IBM Plex Mono", Consolas, monospace);
+}
+#ce-source, .ce-lines {
+  font: var(--ce-codefont); letter-spacing: 0; margin: 0; padding: 16px 0; border: 0; border-radius: 0; background: transparent;
+}
+.ce-lines { min-width: 34px; text-align: right; padding-inline: 5px 7px; color: var(--muted); overflow: hidden; user-select: none; }
+#ce-source { display: block; flex: 1; min-width: 0; width: 100%; height: 100%; resize: none; color: var(--ink); caret-color: var(--accent); padding-inline: 6px 12px; tab-size: 4; }
+#ce-source:focus-visible { outline-offset: -2px; }
+.ce-runbar { padding: 10px 18px; border-bottom: 1px solid var(--line); flex: none; justify-content: flex-start; gap: 10px; }
+.ce-runbar kbd { color: var(--muted); font: 12px var(--mono, Consolas, monospace); }
+.ce-download { margin-inline-start: auto; padding: 8px 12px; border: 1px solid transparent; border-radius: 4px; background: var(--accent); color: var(--button-ink); font-weight: 650 !important; }
+.ce-local .ce-runbar kbd { display: none; }
+#ce-run { display: inline-flex; align-items: center; gap: 9px; padding: 8px 14px; border: 0; border-radius: 4px; background: var(--accent); color: var(--button-ink); font-weight: 650; }
+#ce-run span:first-child { font-size: 11px; }
+#ce-run:hover:not(:disabled) { background: #baf7ff; }
+.ce-local #ce-run { color: var(--link); background: transparent; border: 1px solid var(--edge); }
+.ce-local #ce-run:hover:not(:disabled) { background: var(--surface); }
+#ce-run:disabled { opacity: .6; cursor: progress; }
+.ce-output { flex: 2 1 120px; display: flex; flex-direction: column; min-height: 65px; overflow: hidden; }
+.ce-output-head { padding: 13px 18px 6px; gap: 12px; }
+#ce-output-title { font: 600 14px/1.35 var(--sans, sans-serif); margin: 0; color: var(--ink); }
+.ce-status { color: var(--good); font-size: 12px; }
+.ce-status:not(:empty) { display: inline-flex; align-items: center; gap: .4rem; }
+.ce-status:not(:empty)::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: currentColor; }
+.ce-status[data-state="error"] { color: var(--error); }
+.ce-status[data-state="busy"] { color: var(--warning); }
+.ce-report { overflow: auto; padding: 6px 18px 18px; color: var(--muted); font-size: 13px; }
+.ce-report h4 { margin: 10px 0 4px; font-size: 12px; font-weight: 600; }
+.ce-report pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; color: var(--ink); background: var(--code); border: 1px solid var(--line); border-radius: 3px; font: 13px/1.55 var(--mono, Consolas, monospace); margin: 0; }
+.ce-report p { margin: 3px 0; font-size: 12px; }
+.ce-report .ce-stale { color: var(--warning); }
+.ce-report:focus-visible { outline-offset: -3px !important; }
+@media (max-width: 1099px) {
+  #ce-drawer { height: var(--ce-height, 100dvh); }
+  .ce-head { min-height: 56px; padding-block: 5px; }
+  .ce-hide { height: 44px; width: 44px; }
+}
+@media (max-width: 660px) {
+  #ce-drawer { width: 100%; }
+  .ce-edge { top: auto; bottom: max(16px, env(safe-area-inset-bottom)); min-height: 44px; padding: 9px 12px; writing-mode: horizontal-tb; }
+  .ce-head { padding-top: max(5px, env(safe-area-inset-top)); }
+  .ce-controls { padding-block: 9px 12px; }
+  #cel-editor .ce-controls select { min-height: 44px; font-size: 16px; }
+  .ce-code { --ce-codefont: 16px/24px var(--mono, Consolas, monospace); }
+  #ce-run, .ce-download { min-height: 44px; }
+  .ce-output { min-height: 110px; }
+  .ce-report { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+}
+@media (pointer: coarse) { .ce-runbar kbd { display: none; } }
+.ce-example-note { margin: 0; padding: 8px 18px; font-size: 13px; color: var(--warning); background: var(--warning-bg); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.ce-example-note:has(details) { padding-block: 0; flex: none; }
+.ce-example-note summary { padding-block: .65rem; cursor: pointer; font-weight: 600; }
+.ce-example-note p { margin: 0 0 .7rem; max-height: 18dvh; overflow-y: auto; overscroll-behavior: contain; white-space: pre-line; }

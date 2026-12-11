@@ -1,0 +1,42 @@
+{
+  "persistent_term:get/1": {
+    "description": {
+      "zh": "查找当前值，缺键时返回 None。运行域退出时释放全部常量。",
+      "en": "Reads a runtime-wide Binary value. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:get(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "persistent_term:get/2": {
+    "description": {
+      "zh": "缺键时返回调用方给出的缺省值。",
+      "en": "Reads a runtime-wide value, returning the supplied fallback for a missing key."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:get(<<\"missing\">>, <<\"light\">>).",
+      "execution": "online"
+    }
+  },
+  "persistent_term:put/2": {
+    "description": {
+      "zh": "整体替换键值，预算不足时保留原值，可通过 term:term_to_binary 写入结构化值。",
+      "en": "Inserts or replaces a value. A rejected allocation leaves the previous value intact."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:get(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "persistent_term:erase/1": {
+    "description": {
+      "zh": "原子地移除键，原先存在时返回 true。",
+      "en": "Atomically removes a key and reports whether it existed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:erase(<<\"theme\">>).",
+      "execution": "online"
+    }
+  }
+}

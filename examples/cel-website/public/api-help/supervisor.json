@@ -1,0 +1,136 @@
+{
+  "enum Strategy": {
+    "description": {
+      "zh": "监督树重启策略（对应 Erlang OTP 三大标准策略）。",
+      "en": "Selects one-for-one, one-for-all or rest-for-one supervision."
+    }
+  },
+  "enum Restart": {
+    "description": {
+      "zh": "子进程重启模式。",
+      "en": "Specifies which exits trigger a child restart."
+    }
+  },
+  "struct SupFlags": {
+    "description": {
+      "zh": "监督器全局配置：重启策略与熔断窗口（`max_seconds` 秒内最多重启 `max_restarts` 次）。",
+      "en": "A restart strategy and a maximum number of restarts within a window in seconds."
+    }
+  },
+  "struct ChildSpec": {
+    "description": {
+      "zh": "子进程声明规格（`ChildSpec`）。",
+      "en": "A child identifier, restart policy and restart limit."
+    }
+  },
+  "supervisor:strategy_name/1": {
+    "description": {
+      "zh": "将 `Strategy` 枚举转换为运行时 `supervision(...)` 所需的策略名字符串。",
+      "en": "Returns the runtime name for a restart strategy."
+    },
+    "example": {
+      "source": "main(): String ->\n    supervisor:strategy_name(supervisor::Strategy::OneForOne).",
+      "execution": "online"
+    }
+  },
+  "supervisor:restart_name/1": {
+    "description": {
+      "zh": "将 `Restart` 枚举转换为运行时 `supervise(...)` 所需的重启策略字符串。",
+      "en": "Returns the runtime name for a child restart policy."
+    },
+    "example": {
+      "source": "main(): String ->\n    supervisor:restart_name(supervisor::Restart::Transient).",
+      "execution": "online"
+    }
+  },
+  "supervisor:flags/3": {
+    "description": {
+      "zh": "构造监督器配置。",
+      "en": "Builds supervision flags with a strategy, restart limit and window in seconds."
+    },
+    "example": {
+      "source": "main(): supervisor::SupFlags ->\n    supervisor:flags(supervisor::Strategy::OneForOne, 3, 5).",
+      "execution": "online"
+    }
+  },
+  "supervisor:default_flags/0": {
+    "description": {
+      "zh": "返回 OTP 默认监督器配置（`OneForOne`，5 秒内最多重启 3 次）。",
+      "en": "Returns one-for-one supervision allowing three restarts in five seconds."
+    },
+    "example": {
+      "source": "main(): supervisor::SupFlags ->\n    supervisor:default_flags().",
+      "execution": "online"
+    }
+  },
+  "supervisor:window_ms/1": {
+    "description": {
+      "zh": "将监督器熔断窗口转换为毫秒数。",
+      "en": "Converts the restart window to milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    supervisor:window_ms(supervisor:default_flags()).",
+      "execution": "online"
+    }
+  },
+  "supervisor:child_spec/2": {
+    "description": {
+      "zh": "构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次）。",
+      "en": "Creates a named child specification with a chosen restart policy."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:child_spec(\"worker\", supervisor::Restart::Permanent).",
+      "execution": "online"
+    }
+  },
+  "supervisor:permanent_child/1": {
+    "description": {
+      "zh": "构造常驻子进程规格（任何退出均重启）。",
+      "en": "Creates a child specification that restarts after any exit."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:permanent_child(\"worker\").",
+      "execution": "online"
+    }
+  },
+  "supervisor:transient_child/1": {
+    "description": {
+      "zh": "构造异常重启子进程规格（仅异常崩溃时重启，正常退出不重启）。",
+      "en": "Creates a child specification that restarts after an abnormal exit."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:transient_child(\"worker\").",
+      "execution": "online"
+    }
+  },
+  "supervisor:temporary_child/1": {
+    "description": {
+      "zh": "构造临时子进程规格（退出后不重启）。",
+      "en": "Creates a child specification that stays stopped after exit."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:temporary_child(\"worker\").",
+      "execution": "online"
+    }
+  },
+  "supervisor:which_children/1": {
+    "description": {
+      "zh": "返回子项 ID、当前 Actor ID 和阶段。重启等待期间当前 Actor ID 为零。",
+      "en": "Lists child IDs, current actor IDs and phases. A child awaiting restart has actor ID zero."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{u64, u64, String}>, String> ->\n    supervisor:which_children(sys:self_id()?).",
+      "execution": "online"
+    }
+  },
+  "supervisor:count_children/1": {
+    "description": {
+      "zh": "返回同一时刻已登记的子项总数和处于 ready 阶段的数量。",
+      "en": "Returns the total registered children and the number that are ready."
+    },
+    "example": {
+      "source": "main(): Result<{u64, u64}, String> ->\n    supervisor:count_children(sys:self_id()?).",
+      "execution": "online"
+    }
+  }
+}

@@ -1,0 +1,351 @@
+"use strict";
+(() => {
+    'use strict';
+    const labels = {
+        zh: {
+            title: '代码编辑器', open: '展开代码编辑器', close: '收起编辑器', file: '草稿',
+            scratch: '自由草稿', mode: '运行模式', program: '完整程序', snippet: '表达式片段',
+            source: 'Cel 源代码', run: '运行代码', running: '运行中…', output: '运行结果',
+            idle: '运行当前代码后，结果会显示在这里。', result: '返回值', stdout: '标准输出',
+            errors: '诊断', done: '完成', failed: '运行失败', earlier: '上一次运行的结果，代码已修改',
+            offline: '无法连接运行服务，请稍后重试。', tooLong: '代码超过 32 KiB 上限。',
+            busy: '运行服务正忙，请稍后重试。', timeout: '运行超时。', empty: '先输入要运行的代码。',
+            noReport: '运行服务未返回可读结果。', download: '下载 main.cer', onlineRun: '在线运行', localInstructions: '本机运行说明'
+        },
+        en: {
+            title: 'Code editor', open: 'Open code editor', close: 'Collapse editor', file: 'Draft',
+            scratch: 'Scratchpad', mode: 'Run mode', program: 'Program', snippet: 'Expression',
+            source: 'Cel source code', run: 'Run code', running: 'Running…', output: 'Output',
+            idle: 'Run the code to see the result here.', result: 'Return value', stdout: 'Standard output',
+            errors: 'Diagnostics', done: 'Completed', failed: 'Run failed', earlier: 'Previous run · source has changed',
+            offline: 'Could not connect to the runner. Try again shortly.', tooLong: 'Source exceeds the 32 KiB limit.',
+            busy: 'The runner is busy. Please try again.', timeout: 'The run timed out.', empty: 'Enter code to run.',
+            noReport: 'The runner did not return a readable report.', download: 'Download main.cer', onlineRun: 'Run online', localInstructions: 'Local run instructions'
+        }
+    };
+    const initialCode = 'main(): i64 ->\n    io:println("Hello, Cel!"),\n    21 * 2.\n';
+    const storageKey = 'cel.website.editor.v1';
+    const isMode = (mode) => mode === 'program' || mode === 'snippet';
+    let language = location.hash.startsWith('#/en') ? 'en' : 'zh';
+    const state = { active: 'scratch', open: false, drafts: Object.create(null) };
+    try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
+        if (saved && saved.drafts && typeof saved.drafts === 'object') {
+            state.open = saved.open === true;
+            for (const [id, draft] of Object.entries(saved.drafts)) {
+                if (typeof draft?.source === 'string' && isMode(draft.mode))
+                    state.drafts[id] = draft;
+            }
+            if (saved.active && Object.hasOwn(state.drafts, saved.active))
+                state.active = saved.active;
+        }
+    }
+    catch { }
+    state.drafts.scratch ||= { source: initialCode, mode: 'program' };
+    const pending = new Set();
+    let timer;
+    let opener = null;
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = '/editor.css';
+    document.head.append(css);
+    const root = document.getElementById('cel-editor') || document.body.appendChild(document.createElement('div'));
+    root.id = 'cel-editor';
+    root.innerHTML = `
+    <button class="ce-edge" type="button" aria-controls="ce-drawer"><span aria-hidden="true">‹/›</span><span data-label="title"></span></button>
+    <div class="ce-backdrop" aria-hidden="true" hidden></div>
+    <aside id="ce-drawer" aria-labelledby="ce-heading" hidden>
+      <header class="ce-head"><h2 id="ce-heading" data-label="title"></h2><button type="button" class="ce-hide" data-aria="close"><span aria-hidden="true">×</span></button></header>
+      <div class="ce-controls">
+        <label><span data-label="file"></span><select id="ce-files"></select></label>
+        <label><span data-label="mode"></span><select id="ce-mode"><option value="program" data-label="program"></option><option value="snippet" data-label="snippet"></option></select></label>
+      </div>
+      <div class="ce-example-note" hidden></div>
+      <div class="ce-code"><pre aria-hidden="true" class="ce-lines"></pre><textarea id="ce-source" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" data-aria="source"></textarea></div>
+      <div class="ce-runbar"><button type="button" id="ce-run"><span aria-hidden="true">▶</span> <span></span></button><kbd></kbd><button type="button" class="ce-download" data-label="download" hidden></button></div>
+      <section class="ce-output" aria-labelledby="ce-output-title"><div class="ce-output-head"><h3 id="ce-output-title" data-label="output"></h3><span class="ce-status" role="status"></span></div><div class="ce-report" tabindex="0" role="region" aria-labelledby="ce-output-title"></div></section>
+    </aside>`;
+    const el = (selector) => root.querySelector(selector);
+    const source = el('#ce-source');
+    const files = el('#ce-files');
+    const modeSelect = el('#ce-mode');
+    const run = el('#ce-run');
+    const edge = el('.ce-edge');
+    const drawer = el('#ce-drawer');
+    const closeButton = el('.ce-hide');
+    const backdrop = el('.ce-backdrop');
+    const shell = document.getElementById('site-shell');
+    const overlay = matchMedia('(max-width: 1099px)');
+    const draft = () => state.drafts[state.active];
+    const t = (key) => labels[language][key];
+    function save() {
+        clearTimeout(timer);
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(state));
+        }
+        catch { }
+    }
+    function lineNumbers() {
+        const lines = el('.ce-lines');
+        lines.textContent = Array.from({ length: source.value.split('\n').length }, (_, i) => i + 1).join('\n');
+        lines.scrollTop = source.scrollTop;
+    }
+    function section(parent, title, value) {
+        const heading = document.createElement('h4');
+        heading.textContent = title;
+        const pre = document.createElement('pre');
+        pre.textContent = value;
+        parent.append(heading, pre);
+    }
+    function displayReport() {
+        const report = draft().report;
+        const busy = pending.has(state.active);
+        const box = el('.ce-report');
+        const status = el('.ce-status');
+        box.replaceChildren();
+        status.textContent = busy ? t('running') : report ? t(report.ok ? 'done' : 'failed') : '';
+        status.dataset.state = busy ? 'busy' : report?.ok ? 'done' : report ? 'error' : '';
+        box.setAttribute('aria-busy', String(busy));
+        run.disabled = busy;
+        run.lastElementChild.textContent = t(busy ? 'running' : draft().environment === 'local' ? 'onlineRun' : 'run');
+        if (!report) {
+            box.textContent = busy ? '' : t('idle');
+            return;
+        }
+        if (draft().changed) {
+            const note = document.createElement('p');
+            note.className = 'ce-stale';
+            note.textContent = t('earlier');
+            box.append(note);
+        }
+        if (report.stdout)
+            section(box, t('stdout'), report.stdout);
+        if (report.result) {
+            const { type, value } = report.result;
+            const shown = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+            section(box, t('result') + (type ? ' · ' + type : ''), shown ?? type ?? '');
+        }
+        if (!report.ok) {
+            const message = report.localError ? t(report.localError) : report.diagnostics?.map(item => {
+                const at = item.location;
+                const position = at?.line ? ' (' + at.line + ':' + at.column + ')' : '';
+                return [item.code, item.message].filter(Boolean).join(' · ') + position;
+            }).join('\n') || t('noReport');
+            section(box, t('errors'), message);
+        }
+    }
+    function syncDrawer() {
+        const modal = state.open && overlay.matches;
+        drawer.hidden = !state.open;
+        edge.hidden = state.open;
+        backdrop.hidden = !modal;
+        shell.inert = modal;
+        if (modal) {
+            drawer.setAttribute('role', 'dialog');
+            drawer.setAttribute('aria-modal', 'true');
+            if (!drawer.contains(document.activeElement))
+                closeButton.focus({ preventScroll: true });
+        }
+        else {
+            drawer.removeAttribute('role');
+            drawer.removeAttribute('aria-modal');
+        }
+        document.body.classList.toggle('cel-editor-visible', state.open);
+        document.body.classList.toggle('ce-modal-open', modal);
+    }
+    function render() {
+        root.querySelectorAll('[data-label]').forEach(node => { node.textContent = t(node.dataset.label); });
+        root.querySelectorAll('[data-aria]').forEach(node => { node.setAttribute('aria-label', t(node.dataset.aria)); });
+        edge.setAttribute('aria-label', t('open'));
+        edge.setAttribute('aria-expanded', String(state.open));
+        syncDrawer();
+        files.replaceChildren();
+        for (const [id, item] of Object.entries(state.drafts)) {
+            const title = id === 'scratch' ? t('scratch') : item.titles?.[language] || item.filename || 'main.cer';
+            files.add(new Option(title, id));
+        }
+        files.value = state.active;
+        modeSelect.value = draft().mode;
+        const note = el('.ce-example-note');
+        const localHint = language === 'zh' ? '此示例需要本机环境。' : 'This example needs a local environment.';
+        const local = draft().environment === 'local';
+        const message = draft().note?.[language] || (local ? localHint : '');
+        const showInstructions = note.dataset.draft === state.active && note.querySelector('details')?.open;
+        note.dataset.draft = state.active;
+        note.replaceChildren();
+        if (local && message !== localHint) {
+            const details = document.createElement('details');
+            details.open = Boolean(showInstructions);
+            const summary = document.createElement('summary');
+            summary.textContent = t('localInstructions');
+            const instructions = document.createElement('p');
+            instructions.textContent = message;
+            details.append(summary, instructions);
+            note.append(details);
+        }
+        else
+            note.textContent = message;
+        drawer.classList.toggle('ce-local', local);
+        el('.ce-download').hidden = !local;
+        note.hidden = !message;
+        if (source.value !== draft().source)
+            source.value = draft().source;
+        lineNumbers();
+        el('kbd').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ ↵' : 'Ctrl ↵';
+        displayReport();
+    }
+    async function execute() {
+        const id = state.active;
+        const item = draft();
+        if (pending.has(id))
+            return;
+        const submitted = { source: item.source, mode: item.mode };
+        const localError = !item.source.trim() ? 'empty' : new Blob([item.source]).size > 32768 ? 'tooLong' : '';
+        if (localError) {
+            item.report = { ok: false, localError };
+            item.changed = false;
+            displayReport();
+            save();
+            return;
+        }
+        pending.add(id);
+        displayReport();
+        const abort = new AbortController();
+        const timeout = setTimeout(() => abort.abort(), 9000);
+        try {
+            const response = await fetch('/api/run', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(submitted), signal: abort.signal
+            });
+            if (response.status === 429)
+                item.report = { ok: false, localError: 'busy' };
+            else if (response.status === 503 || response.status === 502)
+                item.report = { ok: false, localError: 'offline' };
+            else {
+                const result = await response.json();
+                item.report = typeof result?.ok === 'boolean' ? result : { ok: false, localError: 'noReport' };
+            }
+        }
+        catch (err) {
+            item.report = { ok: false, localError: err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'offline' };
+        }
+        finally {
+            clearTimeout(timeout);
+            pending.delete(id);
+            item.changed = item.source !== submitted.source || item.mode !== submitted.mode;
+            if (state.active === id)
+                displayReport();
+            save();
+        }
+    }
+    function fingerprint(value) {
+        let hash = 2166136261;
+        for (let i = 0; i < value.length; i++)
+            hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+        return (hash >>> 0).toString(36);
+    }
+    function open(code, options = {}) {
+        if (!state.open)
+            opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (typeof code === 'string') {
+            const mode = isMode(options.mode) ? options.mode : 'program';
+            const id = 'example-' + (options.id || fingerprint(mode + code));
+            if (!state.drafts[id])
+                state.drafts[id] = { source: code, mode, titles: {}, filename: options.filename || (mode === 'snippet' ? 'eval.cer' : 'main.cer') };
+            const example = state.drafts[id];
+            if (!pending.has(id) && example.mode === mode && options.previousDefault === fingerprint(example.source)) {
+                example.source = code;
+                example.changed = Boolean(example.report);
+            }
+            example.environment = options.environment;
+            example.note = options.note;
+            example.titles ||= {};
+            if (options.title)
+                example.titles[language] = options.title;
+            if (options.titles)
+                Object.assign(example.titles, options.titles);
+            state.active = id;
+        }
+        state.open = true;
+        render();
+        save();
+        (overlay.matches ? closeButton : source).focus({ preventScroll: true });
+    }
+    function close() {
+        state.open = false;
+        render();
+        save();
+        (opener?.isConnected && opener !== document.body ? opener : edge).focus({ preventScroll: true });
+    }
+    edge.addEventListener('click', () => open());
+    closeButton.addEventListener('click', close);
+    backdrop.addEventListener('click', close);
+    overlay.addEventListener('change', syncDrawer);
+    const viewport = window.visualViewport;
+    function fitKeyboard() {
+        if (viewport && overlay.matches && viewport.scale === 1)
+            drawer.style.setProperty('--ce-height', viewport.height + 'px');
+        else
+            drawer.style.removeProperty('--ce-height');
+    }
+    viewport?.addEventListener('resize', fitKeyboard);
+    fitKeyboard();
+    files.addEventListener('change', () => { state.active = files.value; render(); save(); });
+    modeSelect.addEventListener('change', () => {
+        if (!isMode(modeSelect.value))
+            return;
+        draft().mode = modeSelect.value;
+        draft().changed = true;
+        displayReport();
+        save();
+    });
+    source.addEventListener('input', () => {
+        draft().source = source.value;
+        if (!draft().changed && draft().report) {
+            draft().changed = true;
+            displayReport();
+        }
+        lineNumbers();
+        clearTimeout(timer);
+        timer = setTimeout(save, 200);
+    });
+    source.addEventListener('scroll', () => { el('.ce-lines').scrollTop = source.scrollTop; });
+    window.addEventListener('pagehide', save);
+    document.addEventListener('keydown', event => {
+        if (!state.open || event.isComposing)
+            return;
+        if (event.key === 'Escape' && (overlay.matches || drawer.contains(document.activeElement))) {
+            event.preventDefault();
+            close();
+            return;
+        }
+        if (event.key === 'Tab' && overlay.matches) {
+            const last = el('.ce-report');
+            if (event.shiftKey && document.activeElement === closeButton) {
+                event.preventDefault();
+                last.focus();
+            }
+            else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                closeButton.focus();
+            }
+        }
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && drawer.contains(document.activeElement)) {
+            event.preventDefault();
+            execute();
+        }
+    });
+    run.addEventListener('click', execute);
+    el('.ce-download').addEventListener('click', () => {
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(new Blob([draft().source], { type: 'text/plain;charset=utf-8' }));
+        link.href = url;
+        link.download = 'main.cer';
+        root.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    window.CelEditor = { open, setLanguage(lang) { language = lang === 'en' ? 'en' : 'zh'; render(); } };
+    render();
+})();

@@ -1,0 +1,128 @@
+{
+  "node_message:send_term/2": {
+    "description": {
+      "zh": "发送一个 UCT Term，返回写入的正文长度。",
+      "en": "Encodes a Term as UCT and sends a length-prefixed frame, returning the payload length."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_term(sender, term:int(42))?,\n    Ok(sent).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:recv_term/2": {
+    "description": {
+      "zh": "接收一个 UCT Term。连接在帧边界关闭时返回 None。",
+      "en": "Receives one framed UCT value. A close at a frame boundary returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Term>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_term(sender, term:int(42))?,\n    node_message:recv_term(receiver, 4096).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:recv_term_with_atoms/3": {
+    "description": {
+      "zh": "使用应用提供的 atom 白名单解码 UCT。",
+      "en": "Receives a framed UCT value using the caller’s atom allowlist."
+    },
+    "example": {
+      "source": "main(): Result<Option<Term>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_term(sender, term:int(42))?,\n    node_message:recv_term_with_atoms(receiver, 4096, lists:duplicate(0, 'demo')).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:send_binary/2": {
+    "description": {
+      "zh": "发送应用已经编码好的正文。空 Binary 是一条有效消息。",
+      "en": "Sends a Binary payload with a four-byte big-endian length prefix."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_binary(sender, <<\"cel\">>)?,\n    Ok(sent).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:recv_binary/2": {
+    "description": {
+      "zh": "接收一条原始正文。max_bytes 限定正文大小。",
+      "en": "Receives a length-prefixed Binary, bounded by max_bytes."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_binary(sender, <<\"cel\">>)?,\n    node_message:recv_binary(receiver, 4096).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:send_batch/2": {
+    "description": {
+      "zh": "按顺序发送最多 128 条消息，返回正文总字节数。",
+      "en": "Sends a vector of Binary payloads in a batch."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_batch(sender, lists:duplicate(2, <<\"cel\">>))?,\n    Ok(sent).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:recv_batch/3": {
+    "description": {
+      "zh": "读取至首条消息完整，再返回缓冲区中已有的完整消息。\nmax_bytes 限定整批正文总大小，max_messages 为 1 至 128。",
+      "en": "Receives a batch with limits on its payload size and number of messages."
+    },
+    "example": {
+      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_batch(sender, lists:duplicate(2, <<\"cel\">>))?,\n    node_message:recv_batch(receiver, 4096, 8).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:send_batch_timeout/3": {
+    "description": {
+      "zh": "在 timeout_ms 毫秒内依次发送最多 128 条有长度前缀的消息，返回各消息正文的总字节数。",
+      "en": "Sends a batch with an explicit write timeout in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_batch_timeout(sender, lists:duplicate(2, <<\"cel\">>), 500)?,\n    Ok(sent).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  },
+  "node_message:recv_batch_timeout/4": {
+    "description": {
+      "zh": "在 timeout_ms 毫秒内等到首条完整消息，并取出已缓冲的完整消息。max_messages 为 1 至 128，max_bytes 限制整批正文的总字节数。",
+      "en": "Receives a bounded batch with a timeout in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    sender = tcp:connect(tcp:sockname(listener)?)?,\n    defer { _ = tcp:close(sender); },\n    receiver = tcp:accept(listener)?,\n    defer { _ = tcp:close(receiver); },\n    sent = node_message:send_batch(sender, lists:duplicate(2, <<\"cel\">>))?,\n    node_message:recv_batch_timeout(receiver, 4096, 8, 500).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例使用系统分配端口，连接本进程的回环监听器。",
+        "en": "Run cel run main.cer locally. Both ends of this loopback connection use an OS-assigned port."
+      }
+    }
+  }
+}

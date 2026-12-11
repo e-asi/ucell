@@ -1,0 +1,364 @@
+{
+  "logger:level_debug/0": {
+    "description": {
+      "zh": "DEBUG 级别（10）。",
+      "en": "Returns the numeric severity for DEBUG messages."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:level_debug().",
+      "execution": "online"
+    }
+  },
+  "logger:level_info/0": {
+    "description": {
+      "zh": "INFO 级别（20）。",
+      "en": "Returns the numeric severity for INFO messages."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:level_info().",
+      "execution": "online"
+    }
+  },
+  "logger:level_notice/0": {
+    "description": {
+      "zh": "NOTICE 级别（30）。",
+      "en": "Returns the numeric severity for NOTICE messages."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:level_notice().",
+      "execution": "online"
+    }
+  },
+  "logger:level_warning/0": {
+    "description": {
+      "zh": "WARNING 级别（40）。",
+      "en": "Returns the numeric severity for WARNING messages."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:level_warning().",
+      "execution": "online"
+    }
+  },
+  "logger:level_error/0": {
+    "description": {
+      "zh": "ERROR 级别（50）。",
+      "en": "Returns the numeric severity for ERROR messages."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:level_error().",
+      "execution": "online"
+    }
+  },
+  "logger:level_name/1": {
+    "description": {
+      "zh": "返回日志级别的可读标签。",
+      "en": "Returns a readable name for a numeric severity."
+    },
+    "example": {
+      "source": "main(): String ->\n    logger:level_name(logger:level_notice()).",
+      "execution": "online"
+    }
+  },
+  "logger:should_log/2": {
+    "description": {
+      "zh": "判断当前级别是否达到最小输出阈值。",
+      "en": "Checks whether a severity reaches the minimum threshold."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:should_log(logger:level_info(), logger:level_warning()).",
+      "execution": "online"
+    }
+  },
+  "logger:format/3": {
+    "description": {
+      "zh": "格式化单行分级日志：`[LEVEL] [tag] msg`。",
+      "en": "Formats a tagged log line as [LEVEL] [tag] message."
+    },
+    "example": {
+      "source": "main(): String ->\n    logger:format(logger:level_info(), \"demo\", \"ready\").",
+      "execution": "online"
+    }
+  },
+  "logger:format_kv/4": {
+    "description": {
+      "zh": "格式化带结构化 `key=value` 字段的日志行。",
+      "en": "Adds structured key=value fields to a tagged log line."
+    },
+    "example": {
+      "source": "main(): String ->\n    logger:format_kv(logger:level_info(), \"demo\", \"ready\", lists:duplicate(1, {\"port\", \"8080\"})).",
+      "execution": "online"
+    }
+  },
+  "logger:log/4": {
+    "description": {
+      "zh": "若 `level >= min_level` 则输出日志并返回 `true`，否则静默返回 `false`。",
+      "en": "Writes a tagged message when its severity reaches the threshold and indicates whether it was written."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:log(logger:level_info(), logger:level_notice(), \"demo\", \"started\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:debug/3": {
+    "description": {
+      "zh": "DEBUG 便捷输出。",
+      "en": "Writes a tagged DEBUG message if it passes the minimum severity."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:debug(logger:level_info(), \"demo\", \"worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:info/3": {
+    "description": {
+      "zh": "INFO 便捷输出。",
+      "en": "Writes a tagged INFO message if it passes the minimum severity."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:info(logger:level_info(), \"demo\", \"worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:warning/3": {
+    "description": {
+      "zh": "WARNING 便捷输出。",
+      "en": "Writes a tagged WARNING message if it passes the minimum severity."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:warning(logger:level_info(), \"demo\", \"worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:error/3": {
+    "description": {
+      "zh": "ERROR 便捷输出。",
+      "en": "Writes a tagged ERROR message if it passes the minimum severity."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:error(logger:level_info(), \"demo\", \"worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:debug/2": {
+    "description": {
+      "zh": "以 debug 级别记录格式化消息，自动追加换行。",
+      "en": "Formats the supplied arguments and logs a DEBUG line."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:debug(\"Worker ~B ready\", [3]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:info/2": {
+    "description": {
+      "zh": "以 info 级别记录格式化消息，自动追加换行。",
+      "en": "Formats the supplied arguments and logs a INFO line."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:info(\"Worker ~B ready\", [3]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:notice/2": {
+    "description": {
+      "zh": "以 notice 级别记录格式化消息，自动追加换行。",
+      "en": "Formats the supplied arguments and logs a NOTICE line."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:notice(\"Worker ~B ready\", [3]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:warning/2": {
+    "description": {
+      "zh": "以 warning 级别记录格式化消息，自动追加换行。",
+      "en": "Formats the supplied arguments and logs a WARNING line."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:warning(\"Worker ~B ready\", [3]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:error/2": {
+    "description": {
+      "zh": "以 error 级别记录格式化消息，自动追加换行。",
+      "en": "Formats the supplied arguments and logs a ERROR line."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:error(\"Worker ~B ready\", [3]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:debug/1": {
+    "description": {
+      "zh": "记录不带数据参数的 DEBUG 格式串，仍解释 ~~ 和 ~n。",
+      "en": "Logs a DEBUG line, interpreting ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:debug(\"Worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:info/1": {
+    "description": {
+      "zh": "记录不带数据参数的 INFO 格式串，仍解释 ~~ 和 ~n。",
+      "en": "Logs a INFO line, interpreting ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:info(\"Worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:notice/1": {
+    "description": {
+      "zh": "记录不带数据参数的 NOTICE 格式串，仍解释 ~~ 和 ~n。",
+      "en": "Logs a NOTICE line, interpreting ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:notice(\"Worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:warning/1": {
+    "description": {
+      "zh": "记录不带数据参数的 WARNING 格式串，仍解释 ~~ 和 ~n。",
+      "en": "Logs a WARNING line, interpreting ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:warning(\"Worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:error/1": {
+    "description": {
+      "zh": "记录不带数据参数的 ERROR 格式串，仍解释 ~~ 和 ~n。",
+      "en": "Logs a ERROR line, interpreting ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:error(\"Worker ready\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:set_process_metadata/1": {
+    "description": {
+      "zh": "替换当前 Actor 的日志元数据，字段以 JSON 对象保存，随 Actor 退出释放。",
+      "en": "Replaces this actor’s metadata with a JSON object."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    _ = logger:set_process_metadata(json:object(#{\"topic\" => json:str(\"cel\")}))?,\n    logger:get_process_metadata().",
+      "execution": "online"
+    }
+  },
+  "logger:get_process_metadata/0": {
+    "description": {
+      "zh": "读取当前 Actor 的日志元数据，首次设置前返回空对象。",
+      "en": "Reads this actor’s log metadata, initially an empty JSON object."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    _ = logger:set_process_metadata(json:object(#{\"topic\" => json:str(\"cel\")}))?,\n    logger:get_process_metadata().",
+      "execution": "online"
+    }
+  },
+  "logger:add_handler/3": {
+    "description": {
+      "zh": "注册当前运行域共享的日志输出。每个名称只能登记一次，级别达到 minimum 时投递。\n默认输出始终保留；文件由调用方打开并在注销处理器后关闭。",
+      "en": "Registers a named output device and its minimum severity in this runtime."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = logger:add_handler(\"demo\", logger:level_info(), io::Device::Stdout)?,\n    _ = logger:emit(logger:level_info(), \"demo started\")?,\n    logger:remove_handler(\"demo\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:remove_handler/1": {
+    "description": {
+      "zh": "注销一个日志设备，返回是否存在该名称。",
+      "en": "Removes a named output handler."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = logger:add_handler(\"demo\", logger:level_info(), io::Device::Stdout)?,\n    _ = logger:emit(logger:level_info(), \"demo started\")?,\n    logger:remove_handler(\"demo\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:emit/2": {
+    "description": {
+      "zh": "将同一条日志连同当前 Actor 元数据写给各个已登记的设备。",
+      "en": "Sends a prepared log line to outputs whose severity threshold is satisfied."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = logger:add_handler(\"demo\", logger:level_info(), io::Device::Stdout)?,\n    _ = logger:emit(logger:level_info(), \"demo started\")?,\n    logger:remove_handler(\"demo\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  }
+}

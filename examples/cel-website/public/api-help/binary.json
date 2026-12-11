@@ -1,0 +1,372 @@
+{
+  "binary:length/1": {
+    "description": {
+      "zh": "返回字节数。",
+      "en": "Count the bytes in the Binary."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    binary:length(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:is_empty/1": {
+    "description": {
+      "zh": "判断是否为空。",
+      "en": "Test whether the Binary contains zero bytes."
+    },
+    "example": {
+      "source": "main(): bool ->\n    binary:is_empty(<<>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:at/2": {
+    "description": {
+      "zh": "按从零开始的偏移读取字节，越界返回 None。",
+      "en": "Read a byte at a zero-based offset. An out-of-bounds offset returns None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    binary:at(binary:from_utf8(\"Cel\"), 1).\n",
+      "execution": "online"
+    }
+  },
+  "binary:slice/3": {
+    "description": {
+      "zh": "返回半开字节区间 [start, stop)，越界或倒序返回 None。",
+      "en": "Read the half-open byte range [start, stop). A reversed or out-of-bounds range returns None."
+    },
+    "example": {
+      "source": "main(): Option<Binary> ->\n    binary:slice(binary:from_utf8(\"Cel\"), 0, 2).\n",
+      "execution": "online"
+    }
+  },
+  "binary:concat/2": {
+    "description": {
+      "zh": "拼接两个 Binary，超出 codec 长度限额时报执行错误。",
+      "en": "Join two byte sequences. Exceeding the configured codec byte limit causes an execution error."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:concat(<<67>>, <<101, 108>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:concat_parts/1": {
+    "description": {
+      "zh": "依次拼接多个 Binary。",
+      "en": "Join a vector of binary parts in their original order."
+    },
+    "example": {
+      "source": "main() -> Result<Binary, String> {\n    parts: Vec<Binary> = vec:new();\n    vec:push(parts, <<67>>);\n    vec:push(parts, <<101>>);\n    vec:push(parts, <<108>>);\n    return binary:concat_parts(parts);\n}\n",
+      "execution": "online"
+    }
+  },
+  "binary:to_hex/1": {
+    "description": {
+      "zh": "编码为小写十六进制。",
+      "en": "Encode bytes as lowercase hexadecimal text."
+    },
+    "example": {
+      "source": "main(): String ->\n    binary:to_hex(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:from_hex/1": {
+    "description": {
+      "zh": "解码偶数个十六进制字符。",
+      "en": "Decode pairs of hexadecimal characters into bytes. The text must contain an even number of digits."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:from_hex(\"43656c\").\n",
+      "execution": "online"
+    }
+  },
+  "binary:to_utf8/1": {
+    "description": {
+      "zh": "将 UTF-8 字节串解码为字符串。",
+      "en": "Decode the bytes as UTF-8 text. Invalid input returns Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    binary:to_utf8(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:from_utf8/1": {
+    "description": {
+      "zh": "获取字符串的 UTF-8 字节串。",
+      "en": "Return the UTF-8 bytes of a string."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    binary:from_utf8(\"café\").\n",
+      "execution": "online"
+    }
+  },
+  "binary:base64_encode/1": {
+    "description": {
+      "zh": "使用标准字母表编码 Base64，末尾按需添加填充。",
+      "en": "Encode bytes using the standard Base64 alphabet with padding where required."
+    },
+    "example": {
+      "source": "main(): String ->\n    binary:base64_encode(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:base64_decode/1": {
+    "description": {
+      "zh": "解码带标准填充的 Base64。非法字符、空白或错误的填充返回 Err。",
+      "en": "Decode standard padded Base64. Whitespace, invalid characters, and malformed padding return Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:base64_decode(\"Q2Vs\").\n",
+      "execution": "online"
+    }
+  },
+  "binary:base64url_encode/1": {
+    "description": {
+      "zh": "使用 URL 安全字母表编码 Base64，省略填充。",
+      "en": "Encode bytes using the URL-safe Base64 alphabet without padding."
+    },
+    "example": {
+      "source": "main(): String ->\n    binary:base64url_encode(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:base64url_decode/1": {
+    "description": {
+      "zh": "解码无填充的 URL 安全 Base64。非法输入返回 Err。",
+      "en": "Decode unpadded URL-safe Base64. Invalid input returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:base64url_decode(\"Q2Vs\").\n",
+      "execution": "online"
+    }
+  },
+  "binary:find/2": {
+    "description": {
+      "zh": "返回首次匹配的字节偏移。空模式匹配偏移 0。",
+      "en": "Return the byte offset of the first match. An empty pattern matches at offset zero."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    binary:find(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:starts_with/2": {
+    "description": {
+      "zh": "按原始字节比较前缀。",
+      "en": "Compare a prefix against the beginning of the input byte by byte."
+    },
+    "example": {
+      "source": "main(): bool ->\n    binary:starts_with(binary:from_utf8(\"Cel\"), <<67>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:ends_with/2": {
+    "description": {
+      "zh": "按原始字节比较后缀。",
+      "en": "Compare a suffix against the end of the input byte by byte."
+    },
+    "example": {
+      "source": "main(): bool ->\n    binary:ends_with(binary:from_utf8(\"Cel\"), <<108>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:matches/2": {
+    "description": {
+      "zh": "查找所有不重叠匹配的 `{偏移, 长度}`，对应 Erlang `binary:matches/2`。",
+      "en": "Return the byte offset and length of each non-overlapping match."
+    },
+    "example": {
+      "source": "main(): Vec<{u64, u64}> ->\n    binary:matches(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:split/2": {
+    "description": {
+      "zh": "按首个匹配切分二进制，对应 Erlang `binary:split/2`。",
+      "en": "Split the bytes at the first matching separator."
+    },
+    "example": {
+      "source": "main(): Vec<Binary> ->\n    binary:split(binary:from_utf8(\"red,red,blue\"), <<44>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:split_all/2": {
+    "description": {
+      "zh": "按所有匹配切分二进制，对应 Erlang `binary:split/3`（`global`）。",
+      "en": "Split the bytes at every matching separator."
+    },
+    "example": {
+      "source": "main(): Vec<Binary> ->\n    binary:split_all(binary:from_utf8(\"red,red,blue\"), <<44>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:replace/3": {
+    "description": {
+      "zh": "替换首个匹配片段，对应 Erlang `binary:replace/3`。",
+      "en": "Replace the first matching byte sequence."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:replace(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\"), binary:from_utf8(\"green\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:replace_all/3": {
+    "description": {
+      "zh": "全局替换所有匹配片段，对应 Erlang `binary:replace/4`（`global`）。",
+      "en": "Replace every matching byte sequence."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:replace_all(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\"), binary:from_utf8(\"green\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:copy/2": {
+    "description": {
+      "zh": "重复拼接 `count` 份二进制（受配置化的 codec 字节预算约束），对应 Erlang `binary:copy/2`。",
+      "en": "Concatenate count copies of the Binary within the configured codec byte budget."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:copy(<<1, 2>>, 3).\n",
+      "execution": "online"
+    }
+  },
+  "binary:part/3": {
+    "description": {
+      "zh": "按 `{Pos, Len}` 切片（对应 Erlang `binary:part/3`），越界返回 `None`。",
+      "en": "Extract len bytes starting at pos. An out-of-bounds segment returns None."
+    },
+    "example": {
+      "source": "main(): Option<Binary> ->\n    binary:part(binary:from_utf8(\"Cel\"), 1, 2).\n",
+      "execution": "online"
+    }
+  },
+  "binary:first/1": {
+    "description": {
+      "zh": "返回首字节，空字节串返回 `None`，对应 Erlang `binary:first/1`。",
+      "en": "Read the first byte, or return None if the input is empty."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    binary:first(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:last/1": {
+    "description": {
+      "zh": "返回末字节，空字节串返回 `None`，对应 Erlang `binary:last/1`。",
+      "en": "Read the last byte, or return None if the input is empty."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    binary:last(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:longest_common_prefix/2": {
+    "description": {
+      "zh": "返回两个二进制的最长公共前缀字节数，对应 Erlang `binary:longest_common_prefix/1`。",
+      "en": "Count the initial bytes that the two sequences have in common."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    binary:longest_common_prefix(binary:from_utf8(\"app.cer\"), binary:from_utf8(\"apple.cer\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:longest_common_suffix/2": {
+    "description": {
+      "zh": "返回两个二进制的最长公共后缀字节数，对应 Erlang `binary:longest_common_suffix/1`。",
+      "en": "Count the trailing bytes that the two sequences have in common."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    binary:longest_common_suffix(binary:from_utf8(\"app.cer\"), binary:from_utf8(\"math.cer\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:integer_to_binary/1": {
+    "description": {
+      "zh": "将 i64 转为指定进制的 ASCII 数字，支持 2–36。 默认使用 10。",
+      "en": "Format an i64 as ASCII decimal digits."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:integer_to_binary(255).\n",
+      "execution": "online"
+    }
+  },
+  "binary:integer_to_binary/2": {
+    "description": {
+      "zh": "将 i64 转为指定进制的 ASCII 数字，支持 2–36。",
+      "en": "Format an i64 as ASCII digits in the specified base, from 2 through 36."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:integer_to_binary(255, 16).\n",
+      "execution": "online"
+    }
+  },
+  "binary:binary_to_integer/1": {
+    "description": {
+      "zh": "严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。 默认使用 10。",
+      "en": "Parse a complete ASCII decimal integer. Overflow or an invalid digit returns Err."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    binary:binary_to_integer(binary:from_utf8(\"255\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:binary_to_integer/2": {
+    "description": {
+      "zh": "严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。",
+      "en": "Parse the entire ASCII integer in the selected base. Invalid digits and overflow return Err."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    binary:binary_to_integer(binary:from_utf8(\"ff\"), 16).\n",
+      "execution": "online"
+    }
+  },
+  "binary:encode_unsigned/1": {
+    "description": {
+      "zh": "以最短字节序列编码无符号整数，零编码为单字节零。 默认使用 'big'。",
+      "en": "Encode an unsigned integer in the shortest big-endian form. Zero occupies one zero byte."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:encode_unsigned(258).\n",
+      "execution": "online"
+    }
+  },
+  "binary:encode_unsigned/2": {
+    "description": {
+      "zh": "以最短字节序列编码无符号整数，零编码为单字节零。",
+      "en": "Encode an unsigned integer in the requested byte order using the fewest bytes. Zero occupies one byte."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:encode_unsigned(258, 'little').\n",
+      "execution": "online"
+    }
+  },
+  "binary:decode_unsigned/1": {
+    "description": {
+      "zh": "按字节序解析无符号整数，超出 u64 时返回 Err。 默认使用 'big'。",
+      "en": "Read an unsigned big-endian integer from the bytes. A value exceeding u64 returns Err."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    binary:decode_unsigned(<<1, 2>>).\n",
+      "execution": "online"
+    }
+  },
+  "binary:decode_unsigned/2": {
+    "description": {
+      "zh": "按字节序解析无符号整数，超出 u64 时返回 Err。",
+      "en": "Read an unsigned integer using the requested byte order. A value exceeding u64 returns Err."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    binary:decode_unsigned(<<2, 1>>, 'little').\n",
+      "execution": "online"
+    }
+  },
+  "binary:match/2": {
+    "description": {
+      "zh": "返回首个非空模式的字节偏移和长度。空模式或未命中均返回 None。",
+      "en": "Return the byte offset and length of the first match. An empty or absent pattern returns None."
+    },
+    "example": {
+      "source": "main(): Option<{u64, u64}> ->\n    binary:match(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\")).\n",
+      "execution": "online"
+    }
+  }
+}

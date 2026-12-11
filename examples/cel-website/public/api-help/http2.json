@@ -1,0 +1,272 @@
+{
+  "http2:listen/3": {
+    "description": {
+      "zh": "监听指定地址。",
+      "en": "Listen on the given address for HTTP/2 sessions over plain TCP or TLS."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen(\"127.0.0.1:0\", \"\", \"\")?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "btlhsk",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:listen_timeout/4": {
+    "description": {
+      "zh": "监听指定地址。使用毫秒超时。",
+      "en": "Listen on the given address for HTTP/2 sessions over plain TCP or TLS. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "19nhtde",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:local_addr/1": {
+    "description": {
+      "zh": "返回监听地址和实际端口。",
+      "en": "Return the listener’s bound address and actual port."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr(listener).\n",
+      "previousDefault": "8wss0s",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:local_addr_timeout/2": {
+    "description": {
+      "zh": "返回监听地址和实际端口。使用毫秒超时。",
+      "en": "Return the listener’s bound address and actual port. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "19nhtde",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:connect/3": {
+    "description": {
+      "zh": "建立客户端会话。",
+      "en": "Establish a client session and return its handle."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect(address, \"\", \"\")?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "6cw0e4",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:connect_timeout/4": {
+    "description": {
+      "zh": "建立客户端会话。使用毫秒超时。",
+      "en": "Establish a client session and return its handle. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:accept/1": {
+    "description": {
+      "zh": "接收并建立服务端会话。",
+      "en": "Accept a connection and return its server-side session handle."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept(listener)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "10epomo",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:accept_timeout/2": {
+    "description": {
+      "zh": "接收并建立服务端会话。使用毫秒超时。",
+      "en": "Accept a connection and return its server-side session handle. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:send_request/5": {
+    "description": {
+      "zh": "发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。",
+      "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "sxlvrc",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:send_request_timeout/6": {
+    "description": {
+      "zh": "发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。使用毫秒超时。",
+      "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:accept_request/1": {
+    "description": {
+      "zh": "取得下一个请求句柄。",
+      "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request(session)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "n5934c",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:accept_request_timeout/2": {
+    "description": {
+      "zh": "取得下一个请求句柄。使用毫秒超时。",
+      "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:read_request/1": {
+    "description": {
+      "zh": "读取请求的方法、URI、正文以及重复的字段名与值。",
+      "en": "Read the request method, URI, body and header name and value pairs from the request handle."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request(stream)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "i51lng",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:read_request_timeout/2": {
+    "description": {
+      "zh": "读取请求的方法、URI、正文以及重复的字段名与值。使用毫秒超时。",
+      "en": "Read the request method, URI, body and header name and value pairs from the request handle. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:respond/4": {
+    "description": {
+      "zh": "回复请求并释放请求句柄。",
+      "en": "Send the status, headers and body, then release the request handle."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond(stream, 200, lists:duplicate(0, <<0>>), request_data[2]).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "11vc1yo",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:respond_timeout/5": {
+    "description": {
+      "zh": "回复请求并释放请求句柄。使用毫秒超时。",
+      "en": "Send the status, headers and body, then release the request handle. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "4wu8n6",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:close/1": {
+    "description": {
+      "zh": "释放监听器、会话或请求。",
+      "en": "Release the listener, session or request handle."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    http2:close(listener).\n",
+      "previousDefault": "138brfs",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "http2:close_timeout/2": {
+    "description": {
+      "zh": "释放监听器、会话或请求。使用毫秒超时。",
+      "en": "Release the listener, session or request handle. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    http2:close_timeout(listener, 2000).\n",
+      "previousDefault": "1jqg7ha",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  }
+}

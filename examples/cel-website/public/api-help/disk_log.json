@@ -1,0 +1,98 @@
+{
+  "struct Log": {
+    "description": {
+      "zh": "打开日志后返回的运行域句柄。",
+      "en": "The runtime-domain handle for an opened append-only log."
+    }
+  },
+  "disk_log:open/1": {
+    "description": {
+      "zh": "创建或重开 I/O 根目录中的日志，自动恢复已提交的记录。",
+      "en": "Create or reopen the log inside the I/O root, recovering previously committed records."
+    },
+    "example": {
+      "source": "main(): Result<bool,String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:sync(handle).\n",
+      "previousDefault": "1kfu7n0",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "disk_log:log/2": {
+    "description": {
+      "zh": "追加一条动态值并返回记录号。",
+      "en": "Append one Term and return its zero-based record number."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:log(clone(handle), term:str(\"hello\")).\n",
+      "previousDefault": "nqk5e4",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "disk_log:read/2": {
+    "description": {
+      "zh": "根据记录号读取，不存在时返回 None。",
+      "en": "Read the record by its zero-based number. A missing record returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0).\n",
+      "previousDefault": "nmswz9",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "disk_log:read/3": {
+    "description": {
+      "zh": "读取含自定义 atom 的记录，白名单与 term:binary_to_term_with_atoms 相同。",
+      "en": "Read the record and allow additional atoms during decoding, as in term:binary_to_term_with_atoms."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0, lists:duplicate(1, 'score')).\n",
+      "previousDefault": "1y9z2f1",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "disk_log:sync/1": {
+    "description": {
+      "zh": "等待提交持久化。",
+      "en": "Wait for committed records to reach durable storage."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:sync(clone(handle)).\n",
+      "previousDefault": "8ggbke",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "disk_log:close/1": {
+    "description": {
+      "zh": "关闭日志并释放句柄。",
+      "en": "Close the log and release its handle."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    disk_log:close(clone(handle)).\n",
+      "previousDefault": "1gvfkr5",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  }
+}

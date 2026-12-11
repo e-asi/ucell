@@ -1,0 +1,497 @@
+{
+  "table:new/0": {
+    "description": {
+      "zh": "创建按需增长的表，容量由可用内存决定。",
+      "en": "Create an actor-owned table that grows on demand within available memory."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    table:size(t).\n",
+      "previousDefault": "b110wo",
+      "execution": "online"
+    }
+  },
+  "table:new/2": {
+    "description": {
+      "zh": "创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。",
+      "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:size(t).\n",
+      "previousDefault": "nuelcm",
+      "execution": "online"
+    }
+  },
+  "table:close/1": {
+    "description": {
+      "zh": "创建者关闭表并使别名失效。大表在后台释放存储后归还配额，重复关闭返回 false。",
+      "en": "Close the table and invalidate its handles. Repeated close returns false. Large tables return their quota after background reclamation."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    table:close(t).\n",
+      "previousDefault": "r4i310",
+      "execution": "online"
+    }
+  },
+  "table:get/2": {
+    "description": {
+      "zh": "读取独立字节快照。缺少该键返回 None。",
+      "en": "Read an independent snapshot of the value bytes. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get(t, <<\"score\">>).\n",
+      "previousDefault": "jdzfnq",
+      "execution": "online"
+    }
+  },
+  "table:get_versioned/2": {
+    "description": {
+      "zh": "一次读取同一条目的版本号和字节快照。",
+      "en": "Read the entry version and its value bytes together in one snapshot."
+    },
+    "example": {
+      "source": "main(): Result<Option<{u64, Binary}>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_versioned(t, <<\"score\">>).\n",
+      "previousDefault": "1t9y90h",
+      "execution": "online"
+    }
+  },
+  "table:put/3": {
+    "description": {
+      "zh": "插入或替换一个键，成功返回 true。",
+      "en": "Insert a new key or replace its value. A successful write returns true."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "11w50gz",
+      "execution": "online"
+    }
+  },
+  "table:put_if_absent/3": {
+    "description": {
+      "zh": "仅在键不存在时插入，已存在返回 false。",
+      "en": "Insert only when the key is missing. An existing key returns false."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_if_absent(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "biaw1d",
+      "execution": "online"
+    }
+  },
+  "table:compare_exchange/4": {
+    "description": {
+      "zh": "版本匹配时替换。键不存在或版本已变返回 false。",
+      "en": "Replace the value only if its version matches. A missing key or a changed version returns false."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:compare_exchange(t, <<\"score\">>, version, <<\"gold\">>).\n",
+      "previousDefault": "15hikkg",
+      "execution": "online"
+    }
+  },
+  "table:remove/2": {
+    "description": {
+      "zh": "删除一个键，返回是否删除了记录。",
+      "en": "Remove the key and return whether an entry was removed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:remove(t, <<\"score\">>).\n",
+      "previousDefault": "zmp0pk",
+      "execution": "online"
+    }
+  },
+  "table:remove_if_version/3": {
+    "description": {
+      "zh": "仅删除该版本的记录。",
+      "en": "Remove the entry only if it still has the supplied version."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:remove_if_version(t, <<\"score\">>, version).\n",
+      "previousDefault": "1gle2j6",
+      "execution": "online"
+    }
+  },
+  "table:init_counter/3": {
+    "description": {
+      "zh": "若键不存在则创建 i64 计数器并返回 true，已有的记录保持原样。",
+      "en": "Create an i64 counter if the key is missing. An existing entry keeps its value."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:init_counter(t, <<\"score\">>, 0).\n",
+      "previousDefault": "6wvnwv",
+      "execution": "online"
+    }
+  },
+  "table:get_counter/2": {
+    "description": {
+      "zh": "读取有符号计数值，键缺失时返回 None。",
+      "en": "Read the signed counter. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:get_counter(t, <<\"score\">>).\n",
+      "previousDefault": "fi7g3k",
+      "execution": "online"
+    }
+  },
+  "table:update_counter/3": {
+    "description": {
+      "zh": "原子累加已有的 8 字节大端 i64，返回新值。缺失、长度错误和溢出返回 Err。",
+      "en": "Atomically add delta to an existing eight-byte big-endian i64 and return the new value. A missing key, wrong width or overflow returns Err."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:update_counter(t, <<\"score\">>, 1).\n",
+      "previousDefault": "1qdik7z",
+      "execution": "online"
+    }
+  },
+  "table:get_many/2": {
+    "description": {
+      "zh": "按输入顺序返回各键的独立快照。",
+      "en": "Read an independent value snapshot for each key, preserving input order and missing entries."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_many(t, lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "ftc05i",
+      "execution": "online"
+    }
+  },
+  "table:put_many/3": {
+    "description": {
+      "zh": "按顺序写入，返回已写入的前缀长度。触及表配额时停止。",
+      "en": "Write in input order and return the length of the committed prefix. Reaching a table quota stops the batch."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_many(t, lists:duplicate(1, <<\"score\">>), lists:duplicate(1, <<\"gold\">>)).\n",
+      "previousDefault": "lnfpd6",
+      "execution": "online"
+    }
+  },
+  "table:key/1": {
+    "description": {
+      "zh": "将任意 Term 变体编码为二进制键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。",
+      "en": "Encode a Term as a binary key. Key equality compares UCT bytes, including type tags and map insertion order."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    table:key(term:str(\"score\")).\n",
+      "previousDefault": "19oun6g",
+      "execution": "online"
+    }
+  },
+  "table:put_term/3": {
+    "description": {
+      "zh": "编码完整 Term，成功后一次替换目标条目。",
+      "en": "Encode a complete Term and replace the target entry in one write."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_term(t, <<\"score\">>, term:str(\"gold\")).\n",
+      "previousDefault": "70f2o0",
+      "execution": "online"
+    }
+  },
+  "table:get_term/2": {
+    "description": {
+      "zh": "读取并还原 Term，使用标准解码器的默认 atom 集合。",
+      "en": "Decode the stored Term using the decoder’s default set of allowed atoms."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term(t, <<\"score\">>).\n",
+      "previousDefault": "1urrtjf",
+      "execution": "online"
+    }
+  },
+  "table:get_term_with_atoms/3": {
+    "description": {
+      "zh": "读取包含业务 atom 的 Term。allowed 列出额外允许的 atom。",
+      "en": "Decode the stored Term with the supplied additional application atoms allowed."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term_with_atoms(t, <<\"score\">>, lists:duplicate(1, 'gold')).\n",
+      "previousDefault": "16754vz",
+      "execution": "online"
+    }
+  },
+  "table:size/1": {
+    "description": {
+      "zh": "返回当前表内条目数量。",
+      "en": "Return the current number of entries."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:size(t).\n",
+      "previousDefault": "1av8z1k",
+      "execution": "online"
+    }
+  },
+  "table:used_bytes/1": {
+    "description": {
+      "zh": "返回当前表已占用的逻辑键值字节数。",
+      "en": "Return the number of logical bytes occupied by the stored keys and values."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:used_bytes(t).\n",
+      "previousDefault": "dhvgto",
+      "execution": "online"
+    }
+  },
+  "table:clear/1": {
+    "description": {
+      "zh": "清空全表并返回删除的条目数量。",
+      "en": "Remove all entries and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:clear(t).\n",
+      "previousDefault": "5889go",
+      "execution": "online"
+    }
+  },
+  "table:scan/3": {
+    "description": {
+      "zh": "有界分片游标扫描。cursor=0 表示从头开始；返回的新 cursor=0 表示扫描结束。",
+      "en": "Scan a bounded page of entries using a shard cursor. Start with cursor 0. A returned cursor of 0 means the scan finished."
+    },
+    "example": {
+      "source": "main(): Result<{u64, Vec<{Binary, Binary}>}, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:scan(t, 0, 8).\n",
+      "previousDefault": "1l6p7e6",
+      "execution": "online"
+    }
+  },
+  "table:set_access/2": {
+    "description": {
+      "zh": "设置访问权限：\"public\"、\"protected\" 或 \"private\"（仅创建者可修改）。",
+      "en": "Set access to public, protected or private. Only the owner can change the mode."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:set_access(t, \"private\").\n",
+      "previousDefault": "ks7hw0",
+      "execution": "online"
+    }
+  },
+  "table:register_name/2": {
+    "description": {
+      "zh": "为表注册域内唯一名称（1..=128 字节）。名称已被占用返回 false。",
+      "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "1gkqaj1",
+      "execution": "online"
+    }
+  },
+  "table:lookup_name/1": {
+    "description": {
+      "zh": "按名称查找同域已注册的 set 表句柄。",
+      "en": "Look up a registered table of this kind in the current runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:register_name(t, \"scoreboard\")?,\n    table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "w7ch90",
+      "execution": "online"
+    }
+  },
+  "table:self_id/0": {
+    "description": {
+      "zh": "返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。",
+      "en": "Return the current actor’s domain-local ID and register it as eligible to receive table ownership."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    table:self_id().\n",
+      "previousDefault": "4lcyid",
+      "execution": "online"
+    }
+  },
+  "table:owner_id/1": {
+    "description": {
+      "zh": "返回当前表的所有者 Actor ID。",
+      "en": "Return the domain-local ID of the actor that currently owns the table."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:owner_id(t).\n",
+      "previousDefault": "namlb6",
+      "execution": "online"
+    }
+  },
+  "table:set_heir/2": {
+    "description": {
+      "zh": "设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。",
+      "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    table:set_heir(t, peer_id).\n",
+      "previousDefault": "1vu3wkd",
+      "execution": "online"
+    }
+  },
+  "table:give_away/2": {
+    "description": {
+      "zh": "立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。",
+      "en": "Transfer ownership immediately to another live actor in this runtime domain."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "18lhrad",
+      "execution": "online"
+    }
+  },
+  "table:memory_stats/0": {
+    "description": {
+      "zh": "MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。",
+      "en": "Return table count, live entry count, live bytes and reserved bytes for shared tables in this runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<{u64, u64, u64, u64}, String> ->\n    table:memory_stats().\n",
+      "previousDefault": "1pdq3q1",
+      "execution": "online"
+    }
+  },
+  "table:put_str/3": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键写入 String 值（UTF-8 自动编解码）。",
+      "en": "Store a UTF-8 string under a UTF-8 string key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_str(t, \"score\", \"gold\").\n",
+      "previousDefault": "co1gwn",
+      "execution": "online"
+    }
+  },
+  "table:get_str/2": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键读取 String 值。",
+      "en": "Read a UTF-8 string by UTF-8 string key. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:get_str(t, \"score\").\n",
+      "previousDefault": "11ay57u",
+      "execution": "online"
+    }
+  },
+  "table:remove_str/2": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键删除条目。",
+      "en": "Remove the entry identified by a UTF-8 string key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:remove_str(t, \"score\").\n",
+      "previousDefault": "9b7sa8",
+      "execution": "online"
+    }
+  },
+  "table:put_u64/3": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键写入大端 8 字节 u64 值。",
+      "en": "Store an eight-byte big-endian u64 under a UTF-8 string key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_u64(t, \"score\", 42).\n",
+      "previousDefault": "1wfdjc5",
+      "execution": "online"
+    }
+  },
+  "table:get_u64/2": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键读取大端 8 字节 u64 值。",
+      "en": "Read an eight-byte big-endian u64 by UTF-8 string key. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64(t, \"score\", 42)?,\n    table:get_u64(t, \"score\").\n",
+      "previousDefault": "y8q94i",
+      "execution": "online"
+    }
+  },
+  "table:put_i64/3": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键写入大端 8 字节 i64 值。",
+      "en": "Store an eight-byte big-endian i64 under a UTF-8 string key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_i64(t, \"score\", 42).\n",
+      "previousDefault": "1hlbrwp",
+      "execution": "online"
+    }
+  },
+  "table:get_i64/2": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键读取大端 8 字节 i64 值。",
+      "en": "Read an eight-byte big-endian i64 by UTF-8 string key. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_i64(t, \"score\", 42)?,\n    table:get_i64(t, \"score\").\n",
+      "previousDefault": "18oxoyu",
+      "execution": "online"
+    }
+  },
+  "table:put_bool/3": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键写入 1 字节 bool 值。",
+      "en": "Store a one-byte boolean under a UTF-8 string key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_bool(t, \"score\", true).\n",
+      "previousDefault": "twxlb0",
+      "execution": "online"
+    }
+  },
+  "table:get_bool/2": {
+    "description": {
+      "zh": "类型化便捷接口：按 String 键读取 1 字节 bool 值。",
+      "en": "Read a one-byte boolean by UTF-8 string key. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<bool>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_bool(t, \"score\", true)?,\n    table:get_bool(t, \"score\").\n",
+      "previousDefault": "s8j75d",
+      "execution": "online"
+    }
+  },
+  "table:put_u64_by_u64/3": {
+    "description": {
+      "zh": "类型化便捷接口：按大端 8 字节 u64 键写入 u64 值（走 JIT 融合快路径）。",
+      "en": "Store a u64 value with an eight-byte big-endian u64 key. The JIT can fuse this operation."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_u64_by_u64(t, 7, 42).\n",
+      "previousDefault": "18iltbm",
+      "execution": "online"
+    }
+  },
+  "table:get_u64_by_u64/2": {
+    "description": {
+      "zh": "类型化便捷接口：按大端 8 字节 u64 键读取 u64 值（走 JIT 融合快路径）。",
+      "en": "Read a u64 value by its eight-byte big-endian u64 key. The JIT can fuse this operation."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:get_u64_by_u64(t, 7).\n",
+      "previousDefault": "ow5kxw",
+      "execution": "online"
+    }
+  },
+  "table:put_str_by_u64/3": {
+    "description": {
+      "zh": "类型化便捷接口：按大端 8 字节 u64 键写入 String 值。",
+      "en": "Store a UTF-8 string under an eight-byte big-endian u64 key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_str_by_u64(t, 7, \"gold\").\n",
+      "previousDefault": "17gfut8",
+      "execution": "online"
+    }
+  },
+  "table:get_str_by_u64/2": {
+    "description": {
+      "zh": "类型化便捷接口：按大端 8 字节 u64 键读取 String 值。",
+      "en": "Read a UTF-8 string by its eight-byte big-endian u64 key."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str_by_u64(t, 7, \"gold\")?,\n    table:get_str_by_u64(t, 7).\n",
+      "previousDefault": "xi6rek",
+      "execution": "online"
+    }
+  },
+  "table:remove_u64/2": {
+    "description": {
+      "zh": "类型化便捷接口：按大端 8 字节 u64 键删除条目。",
+      "en": "Remove the entry identified by an eight-byte big-endian u64 key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:remove_u64(t, 7).\n",
+      "previousDefault": "1cmtoji",
+      "execution": "online"
+    }
+  }
+}

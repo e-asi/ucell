@@ -1,0 +1,30 @@
+{
+  "os:getenv/1": {
+    "description": {
+      "zh": "读取启动时的环境快照。未提供的键返回 None。",
+      "en": "Reads an environment key allowed by the host. An absent key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>, String> ->\n    os:getenv(\"CEL_DEMO_THEME\").",
+      "execution": "local",
+      "note": {
+        "zh": "在终端设置 CEL_DEMO_THEME 后，运行 cel run main.cer --allow-env CEL_DEMO_THEME。",
+        "en": "Set CEL_DEMO_THEME in your terminal and run cel run main.cer --allow-env CEL_DEMO_THEME."
+      }
+    }
+  },
+  "os:getenv/2": {
+    "description": {
+      "zh": "使用调用方提供的缺省值，保留已设置的空字符串。",
+      "en": "Reads an allowed environment key, using the fallback if it is absent and preserving an explicitly empty value."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    os:getenv(\"CEL_DEMO_THEME\", \"light\").",
+      "execution": "local",
+      "note": {
+        "zh": "在终端设置 CEL_DEMO_THEME 后，运行 cel run main.cer --allow-env CEL_DEMO_THEME。",
+        "en": "Set CEL_DEMO_THEME in your terminal and run cel run main.cer --allow-env CEL_DEMO_THEME."
+      }
+    }
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "struct ClusterSnapshot": {
+    "description": {
+      "zh": "集群节点快照：本机节点名、已连接对端列表与对端数量。",
+      "en": "Describes the local node and its currently connected peers."
+    }
+  },
+  "distributed:self_node/0": {
+    "description": {
+      "zh": "返回当前节点的完整节点名（如 `alpha@127.0.0.1`）。",
+      "en": "Returns the full name of the local node."
+    },
+    "example": {
+      "source": "main(): String ->\n    distributed:self_node().",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:peers/0": {
+    "description": {
+      "zh": "返回当前已连接的远程节点名称列表。",
+      "en": "Lists the names of connected remote nodes."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    distributed:peers().",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:peer_count/0": {
+    "description": {
+      "zh": "返回当前已连接的远程节点数量。",
+      "en": "Counts the currently connected remote nodes."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    distributed:peer_count().",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:is_connected/1": {
+    "description": {
+      "zh": "判断指定目标节点名当前是否处于已连接状态。",
+      "en": "Checks whether the named node is currently connected."
+    },
+    "example": {
+      "source": "main(): bool ->\n    distributed:is_connected(\"peer@localhost\").",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:snapshot/0": {
+    "description": {
+      "zh": "获取当前节点的集群连接快照。",
+      "en": "Takes a snapshot of the local node name, peer list and peer count."
+    },
+    "example": {
+      "source": "main(): distributed::ClusterSnapshot ->\n    distributed:snapshot().",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  }
+}

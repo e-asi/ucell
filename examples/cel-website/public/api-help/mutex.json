@@ -1,0 +1,68 @@
+{
+  "mutex:new/0": {
+    "description": {
+      "zh": "创建一把未上锁的互斥锁。创建 Actor 负责关闭，退出时运行时自动关闭。",
+      "en": "Create an unlocked mutex owned by the calling actor. Its exit closes the mutex."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:try_lock(lock).\n",
+      "previousDefault": "yi99qb",
+      "execution": "online"
+    }
+  },
+  "mutex:try_lock/1": {
+    "description": {
+      "zh": "尝试一次。取得锁返回 Ok(true)，有其他持有者或排队者返回 Ok(false)。",
+      "en": "Try once. Return true when acquired or false when another turn holds the mutex or waiters are queued."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:try_lock(lock).\n",
+      "previousDefault": "yi99qb",
+      "execution": "online"
+    }
+  },
+  "mutex:lock_timeout/2": {
+    "description": {
+      "zh": "最多等待 timeout_ms 毫秒。取得锁返回 Ok(true)，到期返回 Ok(false)，0 表示只尝试一次。",
+      "en": "Wait up to timeout_ms milliseconds. Return false on timeout. A zero timeout makes one immediate attempt."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:lock_timeout(lock, 50).\n",
+      "previousDefault": "icqttm",
+      "execution": "online"
+    }
+  },
+  "mutex:unlock/1": {
+    "description": {
+      "zh": "释放当前 Handler 回合持有的锁并唤醒队首等待者。其他回合调用返回 Err。",
+      "en": "Release the mutex held by the current handler turn and wake the first waiter. Other turns receive Err."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    _ = mutex:try_lock(lock)?,\n    mutex:unlock(lock).\n",
+      "previousDefault": "llyt2i",
+      "execution": "online"
+    }
+  },
+  "mutex:holder/1": {
+    "description": {
+      "zh": "查询当前持锁 Actor 的域内 ID。锁空闲或持有回合已退出时返回 None。",
+      "en": "Return the holder actor’s domain-local ID. An idle mutex or a departed holder returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:holder(lock).\n",
+      "previousDefault": "1fy8a24",
+      "execution": "online"
+    }
+  },
+  "mutex:close/1": {
+    "description": {
+      "zh": "由创建 Actor 关闭锁，唤醒等待者并使所有别名失效。",
+      "en": "Close the mutex as its creator, waking waiters and invalidating all handles."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    mutex:close(lock).\n",
+      "previousDefault": "cnqnl4",
+      "execution": "online"
+    }
+  }
+}

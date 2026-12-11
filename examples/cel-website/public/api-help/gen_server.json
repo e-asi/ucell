@@ -1,0 +1,116 @@
+{
+  "enum CallReply<R, S>": {
+    "description": {
+      "zh": "同步调用（`handle_call`）标准返回值。",
+      "en": "Reply, delay a reply, or stop after a synchronous call."
+    }
+  },
+  "enum CastReply<S>": {
+    "description": {
+      "zh": "异步投递（`handle_cast` / `handle_info`）标准返回值。",
+      "en": "Continue with new state or stop after an asynchronous message."
+    }
+  },
+  "enum CallError": {
+    "description": {
+      "zh": "同步调用超时与错误分类。",
+      "en": "Classifies timeout, cancellation and actor exit."
+    }
+  },
+  "struct CallOptions": {
+    "description": {
+      "zh": "`GenServer` 同步请求选项。",
+      "en": "Options for a synchronous server call, including its timeout in milliseconds."
+    }
+  },
+  "gen_server:default_timeout_ms/0": {
+    "description": {
+      "zh": "返回 OTP 默认同步调用超时（5000 毫秒）。",
+      "en": "Returns the default synchronous call timeout of 5,000 milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    gen_server:default_timeout_ms().",
+      "execution": "online"
+    }
+  },
+  "gen_server:options/1": {
+    "description": {
+      "zh": "构造指定超时毫秒数的 `CallOptions`。",
+      "en": "Creates call options with the given timeout in milliseconds."
+    },
+    "example": {
+      "source": "main(): gen_server::CallOptions ->\n    gen_server:options(250).",
+      "execution": "online"
+    }
+  },
+  "gen_server:reply/2": {
+    "description": {
+      "zh": "构造 `CallReply::Reply`，向调用方回复 `resp` 并提交新状态 `next_state`。",
+      "en": "Builds a reply containing a response and the next state."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:reply(42, 1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply_call/1": {
+    "description": {
+      "zh": "构造 `CallReply::NoReply`，延迟回复并提交新状态 `next_state`。",
+      "en": "Defers the synchronous reply and supplies the next state."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:noreply_call(1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:stop_call/3": {
+    "description": {
+      "zh": "构造 `CallReply::Stop`，回复 `resp` 后以 `reason` 优雅停止服务。",
+      "en": "Replies and requests termination with a reason and final state."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:stop_call('normal', 42, 1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply/1": {
+    "description": {
+      "zh": "构造 `CastReply::NoReply`，提交新状态 `next_state` 继续运行。",
+      "en": "Continues after a cast using the supplied state."
+    },
+    "example": {
+      "source": "main(): gen_server::CastReply<i64> ->\n    gen_server:noreply(1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:stop_cast/2": {
+    "description": {
+      "zh": "构造 `CastReply::Stop`，以 `reason` 优雅停止服务。",
+      "en": "Stops after a cast with the supplied reason and state."
+    },
+    "example": {
+      "source": "main(): gen_server::CastReply<i64> ->\n    gen_server:stop_cast('normal', 1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:unwrap_call_result/1": {
+    "description": {
+      "zh": "将 `receive(ref, ..., timeout)` 的原始结果归一化为 `Result<R, CallError>`。",
+      "en": "Converts a receive result to a reply or a typed call error."
+    },
+    "example": {
+      "source": "main(): Result<i64,gen_server::CallError> ->\n    raw: Result<Option<i64>, String> = Ok(Some(42)),\n    gen_server:unwrap_call_result(raw).",
+      "execution": "online"
+    }
+  },
+  "gen_server:finish_call/2": {
+    "description": {
+      "zh": "完成一次调用，超时后取消等待中的请求。需要保留 Ref 以接收迟到回复时可使用 unwrap_call_result。",
+      "en": "Finishes a pending call, cancelling its request when the receive times out."
+    },
+    "example": {
+      "source": "actor Worker { Answer(): i64 -> 42. }\n\nmain(): Result<i64,gen_server::CallError> ->\n    worker = spawn(Worker),\n    pending = request(worker, Worker::Answer()),\n    raw = receive(pending, Worker::Answer, 500),\n    gen_server:finish_call(pending, raw).",
+      "execution": "online"
+    }
+  }
+}

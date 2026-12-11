@@ -1,0 +1,22 @@
+{
+  "unicode:characters_to_nfc_binary/1": {
+    "description": {
+      "zh": "将规范等价序列尽可能组合为预组字符。",
+      "en": "Normalize text to NFC by composing canonically equivalent character sequences where possible."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    unicode:characters_to_nfc_binary(\"e\\u{301}\").\n",
+      "execution": "online"
+    }
+  },
+  "unicode:characters_to_nfd_binary/1": {
+    "description": {
+      "zh": "规范分解并重新排列组合标记。",
+      "en": "Normalize text to NFD by canonically decomposing characters and ordering combining marks."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    unicode:characters_to_nfd_binary(\"é\").\n",
+      "execution": "online"
+    }
+  }
+}

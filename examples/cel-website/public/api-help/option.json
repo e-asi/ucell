@@ -1,0 +1,62 @@
+{
+  "option:is_some/1": {
+    "description": {
+      "zh": "当值为 `Some(_)` 时返回 `true`。",
+      "en": "Test whether the option contains a value."
+    },
+    "example": {
+      "source": "main() -> bool {\n    value: Option<i64> = Some(3);\n    return option:is_some(value);\n}\n",
+      "execution": "online"
+    }
+  },
+  "option:is_none/1": {
+    "description": {
+      "zh": "当值为 `None` 时返回 `true`。",
+      "en": "Test whether the option is None."
+    },
+    "example": {
+      "source": "main() -> bool {\n    value: Option<i64> = None;\n    return option:is_none(value);\n}\n",
+      "execution": "online"
+    }
+  },
+  "option:unwrap_or/2": {
+    "description": {
+      "zh": "取出 `Some(v)` 中的值；若为 `None` 则返回默认值 `fallback`。",
+      "en": "Extract the value from Some, or return the fallback for None."
+    },
+    "example": {
+      "source": "main() -> i64 {\n    value: Option<i64> = None;\n    return option:unwrap_or(value, 7);\n}\n",
+      "execution": "online"
+    }
+  },
+  "option:or_else/2": {
+    "description": {
+      "zh": "若 `primary` 为 `Some` 则原样返回，否则返回备选 `fallback`。",
+      "en": "Keep the first option if it contains a value. Otherwise use the supplied fallback option."
+    },
+    "example": {
+      "source": "main() -> Option<i64> {\n    value: Option<i64> = None;\n    return option:or_else(value, Some(7));\n}\n",
+      "execution": "online"
+    }
+  },
+  "option:map/2": {
+    "description": {
+      "zh": "对 Some 中的值应用 f，None 原样传播。",
+      "en": "Transform the value inside Some. None passes through unchanged."
+    },
+    "example": {
+      "source": "main() -> Option<i64> {\n    value: Option<i64> = Some(3);\n    return option:map(fn (n: i64): i64 -> n * 2 end, value);\n}\n",
+      "execution": "online"
+    }
+  },
+  "option:and_then/2": {
+    "description": {
+      "zh": "串联可能返回 None 的操作，仅在值存在时调用 f。",
+      "en": "Pass a present value to an operation returning another option. A missing value skips the callback."
+    },
+    "example": {
+      "source": "main() -> Option<i64> {\n    value: Option<i64> = Some(3);\n    return option:and_then(fn (n: i64): Option<i64> -> Some(n * 2) end, value);\n}\n",
+      "execution": "online"
+    }
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "config:parse/1": {
+    "description": {
+      "zh": "将配置文本解析为 Json 对象。",
+      "en": "Parse configuration text into a Json object."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    config:parse(\"port=8080\\nenabled=true\").\n",
+      "execution": "online"
+    }
+  },
+  "config:merge/2": {
+    "description": {
+      "zh": "合并两个配置对象，overlay 中的值优先。",
+      "en": "Merge two configuration objects. Values from the overlay take precedence for matching keys."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    config:merge(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, config:parse(\"port=8081\")?).\n",
+      "execution": "online"
+    }
+  },
+  "config:get/2": {
+    "description": {
+      "zh": "按路径查找配置项，缺失时返回 None。",
+      "en": "Look up a configuration path. A missing value returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Json>, String> ->\n    Ok(config:get(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"name\")).\n",
+      "execution": "online"
+    }
+  },
+  "config:string/3": {
+    "description": {
+      "zh": "将标量配置读取为文本，缺失或无法转换时返回默认值。",
+      "en": "Read a scalar setting as text. Return the supplied default when it is missing or cannot be converted."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    Ok(config:string(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"name\", \"unknown\")).\n",
+      "execution": "online"
+    }
+  },
+  "config:integer/3": {
+    "description": {
+      "zh": "读取整数，缺失时返回默认值，转换失败返回 Err。",
+      "en": "Read an integer setting. Missing values use the default, and conversion failures return Err."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    config:integer(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"port\", 3000).\n",
+      "execution": "online"
+    }
+  },
+  "config:boolean/3": {
+    "description": {
+      "zh": "读取布尔值，缺失时返回默认值，转换失败返回 Err。",
+      "en": "Read a boolean setting. Missing values use the default, and conversion failures return Err."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    config:boolean(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"enabled\", false).\n",
+      "execution": "online"
+    }
+  },
+  "config:required/2": {
+    "description": {
+      "zh": "读取必填字符串，缺失或类型错误时返回 Err。",
+      "en": "Read a required string. A missing value or an incompatible type returns Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    config:required(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"name\").\n",
+      "execution": "online"
+    }
+  },
+  "config:keys/1": {
+    "description": {
+      "zh": "返回配置对象的顶层键。",
+      "en": "Return the top-level keys of the configuration object."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    config:keys(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?).\n",
+      "execution": "online"
+    }
+  },
+  "config:set/3": {
+    "description": {
+      "zh": "设置字符串配置项，返回更新后的对象。",
+      "en": "Set a string setting and return the updated configuration object."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    config:set(config:parse(\"port=8080\\nenabled=true\\nname=guide\")?, \"name\", \"course\").\n",
+      "execution": "online"
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "process_dict:get/0": {
+    "description": {
+      "zh": "返回当前字典的条目快照，顺序不定。",
+      "en": "Returns a snapshot of this actor’s dictionary in unspecified order."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:get().",
+      "execution": "online"
+    }
+  },
+  "process_dict:get/1": {
+    "description": {
+      "zh": "读取当前 Actor 的一个键。缺失时返回 None。",
+      "en": "Reads a key from this actor’s dictionary. An absent key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:get(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "process_dict:put/2": {
+    "description": {
+      "zh": "插入或替换，返回原值。配额检查失败时保留原字典。",
+      "en": "Inserts or replaces a value and returns the previous value, if any."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:get(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "process_dict:erase/0": {
+    "description": {
+      "zh": "清空当前字典并返回清空前的条目。",
+      "en": "Clears this actor’s dictionary and returns its former entries."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:erase().",
+      "execution": "online"
+    }
+  },
+  "process_dict:erase/1": {
+    "description": {
+      "zh": "删除一个键并返回原值。缺失时返回 None。",
+      "en": "Removes a key and returns its previous value, if any."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:erase(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "process_dict:size/0": {
+    "description": {
+      "zh": "返回当前字典中键的数量。",
+      "en": "Counts the keys in this actor’s dictionary."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    _ = process_dict:put(<<\"theme\">>, <<\"dark\">>)?,\n    process_dict:size().",
+      "execution": "online"
+    }
+  }
+}

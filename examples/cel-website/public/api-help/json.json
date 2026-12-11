@@ -1,0 +1,202 @@
+{
+  "json:parse/1": {
+    "description": {
+      "zh": "将 JSON 文本解析为 `Json` 值。",
+      "en": "Parse JSON text into a Json value. Malformed input produces a parsing error."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    json:parse(\"{\\\"lessons\\\":11}\").\n",
+      "execution": "online"
+    }
+  },
+  "json:stringify/1": {
+    "description": {
+      "zh": "将 `Json` 值序列化为紧凑 JSON 字符串。",
+      "en": "Serialize a Json value to compact JSON text."
+    },
+    "example": {
+      "source": "main(): String ->\n    json:stringify(json:object(#{\"name\" => json:str(\"Cel\"), \"lessons\" => json:uint(11)})).\n",
+      "execution": "online"
+    }
+  },
+  "json:null/0": {
+    "description": {
+      "zh": "构造 JSON `null`。",
+      "en": "Construct the JSON null value."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:null().\n",
+      "execution": "online"
+    }
+  },
+  "json:bool/1": {
+    "description": {
+      "zh": "构造 JSON 布尔值。",
+      "en": "Construct a JSON boolean from a bool."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:bool(true).\n",
+      "execution": "online"
+    }
+  },
+  "json:int/1": {
+    "description": {
+      "zh": "构造 JSON 有符号整数值。",
+      "en": "Construct a JSON number from a signed integer."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:int(-5).\n",
+      "execution": "online"
+    }
+  },
+  "json:uint/1": {
+    "description": {
+      "zh": "构造 JSON 无符号整数值。",
+      "en": "Construct a JSON number from an unsigned integer."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:uint(11).\n",
+      "execution": "online"
+    }
+  },
+  "json:str/1": {
+    "description": {
+      "zh": "构造 JSON 字符串值。",
+      "en": "Construct a JSON string from a String."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:str(\"Cel\").\n",
+      "execution": "online"
+    }
+  },
+  "json:array/1": {
+    "description": {
+      "zh": "从 `Vec<Json>` 构造 JSON 数组。",
+      "en": "Construct a JSON array from a vector of Json values."
+    },
+    "example": {
+      "source": "main() -> Json {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:array(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "json:object/1": {
+    "description": {
+      "zh": "从 `Map<String, Json>` 构造 JSON 对象。",
+      "en": "Construct a JSON object from a map of string keys to Json values."
+    },
+    "example": {
+      "source": "main(): Json ->\n    json:object(#{\"name\" => json:str(\"Cel\")}).\n",
+      "execution": "online"
+    }
+  },
+  "json:get/2": {
+    "description": {
+      "zh": "按键读取 JSON 对象字段，不存在或非对象返回 `None`。",
+      "en": "Look up an object field by key. Return None for a missing key or a non-object input."
+    },
+    "example": {
+      "source": "main(): Option<Json> ->\n    json:get(json:object(#{\"name\" => json:str(\"Cel\"), \"lessons\" => json:uint(11)}), \"lessons\").\n",
+      "execution": "online"
+    }
+  },
+  "json:at/2": {
+    "description": {
+      "zh": "按零基下标读取 JSON 数组元素，越界或非数组返回 `None`。",
+      "en": "Read an array element by zero-based index. Return None for a non-array input or an invalid index."
+    },
+    "example": {
+      "source": "main() -> Option<Json> {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:at(json:array(items), 1);\n}\n",
+      "execution": "online"
+    }
+  },
+  "json:as_str/1": {
+    "description": {
+      "zh": "若为 JSON 字符串则提取 `String`，否则返回 `None`。",
+      "en": "Extract the String if the JSON value is a string, or return None."
+    },
+    "example": {
+      "source": "main(): Option<String> ->\n    json:as_str(json:str(\"ready\")).\n",
+      "execution": "online"
+    }
+  },
+  "json:as_i64/1": {
+    "description": {
+      "zh": "若为 JSON 整数且可表示则提取 `i64`，否则返回 `None`。",
+      "en": "Extract a JSON integer that fits in i64. Other values return None."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    json:as_i64(json:int(-5)).\n",
+      "execution": "online"
+    }
+  },
+  "json:as_u64/1": {
+    "description": {
+      "zh": "若为 JSON 非负整数则提取 `u64`，否则返回 `None`。",
+      "en": "Extract a nonnegative JSON integer that fits in u64. Other values return None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    json:as_u64(json:uint(42)).\n",
+      "execution": "online"
+    }
+  },
+  "json:as_bool/1": {
+    "description": {
+      "zh": "若为 JSON 布尔值则提取 `bool`，否则返回 `None`。",
+      "en": "Extract the bool if the JSON value is a boolean, or return None."
+    },
+    "example": {
+      "source": "main(): Option<bool> ->\n    json:as_bool(json:bool(true)).\n",
+      "execution": "online"
+    }
+  },
+  "json:is_null/1": {
+    "description": {
+      "zh": "判断是否为 JSON `null`。",
+      "en": "Test whether the value is JSON null."
+    },
+    "example": {
+      "source": "main(): bool ->\n    json:is_null(json:null()).\n",
+      "execution": "online"
+    }
+  },
+  "json:size/1": {
+    "description": {
+      "zh": "返回 JSON 数组或对象的元素数量，其他类型返回 `None`。",
+      "en": "Count the elements of an array or the fields of an object. Other types return None."
+    },
+    "example": {
+      "source": "main() -> Option<u64> {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:size(json:array(items));\n}\n",
+      "execution": "online"
+    }
+  },
+  "json:float64/1": {
+    "description": {
+      "zh": "构造有限浮点数，NaN 和无穷大返回 Err。",
+      "en": "Construct a JSON number from a finite f64. NaN and infinity return Err."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    json:float64(2.5).\n",
+      "execution": "online"
+    }
+  },
+  "json:as_f64/1": {
+    "description": {
+      "zh": "把 JSON 数字转换为有限 f64，可能按浮点精度舍入。",
+      "en": "Convert a JSON number to a finite f64. Conversion may round to floating-point precision."
+    },
+    "example": {
+      "source": "main(): Result<Option<f64>, String> ->\n    Ok(json:as_f64(json:float64(2.5)?)).\n",
+      "execution": "online"
+    }
+  },
+  "json:keys/1": {
+    "description": {
+      "zh": "返回按字典序排列的对象键，其他类型返回 None。",
+      "en": "Return the keys of an object in lexicographic order. Other types return None."
+    },
+    "example": {
+      "source": "main(): Option<Vec<String>> ->\n    json:keys(json:object(#{\"name\" => json:str(\"Cel\"), \"lessons\" => json:uint(11)})).\n",
+      "execution": "online"
+    }
+  }
+}

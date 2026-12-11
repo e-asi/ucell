@@ -1,0 +1,37 @@
+module main.
+import routes;
+import std.application;
+import std.lists;
+import std.os;
+import std.tcp;
+export [main/0].
+
+// A fixed number of acceptors bounds concurrent connections and runner requests.
+actor Acceptor {
+    Listen(listener: u64, runner_url: String) ->
+        while true {
+            socket = case tcp:accept_or_shutdown(listener) of
+                Ok(opened) -> opened;
+                Err(_) -> { return; }
+            end;
+            _ = routes:serve(socket, clone(runner_url));
+            _ = tcp:close(socket);
+        }.
+    Done() -> return.
+}
+
+main(): Result<u64, String> ->
+    address = os:getenv("CEL_WEBSITE_ADDRESS", "127.0.0.1:4816")?,
+    runner_url = os:getenv("CEL_WEBSITE_RUNNER_URL", "http://127.0.0.1:4817/run")?,
+    listener = tcp:listen(address)?,
+    workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 8)],
+    for worker in clone(workers) {
+        send(worker, Acceptor::Listen(listener, clone(runner_url)));
+    },
+    application:wait_shutdown(),
+    for worker in workers {
+        call(worker, Acceptor::Done());
+        stop(worker, Acceptor);
+    },
+    _ = tcp:close(listener)?,
+    Ok(0).

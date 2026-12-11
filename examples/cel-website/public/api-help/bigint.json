@@ -1,0 +1,98 @@
+{
+  "struct BigInt": {
+    "description": {
+      "zh": "任意精度十进制大整数。零值满足 `digits` 为空且 `negative` 为 `false`。",
+      "en": "An arbitrary-precision decimal integer. Zero has an empty digit sequence and a nonnegative sign."
+    }
+  },
+  "bigint:from_u64/1": {
+    "description": {
+      "zh": "从无符号 64 位整数构造 `BigInt`。",
+      "en": "Construct a BigInt from an unsigned 64-bit integer."
+    },
+    "example": {
+      "source": "main(): bigint::BigInt ->\n    bigint:from_u64(12345).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:parse/1": {
+    "description": {
+      "zh": "解析可选 `+`/`-` 号的十进制整数字符串。",
+      "en": "Parse a decimal integer string with an optional leading plus or minus sign."
+    },
+    "example": {
+      "source": "main(): Result<bigint::BigInt, String> ->\n    bigint:parse(\"1234567890123456789012345\").\n",
+      "execution": "online"
+    }
+  },
+  "bigint:format/1": {
+    "description": {
+      "zh": "将 `BigInt` 格式化为十进制字符串。",
+      "en": "Format the integer as decimal text."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    bigint:format(bigint:parse(\"1234567890123456789012345\")?).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:compare/2": {
+    "description": {
+      "zh": "比较两个 `BigInt`，返回 `-1`（小于）、`0`（相等）或 `1`（大于）。",
+      "en": "Compare the integers, returning -1 for less than, 0 for equal, or 1 for greater than."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    bigint:compare(bigint:from_u64(125), bigint:from_u64(7)).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:add/2": {
+    "description": {
+      "zh": "计算两个 `BigInt` 之和。",
+      "en": "Return the sum of two arbitrary-precision integers."
+    },
+    "example": {
+      "source": "main(): bigint::BigInt ->\n    bigint:add(bigint:from_u64(125), bigint:from_u64(7)).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:subtract/2": {
+    "description": {
+      "zh": "计算 `left - right`。",
+      "en": "Subtract the right integer from the left."
+    },
+    "example": {
+      "source": "main(): bigint::BigInt ->\n    bigint:subtract(bigint:from_u64(125), bigint:from_u64(7)).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:multiply/2": {
+    "description": {
+      "zh": "计算两个 `BigInt` 之积。",
+      "en": "Return the product of two arbitrary-precision integers."
+    },
+    "example": {
+      "source": "main(): bigint::BigInt ->\n    bigint:multiply(bigint:from_u64(125), bigint:from_u64(7)).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:shift_decimal/2": {
+    "description": {
+      "zh": "十进制左移 `places` 位（等价于乘以 `10^places`）。",
+      "en": "Multiply by ten raised to places, shifting the decimal digits to the left."
+    },
+    "example": {
+      "source": "main(): bigint::BigInt ->\n    bigint:shift_decimal(bigint:from_u64(125), 3).\n",
+      "execution": "online"
+    }
+  },
+  "bigint:divmod/2": {
+    "description": {
+      "zh": "带余除法，返回 `Ok({商, 余数})`（商朝零截断，除数为零返回 `Err`）。",
+      "en": "Return the quotient and remainder. Quotient rounding is toward zero. A zero divisor returns Err."
+    },
+    "example": {
+      "source": "main(): Result<{bigint::BigInt, bigint::BigInt}, String> ->\n    bigint:divmod(bigint:from_u64(125), bigint:from_u64(7)).\n",
+      "execution": "online"
+    }
+  }
+}

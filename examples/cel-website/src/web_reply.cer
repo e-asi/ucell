@@ -1,0 +1,26 @@
+module web_reply.
+import std.http1;
+import std.binary;
+import std.json;
+import std.lists;
+export [headers/1, send_response/4, send_problem/3].
+
+headers(content_type: String): Json ->
+    json:object(#{
+        "Content-Type" => json:str(content_type),
+        "Connection" => json:str("close"),
+        "X-Content-Type-Options" => json:str("nosniff")
+    }).
+
+send_response(socket: u64, status: u64, content_type: String, body: Binary): Result<u64, String> ->
+    http1:send_response(socket, status, headers(content_type), body, 5000).
+
+send_problem(socket: u64, status: u64, message: String): Result<u64, String> ->
+    diagnostic = json:object(#{
+        "stage" => json:str("website"),
+        "code" => json:str("E_WEBSITE"),
+        "message" => json:str(message)
+    }),
+    issues = lists:duplicate(1, diagnostic),
+    error = json:object(#{"ok" => json:bool(false), "diagnostics" => json:array(issues)}),
+    send_response(socket, status, "application/json; charset=utf-8", binary:from_utf8(json:stringify(error))).

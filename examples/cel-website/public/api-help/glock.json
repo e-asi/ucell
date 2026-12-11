@@ -1,0 +1,285 @@
+{
+  "struct LockPool": {
+    "description": {
+      "zh": "分槽键锁池，保存所有参与者共享的一组互斥锁句柄。",
+      "en": "The mutex handles that form the stripes of a shared key-lock pool."
+    }
+  },
+  "struct LockKey": {
+    "description": {
+      "zh": "由可选表句柄和二进制键组成的锁定目标，相同目标映射到同一锁槽。",
+      "en": "The key bytes and optional table handle identifying the protected resource."
+    }
+  },
+  "struct LockRead": {
+    "description": {
+      "zh": "带缺省值的读取请求，从目标表读取二进制值，缺键时选用 fallback。",
+      "en": "A lock target and the optional fallback returned when its table entry is missing."
+    }
+  },
+  "struct LockWrite": {
+    "description": {
+      "zh": "针对锁定键的写入请求，Some 指定新值，None 请求删除。",
+      "en": "A locked target and an optional replacement byte value. None removes the table entry."
+    }
+  },
+  "enum Txn<T>": {
+    "description": {
+      "zh": "事务回调的决定。Keep 只返回结果，Write 同时给出结果和待执行的键写入列表。",
+      "en": "Keep returns the result directly. Write carries the result and a batch of updates to locked targets."
+    }
+  },
+  "glock:new/1": {
+    "description": {
+      "zh": "由长期存活的 Actor 创建，再把同一个锁池传给所有参与者。",
+      "en": "Allocate a positive number of mutex stripes from a long-lived actor. Pass the same pool to all cooperating actors."
+    },
+    "example": {
+      "source": "main(): Result<u64,String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:slot(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "k9xj4r",
+      "execution": "online"
+    }
+  },
+  "glock:close/1": {
+    "description": {
+      "zh": "依次关闭池中的锁槽，返回是否至少关闭了一个锁槽。",
+      "en": "Close the mutexes in the pool and report whether any were newly closed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    glock:close(pool).\n",
+      "previousDefault": "1nnoe0q",
+      "execution": "online"
+    }
+  },
+  "glock:slot/2": {
+    "description": {
+      "zh": "哈希碰撞使不同键共用锁槽。相同字节串总是映射到同一槽。",
+      "en": "Return the mutex handle for the key’s stripe. Equal bytes always select the same stripe and distinct keys can collide."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:slot(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "1kpie83",
+      "execution": "online"
+    }
+  },
+  "glock:key/1": {
+    "description": {
+      "zh": "用二进制键创建不关联表的锁定目标。",
+      "en": "Construct a lock key from raw bytes."
+    },
+    "example": {
+      "source": "main(): glock::LockKey ->\n    glock:key(<<\"score\">>).\n",
+      "previousDefault": "5020fb",
+      "execution": "online"
+    }
+  },
+  "glock:table_key/2": {
+    "description": {
+      "zh": "组合表句柄和二进制键，创建关联该表的锁定目标。",
+      "en": "Combine a table handle and key bytes into a table-specific lock target."
+    },
+    "example": {
+      "source": "main(): Result<glock::LockKey, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    Ok(glock:table_key(t, <<\"score\">>)).\n",
+      "previousDefault": "1i0cloz",
+      "execution": "online"
+    }
+  },
+  "glock:try_lock/2": {
+    "description": {
+      "zh": "立即尝试获得二进制键对应的锁槽，被其他持有者占用时返回 false。",
+      "en": "Try once to acquire the key’s stripe for the current turn."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:try_lock(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "1bkwskb",
+      "execution": "online"
+    }
+  },
+  "glock:lock/2": {
+    "description": {
+      "zh": "等待获取键对应的锁槽，默认最多等待 5000 毫秒。",
+      "en": "Wait up to 5000 ms to acquire the key’s stripe."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "m9z76p",
+      "execution": "online"
+    }
+  },
+  "glock:lock_timeout/3": {
+    "description": {
+      "zh": "在 timeout_ms 毫秒内获取键对应的锁槽，超时返回 false。",
+      "en": "Wait up to timeout_ms milliseconds to acquire the key’s stripe. Return false if it times out."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_timeout(clone(pool), <<\"score\">>, 100).\n",
+      "previousDefault": "d4tbw0",
+      "execution": "online"
+    }
+  },
+  "glock:release/2": {
+    "description": {
+      "zh": "释放当前持有者在指定键对应槽上的锁。",
+      "en": "Release the key’s stripe held by the current turn."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "13l1swv",
+      "execution": "online"
+    }
+  },
+  "glock:holder/2": {
+    "description": {
+      "zh": "查询键对应锁槽的持有者 ID，空闲时返回 None。",
+      "en": "Return the ID of the actor holding this key’s stripe, or None when it is free."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holder(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "1h9krzy",
+      "execution": "online"
+    }
+  },
+  "glock:holders/2": {
+    "description": {
+      "zh": "按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。",
+      "en": "Return the optional holder ID for every input key, preserving input order."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Option<u64>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holders(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "18o9jc1",
+      "execution": "online"
+    }
+  },
+  "glock:try_lock_many/2": {
+    "description": {
+      "zh": "尝试立即获得整组键的锁槽。获取不全时释放本次已取得的槽并返回 false。",
+      "en": "Try to acquire all distinct stripes for the keys. Release any partial acquisition if a stripe is busy."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:try_lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "1cf977b",
+      "execution": "online"
+    }
+  },
+  "glock:lock_many/3": {
+    "description": {
+      "zh": "在共同的毫秒期限内获取全部键的锁槽，超时返回 false。",
+      "en": "Acquire all distinct stripes within one timeout budget in milliseconds. Release partial acquisitions before retrying."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>), 100).\n",
+      "previousDefault": "h43hco",
+      "execution": "online"
+    }
+  },
+  "glock:lock_many/2": {
+    "description": {
+      "zh": "在默认的 5000 毫秒内获取全部键的锁槽，重复槽只申请一次。",
+      "en": "Try to acquire all distinct stripes within 5000 ms. Partial acquisitions are released before waiting."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "1i7bdi9",
+      "execution": "online"
+    }
+  },
+  "glock:release_many/2": {
+    "description": {
+      "zh": "对键映射的锁槽去重，按获取顺序的逆序释放。",
+      "en": "Release the distinct stripes corresponding to the supplied keys in reverse acquisition order."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "ckfapn",
+      "execution": "online"
+    }
+  },
+  "glock:lock_apply/3": {
+    "description": {
+      "zh": "在持有键锁时运行回调，默认等锁 5000 毫秒，正常退出时释放槽。",
+      "en": "Wait up to 5000 ms for the stripe, run the callback and release the stripe on exit."
+    },
+    "example": {
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute)).\n",
+      "previousDefault": "13sc13r",
+      "execution": "online"
+    }
+  },
+  "glock:lock_apply/4": {
+    "description": {
+      "zh": "在给定毫秒期限内获取键锁后调用回调，等锁超时返回 Err。",
+      "en": "Wait up to timeout_ms milliseconds for the stripe, run the callback and release the stripe on exit."
+    },
+    "example": {
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute), 100).\n",
+      "previousDefault": "1s8sv76",
+      "execution": "online"
+    }
+  },
+  "glock:lock_apply_many/4": {
+    "description": {
+      "zh": "在共同的毫秒期限内获取全部锁槽后执行回调，等锁超时返回 Err。",
+      "en": "Acquire the distinct stripes within timeout_ms milliseconds and run the callback while holding them."
+    },
+    "example": {
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute), 100).\n",
+      "previousDefault": "zlt0xe",
+      "execution": "online"
+    }
+  },
+  "glock:lock_apply_many/3": {
+    "description": {
+      "zh": "获得全部键的锁槽后运行回调，默认等锁 5000 毫秒。",
+      "en": "Acquire the distinct stripes within 5000 ms, run the callback and release them on exit."
+    },
+    "example": {
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute)).\n",
+      "previousDefault": "19h2efr",
+      "execution": "online"
+    }
+  },
+  "glock:lock_get/3": {
+    "description": {
+      "zh": "在给定毫秒期限内获得读取所需的锁槽，按请求顺序返回各键的可选值。",
+      "en": "Wait up to timeout_ms milliseconds for the keys, then read their optional byte values and fallbacks."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads, 100).\n",
+      "previousDefault": "1ht9k42",
+      "execution": "online"
+    }
+  },
+  "glock:lock_get/2": {
+    "description": {
+      "zh": "在锁保护下按请求顺序读取可选值，缺键时使用对应的 fallback，默认等锁 5000 毫秒。",
+      "en": "Wait up to 5000 ms for the keys and read the optional byte values together, using each supplied fallback when needed."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads).\n",
+      "previousDefault": "19rpsfr",
+      "execution": "online"
+    }
+  },
+  "glock:txn/4": {
+    "description": {
+      "zh": "在给定毫秒期限内获得锁，按回调的 Keep 或 Write 决定返回或依次更新已锁定的表键。",
+      "en": "Wait up to timeout_ms milliseconds for the read keys, then apply the callback’s writes in order. A failed write can follow earlier completed writes."
+    },
+    "example": {
+      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute), 100).\n",
+      "previousDefault": "1wzq5xq",
+      "execution": "online"
+    }
+  },
+  "glock:txn/3": {
+    "description": {
+      "zh": "在键锁下将读取快照交给回调，默认等锁 5000 毫秒。写入目标须已列入读取集合。",
+      "en": "Wait up to 5000 ms for the read keys, pass their snapshots to the callback and apply its writes to locked targets in order."
+    },
+    "example": {
+      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute)).\n",
+      "previousDefault": "1gguy83",
+      "execution": "online"
+    }
+  }
+}

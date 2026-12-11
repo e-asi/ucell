@@ -1,0 +1,202 @@
+{
+  "calendar:is_leap_year/1": {
+    "description": {
+      "zh": "判断是否为闰年，对应 Erlang `calendar:is_leap_year/1`。",
+      "en": "Test whether the year is a Gregorian leap year."
+    },
+    "example": {
+      "source": "main(): bool ->\n    calendar:is_leap_year(2024).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:last_day_of_the_month/2": {
+    "description": {
+      "zh": "返回指定年月的最后一天（1..=31），月份非法返回 0，对应 Erlang `calendar:last_day_of_the_month/2`。",
+      "en": "Return the month's last day, from 1 through 31. An invalid month returns zero."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:last_day_of_the_month(2024, 2).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:valid_date/3": {
+    "description": {
+      "zh": "校验日期是否合法，对应 Erlang `calendar:valid_date/3`。",
+      "en": "Test whether the Gregorian year, month, and day form a valid date."
+    },
+    "example": {
+      "source": "main(): bool ->\n    calendar:valid_date(2024, 2, 29).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:date_to_gregorian_days/3": {
+    "description": {
+      "zh": "将公历日期换算为自 `0-01-01` 起的格里高利天数，对应 Erlang `calendar:date_to_gregorian_days/3`。\n例如 `date_to_gregorian_days(1970, 1, 1) == 719528`。",
+      "en": "Convert a Gregorian date to days counted from January 1 of year zero."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:date_to_gregorian_days(2024, 2, 29).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:gregorian_days_to_date/1": {
+    "description": {
+      "zh": "将格里高利天数还原为 `{Year, Month, Day}`，对应 Erlang `calendar:gregorian_days_to_date/1`。",
+      "en": "Convert days counted from January 1 of year zero to a year, month, and day tuple."
+    },
+    "example": {
+      "source": "main(): {i64, i64, i64} ->\n    calendar:gregorian_days_to_date(calendar:date_to_gregorian_days(2024, 2, 29)).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:day_of_the_week/3": {
+    "description": {
+      "zh": "返回星期几（1 = 周一 .. 7 = 周日），对应 Erlang `calendar:day_of_the_week/3`。",
+      "en": "Return the weekday number, from Monday (1) through Sunday (7)."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:day_of_the_week(2024, 2, 29).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:time_to_seconds/3": {
+    "description": {
+      "zh": "将 `{Hour, Minute, Second}` 换算为当日秒数，对应 Erlang `calendar:time_to_seconds/1`。",
+      "en": "Convert hour, minute, and second to seconds since midnight."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:time_to_seconds(1, 2, 3).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:seconds_to_time/1": {
+    "description": {
+      "zh": "将当日秒数换算为 `{Hour, Minute, Second}`，对应 Erlang `calendar:seconds_to_time/1`。",
+      "en": "Split a seconds count into hours, minutes, and seconds."
+    },
+    "example": {
+      "source": "main(): {i64, i64, i64} ->\n    calendar:seconds_to_time(3723).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:datetime_to_gregorian_seconds/6": {
+    "description": {
+      "zh": "将日期时间换算为格里高利秒数，对应 Erlang `calendar:datetime_to_gregorian_seconds/1`。",
+      "en": "Convert a date and time to seconds counted from January 1 of year zero."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:datetime_to_gregorian_seconds(2024, 2, 29, 12, 30, 0).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:gregorian_seconds_to_datetime/1": {
+    "description": {
+      "zh": "将格里高利秒数还原为 `{{Year, Month, Day}, {Hour, Minute, Second}}`，对应 Erlang `calendar:gregorian_seconds_to_datetime/1`。",
+      "en": "Convert Gregorian seconds to a date tuple paired with a time tuple."
+    },
+    "example": {
+      "source": "main(): {{i64, i64, i64}, {i64, i64, i64}} ->\n    calendar:gregorian_seconds_to_datetime(calendar:datetime_to_gregorian_seconds(2024, 2, 29, 12, 30, 0)).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:unix_seconds_to_datetime/1": {
+    "description": {
+      "zh": "将 Unix 秒级时间戳转换为 UTC `{{Year, Month, Day}, {Hour, Minute, Second}}`。",
+      "en": "Convert a Unix timestamp in seconds to a UTC date and time."
+    },
+    "example": {
+      "source": "main(): {{i64, i64, i64}, {i64, i64, i64}} ->\n    calendar:unix_seconds_to_datetime(1709209800).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:datetime_to_unix_seconds/6": {
+    "description": {
+      "zh": "将 UTC 日期时间转换为 Unix 秒级时间戳。",
+      "en": "Convert the supplied UTC date and time to Unix seconds."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    calendar:datetime_to_unix_seconds(2024, 2, 29, 12, 30, 0).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:digit_str/1": {
+    "description": {
+      "zh": "将十进制数字 0 到 9 转为对应的单字符字符串。",
+      "en": "Format one decimal digit as a character string."
+    },
+    "example": {
+      "source": "main(): String ->\n    calendar:digit_str(7).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:pad2/1": {
+    "description": {
+      "zh": "将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。",
+      "en": "Format the last two decimal digits of a nonnegative value, adding a leading zero if needed."
+    },
+    "example": {
+      "source": "main(): String ->\n    calendar:pad2(7).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:pad4/1": {
+    "description": {
+      "zh": "将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。",
+      "en": "Format the last four decimal digits of a nonnegative value, adding leading zeroes if needed."
+    },
+    "example": {
+      "source": "main(): String ->\n    calendar:pad4(42).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:rfc3339_format/6": {
+    "description": {
+      "zh": "格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。",
+      "en": "Format a UTC date and time as YYYY-MM-DDTHH:MM:SSZ."
+    },
+    "example": {
+      "source": "main(): String ->\n    calendar:rfc3339_format(2024, 2, 29, 12, 30, 0).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:unix_seconds_to_rfc3339/1": {
+    "description": {
+      "zh": "将 Unix 秒级时间戳格式化为 UTC RFC 3339 字符串，对应 Erlang `calendar:system_time_to_rfc3339/1`。",
+      "en": "Format a Unix timestamp in seconds as UTC RFC 3339 text."
+    },
+    "example": {
+      "source": "main(): String ->\n    calendar:unix_seconds_to_rfc3339(1709209800).\n",
+      "execution": "online"
+    }
+  },
+  "calendar:rfc3339_to_system_time/1": {
+    "description": {
+      "zh": "解析带时区的 RFC 3339 时间，返回 Unix 秒数。",
+      "en": "Parse RFC 3339 text with a time zone and return Unix seconds."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    calendar:rfc3339_to_system_time(\"2024-02-29T12:30:00Z\").\n",
+      "execution": "online"
+    }
+  },
+  "calendar:rfc3339_to_system_time/2": {
+    "description": {
+      "zh": "返回指定单位的时间戳，支持 second、millisecond、microsecond 和 nanosecond。",
+      "en": "Parse an RFC 3339 timestamp and return Unix time in the requested unit of seconds, milliseconds, microseconds, or nanoseconds."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    calendar:rfc3339_to_system_time(\"2024-02-29T12:30:00Z\", 'millisecond').\n",
+      "execution": "online"
+    }
+  },
+  "calendar:system_time_to_rfc3339/2": {
+    "description": {
+      "zh": "以 UTC 格式化指定单位的 Unix 时间戳，小数位数随单位确定。",
+      "en": "Format a Unix timestamp in UTC. Its unit determines the number of fractional-second digits."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    calendar:system_time_to_rfc3339(1709209800000, 'millisecond').\n",
+      "execution": "online"
+    }
+  }
+}

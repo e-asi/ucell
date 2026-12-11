@@ -1,0 +1,74 @@
+{
+  "enum Tree<T>": {
+    "description": {
+      "zh": "递归二叉树：`Empty` 表示空树，`Node` 包含根节点与左右子树。",
+      "en": "A recursive binary tree. Empty represents a leaf position with no node, and Node holds a branch."
+    }
+  },
+  "struct Branch<T>": {
+    "description": {
+      "zh": "二叉树节点结构，左右子树通过 `Heap<Tree<T>>` 存储。",
+      "en": "A binary tree node containing its value and managed Heap references to its left and right subtrees."
+    }
+  },
+  "tree:new/0": {
+    "description": {
+      "zh": "创建一棵空二叉树。",
+      "en": "Create an empty binary tree."
+    },
+    "example": {
+      "source": "main(): tree::Tree<i64> ->\n    tree:new().\n",
+      "execution": "online"
+    }
+  },
+  "tree:node/3": {
+    "description": {
+      "zh": "以给定值和左右子树构造新的二叉树节点。",
+      "en": "Construct a node with the supplied value and left and right subtrees."
+    },
+    "example": {
+      "source": "main() -> Result<tree::Tree<i64>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    return tree:node(7, clone(leaf), leaf);\n}\n",
+      "execution": "online"
+    }
+  },
+  "tree:split/1": {
+    "description": {
+      "zh": "拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`。",
+      "en": "Split a node into its value and two subtrees. An empty tree returns Ok(None)."
+    },
+    "example": {
+      "source": "main() -> Result<Option<{i64, tree::Tree<i64>, tree::Tree<i64>}>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:split(root);\n}\n",
+      "execution": "online"
+    }
+  },
+  "tree:size/1": {
+    "description": {
+      "zh": "统计二叉树中的节点总数。",
+      "en": "Count the nodes in the binary tree."
+    },
+    "example": {
+      "source": "main() -> Result<u64, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:size(root);\n}\n",
+      "execution": "online"
+    }
+  },
+  "tree:fold/3": {
+    "description": {
+      "zh": "中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。",
+      "en": "Accumulate by visiting the left subtree, then the node, then the right subtree. Propagate heap read failures."
+    },
+    "example": {
+      "source": "main() -> Result<i64, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, root);\n}\n",
+      "execution": "online"
+    }
+  },
+  "tree:to_list/1": {
+    "description": {
+      "zh": "按中序遍历顺序返回节点值，空树返回空向量。",
+      "en": "Collect the node values in order. An empty tree yields an empty vector."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<i64>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:to_list(root);\n}\n",
+      "execution": "online"
+    }
+  }
+}

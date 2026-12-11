@@ -1,0 +1,92 @@
+{
+  "proplists:get_value/3": {
+    "description": {
+      "zh": "返回首个匹配键的值，不存在返回 `default_val`，对应 Erlang `proplists:get_value/3`。",
+      "en": "Return the first value associated with the key, or the supplied default."
+    },
+    "example": {
+      "source": "main() -> i64 {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_value(\"tea\", prices, 0);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:lookup/2": {
+    "description": {
+      "zh": "返回首个匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup/2`。",
+      "en": "Return the first key/value pair with a matching key."
+    },
+    "example": {
+      "source": "main() -> Option<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:lookup(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:lookup_all/2": {
+    "description": {
+      "zh": "返回所有匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup_all/2`。",
+      "en": "Return every key/value pair with a matching key."
+    },
+    "example": {
+      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:lookup_all(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:get_all_values/2": {
+    "description": {
+      "zh": "返回所有匹配键的值列表，对应 Erlang `proplists:get_all_values/2`。",
+      "en": "Return all values associated with the key."
+    },
+    "example": {
+      "source": "main() -> Vec<i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_all_values(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:get_keys/1": {
+    "description": {
+      "zh": "返回去重后的所有键列表，对应 Erlang `proplists:get_keys/1`。",
+      "en": "Return the distinct keys in the property list."
+    },
+    "example": {
+      "source": "main() -> Vec<String> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_keys(prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:is_defined/2": {
+    "description": {
+      "zh": "判断属性列表中是否定义了指定键，对应 Erlang `proplists:is_defined/2`。",
+      "en": "Test whether the property list contains the key."
+    },
+    "example": {
+      "source": "main() -> bool {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:is_defined(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:delete/2": {
+    "description": {
+      "zh": "删除属性列表中所有匹配 `key` 的条目，对应 Erlang `proplists:delete/2`。",
+      "en": "Remove every entry with the specified key."
+    },
+    "example": {
+      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:delete(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:get_value/2": {
+    "description": {
+      "zh": "返回第一个匹配键的值，缺键返回 None。",
+      "en": "Return the first value for the key, or None if it is missing."
+    },
+    "example": {
+      "source": "main() -> Option<i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_value(\"tea\", prices);\n}\n",
+      "execution": "online"
+    }
+  },
+  "proplists:to_map/1": {
+    "description": {
+      "zh": "转换为 Map，重复键沿用属性表中第一次出现的值。",
+      "en": "Build a map, keeping the first value found for each repeated key."
+    },
+    "example": {
+      "source": "main() -> Map<String, i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:to_map(prices);\n}\n",
+      "execution": "online"
+    }
+  }
+}

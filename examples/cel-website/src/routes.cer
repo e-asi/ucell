@@ -1,0 +1,68 @@
+module routes.
+import playground;
+import web_reply;
+import std.http1;
+import std.fs;
+import std.json;
+import std.binary;
+import std.string;
+import std.re;
+export [serve/2].
+
+matches_asset(target: String, pattern: String): bool ->
+    case re:is_match(target, pattern) of
+        Ok(matched) -> matched;
+        Err(_) -> false
+    end.
+
+find_asset(target: String): Option<{String, String}> ->
+    case target of
+        "/" | "/index.html" -> Some({"index.html", "text/html; charset=utf-8"});
+        "/site.css" -> Some({"site.css", "text/css; charset=utf-8"});
+        "/cel-signal.png" -> Some({"cel-signal.png", "image/png"});
+        "/actor-lightpaths.jpg" -> Some({"actor-lightpaths.jpg", "image/jpeg"});
+        "/start-lightpaths.jpg" -> Some({"start-lightpaths.jpg", "image/jpeg"});
+        "/guide.css" -> Some({"guide.css", "text/css; charset=utf-8"});
+        "/editor.css" -> Some({"editor.css", "text/css; charset=utf-8"});
+        "/site.js" -> Some({"site.js", "text/javascript; charset=utf-8"});
+        "/brand.js" -> Some({"brand.js", "text/javascript; charset=utf-8"});
+        "/performance-reading.js" -> Some({"performance-reading.js", "text/javascript; charset=utf-8"});
+        "/reading.js" -> Some({"reading.js", "text/javascript; charset=utf-8"});
+        "/guide.js" -> Some({"guide.js", "text/javascript; charset=utf-8"});
+        "/guide-data.js" -> Some({"guide-data.js", "text/javascript; charset=utf-8"});
+        "/guide-workshop.js" -> Some({"guide-workshop.js", "text/javascript; charset=utf-8"});
+        "/stdlib-data.js" -> Some({"stdlib-data.js", "text/javascript; charset=utf-8"});
+        "/guide-project.zip" -> Some({"guide-project.zip", "application/zip"});
+        "/editor.js" -> Some({"editor.js", "text/javascript; charset=utf-8"});
+        _ -> if string:length(clone(target)) > 79 -> None;
+                matches_asset(clone(target), "^/(api-help/[A-Za-z][A-Za-z0-9_]*|articles/(zh|en)/[a-z0-9-]+)[.]json$") ->
+                    Some({string:slice(clone(target), 1, string:length(target)), "application/json; charset=utf-8"});
+                matches_asset(clone(target), "^/articles/zh/[a-z0-9-]+[.]md$") ->
+                    Some({string:slice(clone(target), 1, string:length(target)), "text/plain; charset=utf-8"});
+                _ -> None end
+    end.
+
+serve(socket: u64, runner_url: String): Result<u64, String> ->
+    request = case http1:recv_request(socket, 262144, 5000) of
+        Ok(Some(value)) -> value;
+        Ok(None) -> { return Ok(0); };
+        Err(reason) -> {
+            if string:contains(reason, "exceeds limit") -> return web_reply:send_problem(socket, 413, "请求正文过大。"); end
+            return web_reply:send_problem(socket, 400, "无法读取 HTTP 请求。");
+        }
+    end,
+    method = json:as_str(json:get(clone(request.head), "method") ?? json:null()) ?? "",
+    target = json:as_str(json:get(clone(request.head), "target") ?? json:null()) ?? "",
+    if target == "/api/run" -> return playground:submit(socket, runner_url, method, request.head, request.body); end,
+    if method != "GET" -> return web_reply:send_problem(socket, 405, "此页面只接受 GET 请求。"); end,
+    if target == "/api/health" -> return web_reply:send_response(socket, 200, "application/json", binary:from_utf8("{\"ok\":true}")); end,
+    case find_asset(target) of
+        Some({file, content_type}) ->
+            case fs:read(clone(file)) of
+                Ok(bytes) -> web_reply:send_response(socket, 200, content_type, bytes);
+                Err(_) -> if string:starts_with(clone(file), "api-help/") orelse string:starts_with(file, "articles/") ->
+                              web_reply:send_problem(socket, 404, "没有这个资源。");
+                          _ -> web_reply:send_problem(socket, 500, "无法读取站点资源。") end
+            end;
+        None -> web_reply:send_problem(socket, 404, "没有这个页面。")
+    end.

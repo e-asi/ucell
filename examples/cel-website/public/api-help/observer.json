@@ -1,0 +1,30 @@
+{
+  "observer:start/1": {
+    "description": {
+      "zh": "在当前 VM 启动浏览器 Observer，返回带访问凭据的本地 URL。端口默认为 8080，传入 0 可让系统分配端口。",
+      "en": "Starts the local Web Observer and returns its access URL. Pass port 0 to request a free port."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    observer:start(0).",
+      "execution": "local",
+      "note": {
+        "zh": "在 cel shell 中运行 observer:start(0).，从输出的本机地址打开 Observer。用 observer:stop(). 停止监听，Shell 可继续使用。",
+        "en": "Run observer:start(0). in cel shell and open the local URL. Run observer:stop(). to stop the listener and continue using the Shell."
+      }
+    }
+  },
+  "observer:stop/0": {
+    "description": {
+      "zh": "关闭当前 VM 的 Observer 监听和已连接的浏览器，释放端口后返回 Ok(true)。未启动时返回 Ok(false)。",
+      "en": "Stops the current VM’s Web Observer and disconnects its clients. Returns Ok(true) after releasing the port, or Ok(false) if it was idle."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = observer:start(0)?,\n    observer:stop().",
+      "execution": "local",
+      "note": {
+        "zh": "运行 cel run main.cer。示例先开一个本机临时端口，再关闭 Observer，返回 Ok(true)。也可以在同一个 cel shell 里先运行 observer:start(0). 再运行 observer:stop().",
+        "en": "Run cel run main.cer. This example starts Observer on a local ephemeral port, stops it, and returns Ok(true). You can also submit observer:start(0). and observer:stop(). in the same cel shell."
+      }
+    }
+  }
+}

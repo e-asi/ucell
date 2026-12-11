@@ -1,0 +1,78 @@
+{
+  "struct State": {
+    "description": {
+      "zh": "伪随机数生成器状态。",
+      "en": "The state of the pseudorandom number generator. Pass the updated state to the next operation."
+    }
+  },
+  "rand:seed/1": {
+    "description": {
+      "zh": "用指定 64 位种子初始化随机状态，对应 Erlang `rand:seed_s/2`。",
+      "en": "Initialize the generator from a 64-bit seed. A zero seed is replaced with one."
+    },
+    "example": {
+      "source": "main(): rand::State ->\n    rand:seed(42).\n",
+      "execution": "online"
+    }
+  },
+  "rand:next_u64/1": {
+    "description": {
+      "zh": "生成下一个 64 位无符号随机整数（Xorshift64 步进，纯位运算无溢出）。",
+      "en": "Advance the Xorshift64 generator and return its next unsigned 64-bit value with the updated state."
+    },
+    "example": {
+      "source": "main(): {u64, rand::State} ->\n    rand:next_u64(rand:seed(42)).\n",
+      "execution": "online"
+    }
+  },
+  "rand:uniform_n/2": {
+    "description": {
+      "zh": "返回闭区间 `[1, n]` 内的随机整数（`n == 0` 返回 0），对应 Erlang `rand:uniform_s/2`。",
+      "en": "Choose an integer in the inclusive interval [1, n]. When n is zero, return zero."
+    },
+    "example": {
+      "source": "main(): {u64, rand::State} ->\n    rand:uniform_n(6, rand:seed(42)).\n",
+      "execution": "online"
+    }
+  },
+  "rand:uniform_range/3": {
+    "description": {
+      "zh": "返回闭区间 `[lo, hi]` 内的无符号随机整数（若 `lo >= hi` 返回 `lo`）。",
+      "en": "Choose an unsigned integer in the inclusive interval [lo, hi]. If lo is at least hi, return lo."
+    },
+    "example": {
+      "source": "main(): {u64, rand::State} ->\n    rand:uniform_range(10, 20, rand:seed(42)).\n",
+      "execution": "online"
+    }
+  },
+  "rand:chance/2": {
+    "description": {
+      "zh": "以 `percent`%（0..=100）的概率返回 `true`，适合游戏掉落/暴击判定。",
+      "en": "Choose true with the supplied percentage probability in the range 0–100."
+    },
+    "example": {
+      "source": "main(): {bool, rand::State} ->\n    rand:chance(25, rand:seed(42)).\n",
+      "execution": "online"
+    }
+  },
+  "rand:shuffle/2": {
+    "description": {
+      "zh": "Fisher-Yates 原地洗牌并返回新序列。",
+      "en": "Shuffle the sequence using Fisher–Yates and return the shuffled sequence with the updated state."
+    },
+    "example": {
+      "source": "main(): {Vec<i64>, rand::State} ->\n    rand:shuffle(vec_from([1, 2, 3]), rand:seed(42)).\n",
+      "execution": "online"
+    }
+  },
+  "rand:pick/2": {
+    "description": {
+      "zh": "从序列中随机抽取一个元素，空序列返回 `None`。",
+      "en": "Pick one element from the sequence using the generator. An empty sequence yields None."
+    },
+    "example": {
+      "source": "main(): {Option<i64>, rand::State} ->\n    rand:pick(vec_from([1, 2, 3]), rand:seed(42)).\n",
+      "execution": "online"
+    }
+  }
+}

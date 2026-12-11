@@ -1,0 +1,578 @@
+{
+  "enum Term": {
+    "description": {
+      "zh": "通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。",
+      "en": "A tagged dynamic value whose nested containers hold managed Heap references to other terms."
+    }
+  },
+  "term:nil/0": {
+    "description": {
+      "zh": "构造空值 `Term::Nil`。",
+      "en": "Construct the Nil variant of Term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:nil().\n",
+      "execution": "online"
+    }
+  },
+  "term:bool/1": {
+    "description": {
+      "zh": "构造布尔动态值。",
+      "en": "Wrap a boolean as a Bool term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:bool(true).\n",
+      "execution": "online"
+    }
+  },
+  "term:int/1": {
+    "description": {
+      "zh": "构造 `i64` 整数动态值。",
+      "en": "Wrap an i64 as an Int term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:int(-7).\n",
+      "execution": "online"
+    }
+  },
+  "term:uint/1": {
+    "description": {
+      "zh": "构造 `u64` 无符号整数动态值。",
+      "en": "Wrap a u64 as a UInt term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:uint(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:float/1": {
+    "description": {
+      "zh": "构造 `f64` 浮点动态值。",
+      "en": "Wrap an f64 as a Float term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:float(1.5).\n",
+      "execution": "online"
+    }
+  },
+  "term:atom/1": {
+    "description": {
+      "zh": "构造原子动态值。",
+      "en": "Wrap an atom as an Atom term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:atom('ready').\n",
+      "execution": "online"
+    }
+  },
+  "term:str/1": {
+    "description": {
+      "zh": "构造字符串动态值。",
+      "en": "Wrap a String as a Str term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:str(\"Cel\").\n",
+      "execution": "online"
+    }
+  },
+  "term:bin/1": {
+    "description": {
+      "zh": "构造二进制字节动态值。",
+      "en": "Wrap binary bytes as a Bin term."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:bin(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "term:empty_list/0": {
+    "description": {
+      "zh": "构造空的动态列表 `Term::List`。",
+      "en": "Construct an empty dynamic list."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:empty_list().\n",
+      "execution": "online"
+    }
+  },
+  "term:empty_tuple/0": {
+    "description": {
+      "zh": "构造空的动态元组 `Term::Tuple`。",
+      "en": "Construct an empty dynamic tuple."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:empty_tuple().\n",
+      "execution": "online"
+    }
+  },
+  "term:empty_map/0": {
+    "description": {
+      "zh": "构造空的动态键值表 `Term::Map`。",
+      "en": "Construct an empty dynamic map."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:empty_map().\n",
+      "execution": "online"
+    }
+  },
+  "term:box_term/1": {
+    "description": {
+      "zh": "将 `Term` 装箱为托管堆句柄 `Heap<Term>`。",
+      "en": "Place the term in a managed Heap handle."
+    },
+    "example": {
+      "source": "main(): Result<Heap<term::Term>, String> ->\n    term:box_term(term:str(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "term:unbox_term/1": {
+    "description": {
+      "zh": "将 `Heap<Term>` 解箱还原为 `Term`。",
+      "en": "Read a term from its managed Heap handle."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:unbox_term(term:box_term(term:int(42))?).\n",
+      "execution": "online"
+    }
+  },
+  "term:push/2": {
+    "description": {
+      "zh": "向 `Term::List` 末尾追加一个动态值。",
+      "en": "Append the supplied term to a dynamic list."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:push(term:empty_list(), term:int(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:tuple_push/2": {
+    "description": {
+      "zh": "向 `Term::Tuple` 末尾追加一个动态值。",
+      "en": "Append the supplied term to a dynamic tuple."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:tuple_push(term:empty_tuple(), term:str(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "term:at/2": {
+    "description": {
+      "zh": "按零基下标读取列表或元组，越界返回 Ok(None)，传入其他类型返回 Err。",
+      "en": "Index a list or tuple from zero. Out-of-bounds reads return Ok(None). Other input variants return Err."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    term:at(term:push(term:empty_list(), term:int(42))?, 0).\n",
+      "execution": "online"
+    }
+  },
+  "term:size/1": {
+    "description": {
+      "zh": "返回列表、元组或 Map 的元素数，标量返回 None。",
+      "en": "Count items in a list, tuple, or map. Scalars return None."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    Ok(term:size(term:push(term:empty_list(), term:int(42))?)).\n",
+      "execution": "online"
+    }
+  },
+  "term:put/3": {
+    "description": {
+      "zh": "向 `Term::Map` 写入指定原子键对应的动态值。",
+      "en": "Set an atom key to the supplied value in a dynamic map."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:put(term:empty_map(), 'count', term:int(3)).\n",
+      "execution": "online"
+    }
+  },
+  "term:get/2": {
+    "description": {
+      "zh": "按原子键从 `Term::Map` 读取并解箱动态值。",
+      "en": "Look up an atom key and unbox the stored value from a dynamic map."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    term:get(term:put(term:empty_map(), 'count', term:int(3))?, 'count').\n",
+      "execution": "online"
+    }
+  },
+  "term:tag/1": {
+    "description": {
+      "zh": "返回动态值的运行时类型标签原子（如 `'int'`、`'str'`、`'map'`）。",
+      "en": "Return the atom naming the term's runtime variant, such as int, str, or map."
+    },
+    "example": {
+      "source": "main(): atom ->\n    term:tag(term:int(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:is_nil/1": {
+    "description": {
+      "zh": "判断是否为 `Term::Nil`。",
+      "en": "Test whether the term is the Nil variant."
+    },
+    "example": {
+      "source": "main(): bool ->\n    term:is_nil(term:nil()).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_bool/1": {
+    "description": {
+      "zh": "若为 `Term::Bool` 则提取 `bool`，否则返回 `None`。",
+      "en": "Extract the bool from a Bool term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<bool> ->\n    term:as_bool(term:bool(true)).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_int/1": {
+    "description": {
+      "zh": "若为 `Term::Int` 则提取 `i64`，否则返回 `None`。",
+      "en": "Extract the i64 from an Int term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    term:as_int(term:int(-7)).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_uint/1": {
+    "description": {
+      "zh": "若为 `Term::UInt` 则提取 `u64`，否则返回 `None`。",
+      "en": "Extract the u64 from a UInt term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    term:as_uint(term:uint(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_float/1": {
+    "description": {
+      "zh": "若为 `Term::Float` 则提取 `f64`，否则返回 `None`。",
+      "en": "Extract the f64 from a Float term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<f64> ->\n    term:as_float(term:float(1.5)).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_atom/1": {
+    "description": {
+      "zh": "若为 `Term::Atom` 则提取 `atom`，否则返回 `None`。",
+      "en": "Extract the atom from an Atom term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<atom> ->\n    term:as_atom(term:atom('ready')).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_str/1": {
+    "description": {
+      "zh": "若为 `Term::Str` 则提取 `String`，否则返回 `None`。",
+      "en": "Extract the String from a Str term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<String> ->\n    term:as_str(term:str(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_bin/1": {
+    "description": {
+      "zh": "若为 `Term::Bin` 则提取 `Binary`，否则返回 `None`。",
+      "en": "Extract the Binary from a Bin term, or return None for another variant."
+    },
+    "example": {
+      "source": "main(): Option<Binary> ->\n    term:as_bin(term:bin(binary:from_utf8(\"Cel\"))).\n",
+      "execution": "online"
+    }
+  },
+  "term:i8/1": {
+    "description": {
+      "zh": "构造保留 i8 类型的动态值。",
+      "en": "Wrap a i8 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:i8(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_i8/1": {
+    "description": {
+      "zh": "提取 i8，其他变体返回 None。",
+      "en": "Extract the i8 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<i8> ->\n    term:as_i8(term:i8(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:u8/1": {
+    "description": {
+      "zh": "构造保留 u8 类型的动态值。",
+      "en": "Wrap a u8 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:u8(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_u8/1": {
+    "description": {
+      "zh": "提取 u8，其他变体返回 None。",
+      "en": "Extract the u8 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<u8> ->\n    term:as_u8(term:u8(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:i16/1": {
+    "description": {
+      "zh": "构造保留 i16 类型的动态值。",
+      "en": "Wrap a i16 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:i16(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_i16/1": {
+    "description": {
+      "zh": "提取 i16，其他变体返回 None。",
+      "en": "Extract the i16 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<i16> ->\n    term:as_i16(term:i16(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:u16/1": {
+    "description": {
+      "zh": "构造保留 u16 类型的动态值。",
+      "en": "Wrap a u16 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:u16(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_u16/1": {
+    "description": {
+      "zh": "提取 u16，其他变体返回 None。",
+      "en": "Extract the u16 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<u16> ->\n    term:as_u16(term:u16(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:i32/1": {
+    "description": {
+      "zh": "构造保留 i32 类型的动态值。",
+      "en": "Wrap a i32 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:i32(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_i32/1": {
+    "description": {
+      "zh": "提取 i32，其他变体返回 None。",
+      "en": "Extract the i32 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<i32> ->\n    term:as_i32(term:i32(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:u32/1": {
+    "description": {
+      "zh": "构造保留 u32 类型的动态值。",
+      "en": "Wrap a u32 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:u32(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_u32/1": {
+    "description": {
+      "zh": "提取 u32，其他变体返回 None。",
+      "en": "Extract the u32 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<u32> ->\n    term:as_u32(term:u32(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:i128/1": {
+    "description": {
+      "zh": "构造保留 i128 类型的动态值。",
+      "en": "Wrap a i128 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:i128(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_i128/1": {
+    "description": {
+      "zh": "提取 i128，其他变体返回 None。",
+      "en": "Extract the i128 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<i128> ->\n    term:as_i128(term:i128(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:u128/1": {
+    "description": {
+      "zh": "构造保留 u128 类型的动态值。",
+      "en": "Wrap a u128 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:u128(42).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_u128/1": {
+    "description": {
+      "zh": "提取 u128，其他变体返回 None。",
+      "en": "Extract the u128 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<u128> ->\n    term:as_u128(term:u128(42)).\n",
+      "execution": "online"
+    }
+  },
+  "term:f32/1": {
+    "description": {
+      "zh": "构造保留 f32 类型的动态值。",
+      "en": "Wrap a f32 value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:f32(1.5).\n",
+      "execution": "online"
+    }
+  },
+  "term:as_f32/1": {
+    "description": {
+      "zh": "提取 f32，其他变体返回 None。",
+      "en": "Extract the f32 from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<f32> ->\n    term:as_f32(term:f32(1.5)).\n",
+      "execution": "online"
+    }
+  },
+  "term:char/1": {
+    "description": {
+      "zh": "构造保留 char 类型的动态值。",
+      "en": "Wrap a char value in a Term, preserving its concrete type."
+    },
+    "example": {
+      "source": "main(): term::Term ->\n    term:char(c'λ').\n",
+      "execution": "online"
+    }
+  },
+  "term:as_char/1": {
+    "description": {
+      "zh": "提取 char，其他变体返回 None。",
+      "en": "Extract the char from a matching Term. Other variants return None."
+    },
+    "example": {
+      "source": "main(): Option<char> ->\n    term:as_char(term:char(c'λ')).\n",
+      "execution": "online"
+    }
+  },
+  "term:term_to_binary/1": {
+    "description": {
+      "zh": "将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。",
+      "en": "Encode a data-only Term in UCT v1 format within the codec's byte, node, and depth budgets."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    term:term_to_binary(term:str(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "term:binary_to_term/1": {
+    "description": {
+      "zh": "解码 UCT v1。默认允许 nil、true、false、ok、error 和 undefined 六个 atom。",
+      "en": "Decode UCT v1. The default atom allowlist contains nil, true, false, ok, error, and undefined."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:binary_to_term(term:term_to_binary(term:str(\"Cel\"))?).\n",
+      "execution": "online"
+    }
+  },
+  "term:binary_to_term_with_atoms/2": {
+    "description": {
+      "zh": "额外允许最多 256 个调用方已有的 atom，适用于自定义标签和 Map 键。",
+      "en": "Decode UCT v1 with up to 256 additional existing atoms allowed as tags or map keys."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:binary_to_term_with_atoms(term:term_to_binary(term:atom('ready'))?, vec_from(['ready'])).\n",
+      "execution": "online"
+    }
+  },
+  "term:tuple_to_list/1": {
+    "description": {
+      "zh": "保留元素次序和堆节点，将动态元组转换为动态列表。",
+      "en": "Convert a dynamic tuple to a list, preserving element order and heap nodes."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:tuple_to_list(term:tuple_push(term:empty_tuple(), term:str(\"Cel\"))?).\n",
+      "execution": "online"
+    }
+  },
+  "term:list_to_tuple/1": {
+    "description": {
+      "zh": "保留元素次序和堆节点，将动态列表转换为动态元组。",
+      "en": "Convert a dynamic list to a tuple, preserving element order and heap nodes."
+    },
+    "example": {
+      "source": "main(): Result<term::Term, String> ->\n    term:list_to_tuple(term:push(term:empty_list(), term:int(42))?).\n",
+      "execution": "online"
+    }
+  },
+  "term:atom_to_binary/1": {
+    "description": {
+      "zh": "将 atom 名称编码为 UTF-8。",
+      "en": "Encode the atom's name as UTF-8 bytes."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    term:atom_to_binary('ready').\n",
+      "execution": "online"
+    }
+  },
+  "term:binary_to_existing_atom/1": {
+    "description": {
+      "zh": "查找已经存在的 atom，不创建新 atom。名字未知或编码无效则返回 Err。",
+      "en": "Look up an existing atom by its UTF-8 name. Unknown names and invalid bytes return Err."
+    },
+    "example": {
+      "source": "main(): Result<atom, String> ->\n    term:binary_to_existing_atom(term:atom_to_binary('ready')).\n",
+      "execution": "online"
+    }
+  },
+  "term:iolist_size/1": {
+    "description": {
+      "zh": "计算嵌套动态列表中 Binary 和整数字节的总长度。合法整数字节为 0 到 255。",
+      "en": "Count the bytes in a nested list of binaries and integer bytes. Integer elements must be between 0 and 255."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    term:iolist_size(term:push(term:empty_list(), term:bin(binary:from_utf8(\"Cel\")))?).\n",
+      "execution": "online"
+    }
+  },
+  "term:iolist_to_binary/1": {
+    "description": {
+      "zh": "按出现顺序将嵌套 iodata 合并为一个 Binary，超出运行时的字节预算返回 Err。",
+      "en": "Flatten nested iodata into a Binary in traversal order. Exceeding the runtime byte budget returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    term:iolist_to_binary(term:push(term:empty_list(), term:bin(binary:from_utf8(\"Cel\")))?).\n",
+      "execution": "online"
+    }
+  }
+}

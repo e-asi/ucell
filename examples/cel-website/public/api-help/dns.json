@@ -1,0 +1,32 @@
+{
+  "dns:resolve/2": {
+    "description": {
+      "zh": "解析域名和端口，返回可以用于 `tcp:connect` 的候选地址。",
+      "en": "Resolve a hostname and port to candidate endpoint addresses suitable for tcp:connect."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    dns:resolve(\"localhost\", 8080).\n",
+      "previousDefault": "qbzjnd",
+      "execution": "local",
+      "note": {
+        "zh": "运行 cel run main.cer，解析本机名字 localhost。",
+        "en": "Run cel run main.cer locally to resolve localhost."
+      }
+    }
+  },
+  "dns:resolve_timeout/3": {
+    "description": {
+      "zh": "解析域名和端口，使用毫秒超时。",
+      "en": "Resolve a hostname and port to candidate endpoint addresses suitable for tcp:connect. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    dns:resolve_timeout(\"localhost\", 8080, 1000).\n",
+      "previousDefault": "jenisi",
+      "execution": "local",
+      "note": {
+        "zh": "运行 cel run main.cer，解析本机名字 localhost。",
+        "en": "Run cel run main.cer locally to resolve localhost."
+      }
+    }
+  }
+}

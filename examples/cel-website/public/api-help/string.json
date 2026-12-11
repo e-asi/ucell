@@ -1,0 +1,312 @@
+{
+  "string:length/1": {
+    "description": {
+      "zh": "返回字符串的 UTF-8 字节长度。",
+      "en": "Count the UTF-8 bytes in the string."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    string:length(\"e\\u{301}!\").\n",
+      "execution": "online"
+    }
+  },
+  "string:is_empty/1": {
+    "description": {
+      "zh": "判断字符串是否为空。",
+      "en": "Test whether the string contains zero bytes."
+    },
+    "example": {
+      "source": "main(): bool ->\n    string:is_empty(\"\").\n",
+      "execution": "online"
+    }
+  },
+  "string:eq/2": {
+    "description": {
+      "zh": "比较两个字符串是否逐字节相等。",
+      "en": "Compare two strings byte for byte."
+    },
+    "example": {
+      "source": "main(): bool ->\n    string:eq(\"Cel\", \"cel\").\n",
+      "execution": "online"
+    }
+  },
+  "string:concat/2": {
+    "description": {
+      "zh": "拼接两个字符串。",
+      "en": "Append the second string to the first."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:concat(\"Hello, \", \"Cel!\").\n",
+      "execution": "online"
+    }
+  },
+  "string:contains/2": {
+    "description": {
+      "zh": "判断字符串是否包含指定子串。",
+      "en": "Test whether the literal substring occurs in the input."
+    },
+    "example": {
+      "source": "main(): bool ->\n    string:contains(\"build-report.cer\", \"report\").\n",
+      "execution": "online"
+    }
+  },
+  "string:starts_with/2": {
+    "description": {
+      "zh": "判断字符串是否以指定前缀开头。",
+      "en": "Test whether the input begins with the given literal prefix."
+    },
+    "example": {
+      "source": "main(): bool ->\n    string:starts_with(\"build-report.cer\", \"build\").\n",
+      "execution": "online"
+    }
+  },
+  "string:ends_with/2": {
+    "description": {
+      "zh": "判断字符串是否以指定后缀结尾。",
+      "en": "Test whether the input ends with the given literal suffix."
+    },
+    "example": {
+      "source": "main(): bool ->\n    string:ends_with(\"build-report.cer\", \".cer\").\n",
+      "execution": "online"
+    }
+  },
+  "string:find/2": {
+    "description": {
+      "zh": "查找子串首次出现的 UTF-8 字节偏移，未找到返回 `None`。",
+      "en": "Return the UTF-8 byte offset of the first occurrence, or None if the substring is absent."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    string:find(\"build-report.cer\", \"report\").\n",
+      "execution": "online"
+    }
+  },
+  "string:slice/3": {
+    "description": {
+      "zh": "按 UTF-8 字节区间 `[start, stop)` 切片字符串。",
+      "en": "Extract the half-open UTF-8 byte range [start, stop). Use offsets at character boundaries."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:slice(\"chapter-08\", 8, 10).\n",
+      "execution": "online"
+    }
+  },
+  "string:repeat/2": {
+    "description": {
+      "zh": "将字符串重复拼接 `count` 次。",
+      "en": "Concatenate count copies of the string."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:repeat(\"ha\", 3).\n",
+      "execution": "online"
+    }
+  },
+  "string:join/2": {
+    "description": {
+      "zh": "使用分隔符 `sep` 连接字符串向量中的所有元素。",
+      "en": "Join the strings in order, placing sep between adjacent values."
+    },
+    "example": {
+      "source": "main() -> String {\n    parts: Vec<String> = vec:new();\n    vec:push(parts, \"docs\");\n    vec:push(parts, \"guide\");\n    vec:push(parts, \"intro\");\n    return string:join(parts, \"/\");\n}\n",
+      "execution": "online"
+    }
+  },
+  "string:to_bytes/1": {
+    "description": {
+      "zh": "将字符串编码为 UTF-8 `Binary` 字节串。",
+      "en": "Encode the string as UTF-8 bytes in a Binary."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    string:to_bytes(\"café\").\n",
+      "execution": "online"
+    }
+  },
+  "string:to_binary/1": {
+    "description": {
+      "zh": "`to_bytes/1` 的别名，将字符串转为 UTF-8 `Binary`（便于配合二进制推导使用）。",
+      "en": "Encode the string as a UTF-8 Binary. Equivalent to to_bytes/1."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    string:to_binary(\"café\").\n",
+      "execution": "online"
+    }
+  },
+  "string:from_bytes/1": {
+    "description": {
+      "zh": "将 UTF-8 `Binary` 字节串解码为 `String`。",
+      "en": "Decode a UTF-8 Binary into a String. Invalid UTF-8 returns Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    string:from_bytes(<<67, 101, 108>>).\n",
+      "execution": "online"
+    }
+  },
+  "string:from_binary/1": {
+    "description": {
+      "zh": "`from_bytes/1` 的别名，将 UTF-8 `Binary` 解码为 `String`。",
+      "en": "Decode UTF-8 bytes into a String. Equivalent to from_bytes/1."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    string:from_binary(<<67, 101, 108>>).\n",
+      "execution": "online"
+    }
+  },
+  "string:trim/1": {
+    "description": {
+      "zh": "去掉两端的 Unicode 空白。",
+      "en": "Remove Unicode whitespace from both ends of the string."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:trim(\"  hello  \").\n",
+      "execution": "online"
+    }
+  },
+  "string:lower_ascii/1": {
+    "description": {
+      "zh": "将 ASCII 大写字母转为小写，保留其他字符。",
+      "en": "Convert uppercase ASCII letters to lowercase and preserve other characters."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:lower_ascii(\"Cel Guide\").\n",
+      "execution": "online"
+    }
+  },
+  "string:upper_ascii/1": {
+    "description": {
+      "zh": "将 ASCII 小写字母转为大写，保留其他字符。",
+      "en": "Convert lowercase ASCII letters to uppercase and preserve other characters."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:upper_ascii(\"Cel Guide\").\n",
+      "execution": "online"
+    }
+  },
+  "string:split/2": {
+    "description": {
+      "zh": "按字面分隔符在首处切分。空分隔符保留原字符串。",
+      "en": "Split at the first literal separator. An empty separator leaves the string intact."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    string:split(\"red,green,blue\", \",\").\n",
+      "execution": "online"
+    }
+  },
+  "string:split/3": {
+    "description": {
+      "zh": "direction 可取 'leading'、'trailing' 或 'all'，保留边界处的空片段。",
+      "en": "Select the first, last, or every separator with leading, trailing, or all. Preserve empty boundary pieces."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    string:split(\"red,green,blue\", \",\", 'all').\n",
+      "execution": "online"
+    }
+  },
+  "string:replace/3": {
+    "description": {
+      "zh": "替换首次出现的字面文本。",
+      "en": "Replace the first literal occurrence of the pattern."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:replace(\"task:open\", \"open\", \"done\").\n",
+      "execution": "online"
+    }
+  },
+  "string:replace/4": {
+    "description": {
+      "zh": "替换首处、末处或全部匹配。空模式保留输入。",
+      "en": "Replace the first, last, or every literal match. An empty pattern leaves the input intact."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:replace(\"x,x\", \"x\", \"ok\", 'all').\n",
+      "execution": "online"
+    }
+  },
+  "string:lexemes/2": {
+    "description": {
+      "zh": "按给定字素簇集合切分，忽略连续分隔符产生的空词。",
+      "en": "Split on the supplied set of grapheme clusters. Consecutive separators produce no empty tokens."
+    },
+    "example": {
+      "source": "main() -> Vec<String> {\n    separators: Vec<String> = vec:new();\n    vec:push(separators, \",\");\n    vec:push(separators, \" \");\n    vec:push(separators, \";\");\n    return string:lexemes(\"red, green;blue\", separators);\n}\n",
+      "execution": "online"
+    }
+  },
+  "string:to_integer/1": {
+    "description": {
+      "zh": "解析带可选正负号的十进制 i64 前缀，并返回剩余文本。",
+      "en": "Read a signed decimal i64 prefix and return the parsed integer with the unconsumed suffix."
+    },
+    "example": {
+      "source": "main(): Result<{i64, String}, String> ->\n    string:to_integer(\"42ms\").\n",
+      "execution": "online"
+    }
+  },
+  "string:to_float/1": {
+    "description": {
+      "zh": "解析含小数点的浮点数前缀。失败或溢出时返回 Err。",
+      "en": "Read a floating-point prefix containing a decimal point. Invalid or overflowing input returns Err."
+    },
+    "example": {
+      "source": "main(): Result<{f64, String}, String> ->\n    string:to_float(\"3.25kg\").\n",
+      "execution": "online"
+    }
+  },
+  "string:grapheme_length/1": {
+    "description": {
+      "zh": "以扩展字素簇为单位计数。",
+      "en": "Count extended grapheme clusters, including combined characters as one cluster."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    string:grapheme_length(\"e\\u{301}!\").\n",
+      "execution": "online"
+    }
+  },
+  "string:to_graphemes/1": {
+    "description": {
+      "zh": "返回全部扩展字素簇，每项均为有效 UTF-8。",
+      "en": "Split the string into valid UTF-8 strings, one per extended grapheme cluster."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    string:to_graphemes(\"e\\u{301}!\").\n",
+      "execution": "online"
+    }
+  },
+  "string:next_grapheme/1": {
+    "description": {
+      "zh": "返回首个字素簇和剩余文本，空串返回 None。",
+      "en": "Return the first extended grapheme cluster with the rest of the string, or None for empty input."
+    },
+    "example": {
+      "source": "main(): Option<{String, String}> ->\n    string:next_grapheme(\"e\\u{301}!\").\n",
+      "execution": "online"
+    }
+  },
+  "string:casefold/1": {
+    "description": {
+      "zh": "使用 Unicode 完整大小写折叠进行无大小写比较。",
+      "en": "Apply full Unicode case folding to prepare text for caseless comparison."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:casefold(\"Straße\").\n",
+      "execution": "online"
+    }
+  },
+  "string:lowercase/1": {
+    "description": {
+      "zh": "执行 Unicode 小写转换。",
+      "en": "Convert text to lowercase using Unicode mappings."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:lowercase(\"Straße\").\n",
+      "execution": "online"
+    }
+  },
+  "string:uppercase/1": {
+    "description": {
+      "zh": "执行 Unicode 大写转换，一个字符可能扩展为多个字符。",
+      "en": "Convert text to uppercase using Unicode mappings. A character can expand into several characters."
+    },
+    "example": {
+      "source": "main(): String ->\n    string:uppercase(\"Straße\").\n",
+      "execution": "online"
+    }
+  }
+}

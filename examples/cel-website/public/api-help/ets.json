@@ -1,0 +1,747 @@
+{
+  "struct VersionedRow": {
+    "description": {
+      "zh": "`lookup_versioned_row/2` 的类型化返回行：显式拆出单调版本号与整行 `Term`。",
+      "en": "A complete Term row paired with its monotonically increasing version."
+    }
+  },
+  "struct SelectPage": {
+    "description": {
+      "zh": "`select_page/4` 的分页返回结果：`continuation` 为 `None` 表示已扫描完表。",
+      "en": "Rows in the current page and an optional continuation position. None marks the end of the scan."
+    }
+  },
+  "struct Info": {
+    "description": {
+      "zh": "行数、负载字节和表主。三个读数分别读取，并发写入时可能来自不同瞬间。",
+      "en": "Row count, logical payload bytes and owner ID. Concurrent writes can make the three readings reflect different instants."
+    }
+  },
+  "struct Continuation": {
+    "description": {
+      "zh": "公开的 ets:select 调用与 select_rows 同义，select 在 Cel 表达式中也用于异步等待。\n当前查询的过滤条件、每页上限和下一页位置。游标属于原表。",
+      "en": "The table, filter, page limit and next position for resuming the same query on the original table."
+    }
+  },
+  "struct Page": {
+    "description": {
+      "zh": "匹配行和可选后续查询。",
+      "en": "Matching rows and an optional continuation for the next page."
+    }
+  },
+  "ets:new/3": {
+    "description": {
+      "zh": "按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和 0-based 主键列下标建表。",
+      "en": "Create a set, ordered_set, bag or duplicate_bag with the specified row schema and zero-based key column."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new(\"ordered_set\", \"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "1pywm0s",
+      "execution": "online"
+    }
+  },
+  "ets:new_set/2": {
+    "description": {
+      "zh": "创建无界 `EtsSet` 分片哈希行表。",
+      "en": "Create a sharded set table without an explicit capacity limit. The primary key column is zero-based."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "5ei8mr",
+      "execution": "online"
+    }
+  },
+  "ets:new_ordered_set/2": {
+    "description": {
+      "zh": "创建无界 `EtsOrderedSet` 分区有序行表。",
+      "en": "Create a partitioned ordered set with one row per key. The primary key column is zero-based."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "hnzds1",
+      "execution": "online"
+    }
+  },
+  "ets:new_bag/2": {
+    "description": {
+      "zh": "创建无界 `EtsBag` 同键去重行表。",
+      "en": "Create a bag that can hold multiple distinct rows for one key and deduplicates identical rows."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "1j7jh25",
+      "execution": "online"
+    }
+  },
+  "ets:new_duplicate_bag/2": {
+    "description": {
+      "zh": "创建无界 `EtsDuplicateBag` 允许重复行表。",
+      "en": "Create a bag in which identical rows can appear more than once under the same key."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_duplicate_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "1l2ii3j",
+      "execution": "online"
+    }
+  },
+  "ets:new_tuple_key/3": {
+    "description": {
+      "zh": "创建支持复合元组主键的 ETS 行表。",
+      "en": "Create a row table whose composite primary key is a tuple of the specified columns."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    column: u64 = 0,\n    t = ets:new_tuple_key(\"ordered_set\", \"u64,u64\", lists:duplicate(1, column))?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
+      "previousDefault": "bl9yzc",
+      "execution": "online"
+    }
+  },
+  "ets:close/1": {
+    "description": {
+      "zh": "由所有者关闭表，使原句柄和已登记的名称失效。",
+      "en": "Close the table and invalidate its handles. Closing a table already closed returns false."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    ets:close(t).\n",
+      "previousDefault": "19heaiz",
+      "execution": "online"
+    }
+  },
+  "ets:len/1": {
+    "description": {
+      "zh": "返回表中的记录条数。",
+      "en": "Return the current number of rows."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:len(t).\n",
+      "previousDefault": "xy73le",
+      "execution": "online"
+    }
+  },
+  "ets:used_bytes/1": {
+    "description": {
+      "zh": "返回表为数据负载记账的逻辑字节数。",
+      "en": "Return the current logical payload size in bytes."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:used_bytes(t).\n",
+      "previousDefault": "1w3witk",
+      "execution": "online"
+    }
+  },
+  "ets:clear/1": {
+    "description": {
+      "zh": "删除表内所有条目，返回实际删除的数量，表句柄仍然有效。",
+      "en": "Remove all entries and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:clear(t).\n",
+      "previousDefault": "1p5m5z0",
+      "execution": "online"
+    }
+  },
+  "ets:delete_all_objects/1": {
+    "description": {
+      "zh": "删除表中全部记录并返回删除条数，保留表本身。",
+      "en": "Remove every row, keep the table handle and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_all_objects(t).\n",
+      "previousDefault": "1ozgxj7",
+      "execution": "online"
+    }
+  },
+  "ets:set_access/2": {
+    "description": {
+      "zh": "由所有者设置表的访问模式，可取 public、protected 或 private。",
+      "en": "Set access to public, protected or private. Only the owner can change the mode."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:set_access(t, \"private\").\n",
+      "previousDefault": "141uj4p",
+      "execution": "online"
+    }
+  },
+  "ets:register_name/2": {
+    "description": {
+      "zh": "为表登记域内名称。名称已被占用时返回 false。",
+      "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "mv2xfo",
+      "execution": "online"
+    }
+  },
+  "ets:whereis/1": {
+    "description": {
+      "zh": "按名称查找当前运行域的 ETS 表，未登记时返回 None。",
+      "en": "Find a named ETS table in the current runtime domain. Return None when the name is unregistered."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:register_name(t, \"scoreboard\")?,\n    ets:whereis(\"scoreboard\").\n",
+      "previousDefault": "izhwzg",
+      "execution": "online"
+    }
+  },
+  "ets:self_id/0": {
+    "description": {
+      "zh": "返回当前 Actor 的域内所有者 ID，可用于表的继承与移交。",
+      "en": "Return the current actor’s domain-local ID and register it as eligible to receive table ownership."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    ets:self_id().\n",
+      "previousDefault": "1pgkq5f",
+      "execution": "online"
+    }
+  },
+  "ets:owner_id/1": {
+    "description": {
+      "zh": "返回当前拥有此表的 Actor ID。",
+      "en": "Return the domain-local ID of the actor that currently owns the table."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:owner_id(t).\n",
+      "previousDefault": "1oub2a1",
+      "execution": "online"
+    }
+  },
+  "ets:set_heir/2": {
+    "description": {
+      "zh": "指定所有者退出时接管表的 Actor，传入 0 可清除继承者。",
+      "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    id = call(peer, Recipient::Id())?,\n    defer { _ = ets:close(t); },\n    ets:set_heir(t, id).\n",
+      "previousDefault": "nlqzss",
+      "execution": "online"
+    }
+  },
+  "ets:give_away/2": {
+    "description": {
+      "zh": "将所有权立即移交给同一运行域内的另一活跃 Actor。",
+      "en": "Transfer ownership immediately to another live actor in this runtime domain."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    id = call(peer, Recipient::Id())?,\n    _ = ets:give_away(t, id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "1btcd4u",
+      "execution": "online"
+    }
+  },
+  "ets:safe_fixtable/2": {
+    "description": {
+      "zh": "传入 true 固定表以便遍历，传入 false 解除固定。固定期间仍可发生并发更新。",
+      "en": "Set or release a table fixation for safe iteration using the fix flag."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:safe_fixtable(t, true).\n",
+      "previousDefault": "xo91tw",
+      "execution": "online"
+    }
+  },
+  "ets:insert/2": {
+    "description": {
+      "zh": "按建表时的行模式插入完整记录。相同主键的覆盖、去重或重复保留行为取决于表种类。",
+      "en": "Insert the complete row according to the table kind. In a set an existing key is replaced."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert(t, row).\n",
+      "previousDefault": "1l9c2c3",
+      "execution": "online"
+    }
+  },
+  "ets:insert_new/2": {
+    "description": {
+      "zh": "只在主键尚不存在时插入完整记录，键已存在时返回 false。",
+      "en": "Insert a complete row only when its primary key is absent."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_new(t, row).\n",
+      "previousDefault": "nq81y2",
+      "execution": "online"
+    }
+  },
+  "ets:insert_many/2": {
+    "description": {
+      "zh": "按输入顺序插入一组符合行模式的记录，返回底层计入的插入条数。",
+      "en": "Insert the supplied complete rows and return the number inserted."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_many(t, lists:duplicate(1, row)).\n",
+      "previousDefault": "1r1lq76",
+      "execution": "online"
+    }
+  },
+  "ets:lookup/2": {
+    "description": {
+      "zh": "按主键读取行。单值表返回一行，多值表返回同键记录组成的动态列表。",
+      "en": "Look up the complete row or bag of rows by primary key. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup(t, term:uint(1)).\n",
+      "previousDefault": "nzdxkr",
+      "execution": "online"
+    }
+  },
+  "ets:lookup_versioned/2": {
+    "description": {
+      "zh": "按主键读取版本号和记录，包装为动态 Term，未找到时返回 None。",
+      "en": "Read the version and complete row together as a Term. A missing key returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned(t, term:uint(1)).\n",
+      "previousDefault": "l5keh9",
+      "execution": "online"
+    }
+  },
+  "ets:lookup_versioned_row/2": {
+    "description": {
+      "zh": "按主键读取带版本号的 VersionedRow，在字段 version 和 row 中分别取得版本与完整行。",
+      "en": "Read the version and complete row together in a typed VersionedRow."
+    },
+    "example": {
+      "source": "main(): Result<Option<ets::VersionedRow>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned_row(t, term:uint(1)).\n",
+      "previousDefault": "1bon4o5",
+      "execution": "online"
+    }
+  },
+  "ets:lookup_element/3": {
+    "description": {
+      "zh": "读取指定主键行的第 col 列，列下标从零开始。",
+      "en": "Read a single column by primary key and zero-based column index."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_element(t, term:uint(1), 1).\n",
+      "previousDefault": "1vv3set",
+      "execution": "online"
+    }
+  },
+  "ets:member/2": {
+    "description": {
+      "zh": "判断表中是否存在指定主键。",
+      "en": "Check whether the primary key exists without copying a row."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:member(t, term:uint(1)).\n",
+      "previousDefault": "lnwep2",
+      "execution": "online"
+    }
+  },
+  "ets:count/2": {
+    "description": {
+      "zh": "统计指定主键对应的记录条数。",
+      "en": "Count all rows with this primary key."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:count(t, term:uint(1)).\n",
+      "previousDefault": "1n783lg",
+      "execution": "online"
+    }
+  },
+  "ets:update_element/4": {
+    "description": {
+      "zh": "按主键更新指定的非主键列，列下标从零开始，值须符合该列的类型。",
+      "en": "Update a non-key column of the row identified by the primary key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_element(t, term:uint(1), 1, term:uint(20)).\n",
+      "previousDefault": "1ro3vli",
+      "execution": "online"
+    }
+  },
+  "ets:update_counter/4": {
+    "description": {
+      "zh": "对整型计数列原子加上有符号增量 delta，返回更新后的值。",
+      "en": "Atomically add a signed delta to an integer counter column and return its updated value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter(t, term:uint(1), 1, 2).\n",
+      "previousDefault": "odsaxa",
+      "execution": "online"
+    }
+  },
+  "ets:update_counter_capped/6": {
+    "description": {
+      "zh": "原子更新计数列，沿增量方向越过 threshold 时写入 set_value，返回最终值。",
+      "en": "Add delta to an integer column, resetting it to set_value if the threshold is crossed in the direction of the update."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter_capped(t, term:uint(1), 1, 2, 100, 0).\n",
+      "previousDefault": "agsd1x",
+      "execution": "online"
+    }
+  },
+  "ets:update_counter_default/5": {
+    "description": {
+      "zh": "更新整型计数列，主键不存在时先用 default_row 建立记录，再累加 delta。",
+      "en": "Update an integer counter, creating the missing row from default_row before applying the delta."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:update_counter_default(t, term:uint(1), 1, 2, row).\n",
+      "previousDefault": "ys9la8",
+      "execution": "online"
+    }
+  },
+  "ets:compare_exchange/3": {
+    "description": {
+      "zh": "仅当主键对应行的版本匹配时替换整行，返回是否替换成功。",
+      "en": "Replace the complete row only if its stored version still matches the supplied version."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> { return Err(\"missing row\"); } end,\n    ets:compare_exchange(t, current.version, row).\n",
+      "previousDefault": "18mu4qr",
+      "execution": "online"
+    }
+  },
+  "ets:take/2": {
+    "description": {
+      "zh": "按主键原子取出并删除记录，返回被取出的行或同键行集合。",
+      "en": "Atomically read and remove the record or records for the primary key."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:take(t, term:uint(1)).\n",
+      "previousDefault": "1qrhbgs",
+      "execution": "online"
+    }
+  },
+  "ets:delete/2": {
+    "description": {
+      "zh": "按主键删除记录，返回是否有记录被删除。",
+      "en": "Delete records with this primary key and report whether a record was removed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete(t, term:uint(1)).\n",
+      "previousDefault": "1ltvx75",
+      "execution": "online"
+    }
+  },
+  "ets:delete_object/2": {
+    "description": {
+      "zh": "仅删除与所给完整行相等的记录，返回是否匹配并删除。",
+      "en": "Delete records matching the complete row object."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_object(t, row).\n",
+      "previousDefault": "12z5dyd",
+      "execution": "online"
+    }
+  },
+  "ets:first/1": {
+    "description": {
+      "zh": "返回有序表中主键最小的完整行，空表返回 None。",
+      "en": "Read the first record. An ordered_set visits keys in ascending order."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:first(t).\n",
+      "previousDefault": "1t8yvrx",
+      "execution": "online"
+    }
+  },
+  "ets:last/1": {
+    "description": {
+      "zh": "返回有序表中主键最大的完整行，空表返回 None。",
+      "en": "Read the last record. An ordered_set visits keys in ascending order."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:last(t).\n",
+      "previousDefault": "1gcre7f",
+      "execution": "online"
+    }
+  },
+  "ets:next/2": {
+    "description": {
+      "zh": "在有序表中返回主键严格大于 key 的下一行，已无后继时返回 None。",
+      "en": "Read the next record after the supplied key."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:next(t, term:uint(1)).\n",
+      "previousDefault": "1d2piny",
+      "execution": "online"
+    }
+  },
+  "ets:prev/2": {
+    "description": {
+      "zh": "在有序表中返回主键严格小于 key 的上一行，已无前驱时返回 None。",
+      "en": "Read the previous record before the supplied key."
+    },
+    "example": {
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:prev(t, term:uint(1)).\n",
+      "previousDefault": "1slht2e",
+      "execution": "online"
+    }
+  },
+  "ets:range/4": {
+    "description": {
+      "zh": "按主键升序读取闭区间 [from, to] 内的完整行，最多返回 limit 行。",
+      "en": "Read up to limit ordered records in the inclusive key range."
+    },
+    "example": {
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:range(t, term:uint(1), term:uint(3), 2).\n",
+      "previousDefault": "8lye3x",
+      "execution": "online"
+    }
+  },
+  "ets:remove_range/3": {
+    "description": {
+      "zh": "删除有序表中主键落在闭区间 [from, to] 的行，返回删除数。",
+      "en": "Remove all records in the inclusive key range and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:remove_range(t, term:uint(1), term:uint(3)).\n",
+      "previousDefault": "2e45j",
+      "execution": "online"
+    }
+  },
+  "ets:tab2list/1": {
+    "description": {
+      "zh": "将表中全部记录收集为 Term 向量。",
+      "en": "Collect the complete rows of the table in a vector."
+    },
+    "example": {
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:tab2list(t).\n",
+      "previousDefault": "1y13qj1",
+      "execution": "online"
+    }
+  },
+  "ets:insert_u64_4/5": {
+    "description": {
+      "zh": "JIT 寄存器直通快速路径（`u64` 主键，零 `Term` 装箱）。",
+      "en": "Insert a four-column scalar row with a u64 key directly, without constructing a Term row."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:insert_u64_4(t, 1, 10, 20, 30).\n",
+      "previousDefault": "qois1e",
+      "execution": "online"
+    }
+  },
+  "ets:lookup_element_u64/3": {
+    "description": {
+      "zh": "用 u64 主键读取零基下标 col 指定的 u64 标量列，缺键返回 None。",
+      "en": "Look up a scalar column by u64 key and zero-based column index without boxing a Term."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:lookup_element_u64(t, 1, 1).\n",
+      "previousDefault": "azlmro",
+      "execution": "online"
+    }
+  },
+  "ets:update_counter_u64/4": {
+    "description": {
+      "zh": "用 u64 主键定位计数列，原子加上有符号 delta 并返回更新值。",
+      "en": "Atomically add delta to a counter column addressed by a u64 key and return the updated count."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_counter_u64(t, 1, 1, 2).\n",
+      "previousDefault": "pujckc",
+      "execution": "online"
+    }
+  },
+  "ets:update_element_u64/4": {
+    "description": {
+      "zh": "用 u64 主键定位非主键标量列，直接写入 u64 值。",
+      "en": "Update the scalar column directly using a u64 key and value."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_element_u64(t, 1, 1, 20).\n",
+      "previousDefault": "1qn5hsz",
+      "execution": "online"
+    }
+  },
+  "ets:member_u64/2": {
+    "description": {
+      "zh": "通过 u64 主键直接查询记录是否存在。",
+      "en": "Check for a u64 primary key directly, without constructing a Term key."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:member_u64(t, 1).\n",
+      "previousDefault": "16f61cy",
+      "execution": "online"
+    }
+  },
+  "ets:delete_u64/2": {
+    "description": {
+      "zh": "按 u64 主键删除记录，返回是否发生删除。",
+      "en": "Delete records by u64 primary key directly and report whether a record was removed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:delete_u64(t, 1).\n",
+      "previousDefault": "1qrajf",
+      "execution": "online"
+    }
+  },
+  "ets:select_filter/3": {
+    "description": {
+      "zh": "下推过滤表达式在分片读锁内就地匹配。",
+      "en": "Evaluate the filter under shard read locks and return at most limit matching rows."
+    },
+    "example": {
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_filter(t, \"col1 >= 10\", 2).\n",
+      "previousDefault": "1jy6844",
+      "execution": "online"
+    }
+  },
+  "ets:select_page/4": {
+    "description": {
+      "zh": "从 cursor 开始按过滤表达式取至多 limit 行，返回匹配行和可选的后续游标。",
+      "en": "Read one page of matching rows from the cursor. None in the continuation field means the scan finished."
+    },
+    "example": {
+      "source": "main(): Result<ets::SelectPage, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_page(t, \"col1 >= 10\", 2, 0).\n",
+      "previousDefault": "1g5m5vk",
+      "execution": "online"
+    }
+  },
+  "ets:select_count_filter/2": {
+    "description": {
+      "zh": "统计完整行中满足过滤表达式的记录数。",
+      "en": "Count matching rows in the shards without copying rows out."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_count_filter(t, \"col1 >= 10\").\n",
+      "previousDefault": "1mxgk9t",
+      "execution": "online"
+    }
+  },
+  "ets:select_delete_filter/2": {
+    "description": {
+      "zh": "删除满足过滤表达式的行并返回删除条数。",
+      "en": "Delete rows matching the filter and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_delete_filter(t, \"col1 >= 10\").\n",
+      "previousDefault": "1tyfekz",
+      "execution": "online"
+    }
+  },
+  "ets:foldl/3": {
+    "description": {
+      "zh": "从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。",
+      "en": "Accumulate complete rows from first to last in tab2list order. A closed or unreadable table returns Err."
+    },
+    "example": {
+      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldl(fn_ref(count_row), initial, t).\n",
+      "previousDefault": "eslwzj",
+      "execution": "online"
+    }
+  },
+  "ets:foldr/3": {
+    "description": {
+      "zh": "反向遍历 tab2list 返回的行，空表返回 initial。",
+      "en": "Accumulate complete rows in reverse tab2list order. An empty table returns the initial value."
+    },
+    "example": {
+      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldr(fn_ref(count_row), initial, t).\n",
+      "previousDefault": "srx5lp",
+      "execution": "online"
+    }
+  },
+  "ets:info/1": {
+    "description": {
+      "zh": "获取表的基本信息，遵循现有表访问权限。",
+      "en": "Read current size, logical payload bytes and owner ID using the table’s ordinary access permissions."
+    },
+    "example": {
+      "source": "main(): Result<ets::Info, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t).\n",
+      "previousDefault": "1uwr892",
+      "execution": "online"
+    }
+  },
+  "ets:info/2": {
+    "description": {
+      "zh": "单独读取 size、used_bytes 或 owner，未知项目返回 Err。字节数使用 Cel 的统计单位。",
+      "en": "Read size, used_bytes or owner individually. An unknown item returns Err."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t, 'size').\n",
+      "previousDefault": "mleyn4",
+      "execution": "online"
+    }
+  },
+  "ets:select_rows/2": {
+    "description": {
+      "zh": "按 Cel 行过滤表达式返回所有匹配行。* 匹配任意行，列条件使用已有 select_filter 语法。",
+      "en": "Return every row matching the filter expression. A single asterisk matches any row."
+    },
+    "example": {
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\").\n",
+      "previousDefault": "b1zrd",
+      "execution": "online"
+    }
+  },
+  "ets:select_rows/3": {
+    "description": {
+      "zh": "读取第一页。limit 为零返回 Err。",
+      "en": "Read the first page of matching rows. A zero page size returns Err."
+    },
+    "example": {
+      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\", 2).\n",
+      "previousDefault": "rfka9o",
+      "execution": "online"
+    }
+  },
+  "ets:select_rows/1": {
+    "description": {
+      "zh": "继续读取同一查询。扫描期间的并发更新采用底层 select_page 的可见性。",
+      "en": "Resume the same query from its continuation. Concurrent updates remain visible according to select_page semantics."
+    },
+    "example": {
+      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?,\n    _ = ets:insert(t, next_row)?,\n    first = ets:select_rows(t, \"col1 >= 10\", 1)?,\n    cursor = case first.next of Some(next) -> next; None -> { return Err(\"missing next page\"); } end,\n    ets:select_rows(cursor).\n",
+      "previousDefault": "tmw3gm",
+      "execution": "online"
+    }
+  },
+  "ets:match_object/2": {
+    "description": {
+      "zh": "在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。\nMap 模式只要求列出的键存在。返回完整行。",
+      "en": "Collect rows whose nested tuple, list or map matches the pattern. The _ atom matches any value, and repeated variable atoms require equal values."
+    },
+    "example": {
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:match_object(t, row).\n",
+      "previousDefault": "li47iz",
+      "execution": "online"
+    }
+  },
+  "ets:matches_object/2": {
+    "description": {
+      "zh": "判断一个动态值是否满足 match_object 的模式。",
+      "en": "Test one dynamic value against the object pattern, with a fresh set of variable bindings."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:matches_object(clone(row), clone(row)).\n",
+      "previousDefault": "999kxg",
+      "execution": "online"
+    }
+  },
+  "ets:is_match_variable/1": {
+    "description": {
+      "zh": "OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。",
+      "en": "Recognize an atom beginning with $ followed by a canonical unsigned decimal index. $0 is a variable and $01 is an ordinary atom."
+    },
+    "example": {
+      "source": "main(): bool ->\n    ets:is_match_variable('$1').\n",
+      "previousDefault": "1ta7c7w",
+      "execution": "online"
+    }
+  },
+  "ets:bind_object/3": {
+    "description": {
+      "zh": "递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。",
+      "en": "Match one value using the supplied variable bindings. Return the updated bindings on success or None on a mismatch."
+    },
+    "example": {
+      "source": "main(): Result<Option<Map<atom, Binary>>, String> ->\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:bind_object(clone(row), clone(row), #{}).\n",
+      "previousDefault": "14s73c0",
+      "execution": "online"
+    }
+  },
+  "ets:bind_sequence/3": {
+    "description": {
+      "zh": "按字段顺序传递同一组变量绑定，遇到不匹配立即停止。",
+      "en": "Match the fields in order, carrying bindings from each field to the next and stopping at the first mismatch."
+    },
+    "example": {
+      "source": "items(): Result<Vec<Heap<term::Term>>, String> ->\n    Ok(lists:duplicate(1, term:box_term(term:uint(1))?)).\n\nmain(): Result<Option<Map<atom, Binary>>, String> ->\n    row = term:tuple_push(term:empty_tuple(), term:uint(1))?,\n    ets:bind_sequence(items()?, row, #{}).\n",
+      "previousDefault": "5l99ip",
+      "execution": "online"
+    }
+  }
+}

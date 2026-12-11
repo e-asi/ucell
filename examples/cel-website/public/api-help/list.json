@@ -1,0 +1,104 @@
+{
+  "enum List<T>": {
+    "description": {
+      "zh": "递归单向链表：`Empty` 为空表，`Cons` 为表头与尾部链接。",
+      "en": "A recursive singly linked list. Empty terminates the list and Cons holds a link."
+    }
+  },
+  "struct Link<T>": {
+    "description": {
+      "zh": "链表节点，尾部通过 `Heap<List<T>>` 托管存储。",
+      "en": "A list node containing a head element and a tail stored in a managed Heap handle."
+    }
+  },
+  "list:new/0": {
+    "description": {
+      "zh": "创建一个空链表。",
+      "en": "Create an empty linked list."
+    },
+    "example": {
+      "source": "main(): list::List<i64> ->\n    list:new().\n",
+      "execution": "online"
+    }
+  },
+  "list:cons/2": {
+    "description": {
+      "zh": "在表头前追加一个元素，返回新链表。",
+      "en": "Prepend an element to the existing list, returning the new list."
+    },
+    "example": {
+      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:cons(0, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:uncons/1": {
+    "description": {
+      "zh": "拆分表头与剩余尾部，空表返回 `Ok(None)`。",
+      "en": "Split off the head and remaining tail. An empty list returns Ok(None)."
+    },
+    "example": {
+      "source": "main() -> Result<Option<{i64, list::List<i64>}>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:uncons(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:from_vec/1": {
+    "description": {
+      "zh": "从向量末尾向前构造链表，保留输入顺序。",
+      "en": "Build a linked list from the vector, preserving the order of its elements."
+    },
+    "example": {
+      "source": "main(): Result<list::List<i64>, String> ->\n    list:from_vec(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "list:to_vec/1": {
+    "description": {
+      "zh": "按链接顺序生成向量，传播堆节点读取错误。",
+      "en": "Collect elements into a vector in link order, propagating heap-node read errors."
+    },
+    "example": {
+      "source": "main() -> Result<Vec<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:to_vec(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:foldl/3": {
+    "description": {
+      "zh": "从表头开始累加，保留空表的初值。",
+      "en": "Accumulate from the head forward. An empty list returns the initial accumulator."
+    },
+    "example": {
+      "source": "main() -> Result<i64, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:foldl(fn (n: i64, total: i64): i64 -> total + n end, 0, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:foldr/3": {
+    "description": {
+      "zh": "从尾部开始折叠，回调接收元素和累加值。",
+      "en": "Accumulate from the tail backward, passing each element before the accumulator."
+    },
+    "example": {
+      "source": "main() -> Result<i64, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:foldr(fn (n: i64, total: i64): i64 -> total + n end, 0, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:map/2": {
+    "description": {
+      "zh": "转换链表元素并按原顺序构造结果链表。",
+      "en": "Transform every element and build a new linked list in the original order."
+    },
+    "example": {
+      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:map(fn (n: i64): i64 -> n * 2 end, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "list:filter/2": {
+    "description": {
+      "zh": "返回满足谓词的元素组成的链表。",
+      "en": "Build a list of the elements satisfying the predicate."
+    },
+    "example": {
+      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:filter(fn (n: i64): bool -> n % 2 == 0 end, items);\n}\n",
+      "execution": "online"
+    }
+  }
+}

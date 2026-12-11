@@ -1,0 +1,22 @@
+{
+  "sys:self_id/0": {
+    "description": {
+      "zh": "获取当前 Actor 的数字标识。",
+      "en": "Returns the numeric ID of the current actor."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    sys:self_id().",
+      "execution": "online"
+    }
+  },
+  "sys:get_status/1": {
+    "description": {
+      "zh": "返回 busy、starting、waiting、runnable、idle、stopping 或 closed。\nActor 已退出或运行域目录暂时繁忙时返回 Err。",
+      "en": "Queries an actor’s scheduling state. A retired actor or busy directory can return an error."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    sys:get_status(sys:self_id()?).",
+      "execution": "online"
+    }
+  }
+}

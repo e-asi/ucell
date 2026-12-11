@@ -1,0 +1,136 @@
+{
+  "enum StartType": {
+    "description": {
+      "zh": "应用启动模式（正常启动 / 接管 / 故障转移）。",
+      "en": "Describes normal startup, takeover or failover."
+    }
+  },
+  "enum AppStatus": {
+    "description": {
+      "zh": "应用运行阶段状态。",
+      "en": "The current phase of an application’s lifecycle."
+    }
+  },
+  "struct AppSpec": {
+    "description": {
+      "zh": "应用元信息与运行时环境键值表。",
+      "en": "An application name, version and configuration map."
+    }
+  },
+  "struct Definition": {
+    "description": {
+      "zh": "依赖使用应用名。launch 和 shutdown 在应用控制器内串行执行，成功时返回 Ok(true)。\n回调负责启动或停止该应用的监督树。回调中调用同一个控制器会造成自等待。",
+      "en": "Names the application and its dependencies and supplies callbacks to start and stop its supervision tree."
+    }
+  },
+  "application:spec/2": {
+    "description": {
+      "zh": "构造应用描述规格。",
+      "en": "Creates an application specification from a name and version."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    _ = sys:self_id()?,\n    app = application:spec(\"demo\", \"1.0\"),\n    Ok(app.name).",
+      "execution": "online"
+    }
+  },
+  "application:with_env/3": {
+    "description": {
+      "zh": "为应用规格设置一条环境配置项。",
+      "en": "Sets a configuration key in an application specification."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    _ = sys:self_id()?,\n    app = application:spec(\"demo\", \"1.0\"),\n    configured = application:with_env(app, \"theme\", \"dark\"),\n    Ok(application:get_env(configured, \"theme\", \"light\")).",
+      "execution": "online"
+    }
+  },
+  "application:get_env/3": {
+    "description": {
+      "zh": "读取应用环境配置项，缺失时返回默认值 `fallback`。",
+      "en": "Looks up a configuration key, returning the supplied fallback when it is absent."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    _ = sys:self_id()?,\n    app = application:spec(\"demo\", \"1.0\"),\n    configured = application:with_env(app, \"theme\", \"dark\"),\n    Ok(application:get_env(configured, \"theme\", \"light\")).",
+      "execution": "online"
+    }
+  },
+  "application:is_shutdown_requested/0": {
+    "description": {
+      "zh": "查询当前服务进程是否已收到优雅停机信号。",
+      "en": "Checks whether this service has received a shutdown request."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = sys:self_id()?,\n    Ok(application:is_shutdown_requested()).",
+      "execution": "online"
+    }
+  },
+  "application:request_shutdown/0": {
+    "description": {
+      "zh": "主动触发当前服务进程的优雅停机信号。",
+      "en": "Signals the current service to shut down gracefully."
+    },
+    "example": {
+      "source": "main(): bool ->\n    application:request_shutdown(),\n    application:is_shutdown_requested().",
+      "execution": "online"
+    }
+  },
+  "application:wait_shutdown/0": {
+    "description": {
+      "zh": "异步挂起直到当前服务进程收到停机信号。",
+      "en": "Suspends until the current service receives a shutdown request."
+    },
+    "example": {
+      "source": "main(): bool ->\n    application:request_shutdown(),\n    application:wait_shutdown(),\n    application:is_shutdown_requested().",
+      "execution": "online"
+    }
+  },
+  "application:args/0": {
+    "description": {
+      "zh": "读取启动命令行参数列表。",
+      "en": "Returns the startup arguments passed to the program after --."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    _ = sys:self_id()?,\n    Ok(application:args()).",
+      "execution": "online"
+    }
+  },
+  "application:load/1": {
+    "description": {
+      "zh": "登记应用、版本、依赖和启动/停止回调。已登记同名应用时返回错误。",
+      "en": "Registers a definition and its lifecycle callbacks. Registering a name twice returns an error."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    app = application::Definition { app: application:spec(\"demo\", \"1.0\"), dependencies: lists:duplicate(0, \"\"), launch: fn (): Result<bool, String> -> Ok(true) end, shutdown: fn (): Result<bool, String> -> Ok(true) end },\n    application:load(app).",
+      "execution": "online"
+    }
+  },
+  "application:ensure_all_started/1": {
+    "description": {
+      "zh": "按依赖顺序启动指定应用。返回此次实际启动的应用名，已全部运行时结果为空。",
+      "en": "Starts dependencies before the named application and lists the applications actually started by this call."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    app = application::Definition { app: application:spec(\"demo\", \"1.0\"), dependencies: lists:duplicate(0, \"\"), launch: fn (): Result<bool, String> -> Ok(true) end, shutdown: fn (): Result<bool, String> -> Ok(true) end },\n    _ = application:load(app)?,\n    application:ensure_all_started(\"demo\").",
+      "execution": "online"
+    }
+  },
+  "application:which_applications/0": {
+    "description": {
+      "zh": "当前运行域内所有已启动的应用及其版本。",
+      "en": "Lists the names and versions of running applications."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{String, String}>, String> ->\n    app = application::Definition { app: application:spec(\"demo\", \"1.0\"), dependencies: lists:duplicate(0, \"\"), launch: fn (): Result<bool, String> -> Ok(true) end, shutdown: fn (): Result<bool, String> -> Ok(true) end },\n    _ = application:load(app)?,\n    _ = application:ensure_all_started(\"demo\")?,\n    application:which_applications().",
+      "execution": "online"
+    }
+  },
+  "application:stop_application/1": {
+    "description": {
+      "zh": "停止一个应用。有其他运行中的应用依赖它时返回 Err。",
+      "en": "Stops the named application if no running application depends on it."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    app = application::Definition { app: application:spec(\"demo\", \"1.0\"), dependencies: lists:duplicate(0, \"\"), launch: fn (): Result<bool, String> -> Ok(true) end, shutdown: fn (): Result<bool, String> -> Ok(true) end },\n    _ = application:load(app)?,\n    _ = application:ensure_all_started(\"demo\")?,\n    application:stop_application(\"demo\").",
+      "execution": "online"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "hex:encode/1": {
+    "description": {
+      "zh": "将 `Binary` 字节串编码为小写十六进制字符串。",
+      "en": "Format a Binary as lowercase hexadecimal text."
+    },
+    "example": {
+      "source": "main(): String ->\n    hex:encode(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "hex:decode/1": {
+    "description": {
+      "zh": "将十六进制字符串解码为 `Binary` 字节串。",
+      "en": "Decode pairs of hexadecimal digits into a Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    hex:decode(\"43656c\").\n",
+      "execution": "online"
+    }
+  },
+  "hex:concat/2": {
+    "description": {
+      "zh": "拼接两个 `Binary` 字节串。",
+      "en": "Join two binary byte sequences."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    hex:concat(<<67>>, <<101, 108>>).\n",
+      "execution": "online"
+    }
+  },
+  "hex:concat_parts/1": {
+    "description": {
+      "zh": "按顺序批量拼接多个 `Binary` 片段。",
+      "en": "Join a vector of binary parts in their original order."
+    },
+    "example": {
+      "source": "main() -> Result<Binary, String> {\n    parts: Vec<Binary> = vec:new();\n    vec:push(parts, <<67>>);\n    vec:push(parts, <<101>>);\n    vec:push(parts, <<108>>);\n    return hex:concat_parts(parts);\n}\n",
+      "execution": "online"
+    }
+  }
+}
