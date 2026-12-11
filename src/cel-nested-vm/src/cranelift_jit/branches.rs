@@ -2417,37 +2417,23 @@ pub(super) fn version_u64_overflow_guarded_loops(
                 continue;
             }
 
-            // Collect candidate zero-initialized accumulator Phis in `h`:
-            // maps `acc_phi -> single_backedge_update_reg`.
-            let mut zero_acc_phis: HashMap<Reg, Reg> = HashMap::new();
-            if i_init_is_zero {
-                for op in &func.blocks[h].operations {
-                    if let Op::Phi { dest, sources } = op {
-                        if func.kinds[dest.0] != ValueShape::U64 || *dest == i_phi {
-                            continue;
+            let mut sorted_loop: Vec<usize> = loop_set.iter().copied().collect();
+            sorted_loop.sort_unstable();
+
+            // Build intra-loop Phi and Clone maps so multi-arm accumulators
+            // (e.g. `if c { acc += t1 } else { acc += t2 }`) can be verified soundly.
+            let mut loop_phi_defs: HashMap<Reg, Vec<Reg>> = HashMap::new();
+            let mut loop_clone_defs: HashMap<Reg, Reg> = HashMap::new();
+            for &b in &sorted_loop {
+                for op in &func.blocks[b].operations {
+                    match op {
+                        Op::Phi { dest, sources } if b != h => {
+                            loop_phi_defs.insert(*dest, sources.iter().map(|&(_, s)| s).collect());
                         }
-                        let mut init_zero = false;
-                        let mut back_reg: Option<Reg> = None;
-                        let mut ok = true;
-                        for &(pb, sr) in sources {
-                            if pb.0 == pre {
-                                init_zero = const_u64[sr.0] == Some(0);
-                            } else if loop_set.contains(&pb.0) {
-                                match back_reg {
-                                    None => back_reg = Some(sr),
-                                    Some(prev) if prev == sr => {}
-                                    _ => { ok = false; break; }
-                                }
-                            } else {
-                                ok = false;
-                                break;
-                            }
+                        Op::Clone { dest, source } => {
+                            loop_clone_defs.insert(*dest, *source);
                         }
-                        if ok && init_zero {
-                            if let Some(br) = back_reg {
-                                zero_acc_phis.insert(*dest, br);
-                            }
-                        }
+                        _ => {}
                     }
                 }
             }
@@ -2458,49 +2444,130 @@ pub(super) fn version_u64_overflow_guarded_loops(
             let mut fast_guarded_dests: Vec<Reg> = Vec::new();
             let mut always_safe_dests: Vec<Reg> = Vec::new();
 
-            let mut sorted_loop: Vec<usize> = loop_set.iter().copied().collect();
-            sorted_loop.sort_unstable();
+            // Case B (single-arm and multi-arm zero-initialized accumulators):
+            // If every path from `acc_phi` back to header `h` adds at most `max_term`
+            // to `acc_phi`, then after `k <= n` iterations `acc_phi <= n * overall_max`.
+            if i_init_is_zero {
+                for op in &func.blocks[h].operations {
+                    let Op::Phi { dest: acc_phi, sources } = op else { continue; };
+                    if func.kinds[acc_phi.0] != ValueShape::U64 || *acc_phi == i_phi {
+                        continue;
+                    }
+                    let mut init_zero = false;
+                    let mut back_srcs: Vec<Reg> = Vec::new();
+                    let mut header_ok = true;
+                    for &(pb, sr) in sources {
+                        if pb.0 == pre {
+                            init_zero = const_u64[sr.0] == Some(0);
+                        } else if loop_set.contains(&pb.0) {
+                            back_srcs.push(sr);
+                        } else {
+                            header_ok = false;
+                            break;
+                        }
+                    }
+                    if !header_ok || !init_zero || back_srcs.is_empty() {
+                        continue;
+                    }
+                    let mut work: Vec<Reg> = back_srcs;
+                    let mut visited: HashSet<Reg> = HashSet::new();
+                    let mut add_leaves: Vec<Reg> = Vec::new();
+                    let mut overall_max: u64 = 0;
+                    let mut all_valid = true;
+                    while let Some(r) = work.pop() {
+                        if r == *acc_phi {
+                            continue;
+                        }
+                        if !visited.insert(r) {
+                            continue;
+                        }
+                        if let Some(&orig) = loop_clone_defs.get(&r) {
+                            work.push(orig);
+                            continue;
+                        }
+                        if let Some(phi_srcs) = loop_phi_defs.get(&r) {
+                            for &ps in phi_srcs {
+                                work.push(ps);
+                            }
+                            continue;
+                        }
+                        if let Some(&(a, b)) = add_defs.get(&r) {
+                            let resolve_clone = |mut x: Reg| -> Reg {
+                                let mut steps = 0;
+                                while let Some(&orig) = loop_clone_defs.get(&x) {
+                                    x = orig;
+                                    steps += 1;
+                                    if steps > 4 { break; }
+                                }
+                                x
+                            };
+                            let term = if resolve_clone(a) == *acc_phi {
+                                Some(b)
+                            } else if resolve_clone(b) == *acc_phi {
+                                Some(a)
+                            } else {
+                                None
+                            };
+                            if let Some(term) = term {
+                                if let Some((_, max_term)) = u64_ranges.regs[term.0] {
+                                    if max_term < u64::MAX {
+                                        overall_max = overall_max.max(max_term);
+                                        add_leaves.push(r);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        all_valid = false;
+                        break;
+                    }
+                    if all_valid && !add_leaves.is_empty() {
+                        if overall_max <= 1 {
+                            for leaf in add_leaves {
+                                if !already_safe.contains(&leaf) && !always_safe_dests.contains(&leaf) {
+                                    always_safe_dests.push(leaf);
+                                }
+                            }
+                        } else {
+                            let lim = u64::MAX / overall_max;
+                            let mut added = false;
+                            for leaf in add_leaves {
+                                if !already_safe.contains(&leaf) && !fast_guarded_dests.contains(&leaf) {
+                                    fast_guarded_dests.push(leaf);
+                                    added = true;
+                                }
+                            }
+                            if added {
+                                acc_min_limit = Some(match acc_min_limit {
+                                    Some(prev) => prev.min(lim),
+                                    None => lim,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Case A: i_phi + inv
             for &b in &sorted_loop {
                 for op in &func.blocks[b].operations {
                     let Op::Binary { dest, op: Binary::Add, left, right } = op else { continue; };
                     if func.kinds[dest.0] != ValueShape::U64 || already_safe.contains(dest) {
                         continue;
                     }
-                    // Case A: i_phi + inv
                     if *left == i_phi && is_loop_inv(*right) {
                         if !inv_guards.contains(right) {
                             inv_guards.push(*right);
                         }
-                        fast_guarded_dests.push(*dest);
-                        continue;
-                    }
-                    if *right == i_phi && is_loop_inv(*left) {
+                        if !fast_guarded_dests.contains(dest) {
+                            fast_guarded_dests.push(*dest);
+                        }
+                    } else if *right == i_phi && is_loop_inv(*left) {
                         if !inv_guards.contains(left) {
                             inv_guards.push(*left);
                         }
-                        fast_guarded_dests.push(*dest);
-                        continue;
-                    }
-                    // Case B: acc_phi + term
-                    let acc_term = if zero_acc_phis.get(left) == Some(dest) {
-                        Some(*right)
-                    } else if zero_acc_phis.get(right) == Some(dest) {
-                        Some(*left)
-                    } else {
-                        None
-                    };
-                    if let Some(term) = acc_term {
-                        if let Some((_, max_term)) = u64_ranges.regs[term.0] {
-                            if max_term == 1 {
-                                always_safe_dests.push(*dest);
-                            } else if max_term > 1 && max_term < u64::MAX {
-                                let lim = u64::MAX / max_term;
-                                acc_min_limit = Some(match acc_min_limit {
-                                    Some(prev) => prev.min(lim),
-                                    None => lim,
-                                });
-                                fast_guarded_dests.push(*dest);
-                            }
+                        if !fast_guarded_dests.contains(dest) {
+                            fast_guarded_dests.push(*dest);
                         }
                     }
                 }
