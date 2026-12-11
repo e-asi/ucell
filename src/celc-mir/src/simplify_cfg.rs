@@ -356,9 +356,64 @@ fn fold_const_branches(func: &mut Function) -> bool {
     changed
 }
 
-/// Computes single-predecessor dominator tree and known boolean facts along
-/// single-predecessor branch edges.
-fn compute_single_pred_bool_facts(func: &Function) -> Vec<HashMap<Reg, bool>> {
+/// Compact O(N) representation of single-predecessor boolean branch facts
+/// without per-block HashMap cloning.
+struct SinglePredBoolFacts {
+    edge_fact: Vec<Option<(Reg, bool)>>,
+    /// Nearest strict ancestor in the single-pred tree that carries an `edge_fact`.
+    fact_parent: Vec<Option<usize>>,
+}
+
+impl SinglePredBoolFacts {
+    fn build(func: &Function, preds: &[Vec<usize>]) -> Self {
+        let n = func.blocks.len();
+        let mut children = vec![Vec::new(); n];
+        let mut edge_fact: Vec<Option<(Reg, bool)>> = vec![None; n];
+        let mut roots = Vec::new();
+        for b in 0..n {
+            if b == 0 || preds[b].len() != 1 {
+                roots.push(b);
+                continue;
+            }
+            let p = preds[b][0];
+            children[p].push(b);
+            if let Some(Exit::Branch { condition, yes, no }) = func.blocks[p].exit {
+                if yes != no {
+                    if yes.0 == b {
+                        edge_fact[b] = Some((condition, true));
+                    } else if no.0 == b {
+                        edge_fact[b] = Some((condition, false));
+                    }
+                }
+            }
+        }
+        let mut fact_parent: Vec<Option<usize>> = vec![None; n];
+        let mut stack: Vec<(usize, Option<usize>)> = roots.into_iter().map(|r| (r, None)).collect();
+        while let Some((b, nearest)) = stack.pop() {
+            fact_parent[b] = nearest;
+            let next_nearest = if edge_fact[b].is_some() { Some(b) } else { nearest };
+            for &ch in &children[b] {
+                stack.push((ch, next_nearest));
+            }
+        }
+        Self { edge_fact, fact_parent }
+    }
+
+    fn get(&self, block: usize, reg: Reg) -> Option<bool> {
+        let mut cur = Some(block);
+        while let Some(b) = cur {
+            if let Some((r, v)) = self.edge_fact[b] {
+                if r == reg {
+                    return Some(v);
+                }
+            }
+            cur = self.fact_parent[b];
+        }
+        None
+    }
+}
+
+fn propagate_branch_booleans(func: &mut Function) -> bool {
     let n = func.blocks.len();
     let preds = compute_preds(func);
     let mut children = vec![Vec::new(); n];
@@ -383,59 +438,74 @@ fn compute_single_pred_bool_facts(func: &Function) -> Vec<HashMap<Reg, bool>> {
         }
     }
 
-    let mut known: Vec<HashMap<Reg, bool>> = vec![HashMap::new(); n];
-    let mut stack: Vec<(usize, HashMap<Reg, bool>)> = roots
-        .into_iter()
-        .map(|r| (r, HashMap::new()))
-        .collect();
-    while let Some((b, mut map)) = stack.pop() {
-        if let Some((reg, val)) = edge_fact[b] {
-            map.insert(reg, val);
-        }
-        known[b] = map.clone();
-        for &ch in &children[b] {
-            stack.push((ch, map.clone()));
-        }
+    enum DfsStep {
+        Enter(usize),
+        Exit(Reg, Option<bool>),
     }
-    known
-}
 
-fn propagate_branch_booleans(func: &mut Function) -> bool {
-    let known = compute_single_pred_bool_facts(func);
     let mut changed = false;
+    let mut branch_rewrites: Vec<(usize, Block, Block)> = Vec::new();
     let mut to_remove_phi: Vec<(usize, usize)> = Vec::new();
     let mut phi_const_updates: Vec<(usize, usize, usize, bool)> = Vec::new(); // (target, op_idx, pred, val)
 
-    for bi in 0..func.blocks.len() {
-        if known[bi].is_empty() {
-            continue;
-        }
-        if let Some(Exit::Branch { condition, yes, no }) = func.blocks[bi].exit {
-            if let Some(&val) = known[bi].get(&condition) {
-                let (taken, untaken) = if val { (yes, no) } else { (no, yes) };
-                func.blocks[bi].exit = Some(Exit::Jump(taken));
-                if taken != untaken {
-                    to_remove_phi.push((untaken.0, bi));
+    // Scoped DFS with a single HashMap and undo stack avoids O(N^2) map cloning
+    // along deep single-predecessor branch chains.
+    let mut known: HashMap<Reg, bool> = HashMap::new();
+    let mut stack: Vec<DfsStep> = roots.into_iter().map(DfsStep::Enter).collect();
+    while let Some(step) = stack.pop() {
+        match step {
+            DfsStep::Exit(reg, prev) => {
+                if let Some(old) = prev {
+                    known.insert(reg, old);
+                } else {
+                    known.remove(&reg);
                 }
-                changed = true;
-                continue;
             }
-        }
-        // If this block jumps to a successor with a Phi that reads a known-constant bool from `bi`,
-        // materialize a Const(Bool(val)) in `bi` and substitute it in the Phi source.
-        if let Some(Exit::Jump(t)) = func.blocks[bi].exit {
-            for (oi, op) in func.blocks[t.0].operations.iter().enumerate() {
-                if let Op::Phi { sources, .. } = op {
-                    for &(pred, src) in sources {
-                        if pred.0 == bi {
-                            if let Some(&val) = known[bi].get(&src) {
-                                phi_const_updates.push((t.0, oi, bi, val));
+            DfsStep::Enter(bi) => {
+                if let Some((reg, val)) = edge_fact[bi] {
+                    let prev = known.insert(reg, val);
+                    stack.push(DfsStep::Exit(reg, prev));
+                }
+                if !known.is_empty() {
+                    let mut folded_branch = false;
+                    if let Some(Exit::Branch { condition, yes, no }) = func.blocks[bi].exit {
+                        if let Some(&val) = known.get(&condition) {
+                            let (taken, untaken) = if val { (yes, no) } else { (no, yes) };
+                            branch_rewrites.push((bi, taken, untaken));
+                            folded_branch = true;
+                        }
+                    }
+                    if !folded_branch {
+                        // If this block jumps to a successor with a Phi that reads a known-constant bool from `bi`,
+                        // materialize a Const(Bool(val)) in `bi` and substitute it in the Phi source.
+                        if let Some(Exit::Jump(t)) = func.blocks[bi].exit {
+                            for (oi, op) in func.blocks[t.0].operations.iter().enumerate() {
+                                if let Op::Phi { sources, .. } = op {
+                                    for &(pred, src) in sources {
+                                        if pred.0 == bi {
+                                            if let Some(&val) = known.get(&src) {
+                                                phi_const_updates.push((t.0, oi, bi, val));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                for &ch in &children[bi] {
+                    stack.push(DfsStep::Enter(ch));
+                }
             }
         }
+    }
+
+    for (bi, taken, untaken) in branch_rewrites {
+        func.blocks[bi].exit = Some(Exit::Jump(taken));
+        if taken != untaken {
+            to_remove_phi.push((untaken.0, bi));
+        }
+        changed = true;
     }
 
     for (target, pred) in to_remove_phi {
@@ -512,8 +582,8 @@ fn reg_used_in_blocks(func: &Function, reg: Reg, blocks: &HashSet<usize>) -> boo
 /// when `M` is a Phi-only (or dead-Const/Equal + Phi) branch block and `T` has no Phis.
 fn thread_bool_phi_branches(func: &mut Function) -> bool {
     let const_bool = collect_const_bools(func);
-    let known = compute_single_pred_bool_facts(func);
     let preds = compute_preds(func);
+    let known = SinglePredBoolFacts::build(func, &preds);
 
     // Count uses of each reg outside its defining block.
     let mut reg_def_block: Vec<Option<usize>> = vec![None; func.kinds.len()];
@@ -607,9 +677,9 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
                 sources
                     .iter()
                     .find(|(pb, _)| pb.0 == p)
-                    .and_then(|(_, src)| const_bool[src.0].or_else(|| known[p].get(src).copied()))
+                    .and_then(|(_, src)| const_bool[src.0].or_else(|| known.get(p, *src)))
             } else {
-                const_bool[condition.0].or_else(|| known[p].get(&condition).copied())
+                const_bool[condition.0].or_else(|| known.get(p, condition))
             };
             let Some(val) = edge_val else { continue; };
             let target = if val { yes } else { no };

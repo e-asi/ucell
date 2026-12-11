@@ -190,3 +190,83 @@ fn p2_const_bool_short_circuit_and_generic_array_33() {
         "const short-circuit must still reject non-bool RHS"
     );
 }
+
+#[test]
+fn p2_fn_ref_overload_resolution_by_expected_type() {
+    let (reply, _) = run_program(
+        r#"
+        f(x: i64): i64 -> x + 1.
+        f(x: i64, y: i64): i64 -> x + y.
+        apply2(cb: Fn<i64, i64, i64>, a: i64, b: i64): i64 -> cb(a, b).
+        main(): i64 ->
+            g: Fn<i64, i64, i64> = fn_ref(f),
+            h: Fn<i64, i64> = fn_ref(f),
+            c: Fn<i64, i64> = fn_ref(f, 10),
+            g(3, 4) * 100000 + h(10) * 1000 + c(5) * 10 + apply2(fn_ref(f), 3, 4).
+        "#,
+    );
+    assert_eq!(reply, Some(Value::I64(711157)));
+
+    // Ambiguous overloaded fn_ref without expected Fn<...> type must fail clearly.
+    let parsed = celc_parser::parse(
+        r#"
+        f(x: i64): i64 -> x + 1.
+        f(x: i64, y: i64): i64 -> x + y.
+        main(): i64 -> g = fn_ref(f), g(3, 4).
+        "#,
+    )
+    .expect("ambiguous fn_ref program parses");
+    let err = celc_async_mir::callables::prepare_synchronous(&parsed)
+        .expect_err("ambiguous overloaded fn_ref must be rejected");
+    assert!(
+        err.0.to_lowercase().contains("ambiguous"),
+        "expected ambiguity diagnostic, got: {}",
+        err.0
+    );
+}
+
+#[test]
+fn p2_or_pattern_binding_unification_and_single_guard() {
+    // Same-typed or-pattern bindings succeed.
+    let (reply, _) = run_program(
+        r#"
+        main(): i64 ->
+            r: Result<i64, i64> = Err(42),
+            case r of
+                Ok(v) | Err(v) -> v
+            end.
+        "#,
+    );
+    assert_eq!(reply, Some(Value::I64(42)));
+
+    // Overlapping or-pattern ranges with side-effecting guard execute the guard at most once.
+    let (reply, stdout) = run_program(
+        r#"
+        tick(): bool -> print("t"), false.
+        main(): i64 ->
+            case 2 of
+                1..=3 | 2..=4 when tick() -> 1;
+                _ -> 2
+            end.
+        "#,
+    );
+    assert_eq!(reply, Some(Value::I64(2)));
+    assert_eq!(stdout, "t");
+
+    // Mismatched binding types across or-pattern alternatives must be rejected at type-check time.
+    let parsed = celc_parser::parse(
+        r#"
+        main(): bool ->
+            r: Result<i64, bool> = Err(false),
+            case r of
+                Ok(v) | Err(v) -> v =:= v
+            end.
+        "#,
+    )
+    .expect("mismatched or-pattern parses");
+    let hir_err = celc_hir::check(&parsed);
+    assert!(
+        !hir_err.is_empty(),
+        "mismatched binding types in or-pattern must fail HIR type checking"
+    );
+}

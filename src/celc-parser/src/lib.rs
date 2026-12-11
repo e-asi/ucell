@@ -1265,6 +1265,88 @@ impl Parser<'_>{
   if self.pattern_cloned_nodes>ast_budget::MAX_PATTERN_CLONED_NODES{return self.fail("pattern alternative expansion budget exceeded");}
   Ok(())
  }
+ fn build_or_binding_type_check(
+  &mut self,
+  scrutinee_var: &str,
+  id: &str,
+  check_idx: usize,
+  alternatives: Vec<(list_patterns::CasePattern, Option<String>)>,
+  bindings: &[String],
+ ) -> Result<Statement, Diagnostic> {
+  fn clone_var(name: &str) -> Expr {
+   Expr::Call {
+    callee: Box::new(Expr::Variable("clone".into())),
+    arguments: vec![Expr::Variable(name.to_owned())],
+   }
+  }
+  fn pack_bindings(bindings: &[String]) -> Expr {
+   if bindings.len() == 1 {
+    Expr::Variable(bindings[0].clone())
+   } else {
+    let arity = bindings.len();
+    Expr::Record {
+     name: TUPLE_TYPE.into(),
+     fields: bindings
+      .iter()
+      .enumerate()
+      .map(|(i, b)| (tuple_field(arity, i), Expr::Variable(b.clone())))
+      .collect(),
+    }
+   }
+  }
+  let mut selector_arms = Vec::with_capacity(alternatives.len() + 1);
+  for (alt_idx, (pat, alias)) in alternatives.into_iter().enumerate() {
+   let is_catch_all = matches!(
+    pat,
+    list_patterns::CasePattern::Ordinary(Pattern::Wildcard)
+   );
+   let mut arm = list_patterns::CaseArm {
+    pattern: pat,
+    guard: None,
+    body: vec![Statement::Expr(pack_bindings(bindings))],
+   };
+   if let Some(a) = alias {
+    arm.bind_reply(a, scrutinee_var);
+   }
+   let mut inner_arms = vec![arm];
+   if !is_catch_all {
+    inner_arms.push(list_patterns::CaseArm {
+     pattern: list_patterns::CasePattern::Ordinary(Pattern::Wildcard),
+     guard: None,
+     body: vec![Statement::Break],
+    });
+   }
+   let sub_id = format!("{id}_ortype_{check_idx}_{alt_idx}");
+   let inner = self.lower_list_case(clone_var(scrutinee_var), inner_arms, &sub_id)?;
+   selector_arms.push(MatchArm {
+    pattern: Pattern::Integer(alt_idx as i64),
+    body: vec![Statement::Expr(inner)],
+   });
+  }
+  selector_arms.push(MatchArm {
+   pattern: Pattern::Wildcard,
+   body: vec![Statement::Break],
+  });
+  let unified = Expr::Case {
+   scrutinee: Box::new(Expr::Integer(0)),
+   arms: selector_arms,
+  };
+  let tmp = format!("__cel_or_unify_{id}_{check_idx}");
+  // Enclosed in `while false` so type checking enforces identical binding types
+  // across all or-pattern alternatives with zero runtime cost after CFG folding.
+  Ok(Statement::While {
+   condition: Expr::Boolean(false),
+   body: vec![
+    Statement::Let {
+     name: tmp,
+     ty: None,
+     value: unified,
+    },
+    Statement::Break,
+   ],
+  })
+ }
+
  fn case_expression(&mut self)->Result<Expr,Diagnostic>{
   let id=self.binding_id();
   self.expect("case")?;
@@ -1273,34 +1355,84 @@ impl Parser<'_>{
   let scrutinee_var=format!("__cel_case_whole_{id}");
   let mut has_alias=false;
   let mut arms=Vec::new();
+  let mut or_type_checks:Vec<(Vec<(list_patterns::CasePattern,Option<String>)>,Vec<String>)>=Vec::new();
+  let mut has_or_guard=false;
+  let mut or_guard_counter:usize=0;
   loop{
    let first=self.case_pattern_with_alias()?;
    let mut alternatives=vec![first];
    while self.eat("|"){
-    
     alternatives.push(self.case_pattern_with_alias()?);
    }
+   let mut binding_list:Vec<String>=Vec::new();
    if alternatives.len()>1{
     let expected=alternatives[0].0.binding_names(alternatives[0].1.as_deref());
     if alternatives.iter().skip(1).any(|(p,a)|p.binding_names(a.as_deref())!=expected){
      return self.fail("case pattern alternatives must bind identical names");
     }
+    binding_list=expected.into_iter().collect();
+    binding_list.sort();
    }
+   let alt_count=alternatives.len();
+   let alt_snapshot=if alt_count>1&&!binding_list.is_empty(){Some(alternatives.clone())}else{None};
    let mut iter=alternatives.into_iter();
    let (first_pat,first_alias)=iter.next().expect("at least one case pattern");
    let (mut first_arm,control)=self.pattern_branch(first_pat,true)?;
+   if let Some(alts)=alt_snapshot{
+    or_type_checks.push((alts,binding_list));
+   }
    self.charge_pattern_expansion(&first_arm.body,first_arm.guard.as_ref(),iter.len())?;
    let guard_template=if iter.len()>0{first_arm.guard.clone()}else{None};
    let body_template=if iter.len()>0{first_arm.body.clone()}else{Vec::new()};
+   let mut prior_patterns:Vec<list_patterns::CasePattern>=Vec::new();
+   if alt_count>1&&guard_template.is_some(){
+    has_or_guard=true;
+    prior_patterns.push(first_arm.pattern.clone());
+   }
    if let Some(alias)=first_alias{
     has_alias=true;
     first_arm.bind_reply(alias,&scrutinee_var);
    }
    arms.push(first_arm);
    for (extra_pat,extra_alias) in iter{
+    let extra_guard=if let Some(ref orig_guard)=guard_template{
+     // Purely functional overlap guard: skip re-evaluating the same source guard
+     // if an earlier alternative in this or-pattern already matched the subject.
+     let mut prior_arms=Vec::with_capacity(prior_patterns.len()+1);
+     for pp in &prior_patterns{
+      prior_arms.push(list_patterns::CaseArm{
+       pattern:pp.clone(),
+       guard:None,
+       body:vec![Statement::Expr(Expr::Boolean(true))],
+      });
+     }
+     prior_arms.push(list_patterns::CaseArm{
+      pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),
+      guard:None,
+      body:vec![Statement::Expr(Expr::Boolean(false))],
+     });
+     let sub_id=format!("{id}_orguard_{or_guard_counter}");
+     or_guard_counter+=1;
+     let probe=Expr::Call{
+      callee:Box::new(Expr::Variable("clone".into())),
+      arguments:vec![Expr::Variable(scrutinee_var.clone())],
+     };
+     let prior_matched=self.lower_list_case(probe,prior_arms,&sub_id)?;
+     prior_patterns.push(extra_pat.clone());
+     Some(Expr::Binary{
+      operator:"&&".into(),
+      left:Box::new(Expr::Unary{
+       operator:"!".into(),
+       operand:Box::new(prior_matched),
+      }),
+      right:Box::new(orig_guard.clone()),
+     })
+    }else{
+     None
+    };
     let mut extra_arm=list_patterns::CaseArm{
      pattern:extra_pat,
-     guard:guard_template.clone(),
+     guard:extra_guard,
      body:body_template.clone(),
     };
     if let Some(alias)=extra_alias{
@@ -1312,19 +1444,33 @@ impl Parser<'_>{
    if self.eat("end"){break;}
    if !control{self.expect(";")?;}
   }
-  if has_alias{
-   // Alias arms retain the original owned subject. Match a probe clone,
-   // not the value that the selected arm is about to consume.
-   let probe=Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(scrutinee_var.clone())]};
-   let inner=self.lower_list_case(probe,arms,&id)?;
+  let needs_whole=has_alias||!or_type_checks.is_empty()||has_or_guard;
+  let mut prefix_stmts:Vec<Statement>=Vec::new();
+  if needs_whole{
+   prefix_stmts.push(Statement::Let{name:scrutinee_var.clone(),ty:None,value:scrutinee.clone()});
+  }
+  for (check_idx,(alts,bindings)) in or_type_checks.into_iter().enumerate(){
+   prefix_stmts.push(self.build_or_binding_type_check(&scrutinee_var,&id,check_idx,alts,&bindings)?);
+  }
+  if !prefix_stmts.is_empty(){
+   let subject=if needs_whole{
+    if has_alias{
+     // Alias arms retain the original owned subject. Match a probe clone,
+     // not the value that the selected arm is about to consume.
+     Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(scrutinee_var.clone())]}
+    }else{
+     Expr::Variable(scrutinee_var.clone())
+    }
+   }else{
+    scrutinee
+   };
+   let inner=self.lower_list_case(subject,arms,&id)?;
+   prefix_stmts.push(Statement::Expr(inner));
    Ok(Expr::Case{
     scrutinee:Box::new(Expr::Boolean(true)),
     arms:vec![MatchArm{
      pattern:Pattern::Wildcard,
-     body:vec![
-      Statement::Let{name:scrutinee_var,ty:None,value:scrutinee},
-      Statement::Expr(inner),
-     ],
+     body:prefix_stmts,
     }],
    })
   }else{

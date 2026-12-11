@@ -67,19 +67,155 @@ fn identity(t: &Type) -> String {
             .collect::<String>()
     )
 }
-fn function<'a>(p: &'a Program, name: &str) -> Result<&'a Function> {
-    let f = p
+fn format_type(t: &Type) -> String {
+    if t.arguments.is_empty() {
+        t.name.clone()
+    } else {
+        format!(
+            "{}<{}>",
+            t.name,
+            t.arguments.iter().map(format_type).collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+pub(crate) fn resolve_function<'a>(
+    p: &'a Program,
+    name: &str,
+    capture_count: usize,
+    expected: Option<&Type>,
+) -> Result<&'a Function> {
+    if let Some(f) = p.items.iter().find_map(|i| match i {
+        Item::Function(f) if f.name == name => Some(f),
+        _ => None,
+    }) {
+        if !f.type_params.is_empty() {
+            return fail("fn_ref of a generic template requires a concrete wrapper function");
+        }
+        return Ok(f);
+    }
+
+    let overload_prefix = format!("{name}__cel_arity_");
+    let overloads: Vec<&'a Function> = p
         .items
         .iter()
-        .find_map(|i| match i {
-            Item::Function(f) if f.name == name => Some(f),
+        .filter_map(|i| match i {
+            Item::Function(f)
+                if f.name.starts_with(&overload_prefix)
+                    && !f.name[overload_prefix.len()..].is_empty()
+                    && f.name[overload_prefix.len()..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()) =>
+            {
+                Some(f)
+            }
             _ => None,
         })
-        .ok_or_else(|| Error(format!("fn_ref requires a declared named function: {name}")))?;
-    if !f.type_params.is_empty() {
+        .collect();
+    if overloads.is_empty() {
+        return Err(Error(format!(
+            "fn_ref requires a declared named function: {name}"
+        )));
+    }
+    let concrete_overloads: Vec<&'a Function> = overloads
+        .into_iter()
+        .filter(|f| f.type_params.is_empty())
+        .collect();
+    if concrete_overloads.is_empty() {
         return fail("fn_ref of a generic template requires a concrete wrapper function");
     }
-    Ok(f)
+    let eligible: Vec<&'a Function> = concrete_overloads
+        .into_iter()
+        .filter(|f| capture_count <= f.params.len())
+        .collect();
+    if eligible.is_empty() {
+        return fail("fn_ref has more captures than the function has parameters");
+    }
+
+    let format_candidates = |cands: &[&Function]| -> String {
+        cands
+            .iter()
+            .filter_map(|f| residual(f, capture_count).ok().map(|t| format_type(&t)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if let Some(exp) = expected.filter(|t| t.name == "Fn") {
+        let exp_key = key(exp);
+        let matched: Vec<&'a Function> = eligible
+            .iter()
+            .copied()
+            .filter(|f| residual(f, capture_count).is_ok_and(|res| key(&res) == exp_key))
+            .collect();
+        return match matched.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(Error(format!(
+                "no overload of `{name}` matches expected callable type `{}` (candidates: {})",
+                format_type(exp),
+                format_candidates(&eligible)
+            ))),
+            _ => Err(Error(format!(
+                "ambiguous overloaded fn_ref(`{name}`) for expected type `{}` (candidates: {})",
+                format_type(exp),
+                format_candidates(&matched)
+            ))),
+        };
+    }
+
+    if eligible.len() == 1 {
+        return Ok(eligible[0]);
+    }
+    Err(Error(format!(
+        "ambiguous overloaded fn_ref(`{name}`): candidates {}; add an explicit Fn<...> type annotation",
+        format_candidates(&eligible)
+    )))
+}
+
+fn callee_arg_types(
+    p: &Program,
+    callee: &Expr,
+    arg_count: usize,
+    expected: Option<&Type>,
+) -> Vec<Option<Type>> {
+    let Expr::Variable(name) = bare(callee) else {
+        return vec![None; arg_count];
+    };
+    let arity_name = format!("{name}__cel_arity_{arg_count}");
+    if let Some(f) = p.items.iter().find_map(|i| match i {
+        Item::Function(f) if f.name == *name || f.name == arity_name => Some(f),
+        _ => None,
+    }) {
+        return f.params.iter().map(|param| Some(param.ty.clone())).collect();
+    }
+    if let Some((owner, variant)) = name.rsplit_once("::") {
+        if let Some(payload) = p.types.iter().find_map(|ty| match ty {
+            TypeDecl::Enum(e) if e.name == owner => e
+                .variants
+                .iter()
+                .find(|v| v.name == variant)
+                .and_then(|v| v.payload.clone()),
+            _ => None,
+        }) {
+            return vec![Some(payload)];
+        }
+    }
+    match name.as_str() {
+        "Some" | "Ok" => vec![child(expected, 0)],
+        "Err" => vec![child(expected, 1)],
+        "clone" => vec![expected.cloned()],
+        _ => vec![None; arg_count],
+    }
+}
+
+fn struct_field_type(p: &Program, struct_name: &str, field_name: &str) -> Option<Type> {
+    p.types.iter().find_map(|ty| match ty {
+        TypeDecl::Struct(s) if s.name == struct_name => s
+            .fields
+            .iter()
+            .find(|f| f.name == field_name)
+            .map(|f| f.ty.clone()),
+        _ => None,
+    })
 }
 #[derive(Clone)]
 struct Target {
@@ -124,14 +260,19 @@ impl Groups {
         }
         Ok(())
     }
-    fn expr(&mut self, e: &Expr, p: &Program) -> Result<()> {
+    fn expr(&mut self, e: &Expr, p: &Program, expected: Option<&Type>, fn_output: Option<&Type>) -> Result<()> {
+        if let Expr::Group(inner) = e {
+            return self.expr(inner, p, expected, fn_output);
+        }
         if let Expr::Case { scrutinee, arms } = e {
-            self.expr(scrutinee, p)?;
-            for arm in arms { self.body(&arm.body, p)?; }
+            self.expr(scrutinee, p, None, fn_output)?;
+            for arm in arms {
+                self.body(&arm.body, p, fn_output, expected)?;
+            }
             return Ok(());
         }
         if let Expr::Call { callee, arguments } = e {
-            if matches!(bare(callee),Expr::Variable(n) if n=="fn_ref") {
+            if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {
                 let Some((target, captures)) = arguments.split_first() else {
                     return fail(
                         "fn_ref expects a named function followed by optional captured arguments",
@@ -140,21 +281,21 @@ impl Groups {
                 let Expr::Variable(name) = bare(target) else {
                     return fail("fn_ref expects a named function, without calling it");
                 };
-                let f = function(p, name)?;
+                let f = resolve_function(p, name, captures.len(), expected)?;
                 let ty = residual(f, captures.len())?;
                 self.ty(&ty)?;
                 let targets = &mut self.0.get_mut(&key(&ty)).unwrap().1;
                 // Variant identity is derived from its target, never a pointer
                 // or a traversal ordinal. Layout changes remain schema checked.
-                let captures = f.params[..captures.len()]
+                let capture_tys = f.params[..captures.len()]
                     .iter()
                     .map(|p| p.ty.clone())
                     .collect::<Vec<_>>();
-                let target_key = target_key(name, captures.len());
+                let target_key = target_key(&f.name, capture_tys.len());
                 let hash = Sha256::digest(
                     format!(
                         "{target_key}:{}",
-                        captures.iter().map(key).collect::<Vec<_>>().join(",")
+                        capture_tys.iter().map(key).collect::<Vec<_>>().join(",")
                     )
                     .as_bytes(),
                 );
@@ -168,45 +309,85 @@ impl Groups {
                 targets.insert(
                     target_key,
                     Target {
-                        name: name.clone(),
-                        captures,
+                        name: f.name.clone(),
+                        captures: capture_tys.clone(),
                         variant,
                     },
                 );
+                for (i, cap) in captures.iter().enumerate() {
+                    self.expr(cap, p, capture_tys.get(i), fn_output)?;
+                }
+                return Ok(());
             }
+            self.expr(callee, p, None, fn_output)?;
+            let arg_tys = callee_arg_types(p, callee, arguments.len(), expected);
+            for (i, arg) in arguments.iter().enumerate() {
+                let arg_exp = arg_tys.get(i).and_then(|t| t.as_ref());
+                self.expr(arg, p, arg_exp, fn_output)?;
+            }
+            return Ok(());
         }
-        if matches!(e,Expr::Variable(n)if n.starts_with(PREFIX)) {
+        if let Expr::Record { name, fields } = e {
+            if name == ast::TUPLE_TYPE {
+                let tuple_tys = expected
+                    .filter(|t| t.name == ast::TUPLE_TYPE && t.arguments.len() == fields.len());
+                for (i, (_, fexpr)) in fields.iter().enumerate() {
+                    let fexp = tuple_tys.and_then(|t| t.arguments.get(i));
+                    self.expr(fexpr, p, fexp, fn_output)?;
+                }
+            } else {
+                for (fname, fexpr) in fields {
+                    let fexp = struct_field_type(p, name, fname);
+                    self.expr(fexpr, p, fexp.as_ref(), fn_output)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Expr::Array(values) = e {
+            let elem_ty = expected
+                .filter(|t| matches!(t.name.as_str(), "Array" | "Vec"))
+                .and_then(|t| t.arguments.first());
+            for v in values {
+                self.expr(v, p, elem_ty, fn_output)?;
+            }
+            return Ok(());
+        }
+        if matches!(e, Expr::Variable(n) if n.starts_with(PREFIX)) {
             return fail("callable compiler identifiers are reserved");
         }
         for e in children(e) {
-            self.expr(e, p)?;
+            self.expr(e, p, None, fn_output)?;
         }
         Ok(())
     }
-    fn body(&mut self, body: &[Statement], p: &Program) -> Result<()> {
-        for s in body {
+    fn body(&mut self, body: &[Statement], p: &Program, fn_output: Option<&Type>, tail_expected: Option<&Type>) -> Result<()> {
+        let last_idx = body.len().saturating_sub(1);
+        for (idx, s) in body.iter().enumerate() {
+            let is_last = idx == last_idx;
             match s {
                 Statement::Let { name, ty, value } => {
                     reserved(name)?;
                     if let Some(t) = ty {
                         self.ty(t)?;
                     }
-                    self.expr(value, p)?;
+                    self.expr(value, p, ty.as_ref(), fn_output)?;
                 }
-                Statement::Return(Some(e)) | Statement::Expr(e) => self.expr(e, p)?,
-                Statement::Block(b) => self.body(b, p)?,
+                Statement::Return(Some(e)) => self.expr(e, p, fn_output, fn_output)?,
+                Statement::Expr(e) => self.expr(e, p, if is_last { tail_expected } else { None }, fn_output)?,
+                Statement::Block(b) => self.body(b, p, fn_output, if is_last { tail_expected } else { None })?,
                 Statement::If {
                     condition,
                     then_body,
                     else_body,
                 } => {
-                    self.expr(condition, p)?;
-                    self.body(then_body, p)?;
-                    self.body(else_body, p)?;
+                    self.expr(condition, p, None, fn_output)?;
+                    let branch_exp = if is_last { tail_expected } else { None };
+                    self.body(then_body, p, fn_output, branch_exp)?;
+                    self.body(else_body, p, fn_output, branch_exp)?;
                 }
                 Statement::While { condition, body } => {
-                    self.expr(condition, p)?;
-                    self.body(body, p)?;
+                    self.expr(condition, p, None, fn_output)?;
+                    self.body(body, p, fn_output, None)?;
                 }
                 Statement::For {
                     name,
@@ -214,11 +395,12 @@ impl Groups {
                     body,
                 } => {
                     reserved(name)?;
-                    self.expr(iterable, p)?;
-                    self.body(body, p)?;
+                    self.expr(iterable, p, None, fn_output)?;
+                    self.body(body, p, fn_output, None)?;
                 }
                 Statement::Match { scrutinee, arms } => {
-                    self.expr(scrutinee, p)?;
+                    self.expr(scrutinee, p, None, fn_output)?;
+                    let arm_exp = if is_last { tail_expected } else { None };
                     for a in arms {
                         if let ast::Pattern::Variant {
                             binding: Some(n), ..
@@ -226,7 +408,7 @@ impl Groups {
                         {
                             reserved(n)?;
                         }
-                        self.body(&a.body, p)?;
+                        self.body(&a.body, p, fn_output, arm_exp)?;
                     }
                 }
                 _ => {}
@@ -279,18 +461,25 @@ struct Rewrite<'a> {
 }
 impl Rewrite<'_> {
     fn expr(&mut self, e: &Expr) -> Result<Expr> {
+        self.expr_expected(e, None)
+    }
+    fn expr_expected(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Expr> {
+        if let Expr::Group(inner) = e {
+            return Ok(Expr::Group(Box::new(self.expr_expected(inner, expected)?)));
+        }
         if let Expr::Case { scrutinee, arms } = e {
             let ty = self.hints.ty(scrutinee, None);
             let scrutinee = Box::new(self.expr(scrutinee)?);
-            return Ok(Expr::Case { scrutinee, arms: self.arms(arms, ty.as_ref())? });
+            return Ok(Expr::Case { scrutinee, arms: self.arms(arms, ty.as_ref(), expected)? });
         }
         if let Expr::Call { callee, arguments } = e {
-            if matches!(bare(callee),Expr::Variable(n)if n=="fn_ref") {
+            if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {
                 let Expr::Variable(target) = bare(&arguments[0]) else {
                     unreachable!()
                 };
-                let ty = residual(function(self.hints.program, target)?, arguments.len() - 1)?;
-                let target = &self.groups.0[&key(&ty)].1[&target_key(target, arguments.len() - 1)];
+                let f = resolve_function(self.hints.program, target, arguments.len() - 1, expected)?;
+                let ty = residual(f, arguments.len() - 1)?;
+                let target = &self.groups.0[&key(&ty)].1[&target_key(&f.name, arguments.len() - 1)];
                 let variant = format!("{}::{}", identity(&ty), target.variant);
                 if target.captures.is_empty() {
                     return Ok(Expr::Variable(variant));
@@ -298,7 +487,7 @@ impl Rewrite<'_> {
                 let fields = arguments[1..]
                     .iter()
                     .enumerate()
-                    .map(|(i, e)| Ok((format!("capture{i}"), self.expr(e)?)))
+                    .map(|(i, e)| Ok((format!("capture{i}"), self.expr_expected(e, target.captures.get(i))?)))
                     .collect::<Result<_>>()?;
                 return Ok(Expr::Call {
                     callee: Box::new(Expr::Variable(variant)),
@@ -313,6 +502,7 @@ impl Rewrite<'_> {
                 // Fn is reusable: invocation reads its immutable environment.
                 // Creation still moves Owned captures; users clone explicitly
                 // when the original source binding must remain available.
+                let fn_arg_tys = ty.arguments.split_last().map(|(_, a)| a).unwrap_or(&[]);
                 let mut values = vec![Expr::Call {
                     callee: Box::new(Expr::Variable("clone".into())),
                     arguments: vec![self.expr(callee)?],
@@ -320,7 +510,8 @@ impl Rewrite<'_> {
                 values.extend(
                     arguments
                         .iter()
-                        .map(|e| self.expr(e))
+                        .enumerate()
+                        .map(|(i, e)| self.expr_expected(e, fn_arg_tys.get(i)))
                         .collect::<Result<Vec<_>>>()?,
                 );
                 return Ok(Expr::Call {
@@ -328,11 +519,13 @@ impl Rewrite<'_> {
                     arguments: values,
                 });
             }
+            let arg_tys = callee_arg_types(self.hints.program, callee, arguments.len(), expected);
             return Ok(Expr::Call {
                 callee: Box::new(self.expr(callee)?),
                 arguments: arguments
                     .iter()
-                    .map(|e| self.expr(e))
+                    .enumerate()
+                    .map(|(i, e)| self.expr_expected(e, arg_tys.get(i).and_then(|t| t.as_ref())))
                     .collect::<Result<_>>()?,
             });
         }
@@ -437,30 +630,65 @@ impl Rewrite<'_> {
                     .map(|e| self.expr(e).map(Box::new))
                     .transpose()?,
             },
-            Expr::Array(v) => Expr::Array(v.iter().map(|e| self.expr(e)).collect::<Result<_>>()?),
-            Expr::Record { name, fields } => Expr::Record {
-                name: name.clone(),
-                fields: fields
-                    .iter()
-                    .map(|(n, e)| Ok((n.clone(), self.expr(e)?)))
-                    .collect::<Result<_>>()?,
-            },
+            Expr::Array(v) => {
+                let elem_ty = expected
+                    .filter(|t| matches!(t.name.as_str(), "Array" | "Vec"))
+                    .and_then(|t| t.arguments.first());
+                Expr::Array(
+                    v.iter()
+                        .map(|e| self.expr_expected(e, elem_ty))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Expr::Record { name, fields } => {
+                if name == ast::TUPLE_TYPE {
+                    let tuple_tys = expected
+                        .filter(|t| t.name == ast::TUPLE_TYPE && t.arguments.len() == fields.len());
+                    Expr::Record {
+                        name: name.clone(),
+                        fields: fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (n, e))| {
+                                Ok((
+                                    n.clone(),
+                                    self.expr_expected(e, tuple_tys.and_then(|t| t.arguments.get(i)))?,
+                                ))
+                            })
+                            .collect::<Result<_>>()?,
+                    }
+                } else {
+                    Expr::Record {
+                        name: name.clone(),
+                        fields: fields
+                            .iter()
+                            .map(|(n, e)| {
+                                let fexp = struct_field_type(self.hints.program, name, n);
+                                Ok((n.clone(), self.expr_expected(e, fexp.as_ref())?))
+                            })
+                            .collect::<Result<_>>()?,
+                    }
+                }
+            }
             _ => e.clone(),
         })
     }
-    fn scoped(&mut self, b: &[Statement]) -> Result<Vec<Statement>> {
+    fn scoped(&mut self, b: &[Statement], tail_expected: Option<&Type>) -> Result<Vec<Statement>> {
         let old = self.hints.locals.clone();
-        let result = self.body(b);
+        let result = self.body(b, tail_expected);
         self.hints.locals = old;
         result
     }
-    fn body(&mut self, b: &[Statement]) -> Result<Vec<Statement>> {
+    fn body(&mut self, b: &[Statement], tail_expected: Option<&Type>) -> Result<Vec<Statement>> {
+        let last_idx = b.len().saturating_sub(1);
         b.iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(idx, s)| {
+                let is_last = idx == last_idx;
                 Ok(match s {
                     Statement::Let { name, ty, value } => {
                         let inferred = ty.clone().or_else(|| self.hints.ty(value, None));
-                        let value = self.expr(value)?;
+                        let value = self.expr_expected(value, ty.as_ref())?;
                         if let Some(t) = &inferred {
                             self.hints.locals.insert(name.clone(), t.clone());
                         }
@@ -471,22 +699,34 @@ impl Rewrite<'_> {
                         }
                     }
                     Statement::Return(e) => {
-                        Statement::Return(e.as_ref().map(|e| self.expr(e)).transpose()?)
+                        let ret_ty = self.hints.result.clone();
+                        Statement::Return(
+                            e.as_ref()
+                                .map(|e| self.expr_expected(e, ret_ty.as_ref()))
+                                .transpose()?,
+                        )
                     }
-                    Statement::Expr(e) => Statement::Expr(self.expr(e)?),
-                    Statement::Block(b) => Statement::Block(self.scoped(b)?),
+                    Statement::Expr(e) => Statement::Expr(
+                        self.expr_expected(e, if is_last { tail_expected } else { None })?,
+                    ),
+                    Statement::Block(b) => {
+                        Statement::Block(self.scoped(b, if is_last { tail_expected } else { None })?)
+                    }
                     Statement::If {
                         condition,
                         then_body,
                         else_body,
-                    } => Statement::If {
-                        condition: self.expr(condition)?,
-                        then_body: self.scoped(then_body)?,
-                        else_body: self.scoped(else_body)?,
-                    },
+                    } => {
+                        let branch_exp = if is_last { tail_expected } else { None };
+                        Statement::If {
+                            condition: self.expr(condition)?,
+                            then_body: self.scoped(then_body, branch_exp)?,
+                            else_body: self.scoped(else_body, branch_exp)?,
+                        }
+                    }
                     Statement::While { condition, body } => Statement::While {
                         condition: self.expr(condition)?,
-                        body: self.scoped(body)?,
+                        body: self.scoped(body, None)?,
                     },
                     Statement::For {
                         name,
@@ -499,7 +739,7 @@ impl Rewrite<'_> {
                         if let Some(t) = ty {
                             self.hints.locals.insert(name.clone(), t);
                         }
-                        let body = self.body(body)?;
+                        let body = self.body(body, None)?;
                         self.hints.locals = old;
                         Statement::For {
                             name: name.clone(),
@@ -510,9 +750,10 @@ impl Rewrite<'_> {
                     Statement::Match { scrutinee, arms } => {
                         let ty = self.hints.ty(scrutinee, None);
                         let scrutinee = self.expr(scrutinee)?;
+                        let arm_exp = if is_last { tail_expected } else { None };
                         Statement::Match {
                             scrutinee,
-                            arms: self.arms(arms, ty.as_ref())?,
+                            arms: self.arms(arms, ty.as_ref(), arm_exp)?,
                         }
                     }
                     _ => s.clone(),
@@ -520,21 +761,38 @@ impl Rewrite<'_> {
             })
             .collect()
     }
-    fn arms(&mut self, arms: &[ast::MatchArm], ty: Option<&Type>) -> Result<Vec<ast::MatchArm>> {
+    fn arms(
+        &mut self,
+        arms: &[ast::MatchArm],
+        ty: Option<&Type>,
+        expected: Option<&Type>,
+    ) -> Result<Vec<ast::MatchArm>> {
         let outer = self.hints.locals.clone();
         let mut result = Vec::with_capacity(arms.len());
         for arm in arms {
             self.hints.locals = outer.clone();
             if let Some(ty) = ty {
-                if matches!(ty.name.as_str(), "Option" | "Result") ||
-                    self.hints.program.types.iter().any(|t| matches!(t, TypeDecl::Enum(e) if e.name == ty.name))
+                if matches!(ty.name.as_str(), "Option" | "Result")
+                    || self
+                        .hints
+                        .program
+                        .types
+                        .iter()
+                        .any(|t| matches!(t, TypeDecl::Enum(e) if e.name == ty.name))
                 {
-                    if let Some(p) = crate::control::matching::binding(ty, &arm.pattern, &self.hints.program.types)? {
+                    if let Some(p) = crate::control::matching::binding(
+                        ty,
+                        &arm.pattern,
+                        &self.hints.program.types,
+                    )? {
                         self.hints.locals.insert(p.name, p.ty);
                     }
                 }
             }
-            result.push(ast::MatchArm { pattern: arm.pattern.clone(), body: self.body(&arm.body)? });
+            result.push(ast::MatchArm {
+                pattern: arm.pattern.clone(),
+                body: self.body(&arm.body, expected)?,
+            });
         }
         self.hints.locals = outer;
         Ok(result)
@@ -544,7 +802,7 @@ impl Rewrite<'_> {
         self.hints = Hints::new(self.hints.program, f);
         self.hints.actor_fields = actor_fields;
         let mut result = f.clone();
-        result.body = self.body(&f.body)?;
+        result.body = self.body(&f.body, f.output.as_ref())?;
         for p in &mut result.params {
             p.ty = Groups::mapped(&p.ty);
         }
@@ -607,10 +865,10 @@ fn lower(program: &Program, synchronous: bool) -> Result<(Program, Groups,celc_m
                 }
                 for s in &a.state {
                     groups.ty(&s.ty)?;
-                    groups.expr(&s.initial, program)?;
+                    groups.expr(&s.initial, program, Some(&s.ty), None)?;
                 }
                 for upgrade in &a.upgrades {
-                    groups.body(&upgrade.body, program)?;
+                    groups.body(&upgrade.body, program, None, None)?;
                 }
                 a.handlers.iter().collect()
             }
@@ -626,7 +884,7 @@ fn lower(program: &Program, synchronous: bool) -> Result<(Program, Groups,celc_m
                 concrete(t, &f.type_params)?;
                 groups.ty(t)?;
             }
-            groups.body(&f.body, program)?;
+            groups.body(&f.body, program, f.output.as_ref(), f.output.as_ref())?;
         }
     }
     if groups.0.is_empty() {
@@ -676,14 +934,14 @@ fn lower(program: &Program, synchronous: bool) -> Result<(Program, Groups,celc_m
                     p.ty = Groups::mapped(&p.ty);
                 }
                 for s in &mut a.state {
-                    s.initial = rewrite.expr(&s.initial)?;
+                    s.initial = rewrite.expr_expected(&s.initial, Some(&s.ty))?;
                     s.ty = Groups::mapped(&s.ty);
                 }
                 for f in &mut a.handlers {
                     *f = rewrite.function(f)?;
                 }
                 for u in &mut a.upgrades {
-                    u.body = rewrite.scoped(&u.body)?;
+                    u.body = rewrite.scoped(&u.body, None)?;
                 }
             }
         }
