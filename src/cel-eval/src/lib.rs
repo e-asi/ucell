@@ -363,6 +363,8 @@ fn check_linked_program(mut ast:Program)->Result<()>{
   asynchronous::check_linked_project(ast)
  }else if has_main{
   prepare(ast,Mode::Program,false).and_then(|ast|execute_ast(&ast,"main",Options::default(),true)).map(|_|())
+ }else if ast.items.is_empty(){
+  Ok(())
  }else{
   prepare(ast,Mode::Program,false).and_then(|ast|{
    let functions=celc_mir::nested::lower(&ast).map_err(|error|vec![Diagnostic::new("lower","E_MIR",error.0)])?;

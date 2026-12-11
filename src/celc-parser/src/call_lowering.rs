@@ -457,12 +457,23 @@ fn rewrite_apply_expr(expr: &mut Expr, term_ty: &str, seq: &mut usize) {
                 _ => false,
             };
             if is_apply_target && arguments.len() == 3 {
-                if matches!(arguments[2], Expr::Array(_)) {
-                    let Expr::Array(items) =
-                        std::mem::replace(&mut arguments[2], Expr::Boolean(false))
-                    else {
-                        unreachable!()
-                    };
+                let mut unwrapped_items = None;
+                {
+                    let mut cur = &arguments[2];
+                    while let Expr::Group(inner) = cur {
+                        cur = inner;
+                    }
+                    if matches!(cur, Expr::Array(_)) {
+                        let mut owned = std::mem::replace(&mut arguments[2], Expr::Boolean(false));
+                        while let Expr::Group(inner) = owned {
+                            owned = *inner;
+                        }
+                        if let Expr::Array(items) = owned {
+                            unwrapped_items = Some(items);
+                        }
+                    }
+                }
+                if let Some(items) = unwrapped_items {
                     let tmp = format!("__cel_apply_args_{}", *seq);
                     *seq += 1;
                     let mut body = Vec::with_capacity(items.len() + 2);
@@ -501,35 +512,15 @@ fn rewrite_apply_expr(expr: &mut Expr, term_ty: &str, seq: &mut usize) {
                 }
             }
         }
-        Expr::Group(inner) | Expr::Unary { operand: inner, .. } | Expr::Field { base: inner, .. } | Expr::Typed { expression: inner, .. } => {
-            rewrite_apply_expr(inner, term_ty, seq);
-        }
-        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-            rewrite_apply_expr(left, term_ty, seq);
-            rewrite_apply_expr(right, term_ty, seq);
-        }
-        Expr::Array(items) => {
-            for item in items {
-                rewrite_apply_expr(item, term_ty, seq);
-            }
-        }
-        Expr::Record { fields, .. } => {
-            for (_, v) in fields {
-                rewrite_apply_expr(v, term_ty, seq);
-            }
-        }
-        Expr::Slice { base, start, end } => {
-            rewrite_apply_expr(base, term_ty, seq);
-            if let Some(s) = start { rewrite_apply_expr(s, term_ty, seq); }
-            if let Some(e) = end { rewrite_apply_expr(e, term_ty, seq); }
-        }
         Expr::Case { scrutinee, arms } => {
             rewrite_apply_expr(scrutinee, term_ty, seq);
             for arm in arms {
                 rewrite_apply_stmts(&mut arm.body, term_ty, seq);
             }
         }
-        _ => {}
+        other => {
+            crate::ast_walk::children(other, &mut |child| rewrite_apply_expr(child, term_ty, seq));
+        }
     }
 }
 

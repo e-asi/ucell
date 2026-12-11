@@ -11,9 +11,9 @@ pub(super) fn scan_macro_module_refs(source: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        // Skip line comments (`// ...` and `% ...`)
-        if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/')) || bytes[i] == b'%' {
-            i += if bytes[i] == b'/' { 2 } else { 1 };
+        // Skip line comments (`// ...`; `%` is the remainder operator in Cel, not a comment)
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }

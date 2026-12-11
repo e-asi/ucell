@@ -27,10 +27,29 @@ push<T>(queue: Queue<T>, value: T): Queue<T> ->
 /// 弹出队首元素，返回 `{更新后的队列, Option<T>}`。
 pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
     if len(queue.outgoing) == 0 ->
-        outgoing = queue.incoming,
-        vec_reverse(outgoing),
-        value = vec:pop(outgoing),
-        {Queue { incoming: vec:new(), outgoing: outgoing }, value}
+        n = len(queue.incoming),
+        if n <= 1 ->
+            outgoing = queue.incoming,
+            value = vec:pop(outgoing),
+            {Queue { incoming: vec:new(), outgoing: outgoing }, value}
+        ; _ ->
+            half = (n + 1) / 2,
+            keep = n - half,
+            src = queue.incoming,
+            back: Vec<T> = vec:new(),
+            i: u64 = 0,
+            while i < keep {
+                case vec:pop(src) of
+                    Some(v) -> vec:push(back, v);
+                    None -> break;
+                end;
+                i += 1;
+            },
+            vec_reverse(back),
+            vec_reverse(src),
+            value = vec:pop(src),
+            {Queue { incoming: back, outgoing: src }, value}
+        end
     ; _ ->
         value = vec:pop(queue.outgoing),
         {queue, value}
@@ -53,16 +72,33 @@ out<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
 
 /// 弹出队尾元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out_r/1`）。
 out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
-    case q of
-        Queue { incoming, outgoing } ->
-            if len(incoming) == 0 ->
-                vec_reverse(outgoing),
-                value = vec:pop(outgoing),
-                {value, Queue { incoming: outgoing, outgoing: vec:new() }}
-            ; _ ->
-                value = vec:pop(incoming),
-                {value, Queue { incoming: incoming, outgoing: outgoing }}
-            end
+    if len(q.incoming) == 0 ->
+        n = len(q.outgoing),
+        if n <= 1 ->
+            incoming = q.outgoing,
+            value = vec:pop(incoming),
+            {value, Queue { incoming: incoming, outgoing: vec:new() }}
+        ; _ ->
+            half = (n + 1) / 2,
+            keep = n - half,
+            src = q.outgoing,
+            front: Vec<T> = vec:new(),
+            i: u64 = 0,
+            while i < keep {
+                case vec:pop(src) of
+                    Some(v) -> vec:push(front, v);
+                    None -> break;
+                end;
+                i += 1;
+            },
+            vec_reverse(front),
+            vec_reverse(src),
+            value = vec:pop(src),
+            {value, Queue { incoming: src, outgoing: front }}
+        end
+    ; _ ->
+        value = vec:pop(q.incoming),
+        {value, q}
     end.
 
 /// 查看队首元素但不弹出，对应 Erlang `queue:peek/1`。
