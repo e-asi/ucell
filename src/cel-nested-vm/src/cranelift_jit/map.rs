@@ -335,11 +335,507 @@ impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
     }
 }
 
+const RADIX_BITS: u32 = 4;
+const RADIX_SIZE: usize = 1 << RADIX_BITS;
+const RADIX_MASK: usize = RADIX_SIZE - 1;
+
+#[derive(Clone)]
+enum EntryNode<K, V> {
+    Leaf(Vec<Option<(K, V)>>),
+    Branch(Vec<Arc<EntryNode<K, V>>>),
+}
+
+impl<K: Clone, V: Clone> EntryNode<K, V> {
+    fn push_at(&mut self, index: usize, shift: u32, value: Option<(K, V)>) {
+        match self {
+            EntryNode::Leaf(items) => {
+                debug_assert_eq!(shift, 0);
+                debug_assert_eq!(items.len(), index & RADIX_MASK);
+                items.push(value);
+            }
+            EntryNode::Branch(children) => {
+                let sub = (index >> shift) & RADIX_MASK;
+                let next_shift = shift - RADIX_BITS;
+                if sub == children.len() {
+                    let mut child = if next_shift == 0 {
+                        EntryNode::Leaf(Vec::with_capacity(RADIX_SIZE))
+                    } else {
+                        EntryNode::Branch(Vec::with_capacity(4))
+                    };
+                    child.push_at(index, next_shift, value);
+                    children.push(Arc::new(child));
+                } else {
+                    Arc::make_mut(&mut children[sub]).push_at(index, next_shift, value);
+                }
+            }
+        }
+    }
+}
+
+/// 16-way persistent radix tree for insertion-ordered scalar map entries.
+/// Promoted lazily on first clone of a large pure-scalar map so exclusive maps
+/// pay zero overhead while retained-snapshot updates path-copy only O(log_16 N) nodes.
+pub(super) struct EntryTree<K, V> {
+    root: Arc<EntryNode<K, V>>,
+    len: usize,
+    shift: u32,
+}
+
+impl<K, V> Clone for EntryTree<K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            root: Arc::clone(&self.root),
+            len: self.len,
+            shift: self.shift,
+        }
+    }
+}
+
+impl<K, V> EntryTree<K, V> {
+    fn new() -> Self {
+        Self {
+            root: Arc::new(EntryNode::Leaf(Vec::new())),
+            len: 0,
+            shift: 0,
+        }
+    }
+
+    fn from_vec(mut vec: Vec<Option<(K, V)>>) -> Self {
+        let len = vec.len();
+        if len <= RADIX_SIZE {
+            return Self {
+                root: Arc::new(EntryNode::Leaf(vec)),
+                len,
+                shift: 0,
+            };
+        }
+        let mut nodes: Vec<Arc<EntryNode<K, V>>> = Vec::with_capacity(len.div_ceil(RADIX_SIZE));
+        let mut iter = vec.drain(..);
+        loop {
+            let mut chunk = Vec::with_capacity(RADIX_SIZE);
+            for _ in 0..RADIX_SIZE {
+                match iter.next() {
+                    Some(slot) => chunk.push(slot),
+                    None => break,
+                }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            nodes.push(Arc::new(EntryNode::Leaf(chunk)));
+        }
+        let mut shift = 0u32;
+        while nodes.len() > 1 {
+            shift += RADIX_BITS;
+            let mut parents = Vec::with_capacity(nodes.len().div_ceil(RADIX_SIZE));
+            let mut niter = nodes.into_iter();
+            loop {
+                let mut children = Vec::with_capacity(RADIX_SIZE);
+                for _ in 0..RADIX_SIZE {
+                    match niter.next() {
+                        Some(child) => children.push(child),
+                        None => break,
+                    }
+                }
+                if children.is_empty() {
+                    break;
+                }
+                parents.push(Arc::new(EntryNode::Branch(children)));
+            }
+            nodes = parents;
+        }
+        Self {
+            root: nodes.pop().unwrap_or_else(|| Arc::new(EntryNode::Leaf(Vec::new()))),
+            len,
+            shift,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Option<(K, V)>> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node = self.root.as_ref();
+        let mut shift = self.shift;
+        while shift > 0 {
+            match node {
+                EntryNode::Branch(children) => {
+                    node = children.get((index >> shift) & RADIX_MASK)?.as_ref();
+                    shift -= RADIX_BITS;
+                }
+                EntryNode::Leaf(_) => return None,
+            }
+        }
+        match node {
+            EntryNode::Leaf(items) => items.get(index & RADIX_MASK),
+            EntryNode::Branch(_) => None,
+        }
+    }
+
+    #[inline]
+    fn is_path_unique(&self, index: usize) -> bool {
+        if Arc::strong_count(&self.root) != 1 {
+            return false;
+        }
+        let mut node = self.root.as_ref();
+        let mut shift = self.shift;
+        while shift > 0 {
+            match node {
+                EntryNode::Branch(children) => {
+                    let sub = (index >> shift) & RADIX_MASK;
+                    let Some(child) = children.get(sub) else { return true; };
+                    if Arc::strong_count(child) != 1 {
+                        return false;
+                    }
+                    node = child.as_ref();
+                    shift -= RADIX_BITS;
+                }
+                EntryNode::Leaf(_) => return true,
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn path_copy_bytes(&self) -> usize {
+        let depth = (self.shift / RADIX_BITS) as usize;
+        let branch_bytes = size_of::<EntryNode<K, V>>() + RADIX_SIZE * size_of::<Arc<EntryNode<K, V>>>();
+        let leaf_bytes = size_of::<EntryNode<K, V>>() + RADIX_SIZE * size_of::<Option<(K, V)>>();
+        depth.saturating_mul(branch_bytes).saturating_add(leaf_bytes)
+    }
+
+    pub(super) fn iter(&self) -> EntryTreeIter<'_, K, V> {
+        let mut iter = EntryTreeIter {
+            stack: Vec::with_capacity((self.shift / RADIX_BITS) as usize + 1),
+            leaf: &[],
+            leaf_idx: 0,
+        };
+        if self.len > 0 {
+            iter.descend(self.root.as_ref());
+        }
+        iter
+    }
+
+    fn nth_live_from(&self, start: usize, mut skip: usize) -> Option<(usize, &(K, V))> {
+        let mut idx = start;
+        while idx < self.len {
+            let mut node = self.root.as_ref();
+            let mut shift = self.shift;
+            while shift > 0 {
+                match node {
+                    EntryNode::Branch(children) => {
+                        node = children.get((idx >> shift) & RADIX_MASK)?.as_ref();
+                        shift -= RADIX_BITS;
+                    }
+                    EntryNode::Leaf(_) => return None,
+                }
+            }
+            let EntryNode::Leaf(items) = node else { return None; };
+            let leaf_start = idx & RADIX_MASK;
+            for (offset, slot) in items[leaf_start..].iter().enumerate() {
+                if let Some(entry) = slot.as_ref() {
+                    if skip == 0 {
+                        return Some(((idx + offset) - start, entry));
+                    }
+                    skip -= 1;
+                }
+            }
+            idx = (idx & !RADIX_MASK) + RADIX_SIZE;
+        }
+        None
+    }
+}
+
+impl<K: Clone, V: Clone> EntryTree<K, V> {
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> Option<&mut Option<(K, V)>> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node = Arc::make_mut(&mut self.root);
+        let mut shift = self.shift;
+        while shift > 0 {
+            match node {
+                EntryNode::Branch(children) => {
+                    let child = children.get_mut((index >> shift) & RADIX_MASK)?;
+                    node = Arc::make_mut(child);
+                    shift -= RADIX_BITS;
+                }
+                EntryNode::Leaf(_) => return None,
+            }
+        }
+        match node {
+            EntryNode::Leaf(items) => items.get_mut(index & RADIX_MASK),
+            EntryNode::Branch(_) => None,
+        }
+    }
+
+    #[inline]
+    fn set_value(&mut self, index: usize, value: V) -> bool {
+        if let Some(Some((_, slot_val))) = self.get_mut(index) {
+            *slot_val = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push(&mut self, value: Option<(K, V)>) {
+        if self.len == (RADIX_SIZE << self.shift) {
+            let mut children = Vec::with_capacity(4);
+            children.push(Arc::clone(&self.root));
+            self.root = Arc::new(EntryNode::Branch(children));
+            self.shift += RADIX_BITS;
+        }
+        Arc::make_mut(&mut self.root).push_at(self.len, self.shift, value);
+        self.len += 1;
+    }
+}
+
+pub(super) struct EntryTreeIter<'a, K, V> {
+    stack: Vec<(&'a [Arc<EntryNode<K, V>>], usize)>,
+    leaf: &'a [Option<(K, V)>],
+    leaf_idx: usize,
+}
+
+impl<'a, K, V> EntryTreeIter<'a, K, V> {
+    fn descend(&mut self, mut node: &'a EntryNode<K, V>) {
+        loop {
+            match node {
+                EntryNode::Leaf(items) => {
+                    self.leaf = items.as_slice();
+                    self.leaf_idx = 0;
+                    return;
+                }
+                EntryNode::Branch(children) => {
+                    if children.is_empty() {
+                        self.leaf = &[];
+                        self.leaf_idx = 0;
+                        return;
+                    }
+                    if children.len() > 1 {
+                        self.stack.push((children.as_slice(), 1));
+                    }
+                    node = children[0].as_ref();
+                }
+            }
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for EntryTreeIter<'a, K, V> {
+    type Item = &'a (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while self.leaf_idx < self.leaf.len() {
+                let slot = &self.leaf[self.leaf_idx];
+                self.leaf_idx += 1;
+                if let Some(entry) = slot.as_ref() {
+                    return Some(entry);
+                }
+            }
+            let (children, next_idx) = self.stack.pop()?;
+            let child = children[next_idx].as_ref();
+            if next_idx + 1 < children.len() {
+                self.stack.push((children, next_idx + 1));
+            }
+            self.descend(child);
+        }
+    }
+}
+
+pub(super) struct PersistentScalarTable {
+    pub entries: EntryTree<u64, u64>,
+    pub index: Arc<HashMap<u64, usize, FastBuildHasher>>,
+    ordinal_cursor: AtomicU64,
+    reserved: usize,
+    pub flat: [[u64; 2]; 8],
+    pub flat_len: u64,
+}
+
+impl Clone for PersistentScalarTable {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            index: Arc::clone(&self.index),
+            ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)),
+            reserved: self.reserved,
+            flat: self.flat,
+            flat_len: self.flat_len,
+        }
+    }
+}
+
+impl PartialEq for PersistentScalarTable {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.entries.root, &other.entries.root) && self.entries.len == other.entries.len {
+            return true;
+        }
+        self.index.len() == other.index.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl PersistentScalarTable {
+    fn from_scalar_table(st: ScalarTable) -> Self {
+        let entries = EntryTree::from_vec(st.table.entries);
+        Self {
+            entries,
+            index: Arc::new(st.table.index),
+            ordinal_cursor: AtomicU64::new(st.table.ordinal_cursor.load(Ordering::Relaxed)),
+            reserved: st.table.reserved,
+            flat: st.flat,
+            flat_len: st.flat_len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn index_clone_bytes(&self) -> usize {
+        let per_entry = 2 * (size_of::<(u64, usize)>() + 1);
+        self.index.len().max(1).saturating_mul(per_entry)
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &u64) -> Option<&u64> {
+        let &pos = self.index.get(key)?;
+        self.entries.get(pos)?.as_ref().map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn update_flat_existing(&mut self, key: u64, val: u64) {
+        if self.flat_len <= 8 {
+            let n = self.flat_len as usize;
+            for i in 0..n {
+                if self.flat[i][0] == key {
+                    self.flat[i][1] = val;
+                    return;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn upsert_flat(&mut self, key: u64, val: u64) {
+        if self.flat_len <= 8 {
+            let n = self.flat_len as usize;
+            for i in 0..n {
+                if self.flat[i][0] == key {
+                    self.flat[i][1] = val;
+                    return;
+                }
+            }
+            if n < 8 {
+                self.flat[n] = [key, val];
+                self.flat_len = (n + 1) as u64;
+            } else {
+                self.flat_len = u64::MAX;
+            }
+        }
+    }
+
+    #[inline]
+    fn sync_flat(&mut self) {
+        let n = self.len();
+        if n <= 8 {
+            let mut i = 0usize;
+            for &(k, v) in self.entries.iter() {
+                self.flat[i] = [k, v];
+                i += 1;
+            }
+            self.flat_len = i as u64;
+        } else {
+            self.flat_len = u64::MAX;
+        }
+    }
+
+    fn reserve_slots(&mut self, needed: usize, heap_bytes: &mut usize, limit: usize) -> bool {
+        if needed <= self.reserved { return true; }
+        let Some(stride) = OrderedTable::<u64, u64>::slot_bytes(0) else { return false; };
+        let available = limit.saturating_sub(*heap_bytes) / stride;
+        if needed - self.reserved > available { return false; }
+        let preferred = self.reserved.saturating_mul(2).max(4).max(needed);
+        let target = if preferred - self.reserved <= available { preferred } else { needed };
+        let index = Arc::make_mut(&mut self.index);
+        if index.try_reserve(target - index.len()).is_err() {
+            return false;
+        }
+        *heap_bytes += (target - self.reserved) * stride;
+        self.reserved = target;
+        true
+    }
+
+    fn insert_new(&mut self, key: u64, val: u64) {
+        let pos = self.entries.len();
+        Arc::make_mut(&mut self.index).insert(key, pos);
+        self.entries.push(Some((key, val)));
+        self.upsert_flat(key, val);
+    }
+
+    fn remove(&mut self, key: &u64) -> Option<(u64, usize)> {
+        let pos = self.index.get(key).copied()?;
+        Arc::make_mut(&mut self.index).remove(key)?;
+        self.ordinal_cursor.store(0, Ordering::Relaxed);
+        let (_, val) = self.entries.get_mut(pos)?.take()?;
+        let compact_work = if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
+            let scanned = self.entries.len();
+            let mut new_entries = EntryTree::new();
+            let index = Arc::make_mut(&mut self.index);
+            for &(k, v) in self.entries.iter() {
+                let new_pos = new_entries.len();
+                new_entries.push(Some((k, v)));
+                *index.get_mut(&k).expect("live map index") = new_pos;
+            }
+            self.entries = new_entries;
+            self.ordinal_cursor.store(0, Ordering::Relaxed);
+            scanned
+        } else {
+            0
+        };
+        self.sync_flat();
+        Some((val, compact_work))
+    }
+
+    fn at(&self, ordinal: usize) -> Option<(&(u64, u64), usize)> {
+        if ordinal >= self.len() { return None; }
+        if self.len() == self.entries.len() {
+            return Some((self.entries.get(ordinal)?.as_ref()?, 1));
+        }
+        let cursor = unpack_cursor(self.ordinal_cursor.load(Ordering::Relaxed));
+        let (rank, start) = if ordinal >= cursor.0 { cursor } else { (0, 0) };
+        let (offset, entry) = self.entries.nth_live_from(start, ordinal - rank)?;
+        self.ordinal_cursor.store(pack_cursor(ordinal, start + offset), Ordering::Relaxed);
+        Some((entry, offset + 1))
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> EntryTreeIter<'_, u64, u64> {
+        self.entries.iter()
+    }
+}
+
 pub(super) enum JitMap {
     Scalar {
         max_len: usize,
         val_shape_id: u32,
         entries: Arc<ScalarTable>,
+    },
+    ScalarPersistent {
+        max_len: usize,
+        entries: Arc<PersistentScalarTable>,
     },
     Multi {
         key_slots: usize,
@@ -362,6 +858,7 @@ impl JitMap {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Scalar { entries, .. } => entries.len(),
+            Self::ScalarPersistent { entries, .. } => entries.len(),
             Self::Multi { entries, .. } => entries.len(),
             Self::Host { entries, .. } => entries.len(),
         }
@@ -370,6 +867,10 @@ impl JitMap {
     pub(super) fn scalar_header(&self) -> ScalarMapHeader {
         match self {
             Self::Scalar { entries, .. } => ScalarMapHeader {
+                ptr: entries.flat.as_ptr(),
+                len: entries.flat_len,
+            },
+            Self::ScalarPersistent { entries, .. } => ScalarMapHeader {
                 ptr: entries.flat.as_ptr(),
                 len: entries.flat_len,
             },
@@ -382,6 +883,7 @@ impl JitMap {
     pub(super) fn is_unique(&self) -> bool {
         match self {
             Self::Scalar { entries, .. } => Arc::strong_count(entries) == 1,
+            Self::ScalarPersistent { entries, .. } => Arc::strong_count(entries) == 1,
             Self::Multi { entries, .. } => Arc::strong_count(entries) == 1,
             Self::Host { .. } => false,
         }
@@ -389,7 +891,7 @@ impl JitMap {
     pub(super) fn val_shape_id(&self) -> u32 {
         match self {
             Self::Scalar { val_shape_id, .. } | Self::Multi { val_shape_id, .. } => *val_shape_id,
-            Self::Host { .. } => u32::MAX,
+            Self::ScalarPersistent { .. } | Self::Host { .. } => u32::MAX,
         }
     }
     pub(super) fn shallow_clone(&self) -> Self {
@@ -397,6 +899,10 @@ impl JitMap {
             Self::Scalar { max_len, val_shape_id, entries } => Self::Scalar {
                 max_len: *max_len,
                 val_shape_id: *val_shape_id,
+                entries: Arc::clone(entries),
+            },
+            Self::ScalarPersistent { max_len, entries } => Self::ScalarPersistent {
+                max_len: *max_len,
                 entries: Arc::clone(entries),
             },
             Self::Multi { key_slots, val_slots, max_len, val_shape_id, entries } => Self::Multi {
@@ -423,6 +929,10 @@ impl JitMap {
                 val_shape_id: *val_shape_id,
                 entries: Arc::new((**entries).clone()),
             },
+            Self::ScalarPersistent { max_len, entries } => Self::ScalarPersistent {
+                max_len: *max_len,
+                entries: Arc::new((**entries).clone()),
+            },
             Self::Multi { key_slots, val_slots, max_len, val_shape_id, entries } => Self::Multi {
                 key_slots: *key_slots,
                 val_slots: *val_slots,
@@ -436,6 +946,7 @@ impl JitMap {
     pub(super) fn estimated_bytes(&self) -> usize {
         match self {
             Self::Scalar { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
+            Self::ScalarPersistent { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
             Self::Multi { key_slots, val_slots, entries, .. } => {
                 let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
                 let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
@@ -512,6 +1023,11 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
             match ctx.maps.get(handle_idx)? {
                 JitMap::Host { entries, .. } => entries.len().checked_ilog2().map_or(1, |l| l as usize + 1),
                 JitMap::Scalar { entries, .. } => {
+                    let (&(key, value), cost) = entries.at(index)?;
+                    ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
+                    cost
+                }
+                JitMap::ScalarPersistent { entries, .. } => {
                     let (&(key, value), cost) = entries.at(index)?;
                     ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
                     cost
@@ -716,9 +1232,41 @@ fn ensure_writable(ctx: &mut JitContext, idx: usize, moved: u8) -> Option<usize>
     }
 }
 
+fn promote_scalar_to_persistent(ctx: &mut JitContext, idx: usize) {
+    let should_promote = matches!(
+        ctx.maps.get(idx),
+        Some(JitMap::Scalar { val_shape_id: u32::MAX, entries, .. })
+            if entries.table.entries.len() > RADIX_SIZE && Arc::strong_count(entries) == 1
+    );
+    if !should_promote {
+        return;
+    }
+    let placeholder = JitMap::ScalarPersistent {
+        max_len: 0,
+        entries: Arc::new(PersistentScalarTable {
+            entries: EntryTree::new(),
+            index: Arc::new(HashMap::with_hasher(FastBuildHasher::default())),
+            ordinal_cursor: AtomicU64::new(0),
+            reserved: 0,
+            flat: [[0; 2]; 8],
+            flat_len: 0,
+        }),
+    };
+    let old = std::mem::replace(&mut ctx.maps[idx], placeholder);
+    let JitMap::Scalar { max_len, entries, .. } = old else { unreachable!() };
+    let st = Arc::try_unwrap(entries).unwrap_or_else(|a| (*a).clone());
+    ctx.maps[idx] = JitMap::ScalarPersistent {
+        max_len,
+        entries: Arc::new(PersistentScalarTable::from_scalar_table(st)),
+    };
+    ctx.sync_map_header(idx);
+}
+
 pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cloned) = ctx.maps.get(handle as usize).map(JitMap::shallow_clone) else {
+    let idx = handle as usize;
+    promote_scalar_to_persistent(ctx, idx);
+    let Some(cloned) = ctx.maps.get(idx).map(JitMap::shallow_clone) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -738,7 +1286,99 @@ pub(super) extern "C" fn jit_map_put1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
+    let idx = handle as usize;
+    if moved == 0 {
+        promote_scalar_to_persistent(ctx, idx);
+    }
+    if let Some(JitMap::ScalarPersistent { max_len, entries }) = ctx.maps.get(idx) {
+        let max_len = *max_len;
+        let outer_unique = moved != 0 && Arc::strong_count(entries) == 1;
+        if let Some(&pos) = entries.index.get(&key) {
+            if ctx.max_memory_bytes != usize::MAX {
+                let extra_bytes = if outer_unique {
+                    if entries.entries.is_path_unique(pos) { 0 } else { entries.entries.path_copy_bytes() }
+                } else {
+                    size_of::<PersistentScalarTable>() + entries.entries.path_copy_bytes()
+                };
+                if extra_bytes > 0 && !check_mem(ctx, extra_bytes) {
+                    return 0;
+                }
+            }
+            if outer_unique {
+                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+                let st = Arc::get_mut(entries).expect("verified unique Arc");
+                st.entries.set_value(pos, val);
+                st.update_flat_existing(key, val);
+                ctx.sync_map_header(idx);
+                return idx as u64;
+            }
+            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+            let mut new_st = (**entries).clone();
+            new_st.entries.set_value(pos, val);
+            new_st.update_flat_existing(key, val);
+            let new_arc = Arc::new(new_st);
+            if moved != 0 {
+                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+                *entries = new_arc;
+                ctx.sync_map_header(idx);
+                return idx as u64;
+            }
+            return ctx.push_map(JitMap::ScalarPersistent { max_len, entries: new_arc });
+        }
+        // New key in ScalarPersistent
+        if entries.len() >= max_len {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        if ctx.max_memory_bytes != usize::MAX {
+            let next_pos = entries.entries.len();
+            let index_shared = !outer_unique || Arc::strong_count(&entries.index) > 1;
+            let entries_shared = !outer_unique || !entries.entries.is_path_unique(next_pos);
+            let mut detach_bytes = if outer_unique { 0 } else { size_of::<PersistentScalarTable>() };
+            if index_shared {
+                detach_bytes = detach_bytes.saturating_add(entries.index_clone_bytes());
+            }
+            if entries_shared {
+                detach_bytes = detach_bytes.saturating_add(entries.entries.path_copy_bytes());
+            }
+            if detach_bytes > 0 && !check_mem(ctx, detach_bytes) {
+                return 0;
+            }
+        }
+        if outer_unique {
+            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+            let st = Arc::get_mut(entries).expect("verified unique Arc");
+            if st.entries.len() == st.reserved {
+                let next_len = st.entries.len() + 1;
+                if !st.reserve_slots(next_len, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return 0;
+                }
+            }
+            st.insert_new(key, val);
+            ctx.sync_map_header(idx);
+            return idx as u64;
+        }
+        let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+        let mut new_st = (**entries).clone();
+        if new_st.entries.len() == new_st.reserved {
+            let next_len = new_st.entries.len() + 1;
+            if !new_st.reserve_slots(next_len, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                ctx.fault = FAULT_MEMORY;
+                return 0;
+            }
+        }
+        new_st.insert_new(key, val);
+        let new_arc = Arc::new(new_st);
+        if moved != 0 {
+            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+            *entries = new_arc;
+            ctx.sync_map_header(idx);
+            return idx as u64;
+        }
+        return ctx.push_map(JitMap::ScalarPersistent { max_len, entries: new_arc });
+    }
+    let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries, .. } => {
             let Some(entries) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
@@ -761,7 +1401,7 @@ pub(super) extern "C" fn jit_map_put1(
             entries.insert(key, val);
             entries.upsert_flat(key, val);
         }
-        JitMap::Multi { .. } | JitMap::Host { .. } => {
+        JitMap::ScalarPersistent { .. } | JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -774,6 +1414,16 @@ pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u6
     let ctx = unsafe { &mut *ctx };
     let host_fallback = match ctx.maps.get(handle as usize) {
         Some(JitMap::Scalar { entries, .. }) => match entries.get(&key) {
+            Some(&v) => {
+                ctx.wide_tmp[0] = v;
+                return 1;
+            }
+            None => {
+                ctx.wide_tmp[0] = 0;
+                return 0;
+            }
+        },
+        Some(JitMap::ScalarPersistent { entries, .. }) => match entries.get(&key) {
             Some(&v) => {
                 ctx.wide_tmp[0] = v;
                 return 1;
@@ -842,6 +1492,26 @@ pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, te
             }
         }
         Some(JitMap::Scalar { entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
+                ctx.wide_tmp[0] = 0;
+                return 0;
+            };
+            match entries.get(&(key_id as u64)) {
+                Some(&v) => {
+                    ctx.wide_tmp[0] = v;
+                    return 1;
+                }
+                None => {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+            }
+        }
+        Some(JitMap::ScalarPersistent { entries, .. }) => {
             let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
@@ -943,6 +1613,13 @@ pub(super) extern "C" fn jit_map_remove1(
                 None => (None, 0),
             }
         }
+        JitMap::ScalarPersistent { entries, .. } => {
+            let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+            match st.remove(&key) {
+                Some((v, work)) => (Some(v), work),
+                None => (None, 0),
+            }
+        }
         JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
@@ -979,7 +1656,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
             ctx.map_key_tmp[..*key_slots].to_vec(),
             ctx.vec_tmp[..*val_slots].to_vec(),
         )),
-        Some(JitMap::Scalar { .. }) | None => {
+        Some(JitMap::Scalar { .. }) | Some(JitMap::ScalarPersistent { .. }) | None => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -1007,7 +1684,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
             }
             entries.insert(key.to_vec(), value.to_vec());
         }
-        JitMap::Scalar { .. } | JitMap::Host { .. } => {
+        JitMap::Scalar { .. } | JitMap::ScalarPersistent { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -1064,7 +1741,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
         Some(JitMap::Multi { key_slots, .. }) | Some(JitMap::Host { key_slots, .. }) => {
             Some(ctx.map_key_tmp[..*key_slots].to_vec())
         }
-        Some(JitMap::Scalar { .. }) | None => {
+        Some(JitMap::Scalar { .. }) | Some(JitMap::ScalarPersistent { .. }) | None => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -1083,7 +1760,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
                 None => (None, 0),
             }
         }
-        JitMap::Scalar { .. } | JitMap::Host { .. } => {
+        JitMap::Scalar { .. } | JitMap::ScalarPersistent { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
@@ -1143,6 +1820,15 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
             (u8::from(a == b), a.entries.len().max(b.entries.len()))
         }
+        (Some(JitMap::ScalarPersistent { entries: a, .. }), Some(JitMap::ScalarPersistent { entries: b, .. })) => {
+            (u8::from(a == b), a.entries.len().max(b.entries.len()))
+        }
+        (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::ScalarPersistent { entries: b, .. })) => {
+            (u8::from(a.len() == b.len() && a.iter().eq(b.iter())), a.entries.len().max(b.entries.len()))
+        }
+        (Some(JitMap::ScalarPersistent { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
+            (u8::from(a.len() == b.len() && a.iter().eq(b.iter())), a.entries.len().max(b.entries.len()))
+        }
         (
             Some(JitMap::Multi { key_slots: ak, val_slots: av, entries: a, .. }),
             Some(JitMap::Multi { key_slots: bk, val_slots: bv, entries: b, .. }),
@@ -1179,6 +1865,47 @@ mod table_tests {
         assert!(table.reserve_slots(70, 0, &mut used, limit));
         assert!(!table.reserve_slots(71, 0, &mut used, limit));
         assert_eq!(used, limit);
+    }
+
+    #[test]
+    fn persistent_scalar_table_shares_index_and_preserves_snapshots_and_order() {
+        use super::{PersistentScalarTable, ScalarTable};
+        use std::sync::Arc;
+
+        let mut st = ScalarTable::new();
+        for k in 0u64..1024 {
+            st.table.insert(k, k * 10);
+        }
+        let p0 = PersistentScalarTable::from_scalar_table(st);
+        let mut p1 = p0.clone();
+        // Existing-key update path-copies only EntryTree and shares `index` untouched!
+        let pos = *p1.index.get(&500).unwrap();
+        assert!(p1.entries.set_value(pos, 999_999));
+        assert!(Arc::ptr_eq(&p0.index, &p1.index), "existing-key update must share index untouched");
+        assert_eq!(p0.get(&500), Some(&5000));
+        assert_eq!(p1.get(&500), Some(&999_999));
+        assert_eq!(p1.get(&0), Some(&0));
+        assert_eq!(p1.get(&1023), Some(&10230));
+        assert!(p0 != p1);
+        assert!(p0 == p0.clone());
+
+        // New-key insert detaches index without mutating p0
+        p1.insert_new(2000, 42);
+        assert!(!Arc::ptr_eq(&p0.index, &p1.index));
+        assert_eq!(p0.len(), 1024);
+        assert_eq!(p0.get(&2000), None);
+        assert_eq!(p1.len(), 1025);
+        assert_eq!(p1.get(&2000), Some(&42));
+
+        // Remove > 50% triggers compaction while preserving insertion order and p0 untouched
+        for k in 0u64..600 {
+            assert!(p1.remove(&k).is_some());
+        }
+        assert_eq!(p0.len(), 1024);
+        assert_eq!(p0.get(&10), Some(&100));
+        assert_eq!(p1.len(), 425);
+        assert_eq!(p1.at(0).unwrap().0, &(600, 6000));
+        assert_eq!(p1.at(424).unwrap().0, &(2000, 42));
     }
 }
 

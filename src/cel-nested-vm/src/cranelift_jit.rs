@@ -1010,6 +1010,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                     .expect("budgeted_clone returns unique Rc")
                     .entries.iter_mut().flatten()
                     .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
+                map::JitMap::ScalarPersistent { .. } => true,
                 map::JitMap::Host { .. } => unreachable!("budgeted_clone materializes Host maps"),
             };
             if !ok { return false; }
@@ -1179,7 +1180,7 @@ pub(in crate::cranelift_jit) fn deep_clone_map_values(
             .expect("budgeted_clone returns unique Arc")
             .entries.iter_mut().flatten()
             .all(|(_, value)| deep_clone_slots(ctx, plan, value)),
-        map::JitMap::Host { .. } => true,
+        map::JitMap::ScalarPersistent { .. } | map::JitMap::Host { .. } => true,
     }
 }
 
@@ -2988,6 +2989,15 @@ fn decode_entry_value(
             match m {
                 map::JitMap::Host { entries, .. } => return Some((Value::Map(entries.clone()), 1)),
                 map::JitMap::Scalar { entries: hm, .. } => {
+                    let mut entries = Vec::with_capacity(hm.len());
+                    for (k, v) in hm.iter() {
+                        let kv = decode_map_key(ctx, k_shape, &[*k])?;
+                        let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
+                        entries.push((kv, vv));
+                    }
+                    Some((Value::Map(entries.into()), 1))
+                }
+                map::JitMap::ScalarPersistent { entries: hm, .. } => {
                     let mut entries = Vec::with_capacity(hm.len());
                     for (k, v) in hm.iter() {
                         let kv = decode_map_key(ctx, k_shape, &[*k])?;
