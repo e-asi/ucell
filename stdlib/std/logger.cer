@@ -1,5 +1,7 @@
-//! 仿 Erlang `logger` 的分级与结构化日志模块（纯 `.cer`，100% 走 Cranelift JIT）。
+//! 仿 Erlang `logger` 的分级与结构化日志模块，支持按级别分流到输出设备。
 module logger.
+import io;
+import file;
 export_all.
 
 /// DEBUG 级别（10）。
@@ -50,8 +52,7 @@ format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): 
 /// 若 `level >= min_level` 则输出日志并返回 `true`，否则静默返回 `false`。
 log(min_level: u64, level: u64, tag: String, msg: String): bool ->
     if level < min_level -> return false; end,
-    print(str:concat(format(level, tag, msg), "\n")),
-    true.
+    result:unwrap_or(emit(level, format(level, tag, msg)), false).
 
 /// DEBUG 便捷输出。
 debug(min_level: u64, tag: String, msg: String): bool ->
@@ -68,3 +69,80 @@ warning(min_level: u64, tag: String, msg: String): bool ->
 /// ERROR 便捷输出。
 error(min_level: u64, tag: String, msg: String): bool ->
     log(min_level, 50, tag, msg).
+
+/// 以 debug 级别记录格式化消息，自动追加换行。
+debug<A>(pattern: String, args: A): bool ->
+    log(0, level_debug(), "", io_lib:format(pattern, args)).
+
+/// 以 info 级别记录格式化消息，自动追加换行。
+info<A>(pattern: String, args: A): bool ->
+    log(0, level_info(), "", io_lib:format(pattern, args)).
+
+/// 以 notice 级别记录格式化消息，自动追加换行。
+notice<A>(pattern: String, args: A): bool ->
+    log(0, level_notice(), "", io_lib:format(pattern, args)).
+
+/// 以 warning 级别记录格式化消息，自动追加换行。
+warning<A>(pattern: String, args: A): bool ->
+    log(0, level_warning(), "", io_lib:format(pattern, args)).
+
+/// 以 error 级别记录格式化消息，自动追加换行。
+error<A>(pattern: String, args: A): bool ->
+    log(0, level_error(), "", io_lib:format(pattern, args)).
+
+/// 记录不带数据参数的 DEBUG 格式串，仍解释 ~~ 和 ~n。
+debug(pattern: String): bool -> log(0, level_debug(), "", io_lib:format(pattern)).
+
+/// 记录不带数据参数的 INFO 格式串，仍解释 ~~ 和 ~n。
+info(pattern: String): bool -> log(0, level_info(), "", io_lib:format(pattern)).
+
+/// 记录不带数据参数的 NOTICE 格式串，仍解释 ~~ 和 ~n。
+notice(pattern: String): bool -> log(0, level_notice(), "", io_lib:format(pattern)).
+
+/// 记录不带数据参数的 WARNING 格式串，仍解释 ~~ 和 ~n。
+warning(pattern: String): bool -> log(0, level_warning(), "", io_lib:format(pattern)).
+
+/// 记录不带数据参数的 ERROR 格式串，仍解释 ~~ 和 ~n。
+error(pattern: String): bool -> log(0, level_error(), "", io_lib:format(pattern)).
+
+/// 替换当前 Actor 的日志元数据，字段以 JSON 对象保存，随 Actor 退出释放。
+set_process_metadata(fields: Json): Result<bool, String> ->
+    if option:is_none(json:keys(clone(fields))) -> return Err("log metadata must be an object"); end,
+    _ = process_dict:put(<<0,67,69,76,76,79,71>>, binary:from_utf8(json:stringify(fields)))?, Ok(true).
+
+/// 读取当前 Actor 的日志元数据，首次设置前返回空对象。
+get_process_metadata(): Result<Json, String> ->
+    case process_dict:get(<<0,67,69,76,76,79,71>>)? of
+        None -> Ok(json:object(map:new()));
+        Some(data) -> json:parse(binary:to_utf8(data)?)
+    end.
+
+/// 注册当前运行域共享的日志输出。每个名称只能登记一次，级别达到 minimum 时投递。
+/// 默认输出始终保留；文件由调用方打开并在注销处理器后关闭。
+add_handler(id: String, minimum: u64, device: io::Device): Result<bool,String> ->
+    case device of
+        io::Device::Stdout -> std::logger::add(id,minimum,0,0);
+        io::Device::Stderr -> std::logger::add(id,minimum,1,0);
+        io::Device::File(f) -> std::logger::add(id,minimum,2,f.handle)
+    end.
+
+/// 注销一个日志设备，返回是否存在该名称。
+remove_handler(id: String): Result<bool,String> -> std::logger::remove(id).
+
+/// 将同一条日志连同当前 Actor 元数据写给各个已登记的设备。
+emit(level: u64, line: String): Result<bool,String> ->
+    metadata = get_process_metadata()?,
+    if (json:size(clone(metadata)) ?? 0) > 0 ->
+        line = str:concat(line,str:concat(" ",json:stringify(metadata)))
+    end,
+    line = str:concat(line,"\n"), print(clone(line)),
+    targets = std::logger::targets(level)?,
+    delivered = true,
+    for target in targets {
+        {kind,handle} = target;
+        device = if kind == 0 -> io::Device::Stdout; kind == 1 -> io::Device::Stderr;
+            _ -> io::Device::File(file::File { handle: handle }) end;
+        outcome = io:put_chars(device, clone(line));
+        if result:is_err(outcome) -> delivered = false end
+    },
+    Ok(delivered).

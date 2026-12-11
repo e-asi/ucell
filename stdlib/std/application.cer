@@ -1,6 +1,8 @@
 //! OTP 应用（`Application`）生命周期、环境配置与优雅停机模块。
 module application.
-export_all.
+export [StartType, AppStatus, AppSpec, Definition, Controller, spec/2, with_env/3, get_env/3,
+        is_shutdown_requested/0, request_shutdown/0, wait_shutdown/0, args/0,
+        load/1, ensure_all_started/1, which_applications/0, stop_application/1].
 
 /// 应用启动模式（正常启动 / 接管 / 故障转移）。
 enum StartType {
@@ -53,3 +55,110 @@ wait_shutdown(): void ->
 /// 读取启动命令行参数列表。
 args(): Vec<String> ->
     std::env::args().
+
+/// 依赖使用应用名。launch 和 shutdown 在应用控制器内串行执行，成功时返回 Ok(true)。
+/// 回调负责启动或停止该应用的监督树。回调中调用同一个控制器会造成自等待。
+struct Definition {
+    app: AppSpec, dependencies: Vec<String>,
+    launch: Fn<Result<bool,String>>, shutdown: Fn<Result<bool,String>>
+}
+
+/// 运行域共享的应用控制器。启动前先检查整张依赖图，失败时逆序停止本次已启动的应用。
+actor Controller {
+    state {
+        catalog: Map<String,Definition> = map:new(),
+        running: Map<String,String> = map:new()
+    }
+
+    Load(definition: Definition): Result<bool,String> ->
+        name = clone(definition.app.name),
+        if map:has(state.catalog,clone(name)) -> return Err("application already loaded"); end,
+        map:put(state.catalog,name,definition), Ok(true).
+
+    Ensure(name: String): Result<Vec<String>,String> ->
+        order = launch_order(name,clone(state.catalog),clone(state.running))?,
+        started: Vec<String> = vec:new(),
+        for item in order {
+            def = maps:get(clone(item),clone(state.catalog))?;
+            run = clone(def.launch);
+            outcome = run();
+            case outcome of
+                Ok(true) -> map:put(state.running,clone(item),clone(def.app.version)), vec:push(started,item);
+                _ ->
+                    reason = case outcome of Err(error) -> error; _ -> "application refused to start" end,
+                    while len(started)>0 {
+                        old = vec:pop(started) ?? "";
+                        previous = maps:get(clone(old),clone(state.catalog))?;
+                        halt = clone(previous.shutdown);
+                        case halt() of
+                            Ok(true) -> state.running = maps:remove(old,clone(state.running));
+                            _ -> return Err(str:concat(reason,str:concat("; rollback failed for ",old)));
+                        end
+                    },
+                    return Err(reason);
+            end
+        }, Ok(started).
+
+    List(): Vec<{String,String}> -> maps:to_list(clone(state.running)).
+
+    Halt(name: String): Result<bool,String> ->
+        if not map:has(state.running,clone(name)) -> return Ok(false); end,
+        for other in maps:keys(clone(state.running)) {
+            def = maps:get(other,clone(state.catalog))?;
+            if lists:member(clone(name),def.dependencies) -> return Err("application is required by a running dependent"); end
+        },
+        def = maps:get(clone(name),clone(state.catalog))?,
+        halt = clone(def.shutdown),
+        closed = halt()?,
+        if not closed -> return Ok(false); end,
+        state.running = maps:remove(name,clone(state.running)), Ok(true).
+}
+
+/// 迭代深度优先遍历。第二次取出同一条目的退出标记时，将其排在所有依赖之后。
+launch_order(name: String, catalog: Map<String,Definition>, running: Map<String,String>): Result<Vec<String>,String> ->
+    stack: Vec<{String,bool}> = vec:new(), vec:push(stack,{name,false}),
+    visited: Map<String,bool> = map:new(), order: Vec<String> = vec:new(),
+    while len(stack)>0 {
+        {item,finished} = vec:pop(stack) ?? {"",false};
+        if finished ->
+            map:put(visited,clone(item),true), vec:push(order,item);
+           not map:has(running,clone(item)) ->
+            case map:get(visited,clone(item)) of
+                Some(false) -> return Err(str:concat("cyclic application dependency: ",item));
+                Some(true) -> {};
+                None ->
+                    def = maps:get(clone(item),clone(catalog))?,
+                    map:put(visited,clone(item),false), vec:push(stack,{item,true}),
+                    deps = def.dependencies, vec_reverse(deps),
+                    for dependency in deps { vec:push(stack,{dependency,false}); }
+            end
+        end
+    }, Ok(order).
+
+controller(): Result<ActorRef<Controller>,String> ->
+    case whereis(Controller,"cel.application") of
+        Some(found) -> return Ok(found);
+        None -> {}
+    end,
+    candidate = spawn(Controller),
+    if register(candidate,Controller,"cel.application") -> return Ok(candidate); end,
+    stop(candidate,Controller),
+    case whereis(Controller,"cel.application") of
+        Some(found) -> Ok(found); None -> Err("application controller unavailable")
+    end.
+
+/// 登记应用、版本、依赖和启动/停止回调。已登记同名应用时返回错误。
+load(definition: Definition): Result<bool,String> ->
+    server = controller()?, call(server,Controller::Load(definition)).
+
+/// 按依赖顺序启动指定应用。返回此次实际启动的应用名，已全部运行时结果为空。
+ensure_all_started(name: String): Result<Vec<String>,String> ->
+    server = controller()?, call(server,Controller::Ensure(name)).
+
+/// 当前运行域内所有已启动的应用及其版本。
+which_applications(): Result<Vec<{String,String}>,String> ->
+    server = controller()?, Ok(call(server,Controller::List())).
+
+/// 停止一个应用。有其他运行中的应用依赖它时返回 Err。
+stop_application(name: String): Result<bool,String> ->
+    server = controller()?, call(server,Controller::Halt(name)).

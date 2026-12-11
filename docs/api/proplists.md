@@ -60,3 +60,18 @@ delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}>
 
 删除属性列表中所有匹配 `key` 的条目，对应 Erlang `proplists:delete/2`。
 
+### `proplists:get_value/2`
+
+```cer
+get_value<K, V>(key: K, xs: Vec<{K, V}>): Option<V>
+```
+
+返回第一个匹配键的值，缺键返回 None。
+
+### `proplists:to_map/1`
+
+```cer
+to_map<K, V>(xs: Vec<{K, V}>): Map<K, V>
+```
+
+转换为 Map，重复键沿用属性表中第一次出现的值。

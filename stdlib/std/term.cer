@@ -1,7 +1,7 @@
 //! 动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。
 //! [UCT v1 二进制格式](../language/Term二进制格式.md)
 module term.
-export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1].
+export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1, tuple_to_list/1, list_to_tuple/1, atom_to_binary/1, binary_to_existing_atom/1, iolist_size/1, iolist_to_binary/1].
 
 /// 通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。
 enum Term {
@@ -462,3 +462,32 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
         end
     },
     case vec:pop(stack) of Some(v) -> Ok(v); None -> Err("missing Term root") end.
+
+/// 保留元素次序和堆节点，将动态元组转换为动态列表。
+tuple_to_list(value: Term): Result<Term, String> ->
+    case value of Term::Tuple(items) -> Ok(Term::List(items)); _ -> Err("expected tuple") end.
+
+/// 保留元素次序和堆节点，将动态列表转换为动态元组。
+list_to_tuple(value: Term): Result<Term, String> ->
+    case value of Term::List(items) -> Ok(Term::Tuple(items)); _ -> Err("expected list") end.
+
+/// 将 atom 名称编码为 UTF-8。
+atom_to_binary(value: atom): Binary -> std::binary::atom_to_binary(value).
+
+/// 查找已经存在的 atom，不创建新 atom。名字未知或编码无效则返回 Err。
+binary_to_existing_atom(value: Binary): Result<atom, String> -> std::binary::binary_to_existing_atom(value).
+
+iodata_tokens(value: Term): Result<Vec<WireToken>, String> ->
+    case value of
+        Term::List(items) -> flatten_sequence(8, items);
+        Term::Bin(bytes) ->
+            out: Vec<WireToken> = vec:new(),
+            vec:push(out, base_token({7, 0, 0, 0.0, 'nil', "", bytes})), Ok(out);
+        _ -> Err("iodata root must be a list or binary")
+    end.
+
+/// 计算嵌套动态列表中 Binary 和整数字节的总长度。合法整数字节为 0 到 255。
+iolist_size(value: Term): Result<u64, String> -> std::term::iolist_size(iodata_tokens(value)?).
+
+/// 按出现顺序将嵌套 iodata 合并为一个 Binary，超出运行时的字节预算返回 Err。
+iolist_to_binary(value: Term): Result<Binary, String> -> std::term::iolist_to_binary(iodata_tokens(value)?).

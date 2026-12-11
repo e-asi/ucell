@@ -35,6 +35,12 @@ pub(crate) const ADOPT:&str="__cel_socket_adopt_scoped";
 pub struct Config{
  /// Relative .cer file paths resolve below this existing directory.
  pub root:PathBuf,
+ /// Environment snapshot exposed to programs. Embedders select the keys.
+ pub environment:HashMap<String,String>,
+ /// Whether this driver may acquire process standard input.
+ pub stdin_enabled:bool,
+ /// Maximum cumulative standard error output per driver.
+ pub stderr_limit:usize,
  /// Number of threads for blocking file and DNS operations, 1–8.
  pub file_workers:usize,
  /// Capacity for outstanding operations, including replies waiting for delivery, 1–128.
@@ -49,7 +55,7 @@ pub struct Config{
  pub max_queued_writes:usize,
 }
 impl Default for Config{
- fn default()->Self{Self{root:PathBuf::from("."),file_workers:2,max_inflight:64,
+ fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,stderr_limit:65536,file_workers:2,max_inflight:64,
   max_bytes:sockets::MAX_BYTES,request_budget:usize::MAX,max_sockets:usize::MAX,
   max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
 }
@@ -119,6 +125,9 @@ impl DirectSocketTable{
  }
 }
 struct Shared{
+ stores:store::Stores,
+ files:filesystem::Files,
+ stderr_written:AtomicUsize,
  observer:SyncSender<ObserverQuery>,
  sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,io_sleeping:AtomicBool,budget:Mutex<Budget>,
  direct_sockets:DirectSocketTable,
@@ -131,12 +140,13 @@ impl Drop for Reservation{fn drop(&mut self){let mut budget=lock(&self.shared.bu
 struct Permit{shared:Arc<Shared>,_reservation:Arc<Reservation>}
 struct Job{effect:Effect,permit:Permit,socket_handle:Option<u64>,target:Option<Weak<ScheduledActor>>,deadline:Instant,unbounded_accept:bool}
 struct Blocking{job:Job,cancel:Arc<AtomicBool>}
-struct BlockingDone{id:u64,result:Result<Value,String>,_permit:Permit}
-struct Completed{protocol:Option<protocols::Context>,reply:Option<Reply>,_permit:Permit,socket:Option<u64>,resource:Option<u64>,adopted:Vec<u64>}
+struct BlockingDone{opened:Option<filesystem::UnpublishedFile>,id:u64,result:Result<Value,String>,_permit:Permit}
+struct Completed{opened:Option<filesystem::UnpublishedFile>,protocol:Option<protocols::Context>,reply:Option<Reply>,_permit:Permit,socket:Option<u64>,resource:Option<u64>,adopted:Vec<u64>}
 impl Completed{
  fn try_publish(mut self,shared:&Shared)->Option<Self>{
   match self.reply.take().unwrap().try_deliver(){
    Ok(_)=>{
+    if let Some(mut file)=self.opened.take(){file.publish();}
     if let Some(context)=&mut self.protocol{context.publish();}
     self.socket=None;self.adopted.clear();shared.delivered.fetch_add(1,Ordering::Relaxed);
     None
@@ -237,7 +247,7 @@ impl Driver{
    .with_max_queued_writes(config.max_queued_writes);
   let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
   let (observer,queries)=mpsc::sync_channel(4);
-  let shared=Arc::new(Shared{observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
+  let shared=Arc::new(Shared{stores:Default::default(),files:Default::default(),stderr_written:AtomicUsize::new(0),observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
    budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
   let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,queries))?;
@@ -248,6 +258,9 @@ impl Driver{
 impl Drop for Driver{
  fn drop(&mut self){self.handle.close();if let Some(thread)=self.thread.take(){let _=thread.join();}}
 }
+mod filesystem;
+mod store;
+mod console;
 fn admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
  if builtins::protocol_signature(&effect.request().callee).is_some(){return protocols::admission(effect,config);}
  if effect.request().callee==ADOPT{return if effect.request().result_shape.is_none()&&effect.request().arguments.is_empty(){Ok(128)}else{Err(invalid("invalid scoped resource adoption"))};}
@@ -258,14 +271,40 @@ fn admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
  }
  let request=effect.request();let text=ValueShape::HeapText;
  let output=match request.callee.as_str(){
-  builtins::FS_READ|builtins::FS_READ_RANGE|builtins::TCP_EXCHANGE=>ValueShape::Binary,
-  builtins::FS_READ_TEXT=>text.clone(),builtins::FS_WRITE|builtins::FS_WRITE_TEXT|builtins::FS_APPEND|builtins::FS_APPEND_TEXT|builtins::FS_SIZE=>ValueShape::U64,
+  builtins::INPUT_LINE|builtins::INPUT_CHARS|builtins::OS_GETENV=>ValueShape::Option(Box::new(text.clone())),
+  builtins::STORE_OPEN|builtins::STORE_APPEND|builtins::FILE_OPEN|builtins::FILE_WRITE|builtins::FILE_POSITION=>ValueShape::U64,
+  builtins::STORE_GET|builtins::STORE_READ|builtins::FILE_READ|builtins::FILE_READ_LINE=>ValueShape::Option(Box::new(ValueShape::Binary)),
+  builtins::STORE_CLOSE|builtins::STORE_SYNC|builtins::STORE_REMOVE|builtins::STORE_PUT|builtins::WRITE_STDERR|builtins::FILE_SYNC|builtins::FILE_CLOSE=>ValueShape::Bool,
+  builtins::FS_WILDCARD|builtins::FS_LIST_DIR=>ValueShape::Vector(Box::new(text.clone())),
+  builtins::FS_READ_FILE_INFO=>ValueShape::tuple([text.clone(),ValueShape::U64]),
+  builtins::FS_MAKE_DIR|builtins::FS_DEL_DIR|builtins::FS_DELETE|builtins::FS_RENAME|
+  builtins::FS_ENSURE_DIR|builtins::FS_IS_REGULAR|builtins::FS_IS_DIR=>ValueShape::Bool,
+  builtins::STRONG_RAND_BYTES|builtins::FS_READ|builtins::FS_READ_RANGE|builtins::TCP_EXCHANGE=>ValueShape::Binary,
+  builtins::FS_ABSNAME|builtins::FS_READ_TEXT=>text.clone(),builtins::FS_WRITE|builtins::FS_WRITE_TEXT|builtins::FS_APPEND|builtins::FS_APPEND_TEXT|builtins::FS_SIZE=>ValueShape::U64,
   _=>return Err(invalid("unknown standard I/O function")),
  };
  if request.result_shape.as_deref()!=Some(&ValueShape::Result(Box::new(output),Box::new(text))){return Err(invalid("standard I/O reply signature mismatch"));}
  let (path,payload,limit)=match (request.callee.as_str(),request.arguments.as_slice()){
   (builtins::FS_READ|builtins::FS_READ_TEXT,[Value::Text(path),Value::U64(limit)])=>(path,0,Some(*limit)),
-  (builtins::FS_SIZE,[Value::Text(path)])=>(path,0,None),
+  (builtins::WRITE_STDERR,[Value::Text(s)]) if s.len()<=config.max_bytes => return Ok(s.len()+128),
+  (builtins::INPUT_LINE,[]) => return Ok(config.max_bytes),
+  (builtins::INPUT_CHARS,[Value::U64(n)]) if *n <= config.max_bytes as u64 => return Ok(config.max_bytes),
+  (builtins::OS_GETENV,[Value::Text(key)]) => return Ok(key.len()+128),
+  (builtins::STORE_OPEN,[Value::Text(path),Value::Atom(_),Value::U64(_)])=>(path,0,None),
+  (builtins::STORE_SYNC|builtins::STORE_CLOSE,[Value::U64(_)])=>return Ok(128),
+  (builtins::STORE_READ,[Value::U64(_),Value::U64(_)])=>return Ok(config.max_bytes+128),
+  (builtins::STORE_GET|builtins::STORE_APPEND|builtins::STORE_REMOVE,[Value::U64(_),Value::Bytes(b)]) if b.len()<=config.max_bytes => return Ok(b.len()+config.max_bytes+128),
+  (builtins::STORE_PUT,[Value::U64(_),Value::Bytes(k),Value::Bytes(v)]) if k.len().saturating_add(v.len())<=config.max_bytes => return Ok(k.len()+v.len()+128),
+  (builtins::FILE_OPEN,[Value::Text(path),Value::Atom(_)])=>(path,0,None),
+  (builtins::FILE_READ,[Value::U64(_),Value::U64(n)]) if *n <= config.max_bytes as u64 => return Ok(*n as usize+128),
+  (builtins::FILE_WRITE,[Value::U64(_),Value::Bytes(b)]) if b.len()<=config.max_bytes => return Ok(b.len()+128),
+  (builtins::FILE_POSITION,[Value::U64(_),Value::U64(_)]) |
+  (builtins::FILE_CLOSE|builtins::FILE_SYNC,[Value::U64(_)]) => return Ok(128),
+  (builtins::FILE_READ_LINE,[Value::U64(_)]) => return Ok(config.max_bytes),
+  (builtins::STRONG_RAND_BYTES,[Value::U64(n)]) if *n <= config.max_bytes as u64 => return Ok(*n as usize + 128),
+  (builtins::FS_RENAME,[Value::Text(path),Value::Text(dest)]) if !dest.contains('\0') => (path,dest.len(),None),
+  (builtins::FS_WILDCARD|builtins::FS_ABSNAME|builtins::FS_LIST_DIR|builtins::FS_READ_FILE_INFO|builtins::FS_MAKE_DIR|builtins::FS_DEL_DIR|
+   builtins::FS_DELETE|builtins::FS_ENSURE_DIR|builtins::FS_IS_REGULAR|builtins::FS_IS_DIR|builtins::FS_SIZE,[Value::Text(path)])=>(path,0,None),
   (builtins::FS_READ_RANGE,[Value::Text(path),Value::U64(_),Value::U64(limit)])=>(path,0,Some(*limit)),
   (builtins::FS_APPEND|builtins::FS_WRITE,[Value::Text(path),Value::Bytes(bytes)])=>(path,bytes.len(),None),
   (builtins::FS_APPEND_TEXT|builtins::FS_WRITE_TEXT,[Value::Text(path),Value::Text(text)])=>(path,text.len(),None),
@@ -447,7 +486,7 @@ fn packet4_completion(job:Job,result:Packet4Reply,replies:&mut VecDeque<Complete
   Err((fault,effect))=>{effect.fail(fault);return;},
  };
  let shared=Arc::clone(&permit.shared);
- let completed=Completed{protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]};
+ let completed=Completed{opened:None,protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]};
  // Established sockets need no publication of a new handle. Retire the
  // effect on this poll turn when there are no older completion receipts.
  if !replies.is_empty(){replies.push_back(completed);}
@@ -458,7 +497,7 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
  if !live(&permit.shared,&effect){effect.cancel_wait();return None;}
  let value=if effect.request().callee==ADOPT{match result{Ok(_)=>None,Err(message)=>{effect.fail(invalid(message));return None;}}}else{Some(match result{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error.chars().take(1024).collect())))})};
  match effect.encode_result(value){
-  Ok(reply)=>Some(Completed{protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]}),
+  Ok(reply)=>Some(Completed{opened:None,protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]}),
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
@@ -600,15 +639,19 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
      let result=if signal.load(Ordering::Acquire)||state.closed.load(Ordering::Acquire)||Instant::now()>=deadline{Err("operation timed out or cancelled before execution".into())}
       else if callee==builtins::DNS_RESOLVE{resolve(arguments).map_err(|error|error.to_string())}
       else{file_operation(&state,&callee,arguments,&signal,deadline).map_err(|error|error.to_string())};
-     let _=completed.try_send(BlockingDone{id,result,_permit:permit});let _=state.waker.wake();
+     let opened = match (callee.as_str(), &result) {
+      (builtins::FILE_OPEN | builtins::STORE_OPEN, Ok(Value::U64(id))) => Some(filesystem::UnpublishedFile::new(state.clone(), *id, callee==builtins::STORE_OPEN)),
+      _ => None,
+     };
+     let _=completed.try_send(BlockingDone{opened,id,result,_permit:permit});let _=state.waker.wake();
     });
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
   }
   for _ in 0..shared.config.max_inflight{match completed.try_recv(){
-   Ok(done)=>if let Some(entry)=blocking.remove(&done.id){
-    let result=if Instant::now()>=entry.job.deadline{Err("operation timed out".into())}else{done.result};
-    if let Some(reply)=complete(entry.job,result){replies.push_back(reply);}
+   Ok(mut done)=>if let Some(entry)=blocking.remove(&done.id){
+    let result=if Instant::now()>=entry.job.deadline{drop(done.opened.take());Err("operation timed out".into())}else{done.result};
+    if let Some(mut reply)=complete(entry.job,result){reply.opened=done.opened.take();replies.push_back(reply);}
    },Err(_)=>break,
   }}
   if !hot_turn{
@@ -756,8 +799,38 @@ fn check(shared:&Shared,cancel:&AtomicBool,deadline:Instant)->io::Result<()>{
  if !shared.closed.load(Ordering::Acquire)&&!cancel.load(Ordering::Acquire)&&Instant::now()<deadline{Ok(())}else{Err(io::Error::new(io::ErrorKind::Interrupted,"file operation cancelled or expired"))}
 }
 fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&AtomicBool,deadline:Instant)->io::Result<Value>{
+ check(shared,cancel,deadline)?;
+ if callee.starts_with("std::store::") { return shared.stores.execute(shared,callee,&arguments); }
+ if filesystem::is_stream_op(callee) { return shared.files.execute(shared,callee,&arguments); }
+ if matches!(callee,builtins::INPUT_LINE|builtins::INPUT_CHARS) {
+  if !shared.config.stdin_enabled {return Err(input("standard input is unavailable in this execution context"));}
+  let count=match arguments.as_slice(){[]=>None,[Value::U64(n)]=>Some(*n as usize),_=>return Err(input("invalid input request"))};
+  return console::read(count,shared.config.max_bytes,||check(shared,cancel,deadline));
+ }
  let mut arguments=arguments.into_iter();
+ if callee==builtins::WRITE_STDERR {
+  let Some(Value::Text(s))=arguments.next() else{return Err(input("expected stderr text"));};
+  shared.stderr_written.try_update(Ordering::Relaxed,Ordering::Relaxed,|total|
+   total.checked_add(s.len()).filter(|sum|*sum<=shared.config.stderr_limit)).map_err(|_|input("stderr output limit exceeded"))?;
+  io::stderr().lock().write_all(s.as_bytes())?;
+  return Ok(Value::Bool(true));
+ }
+ if callee==builtins::OS_GETENV {
+  let Some(Value::Text(key))=arguments.next() else {return Err(input("expected environment key"));};
+  return Ok(shared.config.environment.get(&key).map_or(Value::None,|v|Value::Some(Box::new(Value::Text(v.clone())))));
+ }
+ if callee==builtins::STRONG_RAND_BYTES {
+  let Some(Value::U64(n))=arguments.next() else {return Err(input("missing random byte count"));};
+  let mut bytes=vec![0; usize::try_from(n).ok().filter(|n|*n<=shared.config.max_bytes).ok_or_else(||input("random byte limit exceeded"))?];
+  check(shared,cancel,deadline)?;
+  getrandom::fill(&mut bytes).map_err(|e|io::Error::other(e.to_string()))?;
+  return Ok(Value::bytes(bytes));
+ }
  let Some(Value::Text(name))=arguments.next() else{return Err(input("file path missing"));};
+ if filesystem::handles(callee) {
+  check(shared,cancel,deadline)?;
+  return filesystem::run(shared, callee, &name, arguments.next(), cancel, deadline);
+ }
  let append=matches!(callee,builtins::FS_APPEND|builtins::FS_APPEND_TEXT);
  let write=append||matches!(callee,builtins::FS_WRITE|builtins::FS_WRITE_TEXT);
  check(shared,cancel,deadline)?;let path=path(&shared.config.root,&name,write)?;check(shared,cancel,deadline)?;

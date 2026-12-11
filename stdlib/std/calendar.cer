@@ -115,3 +115,12 @@ rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: 
 unix_seconds_to_rfc3339(secs: i64): String ->
     {{y, m, d}, {hh, mm, ss}} = unix_seconds_to_datetime(secs),
     rfc3339_format(y, m, d, hh, mm, ss).
+
+/// 解析带时区的 RFC 3339 时间，返回 Unix 秒数。
+rfc3339_to_system_time(text: String): Result<i64, String> -> rfc3339_to_system_time(text, 'second').
+
+/// 返回指定单位的时间戳，支持 second、millisecond、microsecond 和 nanosecond。
+rfc3339_to_system_time(text: String, unit: atom): Result<i64, String> -> std::calendar::parse_rfc3339(text, unit).
+
+/// 以 UTC 格式化指定单位的 Unix 时间戳，小数位数随单位确定。
+system_time_to_rfc3339(ticks: i64, unit: atom): Result<String, String> -> std::calendar::format_rfc3339(ticks, unit).

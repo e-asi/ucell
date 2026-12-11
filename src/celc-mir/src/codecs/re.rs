@@ -460,3 +460,30 @@ pub fn split(subject: &str, pattern: &str) -> Result<Value> {
     out.push(Value::Text(subject[last_byte..].to_owned()));
     Ok(Value::Vector { capacity: out.len(), elements: out.into() })
 }
+
+/// Compiled programs are immutable. The bounded cache can evict a program;
+/// a Cel pattern retains its source and remains usable across runs and VMs.
+pub(super) fn prepare(pattern: &str) -> Result<regex::Regex> {
+    use std::{collections::VecDeque, sync::{Mutex, OnceLock}};
+    static CACHE: OnceLock<Mutex<VecDeque<(String, regex::Regex)>>> = OnceLock::new();
+    if pattern.len() > 4096 { return Err("regex exceeds pattern limit".into()); }
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some((_, regex)) = cache.lock().unwrap_or_else(|e|e.into_inner()).iter().find(|(p,_)|p==pattern) {
+        return Ok(regex.clone());
+    }
+    let compiled = regex::RegexBuilder::new(pattern).size_limit(256 * 1024).dfa_size_limit(64 * 1024)
+        .nest_limit(64).build().map_err(|e|e.to_string())?;
+    let mut entries = cache.lock().unwrap_or_else(|e|e.into_inner());
+    if entries.len() >= 32 { entries.pop_front(); }
+    entries.push_back((pattern.into(), compiled.clone()));
+    Ok(compiled)
+}
+
+pub(super) fn captures(subject: &str, pattern: &str, offset: u64) -> Result<Value> {
+    let offset = usize::try_from(offset).ok().filter(|i|subject.is_char_boundary(*i)).ok_or("invalid UTF-8 byte offset")?;
+    Ok(super::some(prepare(pattern)?.captures_at(subject, offset).map(|captures| {
+        let elements = captures.iter().map(|m|super::some(m.map(|m|Value::Record(vec![
+            Value::U64(m.start() as u64), Value::U64(m.len() as u64)])))).collect::<Vec<_>>();
+        Value::Vector { capacity: elements.len(), elements: elements.into() }
+    })))
+}

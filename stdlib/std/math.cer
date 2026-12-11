@@ -74,3 +74,12 @@ lcm<T: Integer>(a: T, b: T): T ->
     if a == 0 orelse b == 0 -> 0;
        _ -> abs((a / gcd(a, b)) * b)
     end.
+
+/// 以弧度计算正弦值。 输入超出定义域时报告算术错误。
+sin(x: f64): f64 -> std::math::sin(x).
+
+/// 返回非负实数的平方根。 输入超出定义域时报告算术错误。
+sqrt(x: f64): f64 -> std::math::sqrt(x).
+
+/// 返回正实数的自然对数。 输入超出定义域时报告算术错误。
+log(x: f64): f64 -> std::math::log(x).

@@ -186,7 +186,15 @@ impl Resources {
 }
 pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
 
+#[derive(Default)]
+struct Constants {
+    values: HashMap<Vec<u8>, celc_mir::sum_layout::SharedBytes>,
+    bytes: usize,
+}
+struct LogHandler { minimum: u64, kind: u64, handle: u64 }
 pub(crate) struct Registry {
+    constants: RwLock<Constants>,
+    log_handlers: RwLock<std::collections::BTreeMap<String, LogHandler>>,
     resources: Arc<RwLock<Resources>>,
     slots: slot_dir::SlotDirectory<Resource>,
     waiters: mutex::Waiters,
@@ -196,6 +204,8 @@ pub(crate) struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            constants: RwLock::default(),
+            log_handlers: RwLock::default(),
             resources: Arc::default(),
             slots: slot_dir::SlotDirectory::default(),
             waiters: mutex::Waiters::default(),
@@ -252,6 +262,7 @@ pub(crate) fn is_term_shape(shape: &ValueShape) -> bool {
     )
 }
 
+fn pg_identity() -> ValueShape { ValueShape::tuple([ValueShape::HeapText,ValueShape::U64,ValueShape::U64]) }
 pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     use ValueShape as S;
     let Some(S::Result(ok, err)) = shape else {
@@ -261,6 +272,17 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
         return false;
     }
     match (output, ok.as_ref()) {
+        ("Vec<{u64,u64}>", S::Vector(s)) => **s == S::tuple([S::U64, S::U64]),
+        ("Vec<u64>",S::Vector(s))=>**s==S::U64,
+        ("Vec<String>",S::Vector(s))=>**s==S::HeapText,
+        ("{String,u64,u64}",s) => *s==pg_identity(),
+        ("Vec<{String,u64,u64}>",S::Vector(s))=>**s==pg_identity(),
+        ("{u64,Vec<{String,u64,u64}>}",s)=>*s==S::tuple([S::U64,S::Vector(Box::new(pg_identity()))]),
+        ("{u64,Vec<{String,Vec<{String,u64,u64}>}>}",s)=>*s==S::tuple([S::U64,S::Vector(Box::new(S::tuple([S::HeapText,S::Vector(Box::new(pg_identity()))])))]),
+        ("Option<{String,String,{String,u64,u64},u64}>",S::Option(s))=>**s==S::tuple([S::HeapText,S::HeapText,pg_identity(),S::U64]),
+        ("String", S::HeapText) => true,
+        ("{u64,u64}", shape) => *shape==S::tuple([S::U64,S::U64]),
+        ("Vec<{u64,u64,String}>", S::Vector(item)) => **item==S::tuple([S::U64,S::U64,S::HeapText]),
         ("u64", S::U64) | ("bool", S::Bool) | ("i64", S::I64) => true,
         ("f64", S::Float(celc_mir::sum_layout::FloatKind::F64)) => true,
         ("Option<f64>", S::Option(s)) => {
@@ -1326,6 +1348,56 @@ impl Registry {
         owns_resources: &mut bool,
         expected: Option<&ValueShape>,
     ) -> Result<Action, String> {
+        if module == "logger" {
+            let reply = match (op, &*args) {
+                ("add", [Value::Text(id), Value::U64(minimum), Value::U64(kind), Value::U64(handle)]) => {
+                    if id.is_empty() || id.len() > 255 || *kind > 2 {
+                        return Err("invalid log handler".into());
+                    }
+                    let mut handlers = self.log_handlers.write().unwrap_or_else(|e| e.into_inner());
+                    if handlers.contains_key(id) { return Err("log handler already registered".into()); }
+                    if handlers.len() >= 256 { return Err("log handler limit exceeded".into()); }
+                    handlers.insert(id.clone(), LogHandler { minimum: *minimum, kind: *kind, handle: *handle });
+                    Value::Bool(true)
+                }
+                ("remove", [Value::Text(id)]) => {
+                    let mut handlers = self.log_handlers.write().unwrap_or_else(|e| e.into_inner());
+                    Value::Bool(handlers.remove(id).is_some())
+                }
+                ("targets", [Value::U64(level)]) => {
+                    let handlers = self.log_handlers.read().unwrap_or_else(|e| e.into_inner());
+                    let targets: Vec<_> = handlers.values().filter(|h| *level >= h.minimum)
+                        .map(|h| Value::Record(vec![Value::U64(h.kind), Value::U64(h.handle)])).collect();
+                    Value::Vector { capacity: targets.len(), elements: targets.into() }
+                }
+                _ => return Err("invalid log handler operation".into()),
+            };
+            return Ok(Action::Reply(reply));
+        }
+        if module == "persistent_term" {
+            let Some(Value::Bytes(key))=args.first() else {return Err("expected binary constant key".into());};
+            if op=="get" {
+                let state=self.constants.read().unwrap_or_else(|e|e.into_inner());
+                return Ok(Action::Reply(state.values.get(key.as_slice()).map_or(Value::None,
+                    |value|Value::Some(Box::new(Value::Bytes(value.clone()))))));
+            }
+            let mut state=self.constants.write().unwrap_or_else(|e|e.into_inner());
+            let changed=match (op,&args[1..]) {
+                ("erase",[])=>if let Some(old)=state.values.remove(key.as_slice()){
+                    state.bytes-=key.len()+old.len(); true
+                } else { false },
+                ("put",[Value::Bytes(value)])=>{
+                    let previous=state.values.get(key.as_slice()).map(|v|v.len()+key.len());
+                    let size=state.bytes.saturating_sub(previous.unwrap_or(0)).saturating_add(key.len()).saturating_add(value.len());
+                    if size>celc_mir::sum_layout::max_heap_bytes() || (previous.is_none() && state.values.len()>=MAX_RESOURCES) {
+                        return Err("persistent term budget exceeded".into());
+                    }
+                    state.values.insert(key.to_vec(),value.clone()); state.bytes=size; true
+                }
+                _=>return Err("invalid persistent term operation".into()),
+            };
+            return Ok(Action::Reply(Value::Bool(changed)));
+        }
         if op == "new" || op.starts_with("new_") {
             let resource = match module {
                 m if is_table_module(m) => Resource::Table(Box::new(TableEntry::new(table::create(m, op, args)?))),

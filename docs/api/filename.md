@@ -86,3 +86,10 @@ pathtype(path: String): String
 
 判断路径类型：`"absolute"` 或 `"relative"`，对应 Erlang `filename:pathtype/1`。
 
+### `filename:absname/1`
+
+```cer
+absname(path: String): Result<String, String>
+```
+
+将相对路径转换为配置 I/O 根目录下的宿主绝对路径，可用于显示。越出根目录返回 Err。

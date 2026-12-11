@@ -55,3 +55,35 @@ read_limited(path: String, max_bytes: u64): Result<Binary, String> -> std::fs::r
 
 /// 按调用者指定的字节上限读取。
 read_text_limited(path: String, max_bytes: u64): Result<String, String> -> std::fs::read_text(path, max_bytes).
+
+/// 文件类型为 file、directory 或 other。size 为宿主报告的字节数。
+struct FileInfo { kind: String, size: u64 }
+
+/// 返回配置根目录内文件或目录的元数据。
+read_file_info(path: String): Result<FileInfo, String> ->
+    {kind, size} = std::fs::read_file_info(path)?,
+    Ok(FileInfo { kind, size }).
+
+/// 列出目录中的 UTF-8 名称，结果按名称排序。
+list_dir(path: String): Result<Vec<String>, String> -> std::fs::list_dir(path).
+
+/// 创建一个目录，父目录须存在。
+make_dir(path: String): Result<bool, String> -> std::fs::make_dir(path).
+
+/// 删除空目录。
+del_dir(path: String): Result<bool, String> -> std::fs::del_dir(path).
+
+/// 删除普通文件。
+delete(path: String): Result<bool, String> -> std::fs::delete(path).
+
+/// 在配置根目录内移动或重命名条目。
+rename(path: String, destination: String): Result<bool, String> -> std::fs::rename(path, destination).
+
+/// 为给定文件名递归创建所有父目录。
+ensure_dir(path: String): Result<bool, String> -> std::fs::ensure_dir(path).
+
+/// 判断是否为普通文件，路径不存在时返回 false。
+is_regular(path: String): Result<bool, String> -> std::fs::is_regular(path).
+
+/// 判断是否为目录，路径不存在时返回 false。
+is_dir(path: String): Result<bool, String> -> std::fs::is_dir(path).

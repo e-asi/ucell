@@ -45,23 +45,29 @@ struct TimedMemory<T> { elapsed_ns: u64, memory: Memory, value: T }
 
 ## 导出函数
 
-### `utTc:tc__cel_arity_1/1`
+### `utTc:tc/1`
 
 ```cer
-tc__cel_arity_1<T>(job: Fn<Result<T, String>>): Result<Timed<T>, String>
+tc<T>(job: Fn<Result<T, String>>): Result<Timed<T>, String>
 ```
 
-### `utTc:tc__cel_arity_2/2`
+测量单次回调，返回耗时和回调结果。
+
+### `utTc:tc/2`
 
 ```cer
-tc__cel_arity_2<A, T>(job: Fn<A, Result<T, String>>, argument: A): Result<Timed<T>, String>
+tc<A, T>(job: Fn<A, Result<T, String>>, argument: A): Result<Timed<T>, String>
 ```
 
-### `utTc:tc__cel_arity_3/3`
+以一个参数运行回调并测量耗时。
+
+### `utTc:tc/3`
 
 ```cer
-tc__cel_arity_3(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>): Result<Stats, String>
+tc(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>): Result<Stats, String>
 ```
+
+用相同路径预热和采样。预热和最终统计位于测量窗口之外。
 
 ### `utTc:tc_parallel/4`
 
@@ -120,4 +126,3 @@ to_file(path: String, report: String): Result<u64, String>
 ```cer
 to_shell(report: String): void
 ```
-

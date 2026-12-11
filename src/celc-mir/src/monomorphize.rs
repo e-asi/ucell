@@ -48,7 +48,11 @@ fn validate_concrete_callable(ty:&Type,definitions:&[TypeDecl],traits:&crate::tr
   if t.name=="Fn"&&t.arguments.is_empty(){return fail("Fn requires parameter types followed by a result");}
   if t.name=="Shared"&&t.arguments.len()!=1{return fail("Shared requires one payload type");}
   if t.name=="Heap"&&t.arguments.len()!=1{return fail("Heap requires one payload type");}
-  for(index,child)in t.arguments.iter().enumerate(){if t.name!="Array"||index!=1{check(child,definitions,depth+1)?;}}
+  for (index, child) in t.arguments.iter().enumerate() {
+   let void_result = t.name == "Fn" && index + 1 == t.arguments.len()
+    && child.name == VOID_TYPE && child.arguments.is_empty();
+   if !(t.name == "Array" && index == 1 || void_result) { check(child, definitions, depth + 1)?; }
+  }
   if matches!(t.name.as_str(),"Fn"|"Shared"){return Ok(());}
   let defs=definitions.iter().cloned().map(|mut d|{match &mut d{TypeDecl::Struct(s)=>for p in &mut s.fields{p.ty=callable_placeholder(&p.ty);},TypeDecl::Enum(e)=>for v in &mut e.variants{v.payload=v.payload.as_ref().map(callable_placeholder);}}d}).collect::<Vec<_>>();
   super::sum_layout::ValueShape::parse_with_defs(&callable_placeholder(t),&defs).map(|_|()).map_err(|e|Error(e.0))
@@ -72,7 +76,11 @@ fn validate_profile_type(
   }
   if ty.name=="Fn"{
    if ty.arguments.is_empty(){return fail("Fn requires a return type");}
-   for arg in &ty.arguments{validate(arg,declared,used,definitions,traits,depth+1)?;}return Ok(());
+   for (i, arg) in ty.arguments.iter().enumerate() {
+    if i + 1 == ty.arguments.len() && arg.name == VOID_TYPE && arg.arguments.is_empty() { continue; }
+    validate(arg,declared,used,definitions,traits,depth+1)?;
+   }
+   return Ok(());
   }
   fn contains_variable(ty:&Type,declared:&HashSet<String>)->bool{
    declared.contains(&ty.name)||crate::traits::projection(&ty.name).is_some_and(|(owner,_)|declared.contains(owner))||ty.arguments.iter().any(|child|contains_variable(child,declared))

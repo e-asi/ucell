@@ -1,0 +1,44 @@
+//! Cel 磁盘 Set 表，每个对象为 Term 元组。同键替换，写操作事务提交。
+module dets.
+import term;
+export [Table, open_file/2, insert/2, lookup/2, lookup/3, delete/2, sync/1, close/1].
+
+/// 路径以 I/O 根目录为基准，keypos 是从 1 开始的主键字段。
+struct Table { handle: u64, keypos: u64 }
+
+/// 建立或重开磁盘 Set。已有文件的主键下标须与创建时一致。
+open_file(path: String, keypos: u64): Result<Table, String> ->
+    if keypos == 0 -> return Err("keypos starts at one"); end,
+    handle = std::store::open(path, 'set', keypos)?,
+    Ok(Table { handle, keypos }).
+
+/// 在同一事务插入或覆盖对象。对象必须是含主键位置的元组。
+insert(table: Table, row: Term): Result<bool, String> ->
+    case clone(row) of
+        Term::Tuple(_) -> case term:at(clone(row), table.keypos - 1)? of
+            Some(key) -> std::store::put(table.handle, term:term_to_binary(key)?, term:term_to_binary(row)?);
+            None -> Err("row has no key field")
+        end;
+        _ -> Err("expected tuple row")
+    end.
+
+/// 读取主键对应的对象，未命中返回 None。自定义 atom 使用 lookup/3 显式允许。
+lookup(table: Table, key: Term): Result<Option<Term>, String> ->
+    allowed: Vec<atom> = vec:new(), lookup(table,key,allowed).
+
+/// 解码时额外允许调用者指定的 atom，避免从磁盘自动创建 atom。
+lookup(table: Table, key: Term, allowed: Vec<atom>): Result<Option<Term>, String> ->
+    case std::store::get(table.handle, term:term_to_binary(key)?)? of
+        Some(bytes) -> Ok(Some(term:binary_to_term_with_atoms(bytes, allowed)?));
+        None -> Ok(None)
+    end.
+
+/// 删除主键，返回是否删除了已有行。
+delete(table: Table, key: Term): Result<bool, String> ->
+    std::store::remove(table.handle, term:term_to_binary(key)?).
+
+/// 等待此前提交持久化，底层错误以 Err 返回。
+sync(table: Table): Result<bool, String> -> std::store::sync(table.handle).
+
+/// 关闭文件。重复关闭返回 false。
+close(table: Table): Result<bool, String> -> std::store::close(table.handle).

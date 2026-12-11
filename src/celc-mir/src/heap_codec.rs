@@ -10,18 +10,19 @@ use serde_json::{Value as J, json};
 use std::sync::{Arc, Mutex, OnceLock};
 const PACK: &str = "__cel_heap_wire_pack_";
 const UNPACK: &str = "__cel_heap_wire_unpack_";
+const FORMAT: &str = "__cel_heap_wire_format_";
 const MATCH: &str = "__cel_heap_wire_match_";
 const OWNED_PACK: &str = "__cel_owned_pack_";
 const OWNED_UNPACK: &str = "__cel_owned_unpack_";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Pack, Unpack, Match, OwnedPack, OwnedUnpack }
+enum Operation { Format, Pack, Unpack, Match, OwnedPack, OwnedUnpack }
 pub const MAX_SCHEMA: usize = celc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES;
 #[inline]
 fn max_schema_bytes() -> usize {
     celc_parser::value_limits::max_wire_descriptor_bytes().unwrap_or(MAX_SCHEMA)
 }
 pub fn is_builtin(name: &str) -> bool {
-    name.starts_with(PACK) || name.starts_with(UNPACK) || name.starts_with(MATCH)
+    name.starts_with(FORMAT) || name.starts_with(PACK) || name.starts_with(UNPACK) || name.starts_with(MATCH)
         || name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
 }
 pub fn is_owned(name: &str) -> bool {
@@ -173,6 +174,9 @@ fn decode(j: &J, depth: usize, nodes: &mut usize) -> Result<S, String> {
 pub fn name(shape: &S, unpack: bool) -> Result<String, String> {
     encoded_name(if unpack { UNPACK } else { PACK }, &encode(shape))
 }
+pub fn format_name(shape: &S, list_names: &[String]) -> Result<String, String> {
+    encoded_name(FORMAT, &json!([encode(shape), list_names]))
+}
 pub fn match_name(shape: &S, list_names: &[String]) -> Result<String, String> {
     encoded_name(MATCH, &json!([encode(shape), list_names]))
 }
@@ -194,6 +198,8 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         (Operation::Pack, s)
     } else if let Some(s) = name.strip_prefix(UNPACK) {
         (Operation::Unpack, s)
+    } else if let Some(s) = name.strip_prefix(FORMAT) {
+        (Operation::Format, s)
     } else if let Some(s) = name.strip_prefix(MATCH) {
         (Operation::Match, s)
     } else if let Some(s) = name.strip_prefix(OWNED_PACK) {
@@ -221,7 +227,7 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         .collect::<Result<Vec<u8>, &str>>()
         .map_err(str::to_owned)?;
     let json: J = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let (schema, lists) = if matches!(operation, Operation::Match) {
+    let (schema, lists) = if matches!(operation, Operation::Match | Operation::Format) {
         let [schema, names] = json.as_array().map(Vec::as_slice).ok_or("invalid pattern match schema")? else {
             return Err("invalid pattern match schema".into());
         };
@@ -808,6 +814,11 @@ impl Prepared {
             None
         };
         let (parameters, result) = match operation {
+            Operation::Format => {
+                let S::Struct { fields, .. } = &shape else { return Err("invalid format schema".into()); };
+                let (_, args) = fields.first().ok_or("missing format argument type")?;
+                (vec![S::HeapText, args.clone()], S::HeapText)
+            }
             Operation::Match => (vec![shape.clone(), shape.clone()], S::Bool),
             Operation::Pack =>
                 (vec![shape.clone()], S::Result(Box::new(S::Binary), Box::new(S::HeapText))),
@@ -832,6 +843,7 @@ impl Prepared {
             Operation::Pack => 0,
             Operation::Unpack => 1,
             Operation::Match => 2,
+            Operation::Format => 5,
             Operation::OwnedPack => 3,
             Operation::OwnedUnpack => 4,
         }
@@ -854,6 +866,10 @@ impl Prepared {
     }
 
     pub fn execute(&self, args: &[&V]) -> Result<V, String> {
+        if self.operation == Operation::Format {
+            let [V::Text(pattern), args] = args else { return Err("format expects a String template".into()); };
+            return crate::format_values::format(pattern, args, &self.shape, &self.lists).map(V::Text);
+        }
         if self.operation.owned() {
             let [value] = args else { return Err("owned intrinsic expects one value".into()); };
             return Ok(match owned_execute(self.operation.unpack(), &self.shared_shape, &self.digest, value) {
@@ -907,7 +923,7 @@ impl Prepared {
     /// wire bytes on every link. Wire/JSON/checkpoint boundaries materialize
     /// lazily via `materialize_heap_bytes` into bit-identical bytes.
     pub fn execute_lazy(&self, args: &[&V]) -> Result<V, String> {
-        if self.operation.owned() || matches!(self.operation, Operation::Match) || self.wire.is_some() {
+        if self.operation.owned() || matches!(self.operation, Operation::Match | Operation::Format) || self.wire.is_some() {
             return self.execute(args);
         }
         let [value] = args else { return Err("heap intrinsic expects one value".into()); };

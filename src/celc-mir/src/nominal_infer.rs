@@ -73,6 +73,14 @@ impl State{
   if let Expr::Call{callee,arguments}=e{
    if let Expr::Variable(name)=callee.as_ref(){
     if let Some(value)=self.sequence_pattern_expr(name,arguments,locals,expected)?{return Ok(Some(value));}
+    if name == "__cel_format_values" {
+     let [pattern, values] = arguments.as_slice() else { return fail("format expects a template and arguments"); };
+     let values = self.expr(values, locals, None)?;
+     let ty = self.infer(&values, locals).and_then(|name| concrete(&name).ok())
+      .ok_or_else(|| Error("format requires a concrete argument type".into()))?;
+     return Ok(Some(Expr::Typed { ty, expression: Box::new(Expr::Call { callee: callee.clone(),
+      arguments: vec![self.expr(pattern, locals, Some("String"))?, values] }) }));
+    }
     if name==list_patterns::MATCH_EQUAL{
      let [left,right]=arguments.as_slice() else{return fail("pattern equality requires two operands");};
      let left=self.expr(left,locals,None)?;

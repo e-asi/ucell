@@ -445,3 +445,50 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
 
 额外允许最多 256 个调用方已有的 atom，适用于自定义标签和 Map 键。
 
+### `term:tuple_to_list/1`
+
+```cer
+tuple_to_list(value: Term): Result<Term, String>
+```
+
+保留元素次序和堆节点，将动态元组转换为动态列表。
+
+### `term:list_to_tuple/1`
+
+```cer
+list_to_tuple(value: Term): Result<Term, String>
+```
+
+保留元素次序和堆节点，将动态列表转换为动态元组。
+
+### `term:atom_to_binary/1`
+
+```cer
+atom_to_binary(value: atom): Binary
+```
+
+将 atom 名称编码为 UTF-8。
+
+### `term:binary_to_existing_atom/1`
+
+```cer
+binary_to_existing_atom(value: Binary): Result<atom, String>
+```
+
+查找已经存在的 atom，不创建新 atom。名字未知或编码无效则返回 Err。
+
+### `term:iolist_size/1`
+
+```cer
+iolist_size(value: Term): Result<u64, String>
+```
+
+计算嵌套动态列表中 Binary 和整数字节的总长度。合法整数字节为 0 到 255。
+
+### `term:iolist_to_binary/1`
+
+```cer
+iolist_to_binary(value: Term): Result<Binary, String>
+```
+
+按出现顺序将嵌套 iodata 合并为一个 Binary，超出运行时的字节预算返回 Err。

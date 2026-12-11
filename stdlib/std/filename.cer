@@ -125,3 +125,6 @@ pathtype(path: String): String ->
     if n >= 1 andalso is_sep(bytes[0]) -> return "absolute"; end,
     if n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]) -> return "absolute"; end,
     "relative".
+
+/// 将相对路径转换为配置 I/O 根目录下的宿主绝对路径，可用于显示。越出根目录返回 Err。
+absname(path: String): Result<String, String> -> std::fs::absname(path).

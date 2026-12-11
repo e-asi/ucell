@@ -7,6 +7,7 @@ use celc_parser::value_builtins::ValueBuiltin;
 mod crypto;
 mod re;
 mod term_wire;
+mod text_ops;
 mod zip;
 mod zlib;
 pub const MAX_BYTES:usize=512*1024;
@@ -641,6 +642,40 @@ pub fn pack_word(word: u64, little: bool) -> Result<[u8; 8]> {
 
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
+  (ValueBuiltin::UriNormalize,[s]) => Ok(success(text_ops::uri(text(s)?,None))),
+  (ValueBuiltin::UriResolve,[s,b]) => Ok(success(text_ops::uri(text(s)?,Some(text(b)?)))),
+  (ValueBuiltin::ReCompile,[p]) => Ok(success(re::prepare(text(p)?).map(|_| (**p).clone()))),
+  (ValueBuiltin::ReCaptures,[s,p,Value::U64(offset)]) => Ok(success(re::captures(text(s)?,text(p)?,*offset))),
+  (ValueBuiltin::HashInit,[a]) => Ok(success(crypto::initial(text(a)?).map(Value::bytes))),
+  (ValueBuiltin::HashUpdate,[s,b]) => Ok(success(crypto::resume(bytes(s)?,Some(bytes(b)?)).map(Value::bytes))),
+  (ValueBuiltin::HashFinal,[s]) => Ok(success(crypto::resume(bytes(s)?,None).map(Value::bytes))),
+  (ValueBuiltin::AtomBytes,[Value::Atom(a)]) => Ok(Value::bytes(a.as_str().as_bytes().to_vec())),
+  (ValueBuiltin::ExistingAtom,[data]) => Ok(success(std::str::from_utf8(bytes(data)?).ok()
+      .and_then(crate::atom::AtomId::existing).map(Value::Atom).ok_or_else(|| "unknown atom name".into()))),
+  (ValueBuiltin::TextSplit,[a,b,Value::Atom(mode)]) => text_ops::split(text(a)?, text(b)?, mode.as_str()),
+  (ValueBuiltin::TextReplace,[a,b,c,Value::Atom(mode)]) => text_ops::replace(text(a)?, text(b)?, text(c)?, mode.as_str()),
+  (ValueBuiltin::TextLexemes,[a,Value::Vector{elements,..}]) => text_ops::lexemes(text(a)?, elements.as_slice()),
+  (ValueBuiltin::TextInteger,[a]) => Ok(success(text_ops::number(text(a)?, false))),
+  (ValueBuiltin::TextFloat,[a]) => Ok(success(text_ops::number(text(a)?, true))),
+  (ValueBuiltin::UnicodeGraphemes,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeNext,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeLength,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeLower,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeUpper,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeFold,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeNfc,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::UnicodeNfd,[a]) => text_ops::unicode(builtin, text(a)?),
+  (ValueBuiltin::MathSqrt,[Value::Float(FloatValue::F64(bits))]) => text_ops::math(builtin, f64::from_bits(*bits)),
+  (ValueBuiltin::MathLog,[Value::Float(FloatValue::F64(bits))]) => text_ops::math(builtin, f64::from_bits(*bits)),
+  (ValueBuiltin::MathSin,[Value::Float(FloatValue::F64(bits))]) => text_ops::math(builtin, f64::from_bits(*bits)),
+  (ValueBuiltin::CalendarParse,[a,Value::Atom(unit)]) => Ok(success(text_ops::parse_time(text(a)?, unit.as_str()))),
+  (ValueBuiltin::CalendarFormat,[Value::I64(n),Value::Atom(unit)]) => Ok(success(text_ops::format_time(*n, unit.as_str()))),
+  (ValueBuiltin::TimeConvert,[Value::I64(n),Value::Atom(src),Value::Atom(dst)]) => Ok(success(text_ops::convert_time(*n, src.as_str(), dst.as_str()))),
+  (ValueBuiltin::BinaryEncodeInt,[Value::I64(n),Value::U64(base)]) => Ok(success(text_ops::integer_bytes(*n,*base))),
+  (ValueBuiltin::BinaryDecodeInt,[a,Value::U64(base)]) => Ok(success(text_ops::parse_integer(bytes(a)?,*base))),
+  (ValueBuiltin::BinaryUnsigned,[Value::U64(n),Value::Atom(order)]) => Ok(success(text_ops::unsigned(*n, order.as_str()))),
+  (ValueBuiltin::BinaryReadUnsigned,[a,Value::Atom(order)]) => Ok(success(text_ops::read_unsigned(bytes(a)?, order.as_str()))),
+  (ValueBuiltin::IolistSize|ValueBuiltin::IolistBytes,[Value::Vector{elements,..}]) => Ok(success(term_wire::iolist(elements, builtin==ValueBuiltin::IolistBytes))),
   (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::bytes))),
   (ValueBuiltin::TermDecodeTokens,[Value::Bytes(bytes),Value::Vector{elements,..}])=>Ok(success(term_wire::decode(bytes,elements))),
   (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode |

@@ -10,6 +10,7 @@ pub mod ordered_map;
 pub mod codecs;
 pub mod const_table;
 pub mod heap_codec;
+mod format_values;
 pub mod owned_boundary;
 pub mod http;
 pub mod value_wire;

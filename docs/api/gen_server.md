@@ -3,6 +3,9 @@
 OTP `GenServer` 通用有状态服务契约与辅助模块。
 使用 `gen_server:call(actor, Actor::Handler(args))` 发起类型化请求，返回 `Result<R, CallError>`。
 可传入第三个参数指定超时毫秒数，默认 5000 毫秒。编译器根据消息构造器推导回复类型。
+`cast(actor, Actor::Message(...))` 投递后返回，`send_request(actor, message)` 返回供 receive 等待的 Ref。
+receive_response(ref, timeout_ms) 从原请求推导回复类型，超时保留 Ref 以供再次等待。
+这些入口由编译器根据 Actor 消息的实际类型展开。
 
 ## 导出类型
 
@@ -122,4 +125,3 @@ finish_call<R>(pending: Ref, raw: Result<Option<R>, String>): Result<R, CallErro
 ```
 
 完成一次调用，超时后取消等待中的请求。需要保留 Ref 以接收迟到回复时可使用 unwrap_call_result。
-

@@ -9,6 +9,8 @@ actor-profile = []
 native-memory-audit = ["cel-value-runtime/native-memory-audit"]
 
 [dependencies]
+glob = "0.3"
+redb = "3"
 cel-timer = { path = "../cel-timer" }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 cel-table = { path = "../cel-table" }
@@ -24,6 +26,7 @@ http = "1"
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
+cap-std = "3"
 celc-parser = { path = "../celc-parser" }
 celc-mir = { path = "../celc-mir" }
 cel-code-lifetime = { path = "../cel-code-lifetime" }

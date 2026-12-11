@@ -29,3 +29,14 @@ replace_all(subject: String, pattern: String, replacement: String): Result<Strin
 /// 按正则切分字符串，对应 Erlang `re:split/2`。
 split(subject: String, pattern: String): Result<Vec<String>, String> ->
     std::re::split(subject, pattern).
+
+/// 捕获模式可跨调用复用。语法采用 Rust regex 的 Unicode 正则子集，支持命名组。
+/// 反向引用与前后查找会返回编译错误。
+struct Pattern { source: String }
+
+/// 验证并缓存捕获模式。模式最长 4096 字节。
+compile(pattern: String): Result<Pattern, String> -> Ok(Pattern { source: std::re::compile(pattern)? }).
+
+/// 从 UTF-8 字节边界 offset 查找。第零组是整段匹配，未参与匹配的组为 None。
+run(subject: String, pattern: Pattern, offset: u64): Result<Option<Vec<Option<{u64, u64}>>>, String> ->
+    std::re::captures(subject, pattern.source, offset).

@@ -144,7 +144,10 @@ struct ActorEnv{
  local:std::sync::OnceLock<crate::local_actor::Handle>,
  gate:Arc<release::Gate>,
 }
+mod pg;
 pub(crate) struct Owner{
+ pub(crate) pg:Mutex<pg::Groups>,
+ pg_active:AtomicBool,
  env:Arc<ActorEnv>,
  concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
@@ -416,7 +419,7 @@ impl Service{
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
-  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -1331,7 +1334,14 @@ impl ScheduledActor{
   let mutex_wait=if let Some((module,op,output))=celc_async_mir::builtins::concurrent_operation(&request.callee){
    if !crate::concurrent::accepts(output,request.result_shape.as_deref()){return Err(invalid("shared resource effect reply signature mismatch"));}
    let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
-   let action=if module=="process_dict"{
+   let action=if module=="pg" {
+    self.owner.upgrade().ok_or_else(||"VM stopped".to_owned()).and_then(|owner|{
+     if matches!(op,"join"|"monitor"|"monitor_scope"){owner.pg_active.store(true,Ordering::Release);}
+     lock(&owner.pg).run(&owner,self.id,op,&request.arguments)
+    }).map(crate::concurrent::Action::Reply)
+   }else if module=="sys" {
+    self.inspect_actor(state,op,&request.arguments).map(crate::concurrent::Action::Reply)
+   }else if module=="process_dict"{
     crate::process_dict::execute(&mut state.process_dict,op,&mut request.arguments).map(crate::concurrent::Action::Reply)
    }else{
     let expected_shape = request.result_shape.as_deref().or_else(|| matches!(output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));

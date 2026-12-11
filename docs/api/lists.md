@@ -244,3 +244,130 @@ keyreplace<K, V>(key: K, list: Vec<{K, V}>, replacement: {K, V}): Vec<{K, V}>
 
 替换二元组列表中首个匹配键的条目，对应 Erlang `lists:keyreplace/4`。
 
+### `lists:map/2`
+
+```cer
+map<A, B>(f: Fn<A, B>, xs: Vec<A>): Vec<B>
+```
+
+从左到右转换向量元素，结果保持输入顺序。
+
+### `lists:filter/2`
+
+```cer
+filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T>
+```
+
+保留使谓词为真的元素。
+
+### `lists:foldl/3`
+
+```cer
+foldl<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A
+```
+
+从左到右折叠，回调接收元素和累加值。空输入返回初值。
+
+### `lists:foldr/3`
+
+```cer
+foldr<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A
+```
+
+从右到左折叠，回调的元素参数仍在累加值之前。
+
+### `lists:foreach/2`
+
+```cer
+foreach<T>(f: Fn<T, void>, xs: Vec<T>): void
+```
+
+按输入顺序调用副作用回调。
+
+### `lists:any/2`
+
+```cer
+any<T>(pred: Fn<T, bool>, xs: Vec<T>): bool
+```
+
+遇到首个满足谓词的元素就返回 true，空输入返回 false。
+
+### `lists:all/2`
+
+```cer
+all<T>(pred: Fn<T, bool>, xs: Vec<T>): bool
+```
+
+遇到首个不满足谓词的元素就返回 false，空输入返回 true。
+
+### `lists:partition/2`
+
+```cer
+partition<T>(pred: Fn<T, bool>, xs: Vec<T>): {Vec<T>, Vec<T>}
+```
+
+返回满足和不满足谓词的两个向量，各自保留原顺序。
+
+### `lists:flatmap/2`
+
+```cer
+flatmap<A, B>(f: Fn<A, Vec<B>>, xs: Vec<A>): Vec<B>
+```
+
+拼接每个输入经回调产生的向量。
+
+### `lists:filtermap/2`
+
+```cer
+filtermap<A, B>(f: Fn<A, Option<B>>, xs: Vec<A>): Vec<B>
+```
+
+回调返回 Some(y) 时保留 y，返回 None 时跳过该项。
+
+### `lists:search/2`
+
+```cer
+search<T>(pred: Fn<T, bool>, xs: Vec<T>): Option<T>
+```
+
+返回首个匹配元素，空向量或全部失配返回 None。
+
+### `lists:takewhile/2`
+
+```cer
+takewhile<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T>
+```
+
+取连续满足谓词的前缀，首个失配处停止。
+
+### `lists:dropwhile/2`
+
+```cer
+dropwhile<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T>
+```
+
+跳过满足谓词的前缀，保留从首个失配处开始的所有元素。
+
+### `lists:sort/2`
+
+```cer
+sort<T>(before: Fn<T, T, bool>, xs: Vec<T>): Vec<T>
+```
+
+按比较函数稳定排序。before(a,b) 在 a 应排在 b 前面或两者相等时返回 true。
+
+### `lists:keysort/2`
+
+```cer
+keysort<K, V>(position: u64, xs: Vec<{K, V}>): Result<Vec<{K, V}>, String>
+```
+
+按类型化二元组的第 1 或第 2 个字段稳定排序，其他下标返回 Err。
+
+### `lists:length/1`
+
+```cer
+length<T>(items: Vec<T>): u64
+```
+
+返回 Vec 中的元素数量，为常量时间。

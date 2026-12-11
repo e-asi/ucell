@@ -118,3 +118,18 @@ temporary_child(id: String): ChildSpec
 
 构造临时子进程规格（退出后不重启）。
 
+### `supervisor:which_children/1`
+
+```cer
+which_children(parent: u64): Result<Vec<{u64, u64, String}>, String>
+```
+
+返回子项 ID、当前 Actor ID 和阶段。重启等待期间当前 Actor ID 为零。
+
+### `supervisor:count_children/1`
+
+```cer
+count_children(parent: u64): Result<{u64, u64}, String>
+```
+
+返回同一时刻已登记的子项总数和处于 ready 阶段的数量。

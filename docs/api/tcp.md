@@ -367,3 +367,50 @@ passive(socket: u64): Result<bool, String>
 
 停止主动读取，正在组装的半包仍可从连接读取。已完成事件继续投递，驱动队列排空后可被动读取或移交控制权。
 
+### `tcp:write_vectored/2`
+
+```cer
+write_vectored(socket: u64, chunks: Vec<Binary>): Result<u64, String>
+```
+
+按顺序写入所有分段，返回总字节数。
+
+### `tcp:write_vectored_timeout/3`
+
+```cer
+write_vectored_timeout(socket: u64, chunks: Vec<Binary>, timeout_ms: u64): Result<u64, String>
+```
+
+按顺序写入所有分段，返回总字节数。 等待上限由 timeout_ms 指定。
+
+### `tcp:recv_frames/3`
+
+```cer
+recv_frames(socket: u64, max_bytes: u64, max_messages: u64): Result<Option<Vec<Binary>>, String>
+```
+
+批量读取四字节大端长度帧，正常 EOF 返回 None。
+
+### `tcp:recv_frames_timeout/4`
+
+```cer
+recv_frames_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64): Result<Option<Vec<Binary>>, String>
+```
+
+批量读取四字节大端长度帧，正常 EOF 返回 None。 等待上限由 timeout_ms 指定。
+
+### `tcp:send_frames/2`
+
+```cer
+send_frames(socket: u64, messages: Vec<Binary>): Result<u64, String>
+```
+
+批量发送四字节大端长度帧。
+
+### `tcp:send_frames_timeout/3`
+
+```cer
+send_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64): Result<u64, String>
+```
+
+批量发送四字节大端长度帧。 等待上限由 timeout_ms 指定。

@@ -53,6 +53,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
 struct ExtractedComments {
     module_doc: String,
     item_docs: HashMap<String, String>,
+    by_line: HashMap<u32, String>,
 }
 
 /// Extract `//!` module docs and `///` doc comments attached to declarations.
@@ -61,7 +62,8 @@ fn extract_comments(source: &str) -> ExtractedComments {
     let mut item_docs: HashMap<String, String> = HashMap::new();
     let mut pending: Vec<String> = Vec::new();
 
-    for raw_line in source.lines() {
+    let mut by_line = HashMap::new();
+    for (line, raw_line) in source.lines().enumerate() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("//!") {
             module_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
@@ -76,14 +78,16 @@ fn extract_comments(source: &str) -> ExtractedComments {
         }
         if !pending.is_empty() {
             if let Some(name) = decl_name_from_line(trimmed) {
-                item_docs.insert(name, pending.join("\n"));
+                let comment = pending.join("\n");
+                by_line.insert(line as u32 + 1, comment.clone());
+                item_docs.insert(name, comment);
             }
             pending.clear();
         }
     }
     ExtractedComments {
         module_doc: module_lines.join("\n"),
-        item_docs,
+        item_docs, by_line,
     }
 }
 
@@ -164,7 +168,7 @@ fn format_fn_sig(f: &Function) -> String {
         .as_ref()
         .map(format_type)
         .unwrap_or_else(|| "void".into());
-    format!("{}{}({}): {}", f.name, generics, params.join(", "), ret)
+    format!("{}{}({}): {}", celc_parser::call_lowering::base_name(&f.name), generics, params.join(", "), ret)
 }
 
 fn render_module_md(mod_name: &str, program: &Program, comments: &ExtractedComments) -> (String, usize, usize) {
@@ -271,15 +275,19 @@ fn render_module_md(mod_name: &str, program: &Program, comments: &ExtractedComme
         md.push_str("## 导出函数\n\n");
         for f in &pub_fns {
             let sig = format_fn_sig(f);
-            md.push_str(&format!("### `{mod_name}:{}/{}`\n\n", f.name, f.params.len()));
+            let name = celc_parser::call_lowering::base_name(&f.name);
+            md.push_str(&format!("### `{mod_name}:{name}/{}`\n\n", f.params.len()));
             md.push_str(&format!("```cer\n{sig}\n```\n\n"));
-            if let Some(doc) = comments.item_docs.get(&f.name) {
+            let doc = program.spans.get(&f.name).and_then(|s|comments.by_line.get(&s.decl.line)).or_else(|| comments.item_docs.get(&f.name));
+            if let Some(doc) = doc {
                 md.push_str(doc);
                 md.push_str("\n\n");
             }
         }
     }
 
+    md.truncate(md.trim_end().len());
+    md.push('\n');
     (md, pub_types.len(), pub_fns.len())
 }
 
@@ -356,8 +364,10 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
 
     for (mod_name, (md, type_cnt, fn_cnt, summary)) in &rendered {
         let file_name = format!("{mod_name}.md");
-        fs::write(out_dir.join(&file_name), md)
-            .map_err(|e| format!("cannot write {file_name}: {e}"))?;
+        let path = out_dir.join(&file_name);
+        if !fs::read_to_string(&path).is_ok_and(|old| old.trim_end() == md.trim_end()) {
+            fs::write(&path, md).map_err(|e| format!("cannot write {file_name}: {e}"))?;
+        }
         index.push_str(&format!(
             "| [`{mod_name}`]({file_name}) | {type_cnt} | {fn_cnt} | {summary} |\n"
         ));

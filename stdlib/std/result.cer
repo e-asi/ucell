@@ -36,3 +36,15 @@ err<T, E>(res: Result<T, E>): Option<E> ->
         Ok(_) -> None;
         Err(e) -> Some(e)
     end.
+
+/// 转换成功值，原样传播错误。
+map<T, U, E>(f: Fn<T, U>, value: Result<T, E>): Result<U, E> ->
+    case value of Ok(x) -> Ok(f(x)); Err(e) -> Err(e) end.
+
+/// 转换错误值，原样传播成功结果。
+map_err<T, E, F>(f: Fn<E, F>, value: Result<T, E>): Result<T, F> ->
+    case value of Ok(x) -> Ok(x); Err(e) -> Err(f(e)) end.
+
+/// 将成功值传给下一步可能失败的操作。
+and_then<T, U, E>(f: Fn<T, Result<U, E>>, value: Result<T, E>): Result<U, E> ->
+    case value of Ok(x) -> f(x); Err(e) -> Err(e) end.

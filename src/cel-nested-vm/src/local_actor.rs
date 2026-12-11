@@ -812,6 +812,9 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
  Ok(())
 }
 fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Command>,node:Option<cel_distributed::rpc_node::Node>){
+ if let (Some(owner),Some(node))=(owner.upgrade(),node.as_ref()){
+  crate::lock(&owner.pg).attach(node.endpoint.handle());
+ }
  let mut references=references::State::new(mailbox,node.as_ref().map(|node|handle.bind_node_handle(node.endpoint.handle())));
  let mut pending=VecDeque::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
  let mut timers=ActorTimers::new();
@@ -821,7 +824,8 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
    Ok(Command::Job(job))=>Some(job),
    Ok(Command::Wake)=>{handle.shared.wake_pending.store(false,Ordering::Release);None},
    Ok(Command::AttachNode(node,root,reply))=>{
-    let attached=references.attach_node(handle.bind_node_handle(node),root);
+    let attached=references.attach_node(handle.bind_node_handle(node.clone()),root);
+    if attached.is_ok(){if let Some(owner)=owner.upgrade(){crate::lock(&owner.pg).attach(node);}}
     let _=reply.try_send(attached);None
    },
    Ok(Command::BindExport(address,root,reply))=>{let _=reply.try_send(references.bind_export(address,root));None},

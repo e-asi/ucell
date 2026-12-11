@@ -5,6 +5,49 @@
 整行存储完整的 `struct` 或 `tuple` 对象（主键位于行内），支持复合元组主键、动态 `Term` 列、
 编译期字段下标 `#StructType.field`、同键无写锁原子计数与标量列更新，以及分片内就地过滤下推。
 
+## 导出类型
+
+### `struct VersionedRow`
+
+```cer
+struct VersionedRow { version: u64, row: Term }
+```
+
+`lookup_versioned_row/2` 的类型化返回行：显式拆出单调版本号与整行 `Term`。
+
+### `struct SelectPage`
+
+```cer
+struct SelectPage { rows: Vec<Term>, continuation: Option<u64> }
+```
+
+`select_page/4` 的分页返回结果：`continuation` 为 `None` 表示已扫描完表。
+
+### `struct Info`
+
+```cer
+struct Info { size: u64, used_bytes: u64, owner: u64 }
+```
+
+行数、负载字节和表主。三个读数分别读取，并发写入时可能来自不同瞬间。
+
+### `struct Continuation`
+
+```cer
+struct Continuation { table: u64, filter: String, limit: u64, position: u64 }
+```
+
+公开的 ets:select 调用与 select_rows 同义，select 在 Cel 表达式中也用于异步等待。
+当前查询的过滤条件、每页上限和下一页位置。游标属于原表。
+
+### `struct Page`
+
+```cer
+struct Page { rows: Vec<Term>, next: Option<Continuation> }
+```
+
+匹配行和可选后续查询。
+
 ## 导出函数
 
 ### `ets:new/3`
@@ -163,6 +206,12 @@ lookup(table: u64, key: Term): Result<Option<Term>, String>
 lookup_versioned(table: u64, key: Term): Result<Option<Term>, String>
 ```
 
+### `ets:lookup_versioned_row/2`
+
+```cer
+lookup_versioned_row(table: u64, key: Term): Result<Option<VersionedRow>, String>
+```
+
 ### `ets:lookup_element/3`
 
 ```cer
@@ -317,6 +366,12 @@ select_filter(table: u64, filter: String, limit: u64): Result<Vec<Term>, String>
 
 下推过滤表达式在分片读锁内就地匹配。
 
+### `ets:select_page/4`
+
+```cer
+select_page(table: u64, filter: String, limit: u64, cursor: u64): Result<SelectPage, String>
+```
+
 ### `ets:select_count_filter/2`
 
 ```cer
@@ -329,7 +384,97 @@ select_count_filter(table: u64, filter: String): Result<u64, String>
 select_delete_filter(table: u64, filter: String): Result<u64, String>
 ```
 
-## 类型化版本查询与分页扫描
+### `ets:foldl/3`
 
-- `lookup_versioned_row(table: u64, key: Term) -> Result<Option<VersionedRow>, String>`：返回强类型 `VersionedRow { version: u64, row: Term }`，调用方无需手动拆包即可配合 `compare_exchange(table, vr.version, next_row)` 实现无锁乐观并发更新。
-- `select_page(table: u64, filter: String, limit: u64, cursor: u64) -> Result<SelectPage, String>`：返回 `SelectPage { rows: Vec<Term>, continuation: Option<u64> }`。首次传 `cursor = 0`，当 `continuation` 为 `Some(next)` 时继续传入 `next` 拉取下一页，返回 `None` 表示扫描完成。支持全部四种表（`set` / `ordered_set` / `bag` / `duplicate_bag`）。
+```cer
+foldl<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String>
+```
+
+从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。
+
+### `ets:foldr/3`
+
+```cer
+foldr<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String>
+```
+
+反向遍历 tab2list 返回的行，空表返回 initial。
+
+### `ets:info/1`
+
+```cer
+info(table: u64): Result<Info, String>
+```
+
+获取表的基本信息，遵循现有表访问权限。
+
+### `ets:info/2`
+
+```cer
+info(table: u64, item: atom): Result<u64, String>
+```
+
+单独读取 size、used_bytes 或 owner，未知项目返回 Err。字节数使用 Cel 的统计单位。
+
+### `ets:select_rows/2`
+
+```cer
+select_rows(table: u64, filter: String): Result<Vec<Term>, String>
+```
+
+按 Cel 行过滤表达式返回所有匹配行。* 匹配任意行，列条件使用已有 select_filter 语法。
+
+### `ets:select_rows/3`
+
+```cer
+select_rows(table: u64, filter: String, limit: u64): Result<Page, String>
+```
+
+读取第一页。limit 为零返回 Err。
+
+### `ets:select_rows/1`
+
+```cer
+select_rows(cursor: Continuation): Result<Page, String>
+```
+
+继续读取同一查询。扫描期间的并发更新采用底层 select_page 的可见性。
+
+### `ets:match_object/2`
+
+```cer
+match_object(table: u64, pattern: Term): Result<Vec<Term>, String>
+```
+
+在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。
+Map 模式只要求列出的键存在。返回完整行。
+
+### `ets:matches_object/2`
+
+```cer
+matches_object(pattern: Term, value: Term): Result<bool, String>
+```
+
+判断一个动态值是否满足 match_object 的模式。
+
+### `ets:is_match_variable/1`
+
+```cer
+is_match_variable(name: atom): bool
+```
+
+OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。
+
+### `ets:bind_object/3`
+
+```cer
+bind_object(pattern: Term, value: Term, bindings: Map<atom, Binary>): Result<Option<Map<atom, Binary>>, String>
+```
+
+### `ets:bind_sequence/3`
+
+```cer
+bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom, Binary>): Result<Option<Map<atom, Binary>>, String>
+```
+
+按字段顺序传递同一组变量绑定，遇到不匹配立即停止。

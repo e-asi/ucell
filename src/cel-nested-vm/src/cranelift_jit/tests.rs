@@ -681,6 +681,11 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 ("std::binary::encode_utf8_char", 0) => 65,
                 _ => 0,
             }),
+            "atom" => Value::Atom(match name {
+                "std::text::split" | "std::text::replace" | "std::string::split" | "std::string::replace" => "all",
+                "std::calendar::parse_rfc3339" | "std::calendar::format_rfc3339" | "std::time::convert" => "second",
+                _ => "big",
+            }.into()),
             "f64" => Value::Float(FloatValue::F64(1.25f64.to_bits())),
             "i64" => Value::I64(-5),
             "bool" => Value::Bool(true),
@@ -719,11 +724,13 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 _ => r#"{"x":"1"}"#,
             }),
             "Vec" => {
-                let value = if name == "std::term::encode_tokens" {
+                let value = if matches!(name,"std::term::encode_tokens" | "std::term::iolist_size" | "std::term::iolist_to_binary") {
                     return Value::Vector { capacity: 1, elements: vec![Value::Ok(Box::new(Value::Record(vec![
-                        Value::U64(0), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
+                        Value::U64(8), Value::U64(0), Value::I64(0), Value::Float(FloatValue::F64(0)),
                         Value::Atom("nil".into()), Value::Text(String::new()), Value::Bytes(vec![].into()),
                     ])))].into() };
+                } else if ty.arguments[0].name=="String" {
+                    Value::Text("x".into())
                 } else if name == "std::term::decode_tokens" {
                     Value::Atom("ok".into())
                 } else if name == "std::binary::concat_parts" {

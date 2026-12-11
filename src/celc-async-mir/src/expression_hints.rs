@@ -70,6 +70,15 @@ impl<'a> Hints<'a>{
      "str_find"=>Some(Type{name:"Option".into(),arguments:vec![plain("u64")]}),
      _=>expected.cloned(),
     })},
+  // A tuple has no nominal declaration. Preserve each field type when
+  // suspensions or `?` cause a tuple literal to be saved in a temporary.
+  Expr::Record { name, fields } if name == ast::TUPLE_TYPE => {
+   if let Some(tuple) = expected.filter(|ty| ty.name == *name && ty.arguments.len() == fields.len()) {
+    return Some(tuple.clone());
+   }
+   let arguments = fields.iter().map(|(_, value)| self.ty(value, None)).collect::<Option<_>>()?;
+   Some(Type { name: name.clone(), arguments })
+  },
   Expr::Record{name,..}=>Some(plain(name)),
   Expr::Field{base,name}=>if matches!(bare(base),Expr::Variable(n)if n=="state"){self.actor_fields.get(name).cloned()}else{self.ty(base,None).and_then(|owner|self.field(&owner.name,name))},
   Expr::Index{base,..}=>child(self.ty(base,None).as_ref(),0),

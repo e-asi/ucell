@@ -1,74 +1,102 @@
-//! 仿 Erlang `pg`（Process Groups）的命名分组注册与广播成员管理模块（纯 `.cer`）。
+//! 可见节点共享的进程组。成员身份为 {节点名, 节点实例号, Actor ID}，本地加入和退出接受 Actor ID。
+//! 跨节点在读取或轮询时异步同步。节点断连后移除其成员，重连时重新获取快照。
 module pg.
-export [Scope, new/0, join/3, leave/3, get_members/2, which_groups/1, member_count/2, has_member/3].
+export_all.
 
-/// 进程/服务分组作用域，按组名维护成员列表。
-struct Scope<T> { groups: Map<String, Vec<T>> }
+/// 启动命名作用域，可重复调用。默认作用域 'pg' 按需建立。
+start(scope: atom): Result<bool,String> -> std::pg::start(scope).
 
-/// 创建空分组作用域，对应 Erlang `pg:start/1` 的初始状态。
-new<T>(): Scope<T> ->
-    Scope { groups: map:new() }.
+/// 可一次加入或退出一个本地 Actor ID，或一组可含重复项的 ID。
+trait Members {
+    ids(value: Self): Result<Vec<u64>,String>;
+}
 
-/// 将成员加入指定分组（同一成员可重复加入或去重，此处保持去重），对应 Erlang `pg:join/3`。
-join<T>(scope: Scope<T>, group: String, member: T): Scope<T> ->
-    out = clone(scope),
-    members: Vec<T> = case map:get(out.groups, clone(group)) of
-        Some(xs) -> xs;
-        None -> vec:new()
-    end,
-    n = len(members),
-    exists = false,
-    i: u64 = 0,
-    while i < n {
-        if members[i] == member -> exists = true end
-        i += 1;
-    },
-    if not exists -> vec:push(members, member) end,
-    map:put(out.groups, group, members),
-    out.
+impl Members for u64 {
+    ids(value: Self): Result<Vec<u64>,String> -> xs: Vec<u64> = vec:new(), vec:push(xs,value), Ok(xs).
+}
 
-/// 将成员从指定分组移除，组为空时自动清理组键，对应 Erlang `pg:leave/3`。
-leave<T>(scope: Scope<T>, group: String, member: T): Scope<T> ->
-    out = clone(scope),
-    case map:get(out.groups, clone(group)) of
-        Some(xs) -> {
-            kept: Vec<T> = vec:new();
-            n = len(xs);
-            i: u64 = 0;
-            while i < n {
-                if xs[i] != member -> vec:push(kept, clone(xs[i])) end
-                i += 1;
-            }
-            if len(kept) == 0 -> map:remove(out.groups, group);
-               _ -> map:put(out.groups, group, kept)
-            end
-        };
-        None -> {}
-    end,
-    out.
+impl Members for Vec<u64> {
+    ids(value: Self): Result<Vec<u64>,String> -> Ok(value).
+}
 
-/// 查询指定分组的所有成员，对应 Erlang `pg:get_members/2`。
-get_members<T>(scope: Scope<T>, group: String): Vec<T> ->
-    case map:get(scope.groups, group) of
-        Some(xs) -> xs;
-        None -> vec:new()
-    end.
+/// 返回当前 Actor 在进程组中的身份，包括节点实例号。
+self_pid(): Result<{String,u64,u64},String> -> std::pg::self_pid().
 
-/// 返回当前所有非空分组名，对应 Erlang `pg:which_groups/1`。
-which_groups<T>(scope: Scope<T>): Vec<String> ->
-    [g || g := _ <- scope.groups].
+impl Members for {String,u64,u64} {
+    ids(value: Self): Result<Vec<u64>,String> ->
+        {name,epoch,id}=value, {here,instance,_}=self_pid()?,
+        if name!=here orelse epoch!=instance -> return Err("expected a local pg member"); end,
+        xs:Vec<u64>=vec:new(), vec:push(xs,id), Ok(xs).
+}
 
-/// 返回指定分组的成员数量。
-member_count<T>(scope: Scope<T>, group: String): u64 ->
-    len(get_members(scope, group)).
+impl Members for Vec<{String,u64,u64}> {
+    ids(value: Self): Result<Vec<u64>,String> ->
+        {here,instance,_}=self_pid()?, xs:Vec<u64>=vec:new(),
+        for entry in value {
+            {name,epoch,id}=entry;
+            if name!=here orelse epoch!=instance -> return Err("expected local pg members"); end
+            vec:push(xs,id);
+        }, Ok(xs).
+}
 
-/// 判断成员是否在指定分组中。
-has_member<T>(scope: Scope<T>, group: String, member: T): bool ->
-    xs = get_members(scope, group),
-    n = len(xs),
-    i: u64 = 0,
-    while i < n {
-        if xs[i] == member -> return true; end
-        i += 1;
-    },
-    false.
+/// 在默认作用域加入一次。
+join<T:Members>(group: String, pid: T): Result<bool,String> -> join('pg',group,pid).
+
+/// 将存活的本地 Actor 加入组。重复加入会产生多个成员记录。
+join<T:Members>(scope: atom, group: String, pid: T): Result<bool,String> -> std::pg::join(scope,group,Members::ids(pid)?).
+
+/// 从默认组退出一次。
+leave<T:Members>(group: String, pid: T): Result<bool,String> -> leave('pg',group,pid).
+
+/// 仅撤销一次加入，未加入时返回 Ok(false)。最后一个成员退出后组消失。
+leave<T:Members>(scope: atom, group: String, pid: T): Result<bool,String> -> std::pg::leave(scope,group,Members::ids(pid)?).
+
+/// 查询默认作用域的成员。
+get_members(group: String): Result<Vec<{String,u64,u64}>,String> -> get_members('pg',group).
+
+/// 查询命名作用域成员，结果保留重复项，缺组返回空向量。
+get_members(scope: atom, group: String): Result<Vec<{String,u64,u64}>,String> -> std::pg::members(scope,group).
+
+/// 列出默认作用域的现有组。
+which_groups(): Result<Vec<String>,String> -> which_groups('pg').
+
+/// 列出非空组名。
+which_groups(scope: atom): Result<Vec<String>,String> -> std::pg::groups(scope).
+
+/// 成员次数包含重复加入。
+member_count(scope: atom, group: String): Result<u64,String> -> Ok(len(get_members(scope,group)?)).
+
+/// 检查指定本地 Actor 是否至少加入一次。
+has_member(scope: atom, group: String, pid: u64): Result<bool,String> ->
+    xs = get_local_members(scope,group)?, Ok(lists:member(pid,xs)).
+
+/// 在获取成员快照的同时订阅后续变更，返回监视句柄和快照。
+monitor(scope: atom, group: String): Result<{u64,Vec<{String,u64,u64}>},String> -> std::pg::monitor(scope,group).
+
+/// 获取整作用域的组快照，后续通知通过 poll/1 按顺序读取。
+monitor_scope(scope: atom): Result<{u64,Vec<{String,Vec<{String,u64,u64}>}>},String> -> std::pg::monitor_scope(scope).
+
+/// 取一条通知 {join 或 leave, 组名, 成员身份, 次数}。无变更返回 None。
+/// 监视者落后超过日志容量时返回 Err，此时应重新订阅并取新快照。
+poll(reference: u64): Result<Option<{String,String,{String,u64,u64},u64}>,String> -> std::pg::poll(reference).
+
+/// 取消当前 Actor 的订阅，监视者退出时自动取消。
+demonitor(reference: u64): Result<bool,String> -> std::pg::demonitor(reference).
+
+/// 查询默认作用域中本节点的组成员。
+get_local_members(group: String): Result<Vec<u64>,String> -> std::pg::local_members('pg',group).
+
+/// 查询指定作用域中本节点的组成员。
+get_local_members(scope: atom, group: String): Result<Vec<u64>,String> -> std::pg::local_members(scope,group).
+
+/// 列出默认作用域中有本地成员的组。
+which_local_groups(): Result<Vec<String>,String> -> std::pg::local_groups('pg').
+
+/// 列出指定作用域中有本地成员的组。
+which_local_groups(scope: atom): Result<Vec<String>,String> -> std::pg::local_groups(scope).
+
+/// 订阅默认作用域的一个组，同时取得成员快照。
+monitor(group: String): Result<{u64,Vec<{String,u64,u64}>},String> -> std::pg::monitor('pg',group).
+
+/// 订阅默认作用域，返回组快照和后续通知的句柄。
+monitor_scope(): Result<{u64,Vec<{String,Vec<{String,u64,u64}>}>},String> -> monitor_scope('pg').

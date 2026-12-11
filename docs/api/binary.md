@@ -228,3 +228,74 @@ longest_common_suffix(a: Binary, b: Binary): u64
 
 返回两个二进制的最长公共后缀字节数，对应 Erlang `binary:longest_common_suffix/1`。
 
+### `binary:integer_to_binary/1`
+
+```cer
+integer_to_binary(value: i64): Result<Binary, String>
+```
+
+将 i64 转为指定进制的 ASCII 数字，支持 2–36。 默认使用 10。
+
+### `binary:integer_to_binary/2`
+
+```cer
+integer_to_binary(value: i64, base: u64): Result<Binary, String>
+```
+
+将 i64 转为指定进制的 ASCII 数字，支持 2–36。
+
+### `binary:binary_to_integer/1`
+
+```cer
+binary_to_integer(value: Binary): Result<i64, String>
+```
+
+严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。 默认使用 10。
+
+### `binary:binary_to_integer/2`
+
+```cer
+binary_to_integer(value: Binary, base: u64): Result<i64, String>
+```
+
+严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。
+
+### `binary:encode_unsigned/1`
+
+```cer
+encode_unsigned(value: u64): Result<Binary, String>
+```
+
+以最短字节序列编码无符号整数，零编码为单字节零。 默认使用 'big'。
+
+### `binary:encode_unsigned/2`
+
+```cer
+encode_unsigned(value: u64, order: atom): Result<Binary, String>
+```
+
+以最短字节序列编码无符号整数，零编码为单字节零。
+
+### `binary:decode_unsigned/1`
+
+```cer
+decode_unsigned(value: Binary): Result<u64, String>
+```
+
+按字节序解析无符号整数，超出 u64 时返回 Err。 默认使用 'big'。
+
+### `binary:decode_unsigned/2`
+
+```cer
+decode_unsigned(value: Binary, order: atom): Result<u64, String>
+```
+
+按字节序解析无符号整数，超出 u64 时返回 Err。
+
+### `binary:match/2`
+
+```cer
+match(subject: Binary, pattern: Binary): Option<{u64, u64}>
+```
+
+返回首个非空模式的字节偏移和长度。空模式或未命中均返回 None。

@@ -65,6 +65,7 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --control-stdin           serve-node local :info/:stop input (off; EOF is ignored)
   --async                  legacy explicit snippet mode (suspension is inferred)
   --actor NAME --handler NAME_OR_ID [--arg CONSTANT]...
+  --allow-env NAME          expose a named environment variable to os:getenv (repeatable)
   --io-root DIR             set file I/O root directory (default: .); I/O is enabled by default
   --no-io                   disable file and network I/O (--allow-io is kept for compatibility)
   --check                  compile/verify only, without starting the VM
@@ -129,7 +130,7 @@ struct Arguments{
 fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
  let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
- let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut allow_io=true;
+ let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut exposed_env=std::collections::HashMap::new();let mut allow_io=true;
  let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
  let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
  let mut heartbeat=None;let mut node_dead=None;
@@ -247,12 +248,16 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       _=>unreachable!(),
      }
     },
-    "--actor"|"--handler"|"--arg"|"--io-root"|"--request"|"--module-root"=>{
+    "--actor"|"--handler"|"--arg"|"--io-root"|"--allow-env"|"--request"|"--module-root"=>{
      index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?.clone();
      match value.as_str(){
       "--actor"=>{if actor.replace(argument).is_some(){return Err("duplicate --actor".into());}},
       "--handler"=>{if handler.replace(argument).is_some(){return Err("duplicate --handler".into());}},
       "--arg"=>{call_args.push(argument);},
+      "--allow-env"=>{
+       if argument.is_empty()||argument.contains(['=', '\0']){return Err("invalid environment variable name".into());}
+       if let Ok(value)=std::env::var(&argument){exposed_env.insert(argument.to_owned(),value);}
+      }
       "--io-root"=>io_root=Some(std::path::PathBuf::from(argument)),
       "--module-root"=>{if result.module_root.replace(std::path::PathBuf::from(argument)).is_some(){return Err("duplicate --module-root".into());}},
       "--request"=>{result.request_checks.push(argument);},
@@ -377,7 +382,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  }
  if io_root.is_some()&&!allow_io{return Err("--io-root cannot be combined with --no-io".into());}
  if result.runtime.max_actors==0{return Err("--max-actors must be >=1".into());}
- if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
+ if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{stderr_limit:result.options.max_output_bytes,environment:exposed_env,stdin_enabled:matches!(result.command.as_str(),"run"|"run-project"|"eval"),root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
  Ok(result)
 }

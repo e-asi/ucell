@@ -89,3 +89,45 @@ lower_ascii(text: String): String -> std::text::lower_ascii(text).
 
 /// 将 ASCII 小写字母转为大写，保留其他字符。
 upper_ascii(text: String): String -> std::text::upper_ascii(text).
+
+/// 按字面分隔符在首处切分。空分隔符保留原字符串。
+split(s: String, separator: String): Vec<String> -> split(s, separator, 'leading').
+
+/// direction 可取 'leading'、'trailing' 或 'all'，保留边界处的空片段。
+split(s: String, separator: String, direction: atom): Vec<String> ->
+    std::text::split(s, separator, direction).
+
+/// 替换首次出现的字面文本。
+replace(s: String, pattern: String, replacement: String): String ->
+    replace(s, pattern, replacement, 'leading').
+
+/// 替换首处、末处或全部匹配。空模式保留输入。
+replace(s: String, pattern: String, replacement: String, direction: atom): String ->
+    std::text::replace(s, pattern, replacement, direction).
+
+/// 按给定字素簇集合切分，忽略连续分隔符产生的空词。
+lexemes(s: String, separators: Vec<String>): Vec<String> -> std::text::lexemes(s, separators).
+
+/// 解析带可选正负号的十进制 i64 前缀，并返回剩余文本。
+to_integer(s: String): Result<{i64, String}, String> -> std::text::to_integer(s).
+
+/// 解析含小数点的浮点数前缀。失败或溢出时返回 Err。
+to_float(s: String): Result<{f64, String}, String> -> std::text::to_float(s).
+
+/// 以扩展字素簇为单位计数。
+grapheme_length(s: String): u64 -> std::unicode::grapheme_length(s).
+
+/// 返回全部扩展字素簇，每项均为有效 UTF-8。
+to_graphemes(s: String): Vec<String> -> std::unicode::graphemes(s).
+
+/// 返回首个字素簇和剩余文本，空串返回 None。
+next_grapheme(s: String): Option<{String, String}> -> std::unicode::next_grapheme(s).
+
+/// 使用 Unicode 完整大小写折叠进行无大小写比较。
+casefold(s: String): String -> std::unicode::casefold(s).
+
+/// 执行 Unicode 小写转换。
+lowercase(s: String): String -> std::unicode::lowercase(s).
+
+/// 执行 Unicode 大写转换，一个字符可能扩展为多个字符。
+uppercase(s: String): String -> std::unicode::uppercase(s).

@@ -354,3 +354,50 @@ pub fn functions(
     }
     Ok(output)
 }
+
+/// The ABI carries the argument shape and each reachable heap payload layout.
+/// Heap links stay finite, including links back to the root of a recursive type.
+pub(super) fn format_functions(name: &str, ty: &Type, heaps: &[(Type, Type, Type)],
+    identities: &HashMap<String,String>, defs: &[TypeDecl]) -> Result<[Item; 2]> {
+    use crate::sum_layout::ValueShape as S;
+    let shape = |t| S::parse_with_defs(t, defs).map_err(|e| Error(e.0));
+    let mut fields = vec![("args".to_string(), shape(ty)?)];
+    let mut lists = Vec::new();
+    let mut seen = HashSet::new();
+    let mut index = 0;
+    while index < fields.len() {
+        let mut pending = vec![&fields[index].1];
+        let mut extra = Vec::new();
+        while let Some(item) = pending.pop() {
+            match item {
+                S::Struct { name, fields } => {
+                    if seen.insert(name.clone()) {
+                        if let Some((_, _, payload)) = heaps.iter().find(|(src, carrier, _)| src.name == "Heap" && carrier.name == *name) {
+                            extra.push((name.clone(), shape(payload)?));
+                        }
+                        pending.extend(fields.iter().map(|(_, s)| s));
+                    }
+                }
+                S::Enum { name, variants } => {
+                    if identities.get(name).is_some_and(|t| t.starts_with(&format!("{}<", list_patterns::LINKED_LIST))) {
+                        lists.push(name.clone());
+                    }
+                    pending.extend(variants.iter().filter_map(|(_, s)| s.as_ref()));
+                }
+                S::Array(s, _) | S::Slice(s) | S::Option(s) | S::Vector(s) | S::Map(s) => pending.push(s),
+                S::Result(ok, err) => { pending.push(ok); pending.push(err); }
+                _ => {}
+            }
+        }
+        fields.extend(extra);
+        index += 1;
+    }
+    let schema = S::Struct { name: "FormatArguments".into(), fields };
+    let codec = crate::heap_codec::format_name(&schema, &lists).map_err(Error)?;
+    let params = vec![Parameter { name: "pattern".into(), ty: typ("String") }, Parameter { name: "args".into(), ty: ty.clone() }];
+    let function = |name: String, value| Item::Function(Function { name, type_params: vec![], type_bounds: vec![],
+        where_clause: vec![], is_async: false, public: false, message_id: None, params: params.clone(),
+        output: Some(typ("String")), body: vec![Statement::Return(Some(value))] });
+    Ok([function(codec.clone(), Expr::String(String::new())), function(name.into(), Expr::Call {
+        callee: Box::new(Expr::Variable(codec)), arguments: params.iter().map(|p| Expr::Variable(p.name.clone())).collect() })])
+}

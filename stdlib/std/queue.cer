@@ -2,7 +2,7 @@
 module queue.
 export [Queue, new/0, size/1, is_empty/1, push/2, pop/1,
         in_back/2, in_r/2, out/1, out_r/1, peek/1, peek_r/1,
-        reverse/1, join/2, to_list/1, from_list/1, member/2].
+        reverse/1, join/2, to_list/1, from_list/1, member/2, fold/3, split/2].
 
 /// 基于入队/出队双向量实现的先进先出双端队列。
 struct Queue<T> { incoming: Vec<T>, outgoing: Vec<T> }
@@ -125,3 +125,13 @@ member<T>(item: T, q: Queue<T>): bool ->
         j += 1;
     },
     false.
+
+/// 按出队顺序累加，空队列返回 initial。
+fold<T, A>(f: Fn<T, A, A>, initial: A, q: Queue<T>): A ->
+    lists:foldl(f, initial, to_list(q)).
+
+/// 按出队顺序拆成两队，n 大于长度时返回 Err。
+split<T>(n: u64, q: Queue<T>): Result<{Queue<T>, Queue<T>}, String> ->
+    if n > size(clone(q)) -> return Err("queue split index out of bounds"); end,
+    {a, b} = lists:split(n, to_list(q)),
+    Ok({from_list(a), from_list(b)}).

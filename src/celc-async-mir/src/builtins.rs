@@ -9,6 +9,14 @@ fn ty(name:&str)->Type{
 fn signature_type(name:&str,term_name:&str)->Type{
  if let Some(inner)=name.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')){return Type{name:"Vec".into(),arguments:vec![signature_type(inner,term_name)]};}
  if let Some(inner)=name.strip_prefix("Option<").and_then(|s|s.strip_suffix('>')){return Type{name:"Option".into(),arguments:vec![signature_type(inner,term_name)]};}
+ // These concrete group signatures contain nested tuples inside vectors.
+ if name.starts_with('{') && name.contains("String,u64,u64") {
+  return celc_parser::parse_type(name).expect("valid process group reply type");
+ }
+ if name=="{u64,u64,String}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("u64"),ty("String")]};}
+ if name=="{u64,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("u64")]};}
+ if name=="{String,u64,Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("String"),ty("u64"),ty("Binary")]};}
+ if name=="{String,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("String"),ty("u64")]};}
  if name=="{u64, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Binary")]};}
  if name=="{Binary, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("Binary")]};}
  if name=="{u64, Vec<{Binary, Binary}>}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Vec<{Binary, Binary}>")]};}
@@ -90,6 +98,37 @@ pub fn inject(program:&Program)->Result<Program>{
   signature(FS_APPEND,&[("path","String"),("bytes","Binary")],Some("u64")),
   signature(FS_APPEND_TEXT,&[("path","String"),("text","String")],Some("u64")),
   signature(FS_SIZE,&[("path","String")],Some("u64")),
+  signature(WRITE_STDERR,&[("text","String")],Some("bool")),
+  signature(INPUT_LINE,&[],Some("Option<String>")),
+  signature(INPUT_CHARS,&[("count","u64")],Some("Option<String>")),
+  signature(OS_GETENV,&[("key","String")],Some("Option<String>")),
+  signature(FILE_OPEN,&[("path","String"),("mode","atom")],Some("u64")),
+  signature(FILE_READ,&[("handle","u64"),("bytes","u64")],Some("Option<Binary>")),
+  signature(FILE_READ_LINE,&[("handle","u64")],Some("Option<Binary>")),
+  signature(FILE_WRITE,&[("handle","u64"),("bytes","Binary")],Some("u64")),
+  signature(FILE_POSITION,&[("handle","u64"),("offset","u64")],Some("u64")),
+  signature(FILE_SYNC,&[("handle","u64")],Some("bool")),
+  signature(FILE_CLOSE,&[("handle","u64")],Some("bool")),
+  signature(FS_LIST_DIR,&[("path","String")],Some("Vec<String>")),
+  signature(FS_READ_FILE_INFO,&[("path","String")],Some("{String,u64}")),
+  signature(FS_MAKE_DIR,&[("path","String")],Some("bool")),
+  signature(FS_DEL_DIR,&[("path","String")],Some("bool")),
+  signature(FS_DELETE,&[("path","String")],Some("bool")),
+  signature(FS_RENAME,&[("path","String"),("destination","String")],Some("bool")),
+  signature(FS_ENSURE_DIR,&[("path","String")],Some("bool")),
+  signature(FS_IS_REGULAR,&[("path","String")],Some("bool")),
+  signature(STORE_OPEN,&[("path","String"),("mode","atom"),("keypos","u64")],Some("u64")),
+  signature(STORE_GET,&[("id","u64"),("key","Binary")],Some("Option<Binary>")),
+  signature(STORE_PUT,&[("id","u64"),("key","Binary"),("value","Binary")],Some("bool")),
+  signature(STORE_REMOVE,&[("id","u64"),("key","Binary")],Some("bool")),
+  signature(STORE_APPEND,&[("id","u64"),("data","Binary")],Some("u64")),
+  signature(STORE_READ,&[("id","u64"),("index","u64")],Some("Option<Binary>")),
+  signature(STORE_SYNC,&[("id","u64")],Some("bool")),
+  signature(STORE_CLOSE,&[("id","u64")],Some("bool")),
+  signature(FS_ABSNAME,&[("path","String")],Some("String")),
+  signature(FS_WILDCARD,&[("pattern","String")],Some("Vec<String>")),
+  signature(FS_IS_DIR,&[("path","String")],Some("bool")),
+  signature(STRONG_RAND_BYTES,&[("count","u64")],Some("Binary")),
   signature(FS_READ_RANGE,&[("path","String"),("offset","u64"),("max_bytes","u64")],Some("Binary")),
   signature(TCP_ACTIVE,&[("socket","u64"),("mode","u64"),("count","u64"),("packet","u64"),("max_bytes","u64")],Some("bool")),
   signature(TCP_NODELAY,&[("socket","u64")],Some("bool")),
@@ -141,7 +180,7 @@ pub fn inject(program:&Program)->Result<Program>{
   };
   program.items.push(Item::Function(function));
  }
- for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
+ for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS),("udp",UDP_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
   for (op,args,result) in ops {
    let name=format!("std::{module}::{op}");
    program.items.push(Item::Function(signature(&name,args,Some(result))));

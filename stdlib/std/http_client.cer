@@ -1,0 +1,62 @@
+//! 单次 HTTP/1.1 客户端。http 使用 TCP，https 验证公开 CA 和服务名。
+module http_client.
+import http1;
+export [request/1, request/4].
+
+/// 用 GET 获取完整响应，默认正文上限 512 KiB、端到端超时 5000 毫秒。
+request(url: String): Result<http1::Message, String> -> perform("GET", url, json:object(map:new()), <<>>).
+
+/// 发送一个请求，返回最终响应头和原始正文。保留 3xx 状态供调用方决定是否跳转。
+request(method: String, url: String, headers: Json, data: Binary): Result<http1::Message, String> -> perform(method, url, headers, data).
+
+perform(method: String, url: String, headers: Json, data: Binary): Result<http1::Message, String> ->
+    start = time:monotonic_ms(),
+    parts = uri_string:parse(uri_string:normalize(url)?),
+    scheme = map:get(parts, "scheme") ?? "",
+    if scheme != "http" andalso scheme != "https" -> return Err("expected http or https"); end,
+    if map:has(parts, "userinfo") -> return Err("URL userinfo is unsupported"); end,
+    host = map:get(parts, "host") ?? "",
+    if str:is_empty(clone(host)) -> return Err("URL needs a host"); end,
+    default_port: u64 = if scheme == "https" -> 443; _ -> 80 end,
+    port = case map:get(parts, "port") of
+        None -> default_port;
+        Some(raw) -> parse_port(raw)?
+    end,
+    host_header = if port == default_port -> clone(host); _ -> io_lib:format("~s:~B",[clone(host),port]) end,
+    dns_name = if str:starts_with(clone(host), "[") -> str:slice(clone(host), 1, str:len(clone(host))-1); _ -> clone(host) end,
+    addresses = dns:resolve_timeout(clone(dns_name), port, left(start)?)?,
+    socket = connect(addresses, dns_name, scheme == "https", start)?,
+    defer { _ = tcp:close(socket); },
+    raw_path = map:get(parts, "path") ?? "/",
+    path = if raw_path == "" -> "/"; _ -> raw_path end,
+    target = case map:get(parts, "query") of Some(query) -> str:concat(path, str:concat("?", query)); None -> path end,
+    _ = http1:send_request(socket, clone(method), target, host_header, headers, data, left(start)?)?,
+    while true {
+        packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?;
+        case packet of
+            Some(msg) -> {
+                status = json:as_u64(json:get(clone(msg.head), "status") ?? json:null()) ?? 0;
+                if status == 101 orelse status >= 200 -> return Ok(msg); end
+            };
+            None -> return Err("EOF before final response");
+        end;
+    },
+    Err("EOF before final response").
+
+left(start: u64): Result<u64, String> ->
+    spent = time:monotonic_ms() - start,
+    if spent >= 5000 -> Err("HTTP request timed out"); _ -> Ok(5000 - spent) end.
+
+connect(addresses: Vec<String>, host: String, secure: bool, start: u64): Result<u64, String> ->
+    reason = "no resolved addresses",
+    for address in addresses {
+        timeout = left(start)?;
+        attempt = if secure -> tls:connect_timeout(address, clone(host), timeout); _ -> tcp:connect_timeout(address, timeout) end;
+        case attempt of Ok(socket) -> return Ok(socket); Err(e) -> reason = e end;
+    },
+    Err(reason).
+
+parse_port(raw: String): Result<u64, String> ->
+    parsed = binary:binary_to_integer(binary:from_utf8(raw))?,
+    if parsed <= 0 orelse parsed > 65535 -> return Err("invalid URL port"); end,
+    Ok(json:as_u64(json:int(parsed)) ?? 0).

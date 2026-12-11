@@ -44,3 +44,10 @@ unix_ms(): i64
 
 返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。
 
+### `time:convert_time_unit/3`
+
+```cer
+convert_time_unit(ticks: i64, from: atom, to: atom): Result<i64, String>
+```
+
+在秒、毫秒、微秒和纳秒间转换。降低精度时向负无穷取整。

@@ -236,3 +236,9 @@ dissect_query(query: String): Result<Vec<{String, String}>, String> ->
         end
     },
     Ok(out).
+
+/// 规范化绝对 ASCII URI 的大小写、转义和点路径段，非法 URI 返回 Err。
+normalize(uri: String): Result<String, String> -> std::uri::normalize(uri).
+
+/// 按 RFC 3986 将相对引用解析到无 fragment 的绝对基址上。
+resolve(reference: String, base: String): Result<String, String> -> std::uri::resolve(reference, base).

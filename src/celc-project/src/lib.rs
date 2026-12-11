@@ -66,13 +66,13 @@ macro_rules! standard_modules {
 
 standard_modules! {
     "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
-    "calendar", "code", "config", "crypto", "debug", "decimal", "distributed", "dns",
-    "duplicate_bag_table", "ets", "filename", "fs", "gen_server", "glock", "hex", "http",
-    "http1", "http2", "http3", "io", "json", "list", "lists", "logger", "maps", "math", "mutex",
-    "node_message", "observer", "option", "ordered_set_table", "ordsets", "pg", "process_dict",
-    "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor",
+    "calendar", "code", "config", "crypto", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
+    "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
+    "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
+    "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "process_dict",
+    "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor", "sys",
     "table", "tcp", "term", "test", "time", "timer", "tls", "tree", "uri_string",
-    "utTc" => "std_ut_tc", "ws", "zip", "zlib", "zset_table",
+    "udp", "unicode", "utTc" => "std_ut_tc", "ws", "zip", "zlib", "zset_table",
 }
 
 pub fn standard_module_exports(module: &str) -> Vec<String> {
@@ -251,6 +251,7 @@ impl<'a> Loader<'a>{
     parsed.imports.push(resolved);
    }
   }
+  import_statem_call_support(&mut parsed);
   self.visiting.insert(module.into());
   if !self.needs_module_info && module_info::references_module_info(&parsed) {
    self.needs_module_info = true;
@@ -331,6 +332,18 @@ fn mangle_type(module:&str,name:&str)->Result<String>{
  if !valid_segment(name){return fail("module type needs an ASCII identifier");}
  // The distinct type namespace length-prefixes the final component too.
  Ok(format!("__cel_type_{}{}_{name}",encoded_module(module),name.len()))
+}
+/// Resolve a qualified source-level Actor selector for a linked resident program.
+/// Unqualified entries and generic selectors keep their existing spelling.
+pub fn resident_actor_symbol(selector: &str, modules: &[String]) -> Result<String> {
+ if selector.contains('<') { return Ok(selector.to_owned()); }
+ if let Some((owner, name)) = selector.rsplit_once("::") {
+  let owner=owner.replace("::", ".");
+  if !valid_module(&owner) { return fail("invalid Actor module"); }
+  let resolved = if modules.contains(&owner) { &owner } else { code_path::canonical(&owner) };
+  return mangle_type(resolved, name);
+ }
+ Ok(selector.to_owned())
 }
 fn declaration_name(declaration:&TypeDecl)->(&str,bool){
  match declaration{
@@ -616,7 +629,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?,
    });
    if let Expr::Variable(name)=callee.as_ref(){
-    if celc_parser::is_defer_marker_name(name)||celc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
+    if (name=="__cel_format_values" && resolver.module.name=="std.io_lib") || celc_parser::is_defer_marker_name(name)||celc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
       list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
       list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
       list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|
@@ -653,11 +666,39 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    let Some(name)=callee_path.filter(|path|qualified_callee(callee)||!resolver.locals.contains(&path[0])) else{
     return indirect();
    };
-   if name == ["gen_server", "call"] && resolver.owner("gen_server") == "std.gen_server" {
+   let mut name=name;
+   if name.len()==2 && name[1]=="select" && resolver.owner(&name[0])=="std.ets" {name[1]="select_rows".into();}
+   if name.len() == 2 && resolver.owner(&name[0]) == "std.gen_server" && arguments.len() == 2 {
+    if name[1] == "receive_response" {
+     // The selector inference pass sees the request and its stable Ref binding
+     // once both module-qualified calls have been rewritten.
+     let pending = rewrite_expr(&arguments[0], resolver)?;
+     let timeout = rewrite_expr(&arguments[1], resolver)?;
+     let finish = resolver.function(&[name[0].clone(),"unwrap_call_result".into()])?;
+     return Ok(Expr::Call { callee: Box::new(Expr::Variable(finish)), arguments: vec![celc_parser::linked_response(pending,timeout)] });
+    }
+    let action = match name[1].as_str() { "cast" => Some("send"), "send_request" => Some("request"), _ => None };
+    if let Some(action) = action {
+     return rewrite_expr(&Expr::Call { callee: Box::new(Expr::Variable(action.into())), arguments: arguments.clone() }, resolver);
+    }
+   }
+   if name.len()==2 && resolver.owner(&name[0])=="std.gen_statem" && name[1]=="cast" && arguments.len()==2 {
+    return rewrite_expr(&Expr::Call { callee: Box::new(Expr::Variable("send".into())), arguments: arguments.clone() },resolver);
+   }
+   if name.len()==2 && name[1]=="call" && matches!(resolver.owner(&name[0]),"std.gen_server"|"std.gen_statem") {
     let request = celc_parser::expand_gen_server_call(arguments.clone()).map_err(|e| Error(e.into()))?;
     return rewrite_expr(&request, resolver);
    }
    let qualified=name.join("::");
+   // The no-argument overload supplies a typed empty vector.
+   let format_call = name.len() == 2 && (
+    name[1] == "format" && matches!(resolver.owner(&name[0]), "std.io" | "std.io_lib")
+    || resolver.owner(&name[0]) == "std.logger" && matches!(name[1].as_str(), "debug" | "info" | "notice" | "warning" | "error")
+   );
+   let arguments = if format_call
+     && matches!(arguments.as_slice(), [_, Expr::Array(items)] if items.is_empty()) {
+     &arguments[..1]
+   } else { arguments.as_slice() };
    let function=resolver.function_call(&name,arguments);
    let symbol=match function{
     Ok(symbol)=>symbol,
@@ -668,6 +709,24 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    };
    Expr::Call{callee:Box::new(Expr::Variable(symbol)),
     arguments:arguments.iter().enumerate().map(|(index,value)|{
+     // Format argument literals may contain heterogeneous values. Preserve the
+     // individual types in a tuple before homogeneous array inference.
+     if index + 1 == arguments.len() && arguments.len() >= 2 && name.len() == 2 && (
+       (name[1] == "format" && matches!(resolver.owner(&name[0]), "std.io" | "std.io_lib"))
+       || (arguments.len() == 2 && resolver.owner(&name[0]) == "std.logger"
+           && matches!(name[1].as_str(),"debug" | "info" | "notice" | "warning" | "error"))
+      ) {
+      if let Expr::Array(items) = value {
+       // A zero-length slice carries a concrete element type on every backend.
+       if items.is_empty() {
+        return Ok(Expr::Slice { base: Box::new(Expr::Array(vec![Expr::Integer(0)])),
+         start: None, end: Some(Box::new(Expr::Integer(0))) });
+       }
+       let fields = items.iter().enumerate().map(|(i, item)|
+        Ok((celc_parser::tuple_field(items.len(), i), rewrite_expr(item, resolver)?))).collect::<Result<_>>()?;
+       return Ok(Expr::Record { name: celc_parser::TUPLE_TYPE.into(), fields });
+      }
+     }
      if resolver.allow_async&&name.len()==1&&actor_operand(&qualified)==Some(index){
       if let Expr::Typed{ty,..}=value{if !resolver.type_export(&ty.name)?.actor{return fail("Actor operand requires an Actor type");}return rewrite_expr(value,resolver);}
       let Expr::Variable(actor)=value else{return fail(format!("Actor operand for {qualified} must be a type name"));};
@@ -850,7 +909,16 @@ fn resolve_standard_imports(program:&mut Program, directories:&[PathBuf], bundle
    }
   }
  }
+ import_statem_call_support(program);
  Ok(())
+}
+// gen_statem calls expand to the same typed reply helpers as gen_server calls.
+// Record the dependency only when the standard module actually won resolution.
+fn import_statem_call_support(program: &mut Program) {
+ if program.imports.iter().any(|name| name == "std.gen_statem")
+     && !program.imports.iter().any(|name| name == "std.gen_server") {
+  program.imports.push("std.gen_server".into());
+ }
 }
 /// Link a parsed standalone program against the bundled standard library.
 /// Keep the entry's own names so selectors, diagnostics and nominal types
@@ -957,6 +1025,9 @@ fn link_modules(modules:&[Module],entry:&str,native_entry:bool,unmangled:Option<
  type_aliases::expand(&mut program,&mut celc_parser::ReplySelectors::new()).map_err(Error)?;
  check_inherent_impls(program.impls.iter().zip(impl_modules),&types)?;
  check_public_interfaces(&program.types,&program.items)?;
+ if modules.iter().any(|m|m.name=="std.gen_server") {
+  celc_parser::resolve_linked_responses(&mut program).map_err(|e| Error(e.into_iter().map(|e|e.message).collect::<Vec<_>>().join(", ")))?;
+ }
  let keep_reflection = unmangled == Some(entry);
  let roots = functions.get(entry).into_iter().flatten()
   .filter(|(name, _)| keep_reflection || !module_info::is_generated(name))
@@ -1160,7 +1231,8 @@ fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Opt
      function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
-   if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic {
+   let rpc_call = module.name=="std.erpc" && function.name=="call";
+   if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic && !rpc_call {
     return fail("module function uses a reserved compiler builtin name");
    }
    if !local_names.insert(function.name.clone()){

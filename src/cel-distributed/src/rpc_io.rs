@@ -303,6 +303,15 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
   let binding=Binding{peer:shared.local.name.clone(),connection_id:0,address:packet.route,actor_type:packet.actor,version:packet.version,directory:packet.directory};
   return admit(shared,&shared.incoming[peer.ingress],&lease,packet,credit,binding,operation);
  }
+ // The process group directory uses the normal authenticated, credited RPC
+ // path. A peer without this read-only service returns its usual stale route.
+ if packet.kind == Kind::Call && pg::is_directory(&packet, &shared.local) {
+  let body = match pg::answer(shared,&packet.body) {
+   Ok(bytes)=>bytes, Err(_)=>return reject(shared,name,session,packet,"invalid pg directory query",&credit),
+  };
+  let mut reply=packet.header();reply.kind=Kind::Reply;reply.ttl=0;reply.body=body;
+  return enqueue_credited(shared,name,session,&reply,None,None,Some(credit));
+ }
  let exports=lock(&shared.exports);
  if packet.kind==Kind::Lookup{
   if packet.route!=control(&shared.local){return Err(Error::Protocol);}

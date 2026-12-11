@@ -135,3 +135,26 @@ unix_seconds_to_rfc3339(secs: i64): String
 
 将 Unix 秒级时间戳格式化为 UTC RFC 3339 字符串，对应 Erlang `calendar:system_time_to_rfc3339/1`。
 
+### `calendar:rfc3339_to_system_time/1`
+
+```cer
+rfc3339_to_system_time(text: String): Result<i64, String>
+```
+
+解析带时区的 RFC 3339 时间，返回 Unix 秒数。
+
+### `calendar:rfc3339_to_system_time/2`
+
+```cer
+rfc3339_to_system_time(text: String, unit: atom): Result<i64, String>
+```
+
+返回指定单位的时间戳，支持 second、millisecond、microsecond 和 nanosecond。
+
+### `calendar:system_time_to_rfc3339/2`
+
+```cer
+system_time_to_rfc3339(ticks: i64, unit: atom): Result<String, String>
+```
+
+以 UTC 格式化指定单位的 Unix 时间戳，小数位数随单位确定。

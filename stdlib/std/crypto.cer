@@ -83,3 +83,19 @@ chacha20_poly1305_decrypt(key: Binary, iv: Binary, ciphertext: Binary, aad: Bina
 /// PBKDF2-HMAC 密钥派生（要求正迭代次数与正输出长度），对应 Erlang `crypto:pbkdf2_hmac/5`。
 pbkdf2_hmac(algo: String, password: Binary, salt: Binary, iterations: u64, key_len: u64): Result<Binary, String> ->
     std::crypto::pbkdf2(algo, password, salt, iterations, key_len).
+
+/// 从操作系统密码学随机源取得 count 字节，受宿主单次 I/O 字节上限约束。
+strong_rand_bytes(count: u64): Result<Binary, String> -> std::crypto::strong_rand_bytes(count).
+
+/// 固定大小的增量摘要状态。clone 可从同一前缀开始计算不同摘要。
+struct HashState { state: Binary }
+
+/// 初始化与 hash/2 相同算法的状态，无需保存输入数据。
+hash_init(algorithm: String): Result<HashState, String> -> Ok(HashState { state: std::crypto::hash_init(algorithm)? }).
+
+/// 合入下一段字节并返回新状态，空段保留原摘要。
+hash_update(state: HashState, data: Binary): Result<HashState, String> ->
+    Ok(HashState { state: std::crypto::hash_update(state.state, data)? }).
+
+/// 生成与一次性 hash/2 相同的摘要。
+hash_final(state: HashState): Result<Binary, String> -> std::crypto::hash_final(state.state).

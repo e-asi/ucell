@@ -6,16 +6,18 @@
 
 ## 导出函数
 
-### `duplicate_bag_table:new__cel_arity_0/0`
+### `duplicate_bag_table:new/0`
 
 ```cer
-new__cel_arity_0(): Result<u64, String>
+new(): Result<u64, String>
 ```
 
-### `duplicate_bag_table:new__cel_arity_2/2`
+创建按需增长的表，容量由可用内存决定。
+
+### `duplicate_bag_table:new/2`
 
 ```cer
-new__cel_arity_2(max_entries: u64, max_bytes: u64): Result<u64, String>
+new(max_entries: u64, max_bytes: u64): Result<u64, String>
 ```
 
 ### `duplicate_bag_table:close/1`
@@ -139,4 +141,3 @@ give_away(table: u64, new_owner: u64): Result<bool, String>
 ```
 
 立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
-

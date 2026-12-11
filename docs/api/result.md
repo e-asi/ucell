@@ -44,3 +44,26 @@ err<T, E>(res: Result<T, E>): Option<E>
 
 将 `Result<T, E>` 转为 `Option<E>`，丢弃成功值。
 
+### `result:map/2`
+
+```cer
+map<T, U, E>(f: Fn<T, U>, value: Result<T, E>): Result<U, E>
+```
+
+转换成功值，原样传播错误。
+
+### `result:map_err/2`
+
+```cer
+map_err<T, E, F>(f: Fn<E, F>, value: Result<T, E>): Result<T, F>
+```
+
+转换错误值，原样传播成功结果。
+
+### `result:and_then/2`
+
+```cer
+and_then<T, U, E>(f: Fn<T, Result<U, E>>, value: Result<T, E>): Result<U, E>
+```
+
+将成功值传给下一步可能失败的操作。

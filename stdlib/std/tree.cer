@@ -1,6 +1,6 @@
 //! 受托管堆承载的递归二叉树模块。
 module tree.
-export [Tree, Branch, new/0, node/3, split/1, size/1].
+export [Tree, Branch, new/0, node/3, split/1, size/1, fold/3, to_list/1].
 
 /// 递归二叉树：`Empty` 表示空树，`Node` 包含根节点与左右子树。
 enum Tree<T> { Empty, Node(Branch<T>) }
@@ -37,4 +37,28 @@ size<T>(tree: Tree<T>): Result<u64, String> ->
             left: Tree<T> = heap_unbox(clone(branch.left))?,
             right: Tree<T> = heap_unbox(branch.right)?,
             Ok(1 + size(left)? + size(right)?)
+    end.
+
+/// 中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。
+fold<T, A>(f: Fn<T, A, A>, acc: A, root: Tree<T>): Result<A, String> ->
+    case split(root)? of
+        None -> Ok(acc);
+        Some({value, left, right}) ->
+            previous = fold(clone(f), acc, left)?,
+            next = f(value, previous),
+            fold(f, next, right)
+    end.
+
+/// 按中序遍历顺序返回节点值，空树返回空向量。
+to_list<T>(root: Tree<T>): Result<Vec<T>, String> ->
+    out: Vec<T> = vec:new(),
+    collect(root, out).
+
+collect<T>(root: Tree<T>, acc: Vec<T>): Result<Vec<T>, String> ->
+    case split(root)? of
+        None -> Ok(acc);
+        Some({value, left, right}) ->
+            out = collect(left, acc)?,
+            vec:push(out, value),
+            collect(right, out)
     end.

@@ -52,3 +52,10 @@ assert_eq_str(actual: String, expected: String, msg: String): Result<bool, Strin
 
 断言两个 `String` 值相等，失败时返回 `Err(msg)`。
 
+### `test:assert_eq/3`
+
+```cer
+assert_eq<T>(actual: T, expected: T, msg: String): Result<bool, String>
+```
+
+比较两个同型值。失败消息包含实际值和期望值的结构化表示。

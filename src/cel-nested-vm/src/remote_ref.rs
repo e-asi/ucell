@@ -30,7 +30,16 @@ impl State{
  #[allow(clippy::result_large_err)]
  pub(super) fn remote_route(&mut self,owner:&Owner,catalog:&Catalog,mut job:Job,operation:&Operation,ready:&mut VecDeque<Ready>)->Result<(),(Fault,Effect)>{
   let fail=|fault,job:Job|Err((fault,job.effect));
-  let Some(remote)=self.remote.clone() else{return fail(invalid("remote node is disabled"),job)};
+  // A standalone runtime has the same queryable node identity as an OTP
+  // node running without distribution. It has no connected peers.
+  let Some(remote)=self.remote.clone() else{
+   let value=match operation.kind {
+    Kind::NodeName => Value::Text("nonode@nohost".into()),
+    Kind::Nodes => Value::Vector{capacity:0,elements:Vec::new().into()},
+    _ => return fail(invalid("remote node is disabled"),job),
+   };
+   result(job.effect,Some(value),job.permit,ready);return Ok(());
+  };
   if operation.kind==Kind::NodeInfo{
    let [Value::Text(name)]=job.effect.request().arguments.as_slice() else{return fail(invalid("node_info requires a node name String"),job)};
    let peer=match NodeName::parse(name){Ok(peer)=>peer,Err(_)=>return fail(invalid("invalid node_info name"),job)};

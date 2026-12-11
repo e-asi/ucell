@@ -115,16 +115,16 @@ holders(pool: LockPool, keys: Vec<Binary>): Result<Vec<Option<u64>>, String>
 try_lock_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String>
 ```
 
-### `glock:lock_many__cel_arity_3/3`
+### `glock:lock_many/3`
 
 ```cer
-lock_many__cel_arity_3(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64): Result<bool, String>
+lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64): Result<bool, String>
 ```
 
-### `glock:lock_many__cel_arity_2/2`
+### `glock:lock_many/2`
 
 ```cer
-lock_many__cel_arity_2(pool: LockPool, keys: Vec<Binary>): Result<bool, String>
+lock_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String>
 ```
 
 ### `glock:release_many/2`
@@ -133,51 +133,50 @@ lock_many__cel_arity_2(pool: LockPool, keys: Vec<Binary>): Result<bool, String>
 release_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String>
 ```
 
-### `glock:lock_apply__cel_arity_3/3`
+### `glock:lock_apply/3`
 
 ```cer
-lock_apply__cel_arity_3<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>): Result<T, String>
+lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>): Result<T, String>
 ```
 
-### `glock:lock_apply__cel_arity_4/4`
+### `glock:lock_apply/4`
 
 ```cer
-lock_apply__cel_arity_4<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String>
+lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String>
 ```
 
-### `glock:lock_apply_many__cel_arity_4/4`
+### `glock:lock_apply_many/4`
 
 ```cer
-lock_apply_many__cel_arity_4<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String>
+lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String>
 ```
 
-### `glock:lock_apply_many__cel_arity_3/3`
+### `glock:lock_apply_many/3`
 
 ```cer
-lock_apply_many__cel_arity_3<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>): Result<T, String>
+lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>): Result<T, String>
 ```
 
-### `glock:lock_get__cel_arity_3/3`
+### `glock:lock_get/3`
 
 ```cer
-lock_get__cel_arity_3(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64): Result<Vec<Option<Binary>>, String>
+lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64): Result<Vec<Option<Binary>>, String>
 ```
 
-### `glock:lock_get__cel_arity_2/2`
+### `glock:lock_get/2`
 
 ```cer
-lock_get__cel_arity_2(pool: LockPool, reads: Vec<LockRead>): Result<Vec<Option<Binary>>, String>
+lock_get(pool: LockPool, reads: Vec<LockRead>): Result<Vec<Option<Binary>>, String>
 ```
 
-### `glock:txn__cel_arity_4/4`
+### `glock:txn/4`
 
 ```cer
-txn__cel_arity_4<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64): Result<T, String>
+txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64): Result<T, String>
 ```
 
-### `glock:txn__cel_arity_3/3`
+### `glock:txn/3`
 
 ```cer
-txn__cel_arity_3<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>): Result<T, String>
+txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>): Result<T, String>
 ```
-

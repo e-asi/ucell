@@ -8,17 +8,21 @@ Actor 私有的进程字典。当前 Actor 的 Handler 可以跨回合读写同�
 
 ## 导出函数
 
-### `process_dict:get__cel_arity_0/0`
+### `process_dict:get/0`
 
 ```cer
-get__cel_arity_0(): Result<Vec<{Binary, Binary}>, String>
+get(): Result<Vec<{Binary, Binary}>, String>
 ```
 
-### `process_dict:get__cel_arity_1/1`
+返回当前字典的条目快照，顺序不定。
+
+### `process_dict:get/1`
 
 ```cer
-get__cel_arity_1(key: Binary): Result<Option<Binary>, String>
+get(key: Binary): Result<Option<Binary>, String>
 ```
+
+读取当前 Actor 的一个键。缺失时返回 None。
 
 ### `process_dict:put/2`
 
@@ -28,17 +32,21 @@ put(key: Binary, value: Binary): Result<Option<Binary>, String>
 
 插入或替换，返回原值。配额检查失败时保留原字典。
 
-### `process_dict:erase__cel_arity_0/0`
+### `process_dict:erase/0`
 
 ```cer
-erase__cel_arity_0(): Result<Vec<{Binary, Binary}>, String>
+erase(): Result<Vec<{Binary, Binary}>, String>
 ```
 
-### `process_dict:erase__cel_arity_1/1`
+清空当前字典并返回清空前的条目。
+
+### `process_dict:erase/1`
 
 ```cer
-erase__cel_arity_1(key: Binary): Result<Option<Binary>, String>
+erase(key: Binary): Result<Option<Binary>, String>
 ```
+
+删除一个键并返回原值。缺失时返回 None。
 
 ### `process_dict:size/0`
 
@@ -47,4 +55,3 @@ size(): Result<u64, String>
 ```
 
 返回当前字典中键的数量。
-

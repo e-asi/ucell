@@ -92,3 +92,16 @@ delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
         i += 1;
     },
     out.
+
+/// 返回第一个匹配键的值，缺键返回 None。
+get_value<K, V>(key: K, xs: Vec<{K, V}>): Option<V> ->
+    case lookup(key, xs) of Some({_, v}) -> Some(v); None -> None end.
+
+/// 转换为 Map，重复键沿用属性表中第一次出现的值。
+to_map<K, V>(xs: Vec<{K, V}>): Map<K, V> ->
+    out: Map<K, V> = map:new(),
+    for entry in xs {
+        {key, value} = entry;
+        if not map:has(out, clone(key)) -> map:put(out, key, value) end
+    },
+    out.

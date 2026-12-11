@@ -10,7 +10,7 @@ pub fn has_types(types:&[TypeDecl])->bool{types.iter().any(|d|match d{TypeDecl::
 fn uses_patterns(expr:&Expr)->bool{
  match expr{
   Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(name)
-   if matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN|celc_parser::FIELD_INDEX_MARKER))||
+   if matches!(name.as_str(),"__cel_format_values"|list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN|celc_parser::FIELD_INDEX_MARKER))||
    uses_patterns(callee)||arguments.iter().any(uses_patterns),
   Expr::Case{scrutinee,arms}=>uses_patterns(scrutinee)||arms.iter().any(|arm|
    celc_parser::block_has_expression(&arm.body,&uses_patterns)),
@@ -148,9 +148,9 @@ fn map_block(body:&mut [Statement],ty:&mut impl FnMut(&Type)->Result<Type>)->Res
 pub(crate) fn substitute_body(body:&mut [Statement],b:&HashMap<String,String>)->Result<()>{
  map_block(body,&mut |ty|substitute(ty,b))
 }
-struct Expansion<'a>{source:&'a Program,cache:HashMap<String,Type>,identities:HashMap<String,String>,active:HashSet<String>,types:Vec<TypeDecl>,actors:Vec<Actor>,heaps:Vec<(Type,Type,Type)>,comparisons:std::collections::BTreeMap<String,Type>}
+struct Expansion<'a>{source:&'a Program,cache:HashMap<String,Type>,identities:HashMap<String,String>,active:HashSet<String>,types:Vec<TypeDecl>,actors:Vec<Actor>,heaps:Vec<(Type,Type,Type)>,formatters:std::collections::BTreeMap<String,Type>,comparisons:std::collections::BTreeMap<String,Type>}
 impl<'a> Expansion<'a>{
- fn new(source:&'a Program)->Self{Self{source,cache:HashMap::new(),identities:HashMap::new(),active:HashSet::new(),types:Vec::new(),actors:Vec::new(),heaps:Vec::new(),comparisons:Default::default()}}
+ fn new(source:&'a Program)->Self{Self{source,cache:HashMap::new(),identities:HashMap::new(),active:HashSet::new(),types:Vec::new(),actors:Vec::new(),heaps:Vec::new(),formatters:Default::default(),comparisons:Default::default()}}
  fn ty(&mut self,t:&Type)->Result<Type>{
   if matches!(t.name.as_str(),"Heap"|"Owned"){
    if t.arguments.len()!=1{return fail("Heap/Owned requires one payload type");}let key=type_name(t)?;if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
@@ -188,6 +188,12 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
   if let Expr::Typed{ty,expression}=e{
    let target=self.ty(ty)?;
    if let Expr::Call{callee,arguments}=expression.as_ref(){
+    if matches!(callee.as_ref(), Expr::Variable(name) if name == "__cel_format_values") {
+     let name = format!("__cel_format_{}", instance_name(&target)?);
+     self.formatters.insert(name.clone(), target);
+     return Ok(Expr::Call { callee: Box::new(Expr::Variable(name)),
+      arguments: arguments.iter().map(|arg| self.expr(arg)).collect::<Result<_>>()? });
+    }
     if matches!(callee.as_ref(),Expr::Variable(name) if name==list_patterns::MATCH_EQUAL){
      let lowered_args:Vec<Expr>=arguments.iter().map(|arg|self.expr(arg)).collect::<Result<_>>()?;
      if target.arguments.is_empty() && lowered_args.len()==2 {
@@ -243,6 +249,11 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
   let mut index=0;while index<self.heaps.len(){let payload=self.heaps[index].2.clone();self.heaps[index].2=self.ty(&payload)?;index+=1;}
   result.types.extend(self.types.clone());
   for(source,carrier,payload)in &self.heaps{result.items.extend(heap::functions(source,carrier,payload,&result.types)?);}
+  if !self.formatters.is_empty() {
+   for (name, ty) in &self.formatters {
+    result.items.extend(heap::format_functions(name, ty, &self.heaps, &self.identities, &result.types)?);
+   }
+  }
   if !self.comparisons.is_empty(){
    let mut lists=self.identities.iter().filter(|(_,descriptor)|descriptor.strip_prefix(list_patterns::LINKED_LIST)
     .is_some_and(|rest|rest.starts_with('<'))).map(|(name,_)|name.clone()).collect::<Vec<_>>();

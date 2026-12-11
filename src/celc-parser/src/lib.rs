@@ -47,6 +47,9 @@ pub use constants::{constant_name, CONSTANT_PREFIX};
 mod macros;
 pub use macros::{MacroDefinitions, SourceContext, source_file_name, starts_definition};
 pub use receive_selectors::{expand_gen_server_call, ReplySelectors};
+/// Type a GenServer reply after the linker has resolved the callee's module.
+pub fn linked_response(reference: Expr, timeout: Expr) -> Expr { receive_selectors::unresolved(0, reference, timeout) }
+pub fn resolve_linked_responses(program: &mut Program) -> Result<(), Vec<Diagnostic>> { receive_selectors::resolve(program,None).map(|_|()) }
 mod conditionals;
 pub mod syntax_boundaries;
 pub mod runtime_primitives;
@@ -1800,9 +1803,9 @@ impl Parser<'_>{
      // Erlang-style cross-module call / constant: `mod:func(...)` or `mod:CONST`.
      // Built-in collection modules (`vec:`, `map:`, `str:`, `binary:`) map directly
      // to their canonical runtime builtins so they work in single-file, JIT and AOT.
-     if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_))){
+     if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_) | Kind::Keyword("select"))){
       self.advance();
-      let member=self.name()?;
+      let member=if self.eat("select"){"select".to_owned()}else{self.name()?};
       if name=="std_gen_server" && member=="call" && self.at("(") {
        let call=expand_gen_server_call(self.call_arguments()?).map_err(|message|Diagnostic{span:token.span.clone(),message:message.into()})?;
        return self.expression_tail(call,min_power,followed_by_block);

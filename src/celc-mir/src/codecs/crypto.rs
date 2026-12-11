@@ -165,3 +165,43 @@ pub fn pbkdf2_hmac(
     pbkdf2::derive(alg, iters, salt, password, &mut out);
     Ok(out)
 }
+
+// State layout uses a one-byte algorithm tag and the version-locked digest
+// crate's serialized core and partial block. Bound the core's block counter
+// before resuming a user-supplied state, including in overflow-checked builds.
+pub(super) fn initial(algo: &str) -> Result<Vec<u8>> {
+    use sha2_stream::digest::common::hazmat::SerializableState;
+    fn tagged(tag: u8, state: &[u8]) -> Vec<u8> { [&[tag], state].concat() }
+    Ok(match algo {
+        "sha1" => tagged(1, &sha1_stream::Sha1::default().serialize()),
+        "sha256" => tagged(2, &sha2_stream::Sha256::default().serialize()),
+        "sha384" => tagged(3, &sha2_stream::Sha384::default().serialize()),
+        "sha512" => tagged(4, &sha2_stream::Sha512::default().serialize()),
+        _ => return Err("unknown hash algorithm".into()),
+    })
+}
+pub(super) fn resume(encoded: &[u8], data: Option<&[u8]>) -> Result<Vec<u8>> {
+    use sha2_stream::digest::common::hazmat::{SerializableState, SerializedState};
+    let (&tag, state) = encoded.split_first().ok_or("empty hash state")?;
+    fn step<D: sha2_stream::Digest + SerializableState>(tag: u8, state: &[u8], data: Option<&[u8]>,
+        offset: usize, wide: bool) -> Result<Vec<u8>> {
+        let raw: &SerializedState<D> = state.try_into().map_err(|_| "incorrect hash state size")?;
+        let count = if wide { u128::from_le_bytes(state[offset..offset+16].try_into().unwrap()) }
+            else { u64::from_le_bytes(state[offset..offset+8].try_into().unwrap()).into() };
+        let block: u128 = if wide { 128 } else { 64 };
+        let max = if wide { u128::MAX } else { u64::MAX.into() };
+        if count > (max/8 - block - data.map_or(0, |v| v.len() as u128))/block { return Err("hash message too large".into()); }
+        let mut hash = D::deserialize(raw).map_err(|_|"invalid hash state")?;
+        if let Some(next) = data {
+            hash.update(next);
+            let mut out = vec![tag]; out.extend_from_slice(&hash.serialize()); Ok(out)
+        } else { Ok(hash.finalize().to_vec()) }
+    }
+    match tag {
+        1 => step::<sha1_stream::Sha1>(tag,state,data,20,false),
+        2 => step::<sha2_stream::Sha256>(tag,state,data,32,false),
+        3 => step::<sha2_stream::Sha384>(tag,state,data,64,true),
+        4 => step::<sha2_stream::Sha512>(tag,state,data,64,true),
+        _ => Err("unknown hash state".into()),
+    }
+}

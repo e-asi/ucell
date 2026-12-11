@@ -109,3 +109,18 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool
 
 判断两个有序集合是否不相交，对应 Erlang `ordsets:is_disjoint/2`。
 
+### `ordsets:fold/3`
+
+```cer
+fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A
+```
+
+按升序逐项调用回调。
+
+### `ordsets:filter/2`
+
+```cer
+filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T>
+```
+
+筛选元素，保留升序与唯一性。

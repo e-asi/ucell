@@ -229,3 +229,9 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool ->
         end
     },
     true.
+
+/// 按升序逐项调用回调。
+fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A -> lists:foldl(f, initial, xs).
+
+/// 筛选元素，保留升序与唯一性。
+filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T> -> lists:filter(pred, xs).

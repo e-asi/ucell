@@ -148,3 +148,106 @@ upper_ascii(text: String): String
 
 将 ASCII 小写字母转为大写，保留其他字符。
 
+### `string:split/2`
+
+```cer
+split(s: String, separator: String): Vec<String>
+```
+
+按字面分隔符在首处切分。空分隔符保留原字符串。
+
+### `string:split/3`
+
+```cer
+split(s: String, separator: String, direction: atom): Vec<String>
+```
+
+direction 可取 'leading'、'trailing' 或 'all'，保留边界处的空片段。
+
+### `string:replace/3`
+
+```cer
+replace(s: String, pattern: String, replacement: String): String
+```
+
+替换首次出现的字面文本。
+
+### `string:replace/4`
+
+```cer
+replace(s: String, pattern: String, replacement: String, direction: atom): String
+```
+
+替换首处、末处或全部匹配。空模式保留输入。
+
+### `string:lexemes/2`
+
+```cer
+lexemes(s: String, separators: Vec<String>): Vec<String>
+```
+
+按给定字素簇集合切分，忽略连续分隔符产生的空词。
+
+### `string:to_integer/1`
+
+```cer
+to_integer(s: String): Result<{i64, String}, String>
+```
+
+解析带可选正负号的十进制 i64 前缀，并返回剩余文本。
+
+### `string:to_float/1`
+
+```cer
+to_float(s: String): Result<{f64, String}, String>
+```
+
+解析含小数点的浮点数前缀。失败或溢出时返回 Err。
+
+### `string:grapheme_length/1`
+
+```cer
+grapheme_length(s: String): u64
+```
+
+以扩展字素簇为单位计数。
+
+### `string:to_graphemes/1`
+
+```cer
+to_graphemes(s: String): Vec<String>
+```
+
+返回全部扩展字素簇，每项均为有效 UTF-8。
+
+### `string:next_grapheme/1`
+
+```cer
+next_grapheme(s: String): Option<{String, String}>
+```
+
+返回首个字素簇和剩余文本，空串返回 None。
+
+### `string:casefold/1`
+
+```cer
+casefold(s: String): String
+```
+
+使用 Unicode 完整大小写折叠进行无大小写比较。
+
+### `string:lowercase/1`
+
+```cer
+lowercase(s: String): String
+```
+
+执行 Unicode 小写转换。
+
+### `string:uppercase/1`
+
+```cer
+uppercase(s: String): String
+```
+
+执行 Unicode 大写转换，一个字符可能扩展为多个字符。

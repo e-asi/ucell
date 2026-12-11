@@ -10,10 +10,10 @@
 is_unreserved(b: u64): bool
 ```
 
-### `uri_string:hex_digit/1`
+### `uri_string:hex_byte/1`
 
 ```cer
-hex_digit(v: u64): String
+hex_byte(v: u64): u64
 ```
 
 ### `uri_string:from_hex_byte/1`
@@ -70,3 +70,18 @@ dissect_query(query: String): Result<Vec<{String, String}>, String>
 
 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 
+### `uri_string:normalize/1`
+
+```cer
+normalize(uri: String): Result<String, String>
+```
+
+规范化绝对 ASCII URI 的大小写、转义和点路径段，非法 URI 返回 Err。
+
+### `uri_string:resolve/2`
+
+```cer
+resolve(reference: String, base: String): Result<String, String>
+```
+
+按 RFC 3986 将相对引用解析到无 fragment 的绝对基址上。

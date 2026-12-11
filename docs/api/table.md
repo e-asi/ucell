@@ -47,17 +47,21 @@ fn main() -> Result<i64, String> {
 
 ## 导出函数
 
-### `table:new__cel_arity_0/0`
+### `table:new/0`
 
 ```cer
-new__cel_arity_0(): Result<u64, String>
+new(): Result<u64, String>
 ```
 
-### `table:new__cel_arity_2/2`
+创建按需增长的表，容量由可用内存决定。
+
+### `table:new/2`
 
 ```cer
-new__cel_arity_2(max_entries: u64, max_bytes: u64): Result<u64, String>
+new(max_entries: u64, max_bytes: u64): Result<u64, String>
 ```
+
+创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。
 
 ### `table:close/1`
 
@@ -402,4 +406,3 @@ remove_u64(table: u64, key: u64): Result<bool, String>
 ```
 
 类型化便捷接口：按大端 8 字节 u64 键删除条目。
-

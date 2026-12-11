@@ -1,6 +1,37 @@
 //! Shared compiler-owned runtime primitive metadata. This crate has no runtime dependency.
 //! Effect analysis and async signature injection use the same exact registry.
 pub const SLEEP_MS:&str="std::time::sleep_ms";
+pub const STORE_OPEN: &str = "std::store::open";
+pub const STORE_GET: &str = "std::store::get";
+pub const STORE_PUT: &str = "std::store::put";
+pub const STORE_REMOVE: &str = "std::store::remove";
+pub const STORE_APPEND: &str = "std::store::append";
+pub const STORE_READ: &str = "std::store::read";
+pub const STORE_SYNC: &str = "std::store::sync";
+pub const STORE_CLOSE: &str = "std::store::close";
+pub const FS_ABSNAME: &str = "std::fs::absname";
+pub const FS_WILDCARD: &str = "std::fs::wildcard";
+pub const FS_LIST_DIR: &str = "std::fs::list_dir";
+pub const FS_READ_FILE_INFO: &str = "std::fs::read_file_info";
+pub const FS_MAKE_DIR: &str = "std::fs::make_dir";
+pub const FS_DEL_DIR: &str = "std::fs::del_dir";
+pub const FS_DELETE: &str = "std::fs::delete";
+pub const FS_RENAME: &str = "std::fs::rename";
+pub const FS_ENSURE_DIR: &str = "std::fs::ensure_dir";
+pub const FS_IS_REGULAR: &str = "std::fs::is_regular";
+pub const FS_IS_DIR: &str = "std::fs::is_dir";
+pub const STRONG_RAND_BYTES: &str = "std::crypto::strong_rand_bytes";
+pub const WRITE_STDERR: &str = "std::io::write_stderr";
+pub const INPUT_LINE: &str = "std::io::get_line";
+pub const INPUT_CHARS: &str = "std::io::get_chars";
+pub const OS_GETENV: &str = "std::os::getenv";
+pub const FILE_OPEN: &str = "std::file::open";
+pub const FILE_READ: &str = "std::file::read";
+pub const FILE_READ_LINE: &str = "std::file::read_line";
+pub const FILE_WRITE: &str = "std::file::write";
+pub const FILE_POSITION: &str = "std::file::position";
+pub const FILE_SYNC: &str = "std::file::sync";
+pub const FILE_CLOSE: &str = "std::file::close";
 pub const FS_APPEND:&str="std::fs::append";
 pub const FS_APPEND_TEXT:&str="std::fs::append_text";
 pub const FS_SIZE:&str="std::fs::size";
@@ -62,10 +93,18 @@ pub fn protocol_signature(name:&str)->Option<(&'static [(&'static str,&'static s
  match module {
   "http2"|"http3"=>HTTP_OPS,
   "ws"=>WS_OPS,
+  "udp"=>UDP_OPS,
   _=>return None,
  }.iter().find(|(key,_,_)|*key==op).map(|(_,args,result)|(*args,*result))
 }
 pub type ProtocolOp=(&'static str,&'static [(&'static str,&'static str)],&'static str);
+pub const UDP_OPS:&[ProtocolOp]=&[
+ ("open",&[("port","u64"),("ip","String")],"u64"),
+ ("local_addr",&[("socket","u64")],"{String,u64}"),
+ ("send",&[("socket","u64"),("ip","String"),("port","u64"),("data","Binary")],"u64"),
+ ("recv",&[("socket","u64"),("limit","u64")],"{String,u64,Binary}"),
+ ("close",&[("socket","u64")],"bool"),
+];
 pub const HTTP_OPS:&[ProtocolOp]=&[
  ("listen",&[("address","String"),("certificate","String"),("key","String")],"u64"),
  ("local_addr",&[("listener","u64")],"String"),
@@ -89,7 +128,7 @@ pub const WS_OPS:&[ProtocolOp]=&[
  ("send",&[("session","u64"),("opcode","u64"),("body","Binary")],"bool"),
  ("close",&[("handle","u64")],"bool"),
 ];
-pub fn plain_io(name:&str)->bool{protocol_signature(name).is_some()||is_socket_base(name)||matches!(name,FS_READ|FS_READ_TEXT|FS_WRITE|FS_WRITE_TEXT|FS_APPEND|FS_APPEND_TEXT|FS_SIZE|FS_READ_RANGE|TCP_EXCHANGE|DNS_RESOLVE)}
+pub fn plain_io(name:&str)->bool{protocol_signature(name).is_some()||is_socket_base(name)||matches!(name,WRITE_STDERR|INPUT_LINE|INPUT_CHARS|OS_GETENV|FILE_OPEN|FILE_READ|FILE_READ_LINE|FILE_WRITE|FILE_POSITION|FILE_SYNC|FILE_CLOSE|STORE_OPEN|STORE_GET|STORE_PUT|STORE_REMOVE|STORE_APPEND|STORE_READ|STORE_SYNC|STORE_CLOSE|FS_ABSNAME|FS_WILDCARD|FS_LIST_DIR|FS_READ_FILE_INFO|FS_MAKE_DIR|FS_DEL_DIR|FS_DELETE|FS_RENAME|FS_ENSURE_DIR|FS_IS_REGULAR|FS_IS_DIR|STRONG_RAND_BYTES|FS_READ|FS_READ_TEXT|FS_WRITE|FS_WRITE_TEXT|FS_APPEND|FS_APPEND_TEXT|FS_SIZE|FS_READ_RANGE|TCP_EXCHANGE|DNS_RESOLVE)}
 fn is_socket_base(name:&str)->bool{matches!(name,TCP_ACTIVE|TCP_NODELAY|TCP_SET_NODELAY|TCP_RAW_SHUTDOWN|TCP_ACCEPT_SHUTDOWN|TCP_FRAME_SHUTDOWN|TCP_FRAME2_SHUTDOWN|TCP_LINE_SHUTDOWN|TCP_UNTIL_SHUTDOWN|TCP_LISTEN|TLS_LISTEN|TLS_CONNECT|TLS_CONNECT_CA|TCP_CONNECT|TCP_ACCEPT|TCP_READ|TCP_READ_EXACT|TCP_EXACT_SHUTDOWN|TCP_WRITE|TCP_WRITE_VECTORED|TCP_CLOSE|TCP_LOCAL_ADDR|TCP_PEER_ADDR|TCP_READ_FRAME|TCP_WRITE_FRAME|TCP_READ_FRAMES|TCP_WRITE_FRAMES|TCP_READ_FRAME2|TCP_WRITE_FRAME2|TCP_READ_LINE|TCP_WRITE_LINE|TCP_READ_UNTIL)}
 pub fn is_socket(name:&str)->bool{is_socket_base(timeout_base(name).unwrap_or(name))}
 pub fn is_io(name:&str)->bool{plain_io(name)||timeout_base(name).is_some()}
@@ -102,7 +141,36 @@ mod process_dict;
 mod zset_table;
 mod ets;
 mod table;
-pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("ets",ets::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS)];
+const PG_OPS:&[ProtocolOp]=&[
+ ("self_pid",&[],"{String,u64,u64}"),
+ ("start",&[("scope","atom")],"bool"),
+ ("join",&[("scope","atom"),("group","String"),("pid","Vec<u64>")],"bool"),
+ ("leave",&[("scope","atom"),("group","String"),("pid","Vec<u64>")],"bool"),
+ ("members",&[("scope","atom"),("group","String")],"Vec<{String,u64,u64}>"),
+ ("local_members",&[("scope","atom"),("group","String")],"Vec<u64>"),
+ ("local_groups",&[("scope","atom")],"Vec<String>"),
+ ("groups",&[("scope","atom")],"Vec<String>"),
+ ("monitor",&[("scope","atom"),("group","String")],"{u64,Vec<{String,u64,u64}>}"),
+ ("monitor_scope",&[("scope","atom")],"{u64,Vec<{String,Vec<{String,u64,u64}>}>}"),
+ ("poll",&[("reference","u64")],"Option<{String,String,{String,u64,u64},u64}>"),
+ ("demonitor",&[("reference","u64")],"bool"),
+];
+const LOGGER_OPS: &[ProtocolOp] = &[
+ ("add",&[("id","String"),("minimum","u64"),("kind","u64"),("handle","u64")],"bool"),
+ ("remove",&[("id","String")],"bool"),
+ ("targets",&[("level","u64")],"Vec<{u64,u64}>"),
+];
+const SYS_OPS:&[ProtocolOp]=&[
+ ("get_status",&[("actor","u64")],"String"),
+ ("which_children",&[("parent","u64")],"Vec<{u64,u64,String}>"),
+ ("count_children",&[("parent","u64")],"{u64,u64}"),
+];
+const PERSISTENT_OPS: &[ProtocolOp] = &[
+ ("get",&[("key","Binary")],"Option<Binary>"),
+ ("put",&[("key","Binary"),("value","Binary")],"bool"),
+ ("erase",&[("key","Binary")],"bool"),
+];
+pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("ets",ets::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS),("persistent_term",PERSISTENT_OPS),("sys",SYS_OPS),("pg",PG_OPS),("logger",LOGGER_OPS)];
 /// In-memory effects scoped to a scheduled Actor or its group.
 pub fn concurrent_operation(name:&str)->Option<(&str,&str,&'static str)>{
  let (module,op)=name.strip_prefix("std::")?.split_once("::")?;

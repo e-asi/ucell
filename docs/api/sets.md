@@ -118,3 +118,18 @@ is_disjoint<T>(a: Set<T>, b: Set<T>): bool
 
 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
 
+### `sets:fold/3`
+
+```cer
+fold<T, A>(f: Fn<T, A, A>, initial: A, items: Set<T>): A
+```
+
+按集合的遍历顺序累加；空集合返回 initial。
+
+### `sets:filter/2`
+
+```cer
+filter<T>(pred: Fn<T, bool>, items: Set<T>): Set<T>
+```
+
+保留满足谓词的元素。

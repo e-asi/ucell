@@ -413,7 +413,9 @@ fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,ret
   if stopped.is_empty(){continue;}
   for (id,reason,context) in stopped{
    let context=state.life.exit_contexts.remove(&id).or(context);
-   owner.directory.remove(id);if let Some(actor)=state.actors.remove(&id){retired.push(actor);if let Some(io)=owner.io_handle(){state.life.retiring.insert(id,io.retire_actor(id));}}state.life.exits=state.life.exits.saturating_add(1);state.life.draining.remove(&id);
+   owner.directory.remove(id);
+   if owner.pg_active.load(Ordering::Acquire){lock(&owner.pg).retire(id);}
+   if let Some(actor)=state.actors.remove(&id){retired.push(actor);if let Some(io)=owner.io_handle(){state.life.retiring.insert(id,io.retire_actor(id));}}state.life.exits=state.life.exits.saturating_add(1);state.life.draining.remove(&id);
    state.life.names.retain(|_,(target,_)|*target!=id);state.life.traps.remove(&id);state.life.groups.remove(&id);state.life.pending.remove(&id);
    state.life.monitors.retain(|_,monitor|monitor.observer!=id);
    for monitor in state.life.monitors.values_mut().filter(|monitor|monitor.target==id){if monitor.event.is_none(){monitor.event=Some(reason.clone());}}
@@ -439,4 +441,35 @@ fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,ret
 }
 fn validate_name(name:&str)->Result<(),Fault>{
  if name.is_empty()||name.chars().any(char::is_control){Err(invalid("Actor name must be non-empty UTF-8 without control characters"))}else{Ok(())}
+}
+
+impl ScheduledActor {
+ /// Never block on a service or another Actor while the calling Actor owns
+ /// its turn lock. A busy target can still be reported as busy.
+ pub(super) fn inspect_actor(&self,state:&State,op:&str,args:&[Value])->Result<Value,String>{
+  let [Value::U64(id)]=args else{return Err("expected Actor ID".into());};
+  if op=="get_status" && *id==self.id {return Ok(Value::Text(self.diagnostic_locked(Some(state),false).status.into()));}
+  let owner=self.owner.upgrade().ok_or("VM stopped")?;
+  let group=owner.state.try_lock().map_err(|_|"Actor directory busy")?;
+  let target=group.actors.get(id).ok_or("unknown Actor")?.clone();
+  match op {
+   "get_status"=>{drop(group); Ok(Value::Text(target.diagnostic().status.into()))}
+   "count_children"=>{
+    let mut total=0;let mut active=0;
+    for child in group.life.children.values().filter(|c|c.parent==*id){
+     total+=1; if child.phase.name()=="ready"{active+=1;}
+    }
+    Ok(Value::Record(vec![Value::U64(total),Value::U64(active)]))
+   }
+   "which_children"=>{
+    let mut children=Vec::new();
+    for (spec,child) in group.life.children.iter().filter(|(_,c)|c.parent==*id){
+     if children.len()>=celc_mir::sum_layout::max_container_items(){return Err("child listing exceeds container budget".into());}
+     children.push(Value::Record(vec![Value::U64(*spec),Value::U64(child.current.unwrap_or(0)),Value::Text(child.phase.name().into())]));
+    }
+    Ok(Value::Vector{capacity:children.len(),elements:children.into()})
+   }
+   _=>Err("unknown Actor query".into())
+  }
+ }
 }

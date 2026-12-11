@@ -1,0 +1,31 @@
+//! 顺序追加的本地磁盘日志。每条记录在独立事务中提交，读取使用从零开始的记录号。
+module disk_log.
+import term;
+export [Log, open/1, log/2, read/2, read/3, sync/1, close/1].
+/// 打开日志后返回的运行域句柄。
+struct Log { handle: u64 }
+
+/// 创建或重开 I/O 根目录中的日志，自动恢复已提交的记录。
+open(path: String): Result<Log, String> ->
+    handle = std::store::open(path, 'log', 0)?, Ok(Log { handle }).
+
+/// 追加一条动态值并返回记录号。
+log(logfile: Log, value: Term): Result<u64, String> ->
+    std::store::append(logfile.handle, term:term_to_binary(value)?).
+
+/// 根据记录号读取，不存在时返回 None。
+read(logfile: Log, index: u64): Result<Option<Term>, String> ->
+    allowed: Vec<atom> = vec:new(), read(logfile,index,allowed).
+
+/// 读取含自定义 atom 的记录，白名单与 term:binary_to_term_with_atoms 相同。
+read(logfile: Log, index: u64, allowed: Vec<atom>): Result<Option<Term>, String> ->
+    case std::store::read(logfile.handle,index)? of
+        Some(bytes) -> Ok(Some(term:binary_to_term_with_atoms(bytes, allowed)?));
+        None -> Ok(None)
+    end.
+
+/// 等待提交持久化。
+sync(logfile: Log): Result<bool, String> -> std::store::sync(logfile.handle).
+
+/// 关闭日志并释放句柄。
+close(logfile: Log): Result<bool, String> -> std::store::close(logfile.handle).

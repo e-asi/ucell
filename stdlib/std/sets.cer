@@ -1,7 +1,7 @@
 //! 仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，支持集合代运算）。
 module sets.
 export [Set, new/0, is_empty/1, size/1, is_element/2, add_element/2, del_element/2,
-        to_list/1, from_list/1, union/2, intersection/2, subtract/2, is_subset/2, is_disjoint/2].
+        to_list/1, from_list/1, union/2, intersection/2, subtract/2, is_subset/2, is_disjoint/2, fold/3, filter/2].
 
 /// 基于 Map 实现的无重复集合。
 struct Set<T> { entries: Map<T, bool> }
@@ -101,3 +101,11 @@ is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
         i += 1;
     },
     true.
+
+/// 按集合的遍历顺序累加；空集合返回 initial。
+fold<T, A>(f: Fn<T, A, A>, initial: A, items: Set<T>): A ->
+    lists:foldl(f, initial, to_list(items)).
+
+/// 保留满足谓词的元素。
+filter<T>(pred: Fn<T, bool>, items: Set<T>): Set<T> ->
+    from_list(lists:filter(pred, to_list(items))).

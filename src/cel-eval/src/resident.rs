@@ -78,9 +78,10 @@ impl Plan{
    .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
   let mut config=config;
   let (ast,names)=config.runtime.code_path.directories(config.runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image(ast,paths)).map_err(|e|error("link","E_LINK",e.0))?;
+  let entry_symbol=celc_project::resident_actor_symbol(actor,&names).map_err(|e|error("entry","E_ACTOR",e.0))?;
   config.runtime.code_modules=names.into();
   let display_name=actor.to_owned();
-  let(mut ast,entry)=celc_mir::monomorphize::nominal::actor_entry(&ast,actor).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
+  let(mut ast,entry)=celc_mir::monomorphize::nominal::actor_entry(&ast,&entry_symbol).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
   if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
   let local=celc_actor::local_actor::prepare(&ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
   let compile=if config.runtime.native.is_some(){Catalog::compile_unmanaged}else{Catalog::compile_managed};

@@ -142,3 +142,18 @@ member<T>(item: T, q: Queue<T>): bool
 
 判断元素是否在队列中，对应 Erlang `queue:member/2`。
 
+### `queue:fold/3`
+
+```cer
+fold<T, A>(f: Fn<T, A, A>, initial: A, q: Queue<T>): A
+```
+
+按出队顺序累加，空队列返回 initial。
+
+### `queue:split/2`
+
+```cer
+split<T>(n: u64, q: Queue<T>): Result<{Queue<T>, Queue<T>}, String>
+```
+
+按出队顺序拆成两队，n 大于长度时返回 Err。

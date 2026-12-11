@@ -57,3 +57,18 @@ size<T>(tree: Tree<T>): Result<u64, String>
 
 统计二叉树中的节点总数。
 
+### `tree:fold/3`
+
+```cer
+fold<T, A>(f: Fn<T, A, A>, acc: A, root: Tree<T>): Result<A, String>
+```
+
+中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。
+
+### `tree:to_list/1`
+
+```cer
+to_list<T>(root: Tree<T>): Result<Vec<T>, String>
+```
+
+按中序遍历顺序返回节点值，空树返回空向量。

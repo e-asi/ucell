@@ -408,3 +408,48 @@ mod tests {
         roundtrip(&bin(size), &[]);
     }
 }
+
+/// Count or copy the same typed preorder stream. The size operation does not
+/// allocate a flattened binary. A top-level integer alone is not iodata.
+pub(super) fn iolist(tokens: &[Value], flatten: bool) -> Result<Value, String> {
+    use Value::{I64, U64, Wide};
+    let mut tree = Tree::default();
+    let mut size = 0usize;
+    let mut bytes = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let (tag, count, field) = match token {
+            Value::Ok(fields) => {
+                let Value::Record(v) = fields.as_ref() else { return Err("invalid iodata token".into()); };
+                let [U64(tag), U64(count), int, _, _, _, bin] = v.as_slice() else { return Err("invalid iodata fields".into()); };
+                (*tag, *count, match tag { 2=>Some(int),3=>Some(&v[1]),7=>Some(bin),8=>None,_=>return Err("expected byte, binary or list".into()) })
+            }
+            Value::Err(extra) => {
+                let (min, max, fields) = match extra.as_ref() { Value::Ok(v)=>(11,16,v),Value::Err(v)=>(17,18,v),_=>return Err("invalid numeric token".into()) };
+                let Value::Record(fields)=fields.as_ref() else { return Err("invalid numeric fields".into()); };
+                let Some(U64(tag)) = fields.first() else { return Err("missing numeric tag".into()); };
+                if !(min..=max).contains(tag) { return Err("expected integer byte".into()); }
+                (*tag,0,Some(fields.get((tag-min+1) as usize).ok_or("missing numeric field")?))
+            }
+            _=>return Err("invalid iodata".into()),
+        };
+        if index==0 && !matches!(tag,7|8) { return Err("iodata root must be a list or binary".into()); }
+        tree.push(tag as u8, count, None)?;
+        let Some(field)=field else { continue; };
+        let one: [u8;1];
+        let part: &[u8] = match field {
+            Value::Bytes(b)=>b,
+            _=>{ one=[match field {
+                I64(n)=>u8::try_from(*n), U64(n)=>u8::try_from(*n),
+                Wide(WideValue::I128(n))=>u8::try_from(*n), Wide(WideValue::U128(n))=>u8::try_from(*n),
+                _=>return Err("expected integer byte".into())
+            }.map_err(|_|"iodata byte outside 0..255")?]; &one }
+        };
+        size=size.checked_add(part.len()).ok_or("iodata size overflow")?;
+        if flatten {
+            if size > super::max_codec_bytes() { return Err("iodata exceeds byte budget".into()); }
+            bytes.extend_from_slice(part);
+        }
+    }
+    tree.finish()?;
+    Ok(if flatten {Value::bytes(bytes)} else {U64(size as u64)})
+}

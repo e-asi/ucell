@@ -113,3 +113,37 @@ longest_common_suffix(a: Binary, b: Binary): u64 ->
         i += 1;
     },
     i.
+
+/// 将 i64 转为指定进制的 ASCII 数字，支持 2–36。 默认使用 10。
+integer_to_binary(value: i64): Result<Binary, String> -> integer_to_binary(value, 10).
+
+/// 将 i64 转为指定进制的 ASCII 数字，支持 2–36。
+integer_to_binary(value: i64, base: u64): Result<Binary, String> ->
+    std::binary::integer_to_binary(value, base).
+
+/// 严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。 默认使用 10。
+binary_to_integer(value: Binary): Result<i64, String> -> binary_to_integer(value, 10).
+
+/// 严格解析整个 ASCII 数字串，溢出或非法数字返回 Err。
+binary_to_integer(value: Binary, base: u64): Result<i64, String> ->
+    std::binary::binary_to_integer(value, base).
+
+/// 以最短字节序列编码无符号整数，零编码为单字节零。 默认使用 'big'。
+encode_unsigned(value: u64): Result<Binary, String> -> encode_unsigned(value, 'big').
+
+/// 以最短字节序列编码无符号整数，零编码为单字节零。
+encode_unsigned(value: u64, order: atom): Result<Binary, String> ->
+    std::binary::encode_unsigned(value, order).
+
+/// 按字节序解析无符号整数，超出 u64 时返回 Err。 默认使用 'big'。
+decode_unsigned(value: Binary): Result<u64, String> -> decode_unsigned(value, 'big').
+
+/// 按字节序解析无符号整数，超出 u64 时返回 Err。
+decode_unsigned(value: Binary, order: atom): Result<u64, String> ->
+    std::binary::decode_unsigned(value, order).
+
+/// 返回首个非空模式的字节偏移和长度。空模式或未命中均返回 None。
+match(subject: Binary, pattern: Binary): Option<{u64, u64}> ->
+    n = len(pattern),
+    if n == 0 -> return None; end,
+    case find(subject, pattern) of Some(pos) -> Some({pos, n}); None -> None end.

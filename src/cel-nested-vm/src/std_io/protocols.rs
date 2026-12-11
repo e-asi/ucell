@@ -6,6 +6,7 @@ mod http2;
 mod http3;
 mod http_fields;
 mod ws;
+mod udp;
 
 type Resources = Arc<Mutex<BTreeMap<u64, Entry>>>;
 /// Close the selected handles and their accepted request streams. Accepted
@@ -228,6 +229,7 @@ impl Driver {
             .unwrap();
         let module = match module {
             "ws" => "ws",
+            "udp" => "udp",
             "http2" => "http2",
             "http3" => "http3",
             _ => unreachable!(),
@@ -293,6 +295,7 @@ impl Driver {
                 };
                 let operation = async {
                     match module {
+                        "udp" => udp::run(&mut cx, &op, args).await,
                         "ws" => ws::run(&mut cx, &op, args).await,
                         "http2" => http2::run(&mut cx, &op, args).await,
                         _ => http3::run(&mut cx, &op, args).await,
@@ -390,6 +393,8 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
         "String" => ValueShape::HeapText,
         "bool" => ValueShape::Bool,
         "Vec<Binary>" => binaries(),
+        "{String,u64}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64]),
+        "{String,u64,Binary}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary]),
         _ => return Err(invalid("protocol result type")),
     };
     if req.result_shape.as_deref()
@@ -445,7 +450,7 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
             _ => return Err(invalid("protocol argument type or size limit")),
         };
     }
-    if out == "Vec<Binary>" {
+    if matches!(out, "Vec<Binary>" | "{String,u64,Binary}") {
         size += config.max_bytes + 16384;
     }
     Ok(size)

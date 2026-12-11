@@ -2,6 +2,16 @@
 
 仿 Erlang `crypto` 的哈希、HMAC 与常量时间比较模块。
 
+## 导出类型
+
+### `struct HashState`
+
+```cer
+struct HashState { state: Binary }
+```
+
+固定大小的增量摘要状态。clone 可从同一前缀开始计算不同摘要。
+
 ## 导出函数
 
 ### `crypto:hash/2`
@@ -141,3 +151,34 @@ pbkdf2_hmac(algo: String, password: Binary, salt: Binary, iterations: u64, key_l
 
 PBKDF2-HMAC 密钥派生（要求正迭代次数与正输出长度），对应 Erlang `crypto:pbkdf2_hmac/5`。
 
+### `crypto:strong_rand_bytes/1`
+
+```cer
+strong_rand_bytes(count: u64): Result<Binary, String>
+```
+
+从操作系统密码学随机源取得 count 字节，受宿主单次 I/O 字节上限约束。
+
+### `crypto:hash_init/1`
+
+```cer
+hash_init(algorithm: String): Result<HashState, String>
+```
+
+初始化与 hash/2 相同算法的状态，无需保存输入数据。
+
+### `crypto:hash_update/2`
+
+```cer
+hash_update(state: HashState, data: Binary): Result<HashState, String>
+```
+
+合入下一段字节并返回新状态，空段保留原摘要。
+
+### `crypto:hash_final/1`
+
+```cer
+hash_final(state: HashState): Result<Binary, String>
+```
+
+生成与一次性 hash/2 相同的摘要。
