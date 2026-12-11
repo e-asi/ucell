@@ -278,8 +278,8 @@ impl EtsDuplicateBag {
 
     pub fn take(&self, key: KeyRef<'_>) -> Result<Vec<RowPayload>, EtsError> {
         let h = self.hash_key_ref(key)?;
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         let Some(idx) = shard.find_idx_ref(h, schema, key) else {
             return Ok(Vec::new());
@@ -306,8 +306,8 @@ impl EtsDuplicateBag {
     /// Delete ALL occurrences of exact matching `row` (`ets:delete_object/2` on `duplicate_bag`).
     pub fn delete_object(&self, row: &RowPayload) -> usize {
         let h = self.hash_row(row);
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         let Some(idx) = shard.find_idx_row(h, schema, row) else {
             return 0;
@@ -560,12 +560,13 @@ impl EtsDuplicateBag {
 
     pub fn select_delete(&self, filter: &RowFilter) -> usize {
         let mut deleted = 0usize;
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         for s in self.shards.iter() {
             let mut shard = s.0.write();
+            let fixed = self.fix_count.load(Ordering::Acquire) > 0;
             let mut local_freed = 0u64;
             let mut local_del = 0usize;
+            let mut any_tombstone = false;
             for bucket in &mut shard.buckets {
                 let before = bucket.rows.len();
                 bucket.rows.retain(|row| {
@@ -576,17 +577,25 @@ impl EtsDuplicateBag {
                         true
                     }
                 });
-                local_del += before - bucket.rows.len();
+                let diff = before - bucket.rows.len();
+                if diff > 0 {
+                    local_del += diff;
+                    if bucket.is_tombstone() {
+                        any_tombstone = true;
+                    }
+                }
             }
             if local_del > 0 {
                 shard.live_rows -= local_del;
                 shard.approx_bytes = shard.approx_bytes.saturating_sub(local_freed);
                 deleted += local_del;
-                if fixed {
-                    shard.has_tombstones = true;
-                } else {
-                    shard.buckets.retain(|b| !b.is_tombstone());
-                    shard.rebuild_index();
+                if any_tombstone {
+                    if fixed {
+                        shard.has_tombstones = true;
+                    } else {
+                        shard.buckets.retain(|b| !b.is_tombstone());
+                        shard.rebuild_index();
+                    }
                 }
             }
         }

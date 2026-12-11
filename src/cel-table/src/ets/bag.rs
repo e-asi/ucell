@@ -92,20 +92,36 @@ impl BagBucket {
         hasher: &FastBuildHasher,
         target: &RowPayload,
     ) -> Option<u64> {
-        let idx = if let Some(dedup) = self.dedup.as_ref() {
+        let (idx, rh_opt) = if let Some(dedup) = self.dedup.as_ref() {
             let rh = target.hash_whole_row(schema, hasher);
             let rows = &self.rows;
-            dedup
+            let idx = dedup
                 .find(rh, |&(eh, idx)| eh == rh && rows[idx].row_eq(schema, target))
-                .map(|&(_, idx)| idx)
+                .map(|&(_, idx)| idx)?;
+            (idx, Some(rh))
         } else {
-            self.rows.iter().position(|r| r.row_eq(schema, target))
-        }?;
+            (self.rows.iter().position(|r| r.row_eq(schema, target))?, None)
+        };
 
         let removed = self.rows.swap_remove(idx);
         let freed = removed.approx_bytes() as u64;
-        if self.dedup.is_some() {
-            self.rebuild_dedup(schema, hasher);
+        if let Some(dedup) = self.dedup.as_mut() {
+            if self.rows.len() <= DEDUP_PROMOTE_LEN {
+                self.dedup = None;
+            } else {
+                if let Some(rh) = rh_opt {
+                    if let Ok(entry) = dedup.find_entry(rh, |&(_, i)| i == idx) {
+                        entry.remove();
+                    }
+                }
+                if idx < self.rows.len() {
+                    let old_idx = self.rows.len();
+                    let moved_rh = self.rows[idx].hash_whole_row(schema, hasher);
+                    if let Some((_, slot)) = dedup.find_mut(moved_rh, |&(_, i)| i == old_idx) {
+                        *slot = idx;
+                    }
+                }
+            }
         }
         Some(freed)
     }
@@ -357,8 +373,8 @@ impl EtsBag {
     /// Atomically remove and return all rows under `key` (`ets:take/2`).
     pub fn take(&self, key: KeyRef<'_>) -> Result<Vec<RowPayload>, EtsError> {
         let h = self.hash_key_ref(key)?;
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         let Some(idx) = shard.find_idx_ref(h, schema, key) else {
             return Ok(Vec::new());
@@ -388,8 +404,8 @@ impl EtsBag {
     /// Delete the exact matching row (`ets:delete_object/2`).
     pub fn delete_object(&self, row: &RowPayload) -> bool {
         let h = self.hash_row(row);
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard = self.shards[self.shard_idx(h)].0.write();
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         let Some(idx) = shard.find_idx_row(h, schema, row) else {
             return false;
@@ -629,12 +645,13 @@ impl EtsBag {
 
     pub fn select_delete(&self, filter: &RowFilter) -> usize {
         let mut deleted = 0usize;
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         for s in self.shards.iter() {
             let mut shard = s.0.write();
+            let fixed = self.fix_count.load(Ordering::Acquire) > 0;
             let mut local_freed = 0u64;
             let mut local_del = 0usize;
+            let mut any_tombstone = false;
             for bucket in &mut shard.buckets {
                 let before = bucket.rows.len();
                 bucket.rows.retain(|row| {
@@ -648,7 +665,9 @@ impl EtsBag {
                 let diff = before - bucket.rows.len();
                 if diff > 0 {
                     local_del += diff;
-                    if bucket.dedup.is_some() {
+                    if bucket.is_tombstone() {
+                        any_tombstone = true;
+                    } else if bucket.dedup.is_some() {
                         bucket.rebuild_dedup(schema, &self.hasher);
                     }
                 }
@@ -657,11 +676,13 @@ impl EtsBag {
                 shard.live_rows -= local_del;
                 shard.approx_bytes = shard.approx_bytes.saturating_sub(local_freed);
                 deleted += local_del;
-                if fixed {
-                    shard.has_tombstones = true;
-                } else {
-                    shard.buckets.retain(|b| !b.is_tombstone());
-                    shard.rebuild_index();
+                if any_tombstone {
+                    if fixed {
+                        shard.has_tombstones = true;
+                    } else {
+                        shard.buckets.retain(|b| !b.is_tombstone());
+                        shard.rebuild_index();
+                    }
                 }
             }
         }

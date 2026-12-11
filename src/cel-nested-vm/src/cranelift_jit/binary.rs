@@ -592,30 +592,47 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
         let data_rc = data.clone();
         let start = *start;
         let end = *end;
-        let vec = unsafe { &mut *data_rc.get() };
-        if !data_rc.is_pinned() && vec.len() == end {
-            let old_cap = vec.capacity();
-            let old_ptr = vec.as_ptr();
-            vec.extend_from_slice(extra);
-            let new_end = vec.len();
-            let new_cap = vec.capacity();
-            let new_ptr = vec.as_ptr();
-            if new_ptr != old_ptr {
-                refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
+        let (vec_ptr, vec_len, old_cap) = unsafe {
+            let v = &*data_rc.get();
+            (v.as_ptr(), v.len(), v.capacity())
+        };
+        if !data_rc.is_pinned() && vec_len == end {
+            let extra_ptr = extra.as_ptr() as usize;
+            let base = vec_ptr as usize;
+            let aliased = !extra.is_empty()
+                && extra_ptr >= base
+                && extra_ptr < base.saturating_add(old_cap);
+            let needed = end.saturating_add(extra.len());
+            if needed > old_cap {
+                let est_new_cap = needed.max(old_cap.saturating_mul(2));
+                if !check_alloc(ctx, est_new_cap - old_cap) {
+                    return 0;
+                }
             }
-            if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
-                return 0;
+            let (new_end, new_ptr) = if aliased {
+                let rel_start = extra_ptr - base;
+                let rel_end = rel_start + extra.len();
+                let vec = unsafe { &mut *data_rc.get() };
+                vec.extend_from_within(rel_start..rel_end);
+                (vec.len(), vec.as_ptr())
+            } else {
+                let vec = unsafe { &mut *data_rc.get() };
+                vec.extend_from_slice(extra);
+                (vec.len(), vec.as_ptr())
+            };
+            if new_ptr != vec_ptr {
+                refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
             }
             return push_view(ctx, CowBinary::Shared { data: data_rc, start, end: new_end }).unwrap_or(0);
         }
     }
-    let mut owned = Vec::with_capacity(total.max(32));
-    owned.extend_from_slice(ctx.binaries[idx].as_slice());
-    owned.extend_from_slice(extra);
-    let cap = owned.capacity();
-    if !check_alloc(ctx, cap) {
+    let alloc_cap = total.max(32);
+    if !check_alloc(ctx, alloc_cap) {
         return 0;
     }
+    let mut owned = Vec::with_capacity(alloc_cap);
+    owned.extend_from_slice(ctx.binaries[idx].as_slice());
+    owned.extend_from_slice(extra);
     push_buffer(ctx, owned).unwrap_or(0)
 }
 
@@ -1049,10 +1066,9 @@ pub(super) extern "C" fn jit_binary_slice(
                 return 0;
             };
             if moved != 0 {
-                let slice = view.as_slice();
-                let hdr = super::vec::VecHeader { ptr: slice.as_ptr(), len: slice.len() as u64 };
                 ctx.binaries[idx] = view;
-                ctx.binary_headers[idx] = hdr;
+                let slice = ctx.binaries[idx].as_slice();
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: slice.as_ptr(), len: slice.len() as u64 };
                 return handle;
             }
             push_view(ctx, view).unwrap_or(0)

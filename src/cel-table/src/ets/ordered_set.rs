@@ -41,7 +41,11 @@ struct PartitionData {
     entries: Vec<RowEntry>,
     /// Exclusive upper bound set when this partition splits (copies the right sibling's `min_row`).
     upper_bound: Option<RowPayload>,
+    /// Marked true when `delete_all_objects` detaches non-root partitions so racing writers retry.
+    detached: bool,
 }
+
+type CounterUpdateOutcome = (Vec<i64>, Option<(Arc<Partition>, bool, u64)>);
 
 struct Partition {
     /// Minimum key sentinel (copied from the first entry when split; `None` for the root partition).
@@ -57,7 +61,7 @@ impl Partition {
     ) -> Self {
         Self {
             min_row,
-            data: RwLock::new(PartitionData { entries, upper_bound }),
+            data: RwLock::new(PartitionData { entries, upper_bound, detached: false }),
         }
     }
 }
@@ -164,9 +168,19 @@ impl EtsOrderedSet {
     /// moved `key` into a right sibling before we acquired the leaf lock.
     #[inline]
     fn with_part_read_ref<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&[RowEntry]) -> R) -> R {
+        if !self.has_split.load(AtomicOrdering::Acquire) {
+            let guard = self.root.data.read().unwrap_or_else(|p| p.into_inner());
+            if guard.upper_bound.is_none() && !guard.detached {
+                return f(&guard.entries);
+            }
+        }
         loop {
             let part = self.locate_partition_for_ref(key);
             let guard = part.data.read().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_ref(&self.schema, key) != Ordering::Greater {
                     drop(guard);
@@ -177,7 +191,7 @@ impl EtsOrderedSet {
         }
     }
 
-    /// Lock the target partition for writing a validated `KeyRef`, retrying on concurrent split.
+    /// Lock the target partition for writing a validated `KeyRef`, retrying on concurrent split/clear.
     #[inline]
     fn with_part_write_ref<R>(
         &self,
@@ -187,6 +201,10 @@ impl EtsOrderedSet {
         loop {
             let part = self.locate_partition_for_ref(key);
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_ref(&self.schema, key) != Ordering::Greater {
                     drop(guard);
@@ -197,7 +215,7 @@ impl EtsOrderedSet {
         }
     }
 
-    /// Lock the target partition for writing a `RowPayload`, retrying on concurrent split.
+    /// Lock the target partition for writing a `RowPayload`, retrying on concurrent split/clear.
     #[inline]
     fn with_part_write_row<R>(
         &self,
@@ -207,6 +225,10 @@ impl EtsOrderedSet {
         loop {
             let part = self.locate_partition_for_row(row);
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_row(&self.schema, row) != Ordering::Greater {
                     drop(guard);
@@ -424,7 +446,7 @@ impl EtsOrderedSet {
         }
         let desc = self.schema.col_desc(col)?;
         if let (ColSlot::Fixed { slot, .. }, CellValue::Scalar(v)) = (desc.slot, &val) {
-            return self.with_part_read_ref(key, |entries| {
+            return self.with_part_write_ref(key, |_, entries| {
                 let Ok(idx) = self.bsearch_ref(entries, key) else {
                     return Ok(false);
                 };
@@ -458,11 +480,16 @@ impl EtsOrderedSet {
         updates: &[(usize, CellValue)],
     ) -> Result<bool, EtsError> {
         self.schema.validate_key_ref(key)?;
-        for &(col, _) in updates {
-            if self.schema.is_key_col(col) {
-                return Err(EtsError::ImmutableKeyColumn(col));
+        for (col, val) in updates {
+            if self.schema.is_key_col(*col) {
+                return Err(EtsError::ImmutableKeyColumn(*col));
             }
-            let _ = self.schema.col_desc(col)?;
+            let desc = self.schema.col_desc(*col)?;
+            match (desc.slot, val) {
+                (ColSlot::Fixed { .. }, CellValue::Scalar(_))
+                | (ColSlot::Var { .. }, CellValue::Bytes(_)) => {}
+                _ => return Err(EtsError::TypeMismatch { col: *col }),
+            }
         }
         let delta = self.with_part_write_ref(key, |_, entries| -> Result<Option<(u64, u64)>, EtsError> {
             let Ok(idx) = self.bsearch_ref(entries, key) else {
@@ -489,7 +516,7 @@ impl EtsOrderedSet {
     /// Atomic in-place counter update (`ets:update_counter/3`).
     pub fn update_counter(&self, key: KeyRef<'_>, op: CounterOp) -> Result<i64, EtsError> {
         self.schema.validate_key_ref(key)?;
-        self.with_part_read_ref(key, |entries| {
+        self.with_part_write_ref(key, |_, entries| {
             let Ok(idx) = self.bsearch_ref(entries, key) else {
                 return Err(EtsError::KeyNotFound);
             };
@@ -515,7 +542,7 @@ impl EtsOrderedSet {
         let mut default_opt = default_row;
         let outcome = self.with_part_write_ref(
             key,
-            |part, entries| -> Result<(Vec<i64>, Option<(Arc<Partition>, bool, u64)>), EtsError> {
+            |part, entries| -> Result<CounterUpdateOutcome, EtsError> {
                 match self.bsearch_ref(entries, key) {
                     Ok(idx) => {
                         let mut staged = entries[idx].row.to_payload();
@@ -559,15 +586,15 @@ impl EtsOrderedSet {
         if self.schema.validate_key_ref(key).is_err() {
             return None;
         }
-        let removed = self.with_part_write_ref(key, |_, entries| {
+        self.with_part_write_ref(key, |_, entries| {
             let idx = self.bsearch_ref(entries, key).ok()?;
-            Some(entries.remove(idx))
-        })?;
-        let old_bytes = removed.row.approx_bytes() as u64;
-        self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
-        self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
-        self.sub_bytes(old_bytes);
-        Some(removed.row.to_payload())
+            let removed = entries.remove(idx);
+            let old_bytes = removed.row.approx_bytes() as u64;
+            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.sub_bytes(old_bytes);
+            Some(removed.row.to_payload())
+        })
     }
 
     pub fn delete(&self, key: KeyRef<'_>) -> bool {
@@ -575,31 +602,33 @@ impl EtsOrderedSet {
     }
 
     pub fn delete_object(&self, row: &RowPayload) -> bool {
-        let removed = self.with_part_write_row(row, |_, entries| {
-            let idx = self.bsearch_row(entries, row).ok()?;
+        self.with_part_write_row(row, |_, entries| {
+            let Ok(idx) = self.bsearch_row(entries, row) else {
+                return false;
+            };
             if !entries[idx].row.row_eq_payload(&self.schema, row) {
-                return None;
+                return false;
             }
-            Some(entries.remove(idx))
-        });
-        let Some(removed) = removed else {
-            return false;
-        };
-        let old_bytes = removed.row.approx_bytes() as u64;
-        self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
-        self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
-        self.sub_bytes(old_bytes);
-        true
+            let removed = entries.remove(idx);
+            let old_bytes = removed.row.approx_bytes() as u64;
+            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.sub_bytes(old_bytes);
+            true
+        })
     }
 
     pub fn delete_all_objects(&self) -> usize {
         let mut dir = self.partitions.write();
         let mut count = 0usize;
-        for part in dir.iter() {
+        for (i, part) in dir.iter().enumerate() {
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
             count += guard.entries.len();
             guard.entries.clear();
             guard.upper_bound = None;
+            if i > 0 {
+                guard.detached = true;
+            }
         }
         dir.truncate(1);
         self.has_split.store(false, AtomicOrdering::Release);
@@ -687,7 +716,7 @@ impl EtsOrderedSet {
             let guard = part.data.read().unwrap_or_else(|p| p.into_inner());
             let entries = &guard.entries;
             let idx = if offset == 0 {
-                match self.bsearch_ref(&entries, key) {
+                match self.bsearch_ref(entries, key) {
                     Ok(i) => i + 1,
                     Err(i) => i,
                 }
@@ -732,7 +761,7 @@ impl EtsOrderedSet {
             let data = dir[idx].data.read().unwrap_or_else(|p| p.into_inner());
             let entries = &data.entries;
             if idx == start {
-                let pos = match self.bsearch_ref(&entries, key) {
+                let pos = match self.bsearch_ref(entries, key) {
                     Ok(i) | Err(i) => i,
                 };
                 if pos > 0 {
@@ -758,7 +787,7 @@ impl EtsOrderedSet {
             let guard = part.data.read().unwrap_or_else(|p| p.into_inner());
             let entries = &guard.entries;
             let begin = if offset == 0 {
-                match self.bsearch_ref(&entries, start_key) {
+                match self.bsearch_ref(entries, start_key) {
                     Ok(i) | Err(i) => i,
                 }
             } else {
@@ -792,10 +821,10 @@ impl EtsOrderedSet {
                     break;
                 }
             }
-            let begin = match self.bsearch_ref(&entries, start_key) {
+            let begin = match self.bsearch_ref(entries, start_key) {
                 Ok(i) | Err(i) => i,
             };
-            let end = match self.bsearch_ref(&entries, end_key) {
+            let end = match self.bsearch_ref(entries, end_key) {
                 Ok(i) => i + 1,
                 Err(i) => i,
             };
@@ -963,22 +992,26 @@ impl EtsOrderedSet {
         let dir = self.partitions.read();
         for part in dir.iter() {
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
-            let entries = &mut guard.entries;
-            entries.retain(|e| {
+            let mut local_del = 0usize;
+            let mut local_freed = 0u64;
+            guard.entries.retain(|e| {
                 if filter.matches(&self.schema, &e.row) {
-                    freed += e.row.approx_bytes() as u64;
-                    deleted += 1;
+                    local_freed += e.row.approx_bytes() as u64;
+                    local_del += 1;
                     false
                 } else {
                     true
                 }
             });
+            if local_del > 0 {
+                self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+                self.total_len.fetch_sub(local_del as u64, AtomicOrdering::Relaxed);
+                self.sub_bytes(local_freed);
+                deleted += local_del;
+                freed += local_freed;
+            }
         }
-        if deleted > 0 {
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
-        self.total_len.fetch_sub(deleted as u64, AtomicOrdering::Relaxed);
-            self.sub_bytes(freed);
-        }
+        let _ = freed;
         deleted
     }
 

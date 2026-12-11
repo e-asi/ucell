@@ -215,7 +215,7 @@ impl<T> StripedRwLock<T> {
         self.writer.store(true, Ordering::SeqCst);
         let mut spins = 0u32;
         for r in &self.readers {
-            while r.0.load(Ordering::Acquire) != 0 {
+            while r.0.load(Ordering::SeqCst) != 0 {
                 if spins < 64 {
                     std::hint::spin_loop();
                     spins += 1;

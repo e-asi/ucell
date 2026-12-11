@@ -549,9 +549,19 @@ impl StoredRow {
 
     #[inline]
     pub fn row_eq_payload(&self, schema: &RowSchema, other: &RowPayload) -> bool {
-        for i in 0..schema.fixed_count {
-            if self.fixed_at(i) != other.fixed_at(i) {
-                return false;
+        for desc in &schema.cols {
+            if let ColSlot::Fixed { slot, kind } = desc.slot {
+                let s = slot as usize;
+                let a = self.fixed_at(s);
+                let b = other.fixed_at(s);
+                let eq = if kind == ScalarKind::F64 {
+                    canonical_f64_bits(f64::from_bits(a)) == canonical_f64_bits(f64::from_bits(b))
+                } else {
+                    a == b
+                };
+                if !eq {
+                    return false;
+                }
             }
         }
         for i in 0..schema.var_count {
@@ -631,12 +641,39 @@ impl RowEntry {
     }
 
     #[inline(always)]
+    pub fn snapshot_versioned(&self) -> (u64, RowPayload) {
+        loop {
+            let v1 = self.version.load(AtomicOrdering::Acquire);
+            let payload = self.row.to_payload();
+            std::sync::atomic::fence(AtomicOrdering::Acquire);
+            let v2 = self.version.load(AtomicOrdering::Acquire);
+            if v1 == v2 {
+                return (v1, payload);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    #[inline(always)]
     pub fn bump_version_in_epoch(&self, next_epoch: &AtomicU64) {
-        let prev = self.version.fetch_add(1, AtomicOrdering::AcqRel);
-        if prev == 0 || (prev & 0xFFFF_FFFF) == 0xFFFF_FFFF {
-            let e = next_epoch.fetch_add(1, AtomicOrdering::Relaxed);
-            let epoch = if e == 0 { next_epoch.fetch_add(1, AtomicOrdering::Relaxed) } else { e };
-            self.version.store((epoch << 32) | 1, AtomicOrdering::Release);
+        let mut cur = self.version.load(AtomicOrdering::Acquire);
+        loop {
+            let next = if cur == 0 || (cur & 0xFFFF_FFFF) == 0xFFFF_FFFF {
+                let e = next_epoch.fetch_add(1, AtomicOrdering::Relaxed);
+                let epoch = if e == 0 { next_epoch.fetch_add(1, AtomicOrdering::Relaxed) } else { e };
+                (epoch << 32) | 1
+            } else {
+                cur + 1
+            };
+            match self.version.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
 

@@ -304,7 +304,7 @@ impl EtsSet {
         let key = cols[ks];
         let h = hash_u64(key, self.seed);
         let row = RowPayload::from_inline_fixed(cols);
-        const INLINE_FIXED_BYTES: u64 = 32;
+        const INLINE_FIXED_BYTES: u64 = std::mem::size_of::<RowEntry>() as u64;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
         let shard = &mut *shard_guard;
         if let Some(existing) =
@@ -421,7 +421,7 @@ impl EtsSet {
         Ok(shard
             .table
             .find(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
-            .map(|e| (e.version(), e.row.to_payload())))
+            .map(|e| e.snapshot_versioned()))
     }
 
     /// Optimistic compare-and-exchange by row version.
@@ -529,11 +529,16 @@ impl EtsSet {
         key: KeyRef<'_>,
         updates: &[(usize, CellValue)],
     ) -> Result<bool, EtsError> {
-        for &(col, _) in updates {
-            if self.schema.is_key_col(col) {
-                return Err(EtsError::ImmutableKeyColumn(col));
+        for (col, val) in updates {
+            if self.schema.is_key_col(*col) {
+                return Err(EtsError::ImmutableKeyColumn(*col));
             }
-            let _ = self.schema.col_desc(col)?;
+            let desc = self.schema.col_desc(*col)?;
+            match (desc.slot, val) {
+                (ColSlot::Fixed { .. }, CellValue::Scalar(_))
+                | (ColSlot::Var { .. }, CellValue::Bytes(_)) => {}
+                _ => return Err(EtsError::TypeMismatch { col: *col }),
+            }
         }
         let h = self.hash_key_ref(key)?;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
@@ -912,10 +917,10 @@ impl EtsSet {
     /// Zero-copy pushed-down delete (`ets:select_delete/2`).
     pub fn select_delete(&self, filter: &RowFilter) -> usize {
         let mut deleted = 0usize;
-        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let schema = &self.schema;
         for s in self.shards.iter() {
             let mut shard = s.0.write();
+            let fixed = self.fix_count.load(Ordering::Acquire) > 0;
             let mut local_freed = 0u64;
             if fixed {
                 let mut local_del = 0usize;

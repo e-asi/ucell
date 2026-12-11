@@ -155,11 +155,11 @@ fn eval_scalar(kind: ScalarKind, lhs: u64, op: CmpOp, rhs: u64) -> bool {
             }
         }
         ScalarKind::F64 => {
-            let a = f64::from_bits(lhs);
-            let b = f64::from_bits(rhs);
+            let a = f64::from_bits(canonical_f64_bits(f64::from_bits(lhs)));
+            let b = f64::from_bits(canonical_f64_bits(f64::from_bits(rhs)));
             match op {
-                CmpOp::Eq => canonical_f64_bits(a) == canonical_f64_bits(b),
-                CmpOp::Ne => canonical_f64_bits(a) != canonical_f64_bits(b),
+                CmpOp::Eq => a.to_bits() == b.to_bits(),
+                CmpOp::Ne => a.to_bits() != b.to_bits(),
                 CmpOp::Lt => a.total_cmp(&b) == Ordering::Less,
                 CmpOp::Le => a.total_cmp(&b) != Ordering::Greater,
                 CmpOp::Gt => a.total_cmp(&b) == Ordering::Greater,

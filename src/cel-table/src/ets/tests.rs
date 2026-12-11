@@ -554,3 +554,71 @@ fn bag_and_duplicate_bag_select_page_with_8192_shards_no_wraparound() {
     }
     assert_eq!(seen_dbag.len(), 64);
 }
+
+#[test]
+fn select_replace_prevalidates_type_before_mutating() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::I64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    let oset = EtsOrderedSet::new(Arc::clone(&schema));
+    for k in 1u64..=8 {
+        let row = RowPayload::build(&schema, &[k, k as i64 as u64], &[]).unwrap();
+        set.insert(row.clone());
+        oset.insert(row);
+    }
+    let bad = vec![(1usize, CellValue::bytes(b"oops"))];
+    assert!(matches!(set.select_replace(&RowFilter::True, &bad), Err(EtsError::TypeMismatch { .. })));
+    assert!(matches!(oset.select_replace(&RowFilter::True, &bad), Err(EtsError::TypeMismatch { .. })));
+    for k in 1u64..=8 {
+        assert_eq!(set.lookup(KeyRef::U64(k)).unwrap().unwrap().fixed_at(1), k);
+        assert_eq!(oset.lookup(KeyRef::U64(k)).unwrap().fixed_at(1), k);
+    }
+}
+
+#[test]
+fn f64_filter_canonicalizes_negative_zero() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::F64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    set.insert(RowPayload::build(&schema, &[1, (-0.0f64).to_bits()], &[]).unwrap());
+    let rows = set.select(&RowFilter::ColScalar {
+        col: 1,
+        op: CmpOp::Eq,
+        value: (0.0f64).to_bits(),
+    }, 10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].fixed_at(0), 1);
+}
+
+#[test]
+fn ordered_set_concurrent_delete_all_objects_preserves_len_and_consistency() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)], 0));
+    let tbl = Arc::new(EtsOrderedSet::new(Arc::clone(&schema)));
+    for k in 0u64..600 {
+        tbl.insert(RowPayload::build(&schema, &[k, k], &[]).unwrap());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for tid in 0..4u64 {
+        let tbl = Arc::clone(&tbl);
+        let schema = Arc::clone(&schema);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let k = tid * 1000 + (n % 300);
+                tbl.insert(RowPayload::build(&schema, &[k, n], &[]).unwrap());
+                let _ = tbl.lookup(KeyRef::U64(k));
+                n += 1;
+            }
+        }));
+    }
+    for _ in 0..15 {
+        tbl.delete_all_objects();
+        std::thread::yield_now();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+    let walked = tbl.select(&RowFilter::True, 100_000).len();
+    assert_eq!(tbl.len(), walked);
+}

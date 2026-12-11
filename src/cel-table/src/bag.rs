@@ -115,9 +115,7 @@ impl BagBucket {
         let start = evicted.len();
         match &mut self.items {
             BagItems::Indexed(set) => {
-                let Some(removed) = set.swap_take(value) else {
-                    return None;
-                };
+                let removed = set.swap_take(value)?;
                 evicted.push(removed);
                 if set.len() < DEDUP_PROMOTE_THRESHOLD / 2 {
                     self.items = BagItems::List(set.drain(..).collect());

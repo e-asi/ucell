@@ -61,6 +61,12 @@ impl FastBuildHasher {
     }
 }
 
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
 
