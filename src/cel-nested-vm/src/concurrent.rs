@@ -607,7 +607,7 @@ impl Registry {
         })
     }
     pub(crate) fn table_point(
-        &self, owner: u64, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
+        &self, owner: u64, scope: &Weak<AtomicBool>, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
         owns_resources: &mut bool, expected: Option<&ValueShape>,
     ) -> Result<Value, String> {
         if point.operation == "new"
@@ -652,7 +652,12 @@ impl Registry {
                 }
                 Ok(reply)
             }
-            Resource::Mutex(_) => Err("closed, foreign or incorrect shared resource handle".into()),
+            Resource::Mutex(lock) => match (point.operation, args) {
+                ("try_lock", []) => Ok(Value::Bool(lock.try_lock(scope, owner)?)),
+                ("unlock", []) => Ok(Value::Bool(lock.unlock(scope)?)),
+                ("holder", []) => Ok(lock.holder().map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id))))),
+                _ => Err("invalid mutex operation".into()),
+            },
         }
     }
 
@@ -1249,6 +1254,26 @@ impl Registry {
         Some((slot, closed_ptr, val_ptr))
     }
 
+    #[inline]
+    pub(crate) fn mutex_try_lock(&self, owner: u64, scope: &Weak<AtomicBool>, id: u64) -> Result<bool, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Mutex(lock) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        lock.try_lock(scope, owner)
+    }
+    #[inline]
+    pub(crate) fn mutex_unlock(&self, scope: &Weak<AtomicBool>, id: u64) -> Result<bool, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Mutex(lock) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        lock.unlock(scope)
+    }
     pub(crate) fn atomic_u64(&self, op: AtomicU64Op, id: u64, arg: u64) -> Result<u64, String> {
         let Some(slot_entry) = self.slots.read(id) else {
             return Err("closed, foreign or incorrect shared resource handle".into());
@@ -1529,7 +1554,7 @@ mod reclaim_tests {
         let point = celc_async_mir::owned::table_point("std::table::put").unwrap();
         let check = |key: &[u8], value: &[u8], expected: &str| {
             let mut args = [Value::U64(id), Value::bytes(key.to_vec()), Value::bytes(value.to_vec())];
-            assert_eq!(pool.table_point(owner, point, &mut args, &mut false, None).unwrap_err(), expected);
+            assert_eq!(pool.table_point(owner, &Weak::new(), point, &mut args, &mut false, None).unwrap_err(), expected);
             assert_eq!(pool.table_put_raw(owner, false, id, key, value, false).unwrap_err(), expected);
         };
 

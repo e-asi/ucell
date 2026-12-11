@@ -87,9 +87,36 @@ fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String
 }
 
 fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
+    slots = pool.slots;
+    count = len(slots);
+    if count == 0 -> begin return Err("empty lock pool"); end end
     handles: Vec<u64> = vec_with_capacity(len(keys));
-    for bytes in keys { vec_push(handles, slot(clone(pool), bytes)?); }
-    return Ok(lists:usort(handles));
+    for bytes in keys {
+        hash: u64 = 0;
+        i: u64 = 0;
+        n = len(bytes);
+        while i < n {
+            hash = (hash * 257 + bytes[i] + 1) % 4294967291;
+            i += 1;
+        }
+        handle = slots[hash % count];
+        j = len(handles);
+        dup = false;
+        while j > 0 {
+            prev = handles[j - 1];
+            if prev == handle -> begin dup = true; break; end end
+            if prev < handle -> begin break; end end
+            j -= 1;
+        }
+        if not dup -> begin
+            if j == len(handles) -> begin
+                vec_push(handles, handle);
+            end; _ -> begin
+                vec_insert(handles, j, handle);
+            end end
+        end end
+    }
+    return Ok(handles);
 }
 
 fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
@@ -140,7 +167,8 @@ fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
 }
 
 fn try_lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
-    return lock_many(pool, keys, 0);
+    handles = slots_for(pool, keys)?;
+    return Ok(case try_slots(handles)? of None -> true; Some(_) -> false end);
 }
 
 fn lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64) -> Result<bool, String> {
@@ -151,7 +179,8 @@ fn lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> { return
 
 fn release_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
     handles = slots_for(pool, keys)?;
-    return release_prefix(clone(handles), len(handles));
+    n = len(handles);
+    return release_prefix(handles, n);
 }
 
 fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -> Result<T, String> {

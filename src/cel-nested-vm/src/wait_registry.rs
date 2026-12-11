@@ -28,6 +28,7 @@ fn shard_count_for_workers(workers:usize)->usize{
 
 const MAX_CAPACITY:usize=1_048_576;
 const DEFAULT_READY_BYTES:usize=usize::MAX;
+#[allow(dead_code)]
 const MAX_READY_BYTES:usize=usize::MAX;
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|e|e.into_inner())
@@ -401,7 +402,7 @@ impl WaitRegistry{
   scheduler:SchedulerHandle,capacity:usize,reply_budget:usize
  )->Result<Self,WaitError>{
   if capacity==0||capacity>MAX_CAPACITY||
-     reply_budget==0||reply_budget>MAX_READY_BYTES{
+     reply_budget==0{
    return Err(WaitError::InvalidCapacity);
   }
   let shard_count=shard_count_for_workers(scheduler.worker_count());

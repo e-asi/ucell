@@ -266,6 +266,8 @@ enum FastTableOp {
     EtsUpdateElementU64,
     EtsMemberU64,
     EtsDeleteU64,
+    MutexTryLock,
+    MutexUnlock,
     Generic,
 }
 
@@ -304,6 +306,8 @@ impl FastTableOp {
             "std::ets::update_element_u64" => Self::EtsUpdateElementU64,
             "std::ets::member_u64" => Self::EtsMemberU64,
             "std::ets::delete_u64" => Self::EtsDeleteU64,
+            "std::mutex::try_lock" => Self::MutexTryLock,
+            "std::mutex::unlock" => Self::MutexUnlock,
             _ => Self::Generic,
         }
     }
@@ -1333,6 +1337,20 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                 Err("closed, foreign or incorrect shared resource handle".into())
             };
             Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::MutexTryLock => {
+            let (owner, reg) = ctx.table_registry?;
+            let scope_opt = host.mutex_scope();
+            let scope = scope_opt.as_ref()?;
+            let res = reg.mutex_try_lock(owner, scope, ctx.arg_slots[0]);
+            Some(finish_result_u64(ctx, res.map(u64::from)))
+        }
+        FastTableOp::MutexUnlock => {
+            let (_, reg) = ctx.table_registry?;
+            let scope_opt = host.mutex_scope();
+            let scope = scope_opt.as_ref()?;
+            let res = reg.mutex_unlock(scope, ctx.arg_slots[0]);
+            Some(finish_result_u64(ctx, res.map(u64::from)))
         }
         FastTableOp::Generic => None,
     }

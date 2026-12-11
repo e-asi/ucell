@@ -1008,6 +1008,7 @@ impl Actor{
    *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false});
   }
   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(handler_id));}
+  if let Some(h)=send_host{h.set_turn_scope(Some(burst.as_ref().unwrap().frame.task_lifetime()));}
   let step=burst.as_mut().unwrap().frame.poll_with_send(budget,send_host);
   match step{
    owned_async::Poll::Complete(reply)=>{
@@ -1296,6 +1297,7 @@ impl Actor{
   }
   let active=self.current.as_mut().unwrap();
   if let Some(fault)=active.failure.take(){return self.finish(Err(fault));}
+  if let Some(h)=send_host{h.set_turn_scope(Some(active.frame.task_lifetime()));}
   let step={
    let _profile=crate::perf::Span::new(crate::perf::Stage::Run);
    #[cfg(feature="actor-profile")]
@@ -1409,6 +1411,7 @@ impl Actor{
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();
     let b=self.cached_burst.as_mut().unwrap();
+    if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
     if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
     }else{
@@ -1432,6 +1435,7 @@ impl Actor{
      return Ok(SyncLocalOutcome::Fallback);
     };
     frame.set_reusable(true);
+    if let Some(h)=send_host{h.set_turn_scope(Some(frame.task_lifetime()));}
     if let Some(step)=frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
     }
@@ -1442,7 +1446,7 @@ impl Actor{
     step
    }else{
     self.remember_options(options);
-    self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,send_host)
+    {if let Some(h)=send_host{h.set_turn_scope(Some(self.cached_burst.as_ref().unwrap().frame.task_lifetime()));}self.cached_burst.as_mut().unwrap().frame.poll_with_send(budget,send_host)}
    };
    match step{
     owned_async::Poll::Complete(reply)=>{

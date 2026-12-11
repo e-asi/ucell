@@ -935,7 +935,7 @@ impl ScheduledActor{
      Err(fault)=>return Err(Rejected{fault,arguments}),
     }
    }else if state.core.is_inline_host_eligible(handler){
-    let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take());
+    let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take());
     let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
     if send_ctx.created_resources.get(){state.owns_resources=true;}
     if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
@@ -1795,6 +1795,7 @@ struct InlineSendCtx<'a>{
  local:Option<&'a crate::local_actor::Handle>,
  io:Option<&'a crate::std_io::Handle>,
  uses_wait_any:bool,
+ scope:std::cell::RefCell<Option<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
  // Slice-local reply is consumed without a heap allocation. Persist only
  // an unconsumed reply at a suspension/slice boundary in the cold Actor state.
  last_direct_ref:std::cell::RefCell<Option<CompletedDirectRef>>,
@@ -1808,14 +1809,16 @@ struct InlineSendCtx<'a>{
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
 }
+static EMPTY_SCOPE:std::sync::Weak<std::sync::atomic::AtomicBool>=std::sync::Weak::new();
 impl<'a> InlineSendCtx<'a>{
- fn new(actor:&'a ScheduledActor,uses_wait_any:bool,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>)->Self{
+ fn new(actor:&'a ScheduledActor,uses_wait_any:bool,scope:Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>)->Self{
   Self{
    actor,
    owner:std::cell::OnceCell::new(),
    local:actor.env.local.get(),
    io:actor.env.io.as_ref(),
    uses_wait_any,
+   scope:std::cell::RefCell::new(scope),
    last_direct_ref:std::cell::RefCell::new(last_direct_ref.map(|value| *value)),
    process_dict:std::cell::RefCell::new(process_dict),
    cached_table:std::cell::RefCell::new(cached_table),
@@ -1869,12 +1872,15 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let outcome=if point.module=="process_dict"{
    crate::process_dict::execute(&mut self.process_dict.borrow_mut(),point.operation,args)
   }else{
+   let scope_guard=self.scope.borrow();
+   if point.module=="mutex"&&scope_guard.is_none(){return Ok(None);}
+   let scope=scope_guard.as_ref().unwrap_or(&EMPTY_SCOPE);
    let mut created=false;
    let expected_shape = result.or_else(|| matches!(point.output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));
    #[cfg(feature="actor-profile")]
-   let out=crate::perf::request::table(false,||self.actor.env.concurrent.table_point(self.actor.id,point,args,&mut created,expected_shape));
+   let out=crate::perf::request::table(false,||self.actor.env.concurrent.table_point(self.actor.id,scope,point,args,&mut created,expected_shape));
    #[cfg(not(feature="actor-profile"))]
-   let out=self.actor.env.concurrent.table_point(self.actor.id,point,args,&mut created,expected_shape);
+   let out=self.actor.env.concurrent.table_point(self.actor.id,scope,point,args,&mut created,expected_shape);
    if created{self.created_resources.set(true);}
    out
   };
@@ -1944,6 +1950,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{
   Some((self.actor.id,&self.actor.env.concurrent))
  }
+ fn set_turn_scope(&self,scope:Option<std::sync::Weak<std::sync::atomic::AtomicBool>>){*self.scope.borrow_mut()=scope;}
+ fn mutex_scope(&self)->Option<std::sync::Weak<std::sync::atomic::AtomicBool>>{self.scope.borrow().clone()}
  // Hold one resolved local route only for this bounded, nonblocking
  // source slice. Every element still checks closure, quota and admission.
  fn bind_scalar_send(&self,callee:&str,domain:u64,slot:u64,options:&Options)->Result<Option<crate::owned_async::BoundScalarSend<'_>>,Fault>{
@@ -2376,7 +2384,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true);}
   let slice=budget as u32;
-  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take()));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=state.core.take_cached_burst();
   let mut notify_local=false;

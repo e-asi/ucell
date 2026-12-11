@@ -3823,3 +3823,110 @@ fn diff_random_mir_programs_vec_map_cow_phi_matches_mir() {
         }
     }
 }
+
+#[test]
+fn mir_vs_cranelift_jit_differential_wide_ints_binary_text_and_fuel() {
+    use celc_mir::nested::{BasicBlock, Binary, Exit, Function, Op, Reg, Signature};
+    use celc_mir::sum_layout::{ValueShape, WideInt, WideValue};
+
+    let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let i128_ty = ValueShape::Wide(WideInt::I128);
+    let u128_ty = ValueShape::Wide(WideInt::U128);
+
+    for case_idx in 0..48 {
+        let mut kinds = Vec::new();
+        let mut add_reg = |ty: ValueShape| {
+            let r = Reg(kinds.len());
+            kinds.push(ty);
+            r
+        };
+        let a_reg = add_reg(i128_ty.clone());
+        let b_reg = add_reg(i128_ty.clone());
+        let u_reg = add_reg(u128_ty.clone());
+        let s_reg = add_reg(ValueShape::HeapText);
+        let bin_reg = add_reg(ValueShape::Binary);
+
+        let mut ops = Vec::new();
+        let sum_i = add_reg(i128_ty.clone());
+        ops.push(Op::Binary { dest: sum_i, op: Binary::Add, left: a_reg, right: b_reg });
+        let diff_i = add_reg(i128_ty.clone());
+        ops.push(Op::Binary { dest: diff_i, op: Binary::Subtract, left: a_reg, right: b_reg });
+        let cmp_i = add_reg(ValueShape::Bool);
+        ops.push(Op::Binary { dest: cmp_i, op: Binary::Less, left: diff_i, right: sum_i });
+        let doubled_u = add_reg(u128_ty.clone());
+        ops.push(Op::Binary { dest: doubled_u, op: Binary::Add, left: u_reg, right: u_reg });
+
+        let slen = add_reg(ValueShape::U64);
+        ops.push(Op::Len { dest: slen, source: s_reg });
+        let blen = add_reg(ValueShape::U64);
+        ops.push(Op::Len { dest: blen, source: bin_reg });
+        let total_len = add_reg(ValueShape::U64);
+        ops.push(Op::Binary { dest: total_len, op: Binary::Add, left: slen, right: blen });
+
+        let out_ty = ValueShape::tuple(vec![
+            i128_ty.clone(),
+            i128_ty.clone(),
+            ValueShape::Bool,
+            u128_ty.clone(),
+            ValueShape::U64,
+        ]);
+        let out = add_reg(out_ty.clone());
+        ops.push(Op::Record { dest: out, fields: vec![sum_i, diff_i, cmp_i, doubled_u, total_len] });
+
+        let func = Function {
+            name: format!("diff_wide_{case_idx}"),
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+            signature: Signature {
+                parameters: vec![
+                    i128_ty.clone(),
+                    i128_ty.clone(),
+                    u128_ty.clone(),
+                    ValueShape::HeapText,
+                    ValueShape::Binary,
+                ],
+                result: Some(out_ty),
+            },
+            parameters: vec![a_reg, b_reg, u_reg, s_reg, bin_reg],
+            kinds,
+            blocks: vec![BasicBlock { operations: ops, exit: Some(Exit::Return(out)) }],
+            captures: vec![],
+            recoverable: false,
+        };
+
+        let fname = func.name.clone();
+        let program = Program::new(vec![func]).expect("valid wide diff program");
+        let a_val = ((next_u64() as i128) << 60) ^ (next_u64() as i128);
+        let b_val = ((next_u64() as i128) << 48) ^ (next_u64() as i128);
+        let u_val = ((next_u64() as u128) << 60) | (next_u64() as u128);
+        let text_val = Value::Text(format!("diff_{case_idx}_{}", next_u64() & 0xffff));
+        let bin_val = Value::bytes((next_u64()).to_le_bytes().to_vec());
+        let args = [
+            Value::Wide(WideValue::I128(a_val >> 2)),
+            Value::Wide(WideValue::I128(b_val >> 2)),
+            Value::Wide(WideValue::U128(u_val >> 2)),
+            text_val,
+            bin_val,
+        ];
+        let mir = program.run_with_engine(&fname, &args, Options::default(), Engine::Mir);
+        let jit = program.run_with_engine(&fname, &args, Options::default(), Engine::CraneliftJit);
+        assert_eq!(mir.error, None, "case={case_idx} mir err");
+        assert_eq!(jit.error, None, "case={case_idx} jit err");
+        assert_eq!(jit.reply, mir.reply, "wide/bin/text mismatch on case={case_idx}");
+
+        if case_idx % 12 == 0 {
+            let mut tight_mem = Options::default();
+            tight_mem.max_memory_bytes = 64;
+            let jit_mem = program.run_with_engine(&fname, &args, tight_mem, Engine::CraneliftJit);
+            assert!(jit_mem.error.is_some(), "case={case_idx} expected memory limit fault");
+        }
+    }
+}

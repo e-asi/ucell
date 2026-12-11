@@ -143,6 +143,10 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ets::select_filter_page", stub: "__cel_owned_async_ets_select_filter_page", module: "ets", operation: "select_filter_page", arguments: 4, output: "{Vec<Term>, Option<u64>}" },
     TablePoint { name: "std::ets::select_count_filter", stub: "__cel_owned_async_ets_select_count_filter", module: "ets", operation: "select_count_filter", arguments: 2, output: "u64" },
     TablePoint { name: "std::ets::select_delete_filter", stub: "__cel_owned_async_ets_select_delete_filter", module: "ets", operation: "select_delete_filter", arguments: 2, output: "u64" },
+    // std::mutex non-blocking point operations (lock_timeout may suspend and stays on async effect path)
+    TablePoint { name: "std::mutex::try_lock", stub: "__cel_owned_async_mutex_try_lock", module: "mutex", operation: "try_lock", arguments: 1, output: "bool" },
+    TablePoint { name: "std::mutex::unlock", stub: "__cel_owned_async_mutex_unlock", module: "mutex", operation: "unlock", arguments: 1, output: "bool" },
+    TablePoint { name: "std::mutex::holder", stub: "__cel_owned_async_mutex_holder", module: "mutex", operation: "holder", arguments: 1, output: "Option<u64>" },
 ];
 
 

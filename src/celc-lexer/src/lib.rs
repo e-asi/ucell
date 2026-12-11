@@ -468,4 +468,13 @@ mod tests{
   let err=tokenize("fn a(){ \"hello }").unwrap_err();
   assert!(err.iter().any(|e|e.message.contains("unterminated")));
  }
+
+ #[test]
+ fn malformed_truncated_and_deep_inputs_never_panic(){
+  let deep="(".repeat(2048)+&")".repeat(2048);
+  let _=tokenize(&deep);
+  for bad in ["","\"unterminated","<<1,2","/* unterminated","0x_","b\"unterminated","'unterminated","\0\u{00ff}"]{
+   let _=tokenize(bad);
+  }
+ }
 }

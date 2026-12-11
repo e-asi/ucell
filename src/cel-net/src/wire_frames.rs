@@ -173,4 +173,13 @@ mod tests{
   assert!(matches!(decoder.feed(&bytes),Err(Error::InvalidWire(_))));
   assert!(decoder.is_poisoned());
  }
+
+ #[test]
+ fn truncated_and_zero_length_frames_never_panic(){
+  let mut decoder=WireDecoder::new();
+  assert!(decoder.feed(&[]).unwrap().is_empty());
+  assert!(decoder.feed(&[1,0]).unwrap().is_empty());
+  let mut zero_len=WireDecoder::new();
+  assert!(zero_len.feed(&0u32.to_le_bytes()).is_err());
+ }
 }
