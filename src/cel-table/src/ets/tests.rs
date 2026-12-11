@@ -463,3 +463,19 @@ fn select_page_and_lookup_versioned_row_cover_all_four_tables() {
     assert_eq!(dbag_count, dbag.select_count(&filter));
     assert_eq!(dbag_count, bag_count * 2);
 }
+
+#[test]
+fn fixed_table_delete_and_reinsert_never_reuses_version() {
+    let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)], 0));
+    let set = EtsSet::new(Arc::clone(&schema));
+    assert!(set.insert(RowPayload::build(&schema, &[1, 10], &[]).unwrap()));
+    let (v1, _) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+    set.safe_fixtable(true);
+    assert!(set.delete(KeyRef::U64(1)).unwrap());
+    assert!(set.insert(RowPayload::build(&schema, &[1, 20], &[]).unwrap()));
+    let (v2, _) = set.lookup_versioned(KeyRef::U64(1)).unwrap().unwrap();
+    assert_ne!(v1, v2, "re-inserted key on fixed table must get a new version");
+    assert!(!set.compare_exchange(v1, RowPayload::build(&schema, &[1, 99], &[]).unwrap()));
+    assert!(set.compare_exchange(v2, RowPayload::build(&schema, &[1, 30], &[]).unwrap()));
+    set.safe_fixtable(false);
+}

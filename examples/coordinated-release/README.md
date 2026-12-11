@@ -20,4 +20,4 @@ cargo run -p cel-eval --example coordinated_release --locked --offline
 
 `PublicationCohort`、`ReleaseAgent` 和 `Coordinator` 是宿主 API；本示例没有增加 CLI 批次发布命令，也不等同于多进程、跨机器或 Linux 验收。宿主须保持轮询、分派后续工作并保留 Prepared/InDoubt Agent；发布权限独立于 Cookie 节点连通权限。
 
-[阶段、失败语义与接入边界](../../docs/architecture/release/跨VM与节点协调热更新.md)、[本批开发记录](../../docs/工程记录/跨VM与节点协调热更新-2026-11-15.md)。
+[阶段、失败语义与接入边界](../../docs/deployment/hot-update.md)、[本批开发记录](../../docs/deployment/hot-update.md)。

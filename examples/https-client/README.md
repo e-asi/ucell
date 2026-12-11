@@ -50,4 +50,4 @@ connect_example(): Result<u64, String> ->
 
 `server_name` 用于证书校验和 SNI，所以可以"连 IP、校验域名"。本机实测这条路径对 `example.com` 返回 200（不在自动脚本里，因为依赖外网）。
 
-接口与边界见 [TLS：服务端与客户端](../../docs/architecture/services/TLS服务端.md)。
+接口与边界见 [TLS：服务端与客户端](../../docs/services/network.md)。

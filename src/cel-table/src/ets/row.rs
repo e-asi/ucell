@@ -633,7 +633,7 @@ impl RowEntry {
     #[inline(always)]
     pub fn bump_version_in_epoch(&self, next_epoch: &AtomicU64) {
         let prev = self.version.fetch_add(1, AtomicOrdering::AcqRel);
-        if (prev & 0xFFFF_FFFF) == 0xFFFF_FFFF {
+        if prev == 0 || (prev & 0xFFFF_FFFF) == 0xFFFF_FFFF {
             let e = next_epoch.fetch_add(1, AtomicOrdering::Relaxed);
             let epoch = if e == 0 { next_epoch.fetch_add(1, AtomicOrdering::Relaxed) } else { e };
             self.version.store((epoch << 32) | 1, AtomicOrdering::Release);

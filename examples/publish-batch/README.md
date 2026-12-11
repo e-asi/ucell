@@ -60,4 +60,4 @@ cargo build -p cel-eval --example publish_command_fixture --locked --offline
 node examples/publish-batch/smoke.cjs
 ```
 
-这是少量多进程功能场景，不是性能基准或全量测试。[配置字段、失败语义与当前边界](../../docs/architecture/release/命令行批次热发布.md)。
+这是少量多进程功能场景，不是性能基准或全量测试。[配置字段、失败语义与当前边界](../../docs/deployment/hot-update.md)。

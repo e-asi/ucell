@@ -25,14 +25,14 @@
     target/debug/cel.exe run-project examples/select-service closures --json
     node examples/select-service/closures-check.cjs
 
-脚本覆盖同源码受管/原生服务及十次 Shell 提交；闭包创建不重放，兼容重定义更新代码，不兼容或失败提交保留原会话。[入口](closures.cer)、[语义和边界](../../docs/language/闭包捕获与Shell会话保留.md)。会话值在进程退出后清空。
+脚本覆盖同源码受管/原生服务及十次 Shell 提交；闭包创建不重放，兼容重定义更新代码，不兼容或失败提交保留原会话。[入口](closures.cer)、[语义和边界](../../docs/guide/Shell.md)。会话值在进程退出后清空。
 
 2026-11-16 新增带挂起和 ? 的列表/Map/Binary 推导式，以及 `Fn<参数...,返回>` / `fn_ref(具名函数)` 回调。新三模块批量 JSON Actor 服务通过 request/receive 提交，坏批次保持旧状态，导出使用挂起 Binary 生成器：
 
     target/debug/cel.exe run-project examples/select-service batch --json
     node examples/select-service/collections-check.cjs
 
-脚本分别运行受管和原生服务及精确表达式场景。源码见 [batch.cer](batch.cer)、[service/batch.cer](service/batch.cer)、[protocol/transform.cer](protocol/transform.cer) 与 [collections.cer](collections.cer)；[语义及剩余边界](../../docs/language/挂起推导式与函数值.md)。
+脚本分别运行受管和原生服务及精确表达式场景。源码见 [batch.cer](batch.cer)、[service/batch.cer](service/batch.cer)、[protocol/transform.cer](protocol/transform.cer) 与 [collections.cer](collections.cer)；[语义及剩余边界](../../docs/language/语言参考.md)。
 
 本批新增 ? 跨挂起和聚合/访问/嵌套写入中的挂起。TCP process 用 ? 串起 UTF-8、JSON 与写回，Session 先关闭 socket 再传播结果；常驻 Add 先 stop Decoder 再传播解析错误，Lookup 演示 Option 提前返回。
 
@@ -40,7 +40,7 @@
     node examples/select-service/expressions-check.cjs
     node examples/select-service/failures-check.cjs
 
-分别验证常驻七请求、复杂表达式精确求值顺序、错误 UTF-8/JSON 帧的提前返回和资源关闭，均覆盖受管/原生。源码见 [expressions.cer](expressions.cer)、[resident.cer](resident.cer) 与 [service/session.cer](service/session.cer)。[语义及边界](../../docs/language/错误传播与复杂挂起表达式.md)。
+分别验证常驻七请求、复杂表达式精确求值顺序、错误 UTF-8/JSON 帧的提前返回和资源关闭，均覆盖受管/原生。源码见 [expressions.cer](expressions.cer)、[resident.cer](resident.cer) 与 [service/session.cer](service/session.cer)。[语义及边界](../../docs/language/语言参考.md)。
 
 ## 递归堆数据与静态 trait
 
@@ -51,7 +51,7 @@
     target/debug/cel.exe serve examples/select-service/heap_resident.cer --actor Root
     node examples/select-service/heap-trait-check.cjs
 
-常驻入口 Load("[2,3,5]") / Score() / Clear()；坏 JSON 保留旧状态，溢出为业务 Err，之后可重载继续服务。脚本同源受管/原生，覆盖启动参数、空列表、完整 u64、溢出恢复、Shell 本地/模块和检查模式；另实际构建并运行 [heap_tree.cer](heap_tree.cer) 的同步 LLVM exe。Heap 初版为有界数据编码，构造/clone/解包含复制，Fn 与 ActorRef 等能力放在 Heap 外；trait 目前静态分派。[语义与边界](../../docs/language/递归堆类型与静态trait.md)。
+常驻入口 Load("[2,3,5]") / Score() / Clear()；坏 JSON 保留旧状态，溢出为业务 Err，之后可重载继续服务。脚本同源受管/原生，覆盖启动参数、空列表、完整 u64、溢出恢复、Shell 本地/模块和检查模式；另实际构建并运行 [heap_tree.cer](heap_tree.cer) 的同步 LLVM exe。Heap 初版为有界数据编码，构造/clone/解包含复制，Fn 与 ActorRef 等能力放在 Heap 外；trait 目前静态分派。[语义与边界](../../docs/language/语言参考.md)。
 
 ## 泛型类型与 Actor
 
@@ -61,7 +61,7 @@
     target/debug/cel.exe run-project examples/select-service generic_values --json
     node examples/select-service/generic-nominal-check.cjs
 
-显式类型操作数写作 `Repository::<String>`，枚举模式按被匹配值的类型解析。[常驻示例](generic_resident.cer)由 `Holder<T>` 在自己的状态中保存 `Option<Envelope<T>>`，读取时返回副本。脚本在受管和原生两种模式下检查连续读取、清除和重新初始化，也直接以 `Holder<String>` 为根处理请求。[泛型类型与 Actor](../../docs/language/泛型类型与Actor.md)
+显式类型操作数写作 `Repository::<String>`，枚举模式按被匹配值的类型解析。[常驻示例](generic_resident.cer)由 `Holder<T>` 在自己的状态中保存 `Option<Envelope<T>>`，读取时返回副本。脚本在受管和原生两种模式下检查连续读取、清除和重新初始化，也直接以 `Holder<String>` 为根处理请求。[泛型类型与 Actor](../../docs/language/语言参考.md)
 
 ## 在 Shell 中保留泛型值
 
@@ -138,7 +138,7 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
     target/debug/cel.exe run-project examples/select-service typed_record_service --json -- '{"name":"next","count":9}'
     node examples/select-service/associated-trait-check.cjs
 
-有限脚本检查同源码受管/原生、错误请求保留状态、泛型根常驻、Shell 模块 reload、类型化快照和同步 AOT。常驻检查从相同模块声明组合一个源文件，serve 本身仍接收单源。[语言范围](../../docs/language/trait关联类型与多约束.md)。
+有限脚本检查同源码受管/原生、错误请求保留状态、泛型根常驻、Shell 模块 reload、类型化快照和同步 AOT。常驻检查从相同模块声明组合一个源文件，serve 本身仍接收单源。[语言范围](../../docs/language/语言参考.md)。
 
 ## where 与关联等式服务
 
@@ -147,7 +147,7 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
     target/debug/cel.exe run-project examples/select-service where_record_service --json
     node examples/select-service/where-trait-check.cjs
 
-有限脚本覆盖同源码受管/原生、泛型根常驻、Shell reload、同步 AOT 和同字段不同名义载荷的拒绝。保持 request/receive 和隐式挂起。[语义与边界](../../docs/language/where与关联类型等式约束.md)。
+有限脚本覆盖同源码受管/原生、泛型根常驻、Shell reload、同步 AOT 和同字段不同名义载荷的拒绝。保持 request/receive 和隐式挂起。[语义与边界](../../docs/language/语言参考.md)。
 
 ## trait 级 where 与 supertrait
 
@@ -156,7 +156,7 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
     target/debug/cel.exe run-project examples/select-service inherited_record_service --json
     node examples/select-service/super-trait-check.cjs
 
-有限脚本检查同源码受管/原生、常驻恢复、Shell 嵌套回调 reload 和同步 AOT。[trait 级 where 与 supertrait](../../docs/language/trait级where与supertrait.md)。
+有限脚本检查同源码受管/原生、常驻恢复、Shell 嵌套回调 reload 和同步 AOT。[trait 级 where 与 supertrait](../../docs/language/语言参考.md)。
 
 ## 原生边界
 
@@ -164,4 +164,4 @@ Fair 同时向 Probe 和 Summer 发请求，通过 select/receive 取结果；Su
 
 宿主管理邮箱、异步帧、状态事务、调度与 I/O，堆指针不跨挂起保存。段内已采用最多 16 个 MIR 操作的原生检查点，宿主保存控制位置、逻辑寄存器与 helper 父栈，让出后继续，不重放输出。量子上限默认 16,384 并受调度器 poll 预算约束；请求总燃料/期限不重置。usage.json 新增 yields 和恢复模型记录。
 
-单个 codec、集合操作、复制或清理会执行到当前操作结束，同一 Actor 串行处理业务消息。本地原生常驻服务支持签名更新。表由宿主管理，更新前后运行的原生代码都能通过同一个句柄读取已有表项。[执行段的实现和边界](../../docs/architecture/services/通用select与原生Actor异步执行段.md)
+单个 codec、集合操作、复制或清理会执行到当前操作结束，同一 Actor 串行处理业务消息。本地原生常驻服务支持签名更新。表由宿主管理，更新前后运行的原生代码都能通过同一个句柄读取已有表项。[执行段的实现和边界](../../docs/architecture/runtime-design.md)

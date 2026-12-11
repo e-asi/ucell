@@ -20,4 +20,4 @@ Get-Content examples/async-composition/session.txt -Raw | target/debug/cel.exe s
 
 main 输出 `abccde`、返回 true；Actor 首次调用输出 `ab`、返回 true；Shell 三次提交均成功，合计输出 `ab`、最终返回 true，生成的私有临时值不成为用户绑定。
 
-现行代码可以使用隐式挂起。见[算式、比较与调用参数](../async-expressions/README.md)、[case 与泛型函数](../async-match-generic/README.md)以及[挂起与控制流](../../docs/language/异步控制流.md)。
+现行代码可以使用隐式挂起。见[算式、比较与调用参数](../async-expressions/README.md)、[case 与泛型函数](../async-match-generic/README.md)以及[挂起与控制流](../../docs/language/语言参考.md)。

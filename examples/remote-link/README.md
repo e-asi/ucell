@@ -1,6 +1,6 @@
 # 远程双向链接
 
-实现与边界见[说明](../../docs/architecture/network/远程链接与退出信号.md)。本页 CER 业务命令供集中调试，本批没有运行。
+实现与边界见[说明](../../docs/architecture/io-distribution.md)。本页 CER 业务命令供集中调试，本批没有运行。
 
 controller.cer 的 Controller 开启 trap_exit，Connect 保存 RemoteRef 并建链，Poll 等信号，Unlink 取消，Probe 串联链接、Ping 和退出等待；Crash(0) 供后续异常传播调试。
 

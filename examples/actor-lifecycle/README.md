@@ -1,10 +1,10 @@
 # Actor 生命周期示例
 
-启动增量：[startup.cer](startup.cer) 和 [startup-io.cer](startup-io.cer) 展示启动 Handler、就绪/拒绝、名字发布、退避恢复和显式授权 I/O；仅编译/静态检查。接口与预算边界见[启动回调与重启退避](../../docs/architecture/runtime/Actor启动回调与重启退避.md)。
+启动增量：[startup.cer](startup.cer) 和 [startup-io.cer](startup-io.cer) 展示启动 Handler、就绪/拒绝、名字发布、退避恢复和显式授权 I/O；仅编译/静态检查。接口与预算边界见[启动回调与重启退避](../../docs/architecture/runtime-design.md)。
 
-2026-11-13：新增 [groups.cer](groups.cer)，使用普通 on、隐式挂起及 Ref/receive，覆盖组策略、组额度、显式停止/重启、状态与信息查询。只通过编译/静态检查，见[组监督说明](../../docs/architecture/runtime/Actor组监督与子实例管理.md)；下文单子 one-for-one 是首批接口记录。
+2026-11-13：新增 [groups.cer](groups.cer)，使用普通 on、隐式挂起及 Ref/receive，覆盖组策略、组额度、显式停止/重启、状态与信息查询。只通过编译/静态检查，见[组监督说明](../../docs/architecture/runtime-design.md)；下文单子 one-for-one 是首批接口记录。
 
-源码和静态检查，尚未执行示例、服务或重启。语义及限制见[生命周期、监视与监督](../../docs/architecture/runtime/Actor生命周期监视与监督.md)。
+源码和静态检查，尚未执行示例、服务或重启。语义及限制见[生命周期、监视与监督](../../docs/architecture/runtime-design.md)。
 
 - `monitor.cer`：Observer 的 Normal/Fault/CancelWatch/Linked/Unlinked/Missing 展示监视、单次 down、取消监视、异常链接传播和失效引用监视。
 - `supervisor.cer`：Gateway 将 ChildRef 保存在状态中，Create 选择 permanent/transient/temporary；Crash 通过 send 触发子错误并用 down 收集原因，Add 获取当前代实例，Stop 停止实例，Remove 取消监督。

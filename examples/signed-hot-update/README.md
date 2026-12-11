@@ -32,4 +32,4 @@ cel serve-node examples/signed-hot-update/v1.cer --actor Counter --export counte
 
 成功更新保持 Actor 地址、代际、owner、唤醒上下文和组成员关系，切换版本及目录。旧目录查找/请求被拒绝，接收线程已排队的旧请求在业务分派前也被拒绝，客户端应使用新契约重新查询。CER 常驻客户端可用新源码加 `serve --schema-version 2` 编译匹配的契约；Rust 客户端使用发布回执中的版本和目录。未实现客户端引用自动刷新。
 
-后续已扩展到[多 Actor 与 factory 实例池](../group-hot-update/README.md)，并提供 --upgrade-spawn；本例继续展示单根入口。公开 Handler 集合仍须与签名描述一致。跨 VM/多入口/跨节点共同提交、持久防回滚日志、完整自动回退及跨版本挂起 PC 迁移仍待开发。旧请求先完成，升级不抢占等待中的业务回合。详见[发布接口与边界](../../docs/architecture/release/签名热发布与远程目录切换.md)。
+后续已扩展到[多 Actor 与 factory 实例池](../group-hot-update/README.md)，并提供 --upgrade-spawn；本例继续展示单根入口。公开 Handler 集合仍须与签名描述一致。跨 VM/多入口/跨节点共同提交、持久防回滚日志、完整自动回退及跨版本挂起 PC 迁移仍待开发。旧请求先完成，升级不抢占等待中的业务回合。详见[发布接口与边界](../../docs/deployment/hot-update.md)。

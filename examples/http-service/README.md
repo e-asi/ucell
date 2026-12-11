@@ -1,8 +1,8 @@
 # 1.0 参考 HTTP/JSON 服务
 
-这是一份持续收口的固定参考服务。使用函数和 Actor 消息处理函数、request/receive 和隐式挂起；范围按 [1.0 冻结清单](../../docs/release/1.0范围冻结.md)，不继续扩展语法。
+这是一份持续收口的固定参考服务。使用函数和 Actor 消息处理函数、request/receive 和隐式挂起；范围按 [1.0 冻结清单](../../docs/deployment/发布打包指南.md)，不继续扩展语法。
 
-从解压的 Windows x64 候选包启动时，使用[候选包部署说明](../../docs/release/Windows候选包.md)。
+从解压的 Windows x64 候选包启动时，使用[候选包部署说明](../../docs/deployment/Windows候选包.md)。
 
     cargo build -p cel -p celc --locked --offline
     target/debug/cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000
@@ -20,7 +20,7 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
 
 捕获输出仍受整个服务的 --output-bytes 上限约束，不因请求重新补充，避免日志缓存在长期服务中无限增长。服务拥有的监督关系使用稳定的控制上下文，初始化有独立有限预算；在初始化中安装的监督子树在 ready 后继续存活，短请求中创建的监督关系则随请求终止清理。初始化成功后，提交的 Actor 状态与其 socket 不随初始化预算退休而被丢弃。
 
-本地业务在线更新现已接通，见下节；持续日志、长期资源验收仍待收口。[预算记录](../../docs/工程记录/1.0收口-F2-服务预算与生命周期-2026-11-17.md)、[监督/重启/升级资源记录](../../docs/工程记录/1.0收口-F2-监督重启与升级资源-2026-11-17.md)。
+本地业务在线更新现已接通，见下节；持续日志、长期资源验收仍待收口。[预算记录](../../docs/services/actor.md)、[监督/重启/升级资源记录](../../docs/deployment/hot-update.md)。
 
 ## 长驻服务签名在线更新
 
@@ -54,7 +54,7 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
     node examples/http-service/online-update-check.cjs --native
     node examples/http-service/online-update-check.cjs --native --tls
 
-脚本在 target 创建临时包、配置与固定公开测试密钥，只用于检查，生产不要使用其密钥。验证记录保留、counter 重放拒绝、check-only、退出/端口释放；原生还检查旧 DLL 卸载与无回退，TLS 使用已有 CA 严格验证。[F3 开发记录](../../docs/工程记录/1.0收口-F3-本地HTTP与原生在线更新-2026-11-17.md)。
+脚本在 target 创建临时包、配置与固定公开测试密钥，只用于检查，生产不要使用其密钥。验证记录保留、counter 重放拒绝、check-only、退出/端口释放；原生还检查旧 DLL 卸载与无回退，TLS 使用已有 CA 严格验证。[F3 开发记录](../../docs/deployment/hot-update.md)。
 
 ## 实时日志、等待与失败回合定位（F5）
 
@@ -79,7 +79,7 @@ node examples/http-service/events-check.cjs target/http-events-native --native
 node examples/http-service/online-update-check.cjs --native --status --events
 ```
 
-[F5 首批记录](../../docs/工程记录/1.0收口-F5-实时服务诊断-2026-11-17.md)、[实时输出与失败定位记录](../../docs/工程记录/1.0收口-F5-实时日志与失败回合-2026-11-17.md)。后续已接通 serve-node 的同一诊断入口和下述部署闭环；原有远程请求回执保留，没有增加远程管理协议。
+[F5 首批记录](../../docs/guide/模块加载与Observer.md)、[实时输出与失败定位记录](../../docs/guide/模块加载与Observer.md)。后续已接通 serve-node 的同一诊断入口和下述部署闭环；原有远程请求回执保留，没有增加远程管理协议。
 
 | 接口 | 行为 |
 | --- | --- |
@@ -117,7 +117,7 @@ server.tls=true 时使用 server.cert/server.key 指定的 PEM 文件，句柄�
     node examples/http-service/freeze-check.cjs
     node examples/http-service/service-lifetime-check.cjs target/frozen-service-f2-check
 
-脚本使用临时配置和动态端口，不改默认配置；覆盖服务模式下受管/原生明文、受管/原生 TLS、非法配置、check-only。TLS 严格验证现有 CA，原生检查 executions>0、fallback=false。lifetime 脚本只检查两后端空闲超过默认 30 秒后仍可接入并正常停机。不是性能基准、长时间稳定性验收或全量测试。[F1 记录](../../docs/工程记录/1.0收口-F1-HTTP服务-2026-11-16.md)。
+脚本使用临时配置和动态端口，不改默认配置；覆盖服务模式下受管/原生明文、受管/原生 TLS、非法配置、check-only。TLS 严格验证现有 CA，原生检查 executions>0、fallback=false。lifetime 脚本只检查两后端空闲超过默认 30 秒后仍可接入并正常停机。不是性能基准、长时间稳定性验收或全量测试。[F1 记录](../../docs/services/network.md)。
 
 原有 smoke.cjs、smoke-tls.cjs 保留作历史兼容检查，其中 TLS 旧脚本会临时修改默认配置。HTTP/2/3、通用 Web 框架、持久化恢复不在冻结范围。F3 本地更新与下述 F4 原生节点组合已接通，长期/跨机验收仍归 F6。
 
@@ -173,7 +173,7 @@ node examples/http-service/node-check.cjs
 node examples/http-service/node-check.cjs --managed
 ```
 
-覆盖同一 HTTP 服务、断连/重连、credit=2、原生导出更新/旧契约拒绝/匹配版本重新导入、超时错误发布、取消回复隔离、monitor DOWN、旧 RemoteRef 拒绝和 check-only 无凭据/产物；保留日志到 target/http-node-*。原生检查 executions>0/fallback=false 与旧 DLL 卸载。不包含性能、全量、Linux 或跨机器验收。详见 [F4 记录](../../docs/工程记录/1.0收口-F4-原生节点集成-2026-11-17.md)。
+覆盖同一 HTTP 服务、断连/重连、credit=2、原生导出更新/旧契约拒绝/匹配版本重新导入、超时错误发布、取消回复隔离、monitor DOWN、旧 RemoteRef 拒绝和 check-only 无凭据/产物；保留日志到 target/http-node-*。原生检查 executions>0/fallback=false 与旧 DLL 卸载。不包含性能、全量、Linux 或跨机器验收。详见 [F4 记录](../../docs/architecture/io-distribution.md)。
 
 ## 部署与节点排错闭环（F5）
 
@@ -229,7 +229,7 @@ node examples/http-service/deployment-check.cjs
 node examples/http-service/deployment-check.cjs --native
 ```
 
-脚本只在 target 生成固定服务夹具、公开测试 cookie 和动态回环端口，覆盖发现重启/连接重建、契约指纹、忙请求正常/超时排空、节点重启重新导入、EOF、登记撤销及端口释放。错误 cookie 握手负例只在受管场景执行，协议层相同；原生不重复该负例。没有性能基准、全量或跨机/Linux 验收。[F5 部署与节点排错记录](../../docs/工程记录/1.0收口-F5-部署与节点排错-2026-11-17.md)。
+脚本只在 target 生成固定服务夹具、公开测试 cookie 和动态回环端口，覆盖发现重启/连接重建、契约指纹、忙请求正常/超时排空、节点重启重新导入、EOF、登记撤销及端口释放。错误 cookie 握手负例只在受管场景执行，协议层相同；原生不重复该负例。没有性能基准、全量或跨机/Linux 验收。[F5 部署与节点排错记录](../../docs/deployment/README.md)。
 
 
 ## F6 Windows 集中验收

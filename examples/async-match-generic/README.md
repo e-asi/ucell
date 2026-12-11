@@ -11,4 +11,4 @@ Get-Content examples/async-match-generic/session.txt -Raw |
 
 第一个示例返回 `10`、输出 `kept`，覆盖结构体、Binary、Map、Result、Vec 和 Integer 约束。Actor 示例返回 `5`。Shell 示例最后返回 `7`，会话中保留显式声明的绑定。
 
-[语言参考](../../docs/language/语言参考.md) · [分支与泛型语义](../../docs/language/async匹配与泛型.md)
+[语言参考](../../docs/language/语言参考.md) · [分支与泛型语义](../../docs/language/语言参考.md)

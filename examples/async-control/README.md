@@ -19,4 +19,4 @@ Get-Content -Raw examples/shell/async-control-module.txt | target/debug/cel.exe 
 
 集合 for 使用一次求值的独立快照，修改原集合不改变已开始的迭代。循环回边进入原控制流节点，不增加异步调用深度；执行预算和恢复票据按整次调用累计。Shell 提交本身仍禁止显式 return，helper 可提前返回。
 
-条件和遍历输入也可以调用挂起函数，见[条件与遍历示例](../await-inputs/README.md)。查看当前分支、表达式和错误传播规则，请读[挂起与控制流](../../docs/language/异步控制流.md)。
+条件和遍历输入也可以调用挂起函数，见[条件与遍历示例](../await-inputs/README.md)。查看当前分支、表达式和错误传播规则，请读[挂起与控制流](../../docs/language/语言参考.md)。

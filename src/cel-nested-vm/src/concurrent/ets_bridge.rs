@@ -529,21 +529,60 @@ fn row_vec_to_value(
 /// - `"<col> <op> <lit>"` where `<col>` is 0-based column index, `<op>` is `==`, `!=`, `<`, `<=`,
 ///   `>`, `>=`, `^=` (starts_with), and `<lit>` is integer, float, `true`/`false`, or `"string"`.
 /// - Conjunction `&&`, disjunction `||`, and negation `!`.
+fn split_outside_quotes<'a>(input: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let bytes = input.as_bytes();
+    let sep_bytes = sep.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + sep_bytes.len() <= bytes.len() && &bytes[i..i + sep_bytes.len()] == sep_bytes {
+            parts.push(&input[start..i]);
+            i += sep_bytes.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
 pub(super) fn parse_row_filter(schema: &RowSchema, spec: &str) -> Result<RowFilter, String> {
     let s = spec.trim();
     if s.is_empty() || s == "*" || s == "true" {
         return Ok(RowFilter::True);
     }
-    if s.contains("||") {
+    let or_parts = split_outside_quotes(s, "||");
+    if or_parts.len() > 1 {
         let mut parts = Vec::new();
-        for part in s.split("||") {
+        for part in or_parts {
             parts.push(parse_row_filter(schema, part)?);
         }
         return Ok(RowFilter::Or(parts));
     }
-    if s.contains("&&") {
+    let and_parts = split_outside_quotes(s, "&&");
+    if and_parts.len() > 1 {
         let mut parts = Vec::new();
-        for part in s.split("&&") {
+        for part in and_parts {
             parts.push(parse_row_filter(schema, part)?);
         }
         return Ok(RowFilter::And(parts));

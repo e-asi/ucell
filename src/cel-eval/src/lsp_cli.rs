@@ -126,8 +126,16 @@ fn write_message<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
 
 impl ServerState {
     fn add_root(&mut self, path: PathBuf) {
-        if !self.roots.contains(&path) {
-            self.roots.push(path);
+        let norm = path.canonicalize().unwrap_or(path);
+        if !self.roots.contains(&norm) {
+            self.roots.push(norm);
+        }
+    }
+
+    fn push_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+        let norm = dir.canonicalize().unwrap_or(dir);
+        if !dirs.contains(&norm) {
+            dirs.push(norm);
         }
     }
 
@@ -135,23 +143,21 @@ impl ServerState {
         let mut dirs = Vec::new();
         if let Some(path) = uri_to_path(uri) {
             if let Some(parent) = path.parent() {
-                dirs.push(parent.to_path_buf());
+                Self::push_dir(&mut dirs, parent.to_path_buf());
                 if let Some(grand) = parent.parent() {
-                    dirs.push(grand.to_path_buf());
+                    Self::push_dir(&mut dirs, grand.to_path_buf());
                 }
             }
         }
         for root in &self.roots {
-            if !dirs.contains(root) {
-                dirs.push(root.clone());
-            }
+            Self::push_dir(&mut dirs, root.clone());
             let src_dir = root.join("src");
-            if src_dir.is_dir() && !dirs.contains(&src_dir) {
-                dirs.push(src_dir);
+            if src_dir.is_dir() {
+                Self::push_dir(&mut dirs, src_dir);
             }
             let stdlib_dir = root.join("stdlib");
-            if stdlib_dir.is_dir() && !dirs.contains(&stdlib_dir) {
-                dirs.push(stdlib_dir);
+            if stdlib_dir.is_dir() {
+                Self::push_dir(&mut dirs, stdlib_dir);
             }
         }
         dirs
@@ -340,14 +346,13 @@ impl ServerState {
                 for name in celc_project::standard_module_exports(cand) {
                     exports.insert(name);
                 }
-                if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 256) {
-                    for name in found {
+                if let Some(src) = self.read_module_source(&search_dirs, cand) {
+                    for name in exported_symbols_from_source(&src) {
                         exports.insert(name);
                     }
-                }
-                if let Some(src) = self.read_module_source(&search_dirs, cand) {
-                    for decl in scan_declarations(&src) {
-                        exports.insert(decl.name);
+                } else if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 256) {
+                    for name in found {
+                        exports.insert(name);
                     }
                 }
             }
@@ -625,7 +630,7 @@ fn position_to_offset(source: &str, target_line: usize, target_col_utf16: usize)
 }
 
 fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
+    ch == '_' || ch.is_alphabetic() || ch.is_numeric()
 }
 
 fn is_qualified_char(ch: char) -> bool {
@@ -794,9 +799,89 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
+fn exported_symbols_from_source(source: &str) -> Vec<String> {
+    let mut explicit = Vec::new();
+    let mut has_export_all = false;
+    let mut has_export_list = false;
+    let mut in_export_brackets = false;
+    let mut bracket_buf = String::new();
+
+    for raw in source.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "export_all." || line == "export_all;" || line.starts_with("export_all ") {
+            has_export_all = true;
+            continue;
+        }
+        if !in_export_brackets {
+            if let Some(rest) = line.strip_prefix("export") {
+                if rest.starts_with(|c: char| c.is_whitespace() || c == '[') {
+                    has_export_list = true;
+                    if let Some(open_idx) = rest.find('[') {
+                        in_export_brackets = true;
+                        bracket_buf.clear();
+                        bracket_buf.push_str(&rest[open_idx + 1..]);
+                        if let Some(close_idx) = bracket_buf.find(']') {
+                            let inner = bracket_buf[..close_idx].to_string();
+                            parse_export_items(&inner, &mut explicit);
+                            in_export_brackets = false;
+                            bracket_buf.clear();
+                        }
+                    }
+                }
+            }
+        } else {
+            bracket_buf.push(' ');
+            bracket_buf.push_str(line);
+            if let Some(close_idx) = bracket_buf.find(']') {
+                let inner = bracket_buf[..close_idx].to_string();
+                parse_export_items(&inner, &mut explicit);
+                in_export_brackets = false;
+                bracket_buf.clear();
+            }
+        }
+    }
+
+    if has_export_all || !has_export_list {
+        let mut out: Vec<String> = scan_declarations(source).into_iter().map(|d| d.name).collect();
+        for item in explicit {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    } else {
+        explicit
+    }
+}
+
+fn parse_export_items(inner: &str, out: &mut Vec<String>) {
+    for part in inner.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let name = tok.split('/').next().unwrap_or(tok).trim();
+        if !name.is_empty() && name.chars().all(is_ident_char) && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+}
+
 fn path_to_uri(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy().replace('\\', "/");
+    format_path_as_file_uri(&abs.to_string_lossy())
+}
+
+fn format_path_as_file_uri(raw: &str) -> String {
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|s| format!("//{s}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.to_string());
+    let s = stripped.replace('\\', "/");
     if s.starts_with('/') {
         format!("file://{s}")
     } else {
@@ -980,6 +1065,102 @@ mod tests {
             .filter_map(|i| i["label"].as_str())
             .collect();
         assert!(std_labels.contains(&"abs_f64"), "expected abs_f64 in {std_labels:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_respects_exports_unicode_identifiers_and_windows_file_uris() {
+        assert_eq!(
+            format_path_as_file_uri(r"\\?\C:\ucell\helper.cer"),
+            "file:///C:/ucell/helper.cer"
+        );
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ucell_lsp_unicode_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vis_path = dir.join("vis.cer");
+        std::fs::write(
+            &vis_path,
+            "module vis.\nexport [visible/1].\nvisible(x: u64): u64 -> hidden(x).\nhidden(x: u64): u64 -> x + 1.\n",
+        )
+        .unwrap();
+        let main_path = dir.join("main.cer");
+        let main_uri = path_to_uri(&main_path);
+        let root_uri = path_to_uri(&dir);
+
+        let src = "module main.\nimport vis.\n值(x: u64): u64 -> vis:visible(x).\nmain(): u64 -> 值(1).\n";
+        let comp_src = "module main.\nimport vis.\nmain(): u64 -> vis:\n";
+
+        let mut input = Vec::new();
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": root_uri }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": main_uri, "text": src } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": main_uri } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": 15 }
+            }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "contentChanges": [{ "text": comp_src }]
+            }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 2, "character": 19 }
+            }
+        })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown" })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(serve_io(&mut reader, &mut output, Vec::new()), 0);
+        let responses = read_all_messages(&output);
+
+        // Document symbols include Unicode function `值`
+        let syms = responses.iter().find(|r| r["id"] == 2).unwrap();
+        let sym_names: Vec<&str> = syms["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(sym_names.contains(&"值"), "expected 值 in {sym_names:?}");
+        assert!(sym_names.contains(&"main"), "expected main in {sym_names:?}");
+
+        // Go-to-definition on `值(1)` jumps to line 2
+        let def_zh = responses.iter().find(|r| r["id"] == 3).unwrap();
+        assert_eq!(def_zh["result"]["range"]["start"]["line"], 2);
+
+        // Cross-module completion includes `visible` and excludes private `hidden`
+        let comp = responses.iter().find(|r| r["id"] == 4).unwrap();
+        let labels: Vec<&str> = comp["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"visible"), "expected visible in {labels:?}");
+        assert!(!labels.contains(&"hidden"), "private hidden leaked into {labels:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

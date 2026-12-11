@@ -1,6 +1,6 @@
 # 常驻 Actor 服务示例
 
-本批仅编译和静态检查，未运行程序或服务。完整语义见[常驻 Actor 服务与请求隔离](../../docs/architecture/services/常驻Actor服务与请求隔离.md)。
+本批仅编译和静态检查，未运行程序或服务。完整语义见[常驻 Actor 服务与请求隔离](../../docs/services/actor.md)。
 
 `main.cer` 的 Counter 提供 Add/Get/Delayed/Identity/Quit。源码编译一次，每行请求处理后保留 Actor 状态；Quit 用 self/stop 结束根 Actor。
 

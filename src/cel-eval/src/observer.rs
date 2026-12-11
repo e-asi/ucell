@@ -698,6 +698,14 @@ fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &
     Ok(Some(response))
 }
 
+struct MailboxSample {
+    actors_sampled: usize,
+    pending_total: usize,
+    pending_max: usize,
+    bytes_total: usize,
+    bytes_max: usize,
+}
+
 struct MetricsSnapshot {
     actors_total: usize,
     tables_total: usize,
@@ -708,11 +716,7 @@ struct MetricsSnapshot {
     scheduler_run_queue_max: usize,
     scheduler_cpu_micros_total: u64,
     scheduler_sampled_at_ms: u64,
-    mailbox_actors_sampled: usize,
-    mailbox_pending_total: usize,
-    mailbox_pending_max: usize,
-    mailbox_bytes_total: usize,
-    mailbox_bytes_max: usize,
+    mailbox: Option<MailboxSample>,
     waits_registered: usize,
     waits_pending: usize,
     waits_ready: usize,
@@ -726,6 +730,7 @@ struct MetricsSnapshot {
     io_request_bytes: usize,
     io_request_budget_bytes: usize,
     io_sockets: usize,
+    io_max_sockets: usize,
     io_submitted_total: u64,
     io_delivered_total: u64,
     io_discarded_total: u64,
@@ -744,24 +749,31 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
     let life = handle.lifecycle_summary()?;
     let io = handle.io()?;
     let host = host::sample();
-    let (actors, _) = handle
+    let mailbox = handle
         .actors_query(None, 256, ActorSort::Pending, true, None, None, names)
-        .unwrap_or_default();
-
-    let mut mailbox_pending_total = 0usize;
-    let mut mailbox_pending_max = 0usize;
-    let mut mailbox_bytes_total = 0usize;
-    let mut mailbox_bytes_max = 0usize;
-    for a in &actors {
-        if let Some(p) = a.pending {
-            mailbox_pending_total = mailbox_pending_total.saturating_add(p);
-            mailbox_pending_max = mailbox_pending_max.max(p);
-        }
-        if let Some((_, bytes)) = a.mailbox {
-            mailbox_bytes_total = mailbox_bytes_total.saturating_add(bytes);
-            mailbox_bytes_max = mailbox_bytes_max.max(bytes);
-        }
-    }
+        .map(|(actors, _)| {
+            let mut pending_total = 0usize;
+            let mut pending_max = 0usize;
+            let mut bytes_total = 0usize;
+            let mut bytes_max = 0usize;
+            for a in &actors {
+                if let Some(p) = a.pending {
+                    pending_total = pending_total.saturating_add(p);
+                    pending_max = pending_max.max(p);
+                }
+                if let Some((_, bytes)) = a.mailbox {
+                    bytes_total = bytes_total.saturating_add(bytes);
+                    bytes_max = bytes_max.max(bytes);
+                }
+            }
+            MailboxSample {
+                actors_sampled: actors.len(),
+                pending_total,
+                pending_max,
+                bytes_total,
+                bytes_max,
+            }
+        });
 
     let scheduler_awake_workers = workers.iter().filter(|(_, idle)| !*idle).count();
     let scheduler_run_queue_max = workers.iter().map(|(q, _)| *q).max().unwrap_or(0);
@@ -783,23 +795,25 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
         io_request_bytes,
         io_request_budget_bytes,
         io_sockets,
+        io_max_sockets,
         io_submitted_total,
         io_delivered_total,
         io_discarded_total,
     ) = match io {
-        Some((s, w, max_inflight, budget, sockets)) => (
+        Some((s, w, max_inflight, budget, max_sockets)) => (
             true,
             w,
             s.inflight,
             max_inflight,
             s.request_bytes,
             budget,
-            sockets,
+            s.sockets,
+            max_sockets,
             s.submitted,
             s.delivered,
             s.discarded,
         ),
-        None => (false, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        None => (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     };
 
     Some(MetricsSnapshot {
@@ -812,11 +826,7 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
         scheduler_run_queue_max,
         scheduler_cpu_micros_total,
         scheduler_sampled_at_ms: sampled_at_ms,
-        mailbox_actors_sampled: actors.len(),
-        mailbox_pending_total,
-        mailbox_pending_max,
-        mailbox_bytes_total,
-        mailbox_bytes_max,
+        mailbox,
         waits_registered: summary.waits.registered,
         waits_pending: summary.waits.pending,
         waits_ready: summary.waits.ready,
@@ -830,6 +840,7 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
         io_request_bytes,
         io_request_budget_bytes,
         io_sockets,
+        io_max_sockets,
         io_submitted_total,
         io_delivered_total,
         io_discarded_total,
@@ -852,11 +863,14 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
     }
     metric!("ucell_actors_total", "gauge", "Current live actor count.", m.actors_total);
     metric!("ucell_tables_total", "gauge", "Current live ETS and managed table count.", m.tables_total);
-    metric!("ucell_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", m.mailbox_actors_sampled);
-    metric!("ucell_mailbox_pending_messages_total", "gauge", "Sum of pending mailbox messages across sampled actors.", m.mailbox_pending_total);
-    metric!("ucell_mailbox_pending_max", "gauge", "Maximum pending mailbox messages on a single actor.", m.mailbox_pending_max);
-    metric!("ucell_mailbox_bytes_total", "gauge", "Sum of mailbox bytes across sampled actors.", m.mailbox_bytes_total);
-    metric!("ucell_mailbox_bytes_max", "gauge", "Maximum mailbox bytes on a single actor.", m.mailbox_bytes_max);
+    metric!("ucell_mailbox_sample_available", "gauge", "Whether mailbox backlog sampling succeeded (1) or was unavailable (0).", u8::from(m.mailbox.is_some()));
+    if let Some(mb) = &m.mailbox {
+        metric!("ucell_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", mb.actors_sampled);
+        metric!("ucell_mailbox_pending_messages_total", "gauge", "Sum of pending mailbox messages across sampled actors.", mb.pending_total);
+        metric!("ucell_mailbox_pending_max", "gauge", "Maximum pending mailbox messages on a single actor.", mb.pending_max);
+        metric!("ucell_mailbox_bytes_total", "gauge", "Sum of mailbox bytes across sampled actors.", mb.bytes_total);
+        metric!("ucell_mailbox_bytes_max", "gauge", "Maximum mailbox bytes on a single actor.", mb.bytes_max);
+    }
     metric!("ucell_scheduler_workers", "gauge", "Configured scheduler worker threads.", m.scheduler_workers);
     metric!("ucell_scheduler_awake_workers", "gauge", "Scheduler workers currently awake.", m.scheduler_awake_workers);
     metric!("ucell_scheduler_injector_queue_depth", "gauge", "Global scheduler injector queue depth.", m.scheduler_injector_depth);
@@ -877,6 +891,7 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
     metric!("ucell_io_request_bytes", "gauge", "Bytes currently held by in-flight I/O requests.", m.io_request_bytes);
     metric!("ucell_io_request_budget_bytes", "gauge", "Configured byte budget for in-flight I/O requests.", m.io_request_budget_bytes);
     metric!("ucell_io_sockets", "gauge", "Active managed network sockets.", m.io_sockets);
+    metric!("ucell_io_max_sockets", "gauge", "Configured maximum managed network sockets.", m.io_max_sockets);
     metric!("ucell_io_submitted_total", "counter", "Total I/O operations submitted.", m.io_submitted_total);
     metric!("ucell_io_delivered_total", "counter", "Total I/O completions delivered.", m.io_delivered_total);
     metric!("ucell_io_discarded_total", "counter", "Total I/O completions discarded after caller exit.", m.io_discarded_total);
@@ -891,17 +906,22 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
 }
 
 fn render_metrics_json(m: &MetricsSnapshot) -> Json {
+    let mailbox_json = match &m.mailbox {
+        Some(mb) => json!({
+            "sampled": true,
+            "actors_sampled": mb.actors_sampled,
+            "pending_messages_total": mb.pending_total,
+            "pending_max": mb.pending_max,
+            "bytes_total": mb.bytes_total,
+            "bytes_max": mb.bytes_max,
+        }),
+        None => json!({ "sampled": false }),
+    };
     json!({
         "schema_version": 1,
         "actors": { "total": m.actors_total },
         "tables": { "total": m.tables_total },
-        "mailbox": {
-            "actors_sampled": m.mailbox_actors_sampled,
-            "pending_messages_total": m.mailbox_pending_total,
-            "pending_max": m.mailbox_pending_max,
-            "bytes_total": m.mailbox_bytes_total,
-            "bytes_max": m.mailbox_bytes_max,
-        },
+        "mailbox": mailbox_json,
         "scheduler": {
             "workers": m.scheduler_workers,
             "awake_workers": m.scheduler_awake_workers,
@@ -927,6 +947,7 @@ fn render_metrics_json(m: &MetricsSnapshot) -> Json {
             "request_bytes": m.io_request_bytes,
             "request_budget_bytes": m.io_request_budget_bytes,
             "sockets": m.io_sockets,
+            "max_sockets": m.io_max_sockets,
             "submitted_total": m.io_submitted_total,
             "delivered_total": m.io_delivered_total,
             "discarded_total": m.io_discarded_total,

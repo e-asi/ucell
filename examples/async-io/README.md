@@ -10,4 +10,4 @@ Rust 接入示例：`examples/vm-actor-bridge/src/bin/standard_io.rs`。它通�
 celc actor-async-vm-check examples/async-io/main.cer IoService 1
 ```
 
-5 个 Handler 的 lowering 已通过，Rust 嵌入源码编译通过；没有执行示例、写入数据文件或启动服务器。接口、容量及关闭语义见[标准库异步文件与 TCP](../../docs/architecture/services/标准库异步文件与TCP.md)。
+5 个 Handler 的 lowering 已通过，Rust 嵌入源码编译通过；没有执行示例、写入数据文件或启动服务器。接口、容量及关闭语义见[标准库异步文件与 TCP](../../docs/architecture/io-distribution.md)。

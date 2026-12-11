@@ -425,35 +425,39 @@ impl EtsDuplicateBag {
     }
 
     /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at shard 0).
+    /// Cursor layout: `(shard_idx << 52) | (bucket_idx << 26) | row_in_bucket` for O(1) intra-bucket resume.
     pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
+        const BUCKET_MASK: u64 = (1 << 26) - 1;
         let mut out = Vec::new();
         if limit == 0 {
             return super::SelectPage { rows: out, continuation: None };
         }
-        let start_shard = (cursor >> 32) as usize;
-        let start_offset = (cursor & 0xffff_ffff) as usize;
+        let start_shard = (cursor >> 52) as usize;
+        let start_bucket = ((cursor >> 26) & BUCKET_MASK) as usize;
+        let start_row = (cursor & BUCKET_MASK) as usize;
         let schema = &self.schema;
         let shard_count = self.shards.len();
         for s_idx in start_shard..shard_count {
             let shard = self.shards[s_idx].0.read();
-            let skip = if s_idx == start_shard { start_offset } else { 0 };
-            let mut row_idx = 0usize;
-            for bucket in shard.table.iter() {
-                for row in &bucket.rows {
-                    let cur = row_idx;
-                    row_idx += 1;
-                    if cur < skip {
-                        continue;
-                    }
+            let b_skip = if s_idx == start_shard { start_bucket } else { 0 };
+            let mut b_iter = shard.table.iter().skip(b_skip).enumerate().peekable();
+            while let Some((b_rel, bucket)) = b_iter.next() {
+                let b_idx = b_skip + b_rel;
+                let r_start = if s_idx == start_shard && b_rel == 0 { start_row } else { 0 };
+                if r_start >= bucket.rows.len() {
+                    continue;
+                }
+                for (r_rel, row) in bucket.rows[r_start..].iter().enumerate() {
+                    let r_idx = r_start + r_rel;
                     if filter.matches(schema, row) {
                         out.push(row.clone());
                         if out.len() >= limit {
-                            // Check if any row remains in this shard after `cur`.
-                            let total_in_shard: usize = shard.table.iter().map(|b| b.rows.len()).sum();
-                            let next_cursor = if cur + 1 < total_in_shard {
-                                Some(((s_idx as u64) << 32) | ((cur + 1) as u64))
+                            let next_cursor = if r_idx + 1 < bucket.rows.len() {
+                                Some(((s_idx as u64) << 52) | ((b_idx as u64) << 26) | ((r_idx + 1) as u64))
+                            } else if b_iter.peek().is_some() {
+                                Some(((s_idx as u64) << 52) | (((b_idx + 1) as u64) << 26))
                             } else if s_idx + 1 < shard_count {
-                                Some(((s_idx + 1) as u64) << 32)
+                                Some(((s_idx + 1) as u64) << 52)
                             } else {
                                 None
                             };

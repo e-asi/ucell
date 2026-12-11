@@ -533,6 +533,9 @@ async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
         "ucell_scheduler_run_queue_depth ",
         "ucell_waits_pending ",
         "ucell_io_inflight ",
+        "ucell_io_sockets 0",
+        "ucell_io_max_sockets ",
+        "ucell_mailbox_sample_available 1",
     ] {
         assert!(prom.contains(needle), "missing `{needle}` in:\n{prom}");
     }
@@ -550,6 +553,9 @@ async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     assert!(v["mailbox"]["pending_max"].is_u64());
     assert!(v["waits"]["pending"].is_u64());
     assert!(v["io"]["inflight"].is_u64());
+    assert_eq!(v["io"]["sockets"], 0);
+    assert!(v["io"]["max_sockets"].is_u64());
+    assert_eq!(v["mailbox"]["sampled"], true);
 
     drop(server);
     service.shutdown();

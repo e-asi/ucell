@@ -6,4 +6,4 @@ Rust 接入示例为 `examples/vm-actor-bridge/src/bin/scheduled_actor.rs`：创
 
 同一 Actor 的后续消息排队，整个 Handler 成功后才提交候选状态。调用 handle 的 `cancel()` 同时支持排队和在途取消；VM shutdown / service shutdown 取消剩余回复并撤销等待。
 
-本批只做 Cargo 编译衔接，没有执行该示例。完整接口与当前限制见 [自动调度说明](../../docs/architecture/runtime/异步Actor自动调度与定时器.md)。
+本批只做 Cargo 编译衔接，没有执行该示例。完整接口与当前限制见 [自动调度说明](../../docs/architecture/runtime-design.md)。

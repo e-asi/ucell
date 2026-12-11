@@ -11,4 +11,4 @@ cel run-project examples/dynamic-async/project app.main --check --json
 
 本批上述入口只做静态检查；未执行程序。去掉 --check 才进入实际运行，JSON stdout 收集整个 async 调用链的 print，--output-bytes 限制整次输出。计数、输出和状态的运行验收留到集中调试。
 
-Rust 嵌入源码为 `examples/vm-actor-bridge/src/bin/async_calls.rs`：使用各自 Call::report 读取输出和统计，不依赖 Actor 最后一次回合的数据。详情见[异步调用链与输出捕获](../../docs/architecture/runtime/异步调用链与输出捕获.md)。
+Rust 嵌入源码为 `examples/vm-actor-bridge/src/bin/async_calls.rs`：使用各自 Call::report 读取输出和统计，不依赖 Actor 最后一次回合的数据。详情见[异步调用链与输出捕获](../../docs/architecture/runtime-design.md)。
