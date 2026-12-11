@@ -741,7 +741,7 @@ pub(super) extern "C" fn jit_map_put1(
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries, .. } => {
-            let entries = Arc::get_mut(entries).expect("ensure_writable guarantees unique Arc");
+            let Some(entries) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
                 if let Some(existing) = entries.get_mut(&key) {
                     *existing = val;
@@ -935,7 +935,7 @@ pub(super) extern "C" fn jit_map_remove1(
     let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
     let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Scalar { entries, .. } => {
-            let st = Arc::get_mut(entries).expect("unique Arc");
+            let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             let r = st.remove(&key);
             st.sync_flat();
             match r {
@@ -987,7 +987,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
     let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries, .. } => {
-            let entries = Arc::get_mut(entries).expect("unique Arc");
+            let Some(entries) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             let (key, value): (&[u64], &[u64]) = match &saved {
                 Some((k, v)) => (k.as_slice(), v.as_slice()),
                 None => (&ctx.map_key_tmp[..*key_slots], &ctx.vec_tmp[..*val_slots]),
@@ -1077,7 +1077,8 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
                 Some(k) => k.as_slice(),
                 None => &key_tmp[..*key_slots],
             };
-            match Arc::get_mut(entries).expect("unique Arc").remove(key) {
+            let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+            match st.remove(key) {
                 Some((v, work)) => (Some(v), work),
                 None => (None, 0),
             }

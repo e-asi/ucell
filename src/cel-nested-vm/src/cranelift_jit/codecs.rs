@@ -290,19 +290,14 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
 /// Execute a registered value primitive from generated machine code.
 pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     let ctx = unsafe { &mut *raw };
-    static SIGNATURES: OnceLock<Vec<(ValueBuiltin, Signature)>> = OnceLock::new();
+    static SIGNATURES: OnceLock<Vec<Option<(ValueBuiltin, Signature)>>> = OnceLock::new();
     let signatures = SIGNATURES.get_or_init(|| {
         NAMES
             .iter()
-            .map(|name| {
-                (
-                    ValueBuiltin::from_name(name).expect("registered codec"),
-                    value_intrinsic_signature(name).expect("registered codec signature"),
-                )
-            })
+            .map(|name| Some((ValueBuiltin::from_name(name)?, value_intrinsic_signature(name)?)))
             .collect()
     });
-    let Some((op, signature)) = signatures.get(id as usize) else {
+    let Some(Some((op, signature))) = signatures.get(id as usize) else {
         return FAULT_INVALID_VALUE as u8;
     };
     if signature.parameters.len() > ctx.arg_slots.len() {

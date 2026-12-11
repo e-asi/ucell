@@ -430,7 +430,8 @@ extern "C" fn transfer(w: &mut Window, site: &Transfer, quantum: u32, remaining:
     if w.bulk == 0 && leaf::commit_controlled(w, cost) == 0 {
         return u64::MAX;
     }
-    change.apply(regs[site.source.0].as_mut().unwrap(), value);
+    let Some(slot) = regs.get_mut(site.source.0).and_then(Option::as_mut) else { return u64::MAX; };
+    change.apply(slot, value);
     regs[site.dest.0] = regs[site.source.0].take();
     if !w.sequence_proofs.is_empty() {
         let proof = w.sequence_proofs[site.source.0].take();

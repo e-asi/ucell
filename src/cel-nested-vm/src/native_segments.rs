@@ -69,7 +69,7 @@ unsafe extern "C" fn emit(context:*mut c_void,data:*const u8,length:u64)->u32{
   let used=context.output_used.checked_add(length).filter(|used|*used<=context.options.max_output_bytes).ok_or_else(||{if let Some(shared)=&context.options.shared{shared.fail(crate::Fault::OutputExceeded);}Error::OutputExceeded})?;
   context.options.charge_output(length)?;
   context.output.try_reserve_exact(length).map_err(|_|Error::MemoryExceeded)?;
-  if length>0{context.output.extend_from_slice(std::slice::from_raw_parts(data,length));}
+  if length>0{if data.is_null(){return Err(Error::Plan("null native output buffer".into()));}context.output.extend_from_slice(std::slice::from_raw_parts(data,length));}
   *context.output_used=used;Ok(())
  }));
  match result{Ok(Ok(()))=>0,Ok(Err(error))=>{context.error=Some(error);1},Err(_)=>{context.error=Some(Error::Plan("native output callback panicked".into()));1}}

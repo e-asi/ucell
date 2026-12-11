@@ -44,7 +44,7 @@ impl Drop for Scratch{fn drop(&mut self){ACTIVE.with(|active|{if let Some(m)=act
 /// # Safety
 /// Callback/context remain live and synchronous until end; one scope per thread.
 #[no_mangle]pub unsafe extern "C" fn cel_native_begin_v2(charge:Charge,emit:Emit,context:*mut c_void,limit:u64,used:u64,depth:u64)->u32{
- let status=ACTIVE.with(|active|{let mut active=active.borrow_mut();if active.is_some()||used>limit{return 2;}**active=Some(Meter{charge,emit,context,limit:limit as usize,used:used as usize,peak:used as usize,allocations:HashMap::new(),depth:0,max_depth:depth as usize,error:0,heap_codecs:VecDeque::new()});0});
+ let status=ACTIVE.with(|active|{let Ok(mut active)=active.try_borrow_mut()else{return 2;};if active.is_some()||used>limit{return 2;}**active=Some(Meter{charge,emit,context,limit:limit as usize,used:used as usize,peak:used as usize,allocations:HashMap::new(),depth:0,max_depth:depth as usize,error:0,heap_codecs:VecDeque::new()});0});
  #[cfg(feature="native-memory-audit")]if status==0{crate::audit::scope_begin();}
  status
 }
@@ -52,7 +52,7 @@ impl Drop for Scratch{fn drop(&mut self){ACTIVE.with(|active|{if let Some(m)=act
 /// data points to length initialized bytes in the current native invocation.
 #[no_mangle]pub unsafe extern "C" fn cel_native_output_v1(data:*const u8,length:u64)->bool{
  if !charge(1+length/64){return false;}
- ACTIVE.with(|active|{let mut a=active.borrow_mut();let Some(m)=a.as_mut()else{return false;};
+ ACTIVE.with(|active|{let Ok(mut a)=active.try_borrow_mut()else{return false;};let Some(m)=a.as_mut()else{return false;};
   let Ok(length)=usize::try_from(length)else{m.error=2;return false;};
   let Some(used)=m.used.checked_add(length).filter(|used|*used<=m.limit)else{m.error=2;return false;};
   if (m.emit)(m.context,data,length as u64)!=0{m.error=1;return false;}
@@ -65,13 +65,13 @@ impl Drop for Scratch{fn drop(&mut self){ACTIVE.with(|active|{if let Some(m)=act
  unsafe{cel_native_output_v1(text.as_ptr(),text.len() as u64)}
 }
 #[no_mangle]pub extern "C" fn cel_native_tick_v1(amount:u64)->bool{charge(amount)}
-#[no_mangle]pub extern "C" fn cel_native_enter_v1()->bool{ACTIVE.with(|active|{let mut active=active.borrow_mut();let Some(m)=active.as_mut()else{return false;};if m.depth>=m.max_depth{m.error=3;false}else{m.depth+=1;true}})}
-#[no_mangle]pub extern "C" fn cel_native_leave_v1(){ACTIVE.with(|active|{if let Some(m)=active.borrow_mut().as_mut(){m.depth=m.depth.saturating_sub(1);}})}
+#[no_mangle]pub extern "C" fn cel_native_enter_v1()->bool{ACTIVE.with(|active|{let Ok(mut active)=active.try_borrow_mut()else{return false;};let Some(m)=active.as_mut()else{return false;};if m.depth>=m.max_depth{m.error=3;false}else{m.depth+=1;true}})}
+#[no_mangle]pub extern "C" fn cel_native_leave_v1(){ACTIVE.with(|active|{if let Ok(mut guard)=active.try_borrow_mut(){if let Some(m)=guard.as_mut(){m.depth=m.depth.saturating_sub(1);}}})}
 #[no_mangle]pub unsafe extern "C" fn cel_native_alloc_v1(size:u64)->*mut c_void{allocate(size as usize)}
 #[no_mangle]pub unsafe extern "C" fn cel_native_free_v1(pointer:*mut c_void){release(pointer)}
 /// # Safety
 /// peak is a writable u64; returned allocations remain owned by the caller.
-#[no_mangle]pub unsafe extern "C" fn cel_native_end_v1(success:u32,peak:*mut u64)->u32{ACTIVE.with(|active|{match active.borrow_mut().take(){Some(m)=>{if !peak.is_null(){*peak=m.peak as u64;}
+#[no_mangle]pub unsafe extern "C" fn cel_native_end_v1(success:u32,peak:*mut u64)->u32{ACTIVE.with(|active|{let Ok(mut guard)=active.try_borrow_mut()else{return 4;};match guard.take(){Some(m)=>{if !peak.is_null(){*peak=m.peak as u64;}
 if success==0||m.error!=0{for p in m.allocations.keys(){raw_release((*p as *mut u8).cast());}}
 let error=m.error;drop(m);
 #[cfg(feature="native-memory-audit")]crate::audit::scope_end(success==0||error!=0);

@@ -412,6 +412,9 @@ fn read_program_file(path:&Path)->std::result::Result<Option<String>,String>{
 /// Dispatch a recognized direct-execution command and return its process
 /// status. All diagnostics, including invalid options, use JSON when asked.
 pub fn run(args:&[String])->i32{
+ if args.first().map(String::as_str)!=Some("crash-dump")&&!(args.len()==2&&args[1]=="--help"){
+  crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
+ }
  if let Some(cmd)=args.first(){
   if cmd=="publish"{return publish::run(&args[1..]);}
   if cmd=="release"||cmd=="upgrade"{return upgrade_cli::run(&args[1..]);}

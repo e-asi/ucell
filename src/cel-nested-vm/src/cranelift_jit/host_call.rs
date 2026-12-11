@@ -1540,16 +1540,27 @@ fn write_result_opt_pair_unmetered(
     0
 }
 
+#[inline]
+unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        Some(&[])
+    } else if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
 pub(super) extern "C" fn jit_pdict_get_bytes(
     raw: *mut JitContext,
     kptr: *const u8,
     klen: usize,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            let dict_ref = cell.borrow();
+            let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
             Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).cloned())
         } else {
             let Some(host) = ctx_ro.table_point_host else {
@@ -1573,13 +1584,14 @@ pub(super) extern "C" fn jit_pdict_put_bytes(
     vlen: usize,
     discard_ok: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
-    let val = unsafe { std::slice::from_raw_parts(vptr, vlen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
     if discard_ok != 0 {
         let res = {
             let ctx_ro = unsafe { &*raw };
             if let Some(cell) = ctx_ro.pdict_cell {
-                crate::process_dict::put_raw_discard(&mut cell.borrow_mut(), key, val)
+                let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+                crate::process_dict::put_raw_discard(&mut guard, key, val)
             } else {
                 let Some(host) = ctx_ro.table_point_host else {
                     return FAULT_HOST_CALL as u8;
@@ -1596,7 +1608,8 @@ pub(super) extern "C" fn jit_pdict_put_bytes(
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            crate::process_dict::put_raw(&mut cell.borrow_mut(), key, val)
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::put_raw(&mut guard, key, val)
         } else {
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
@@ -1617,12 +1630,13 @@ pub(super) extern "C" fn jit_pdict_erase_bytes(
     klen: usize,
     discard_ok: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     if discard_ok != 0 {
         let res = {
             let ctx_ro = unsafe { &*raw };
             if let Some(cell) = ctx_ro.pdict_cell {
-                crate::process_dict::erase_raw_discard(&mut cell.borrow_mut(), key)
+                let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+                crate::process_dict::erase_raw_discard(&mut guard, key)
             } else {
                 let Some(host) = ctx_ro.table_point_host else {
                     return FAULT_HOST_CALL as u8;
@@ -1639,7 +1653,8 @@ pub(super) extern "C" fn jit_pdict_erase_bytes(
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            crate::process_dict::erase_raw(&mut cell.borrow_mut(), key)
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::erase_raw(&mut guard, key)
         } else {
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
@@ -1661,7 +1676,7 @@ pub(super) extern "C" fn jit_table_get_bytes(
     klen: usize,
     ordered: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = ordered != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
@@ -1705,8 +1720,8 @@ pub(super) extern "C" fn jit_table_put_bytes(
     vlen: usize,
     flags: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
-    let val = unsafe { std::slice::from_raw_parts(vptr, vlen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = (flags & 1) != 0;
     let if_absent = (flags & 2) != 0;
     let res = {
@@ -1751,7 +1766,7 @@ pub(super) extern "C" fn jit_table_remove_bytes(
     klen: usize,
     ordered: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = ordered != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
@@ -1794,7 +1809,7 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
     kptr: *const u8,
     klen: usize,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some((owner, reg)) = ctx_ro.table_registry {
@@ -1922,16 +1937,15 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
     klen: usize,
     little: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let little = little != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some(cell) = ctx_ro.pdict_cell {
-            let dict_ref = cell.borrow();
+            let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
             Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
                 let s = b.as_slice();
-                if s.len() == 8 {
-                    let arr: [u8; 8] = s.try_into().unwrap();
+                if let Ok(arr) = <[u8; 8]>::try_from(s) {
                     Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
                 } else {
                     None
@@ -1946,8 +1960,7 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
             };
             r.map(|opt| opt.map(|b| {
                 let s = b.as_slice();
-                if s.len() == 8 {
-                    let arr: [u8; 8] = s.try_into().unwrap();
+                if let Ok(arr) = <[u8; 8]>::try_from(s) {
                     Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
                 } else {
                     None
@@ -1966,7 +1979,7 @@ pub(super) extern "C" fn jit_table_get_len_bytes(
     klen: usize,
     ordered: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = ordered != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
@@ -2029,7 +2042,7 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
     klen: usize,
     flags: u8,
 ) -> u8 {
-    let key = unsafe { std::slice::from_raw_parts(kptr, klen) };
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = (flags & 1) != 0;
     let little = (flags & 2) != 0;
     let res = {
@@ -2060,8 +2073,7 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
             };
             r.map(|opt| opt.map(|b| {
                 let s = b.as_slice();
-                if s.len() == 8 {
-                    let arr: [u8; 8] = s.try_into().unwrap();
+                if let Ok(arr) = <[u8; 8]>::try_from(s) {
                     Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
                 } else {
                     None

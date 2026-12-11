@@ -323,8 +323,245 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// The dump path is controlled by `UCELL_CRASH_DUMP` (set to `off`/`0`/`none` to
 /// disable) and falls back to `default_path` when the environment variable is unset.
+#[cfg(unix)]
+mod fatal_signal {
+    use super::{FORMAT_VERSION, KIND_PANIC_CRASH};
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::OnceLock;
+
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    static IN_SIGNAL: AtomicBool = AtomicBool::new(false);
+    static DUMP_PATH_CSTR: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+    struct StackBuf<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+
+    impl<'a> StackBuf<'a> {
+        fn new(buf: &'a mut [u8]) -> Self {
+            Self { buf, pos: 0 }
+        }
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            let rem = self.buf.len().saturating_sub(self.pos);
+            let n = bytes.len().min(rem);
+            self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+            self.pos += n;
+        }
+        fn push_str(&mut self, s: &str) {
+            self.push_bytes(s.as_bytes());
+        }
+        fn push_u64(&mut self, mut n: u64) {
+            let mut tmp = [0u8; 20];
+            let mut i = tmp.len();
+            if n == 0 {
+                self.push_bytes(b"0");
+                return;
+            }
+            while n > 0 {
+                i -= 1;
+                tmp[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+            self.push_bytes(&tmp[i..]);
+        }
+        fn push_i32(&mut self, n: i32) {
+            if n < 0 {
+                self.push_bytes(b"-");
+                self.push_u64(n.unsigned_abs() as u64);
+            } else {
+                self.push_u64(n as u64);
+            }
+        }
+        fn push_hex(&mut self, mut n: usize) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            self.push_bytes(b"0x");
+            let mut tmp = [0u8; 16];
+            let mut i = tmp.len();
+            if n == 0 {
+                self.push_bytes(b"0");
+                return;
+            }
+            while n > 0 {
+                i -= 1;
+                tmp[i] = HEX[n & 0xf];
+                n >>= 4;
+            }
+            self.push_bytes(&tmp[i..]);
+        }
+        fn len(&self) -> usize {
+            self.pos
+        }
+    }
+
+    fn signal_name(sig: i32) -> &'static str {
+        match sig {
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGBUS => "SIGBUS",
+            libc::SIGILL => "SIGILL",
+            libc::SIGFPE => "SIGFPE",
+            libc::SIGABRT => "SIGABRT",
+            _ => "SIGNAL",
+        }
+    }
+
+    /// Format a valid `panic_crash` JSON dump into a fixed stack buffer using zero
+    /// heap allocation and zero locks (strictly async-signal-safe).
+    pub(super) fn format_dump(
+        buf: &mut [u8; 2048],
+        sig: i32,
+        si_code: i32,
+        addr: usize,
+        pid: u32,
+        ts_ms: u64,
+    ) -> usize {
+        let mut w = StackBuf::new(buf);
+        let name = signal_name(sig);
+        w.push_str("{\n  \"format_version\": ");
+        w.push_u64(FORMAT_VERSION);
+        w.push_str(",\n  \"kind\": \"");
+        w.push_str(KIND_PANIC_CRASH);
+        w.push_str("\",\n  \"timestamp_unix_ms\": ");
+        w.push_u64(ts_ms);
+        w.push_str(",\n  \"cel_version\": \"");
+        w.push_str(celc_project::RUNTIME_VERSION);
+        w.push_str("\",\n  \"build_target\": \"");
+        w.push_str(celc_project::BUILD_TARGET);
+        w.push_str("\",\n  \"os\": \"");
+        w.push_str(std::env::consts::OS);
+        w.push_str("\",\n  \"arch\": \"");
+        w.push_str(std::env::consts::ARCH);
+        w.push_str("\",\n  \"pid\": ");
+        w.push_u64(pid as u64);
+        w.push_str(",\n  \"thread_name\": \"<signal-handler>\",\n  \"reason\": \"fatal signal ");
+        w.push_str(name);
+        w.push_str(" (sig=");
+        w.push_i32(sig);
+        w.push_str(", code=");
+        w.push_i32(si_code);
+        w.push_str(", addr=");
+        w.push_hex(addr);
+        w.push_str(")\",\n  \"panic_location\": null,\n  \"backtrace\": \"async-signal-safe handler (no heap backtrace)\",\n  \"host\": null,\n  \"atoms\": null,\n  \"vm\": null\n}\n");
+        w.len()
+    }
+
+    extern "C" fn handler(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        _ucontext: *mut libc::c_void,
+    ) {
+        if !IN_SIGNAL.swap(true, Ordering::AcqRel) {
+            let path_ptr = DUMP_PATH_CSTR.load(Ordering::Acquire);
+            if !path_ptr.is_null() {
+                let (si_code, addr) = if !info.is_null() {
+                    unsafe { ((*info).si_code, (*info).si_addr() as usize) }
+                } else {
+                    (0, 0)
+                };
+                let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                let ts_ms = unsafe {
+                    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) == 0 && ts.tv_sec >= 0 {
+                        (ts.tv_sec as u64)
+                            .saturating_mul(1000)
+                            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                    } else {
+                        0
+                    }
+                };
+                let pid = unsafe { libc::getpid().max(0) as u32 };
+                let mut buf = [0u8; 2048];
+                let len = format_dump(&mut buf, sig, si_code, addr, pid, ts_ms);
+                let fd = unsafe {
+                    libc::open(
+                        path_ptr,
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                        0o644,
+                    )
+                };
+                if fd >= 0 {
+                    let mut written = 0usize;
+                    while written < len {
+                        let rc = unsafe {
+                            libc::write(
+                                fd,
+                                buf.as_ptr().add(written).cast::<libc::c_void>(),
+                                len - written,
+                            )
+                        };
+                        if rc <= 0 {
+                            break;
+                        }
+                        written += rc as usize;
+                    }
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                let mut notice = [0u8; 160];
+                let mut nw = StackBuf::new(&mut notice);
+                nw.push_str("ucell: fatal signal ");
+                nw.push_str(signal_name(sig));
+                nw.push_str(" (crash dump written)\n");
+                let nlen = nw.len();
+                unsafe {
+                    let _ = libc::write(
+                        libc::STDERR_FILENO,
+                        notice.as_ptr().cast::<libc::c_void>(),
+                        nlen,
+                    );
+                }
+            }
+        }
+        unsafe {
+            libc::raise(sig);
+        }
+    }
+
+    pub(super) fn install(path: &std::path::Path) {
+        let Ok(cstr) = CString::new(path.to_string_lossy().as_bytes()) else {
+            return;
+        };
+        let leaked = cstr.into_raw();
+        let prev = DUMP_PATH_CSTR.swap(leaked, Ordering::Release);
+        if !prev.is_null() {
+            // Retain leaked allocation so an in-flight signal handler can never observe UAF.
+            let _ = prev;
+        }
+        INSTALLED.get_or_init(|| unsafe {
+            let stack_size = (libc::SIGSTKSZ).max(64 * 1024);
+            let stack_mem = libc::malloc(stack_size);
+            if !stack_mem.is_null() {
+                let ss = libc::stack_t {
+                    ss_sp: stack_mem,
+                    ss_flags: 0,
+                    ss_size: stack_size,
+                };
+                let _ = libc::sigaltstack(&ss, std::ptr::null_mut());
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
+            libc::sigemptyset(&mut action.sa_mask);
+            for sig in [
+                libc::SIGSEGV,
+                libc::SIGBUS,
+                libc::SIGILL,
+                libc::SIGFPE,
+                libc::SIGABRT,
+            ] {
+                let _ = libc::sigaction(sig, &action, std::ptr::null_mut());
+            }
+        });
+    }
+}
+
 pub fn install_panic_dump_hook(default_path: Option<&str>) {
     let _ = DEFAULT_HOOK_PATH.set(default_path.map(str::to_owned));
+    #[cfg(unix)]
+    if let Some(path) = resolve_panic_dump_path() {
+        fatal_signal::install(&path);
+    }
     HOOK_INSTALLED.get_or_init(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -807,5 +1044,22 @@ mod tests {
         assert!(parse_dump("{}").is_err());
         assert!(parse_dump(r#"{"format_version":99,"kind":"panic_crash"}"#).is_err());
         assert!(parse_dump(r#"{"format_version":1,"kind":"mystery"}"#).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fatal_signal_dump_is_valid_json_and_renders_in_viewer() {
+        let mut buf = [0u8; 2048];
+        let len = fatal_signal::format_dump(&mut buf, libc::SIGSEGV, 1, 0xdeadbeef, 4242, 1_700_000_000_000);
+        let text = std::str::from_utf8(&buf[..len]).expect("utf8 signal dump");
+        let parsed = parse_dump(text).expect("valid crash dump json");
+        assert_eq!(parsed["format_version"], FORMAT_VERSION);
+        assert_eq!(parsed["kind"], KIND_PANIC_CRASH);
+        assert_eq!(parsed["pid"], 4242);
+        let reason = parsed["reason"].as_str().expect("reason");
+        assert!(reason.contains("SIGSEGV"));
+        assert!(reason.contains("0xdeadbeef"));
+        let summary = format_dump_report(&parsed, &ViewOptions::default());
+        assert!(summary.contains("SIGSEGV"));
     }
 }
