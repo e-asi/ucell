@@ -759,12 +759,25 @@ impl Runnable for WakeActor{
   // This notification already runs on a scheduler worker. Use the
   // Actor's ordinary token and slice instead of enqueuing it a second time.
   actor.env.trace.record(actor.id,"schedule",None);
-  let(again,notify_local)=actor.drive_locked(&mut state,budget);
-  if again&&!actor.env.scheduler.enqueue(Arc::clone(&actor) as Arc<dyn Runnable>){
-   actor.close_locked(&mut state);
+  match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+   actor.drive_locked(&mut state,budget)
+  })){
+   Ok((again,notify_local))=>{
+    if again&&!actor.env.scheduler.enqueue(Arc::clone(&actor) as Arc<dyn Runnable>){
+     actor.close_locked(&mut state);
+    }
+    drop(state);
+    if notify_local{actor.wake_local();}
+   }
+   Err(payload)=>{
+    state.scheduled=false;
+    actor.scheduled_atomic.store(false,Ordering::SeqCst);
+    actor.close_locked(&mut state);
+    drop(state);
+    actor.wake_local();
+    std::panic::resume_unwind(payload);
+   }
   }
-  drop(state);
-  if notify_local{actor.wake_local();}
   false
  }
 }
@@ -1008,16 +1021,29 @@ impl ScheduledActor{
    // The atomic token also covers direct inbox producers which do not
    // take state. Reserving it prevents a competing scheduler execution.
    state.scheduled=true;
-   let(again,notify_local)=self.drive_with_turn_limit(&mut state,inline as usize,turn_limit);
-   if again{
-    // The inline caller owns the existing token; transfer it, rather
-    // than trying to acquire the same token a second time.
-    if !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
+   match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+    self.drive_with_turn_limit(&mut state,inline as usize,turn_limit)
+   })){
+    Ok((again,notify_local))=>{
+     if again{
+      // The inline caller owns the existing token; transfer it, rather
+      // than trying to acquire the same token a second time.
+      if !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
+       self.close_locked(&mut state);
+      }
+     }
+     drop(state);
+     if notify_local{self.wake_local();}
+    }
+    Err(payload)=>{
+     state.scheduled=false;
+     self.scheduled_atomic.store(false,Ordering::SeqCst);
      self.close_locked(&mut state);
+     drop(state);
+     self.wake_local();
+     std::panic::resume_unwind(payload);
     }
    }
-   drop(state);
-   if notify_local{self.wake_local();}
   }else if state.wait.is_none(){self.schedule(&mut state);}
  }
  /// Local fire-and-forget send. Never acquires `self.state` execution lock.

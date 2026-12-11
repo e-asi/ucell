@@ -1607,7 +1607,9 @@ impl Frame{
    let dest=waiting.inline_dest;
    let bytes=boundary_bytes(reply.iter())?;
    let loading=1+(bytes as u64)/64;
-   let memory=bytes.checked_add(self.ancestor_bytes().ok().unwrap_or(0)).ok_or(Error::MemoryExceeded)?;
+   let machine_bytes=match self.machine.as_ref(){Some(m)=>m.managed_memory_bytes()?,None=>0};
+   let ancestor=self.ancestor_bytes()?;
+   let memory=bytes.checked_add(machine_bytes).and_then(|m|m.checked_add(ancestor)).ok_or(Error::MemoryExceeded)?;
    if memory>self.options.max_memory_bytes{
     self.finished=true;self.clear();return Err(Error::MemoryExceeded);
    }

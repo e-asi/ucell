@@ -114,6 +114,9 @@ impl Shared{
  }
  #[inline]
  fn mark_external_nonempty(&self,shard_idx:usize){
+  // Dekker fence: prevent StoreLoad reordering of `injector.push` past the
+  // bitmask check so a concurrent `clear_external_if_empty` cannot lose a bit.
+  std::sync::atomic::fence(Ordering::SeqCst);
   let word=&self.external_nonempty[shard_idx>>6];
   let bit=1u64<<(shard_idx&63);
   if (word.load(Ordering::Relaxed)&bit)==0{

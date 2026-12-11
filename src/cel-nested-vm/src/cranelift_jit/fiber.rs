@@ -337,10 +337,14 @@ impl NativeFiberSession {
 impl Drop for NativeFiberSession {
     fn drop(&mut self) {
         if let Some(mut coro) = self.coro.take() {
-            // Gracefully unwind the Cranelift frame via `FAULT_CANCELLED` so
-            // `JitContext::drop` recycles all buffers and drops `Arc<CompiledProgram>`
-            // before `PooledStack` returns to the pool.
-            let _ = coro.resume(FiberResume::abort(FAULT_CANCELLED));
+            if !coro.done() {
+                // Gracefully unwind the Cranelift frame via `FAULT_CANCELLED` so
+                // `JitContext::drop` recycles all buffers and drops `Arc<CompiledProgram>`
+                // before `PooledStack` returns to the pool.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = coro.resume(FiberResume::abort(FAULT_CANCELLED));
+                }));
+            }
         }
     }
 }

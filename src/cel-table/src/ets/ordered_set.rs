@@ -268,6 +268,10 @@ impl EtsOrderedSet {
             let row_ref = row_opt.as_ref().unwrap();
             let part = self.locate_partition_for_row(row_ref);
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_row(&self.schema, row_ref) != Ordering::Greater {
                     drop(guard);
@@ -280,22 +284,22 @@ impl EtsOrderedSet {
                     let old_bytes = guard.entries[idx].row.approx_bytes() as u64;
                     guard.entries[idx].row = StoredRow::from_payload(row);
                     guard.entries[idx].set_version_atomic(self.alloc_version());
-                    drop(guard);
                     self.adjust_bytes(old_bytes, new_bytes);
+                    drop(guard);
                     break None;
                 }
                 Err(idx) => {
                     let version = self.alloc_version();
                     guard.entries.insert(idx, RowEntry::new(0, version, row));
                     let needs_split = guard.entries.len() > PARTITION_MAX;
+                    self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.total_approx_bytes.fetch_add(new_bytes, AtomicOrdering::Relaxed);
                     drop(guard);
                     break Some((part, needs_split));
                 }
             }
         };
         if let Some((part, needs_split)) = outcome {
-            self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
-            self.total_approx_bytes.fetch_add(new_bytes, AtomicOrdering::Relaxed);
             if needs_split {
                 self.maybe_split(&part);
             }
@@ -311,6 +315,10 @@ impl EtsOrderedSet {
             let row_ref = row_opt.as_ref().unwrap();
             let part = self.locate_partition_for_row(row_ref);
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_row(&self.schema, row_ref) != Ordering::Greater {
                     drop(guard);
@@ -324,14 +332,14 @@ impl EtsOrderedSet {
                     let version = self.alloc_version();
                     guard.entries.insert(idx, RowEntry::new(0, version, row));
                     let needs_split = guard.entries.len() > PARTITION_MAX;
+                    self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.total_approx_bytes.fetch_add(new_bytes, AtomicOrdering::Relaxed);
                     drop(guard);
                     break Some((part, needs_split));
                 }
             }
         };
         if let Some((part, needs_split)) = outcome {
-            self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
-            self.total_approx_bytes.fetch_add(new_bytes, AtomicOrdering::Relaxed);
             if needs_split {
                 self.maybe_split(&part);
             }
@@ -386,6 +394,10 @@ impl EtsOrderedSet {
             let row_ref = row_opt.as_ref().unwrap();
             let part = self.locate_partition_for_row(row_ref);
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
+            if guard.detached {
+                drop(guard);
+                continue;
+            }
             if let Some(ub) = &guard.upper_bound {
                 if ub.key_cmp_row(&self.schema, row_ref) != Ordering::Greater {
                     drop(guard);
@@ -402,15 +414,11 @@ impl EtsOrderedSet {
             let old_bytes = guard.entries[idx].row.approx_bytes() as u64;
             guard.entries[idx].row = StoredRow::from_payload(row);
             guard.entries[idx].set_version_atomic(self.alloc_version());
-            drop(guard);
-            break Some(old_bytes);
-        };
-        if let Some(old_bytes) = old_bytes_opt {
             self.adjust_bytes(old_bytes, new_bytes);
-            true
-        } else {
-            false
-        }
+            drop(guard);
+            break true;
+        };
+        old_bytes_opt
     }
 
     /// Zero-copy existence check (`ets:member/2`).
@@ -566,14 +574,14 @@ impl EtsOrderedSet {
                         let version = self.alloc_version();
                         entries.insert(idx, RowEntry::new(0, version, row));
                         let needs_split = entries.len() > PARTITION_MAX;
+                        self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
+                        self.total_approx_bytes.fetch_add(b, AtomicOrdering::Relaxed);
                         Ok((out, Some((Arc::clone(part), needs_split, b))))
                     }
                 }
             },
         )?;
-        if let Some((part, needs_split, added_bytes)) = outcome.1 {
-            self.total_len.fetch_add(1, AtomicOrdering::Relaxed);
-            self.total_approx_bytes.fetch_add(added_bytes, AtomicOrdering::Relaxed);
+        if let Some((part, needs_split, _)) = outcome.1 {
             if needs_split {
                 self.maybe_split(&part);
             }

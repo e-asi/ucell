@@ -568,13 +568,27 @@ fn refresh_shared_headers(ctx: &mut JitContext, shared_ptr: *const SharedInner, 
     }
 }
 
+#[inline]
 fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u64 {
+    unsafe { append_bytes_persistent_raw(ctx, idx, extra.as_ptr(), extra.len()) }
+}
+
+/// # Safety
+/// `extra_ptr` must be valid for reads of `extra_len` bytes for the duration of the call
+/// (unless it aliases `ctx.binaries[idx]`'s own `SharedBytes`, which is handled via `extend_from_within`
+/// without creating any live `&[u8]` reference across the `&mut Vec<u8>` borrow).
+unsafe fn append_bytes_persistent_raw(
+    ctx: &mut JitContext,
+    idx: usize,
+    extra_ptr: *const u8,
+    extra_len: usize,
+) -> u64 {
     invalidate_binary_cap(ctx, idx);
     let Some(len) = ctx.binaries.get(idx).map(CowBinary::len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let Some(total) = len.checked_add(extra.len()) else {
+    let Some(total) = len.checked_add(extra_len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -585,7 +599,9 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
     if total <= INLINE_BIN_CAP {
         let mut buf = [0u8; INLINE_BIN_CAP];
         buf[..len].copy_from_slice(ctx.binaries[idx].as_slice());
-        buf[len..total].copy_from_slice(extra);
+        if extra_len > 0 {
+            buf[len..total].copy_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+        }
         return push_view(ctx, CowBinary::Inline { len: total as u8, buf }).unwrap_or(0);
     }
     if let CowBinary::Shared { data, start, end } = &ctx.binaries[idx] {
@@ -597,12 +613,12 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
             (v.as_ptr(), v.len(), v.capacity())
         };
         if !data_rc.is_pinned() && vec_len == end {
-            let extra_ptr = extra.as_ptr() as usize;
+            let extra_addr = extra_ptr as usize;
             let base = vec_ptr as usize;
-            let aliased = !extra.is_empty()
-                && extra_ptr >= base
-                && extra_ptr < base.saturating_add(old_cap);
-            let needed = end.saturating_add(extra.len());
+            let aliased = extra_len > 0
+                && extra_addr >= base
+                && extra_addr < base.saturating_add(old_cap);
+            let needed = end.saturating_add(extra_len);
             if needed > old_cap {
                 let est_new_cap = needed.max(old_cap.saturating_mul(2));
                 if !check_alloc(ctx, est_new_cap - old_cap) {
@@ -610,14 +626,16 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
                 }
             }
             let (new_end, new_ptr) = if aliased {
-                let rel_start = extra_ptr - base;
-                let rel_end = rel_start + extra.len();
+                let rel_start = extra_addr - base;
+                let rel_end = rel_start + extra_len;
                 let vec = unsafe { &mut *data_rc.get() };
                 vec.extend_from_within(rel_start..rel_end);
                 (vec.len(), vec.as_ptr())
             } else {
                 let vec = unsafe { &mut *data_rc.get() };
-                vec.extend_from_slice(extra);
+                if extra_len > 0 {
+                    vec.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+                }
                 (vec.len(), vec.as_ptr())
             };
             if new_ptr != vec_ptr {
@@ -632,7 +650,9 @@ fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u6
     }
     let mut owned = Vec::with_capacity(alloc_cap);
     owned.extend_from_slice(ctx.binaries[idx].as_slice());
-    owned.extend_from_slice(extra);
+    if extra_len > 0 {
+        owned.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+    }
     push_buffer(ctx, owned).unwrap_or(0)
 }
 
@@ -679,13 +699,16 @@ pub(super) extern "C" fn jit_binary_push(
                 return handle;
             }
             CowBinary::Inline { len: ilen, buf } => {
-                let mut owned = Vec::with_capacity(total.max(128));
-                owned.extend_from_slice(&buf[..*ilen as usize]);
-                owned.push(byte);
-                let cap = owned.capacity();
-                if !check_alloc(ctx, cap) {
+                let old_len = *ilen as usize;
+                let old_buf = *buf;
+                let req_cap = total.max(128);
+                if !check_alloc(ctx, req_cap) {
                     return 0;
                 }
+                let mut owned = Vec::with_capacity(req_cap);
+                owned.extend_from_slice(&old_buf[..old_len]);
+                owned.push(byte);
+                let cap = owned.capacity();
                 let ptr = owned.as_ptr();
                 ctx.binaries[idx] = CowBinary::Shared {
                     data: SharedBytes::new(owned),
@@ -697,19 +720,27 @@ pub(super) extern "C" fn jit_binary_push(
                 return handle;
             }
             CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
-                let vec = unsafe { &mut *data.get() };
-                if vec.len() == *end {
-                    let old_cap = vec.capacity();
-                    if vec.len() == old_cap {
+                let data_ptr = data.get();
+                let (vec_len, old_cap) = unsafe {
+                    let v = &*data_ptr;
+                    (v.len(), v.capacity())
+                };
+                if vec_len == *end {
+                    let need_grow = vec_len == old_cap;
+                    if need_grow {
                         let grow = old_cap.max(128);
-                        vec.reserve(grow);
+                        if !check_alloc(ctx, grow) {
+                            return 0;
+                        }
+                        unsafe { (*data_ptr).reserve(grow); }
                     }
-                    vec.push(byte);
-                    let new_cap = vec.capacity();
-                    let new_ptr = vec.as_ptr();
-                    *end = total;
-                    if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
-                        return 0;
+                    let (new_cap, new_ptr) = unsafe {
+                        let vec = &mut *data_ptr;
+                        vec.push(byte);
+                        (vec.capacity(), vec.as_ptr())
+                    };
+                    if let CowBinary::Shared { end, .. } = &mut ctx.binaries[idx] {
+                        *end = total;
                     }
                     ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
                     ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
@@ -771,13 +802,16 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
             return Some(idx as u64);
         }
         CowBinary::Inline { len: ilen, buf } => {
-            let mut owned = Vec::with_capacity(total.max(128));
-            owned.extend_from_slice(&buf[..*ilen as usize]);
-            owned.extend_from_slice(extra);
-            let cap = owned.capacity();
-            if !check_alloc(ctx, cap) {
+            let old_len = *ilen as usize;
+            let old_buf = *buf;
+            let req_cap = total.max(128);
+            if !check_alloc(ctx, req_cap) {
                 return Some(0);
             }
+            let mut owned = Vec::with_capacity(req_cap);
+            owned.extend_from_slice(&old_buf[..old_len]);
+            owned.extend_from_slice(extra);
+            let cap = owned.capacity();
             let ptr = owned.as_ptr();
             ctx.binaries[idx] = CowBinary::Shared {
                 data: SharedBytes::new(owned),
@@ -789,19 +823,26 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
             return Some(idx as u64);
         }
         CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
-            let vec = unsafe { &mut *data.get() };
-            if vec.len() == *end {
-                let old_cap = vec.capacity();
+            let data_ptr = data.get();
+            let (vec_len, old_cap) = unsafe {
+                let v = &*data_ptr;
+                (v.len(), v.capacity())
+            };
+            if vec_len == *end {
                 if total > old_cap {
                     let grow = old_cap.max(128).max(extra.len());
-                    vec.reserve(grow);
+                    if !check_alloc(ctx, grow) {
+                        return Some(0);
+                    }
+                    unsafe { (*data_ptr).reserve(grow); }
                 }
-                vec.extend_from_slice(extra);
-                let new_cap = vec.capacity();
-                let new_ptr = vec.as_ptr();
-                *end = total;
-                if new_cap > old_cap && !check_alloc(ctx, new_cap - old_cap) {
-                    return Some(0);
+                let (new_cap, new_ptr) = unsafe {
+                    let vec = &mut *data_ptr;
+                    vec.extend_from_slice(extra);
+                    (vec.capacity(), vec.as_ptr())
+                };
+                if let CowBinary::Shared { end, .. } = &mut ctx.binaries[idx] {
+                    *end = total;
                 }
                 ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
                 ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
@@ -984,7 +1025,11 @@ pub(super) extern "C" fn jit_binary_concat(
             if let Some(res) = try_append_bytes_in_place(ctx, l_idx, r_view.as_slice()) {
                 return res;
             }
-            return append_bytes_persistent(ctx, l_idx, r_view.as_slice());
+            let (r_ptr, r_len) = {
+                let s = r_view.as_slice();
+                (s.as_ptr(), s.len())
+            };
+            return unsafe { append_bytes_persistent_raw(ctx, l_idx, r_ptr, r_len) };
         } else {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
@@ -994,7 +1039,11 @@ pub(super) extern "C" fn jit_binary_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    append_bytes_persistent(ctx, l_idx, r_view.as_slice())
+    let (r_ptr, r_len) = {
+        let s = r_view.as_slice();
+        (s.as_ptr(), s.len())
+    };
+    unsafe { append_bytes_persistent_raw(ctx, l_idx, r_ptr, r_len) }
 }
 
 pub(super) extern "C" fn jit_binary_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
