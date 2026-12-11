@@ -113,6 +113,8 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ets::insert", stub: "__cel_owned_async_ets_insert", module: "ets", operation: "insert", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::insert_new", stub: "__cel_owned_async_ets_insert_new", module: "ets", operation: "insert_new", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::lookup", stub: "__cel_owned_async_ets_lookup", module: "ets", operation: "lookup", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::lookup_versioned", stub: "__cel_owned_async_ets_lookup_versioned", module: "ets", operation: "lookup_versioned", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::lookup_versioned_typed", stub: "__cel_owned_async_ets_lookup_versioned_typed", module: "ets", operation: "lookup_versioned_typed", arguments: 2, output: "Option<{u64, Term}>" },
     TablePoint { name: "std::ets::lookup_element", stub: "__cel_owned_async_ets_lookup_element", module: "ets", operation: "lookup_element", arguments: 3, output: "Option<Term>" },
     TablePoint { name: "std::ets::member", stub: "__cel_owned_async_ets_member", module: "ets", operation: "member", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::count", stub: "__cel_owned_async_ets_count", module: "ets", operation: "count", arguments: 2, output: "u64" },
@@ -138,6 +140,7 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ets::member_u64", stub: "__cel_owned_async_ets_member_u64", module: "ets", operation: "member_u64", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::delete_u64", stub: "__cel_owned_async_ets_delete_u64", module: "ets", operation: "delete_u64", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::select_filter", stub: "__cel_owned_async_ets_select_filter", module: "ets", operation: "select_filter", arguments: 3, output: "Vec<Term>" },
+    TablePoint { name: "std::ets::select_filter_page", stub: "__cel_owned_async_ets_select_filter_page", module: "ets", operation: "select_filter_page", arguments: 4, output: "{Vec<Term>, Option<u64>}" },
     TablePoint { name: "std::ets::select_count_filter", stub: "__cel_owned_async_ets_select_count_filter", module: "ets", operation: "select_count_filter", arguments: 2, output: "u64" },
     TablePoint { name: "std::ets::select_delete_filter", stub: "__cel_owned_async_ets_select_delete_filter", module: "ets", operation: "select_delete_filter", arguments: 2, output: "u64" },
 ];

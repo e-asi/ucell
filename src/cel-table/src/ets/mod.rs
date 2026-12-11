@@ -31,6 +31,23 @@ pub enum EtsTableKind {
     DuplicateBag,
 }
 
+/// Typed row + monotonic version returned by `lookup_versioned_row()`.
+#[derive(Clone, Debug)]
+pub struct VersionedRow {
+    pub version: u64,
+    pub row: RowPayload,
+}
+
+/// Paginated `select_page()` result with an opaque stateless continuation cursor.
+///
+/// Pass `0` for the first page. When `continuation` is `Some(cursor)`, pass `cursor`
+/// to fetch the next page; `None` indicates the scan has reached the end of the table.
+#[derive(Clone, Debug)]
+pub struct SelectPage {
+    pub rows: Vec<RowPayload>,
+    pub continuation: Option<u64>,
+}
+
 /// Runtime metadata snapshot returned by `info()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtsInfo {

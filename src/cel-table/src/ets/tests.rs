@@ -373,3 +373,93 @@ fn update_counters_default_rejects_mismatched_default_row_key() {
     ));
     assert_eq!(ord.len(), 0);
 }
+
+#[test]
+fn select_page_and_lookup_versioned_row_cover_all_four_tables() {
+    let schema = Arc::new(RowSchema::new(
+        &[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)],
+        0,
+    ));
+    let filter = RowFilter::ColScalar { col: 1, op: CmpOp::Ge, value: 100 };
+
+    // 1. EtsSet
+    let set = EtsSet::new(Arc::clone(&schema));
+    for i in 1u64..=25 {
+        set.insert(RowPayload::from_inline_fixed([i, i * 10, 0, 0]));
+    }
+    let vr = set.lookup_versioned_row(KeyRef::U64(15)).unwrap().unwrap();
+    assert!(vr.version >= 1);
+    assert_eq!(vr.row.fixed_at(1), 150);
+    let mut keys = Vec::new();
+    let mut cursor = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = set.select_page(&filter, 4, cursor);
+        pages += 1;
+        for r in page.rows {
+            keys.push(r.fixed_at(0));
+        }
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    keys.sort_unstable();
+    assert_eq!(keys, (10u64..=25).collect::<Vec<_>>());
+    assert!(pages >= 4);
+
+    // 2. EtsOrderedSet (must preserve ascending key order across pages)
+    let ord = EtsOrderedSet::new(Arc::clone(&schema));
+    for i in 1u64..=25 {
+        ord.insert(RowPayload::from_inline_fixed([i, i * 10, 0, 0]));
+    }
+    let vr_ord = ord.lookup_versioned_row(KeyRef::U64(12)).unwrap();
+    assert!(vr_ord.version >= 1);
+    assert_eq!(vr_ord.row.fixed_at(1), 120);
+    let mut ord_keys = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let page = ord.select_page(&filter, 5, cursor);
+        for r in page.rows {
+            ord_keys.push(r.fixed_at(0));
+        }
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(ord_keys, (10u64..=25).collect::<Vec<_>>());
+
+    // 3. EtsBag & EtsDuplicateBag
+    let bag = EtsBag::new(Arc::clone(&schema));
+    let dbag = EtsDuplicateBag::new(Arc::clone(&schema));
+    for i in 1u64..=12 {
+        bag.insert(RowPayload::from_inline_fixed([i % 4, i * 20, 0, 0]));
+        dbag.insert(RowPayload::from_inline_fixed([i % 4, i * 20, 0, 0]));
+        dbag.insert(RowPayload::from_inline_fixed([i % 4, i * 20, 0, 0]));
+    }
+    let mut bag_count = 0usize;
+    let mut cursor = 0u64;
+    loop {
+        let page = bag.select_page(&filter, 3, cursor);
+        bag_count += page.rows.len();
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(bag_count, bag.select_count(&filter));
+
+    let mut dbag_count = 0usize;
+    let mut cursor = 0u64;
+    loop {
+        let page = dbag.select_page(&filter, 3, cursor);
+        dbag_count += page.rows.len();
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(dbag_count, dbag.select_count(&filter));
+    assert_eq!(dbag_count, bag_count * 2);
+}

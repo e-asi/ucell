@@ -29,6 +29,7 @@ pub(super) const OPS: &[ProtocolOp] = &[
     ("insert_many", &[("table", "u64"), ("objects", "Vec<Term>")], "u64"),
     ("lookup", &[("table", "u64"), ("key", "Term")], "Option<Term>"),
     ("lookup_versioned", &[("table", "u64"), ("key", "Term")], "Option<Term>"),
+    ("lookup_versioned_typed", &[("table", "u64"), ("key", "Term")], "Option<{u64, Term}>"),
     ("lookup_element", &[("table", "u64"), ("key", "Term"), ("col", "u64")], "Option<Term>"),
     ("member", &[("table", "u64"), ("key", "Term")], "bool"),
     ("count", &[("table", "u64"), ("key", "Term")], "u64"),
@@ -69,6 +70,7 @@ pub(super) const OPS: &[ProtocolOp] = &[
     ("member_u64", &[("table", "u64"), ("key", "u64")], "bool"),
     ("delete_u64", &[("table", "u64"), ("key", "u64")], "bool"),
     ("select_filter", &[("table", "u64"), ("filter", "String"), ("limit", "u64")], "Vec<Term>"),
+    ("select_filter_page", &[("table", "u64"), ("filter", "String"), ("limit", "u64"), ("cursor", "u64")], "{Vec<Term>, Option<u64>}"),
     ("select_count_filter", &[("table", "u64"), ("filter", "String")], "u64"),
     ("select_delete_filter", &[("table", "u64"), ("filter", "String")], "u64"),
 ];

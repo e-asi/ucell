@@ -27,6 +27,8 @@ mod doc_cli;
 mod test_cli;
 #[path="fmt_cli.rs"]
 mod fmt_cli;
+#[path="lsp_cli.rs"]
+mod lsp_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
   cel new NAME
@@ -110,7 +112,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"crash-dump")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
@@ -416,6 +418,7 @@ pub fn run(args:&[String])->i32{
   if cmd=="doc"{return doc_cli::run(&args[1..]);}
   if cmd=="test"{return test_cli::run(&args[1..]);}
   if cmd=="fmt"{return fmt_cli::run(&args[1..]);}
+  if cmd=="lsp"{return lsp_cli::run(&args[1..]);}
   if cmd=="crash-dump"{return crate::crash_dump::run_cli(&args[1..]);}
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
  }

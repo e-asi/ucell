@@ -1305,7 +1305,7 @@ impl ScheduledActor{
    let action=if module=="process_dict"{
     crate::process_dict::execute(&mut state.process_dict,op,&mut request.arguments).map(crate::concurrent::Action::Reply)
    }else{
-    let expected_shape = request.result_shape.as_deref().or_else(|| matches!(output, "Option<Term>" | "Vec<Term>").then(|| crate::concurrent::ets_bridge::default_term_shape()));
+    let expected_shape = request.result_shape.as_deref().or_else(|| matches!(output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));
     self.env.concurrent.execute_with_shape(self.id,&scope,module,op,&mut request.arguments,&mut state.owns_resources,expected_shape)
    };
    let value=match action{
@@ -1818,7 +1818,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    crate::process_dict::execute(&mut self.process_dict.borrow_mut(),point.operation,args)
   }else{
    let mut created=false;
-   let expected_shape = result.or_else(|| matches!(point.output, "Option<Term>" | "Vec<Term>").then(|| crate::concurrent::ets_bridge::default_term_shape()));
+   let expected_shape = result.or_else(|| matches!(point.output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}").then(|| crate::concurrent::ets_bridge::default_term_shape()));
    #[cfg(feature="actor-profile")]
    let out=crate::perf::request::table(false,||self.actor.env.concurrent.table_point(self.actor.id,point,args,&mut created,expected_shape));
    #[cfg(not(feature="actor-profile"))]

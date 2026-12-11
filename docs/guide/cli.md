@@ -184,6 +184,17 @@ cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
 
 用法为 `cel fmt FILE.cer|- [--check]`，也支持 `cel fmt --check FILE.cer`。标准输出接收格式化正文。保留注释、字面量、词法邻接和源行数。检查模式退出 0 表示一致，1 表示差异或读取失败，参数形状错误时退出 2。stdin 使用 `-`。
 
+### lsp
+
+用法为 `cel lsp [--root DIR]`。通过标准输入输出启动 `.cer` 语言服务器（JSON-RPC 2.0 / `Content-Length` 帧协议），提供实时语法诊断（`publishDiagnostics`）、本地符号与跨模块/标准库限定补全（`completion`，支持 `:` 触发）、定义跳转（`definition`，含本地与跨模块跳转）以及文档符号大纲（`documentSymbol`）。
+
+### Observer 指标接口
+
+启用 Observer HTTP 服务时，除交互式看板外，还提供可供监控系统抓取的鉴权指标接口（携带 `Authorization: Bearer <token>` 或 `?token=<token>`）：
+
+- `GET /metrics`：Prometheus 文本格式（`text/plain; version=0.0.4`），导出邮箱积压（`ucell_mailbox_*`）、调度队列与 CPU（`ucell_scheduler_*`）、异步等待与 I/O 队列（`ucell_waits_*`、`ucell_io_*`）、Actor/表规模及宿主 RSS。
+- `GET /metrics.json`：稳定 JSON 结构（`schema_version: 1`），字段与 Prometheus 指标一一对应。
+
 ### doc
 
 用法为 `cel doc [DIR] [--out|-o OUT_DIR] [--json]`。递归读取模块、导出及 `//!`、`///` 注释，生成 Markdown 索引与模块文件。默认输出到输入目录下的 `docs/api/`。仓库内用 `cel doc stdlib/std --out docs/api --json` 更新标准库参考。

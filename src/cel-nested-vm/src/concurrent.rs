@@ -254,7 +254,7 @@ pub(crate) fn is_term_shape(shape: &ValueShape) -> bool {
 pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
     use ValueShape as S;
     let Some(S::Result(ok, err)) = shape else {
-        return matches!(output, "Option<Term>" | "Vec<Term>");
+        return matches!(output, "Option<Term>" | "Vec<Term>" | "Option<{u64, Term}>" | "{Vec<Term>, Option<u64>}");
     };
     if **err != S::HeapText {
         return false;
@@ -295,6 +295,20 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
         }
         ("Option<Term>", S::Option(s)) => is_term_shape(s),
         ("Vec<Term>", S::Vector(s)) => is_term_shape(s),
+        ("Option<{u64, Term}>", S::Option(s)) => matches!(
+            s.as_ref(),
+            S::Struct { fields, .. }
+                if s.is_tuple()
+                    && fields.len() == 2
+                    && fields[0].1 == S::U64
+                    && is_term_shape(&fields[1].1)
+        ),
+        ("{Vec<Term>, Option<u64>}", S::Struct { fields, .. }) => {
+            ok.is_tuple()
+                && fields.len() == 2
+                && matches!(&fields[0].1, S::Vector(item) if is_term_shape(item))
+                && matches!(&fields[1].1, S::Option(cur) if **cur == S::U64)
+        }
         _ => false,
     }
 }

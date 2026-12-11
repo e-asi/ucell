@@ -12,6 +12,8 @@ fn signature_type(name:&str,term_name:&str)->Type{
  if name=="{u64, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Binary")]};}
  if name=="{Binary, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("Binary")]};}
  if name=="{u64, Vec<{Binary, Binary}>}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Vec<{Binary, Binary}>")]};}
+ if name=="{u64, Term}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![signature_type("u64",term_name),signature_type("Term",term_name)]};}
+ if name=="{Vec<Term>, Option<u64>}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![signature_type("Vec<Term>",term_name),signature_type("Option<u64>",term_name)]};}
  if name=="{Binary,f64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("f64")]};}
  if name=="{u64,u64,u64,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("u64"),ty("u64"),ty("u64")]};}
  Type{name:if name=="Term"{term_name}else{name}.into(),arguments:Vec::new()}

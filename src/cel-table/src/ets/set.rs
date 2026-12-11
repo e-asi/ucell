@@ -404,6 +404,16 @@ impl EtsSet {
 
     /// Point lookup returning `(version, row)` for optimistic CAS.
     #[inline]
+    /// Typed versioned lookup returning `VersionedRow { version, row }`.
+    pub fn lookup_versioned_row(
+        &self,
+        key: KeyRef<'_>,
+    ) -> Result<Option<super::VersionedRow>, EtsError> {
+        Ok(self
+            .lookup_versioned(key)?
+            .map(|(version, row)| super::VersionedRow { version, row }))
+    }
+
     pub fn lookup_versioned(&self, key: KeyRef<'_>) -> Result<Option<(u64, RowPayload)>, EtsError> {
         let h = self.hash_key_ref(key)?;
         let shard = self.shards[self.shard_idx(h)].0.read();
@@ -820,6 +830,39 @@ impl EtsSet {
             }
         }
         out
+    }
+
+    /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at shard 0).
+    pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return super::SelectPage { rows: out, continuation: None };
+        }
+        let start_shard = (cursor >> 32) as usize;
+        let start_offset = (cursor & 0xffff_ffff) as usize;
+        let schema = &self.schema;
+        let shard_count = self.shards.len();
+        for s_idx in start_shard..shard_count {
+            let shard = self.shards[s_idx].0.read();
+            let skip = if s_idx == start_shard { start_offset } else { 0 };
+            let mut iter = shard.table.iter().enumerate().skip(skip).peekable();
+            while let Some((entry_idx, entry)) = iter.next() {
+                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                    out.push(entry.row.to_payload());
+                    if out.len() >= limit {
+                        let next_cursor = if iter.peek().is_some() {
+                            Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                        } else if s_idx + 1 < shard_count {
+                            Some(((s_idx + 1) as u64) << 32)
+                        } else {
+                            None
+                        };
+                        return super::SelectPage { rows: out, continuation: next_cursor };
+                    }
+                }
+            }
+        }
+        super::SelectPage { rows: out, continuation: None }
     }
 
     /// Pushed-down filter returning only projected columns (`ets:select/2` with projection).

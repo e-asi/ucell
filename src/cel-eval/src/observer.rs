@@ -295,13 +295,50 @@ async fn client(
     if !parsed.parse(&head)?.is_complete() || parsed.method != Some("GET") {
         return Ok(());
     }
-    if parsed.path != Some("/stream") {
-        let (status, body) = if parsed.path == Some("/") {
-            ("200 OK", html)
-        } else {
-            ("404 Not Found", "Not found")
+    let raw_path = parsed.path.unwrap_or("");
+    let (route_path, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    if route_path != "/stream" {
+        let authorized = || -> bool {
+            let bearer = parsed.headers.iter().find_map(|h| {
+                if h.name.eq_ignore_ascii_case("authorization") {
+                    std::str::from_utf8(h.value).ok()?.strip_prefix("Bearer ")
+                } else {
+                    None
+                }
+            });
+            if bearer == Some(token) {
+                return true;
+            }
+            query_str.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(k, v)| k == "token" && v == token)
+            })
         };
-        let hdr=format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",body.len());
+        let (status, content_type, body): (&str, &str, String) = match route_path {
+            "/" => ("200 OK", "text/html; charset=utf-8", html.to_owned()),
+            "/metrics" => {
+                if !authorized() {
+                    ("401 Unauthorized", "text/plain; charset=utf-8", "Unauthorized
+".to_owned())
+                } else if let Some(snap) = collect_metrics(&handle, &names) {
+                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
+                } else {
+                    ("503 Service Unavailable", "text/plain; charset=utf-8", "VM unavailable
+".to_owned())
+                }
+            }
+            "/metrics.json" => {
+                if !authorized() {
+                    ("401 Unauthorized", "application/json; charset=utf-8", r#"{"error":"unauthorized"}"#.to_owned())
+                } else if let Some(snap) = collect_metrics(&handle, &names) {
+                    ("200 OK", "application/json; charset=utf-8", render_metrics_json(&snap).to_string())
+                } else {
+                    ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned())
+                }
+            }
+            _ => ("404 Not Found", "text/html; charset=utf-8", "Not found".to_owned()),
+        };
+        let hdr=format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",body.len());
         timeout(Duration::from_secs(5), async {
             io.write_all(hdr.as_bytes()).await?;
             io.write_all(body.as_bytes()).await
@@ -659,4 +696,249 @@ fn list_page(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &
         response["truncated"] = json!(true);
     }
     Ok(Some(response))
+}
+
+struct MetricsSnapshot {
+    actors_total: usize,
+    tables_total: usize,
+    scheduler_workers: usize,
+    scheduler_awake_workers: usize,
+    scheduler_injector_depth: usize,
+    scheduler_run_queue_depth: usize,
+    scheduler_run_queue_max: usize,
+    scheduler_cpu_micros_total: u64,
+    scheduler_sampled_at_ms: u64,
+    mailbox_actors_sampled: usize,
+    mailbox_pending_total: usize,
+    mailbox_pending_max: usize,
+    mailbox_bytes_total: usize,
+    mailbox_bytes_max: usize,
+    waits_registered: usize,
+    waits_pending: usize,
+    waits_ready: usize,
+    waits_deadlines: usize,
+    waits_reply_bytes: usize,
+    waits_reply_budget_bytes: usize,
+    io_enabled: bool,
+    io_workers: usize,
+    io_inflight: usize,
+    io_max_inflight: usize,
+    io_request_bytes: usize,
+    io_request_budget_bytes: usize,
+    io_sockets: usize,
+    io_submitted_total: u64,
+    io_delivered_total: u64,
+    io_discarded_total: u64,
+    lifecycle_restarts_total: u64,
+    lifecycle_exits_total: u64,
+    lifecycle_monitors: usize,
+    lifecycle_links: usize,
+    host_rss_bytes: Option<u64>,
+}
+
+fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
+    use cel_nested_vm::scheduled_actor::observer::ActorSort;
+    let summary = handle.summary()?;
+    let (injector, workers) = handle.scheduler()?;
+    let (sampled_at_ms, cpu) = handle.scheduler_cpu()?;
+    let life = handle.lifecycle_summary()?;
+    let io = handle.io()?;
+    let host = host::sample();
+    let (actors, _) = handle
+        .actors_query(None, 256, ActorSort::Pending, true, None, None, names)
+        .unwrap_or_default();
+
+    let mut mailbox_pending_total = 0usize;
+    let mut mailbox_pending_max = 0usize;
+    let mut mailbox_bytes_total = 0usize;
+    let mut mailbox_bytes_max = 0usize;
+    for a in &actors {
+        if let Some(p) = a.pending {
+            mailbox_pending_total = mailbox_pending_total.saturating_add(p);
+            mailbox_pending_max = mailbox_pending_max.max(p);
+        }
+        if let Some((_, bytes)) = a.mailbox {
+            mailbox_bytes_total = mailbox_bytes_total.saturating_add(bytes);
+            mailbox_bytes_max = mailbox_bytes_max.max(bytes);
+        }
+    }
+
+    let scheduler_awake_workers = workers.iter().filter(|(_, idle)| !*idle).count();
+    let scheduler_run_queue_max = workers.iter().map(|(q, _)| *q).max().unwrap_or(0);
+    let scheduler_run_queue_depth = workers
+        .iter()
+        .map(|(q, _)| *q)
+        .fold(injector, usize::saturating_add);
+    let scheduler_cpu_micros_total: u64 = cpu
+        .iter()
+        .flatten()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+
+    let (
+        io_enabled,
+        io_workers,
+        io_inflight,
+        io_max_inflight,
+        io_request_bytes,
+        io_request_budget_bytes,
+        io_sockets,
+        io_submitted_total,
+        io_delivered_total,
+        io_discarded_total,
+    ) = match io {
+        Some((s, w, max_inflight, budget, sockets)) => (
+            true,
+            w,
+            s.inflight,
+            max_inflight,
+            s.request_bytes,
+            budget,
+            sockets,
+            s.submitted,
+            s.delivered,
+            s.discarded,
+        ),
+        None => (false, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    };
+
+    Some(MetricsSnapshot {
+        actors_total: summary.actors,
+        tables_total: summary.tables,
+        scheduler_workers: summary.workers,
+        scheduler_awake_workers,
+        scheduler_injector_depth: injector,
+        scheduler_run_queue_depth,
+        scheduler_run_queue_max,
+        scheduler_cpu_micros_total,
+        scheduler_sampled_at_ms: sampled_at_ms,
+        mailbox_actors_sampled: actors.len(),
+        mailbox_pending_total,
+        mailbox_pending_max,
+        mailbox_bytes_total,
+        mailbox_bytes_max,
+        waits_registered: summary.waits.registered,
+        waits_pending: summary.waits.pending,
+        waits_ready: summary.waits.ready,
+        waits_deadlines: summary.waits.deadline_entries,
+        waits_reply_bytes: summary.waits.reply_bytes,
+        waits_reply_budget_bytes: summary.waits.reply_budget,
+        io_enabled,
+        io_workers,
+        io_inflight,
+        io_max_inflight,
+        io_request_bytes,
+        io_request_budget_bytes,
+        io_sockets,
+        io_submitted_total,
+        io_delivered_total,
+        io_discarded_total,
+        lifecycle_restarts_total: life.restarts,
+        lifecycle_exits_total: life.exits,
+        lifecycle_monitors: life.monitors,
+        lifecycle_links: life.links,
+        host_rss_bytes: host.rss,
+    })
+}
+
+fn render_prometheus(m: &MetricsSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+    macro_rules! metric {
+        ($name:expr, $kind:expr, $help:expr, $val:expr) => {
+            let _ = writeln!(out, "# HELP {} {}", $name, $help);
+            let _ = writeln!(out, "# TYPE {} {}", $name, $kind);
+            let _ = writeln!(out, "{} {}", $name, $val);
+        };
+    }
+    metric!("ucell_actors_total", "gauge", "Current live actor count.", m.actors_total);
+    metric!("ucell_tables_total", "gauge", "Current live ETS and managed table count.", m.tables_total);
+    metric!("ucell_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", m.mailbox_actors_sampled);
+    metric!("ucell_mailbox_pending_messages_total", "gauge", "Sum of pending mailbox messages across sampled actors.", m.mailbox_pending_total);
+    metric!("ucell_mailbox_pending_max", "gauge", "Maximum pending mailbox messages on a single actor.", m.mailbox_pending_max);
+    metric!("ucell_mailbox_bytes_total", "gauge", "Sum of mailbox bytes across sampled actors.", m.mailbox_bytes_total);
+    metric!("ucell_mailbox_bytes_max", "gauge", "Maximum mailbox bytes on a single actor.", m.mailbox_bytes_max);
+    metric!("ucell_scheduler_workers", "gauge", "Configured scheduler worker threads.", m.scheduler_workers);
+    metric!("ucell_scheduler_awake_workers", "gauge", "Scheduler workers currently awake.", m.scheduler_awake_workers);
+    metric!("ucell_scheduler_injector_queue_depth", "gauge", "Global scheduler injector queue depth.", m.scheduler_injector_depth);
+    metric!("ucell_scheduler_run_queue_depth", "gauge", "Total runnable tasks queued across scheduler injector and workers.", m.scheduler_run_queue_depth);
+    metric!("ucell_scheduler_run_queue_max", "gauge", "Maximum local run queue depth on any worker.", m.scheduler_run_queue_max);
+    metric!("ucell_scheduler_cpu_micros_total", "counter", "Total scheduler worker CPU time in microseconds.", m.scheduler_cpu_micros_total);
+    metric!("ucell_scheduler_sampled_at_ms", "gauge", "Scheduler monotonic sample timestamp in milliseconds.", m.scheduler_sampled_at_ms);
+    metric!("ucell_waits_registered", "gauge", "Registered async wait handles.", m.waits_registered);
+    metric!("ucell_waits_pending", "gauge", "Pending async waits (timers, I/O, and replies).", m.waits_pending);
+    metric!("ucell_waits_ready", "gauge", "Ready async wait completions awaiting delivery.", m.waits_ready);
+    metric!("ucell_waits_deadlines", "gauge", "Active armed deadline/timer entries.", m.waits_deadlines);
+    metric!("ucell_waits_reply_bytes", "gauge", "Buffered async wait reply bytes.", m.waits_reply_bytes);
+    metric!("ucell_waits_reply_budget_bytes", "gauge", "Configured async wait reply byte budget.", m.waits_reply_budget_bytes);
+    metric!("ucell_io_enabled", "gauge", "Whether the standard I/O driver is enabled (1 or 0).", u8::from(m.io_enabled));
+    metric!("ucell_io_workers", "gauge", "File I/O thread pool workers.", m.io_workers);
+    metric!("ucell_io_inflight", "gauge", "In-flight I/O operations currently waiting.", m.io_inflight);
+    metric!("ucell_io_max_inflight", "gauge", "Configured maximum in-flight I/O operations.", m.io_max_inflight);
+    metric!("ucell_io_request_bytes", "gauge", "Bytes currently held by in-flight I/O requests.", m.io_request_bytes);
+    metric!("ucell_io_request_budget_bytes", "gauge", "Configured byte budget for in-flight I/O requests.", m.io_request_budget_bytes);
+    metric!("ucell_io_sockets", "gauge", "Active managed network sockets.", m.io_sockets);
+    metric!("ucell_io_submitted_total", "counter", "Total I/O operations submitted.", m.io_submitted_total);
+    metric!("ucell_io_delivered_total", "counter", "Total I/O completions delivered.", m.io_delivered_total);
+    metric!("ucell_io_discarded_total", "counter", "Total I/O completions discarded after caller exit.", m.io_discarded_total);
+    metric!("ucell_lifecycle_restarts_total", "counter", "Total supervised child restarts.", m.lifecycle_restarts_total);
+    metric!("ucell_lifecycle_exits_total", "counter", "Total actor exits observed.", m.lifecycle_exits_total);
+    metric!("ucell_lifecycle_monitors", "gauge", "Active actor monitors.", m.lifecycle_monitors);
+    metric!("ucell_lifecycle_links", "gauge", "Active actor links.", m.lifecycle_links);
+    if let Some(rss) = m.host_rss_bytes {
+        metric!("ucell_host_rss_bytes", "gauge", "Process resident set size in bytes.", rss);
+    }
+    out
+}
+
+fn render_metrics_json(m: &MetricsSnapshot) -> Json {
+    json!({
+        "schema_version": 1,
+        "actors": { "total": m.actors_total },
+        "tables": { "total": m.tables_total },
+        "mailbox": {
+            "actors_sampled": m.mailbox_actors_sampled,
+            "pending_messages_total": m.mailbox_pending_total,
+            "pending_max": m.mailbox_pending_max,
+            "bytes_total": m.mailbox_bytes_total,
+            "bytes_max": m.mailbox_bytes_max,
+        },
+        "scheduler": {
+            "workers": m.scheduler_workers,
+            "awake_workers": m.scheduler_awake_workers,
+            "injector_queue_depth": m.scheduler_injector_depth,
+            "run_queue_depth": m.scheduler_run_queue_depth,
+            "run_queue_max": m.scheduler_run_queue_max,
+            "cpu_micros_total": m.scheduler_cpu_micros_total,
+            "sampled_at_ms": m.scheduler_sampled_at_ms,
+        },
+        "waits": {
+            "registered": m.waits_registered,
+            "pending": m.waits_pending,
+            "ready": m.waits_ready,
+            "deadlines": m.waits_deadlines,
+            "reply_bytes": m.waits_reply_bytes,
+            "reply_budget_bytes": m.waits_reply_budget_bytes,
+        },
+        "io": {
+            "enabled": m.io_enabled,
+            "workers": m.io_workers,
+            "inflight": m.io_inflight,
+            "max_inflight": m.io_max_inflight,
+            "request_bytes": m.io_request_bytes,
+            "request_budget_bytes": m.io_request_budget_bytes,
+            "sockets": m.io_sockets,
+            "submitted_total": m.io_submitted_total,
+            "delivered_total": m.io_delivered_total,
+            "discarded_total": m.io_discarded_total,
+        },
+        "lifecycle": {
+            "restarts_total": m.lifecycle_restarts_total,
+            "exits_total": m.lifecycle_exits_total,
+            "monitors": m.lifecycle_monitors,
+            "links": m.lifecycle_links,
+        },
+        "host": {
+            "rss_bytes": m.host_rss_bytes,
+        },
+    })
 }

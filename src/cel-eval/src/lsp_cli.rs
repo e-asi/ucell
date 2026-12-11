@@ -1,0 +1,986 @@
+//! Minimal self-contained Language Server Protocol (LSP) server for `.cer`
+//! (`cel lsp`), speaking JSON-RPC 2.0 over stdin/stdout with `Content-Length`
+//! framing. Provides real-time parse diagnostics, local and cross-module/stdlib
+//! completion, go-to-definition, and document symbols.
+use std::collections::{BTreeSet, HashMap};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+const USAGE: &str = "Usage: cel lsp [--root DIR]\n\nStarts the UCell (.cer) Language Server over stdio (JSON-RPC 2.0).";
+
+const KEYWORDS: &[&str] = &[
+    "module", "import", "export", "export_all", "struct", "enum", "actor", "trait", "impl",
+    "fn", "async", "on", "case", "of", "if", "else", "while", "for", "return", "begin", "end",
+    "spawn", "send", "await", "fn_ref", "true", "false", "Ok", "Err", "Some", "None",
+];
+
+#[derive(Clone, Debug)]
+struct DeclInfo {
+    name: String,
+    kind: u64, // LSP SymbolKind: 12=Function, 23=Struct, 10=Enum, 5=Class(Actor), 11=Interface(Trait)
+    start_offset: usize,
+    end_offset: usize,
+}
+
+#[derive(Default)]
+struct ServerState {
+    roots: Vec<PathBuf>,
+    documents: HashMap<String, String>,
+    shutdown_requested: bool,
+    exit_code: Option<i32>,
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut extra_roots = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return 0;
+            }
+            "--root" => {
+                let Some(dir) = args.get(i + 1) else {
+                    eprintln!("cel lsp: missing directory after --root");
+                    return 2;
+                };
+                extra_roots.push(PathBuf::from(dir));
+                i += 2;
+            }
+            other => {
+                eprintln!("cel lsp: unknown argument `{other}`\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    serve_io(&mut reader, &mut writer, extra_roots)
+}
+
+fn serve_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, extra_roots: Vec<PathBuf>) -> i32 {
+    let mut state = ServerState::default();
+    for root in extra_roots {
+        state.add_root(root);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        state.add_root(cwd);
+    }
+    while let Ok(Some(msg)) = read_message(reader) {
+        let outgoing = state.handle_message(msg);
+        for out in outgoing {
+            if write_message(writer, &out).is_err() {
+                return 1;
+            }
+        }
+        if let Some(code) = state.exit_code {
+            return code;
+        }
+    }
+    if state.shutdown_requested { 0 } else { 0 }
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if content_length.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                content_length = val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+    })?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(value))
+}
+
+fn write_message<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
+    let payload = serde_json::to_vec(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+impl ServerState {
+    fn add_root(&mut self, path: PathBuf) {
+        if !self.roots.contains(&path) {
+            self.roots.push(path);
+        }
+    }
+
+    fn search_dirs_for(&self, uri: &str) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(path) = uri_to_path(uri) {
+            if let Some(parent) = path.parent() {
+                dirs.push(parent.to_path_buf());
+                if let Some(grand) = parent.parent() {
+                    dirs.push(grand.to_path_buf());
+                }
+            }
+        }
+        for root in &self.roots {
+            if !dirs.contains(root) {
+                dirs.push(root.clone());
+            }
+            let src_dir = root.join("src");
+            if src_dir.is_dir() && !dirs.contains(&src_dir) {
+                dirs.push(src_dir);
+            }
+            let stdlib_dir = root.join("stdlib");
+            if stdlib_dir.is_dir() && !dirs.contains(&stdlib_dir) {
+                dirs.push(stdlib_dir);
+            }
+        }
+        dirs
+    }
+
+    fn handle_message(&mut self, msg: Value) -> Vec<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
+                    if let Some(p) = uri_to_path(root_uri) {
+                        self.add_root(p);
+                    }
+                }
+                if let Some(root_path) = params.get("rootPath").and_then(Value::as_str) {
+                    self.add_root(PathBuf::from(root_path));
+                }
+                if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+                    for folder in folders {
+                        if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                            if let Some(p) = uri_to_path(uri) {
+                                self.add_root(p);
+                            }
+                        }
+                    }
+                }
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": {
+                        "capabilities": {
+                            "textDocumentSync": 1,
+                            "completionProvider": {
+                                "triggerCharacters": [":", "."]
+                            },
+                            "definitionProvider": true,
+                            "documentSymbolProvider": true
+                        },
+                        "serverInfo": {
+                            "name": "cel-lsp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })]
+            }
+            "initialized" => Vec::new(),
+            "shutdown" => {
+                self.shutdown_requested = true;
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": Value::Null
+                })]
+            }
+            "exit" => {
+                self.exit_code = Some(if self.shutdown_requested { 0 } else { 1 });
+                Vec::new()
+            }
+            "textDocument/didOpen" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .pointer("/textDocument/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !uri.is_empty() {
+                    let diag = build_diagnostics_notification(&uri, &text);
+                    self.documents.insert(uri, text);
+                    vec![diag]
+                } else {
+                    Vec::new()
+                }
+            }
+            "textDocument/didChange" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .pointer("/contentChanges/0/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let (false, Some(new_text)) = (uri.is_empty(), text) {
+                    let diag = build_diagnostics_notification(&uri, &new_text);
+                    self.documents.insert(uri, new_text);
+                    vec![diag]
+                } else {
+                    Vec::new()
+                }
+            }
+            "textDocument/didClose" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !uri.is_empty() {
+                    self.documents.remove(&uri);
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {
+                            "uri": uri,
+                            "diagnostics": []
+                        }
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
+            "textDocument/completion" => {
+                let items = self.handle_completion(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": items
+                })]
+            }
+            "textDocument/definition" => {
+                let loc = self.handle_definition(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": loc
+                })]
+            }
+            "textDocument/documentSymbol" => {
+                let symbols = self.handle_document_symbols(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": symbols
+                })]
+            }
+            _ => {
+                if let Some(req_id) = id {
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not found: {method}")
+                        }
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn handle_completion(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let line = params.pointer("/position/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let character = params.pointer("/position/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+
+        let offset = position_to_offset(text, line, character);
+        let prefix_slice = &text[..offset];
+        let line_start = prefix_slice.rfind('\n').map_or(0, |i| i + 1);
+        let before_cursor = &prefix_slice[line_start..];
+        let token = trailing_qualified_token(before_cursor);
+        let imports = extract_imports(text);
+        let search_dirs = self.search_dirs_for(uri);
+
+        let mut items = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        // Qualified module completion: `math:abs`, `std.math:`, `helper:`
+        if let Some((mod_ref, member_prefix)) = split_qualified_completion(token) {
+            let candidates = self.resolve_module_names(mod_ref, &imports);
+            let mut exports = BTreeSet::new();
+            for cand in &candidates {
+                for name in celc_project::standard_module_exports(cand) {
+                    exports.insert(name);
+                }
+                if let Ok(found) = celc_project::shell::module_exports(&search_dirs, cand, 256) {
+                    for name in found {
+                        exports.insert(name);
+                    }
+                }
+                if let Some(src) = self.read_module_source(&search_dirs, cand) {
+                    for decl in scan_declarations(&src) {
+                        exports.insert(decl.name);
+                    }
+                }
+            }
+            for name in exports {
+                if name.starts_with(member_prefix) && seen.insert(name.clone()) {
+                    items.push(json!({
+                        "label": name,
+                        "kind": 3,
+                        "detail": format!("{mod_ref}:{name}")
+                    }));
+                }
+            }
+            return Value::Array(items);
+        }
+
+        // Unqualified completion: local declarations, imported/stdlib/workspace modules, keywords
+        let ident_prefix = token;
+        for decl in scan_declarations(text) {
+            if decl.name.starts_with(ident_prefix) && seen.insert(decl.name.clone()) {
+                let comp_kind = match decl.kind {
+                    12 => 3,  // Function
+                    23 => 22, // Struct
+                    10 => 13, // Enum
+                    5 => 7,   // Class (Actor)
+                    11 => 8,  // Interface (Trait)
+                    _ => 6,
+                };
+                items.push(json!({
+                    "label": decl.name,
+                    "kind": comp_kind,
+                    "detail": "local"
+                }));
+            }
+        }
+        for imp in &imports {
+            let short = imp.rsplit('.').next().unwrap_or(imp);
+            if short.starts_with(ident_prefix) && seen.insert(short.to_string()) {
+                items.push(json!({
+                    "label": short,
+                    "kind": 9,
+                    "detail": format!("module {imp}")
+                }));
+            }
+        }
+        for std_mod in celc_project::standard_module_names() {
+            let short = std_mod.strip_prefix("std.").unwrap_or(std_mod);
+            for label in [short, *std_mod] {
+                if label.starts_with(ident_prefix) && seen.insert(label.to_string()) {
+                    items.push(json!({
+                        "label": label,
+                        "kind": 9,
+                        "detail": format!("stdlib {std_mod}")
+                    }));
+                }
+            }
+        }
+        for ws_mod in celc_project::code_path::module_candidates(&search_dirs, ident_prefix) {
+            if seen.insert(ws_mod.clone()) {
+                items.push(json!({
+                    "label": ws_mod,
+                    "kind": 9,
+                    "detail": "workspace module"
+                }));
+            }
+        }
+        for kw in KEYWORDS {
+            if kw.starts_with(ident_prefix) && seen.insert((*kw).to_string()) {
+                items.push(json!({
+                    "label": kw,
+                    "kind": 14
+                }));
+            }
+        }
+        Value::Array(items)
+    }
+
+    fn handle_definition(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let line = params.pointer("/position/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let character = params.pointer("/position/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(text) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+
+        let offset = position_to_offset(text, line, character);
+        let Some(expr) = qualified_identifier_at(text, offset) else {
+            return Value::Null;
+        };
+        let imports = extract_imports(text);
+        let search_dirs = self.search_dirs_for(uri);
+
+        // Qualified reference: `helper:add` or `app.helper:add` or `helper.add`
+        if let Some((mod_ref, symbol)) = split_qualified_reference(&expr) {
+            for cand in self.resolve_module_names(mod_ref, &imports) {
+                if let Some((target_uri, target_src)) = self.find_module_document(&search_dirs, &cand) {
+                    if let Some(decl) = scan_declarations(&target_src).into_iter().find(|d| d.name == symbol) {
+                        return location_json(&target_uri, &target_src, decl.start_offset, decl.end_offset);
+                    }
+                }
+            }
+            return Value::Null;
+        }
+
+        // Local definition first
+        if let Some(decl) = scan_declarations(text).into_iter().find(|d| d.name == expr) {
+            return location_json(uri, text, decl.start_offset, decl.end_offset);
+        }
+
+        // Fallback: search imported workspace modules
+        for imp in &imports {
+            if let Some((target_uri, target_src)) = self.find_module_document(&search_dirs, imp) {
+                if let Some(decl) = scan_declarations(&target_src).into_iter().find(|d| d.name == expr) {
+                    return location_json(&target_uri, &target_src, decl.start_offset, decl.end_offset);
+                }
+            }
+        }
+        Value::Null
+    }
+
+    fn handle_document_symbols(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let symbols: Vec<Value> = scan_declarations(text)
+            .into_iter()
+            .map(|decl| {
+                let range = span_to_range(text, decl.start_offset, decl.end_offset);
+                json!({
+                    "name": decl.name,
+                    "kind": decl.kind,
+                    "range": range,
+                    "selectionRange": range
+                })
+            })
+            .collect();
+        Value::Array(symbols)
+    }
+
+    fn resolve_module_names(&self, mod_ref: &str, imports: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for imp in imports {
+            if imp == mod_ref || imp.rsplit('.').next() == Some(mod_ref) {
+                if !out.contains(imp) {
+                    out.push(imp.clone());
+                }
+            }
+        }
+        if !out.iter().any(|m| m == mod_ref) {
+            out.push(mod_ref.to_string());
+        }
+        if !mod_ref.contains('.') {
+            let std_name = format!("std.{mod_ref}");
+            if !out.contains(&std_name) {
+                out.push(std_name);
+            }
+        }
+        out
+    }
+
+    fn read_module_source(&self, search_dirs: &[PathBuf], module: &str) -> Option<String> {
+        self.find_module_document(search_dirs, module).map(|(_, src)| src)
+    }
+
+    fn find_module_document(&self, search_dirs: &[PathBuf], module: &str) -> Option<(String, String)> {
+        if let Ok(Some(path)) = celc_project::code_path::which(search_dirs, module) {
+            let uri = path_to_uri(&path);
+            if let Some(open_src) = self.documents.get(&uri) {
+                return Some((uri, open_src.clone()));
+            }
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                return Some((uri, src));
+            }
+        }
+        // Check open in-memory documents whose `module <name>.` matches
+        let short = module.rsplit('.').next().unwrap_or(module);
+        for (uri, src) in &self.documents {
+            if extract_module_name(src).is_some_and(|m| m == module || m == short) {
+                return Some((uri.clone(), src.clone()));
+            }
+        }
+        None
+    }
+}
+
+fn build_diagnostics_notification(uri: &str, source: &str) -> Value {
+    let path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from("buffer.cer"));
+    let diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
+        Ok(_) => Vec::new(),
+        Err(errs) => errs
+            .into_iter()
+            .map(|d| {
+                let start = d.span.start.min(source.len());
+                let end = d.span.end.max(start).min(source.len());
+                json!({
+                    "range": span_to_range(source, start, end),
+                    "severity": 1,
+                    "source": "cel-lsp",
+                    "message": d.message
+                })
+            })
+            .collect(),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": uri,
+            "diagnostics": diagnostics
+        }
+    })
+}
+
+fn location_json(uri: &str, source: &str, start: usize, end: usize) -> Value {
+    json!({
+        "uri": uri,
+        "range": span_to_range(source, start, end)
+    })
+}
+
+fn span_to_range(source: &str, start: usize, end: usize) -> Value {
+    let (sl, sc) = offset_to_position(source, start);
+    let (el, ec) = offset_to_position(source, end.max(start));
+    json!({
+        "start": { "line": sl, "character": sc },
+        "end": { "line": el, "character": ec }
+    })
+}
+
+fn offset_to_position(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let mut line = 0usize;
+    let mut line_start = 0usize;
+    for (idx, ch) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let slice = source.get(line_start..clamped).unwrap_or("");
+    let utf16_col: usize = slice.chars().map(char::len_utf16).sum();
+    (line, utf16_col)
+}
+
+fn position_to_offset(source: &str, target_line: usize, target_col_utf16: usize) -> usize {
+    let mut current_line = 0usize;
+    let mut line_start = 0usize;
+    for (idx, ch) in source.char_indices() {
+        if current_line == target_line {
+            break;
+        }
+        if ch == '\n' {
+            current_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if current_line < target_line {
+        return source.len();
+    }
+    let mut col = 0usize;
+    for (rel, ch) in source[line_start..].char_indices() {
+        if ch == '\n' || col >= target_col_utf16 {
+            return line_start + rel;
+        }
+        col += ch.len_utf16();
+    }
+    source.len()
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_qualified_char(ch: char) -> bool {
+    is_ident_char(ch) || ch == ':' || ch == '.'
+}
+
+fn trailing_qualified_token(before_cursor: &str) -> &str {
+    let start = before_cursor
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_qualified_char(*c))
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    &before_cursor[start..]
+}
+
+fn split_qualified_completion(token: &str) -> Option<(&str, &str)> {
+    if let Some((lhs, rhs)) = token.rsplit_once(':') {
+        if !lhs.is_empty() && !lhs.ends_with(':') {
+            return Some((lhs, rhs));
+        }
+    }
+    None
+}
+
+fn split_qualified_reference(token: &str) -> Option<(&str, &str)> {
+    if let Some((lhs, rhs)) = token.rsplit_once(':') {
+        if !lhs.is_empty() && !rhs.is_empty() && !lhs.ends_with(':') {
+            return Some((lhs, rhs));
+        }
+    }
+    if let Some((lhs, rhs)) = token.rsplit_once('.') {
+        if !lhs.is_empty() && !rhs.is_empty() {
+            return Some((lhs, rhs));
+        }
+    }
+    None
+}
+
+fn qualified_identifier_at(source: &str, offset: usize) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    let mut idx = offset.min(source.len());
+    if idx == source.len() || !source[idx..].chars().next().is_some_and(is_qualified_char) {
+        if idx > 0 {
+            let prev = source[..idx].chars().next_back()?;
+            if is_qualified_char(prev) {
+                idx -= prev.len_utf8();
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    let start = source[..idx]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_qualified_char(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let end = source[idx..]
+        .char_indices()
+        .find(|(_, c)| !is_qualified_char(*c))
+        .map_or(source.len(), |(i, _)| idx + i);
+    let tok = source[start..end].trim_matches(|c| c == '.' || c == ':');
+    if tok.is_empty() { None } else { Some(tok.to_string()) }
+}
+
+fn extract_module_name(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module ") {
+            let name = rest.trim_end_matches(['.', ';', ' ']).trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_imports(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("import ") {
+            let name = rest.trim_end_matches([';', '.', ' ']).trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn scan_declarations(source: &str) -> Vec<DeclInfo> {
+    let mut out = Vec::new();
+    let mut line_offset = 0usize;
+    for raw_line in source.split_inclusive('\n') {
+        let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim_start();
+        let base = line_offset + trimmed_start;
+
+        if trimmed.starts_with("//") || trimmed.is_empty() {
+            line_offset += raw_line.len();
+            continue;
+        }
+
+        let kw_match = [
+            ("struct ", 23u64),
+            ("enum ", 10u64),
+            ("actor ", 5u64),
+            ("trait ", 11u64),
+            ("fn ", 12u64),
+            ("async fn ", 12u64),
+            ("pub fn ", 12u64),
+            ("pub struct ", 23u64),
+            ("pub enum ", 10u64),
+            ("pub actor ", 5u64),
+        ]
+        .into_iter()
+        .find_map(|(kw, kind)| trimmed.strip_prefix(kw).map(|rest| (kw.len(), rest, kind)));
+
+        if let Some((kw_len, rest, kind)) = kw_match {
+            let name_len = rest.chars().take_while(|c| is_ident_char(*c)).map(char::len_utf8).sum::<usize>();
+            if name_len > 0 {
+                let start = base + kw_len;
+                out.push(DeclInfo {
+                    name: rest[..name_len].to_string(),
+                    kind,
+                    start_offset: start,
+                    end_offset: start + name_len,
+                });
+            }
+        } else if trimmed_start == 0 {
+            // Erlang-style top-level function: `name(args): Ret -> ...`
+            let name_len = trimmed.chars().take_while(|c| is_ident_char(*c)).map(char::len_utf8).sum::<usize>();
+            if name_len > 0 {
+                let name = &trimmed[..name_len];
+                let after = trimmed[name_len..].trim_start();
+                if after.starts_with('(') && !KEYWORDS.contains(&name) {
+                    out.push(DeclInfo {
+                        name: name.to_string(),
+                        kind: 12,
+                        start_offset: base,
+                        end_offset: base + name_len,
+                    });
+                }
+            }
+        }
+
+        line_offset += raw_line.len();
+    }
+    out
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(rest);
+    // Handle Windows file:///C:/...
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        Some(PathBuf::from(&decoded[1..]))
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn frame(v: &Value) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_message(&mut buf, v).unwrap();
+        buf
+    }
+
+    fn read_all_messages(bytes: &[u8]) -> Vec<Value> {
+        let mut cur = Cursor::new(bytes);
+        let mut out = Vec::new();
+        while let Ok(Some(msg)) = read_message(&mut cur) {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[test]
+    fn lsp_diagnostics_completion_and_cross_module_definition() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ucell_lsp_test_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper_path = dir.join("helper.cer");
+        std::fs::write(
+            &helper_path,
+            "module helper.\nexport_all.\nadd_one(x: u64): u64 -> x + 1.\n",
+        )
+        .unwrap();
+        let main_path = dir.join("main.cer");
+        let main_uri = path_to_uri(&main_path);
+        let root_uri = path_to_uri(&dir);
+
+        let broken_src = "module main.\nmain(): u64 -> (1 + .\n";
+        let valid_src = "module main.\nimport std.math;\nimport helper;\nlocal_fn(a: u64): u64 -> a.\nmain(): u64 -> helper:add_one(local_fn(1)).\n";
+        let comp_src = "module main.\nimport std.math;\nimport helper;\nmain(): u64 -> helper:add\n";
+
+        let mut input = Vec::new();
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": root_uri }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": main_uri, "text": broken_src } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "contentChanges": [{ "text": valid_src }]
+            }
+        })));
+        // Definition on `helper:add_one` (line 4, col 24)
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 4, "character": 24 }
+            }
+        })));
+        // Definition on `local_fn` (line 4, col 33)
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 4, "character": 33 }
+            }
+        })));
+        // Switch text to test cross-module completion `helper:add`
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "contentChanges": [{ "text": comp_src }]
+            }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": 25 }
+            }
+        })));
+        // Stdlib completion `math:abs`
+        let std_comp_src = "module main.\nimport std.math;\nmain(): f64 -> math:abs\n";
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "contentChanges": [{ "text": std_comp_src }]
+            }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 2, "character": 23 }
+            }
+        })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let code = serve_io(&mut reader, &mut output, Vec::new());
+        assert_eq!(code, 0);
+
+        let responses = read_all_messages(&output);
+
+        // 1. Initialize response
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["result"]["capabilities"]["definitionProvider"], true);
+
+        // 2. Broken file published non-empty diagnostics
+        assert_eq!(responses[1]["method"], "textDocument/publishDiagnostics");
+        assert!(!responses[1]["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+        // 3. Valid file cleared diagnostics
+        assert_eq!(responses[2]["method"], "textDocument/publishDiagnostics");
+        assert!(responses[2]["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+        // 4. Cross-module definition jumped to helper.cer line 2 (`add_one`)
+        let def_cross = responses.iter().find(|r| r["id"] == 2).unwrap();
+        assert!(def_cross["result"]["uri"].as_str().unwrap().ends_with("helper.cer"));
+        assert_eq!(def_cross["result"]["range"]["start"]["line"], 2);
+
+        // 5. Local definition jumped to main.cer line 3 (`local_fn`)
+        let def_local = responses.iter().find(|r| r["id"] == 3).unwrap();
+        assert_eq!(def_local["result"]["uri"], main_uri);
+        assert_eq!(def_local["result"]["range"]["start"]["line"], 3);
+
+        // 6. Cross-module completion includes `add_one`
+        let comp_cross = responses.iter().find(|r| r["id"] == 4).unwrap();
+        let labels: Vec<&str> = comp_cross["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"add_one"), "expected add_one in {labels:?}");
+
+        // 7. Stdlib completion includes `abs_f64`
+        let comp_std = responses.iter().find(|r| r["id"] == 5).unwrap();
+        let std_labels: Vec<&str> = comp_std["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(std_labels.contains(&"abs_f64"), "expected abs_f64 in {std_labels:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

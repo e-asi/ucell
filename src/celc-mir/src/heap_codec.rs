@@ -722,6 +722,10 @@ pub(crate) fn owned_cell(handle: u64) -> Result<(Arc<S>, [u8; 16], V), String> {
 pub(crate) fn lazy_heap_cell(handle: u64) -> Result<(Arc<S>, [u8; 16], V), String> {
     cell_read(handle, CellKind::LazyHeap)
 }
+/// Read the cloned runtime value stored inside a process-local lazy `Heap<T>` handle.
+pub fn read_lazy_heap_value(handle: u64) -> Result<V, String> {
+    cell_read(handle, CellKind::LazyHeap).map(|(_, _, value)| value)
+}
 /// Materialize a process-local lazy `Heap<T>` handle into canonical portable
 /// wire bytes (bit-for-bit identical to eager `heap_codec::Prepared::execute`).
 pub fn materialize_heap_bytes(handle: u64) -> Result<Vec<u8>, String> {

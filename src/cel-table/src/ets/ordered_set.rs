@@ -337,6 +337,12 @@ impl EtsOrderedSet {
     }
 
     #[inline]
+    /// Typed versioned lookup returning `VersionedRow { version, row }`.
+    pub fn lookup_versioned_row(&self, key: KeyRef<'_>) -> Option<super::VersionedRow> {
+        self.lookup_versioned(key)
+            .map(|(version, row)| super::VersionedRow { version, row })
+    }
+
     pub fn lookup_versioned(&self, key: KeyRef<'_>) -> Option<(u64, RowPayload)> {
         if self.schema.validate_key_ref(key).is_err() {
             return None;
@@ -872,6 +878,39 @@ impl EtsOrderedSet {
             }
         }
         out
+    }
+
+    /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at partition 0).
+    pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return super::SelectPage { rows: out, continuation: None };
+        }
+        let start_part = (cursor >> 32) as usize;
+        let start_offset = (cursor & 0xffff_ffff) as usize;
+        let dir = self.partitions.read();
+        let part_count = dir.len();
+        for p_idx in start_part..part_count {
+            let guard = dir[p_idx].data.read().unwrap_or_else(|p| p.into_inner());
+            let entries = &guard.entries;
+            let skip = if p_idx == start_part { start_offset } else { 0 };
+            for (entry_idx, e) in entries.iter().enumerate().skip(skip) {
+                if filter.matches(&self.schema, &e.row) {
+                    out.push(e.row.to_payload());
+                    if out.len() >= limit {
+                        let next_cursor = if entry_idx + 1 < entries.len() {
+                            Some(((p_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                        } else if p_idx + 1 < part_count {
+                            Some(((p_idx + 1) as u64) << 32)
+                        } else {
+                            None
+                        };
+                        return super::SelectPage { rows: out, continuation: next_cursor };
+                    }
+                }
+            }
+        }
+        super::SelectPage { rows: out, continuation: None }
     }
 
     pub fn select_cols(

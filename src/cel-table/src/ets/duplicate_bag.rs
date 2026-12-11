@@ -424,6 +424,48 @@ impl EtsDuplicateBag {
         out
     }
 
+    /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at shard 0).
+    pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return super::SelectPage { rows: out, continuation: None };
+        }
+        let start_shard = (cursor >> 32) as usize;
+        let start_offset = (cursor & 0xffff_ffff) as usize;
+        let schema = &self.schema;
+        let shard_count = self.shards.len();
+        for s_idx in start_shard..shard_count {
+            let shard = self.shards[s_idx].0.read();
+            let skip = if s_idx == start_shard { start_offset } else { 0 };
+            let mut row_idx = 0usize;
+            for bucket in shard.table.iter() {
+                for row in &bucket.rows {
+                    let cur = row_idx;
+                    row_idx += 1;
+                    if cur < skip {
+                        continue;
+                    }
+                    if filter.matches(schema, row) {
+                        out.push(row.clone());
+                        if out.len() >= limit {
+                            // Check if any row remains in this shard after `cur`.
+                            let total_in_shard: usize = shard.table.iter().map(|b| b.rows.len()).sum();
+                            let next_cursor = if cur + 1 < total_in_shard {
+                                Some(((s_idx as u64) << 32) | ((cur + 1) as u64))
+                            } else if s_idx + 1 < shard_count {
+                                Some(((s_idx + 1) as u64) << 32)
+                            } else {
+                                None
+                            };
+                            return super::SelectPage { rows: out, continuation: next_cursor };
+                        }
+                    }
+                }
+            }
+        }
+        super::SelectPage { rows: out, continuation: None }
+    }
+
     pub fn select_cols(
         &self,
         filter: &RowFilter,

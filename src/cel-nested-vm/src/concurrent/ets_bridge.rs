@@ -132,21 +132,35 @@ fn shared_bytes(sb: &SmallBytes) -> SharedBytes {
 }
 
 
-fn extract_term_shape(expected: Option<&ValueShape>) -> Option<&ValueShape> {
-    let shape = expected?;
-    let ok = match shape {
-        ValueShape::Result(ok, _) => ok.as_ref(),
-        other => other,
-    };
-    let inner = match ok {
-        ValueShape::Option(inner) | ValueShape::Vector(inner) => inner.as_ref(),
-        other => other,
-    };
-    if super::is_term_shape(inner) {
-        Some(inner)
-    } else {
-        None
+fn find_term_shape(shape: &ValueShape) -> Option<&ValueShape> {
+    if super::is_term_shape(shape) {
+        return Some(shape);
     }
+    match shape {
+        ValueShape::Result(ok, _) => find_term_shape(ok),
+        ValueShape::Option(inner) | ValueShape::Vector(inner) => find_term_shape(inner),
+        ValueShape::Struct { fields, .. } => {
+            fields.iter().find_map(|(_, f_shape)| find_term_shape(f_shape))
+        }
+        _ => None,
+    }
+}
+
+fn extract_term_shape(expected: Option<&ValueShape>) -> Option<&ValueShape> {
+    find_term_shape(expected?)
+}
+
+fn select_page_to_value(
+    schema: &RowSchema,
+    page: cel_table::ets::SelectPage,
+    term_shape: Option<&ValueShape>,
+) -> Result<Value, String> {
+    let rows = row_vec_to_value(schema, page.rows, term_shape)?;
+    let cont = match page.continuation {
+        Some(cursor) => Value::Some(Box::new(Value::U64(cursor))),
+        None => Value::None,
+    };
+    Ok(Value::Record(vec![rows, cont]))
 }
 
 fn build_canonical_term_shape(name: &str) -> ValueShape {
@@ -208,17 +222,22 @@ fn box_term_heap(term_shape: &ValueShape, term_val: &Value) -> Result<Value, Str
 }
 
 fn unbox_term_heap(val: &Value) -> Result<Value, String> {
-    let Value::Record(fields) = val else {
-        return Ok(val.clone());
+    let inner = match val {
+        Value::Record(fields) if fields.len() == 1 => &fields[0],
+        other => other,
     };
-    if let [Value::Bytes(wire)] = fields.as_slice() {
-        for shape in canonical_term_shapes() {
-            if let Ok(decoded) = celc_mir::value_wire::decode(shape, wire.as_slice()) {
-                return Ok(decoded);
+    match inner {
+        Value::Owned(handle) => celc_mir::heap_codec::read_lazy_heap_value(handle.raw()),
+        Value::Bytes(wire) => {
+            for shape in canonical_term_shapes() {
+                if let Ok(decoded) = celc_mir::value_wire::decode(shape, wire.as_slice()) {
+                    return Ok(decoded);
+                }
             }
+            Ok(val.clone())
         }
+        _ => Ok(val.clone()),
     }
-    Ok(val.clone())
 }
 
 fn unwrap_term_scalar<'a>(val: &'a Value) -> &'a Value {
@@ -622,6 +641,15 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
                 None => Ok(Value::None),
             }
         }),
+        ("lookup_versioned_typed", [key]) => with_key_ref(schema, key, |k| {
+            match table.lookup_versioned_row(k).map_err(err_msg)? {
+                Some(vr) => Ok(Value::Some(Box::new(Value::Record(vec![
+                    Value::U64(vr.version),
+                    row_to_value(schema, &vr.row, term_shape)?,
+                ])))),
+                None => Ok(Value::None),
+            }
+        }),
         ("compare_exchange", [Value::U64(expected_version), row]) => {
             let r = value_to_row(schema, row)?;
             Ok(Value::Bool(table.compare_exchange(*expected_version, r)))
@@ -712,6 +740,10 @@ pub(super) fn execute_set(table: &EtsSet, op: &str, args: &mut [Value], expected
             let filter = parse_row_filter(schema, spec)?;
             row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
+        ("select_filter_page", [Value::Text(spec), Value::U64(limit), Value::U64(cursor)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            select_page_to_value(schema, table.select_page(&filter, *limit as usize, *cursor), term_shape)
+        }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_count(&filter) as u64))
@@ -756,6 +788,13 @@ pub(super) fn execute_ordered_set(
         }),
         ("lookup_versioned", [key]) => with_key_ref(schema, key, |k| match table.lookup_versioned(k) {
             Some((ver, r)) => Ok(Value::Some(Box::new(versioned_row_to_value(schema, ver, &r, term_shape)?))),
+            None => Ok(Value::None),
+        }),
+        ("lookup_versioned_typed", [key]) => with_key_ref(schema, key, |k| match table.lookup_versioned_row(k) {
+            Some(vr) => Ok(Value::Some(Box::new(Value::Record(vec![
+                Value::U64(vr.version),
+                row_to_value(schema, &vr.row, term_shape)?,
+            ])))),
             None => Ok(Value::None),
         }),
         ("compare_exchange", [Value::U64(expected_version), row]) => {
@@ -853,6 +892,10 @@ pub(super) fn execute_ordered_set(
             let filter = parse_row_filter(schema, spec)?;
             row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
         }
+        ("select_filter_page", [Value::Text(spec), Value::U64(limit), Value::U64(cursor)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            select_page_to_value(schema, table.select_page(&filter, *limit as usize, *cursor), term_shape)
+        }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
             Ok(Value::U64(table.select_count(&filter) as u64))
@@ -914,6 +957,10 @@ pub(super) fn execute_bag(table: &EtsBag, op: &str, args: &mut [Value], expected
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
             row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
+        }
+        ("select_filter_page", [Value::Text(spec), Value::U64(limit), Value::U64(cursor)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            select_page_to_value(schema, table.select_page(&filter, *limit as usize, *cursor), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -983,6 +1030,10 @@ pub(super) fn execute_duplicate_bag(
         ("select_filter", [Value::Text(spec), Value::U64(limit)]) => {
             let filter = parse_row_filter(schema, spec)?;
             row_vec_to_value(schema, table.select(&filter, *limit as usize), term_shape)
+        }
+        ("select_filter_page", [Value::Text(spec), Value::U64(limit), Value::U64(cursor)]) => {
+            let filter = parse_row_filter(schema, spec)?;
+            select_page_to_value(schema, table.select_page(&filter, *limit as usize, *cursor), term_shape)
         }
         ("select_count_filter", [Value::Text(spec)]) => {
             let filter = parse_row_filter(schema, spec)?;
@@ -1251,6 +1302,49 @@ mod tests {
                 exec(&reg, owner, "lookup", vec![Value::U64(tid), Value::U64(42)]),
                 Value::Some(Box::new(r2))
             );
+        }
+    }
+
+    #[test]
+    fn lookup_versioned_typed_and_select_filter_page_work_across_tables() {
+        let reg = Registry::default();
+        let owner = 9u64;
+        for ctor in ["new_set", "new_ordered_set"] {
+            let Value::U64(tid) = exec(&reg, owner, ctor, vec![
+                Value::Text("u64,u64".into()),
+                Value::U64(0),
+            ]) else { panic!("expected table id") };
+            for i in 1u64..=10 {
+                let row = Value::Record(vec![Value::U64(i), Value::U64(i * 10)]);
+                assert_eq!(exec(&reg, owner, "insert", vec![Value::U64(tid), row]), Value::Bool(true));
+            }
+            let Value::Some(boxed) = exec(&reg, owner, "lookup_versioned_typed", vec![Value::U64(tid), Value::U64(5)])
+            else { panic!("expected Some({{ver, row}})") };
+            let Value::Record(parts) = *boxed else { panic!("expected tuple") };
+            assert!(matches!(parts[0], Value::U64(v) if v >= 1));
+            assert_eq!(parts[1], Value::Record(vec![Value::U64(5), Value::U64(50)]));
+
+            let mut total = 0usize;
+            let mut cursor = 0u64;
+            loop {
+                let Value::Record(page) = exec(&reg, owner, "select_filter_page", vec![
+                    Value::U64(tid),
+                    Value::Text("col1 >= 40".into()),
+                    Value::U64(3),
+                    Value::U64(cursor),
+                ]) else { panic!("expected page record") };
+                let Value::Vector { elements, .. } = &page[0] else { panic!("expected rows vec") };
+                total += elements.len();
+                match &page[1] {
+                    Value::Some(next) => {
+                        let Value::U64(c) = **next else { panic!("expected u64 cursor") };
+                        cursor = c;
+                    }
+                    Value::None => break,
+                    other => panic!("unexpected continuation: {other:?}"),
+                }
+            }
+            assert_eq!(total, 7);
         }
     }
 }

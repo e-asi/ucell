@@ -491,3 +491,67 @@ async fn crash_dump_view_and_export_action() {
     service.shutdown();
     vm.shutdown();
 }
+
+#[tokio::test]
+async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
+    let mut vm = Vm::new(2, 64).unwrap();
+    let service = Service::attach(&vm, Config::default()).unwrap();
+    let server = listen(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        service.observer(),
+        Arc::new(service.observer().type_names()),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let (addr, token) = parts(&server.url);
+
+    let fetch = |req: String| async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    };
+
+    // 1. Unauthenticated /metrics must fail with 401
+    let unauth = fetch(format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+    assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got: {unauth}");
+
+    // 2. Bearer-authenticated /metrics returns Prometheus exposition format
+    let prom = fetch(format!(
+        "GET /metrics HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"), "got: {prom}");
+    assert!(prom.contains("text/plain; version=0.0.4"));
+    for needle in [
+        "ucell_actors_total ",
+        "ucell_mailbox_pending_messages_total ",
+        "ucell_mailbox_pending_max ",
+        "ucell_scheduler_workers 2",
+        "ucell_scheduler_run_queue_depth ",
+        "ucell_waits_pending ",
+        "ucell_io_inflight ",
+    ] {
+        assert!(prom.contains(needle), "missing `{needle}` in:\n{prom}");
+    }
+
+    // 3. Query-token-authenticated /metrics.json returns structured schema v1 JSON
+    let json_resp = fetch(format!(
+        "GET /metrics.json?token={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(json_resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {json_resp}");
+    let body = json_resp.split_once("\r\n\r\n").unwrap().1;
+    let v: Json = serde_json::from_str(body).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["scheduler"]["workers"], 2);
+    assert!(v["mailbox"]["pending_max"].is_u64());
+    assert!(v["waits"]["pending"].is_u64());
+    assert!(v["io"]["inflight"].is_u64());
+
+    drop(server);
+    service.shutdown();
+    vm.shutdown();
+}

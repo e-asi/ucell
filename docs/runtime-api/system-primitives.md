@@ -636,6 +636,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::ets::insert_many(table: u64, objects: Vec<Term>) -> Result<u64, String>` | 批量插入完整行对象并返回成功条数。 |
 | `std::ets::lookup(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询完整行对象（或行列表）。 |
 | `std::ets::lookup_versioned(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询版本号与完整行对象。 |
+| `std::ets::lookup_versioned_typed(table: u64, key: Term) -> Result<Option<{u64, Term}>, String>` | 按主键查询强类型 `{version, row}` 二元组，供 `ets::lookup_versioned_row/2` 包装为 `VersionedRow`。 |
 | `std::ets::lookup_element(table: u64, key: Term, col: u64) -> Result<Option<Term>, String>` | 按主键和 0-based 列下标单列读取（零整行拷贝）。 |
 | `std::ets::member(table: u64, key: Term) -> Result<bool, String>` | 零拷贝检查主键是否存在。 |
 | `std::ets::count(table: u64, key: Term) -> Result<u64, String>` | 返回指定主键下的记录条数。 |
@@ -660,6 +661,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::ets::member_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱检查 `u64` 主键是否存在。 |
 | `std::ets::delete_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱按 `u64` 主键删除记录。 |
 | `std::ets::select_filter(table: u64, filter: String, limit: u64) -> Result<Vec<Term>, String>` | 下推过滤表达式在分片读锁内就地匹配并返回最多 `limit` 条完整行。 |
+| `std::ets::select_filter_page(table: u64, filter: String, limit: u64, cursor: u64) -> Result<{Vec<Term>, Option<u64>}, String>` | 下推过滤分页扫描，返回当前页匹配行与无状态继续游标（`None` 表示扫描结束）。 |
 | `std::ets::select_count_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片读锁内零拷贝计数。 |
 | `std::ets::select_delete_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片内就地批量删除并返回删除条数。 |
 | `std::ets::insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱插入 4 列标量行（内联零堆分配）。 |

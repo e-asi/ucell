@@ -6,6 +6,12 @@ module ets.
 import term;
 export_all.
 
+/// `lookup_versioned_row/2` 的类型化返回行：显式拆出单调版本号与整行 `Term`。
+struct VersionedRow { version: u64, row: Term }
+
+/// `select_page/4` 的分页返回结果：`continuation` 为 `None` 表示已扫描完表。
+struct SelectPage { rows: Vec<Term>, continuation: Option<u64> }
+
 /// 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和 0-based 主键列下标建表。
 new(kind: String, schema: String, keypos: u64): Result<u64, String> ->
     std::ets::new(kind, schema, keypos).
@@ -49,6 +55,11 @@ insert_new(table: u64, object: Term): Result<bool, String> -> std::ets::insert_n
 insert_many(table: u64, objects: Vec<Term>): Result<u64, String> -> std::ets::insert_many(table, objects).
 lookup(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup(table, key).
 lookup_versioned(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup_versioned(table, key).
+lookup_versioned_row(table: u64, key: Term): Result<Option<VersionedRow>, String> ->
+    case std::ets::lookup_versioned_typed(table, key)? of
+        Some({ver, row}) -> Ok(Some(VersionedRow { version: ver, row: row }));
+        None -> Ok(None)
+    end.
 lookup_element(table: u64, key: Term, col: u64): Result<Option<Term>, String> -> std::ets::lookup_element(table, key, col).
 member(table: u64, key: Term): Result<bool, String> -> std::ets::member(table, key).
 count(table: u64, key: Term): Result<u64, String> -> std::ets::count(table, key).
@@ -78,5 +89,9 @@ delete_u64(table: u64, key: u64): Result<bool, String> -> std::ets::delete_u64(t
 
 /// 下推过滤表达式在分片读锁内就地匹配。
 select_filter(table: u64, filter: String, limit: u64): Result<Vec<Term>, String> -> std::ets::select_filter(table, filter, limit).
+select_page(table: u64, filter: String, limit: u64, cursor: u64): Result<SelectPage, String> ->
+    case std::ets::select_filter_page(table, filter, limit, cursor)? of
+        {rows, next} -> Ok(SelectPage { rows: rows, continuation: next })
+    end.
 select_count_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_count_filter(table, filter).
 select_delete_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_delete_filter(table, filter).

@@ -328,3 +328,8 @@ select_count_filter(table: u64, filter: String): Result<u64, String>
 ```cer
 select_delete_filter(table: u64, filter: String): Result<u64, String>
 ```
+
+## 类型化版本查询与分页扫描
+
+- `lookup_versioned_row(table: u64, key: Term) -> Result<Option<VersionedRow>, String>`：返回强类型 `VersionedRow { version: u64, row: Term }`，调用方无需手动拆包即可配合 `compare_exchange(table, vr.version, next_row)` 实现无锁乐观并发更新。
+- `select_page(table: u64, filter: String, limit: u64, cursor: u64) -> Result<SelectPage, String>`：返回 `SelectPage { rows: Vec<Term>, continuation: Option<u64> }`。首次传 `cursor = 0`，当 `continuation` 为 `Some(next)` 时继续传入 `next` 拉取下一页，返回 `None` 表示扫描完成。支持全部四种表（`set` / `ordered_set` / `bag` / `duplicate_bag`）。
