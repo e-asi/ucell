@@ -85,6 +85,7 @@ unix_seconds_to_datetime(secs: i64): {{i64, i64, i64}, {i64, i64, i64}} ->
 datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): i64 ->
     datetime_to_gregorian_seconds(year, month, day, hour, minute, second) - 62167219200.
 
+/// 将十进制数字 0 到 9 转为对应的单字符字符串。
 digit_str(d: i64): String ->
     if
         d == 0 -> "0";
@@ -99,9 +100,11 @@ digit_str(d: i64): String ->
         _ -> "9"
     end.
 
+/// 将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。
 pad2(v: i64): String ->
     str:concat(digit_str((v / 10) % 10), digit_str(v % 10)).
 
+/// 将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。
 pad4(v: i64): String ->
     str:concat(pad2(v / 100), pad2(v % 100)).
 

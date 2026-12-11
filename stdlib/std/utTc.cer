@@ -10,9 +10,13 @@ struct Stats {
     p50_ns: u64, p90_ns: u64, p95_ns: u64, p99_ns: u64, ops_per_second: Option<u64>
 }
 
+/// 保存采样前后的字节数。retained_bytes 记录净增加量，released_bytes 记录净减少量。
 struct Memory { before_bytes: u64, after_bytes: u64, retained_bytes: u64, released_bytes: u64 }
+/// 保存回调的返回值和单调时钟测得的纳秒耗时。
 struct Timed<T> { elapsed_ns: u64, value: T }
+/// 保存一次回调的返回值以及调用者提供的内存采样差值。
 struct Measured<T> { memory: Memory, value: T }
+/// 保存回调返回值、单调时钟耗时（纳秒）和计时窗口外采样的内存变化。
 struct TimedMemory<T> { elapsed_ns: u64, memory: Memory, value: T }
 
 actor MeasureWorker {
@@ -139,6 +143,7 @@ fn table_bytes() -> Result<u64, String> {
     return Ok(live_bytes);
 }
 
+/// 将候选的墙钟耗时换算为基线耗时的整数百分比。样本数不同、基线为零或乘法超限时返回 None。
 fn compare(base: Stats, candidate: Stats) -> Option<u64> {
     // Candidate elapsed time as a percentage of baseline for equal sample counts.
     if base.count != candidate.count orelse base.wall_ns == 0
@@ -146,5 +151,7 @@ fn compare(base: Stats, candidate: Stats) -> Option<u64> {
     return Some(candidate.wall_ns * 100 / base.wall_ns);
 }
 
+/// 将报告文本追加到路径指定的文件，返回写入的字节数。
 fn to_file(path: String, report: String) -> Result<u64, String> { return fs:append_text(path, report); }
+/// 将报告文本原样写到当前程序的标准输出。
 fn to_shell(report: String) -> void { print(report); }

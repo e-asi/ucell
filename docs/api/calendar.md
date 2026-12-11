@@ -107,17 +107,23 @@ datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64
 digit_str(d: i64): String
 ```
 
+将十进制数字 0 到 9 转为对应的单字符字符串。
+
 ### `calendar:pad2/1`
 
 ```cer
 pad2(v: i64): String
 ```
 
+将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。
+
 ### `calendar:pad4/1`
 
 ```cer
 pad4(v: i64): String
 ```
+
+将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。
 
 ### `calendar:rfc3339_format/6`
 

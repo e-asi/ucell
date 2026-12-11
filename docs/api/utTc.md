@@ -19,11 +19,15 @@ struct Stats { count: u64, wall_ns: u64, min_ns: u64, max_ns: u64, sum_ns: u64, 
 struct Memory { before_bytes: u64, after_bytes: u64, retained_bytes: u64, released_bytes: u64 }
 ```
 
+保存采样前后的字节数。retained_bytes 记录净增加量，released_bytes 记录净减少量。
+
 ### `struct Timed<T>`
 
 ```cer
 struct Timed<T> { elapsed_ns: u64, value: T }
 ```
+
+保存回调的返回值和单调时钟测得的纳秒耗时。
 
 ### `struct Measured<T>`
 
@@ -31,11 +35,15 @@ struct Timed<T> { elapsed_ns: u64, value: T }
 struct Measured<T> { memory: Memory, value: T }
 ```
 
+保存一次回调的返回值以及调用者提供的内存采样差值。
+
 ### `struct TimedMemory<T>`
 
 ```cer
 struct TimedMemory<T> { elapsed_ns: u64, memory: Memory, value: T }
 ```
+
+保存回调返回值、单调时钟耗时（纳秒）和计时窗口外采样的内存变化。
 
 ## Actor
 
@@ -115,14 +123,20 @@ table_bytes(): Result<u64, String>
 compare(base: Stats, candidate: Stats): Option<u64>
 ```
 
+将候选的墙钟耗时换算为基线耗时的整数百分比。样本数不同、基线为零或乘法超限时返回 None。
+
 ### `utTc:to_file/2`
 
 ```cer
 to_file(path: String, report: String): Result<u64, String>
 ```
 
+将报告文本追加到路径指定的文件，返回写入的字节数。
+
 ### `utTc:to_shell/1`
 
 ```cer
 to_shell(report: String): void
 ```
+
+将报告文本原样写到当前程序的标准输出。

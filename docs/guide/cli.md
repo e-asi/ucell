@@ -103,7 +103,7 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | `--control-handler Actor::Handler` | 在 `--service` 后声明控制 Handler，可重复。 |
 | `--request-timeout-ms N` | 在 `--service` 后设置业务请求期限，范围 1 毫秒至 24 小时，默认 30000 毫秒，包含排队。 |
 | `--service-status-ms N` | 向 stderr 发周期状态，默认关闭。范围 100–60000 毫秒。普通入口要求 `--service`，`serve-node` 可直接启用。 |
-| `--observer IP:PORT` | 为 `run`、`run-project`、`serve`、`serve-node` 开启 Observer，端口可为 0。Shell 用 `observer:start()`。 |
+| `--observer IP:PORT` | 为 `run`、`run-project`、`serve`、`serve-node` 开启 Observer，端口可为 0。Shell 用 `observer:start()`，用 `observer:stop()` 关闭当前 VM 的监听。 |
 | `--native-segments DIR` | 对支持的受管入口启用 LLVM 原生计算段，指定输出目录。支持 `run`、`run-project`、`eval`、`serve`、`serve-node`，见[后端矩阵](../architecture/执行器共同约束与后端契约.md)。 |
 | `--native-segments-mode strict\|preferred` | 跟在 `--native-segments` 后。严格模式要求原生准备成功，优先模式允许准备失败时选择 Cranelift 并报告原因。 |
 | `--schema-version N` | `run`、`serve`、`serve-node` 的正 `u32` 契约版本，默认为 1。远程调用双方需要匹配。 |

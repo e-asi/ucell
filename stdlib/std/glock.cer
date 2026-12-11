@@ -6,10 +6,15 @@ export [LockPool, LockKey, LockRead, LockWrite, Txn, new/1, close/1, slot/2,
         lock_apply/3, lock_apply/4, lock_apply_many/3, lock_apply_many/4,
         lock_get/2, lock_get/3, txn/3, txn/4].
 
+/// 分槽键锁池，保存所有参与者共享的一组互斥锁句柄。
 struct LockPool { slots: Vec<u64> }
+/// 由可选表句柄和二进制键组成的锁定目标，相同目标映射到同一锁槽。
 struct LockKey { table: Option<u64>, bytes: Binary }
+/// 带缺省值的读取请求，从目标表读取二进制值，缺键时选用 fallback。
 struct LockRead { target: LockKey, fallback: Option<Binary> }
+/// 针对锁定键的写入请求，Some 指定新值，None 请求删除。
 struct LockWrite { target: LockKey, value: Option<Binary> }
+/// 事务回调的决定。Keep 只返回结果，Write 同时给出结果和待执行的键写入列表。
 enum Txn<T> { Keep(T), Write({T, Vec<LockWrite>}) }
 
 /// 由长期存活的 Actor 创建，再把同一个锁池传给所有参与者。
@@ -25,6 +30,7 @@ fn new(stripes: u64) -> Result<LockPool, String> {
     return Ok(LockPool { slots: slots });
 }
 
+/// 依次关闭池中的锁槽，返回是否至少关闭了一个锁槽。
 fn close(pool: LockPool) -> Result<bool, String> {
     changed = false;
     for handle in pool.slots {
@@ -47,7 +53,9 @@ fn slot(pool: LockPool, bytes: Binary) -> Result<u64, String> {
     return Ok(pool.slots[hash % count]);
 }
 
+/// 用二进制键创建不关联表的锁定目标。
 fn key(bytes: Binary) -> LockKey { return LockKey { table: None, bytes: bytes }; }
+/// 组合表句柄和二进制键，创建关联该表的锁定目标。
 fn table_key(table: u64, bytes: Binary) -> LockKey {
     return LockKey { table: Some(table), bytes: bytes };
 }
@@ -61,26 +69,32 @@ fn key_bytes(target: LockKey) -> Binary {
     end;
 }
 
+/// 立即尝试获得二进制键对应的锁槽，被其他持有者占用时返回 false。
 fn try_lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
     return mutex:try_lock(slot(pool, bytes)?);
 }
 
+/// 等待获取键对应的锁槽，默认最多等待 5000 毫秒。
 fn lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
     return lock_timeout(pool, bytes, 5000);
 }
 
+/// 在 timeout_ms 毫秒内获取键对应的锁槽，超时返回 false。
 fn lock_timeout(pool: LockPool, bytes: Binary, timeout_ms: u64) -> Result<bool, String> {
     return mutex:lock_timeout(slot(pool, bytes)?, timeout_ms);
 }
 
+/// 释放当前持有者在指定键对应槽上的锁。
 fn release(pool: LockPool, bytes: Binary) -> Result<bool, String> {
     return mutex:unlock(slot(pool, bytes)?);
 }
 
+/// 查询键对应锁槽的持有者 ID，空闲时返回 None。
 fn holder(pool: LockPool, bytes: Binary) -> Result<Option<u64>, String> {
     return mutex:holder(slot(pool, bytes)?);
 }
 
+/// 按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。
 fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String> {
     owners: Vec<Option<u64>> = vec_with_capacity(len(keys));
     for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?); }
@@ -167,27 +181,33 @@ fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
     return Ok(false);
 }
 
+/// 尝试立即获得整组键的锁槽。获取不全时释放本次已取得的槽并返回 false。
 fn try_lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
     handles = slots_for(pool, keys)?;
     return Ok(case try_slots(handles)? of None -> true; Some(_) -> false end);
 }
 
+/// 在共同的毫秒期限内获取全部键的锁槽，超时返回 false。
 fn lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64) -> Result<bool, String> {
     return acquire(slots_for(pool, keys)?, timeout_ms);
 }
 
+/// 在默认的 5000 毫秒内获取全部键的锁槽，重复槽只申请一次。
 fn lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> { return lock_many(pool, keys, 5000); }
 
+/// 对键映射的锁槽去重，按获取顺序的逆序释放。
 fn release_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
     handles = slots_for(pool, keys)?;
     n = len(handles);
     return release_prefix(handles, n);
 }
 
+/// 在持有键锁时运行回调，默认等锁 5000 毫秒，正常退出时释放槽。
 fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -> Result<T, String> {
     return lock_apply(pool, bytes, action, 5000);
 }
 
+/// 在给定毫秒期限内获取键锁后调用回调，等锁超时返回 Err。
 fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
     handle = slot(pool, bytes)?;
     if not mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
@@ -201,10 +221,12 @@ fn apply_many<T>(handles: Vec<u64>, action: Fn<Result<T, String>>, timeout_ms: u
     return action();
 }
 
+/// 在共同的毫秒期限内获取全部锁槽后执行回调，等锁超时返回 Err。
 fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
     return apply_many(slots_for(pool, keys)?, action, timeout_ms);
 }
 
+/// 获得全部键的锁槽后运行回调，默认等锁 5000 毫秒。
 fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>) -> Result<T, String> {
     return lock_apply_many(pool, keys, action, 5000);
 }
@@ -229,12 +251,14 @@ fn read_slots(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<u64>, String> 
     return slots_for(pool, keys);
 }
 
+/// 在给定毫秒期限内获得读取所需的锁槽，按请求顺序返回各键的可选值。
 fn lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64) -> Result<Vec<Option<Binary>>, String> {
     handles = read_slots(pool, clone(reads))?;
     read: Fn<Result<Vec<Option<Binary>>, String>> = fn_ref(read_all, reads);
     return apply_many(handles, read, timeout_ms);
 }
 
+/// 在锁保护下按请求顺序读取可选值，缺键时使用对应的 fallback，默认等锁 5000 毫秒。
 fn lock_get(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> { return lock_get(pool, reads, 5000); }
 
 fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
@@ -280,12 +304,14 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
     end;
 }
 
+/// 在给定毫秒期限内获得锁，按回调的 Keep 或 Write 决定返回或依次更新已锁定的表键。
 fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64) -> Result<T, String> {
     handles = read_slots(pool, clone(reads))?;
     run: Fn<Result<T, String>> = fn_ref(update, reads, action);
     return apply_many(handles, run, timeout_ms);
 }
 
+/// 在键锁下将读取快照交给回调，默认等锁 5000 毫秒。写入目标须已列入读取集合。
 fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>) -> Result<T, String> {
     return txn(pool, reads, action, 5000);
 }

@@ -10,17 +10,23 @@
 is_unreserved(b: u64): bool
 ```
 
+检查字节是否为 URI 非保留字符，包括 ASCII 字母、数字、连字符、句点、下划线和波浪线。
+
 ### `uri_string:hex_byte/1`
 
 ```cer
 hex_byte(v: u64): u64
 ```
 
+将 0 到 15 的数值转换为对应的大写十六进制 ASCII 字节。
+
 ### `uri_string:from_hex_byte/1`
 
 ```cer
 from_hex_byte(b: u64): Option<u64>
 ```
+
+将大小写十六进制 ASCII 数字解码为 0 到 15 的数值，非法输入返回 None。
 
 ### `uri_string:percent_encode/1`
 

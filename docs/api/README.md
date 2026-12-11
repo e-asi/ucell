@@ -48,7 +48,7 @@
 | [`math`](math.md) | 0 | 15 | 通用数学函数模块（支持 `i8`～`i128` / `u8`～`u128` 泛型整数与浮点极值）。 |
 | [`mutex`](mutex.md) | 0 | 6 | 同一运行域内的互斥锁。锁的持有资格属于取得它的 Handler 回合。 |
 | [`node_message`](node_message.md) | 0 | 9 | 点对点消息。每条消息是四字节大端正文长度，随后是 Binary 或 UCT Term 正文。 |
-| [`observer`](observer.md) | 0 | 1 | Start the current VM's browser Observer and return its authenticated URL. |
+| [`observer`](observer.md) | 0 | 2 | Start or stop the current VM's browser Observer. |
 | [`option`](option.md) | 0 | 6 | `Option<T>` 可选值辅助模块。 |
 | [`ordered_set_table`](ordered_set_table.md) | 0 | 30 | 当前运行域的有序共享表（ETS `ordered_set` 语义）。 |
 | [`ordsets`](ordsets.md) | 0 | 15 | 仿 Erlang `ordsets` 的有序无重复集合模块（升序 `Vec<T>` + 二分查找 + 线性归并）。 |

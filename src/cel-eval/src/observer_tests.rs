@@ -2,20 +2,23 @@ use super::*;
 use cel_code_lifetime::CodeImage;
 use cel_nested_vm::{async_actor::Plan, scheduled_actor::Config};
 use cel_runtime::Vm;
-fn observer_reply(run: crate::Execution) -> Result<String, String> {
+fn observer_result(run: crate::Execution) -> Result<celc_mir::sum_layout::Value, String> {
     use celc_mir::sum_layout::Value;
     assert_eq!(run.outcome.error, None);
     match run.outcome.reply.unwrap() {
-        Value::Ok(v) => match *v {
-            Value::Text(url) => Ok(url),
-            v => panic!("unexpected URL {v:?}"),
-        },
+        Value::Ok(v) => Ok(*v),
         Value::Err(v) => match *v {
             Value::Text(error) => Err(error),
             v => panic!("unexpected error {v:?}"),
         },
         v => panic!("unexpected Observer reply {v:?}"),
     }
+}
+fn observer_reply(run: crate::Execution) -> Result<String, String> {
+    observer_result(run).map(|value| match value {
+        celc_mir::sum_layout::Value::Text(url) => url,
+        value => panic!("unexpected Observer URL {value:?}"),
+    })
 }
 fn parts(url: &str) -> (SocketAddr, &str) {
     let (addr, token) = url
@@ -67,6 +70,30 @@ fn default_start_uses_8080_in_an_expression() {
         }
     }
 }
+#[test]
+fn shell_stop_releases_the_port_and_allows_restart() {
+    use celc_mir::sum_layout::Value;
+    let mut shell = crate::shell::Session::new(Default::default()).unwrap();
+    assert_eq!(
+        observer_result(shell.submit("observer:stop().").unwrap()),
+        Ok(Value::Bool(false))
+    );
+    let first = observer_reply(shell.submit("observer:start(0).").unwrap()).unwrap();
+    let (addr, first_token) = parts(&first);
+    assert_eq!(
+        observer_result(shell.submit("observer:stop().").unwrap()),
+        Ok(Value::Bool(true))
+    );
+    assert!(TcpListener::bind(addr).is_ok(), "stop must release the port");
+    assert_eq!(
+        observer_result(shell.submit("observer:stop().").unwrap()),
+        Ok(Value::Bool(false))
+    );
+    let second =
+        observer_reply(shell.submit(&format!("observer:start({}).", addr.port())).unwrap()).unwrap();
+    assert_eq!(parts(&second).0, addr);
+    assert_ne!(parts(&second).1, first_token);
+}
 #[tokio::test(flavor = "current_thread")]
 async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
     let configured = TcpListener::bind(("127.0.0.1", 0))
@@ -84,6 +111,8 @@ async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
     let plan = crate::resident::Plan::compile(
         r#"actor Probe{
            on Open()->Result<String,String>{return observer:start(0);}
+           on Close()->Result<bool,String>{return observer:stop();}
+           on Ping()->u64{return 42;}
            async on Listen()->Result<u64,String>{return await std::net::tcp_listen("127.0.0.1:0");}
            async on Protocol()->Result<u64,String>{return await std::ws::listen("127.0.0.1:0","","");}
         }"#,
@@ -166,10 +195,20 @@ async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
     let actors = request_view(&mut ws, &json!({"v":2,"view":"actors"})).await;
     assert!(actors.get("metrics").is_none());
     assert_eq!(actors["rows"][0]["id"], actor);
-    drop(ws);
+    use celc_mir::sum_layout::Value;
+    assert_eq!(
+        observer_result(session.request("Close()").unwrap()),
+        Ok(Value::Bool(true))
+    );
+    let closed = timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+    assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+    let ping = session.request("Ping()").unwrap();
+    assert_eq!(ping.outcome.error, None);
+    assert_eq!(ping.outcome.reply, Some(Value::U64(42)));
+    let restarted = observer_reply(session.request("Open()").unwrap()).unwrap();
     session.shutdown();
     assert!(
-        TcpListener::bind(addr).is_ok(),
+        TcpListener::bind(parts(&restarted).0).is_ok(),
         "resident shutdown must release the port"
     );
 }

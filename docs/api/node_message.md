@@ -67,9 +67,12 @@ max_bytes 限定整批正文总大小，max_messages 为 1 至 128。
 send_batch_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64): Result<u64, String>
 ```
 
+在 timeout_ms 毫秒内依次发送最多 128 条有长度前缀的消息，返回各消息正文的总字节数。
+
 ### `node_message:recv_batch_timeout/4`
 
 ```cer
 recv_batch_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64): Result<Option<Vec<Binary>>, String>
 ```
 
+在 timeout_ms 毫秒内等到首条完整消息，并取出已缓冲的完整消息。max_messages 为 1 至 128，max_bytes 限制整批正文的总字节数。

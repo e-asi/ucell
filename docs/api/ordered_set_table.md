@@ -86,11 +86,15 @@ lookup_name(name: String): Result<Option<u64>, String>
 get(table: u64, key: Binary): Result<Option<Binary>, String>
 ```
 
+按二进制键读取值，缺键返回 None。
+
 ### `ordered_set_table:get_versioned/2`
 
 ```cer
 get_versioned(table: u64, key: Binary): Result<Option<{u64, Binary}>, String>
 ```
+
+按键读取版本号与值的二元组，缺键返回 None。
 
 ### `ordered_set_table:put/3`
 
@@ -98,11 +102,15 @@ get_versioned(table: u64, key: Binary): Result<Option<{u64, Binary}>, String>
 put(table: u64, key: Binary, value: Binary): Result<bool, String>
 ```
 
+按键写入二进制值，已有键的值会更新。
+
 ### `ordered_set_table:put_if_absent/3`
 
 ```cer
 put_if_absent(table: u64, key: Binary, value: Binary): Result<bool, String>
 ```
+
+仅在键不存在时插入值，返回是否插入。
 
 ### `ordered_set_table:compare_exchange/4`
 
@@ -110,11 +118,15 @@ put_if_absent(table: u64, key: Binary, value: Binary): Result<bool, String>
 compare_exchange(table: u64, key: Binary, version: u64, value: Binary): Result<bool, String>
 ```
 
+以 version 为预期版本，匹配时写入新值，返回是否替换成功。
+
 ### `ordered_set_table:remove/2`
 
 ```cer
 remove(table: u64, key: Binary): Result<bool, String>
 ```
+
+按键删除条目，返回是否发生删除。
 
 ### `ordered_set_table:remove_if_version/3`
 
@@ -122,11 +134,15 @@ remove(table: u64, key: Binary): Result<bool, String>
 remove_if_version(table: u64, key: Binary, version: u64): Result<bool, String>
 ```
 
+仅当条目版本等于 version 时删除，返回是否发生删除。
+
 ### `ordered_set_table:init_counter/3`
 
 ```cer
 init_counter(table: u64, key: Binary, initial: i64): Result<bool, String>
 ```
+
+在缺键时以 initial 建立 i64 计数器，键已存在时返回 false。
 
 ### `ordered_set_table:get_counter/2`
 
@@ -134,11 +150,15 @@ init_counter(table: u64, key: Binary, initial: i64): Result<bool, String>
 get_counter(table: u64, key: Binary): Result<Option<i64>, String>
 ```
 
+按键读取 i64 计数器，缺键返回 None。
+
 ### `ordered_set_table:update_counter/3`
 
 ```cer
 update_counter(table: u64, key: Binary, delta: i64): Result<i64, String>
 ```
+
+对指定键的 i64 计数器原子加上有符号增量 delta，并返回新值。
 
 ### `ordered_set_table:first/1`
 

@@ -8,27 +8,35 @@ export_all.
 new(): Result<u64, String> ->
     std::duplicate_bag_table::new_unbounded().
 
+/// 创建有条目数和逻辑字节数上限的 DuplicateBag 表，可重复保存相同的键值对。
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
     std::duplicate_bag_table::new(max_entries, max_bytes).
 
+/// 由所有者关闭表，使原句柄和已登记的名称失效。
 close(table: u64): Result<bool, String> ->
     std::duplicate_bag_table::close(table).
 
+/// 返回目前登记的条目数。
 size(table: u64): Result<u64, String> ->
     std::duplicate_bag_table::len(table).
 
+/// 返回表为数据负载记账的逻辑字节数。
 used_bytes(table: u64): Result<u64, String> ->
     std::duplicate_bag_table::used_bytes(table).
 
+/// 删除表内所有条目，返回实际删除的数量，表句柄仍然有效。
 clear(table: u64): Result<u64, String> ->
     std::duplicate_bag_table::clear(table).
 
+/// 由所有者设置表的访问模式，可取 public、protected 或 private。
 set_access(table: u64, mode: String): Result<bool, String> ->
     std::duplicate_bag_table::set_access(table, mode).
 
+/// 为表登记域内名称。名称已被占用时返回 false。
 register_name(table: u64, name: String): Result<bool, String> ->
     std::duplicate_bag_table::register_name(table, name).
 
+/// 按名称查找同一运行域内的表句柄，未登记时返回 None。
 lookup_name(name: String): Result<Option<u64>, String> ->
     std::duplicate_bag_table::whereis(name).
 

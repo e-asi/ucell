@@ -198,7 +198,8 @@ pub const CODE_OPERATIONS: &[CodeOperation] = &[
 ];
 pub fn is_code(name:&str)->bool{name.starts_with("std::code::")&&CODE_OPERATIONS.iter().any(|(op,_,_)|*op==name)}
 pub const OBSERVER_LISTEN:&str="std::observer::listen";
-pub fn uses_host_driver(name:&str)->bool{name==OBSERVER_LISTEN||is_code(name)}
+pub const OBSERVER_STOP:&str="std::observer::stop";
+pub fn uses_host_driver(name:&str)->bool{matches!(name,OBSERVER_LISTEN|OBSERVER_STOP)||is_code(name)}
 pub fn is_builtin(name:&str)->bool{uses_host_driver(name)||name==SLEEP_MS||is_io(name)||is_process(name)||concurrent_operation(name).is_some()}
 
 /// Returns true for runtime primitives that never suspend the calling Actor.

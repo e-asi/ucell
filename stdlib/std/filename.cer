@@ -2,11 +2,14 @@
 module filename.
 export_all.
 
+/// 检查字节是否是正斜杠或反斜杠路径分隔符。
 is_sep(byte: u64): bool -> byte == 47 orelse byte == 92.
 
+/// 按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。
 is_drive_root_prefix(bytes: Binary, n: u64): bool ->
     n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]).
 
+/// 去除路径末尾多余的分隔符，保留根路径和盘符根目录的分隔符。
 trim_trailing_seps(path: String): String ->
     bytes = std::text::encode_utf8(clone(path)),
     n = len(bytes),

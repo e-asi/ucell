@@ -20,11 +20,15 @@ new(): Result<u64, String>
 new(max_entries: u64, max_bytes: u64): Result<u64, String>
 ```
 
+创建有条目数和逻辑字节数上限的 Bag 表，同一键可以关联多个不同的值。
+
 ### `bag_table:close/1`
 
 ```cer
 close(table: u64): Result<bool, String>
 ```
+
+由所有者关闭表，使原句柄和已登记的名称失效。
 
 ### `bag_table:size/1`
 
@@ -32,11 +36,15 @@ close(table: u64): Result<bool, String>
 size(table: u64): Result<u64, String>
 ```
 
+返回目前登记的条目数。
+
 ### `bag_table:used_bytes/1`
 
 ```cer
 used_bytes(table: u64): Result<u64, String>
 ```
+
+返回表为数据负载记账的逻辑字节数。
 
 ### `bag_table:clear/1`
 
@@ -44,11 +52,15 @@ used_bytes(table: u64): Result<u64, String>
 clear(table: u64): Result<u64, String>
 ```
 
+删除表内所有条目，返回实际删除的数量，表句柄仍然有效。
+
 ### `bag_table:set_access/2`
 
 ```cer
 set_access(table: u64, mode: String): Result<bool, String>
 ```
+
+由所有者设置表的访问模式，可取 public、protected 或 private。
 
 ### `bag_table:register_name/2`
 
@@ -56,11 +68,15 @@ set_access(table: u64, mode: String): Result<bool, String>
 register_name(table: u64, name: String): Result<bool, String>
 ```
 
+为表登记域内名称。名称已被占用时返回 false。
+
 ### `bag_table:lookup_name/1`
 
 ```cer
 lookup_name(name: String): Result<Option<u64>, String>
 ```
+
+按名称查找同一运行域内的表句柄，未登记时返回 None。
 
 ### `bag_table:insert/3`
 

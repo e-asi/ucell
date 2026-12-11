@@ -172,6 +172,10 @@ impl Registration {
                 .start(SocketAddr::from(([127, 0, 0, 1], port)))
         }
     }
+    pub(crate) fn stopper(&self) -> impl Fn() -> Result<bool, String> + Send + 'static {
+        let endpoint = Arc::downgrade(&self.0);
+        move || endpoint.upgrade().ok_or("VM stopped")?.stop()
+    }
 }
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -183,6 +187,18 @@ impl Drop for Registration {
     }
 }
 impl Endpoint {
+    fn stop(&self) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*state {
+            ListenerState::Closed => Err("VM stopped".into()),
+            ListenerState::Idle => Ok(false),
+            ListenerState::Listening(_) => {
+                // The listener and its clients must finish closing before a new start can bind.
+                drop(std::mem::replace(&mut *state, ListenerState::Idle));
+                Ok(true)
+            }
+        }
+    }
     fn start(&self, addr: SocketAddr) -> Result<String, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &*state {

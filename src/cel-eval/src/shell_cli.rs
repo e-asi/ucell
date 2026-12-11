@@ -12,7 +12,7 @@ use celc_parser::list_patterns::LINKED_LIST;
 const HELP: &str = "help()., bindings()., definitions()., drop(\"name\")., reset()., quit().\n\
 load(\"app.math\"). checks and loads a module from --module-root (default: .).\n\
 A qualified module call searches -pa directories, the module root, -pz directories and CEL_CODE_PATH (or UCELL_CODE_PATH).\n\
-observer:start(). opens the VM Observer on 127.0.0.1:8080. Use observer:start(Port). to select a port.\n\
+observer:start(). opens the VM Observer on 127.0.0.1:8080. Use observer:start(Port). to select a port. observer:stop(). closes it.\n\
 reload(). checks all loaded modules and their dependencies before replacing them together.\n\
 modules(). lists explicit imports and all loaded modules, including dependencies.\n\
 node(). displays the local name; nodes(). lists connected visible peers.\n\

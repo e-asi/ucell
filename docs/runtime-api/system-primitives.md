@@ -592,6 +592,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::net::tcp_write_frames(socket: u64, messages: Vec<Binary>) -> Result<u64, String>` | 向 TCP 套接字批量写入 4 字节定长帧。 |
 | `std::net::tcp_write_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64) -> Result<u64, String>` | 带超时的 TCP 批量定长帧写入。 |
 | `std::observer::listen(port: u64) -> Result<String, String>` | 在本地端口启动运行域观察器监听并返回监听地址。 |
+| `std::observer::stop() -> Result<bool, String>` | 停止当前运行域的 Observer 并断开客户端。端口释放后返回 true，未监听时返回 false。 |
 | `std::code::add_patha(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径头部。 |
 | `std::code::add_pathz(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径尾部。 |
 | `std::code::del_path(directory: String) -> Result<bool, String>` | 从模块搜索路径中移除指定目录。 |

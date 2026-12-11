@@ -94,6 +94,7 @@ pub fn inject(program:&Program)->Result<Program>{
  }
  for function in [
   signature(OBSERVER_LISTEN,&[("port","u64")],Some("String")),
+  signature(OBSERVER_STOP,&[],Some("bool")),
   signature(SLEEP_MS,&[("milliseconds","u64")],None),
   signature(FS_APPEND,&[("path","String"),("bytes","Binary")],Some("u64")),
   signature(FS_APPEND_TEXT,&[("path","String"),("text","String")],Some("u64")),

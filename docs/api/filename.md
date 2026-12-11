@@ -10,17 +10,23 @@
 is_sep(byte: u64): bool
 ```
 
+检查字节是否是正斜杠或反斜杠路径分隔符。
+
 ### `filename:is_drive_root_prefix/2`
 
 ```cer
 is_drive_root_prefix(bytes: Binary, n: u64): bool
 ```
 
+按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。
+
 ### `filename:trim_trailing_seps/1`
 
 ```cer
 trim_trailing_seps(path: String): String
 ```
+
+去除路径末尾多余的分隔符，保留根路径和盘符根目录的分隔符。
 
 ### `filename:join/2`
 

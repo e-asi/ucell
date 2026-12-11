@@ -39,8 +39,10 @@ send_batch(socket: u64, messages: Vec<Binary>): Result<u64, String> ->
 recv_batch(socket: u64, max_bytes: u64, max_messages: u64): Result<Option<Vec<Binary>>, String> ->
     std::net::tcp_read_frames(socket, max_bytes, max_messages).
 
+/// 在 timeout_ms 毫秒内依次发送最多 128 条有长度前缀的消息，返回各消息正文的总字节数。
 send_batch_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64): Result<u64, String> ->
     std::net::tcp_write_frames_timeout(socket, messages, timeout_ms).
 
+/// 在 timeout_ms 毫秒内等到首条完整消息，并取出已缓冲的完整消息。max_messages 为 1 至 128，max_bytes 限制整批正文的总字节数。
 recv_batch_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64): Result<Option<Vec<Binary>>, String> ->
     std::net::tcp_read_frames_timeout(socket, max_bytes, max_messages, timeout_ms).

@@ -148,6 +148,7 @@ pub(crate) fn attach_live(
     let registration =
         crate::observer::Registration::with_modules(service, package.clone(), inventory.clone());
     let start_observer = registration.starter();
+    let stop_observer = registration.stopper();
     let snapshot: ModuleSnapshot = Arc::new(RwLock::new(HashMap::new()));
     let fast_snapshot = Arc::clone(&snapshot);
     service.set_code_fast_handler(move |args, result_shape| {
@@ -258,6 +259,12 @@ pub(crate) fn attach_live(
             let port =
                 u16::try_from(*port).map_err(|_| "Observer port must be between 0 and 65535")?;
             return start_observer(port).map(Value::Text);
+        }
+        if operation == celc_async_mir::builtins::OBSERVER_STOP {
+            if !args.is_empty() {
+                return Err("Observer stop does not take arguments".into());
+            }
+            return stop_observer().map(Value::Bool);
         }
         if server.is_none() {
             let dirs = path.directories(root.as_deref()).map_err(|e| e.0)?;

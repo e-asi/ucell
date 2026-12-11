@@ -104,11 +104,15 @@ new_tuple_key(kind: String, schema: String, key_cols: Vec<u64>): Result<u64, Str
 close(table: u64): Result<bool, String>
 ```
 
+由所有者关闭表，使原句柄和已登记的名称失效。
+
 ### `ets:len/1`
 
 ```cer
 len(table: u64): Result<u64, String>
 ```
+
+返回表中的记录条数。
 
 ### `ets:used_bytes/1`
 
@@ -116,11 +120,15 @@ len(table: u64): Result<u64, String>
 used_bytes(table: u64): Result<u64, String>
 ```
 
+返回表为数据负载记账的逻辑字节数。
+
 ### `ets:clear/1`
 
 ```cer
 clear(table: u64): Result<u64, String>
 ```
+
+删除表内所有条目，返回实际删除的数量，表句柄仍然有效。
 
 ### `ets:delete_all_objects/1`
 
@@ -128,11 +136,15 @@ clear(table: u64): Result<u64, String>
 delete_all_objects(table: u64): Result<u64, String>
 ```
 
+删除表中全部记录并返回删除条数，保留表本身。
+
 ### `ets:set_access/2`
 
 ```cer
 set_access(table: u64, mode: String): Result<bool, String>
 ```
+
+由所有者设置表的访问模式，可取 public、protected 或 private。
 
 ### `ets:register_name/2`
 
@@ -140,11 +152,15 @@ set_access(table: u64, mode: String): Result<bool, String>
 register_name(table: u64, name: String): Result<bool, String>
 ```
 
+为表登记域内名称。名称已被占用时返回 false。
+
 ### `ets:whereis/1`
 
 ```cer
 whereis(name: String): Result<Option<u64>, String>
 ```
+
+按名称查找当前运行域的 ETS 表，未登记时返回 None。
 
 ### `ets:self_id/0`
 
@@ -152,11 +168,15 @@ whereis(name: String): Result<Option<u64>, String>
 self_id(): Result<u64, String>
 ```
 
+返回当前 Actor 的域内所有者 ID，可用于表的继承与移交。
+
 ### `ets:owner_id/1`
 
 ```cer
 owner_id(table: u64): Result<u64, String>
 ```
+
+返回当前拥有此表的 Actor ID。
 
 ### `ets:set_heir/2`
 
@@ -164,11 +184,15 @@ owner_id(table: u64): Result<u64, String>
 set_heir(table: u64, heir: u64): Result<bool, String>
 ```
 
+指定所有者退出时接管表的 Actor，传入 0 可清除继承者。
+
 ### `ets:give_away/2`
 
 ```cer
 give_away(table: u64, new_owner: u64): Result<bool, String>
 ```
+
+将所有权立即移交给同一运行域内的另一活跃 Actor。
 
 ### `ets:safe_fixtable/2`
 
@@ -176,11 +200,15 @@ give_away(table: u64, new_owner: u64): Result<bool, String>
 safe_fixtable(table: u64, fix: bool): Result<bool, String>
 ```
 
+传入 true 固定表以便遍历，传入 false 解除固定。固定期间仍可发生并发更新。
+
 ### `ets:insert/2`
 
 ```cer
 insert(table: u64, object: Term): Result<bool, String>
 ```
+
+按建表时的行模式插入完整记录。相同主键的覆盖、去重或重复保留行为取决于表种类。
 
 ### `ets:insert_new/2`
 
@@ -188,11 +216,15 @@ insert(table: u64, object: Term): Result<bool, String>
 insert_new(table: u64, object: Term): Result<bool, String>
 ```
 
+只在主键尚不存在时插入完整记录，键已存在时返回 false。
+
 ### `ets:insert_many/2`
 
 ```cer
 insert_many(table: u64, objects: Vec<Term>): Result<u64, String>
 ```
+
+按输入顺序插入一组符合行模式的记录，返回底层计入的插入条数。
 
 ### `ets:lookup/2`
 
@@ -200,11 +232,15 @@ insert_many(table: u64, objects: Vec<Term>): Result<u64, String>
 lookup(table: u64, key: Term): Result<Option<Term>, String>
 ```
 
+按主键读取行。单值表返回一行，多值表返回同键记录组成的动态列表。
+
 ### `ets:lookup_versioned/2`
 
 ```cer
 lookup_versioned(table: u64, key: Term): Result<Option<Term>, String>
 ```
+
+按主键读取版本号和记录，包装为动态 Term，未找到时返回 None。
 
 ### `ets:lookup_versioned_row/2`
 
@@ -212,11 +248,15 @@ lookup_versioned(table: u64, key: Term): Result<Option<Term>, String>
 lookup_versioned_row(table: u64, key: Term): Result<Option<VersionedRow>, String>
 ```
 
+按主键读取带版本号的 VersionedRow，在字段 version 和 row 中分别取得版本与完整行。
+
 ### `ets:lookup_element/3`
 
 ```cer
 lookup_element(table: u64, key: Term, col: u64): Result<Option<Term>, String>
 ```
+
+读取指定主键行的第 col 列，列下标从零开始。
 
 ### `ets:member/2`
 
@@ -224,11 +264,15 @@ lookup_element(table: u64, key: Term, col: u64): Result<Option<Term>, String>
 member(table: u64, key: Term): Result<bool, String>
 ```
 
+判断表中是否存在指定主键。
+
 ### `ets:count/2`
 
 ```cer
 count(table: u64, key: Term): Result<u64, String>
 ```
+
+统计指定主键对应的记录条数。
 
 ### `ets:update_element/4`
 
@@ -236,11 +280,15 @@ count(table: u64, key: Term): Result<u64, String>
 update_element(table: u64, key: Term, col: u64, value: Term): Result<bool, String>
 ```
 
+按主键更新指定的非主键列，列下标从零开始，值须符合该列的类型。
+
 ### `ets:update_counter/4`
 
 ```cer
 update_counter(table: u64, key: Term, col: u64, delta: i64): Result<i64, String>
 ```
+
+对整型计数列原子加上有符号增量 delta，返回更新后的值。
 
 ### `ets:update_counter_capped/6`
 
@@ -248,11 +296,15 @@ update_counter(table: u64, key: Term, col: u64, delta: i64): Result<i64, String>
 update_counter_capped(table: u64, key: Term, col: u64, delta: i64, threshold: i64, set_value: i64): Result<i64, String>
 ```
 
+原子更新计数列，沿增量方向越过 threshold 时写入 set_value，返回最终值。
+
 ### `ets:update_counter_default/5`
 
 ```cer
 update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row: Term): Result<i64, String>
 ```
+
+更新整型计数列，主键不存在时先用 default_row 建立记录，再累加 delta。
 
 ### `ets:compare_exchange/3`
 
@@ -260,11 +312,15 @@ update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row:
 compare_exchange(table: u64, version: u64, object: Term): Result<bool, String>
 ```
 
+仅当主键对应行的版本匹配时替换整行，返回是否替换成功。
+
 ### `ets:take/2`
 
 ```cer
 take(table: u64, key: Term): Result<Option<Term>, String>
 ```
+
+按主键原子取出并删除记录，返回被取出的行或同键行集合。
 
 ### `ets:delete/2`
 
@@ -272,11 +328,15 @@ take(table: u64, key: Term): Result<Option<Term>, String>
 delete(table: u64, key: Term): Result<bool, String>
 ```
 
+按主键删除记录，返回是否有记录被删除。
+
 ### `ets:delete_object/2`
 
 ```cer
 delete_object(table: u64, object: Term): Result<bool, String>
 ```
+
+仅删除与所给完整行相等的记录，返回是否匹配并删除。
 
 ### `ets:first/1`
 
@@ -284,11 +344,15 @@ delete_object(table: u64, object: Term): Result<bool, String>
 first(table: u64): Result<Option<Term>, String>
 ```
 
+返回有序表中主键最小的完整行，空表返回 None。
+
 ### `ets:last/1`
 
 ```cer
 last(table: u64): Result<Option<Term>, String>
 ```
+
+返回有序表中主键最大的完整行，空表返回 None。
 
 ### `ets:next/2`
 
@@ -296,11 +360,15 @@ last(table: u64): Result<Option<Term>, String>
 next(table: u64, key: Term): Result<Option<Term>, String>
 ```
 
+在有序表中返回主键严格大于 key 的下一行，已无后继时返回 None。
+
 ### `ets:prev/2`
 
 ```cer
 prev(table: u64, key: Term): Result<Option<Term>, String>
 ```
+
+在有序表中返回主键严格小于 key 的上一行，已无前驱时返回 None。
 
 ### `ets:range/4`
 
@@ -308,17 +376,23 @@ prev(table: u64, key: Term): Result<Option<Term>, String>
 range(table: u64, from: Term, to: Term, limit: u64): Result<Vec<Term>, String>
 ```
 
+按主键升序读取闭区间 [from, to] 内的完整行，最多返回 limit 行。
+
 ### `ets:remove_range/3`
 
 ```cer
 remove_range(table: u64, from: Term, to: Term): Result<u64, String>
 ```
 
+删除有序表中主键落在闭区间 [from, to] 的行，返回删除数。
+
 ### `ets:tab2list/1`
 
 ```cer
 tab2list(table: u64): Result<Vec<Term>, String>
 ```
+
+将表中全部记录收集为 Term 向量。
 
 ### `ets:insert_u64_4/5`
 
@@ -334,11 +408,15 @@ JIT 寄存器直通快速路径（`u64` 主键，零 `Term` 装箱）。
 lookup_element_u64(table: u64, key: u64, col: u64): Result<Option<u64>, String>
 ```
 
+用 u64 主键读取零基下标 col 指定的 u64 标量列，缺键返回 None。
+
 ### `ets:update_counter_u64/4`
 
 ```cer
 update_counter_u64(table: u64, key: u64, col: u64, delta: i64): Result<i64, String>
 ```
+
+用 u64 主键定位计数列，原子加上有符号 delta 并返回更新值。
 
 ### `ets:update_element_u64/4`
 
@@ -346,17 +424,23 @@ update_counter_u64(table: u64, key: u64, col: u64, delta: i64): Result<i64, Stri
 update_element_u64(table: u64, key: u64, col: u64, value: u64): Result<bool, String>
 ```
 
+用 u64 主键定位非主键标量列，直接写入 u64 值。
+
 ### `ets:member_u64/2`
 
 ```cer
 member_u64(table: u64, key: u64): Result<bool, String>
 ```
 
+通过 u64 主键直接查询记录是否存在。
+
 ### `ets:delete_u64/2`
 
 ```cer
 delete_u64(table: u64, key: u64): Result<bool, String>
 ```
+
+按 u64 主键删除记录，返回是否发生删除。
 
 ### `ets:select_filter/3`
 
@@ -372,17 +456,23 @@ select_filter(table: u64, filter: String, limit: u64): Result<Vec<Term>, String>
 select_page(table: u64, filter: String, limit: u64, cursor: u64): Result<SelectPage, String>
 ```
 
+从 cursor 开始按过滤表达式取至多 limit 行，返回匹配行和可选的后续游标。
+
 ### `ets:select_count_filter/2`
 
 ```cer
 select_count_filter(table: u64, filter: String): Result<u64, String>
 ```
 
+统计完整行中满足过滤表达式的记录数。
+
 ### `ets:select_delete_filter/2`
 
 ```cer
 select_delete_filter(table: u64, filter: String): Result<u64, String>
 ```
+
+删除满足过滤表达式的行并返回删除条数。
 
 ### `ets:foldl/3`
 
@@ -470,6 +560,8 @@ OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 at
 ```cer
 bind_object(pattern: Term, value: Term, bindings: Map<atom, Binary>): Result<Option<Map<atom, Binary>>, String>
 ```
+
+递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。
 
 ### `ets:bind_sequence/3`
 

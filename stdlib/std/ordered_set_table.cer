@@ -42,33 +42,43 @@ register_name(table: u64, name: String): Result<bool, String> ->
 lookup_name(name: String): Result<Option<u64>, String> ->
     std::ordered_set_table::whereis(name).
 
+/// 按二进制键读取值，缺键返回 None。
 get(table: u64, key: Binary): Result<Option<Binary>, String> ->
     std::ordered_set_table::get(table, key).
 
+/// 按键读取版本号与值的二元组，缺键返回 None。
 get_versioned(table: u64, key: Binary): Result<Option<{u64, Binary}>, String> ->
     std::ordered_set_table::get_versioned(table, key).
 
+/// 按键写入二进制值，已有键的值会更新。
 put(table: u64, key: Binary, value: Binary): Result<bool, String> ->
     std::ordered_set_table::put(table, key, value).
 
+/// 仅在键不存在时插入值，返回是否插入。
 put_if_absent(table: u64, key: Binary, value: Binary): Result<bool, String> ->
     std::ordered_set_table::put_if_absent(table, key, value).
 
+/// 以 version 为预期版本，匹配时写入新值，返回是否替换成功。
 compare_exchange(table: u64, key: Binary, version: u64, value: Binary): Result<bool, String> ->
     std::ordered_set_table::compare_exchange(table, key, version, value).
 
+/// 按键删除条目，返回是否发生删除。
 remove(table: u64, key: Binary): Result<bool, String> ->
     std::ordered_set_table::remove(table, key).
 
+/// 仅当条目版本等于 version 时删除，返回是否发生删除。
 remove_if_version(table: u64, key: Binary, version: u64): Result<bool, String> ->
     std::ordered_set_table::remove_if_version(table, key, version).
 
+/// 在缺键时以 initial 建立 i64 计数器，键已存在时返回 false。
 init_counter(table: u64, key: Binary, initial: i64): Result<bool, String> ->
     std::ordered_set_table::init_counter(table, key, initial).
 
+/// 按键读取 i64 计数器，缺键返回 None。
 get_counter(table: u64, key: Binary): Result<Option<i64>, String> ->
     std::ordered_set_table::get_counter(table, key).
 
+/// 对指定键的 i64 计数器原子加上有符号增量 delta，并返回新值。
 update_counter(table: u64, key: Binary, delta: i64): Result<i64, String> ->
     std::ordered_set_table::update_counter(table, key, delta).
 
