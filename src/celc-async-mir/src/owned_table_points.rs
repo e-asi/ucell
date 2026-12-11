@@ -225,19 +225,6 @@ fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> O
     Some(index)
 }
 
-pub(super) fn is_inline_point(program: &Program, name: &str) -> bool {
-    if is_table_point(name) || packet4_index(name).is_some() {
-        return true;
-    }
-    program.items.iter().any(|item| match item {
-        Item::Function(f) if f.name == name => {
-            forwarder_index(f, table_point_index).is_some()
-                || forwarder_index(f, packet4_index).is_some()
-        }
-        _ => false,
-    })
-}
-
 fn collect_helper_awaits(
     expr: &Expr,
     table_forwarders: &HashMap<String, usize>,
@@ -585,5 +572,34 @@ mod tests {
         assert_eq!(waits, ["std::net::tcp_close"]);
         let forged = ast::parse("fn __cel_owned_async_table_get()->bool{true} async fn entry()->bool{return __cel_owned_async_table_get();}").unwrap();
         assert!(lower_managed_program(&forged, "entry").is_err());
+    }
+
+    #[test]
+    fn helper_only_table_point_entry_inlines_into_single_segment() {
+        let source = ast::parse(r#"
+            async fn get_batch(t:u64, a:u64, b:u64)->Result<u64,String>{
+                i:u64=a;
+                while i<b {
+                    v=(await std::table::get(t,<<i:64/big>>))?;
+                    case v of Some(_)->begin end; None->begin return Err("missing"); end end;
+                    i+=1;
+                }
+                return Ok(i-a);
+            }
+            async fn entry(t:u64, a:u64, b:u64)->u64{
+                return case await get_batch(t,a,b) of Ok(n)->n; Err(_)->0 end;
+            }
+        "#).unwrap();
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let plan = managed.entry();
+        assert_eq!(plan.segments().len(), 1);
+        assert_eq!(plan.segments()[0].exit, SegmentExit::Complete);
+        assert!(plan.helpers().iter().any(|h| h.name == "get_batch"));
+        let helper_calls: Vec<_> = plan.helpers().iter()
+            .flat_map(|h| &h.blocks)
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match op { Op::Call { name, .. } => table_point_callee(name), _ => None })
+            .collect();
+        assert_eq!(helper_calls, ["std::table::get"]);
     }
 }

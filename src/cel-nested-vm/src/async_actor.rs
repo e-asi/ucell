@@ -94,7 +94,7 @@ impl Plan{
   }).collect();
   let inline_host_handlers:BTreeSet<u32>=handlers.iter().filter_map(|(id,exe)|{
    use celc_mir::nested::Op;
-   (sync_local_handlers.contains(id) || (owned_async::Frame::is_single_segment_complete(exe)&&
+   (sync_local_handlers.contains(id) || exe.is_direct_entry_eligible() || (owned_async::Frame::is_single_segment_complete(exe)&&
     exe.program().entry().segments()[0].function.blocks.iter().all(|block|
      block.operations.iter().all(|op|match op{
       Op::Call{name,..}|Op::CallUnit{name,..}=>celc_async_mir::owned::table_point_callee(name).is_some(),

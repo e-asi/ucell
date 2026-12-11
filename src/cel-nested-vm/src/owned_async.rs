@@ -322,9 +322,23 @@ fn touches_heap_container(func:&nested::Function)->bool{
 enum HelperKind{
  Pure=0,
  ClockOnly=1,
- TablePointBounded=2,
- TablePoint=3,
- Ineligible=4,
+ TablePointReadOnly=2,
+ TablePointBounded=3,
+ TablePoint=4,
+ Ineligible=5,
+}
+fn is_read_only_table_point(callee:&str)->bool{
+ let Some(point)=celc_async_mir::owned::table_point(callee) else{return false;};
+ match point.module{
+  "table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"scan"),
+  "ordered_set_table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"),
+  "bag_table"|"duplicate_bag_table"=>matches!(point.operation,"contains"|"count"|"len"|"whereis"),
+  "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"zrank"|"zrange"|"whereis"),
+  "ets"=>matches!(point.operation,"lookup_element_u64"|"member_u64"|"info"|"size"|"whereis"),
+  "atomic"=>matches!(point.operation,"load_u64"),
+  "process_dict"=>matches!(point.operation,"get"|"size"),
+  _=>false,
+ }
 }
 
 fn is_small_bounded_table_loop(function:&nested::Function)->bool{
@@ -449,6 +463,8 @@ impl HelperJit{
      if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
       let k=if celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
        HelperKind::ClockOnly
+      }else if is_read_only_table_point(callee){
+       HelperKind::TablePointReadOnly
       }else{
        HelperKind::TablePoint
       };
@@ -532,6 +548,8 @@ impl HelperJit{
       if let Some(callee)=celc_async_mir::owned::table_point_callee(name){
        let k=if celc_async_mir::owned::table_point(callee).is_some_and(|p|p.module=="process_clock"){
         HelperKind::ClockOnly
+       }else if is_read_only_table_point(callee){
+        HelperKind::TablePointReadOnly
        }else if bounded_table{
         HelperKind::TablePointBounded
        }else{
@@ -582,7 +600,7 @@ impl HelperJit{
   self.seg_meta.len()==1
    &&matches!(self.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete))
    &&self.seg_meta.first().is_some_and(|meta|
-    matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointBounded)
+    matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)
      &&!meta.has_print
      &&!(self.one_shot&&meta.acyclic))
  }
@@ -601,6 +619,10 @@ pub struct Executable{
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
+ pub(crate) fn is_direct_entry_eligible(&self)->bool{
+  !self.native_enabled()
+   &&self.helper_jits.get(self.program.entry().name()).is_some_and(|hj|hj.direct_segment0_eligible())
+ }
 
  /// All default Actor segments are compiled during preparation.
  #[deprecated(note="Actor JIT now starts at the first instruction and ignores promotion thresholds")]
@@ -832,13 +854,14 @@ impl Frame{
    let resolved=self.executable.as_ref()
     .and_then(|exe|exe.helper_jits.get(self.plan.name()))
     .and_then(|hj|hj.compiled_segment_arc(0))
-    .filter(|(meta,_)|matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointBounded)&&!meta.has_print)
+    .filter(|(meta,_)|matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)&&!meta.has_print)
     .map(|(meta,c)|(meta.kind,c));
    self.direct_jit=Some(resolved);
   }
   let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
   let side_effectful=*seg_kind==HelperKind::TablePointBounded;
-  if side_effectful&&send_host.is_none(){return None;}
+  let needs_host=matches!(seg_kind,HelperKind::TablePointReadOnly|HelperKind::TablePointBounded);
+  if needs_host&&send_host.is_none(){return None;}
   let seg_name=self.plan.segments()[0].function.name.as_str();
   let jit_opts=crate::eval::Options{
    max_depth:options.max_depth,
@@ -848,7 +871,7 @@ impl Frame{
    deadline:options.deadline,
    ..crate::eval::Options::default()
   };
-  let host_arg=if side_effectful{send_host}else{None};
+  let host_arg=if needs_host{send_host}else{None};
   let quantum_limit=(!side_effectful).then_some(u64::from(budget));
   let outcome=compiled.run_with_host_split(
    seg_name,state,args,&jit_opts,host_arg,false,quantum_limit,
@@ -1239,6 +1262,7 @@ impl Frame{
       let kind_ok=match seg_kind{
        HelperKind::Pure=>true,
        HelperKind::ClockOnly=>send_host.is_some(),
+       HelperKind::TablePointReadOnly=>send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some(),
        HelperKind::TablePoint=>send_host.is_some(),
        HelperKind::Ineligible=>false,
