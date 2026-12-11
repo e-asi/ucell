@@ -1180,6 +1180,39 @@ impl State{
      },
      _ =>(None,&[]),
     };
+    if let Some(name) = call_name {
+     if arguments.len() == 2 && (name == "keysort" || name.ends_with("__keysort")) {
+      fn strip_group(mut e: &Expr) -> &Expr {
+       while let Expr::Group(inner) = e { e = inner; }
+       e
+      }
+      let target_suffix = match strip_group(&arguments[0]) {
+       Expr::Integer(1) | Expr::UnsignedInteger(1) => Some("keysort_first_result"),
+       Expr::Integer(2) | Expr::UnsignedInteger(2) => Some("keysort_second_result"),
+       Expr::Integer(_) | Expr::UnsignedInteger(_) => Some("keysort_invalid_pos"),
+       _ => None,
+      };
+      if let Some(suffix) = target_suffix {
+       let prefix = &name[..name.len() - "keysort".len()];
+       let target_name = format!("{prefix}{suffix}");
+       if self.templates.contains_key(&target_name) {
+        let inner_callee = if explicit_type_args.is_empty() {
+         Expr::Variable(target_name)
+        } else {
+         Expr::Typed {
+          ty: Type { name: target_name.clone(), arguments: explicit_type_args.to_vec() },
+          expression: Box::new(Expr::Variable(target_name)),
+         }
+        };
+        let inner_call = Expr::Call {
+         callee: Box::new(inner_callee),
+         arguments: vec![arguments[1].clone()],
+        };
+        return self.expr(&inner_call, locals, expected);
+       }
+      }
+     }
+    }
     let inferred_list=if call_name==Some(LINKED_BUILD)&&expected.is_none(){
      Some(self.infer_list_link(arguments,locals).ok_or_else(||Error(
       "cannot infer list element type; provide List<T> context".into()

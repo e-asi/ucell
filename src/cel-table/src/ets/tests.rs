@@ -662,3 +662,53 @@ fn seqlock_versioned_read_never_pairs_new_value_with_old_version() {
     }
     writer.join().unwrap();
 }
+
+#[test]
+fn set_select_page_single_shard_linear_pagination_and_mutation_invalidation() {
+    let schema = Arc::new(RowSchema::new(
+        &[
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Fixed(ScalarKind::U64),
+        ],
+        0,
+    ));
+    let set = EtsSet::with_shards(schema, 1);
+    let total = 4_000u64;
+    for k in 0..total {
+        assert!(set.insert(RowPayload::InlineFixed([k, k * 10, 0, 0])));
+    }
+
+    // Full pagination with small page size (8) should visit every key exactly once.
+    let mut seen = std::collections::HashSet::with_capacity(total as usize);
+    let mut cursor = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = set.select_page(&RowFilter::True, 8, cursor);
+        pages += 1;
+        for row in page.rows {
+            let k = row.fixed_at(0);
+            assert_eq!(row.fixed_at(1), k * 10);
+            assert!(seen.insert(k), "duplicate key {k} in select_page");
+        }
+        match page.continuation {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), total as usize);
+    assert_eq!(pages, (total / 8) as usize);
+
+    // Mid-pagination mutation must invalidate cached shard snapshot immediately.
+    let first_page = set.select_page(&RowFilter::True, 8, 0);
+    let cont = first_page.continuation.expect("expected continuation cursor");
+    // Mutate all remaining keys via read-lock seqlock fast path.
+    for k in 0..total {
+        assert_eq!(set.update_element_u64_col(k, 1, k * 10 + 7), Some(true));
+    }
+    let second_page = set.select_page(&RowFilter::True, 8, cont);
+    assert!(!second_page.rows.is_empty());
+    for row in second_page.rows {
+        let k = row.fixed_at(0);
+        assert_eq!(row.fixed_at(1), k * 10 + 7, "stale cached row returned after update_element");
+    }
+}

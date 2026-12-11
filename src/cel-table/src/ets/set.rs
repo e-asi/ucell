@@ -30,6 +30,8 @@ struct SetShard {
     approx_bytes: u64,
     has_tombstones: bool,
     next_version: AtomicU64,
+    /// Monotonic mutation counter used to validate/invalidate `select_page` shard snapshots.
+    mutation_epoch: AtomicU64,
 }
 
 impl SetShard {
@@ -40,7 +42,19 @@ impl SetShard {
             approx_bytes: 0,
             has_tombstones: false,
             next_version: AtomicU64::new(1),
+            mutation_epoch: AtomicU64::new(1),
         }
+    }
+
+    #[inline(always)]
+    fn bump_epoch_mut(&mut self) {
+        let e = self.mutation_epoch.get_mut();
+        *e = e.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    fn bump_epoch_atomic(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[inline(always)]
@@ -73,6 +87,7 @@ impl SetShard {
         }
         self.table.retain(|e| !e.is_tombstone());
         self.has_tombstones = false;
+        self.bump_epoch_mut();
     }
 }
 
@@ -84,6 +99,13 @@ pub struct SetCursor {
     pub index: usize,
 }
 
+struct CachedShardPage {
+    shard_idx: usize,
+    epoch: u64,
+    /// 1-to-1 with `shard.table.iter().enumerate()`; `None` marks a tombstone.
+    entries: Vec<Option<RowPayload>>,
+}
+
 pub struct EtsSet {
     schema: Arc<RowSchema>,
     shards: Box<[AlignedSetShard]>,
@@ -91,6 +113,9 @@ pub struct EtsSet {
     hasher: FastBuildHasher,
     seed: u64,
     fix_count: AtomicU32,
+    /// Lazily populated single-shard snapshot cache for O(1) cursor positioning in `select_page`.
+    /// Never touched by `lookup` / `insert` / `delete` / `update_element` hot paths.
+    page_cache: std::sync::Mutex<Option<CachedShardPage>>,
 }
 
 impl EtsSet {
@@ -117,6 +142,7 @@ impl EtsSet {
             hasher,
             seed,
             fix_count: AtomicU32::new(0),
+            page_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -263,6 +289,7 @@ impl EtsSet {
         let prev = existing.lock_seqlock();
         existing.row.fixed_atomic(val_slot as usize).store(val, Ordering::Release);
         existing.commit_seqlock(prev, &shard.next_version);
+        shard.bump_epoch_atomic();
         Some(true)
     }
 
@@ -306,6 +333,7 @@ impl EtsSet {
                     _ => return Err(()),
                 };
                 cell.store(next_i64 as u64, Ordering::Release);
+                shard.bump_epoch_atomic();
                 Ok(next_i64)
             })
             .ok()
@@ -326,6 +354,7 @@ impl EtsSet {
         let row = RowPayload::from_inline_fixed(cols);
         const INLINE_FIXED_BYTES: u64 = std::mem::size_of::<RowEntry>() as u64;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         if let Some(existing) =
             shard.table.find_mut(h, |e| e.hash == h && e.row.fixed_at(ks) == key)
@@ -352,6 +381,7 @@ impl EtsSet {
         let h = self.hash_row(&row);
         let new_bytes = row.approx_bytes() as u64;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         if let Some(existing) =
@@ -380,6 +410,7 @@ impl EtsSet {
         let h = self.hash_row(&row);
         let new_bytes = row.approx_bytes() as u64;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         if let Some(existing) =
@@ -452,6 +483,7 @@ impl EtsSet {
         let h = self.hash_row(&row);
         let new_bytes = row.approx_bytes() as u64;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         let Some(existing) =
@@ -525,9 +557,11 @@ impl EtsSet {
             let prev = existing.lock_seqlock();
             existing.row.fixed_atomic(slot as usize).store(*v, Ordering::Release);
             existing.commit_seqlock(prev, &shard.next_version);
+        shard.bump_epoch_atomic();
             return Ok(true);
         }
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         let Some(existing) = shard
@@ -563,6 +597,7 @@ impl EtsSet {
         }
         let h = self.hash_key_ref(key)?;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         let Some(existing) = shard
@@ -598,9 +633,13 @@ impl EtsSet {
         else {
             return Err(EtsError::KeyNotFound);
         };
-        existing.try_seqlock_write(&shard.next_version, || {
+        let res = existing.try_seqlock_write(&shard.next_version, || {
             existing.row.apply_counter_atomic(schema, op)
-        })
+        });
+        if res.is_ok() {
+            shard.bump_epoch_atomic();
+        }
+        res
     }
 
     /// Atomic multi-column counter update with optional `default_row` inserted when key is absent
@@ -622,10 +661,12 @@ impl EtsSet {
                 let next = existing.try_seqlock_write(&shard.next_version, || {
                     existing.row.apply_counter_atomic(schema, ops[0])
                 })?;
+                shard.bump_epoch_atomic();
                 return Ok(vec![next]);
             }
         }
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
 
@@ -673,6 +714,7 @@ impl EtsSet {
         let h = self.hash_key_ref(key)?;
         let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         if fixed {
@@ -713,6 +755,7 @@ impl EtsSet {
         let h = self.hash_row(row);
         let fixed = self.fix_count.load(Ordering::Acquire) > 0;
         let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
         let shard = &mut *shard_guard;
         let schema = &self.schema;
         if fixed {
@@ -747,6 +790,7 @@ impl EtsSet {
         let mut removed = 0usize;
         for s in self.shards.iter() {
             let mut shard = s.0.write();
+            if shard.live > 0 || shard.has_tombstones { shard.bump_epoch_mut(); }
             removed += shard.live;
             shard.table.clear();
             shard.live = 0;
@@ -860,6 +904,9 @@ impl EtsSet {
     }
 
     /// Pushed-down paginated filter with a stateless continuation cursor (`cursor == 0` starts at shard 0).
+    /// Uses a lazy per-shard epoch-validated snapshot cache so multi-page traversal over large shards
+    /// achieves O(1) cursor positioning (O(m) total instead of O(m^2 / page_size)) without affecting
+    /// `lookup` / `insert` / `delete` hot paths.
     pub fn select_page(&self, filter: &RowFilter, limit: usize, cursor: u64) -> super::SelectPage {
         let mut out = Vec::new();
         if limit == 0 {
@@ -872,19 +919,94 @@ impl EtsSet {
         for s_idx in start_shard..shard_count {
             let shard = self.shards[s_idx].0.read();
             let skip = if s_idx == start_shard { start_offset } else { 0 };
-            let mut iter = shard.table.iter().enumerate().skip(skip).peekable();
-            while let Some((entry_idx, entry)) = iter.next() {
-                if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
-                    out.push(entry.row.to_payload());
-                    if out.len() >= limit {
-                        let next_cursor = if iter.peek().is_some() {
-                            Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
-                        } else if s_idx + 1 < shard_count {
-                            Some(((s_idx + 1) as u64) << 32)
-                        } else {
-                            None
-                        };
-                        return super::SelectPage { rows: out, continuation: next_cursor };
+            let table_len = shard.table.len();
+            if skip >= table_len {
+                continue;
+            }
+            // Small shards that fit completely in the remaining page budget take the zero-allocation path.
+            if skip == 0 && table_len <= limit - out.len() {
+                for entry in shard.table.iter() {
+                    if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
+                        out.push(entry.row.to_payload());
+                        if out.len() >= limit {
+                            let next_cursor = if s_idx + 1 < shard_count {
+                                Some(((s_idx + 1) as u64) << 32)
+                            } else {
+                                None
+                            };
+                            return super::SelectPage { rows: out, continuation: next_cursor };
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let epoch = shard.mutation_epoch.load(Ordering::Acquire);
+            // Try O(1) indexed lookup from cached shard snapshot if epoch matches.
+            {
+                let mut cache_guard = self.page_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = cache_guard.as_ref() {
+                    if cached.shard_idx == s_idx && cached.epoch == epoch {
+                        let total = cached.entries.len();
+                        for (rel_idx, maybe_row) in cached.entries[skip..].iter().enumerate() {
+                            let entry_idx = skip + rel_idx;
+                            if let Some(row) = maybe_row {
+                                if filter.matches(schema, row) {
+                                    out.push(row.clone());
+                                    if out.len() >= limit {
+                                        let next_cursor = if entry_idx + 1 < total {
+                                            Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                                        } else {
+                                            *cache_guard = None;
+                                            if s_idx + 1 < shard_count {
+                                                Some(((s_idx + 1) as u64) << 32)
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        return super::SelectPage { rows: out, continuation: next_cursor };
+                                    }
+                                }
+                            }
+                        }
+                        *cache_guard = None;
+                        continue;
+                    }
+                }
+            }
+
+            // Cache miss or stale epoch: materialize this shard once in O(m_s) so subsequent
+            // pages within this shard index in O(1).
+            let mut entries = Vec::with_capacity(table_len);
+            for entry in shard.table.iter() {
+                if entry.is_tombstone() {
+                    entries.push(None);
+                } else {
+                    entries.push(Some(entry.row.to_payload()));
+                }
+            }
+            let total = entries.len();
+            for (rel_idx, maybe_row) in entries[skip..].iter().enumerate() {
+                let entry_idx = skip + rel_idx;
+                if let Some(row) = maybe_row {
+                    if filter.matches(schema, row) {
+                        out.push(row.clone());
+                        if out.len() >= limit {
+                            let next_cursor = if entry_idx + 1 < total {
+                                let mut cache_guard = self.page_cache.lock().unwrap_or_else(|e| e.into_inner());
+                                *cache_guard = Some(CachedShardPage {
+                                    shard_idx: s_idx,
+                                    epoch,
+                                    entries,
+                                });
+                                Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                            } else if s_idx + 1 < shard_count {
+                                Some(((s_idx + 1) as u64) << 32)
+                            } else {
+                                None
+                            };
+                            return super::SelectPage { rows: out, continuation: next_cursor };
+                        }
                     }
                 }
             }
@@ -943,6 +1065,7 @@ impl EtsSet {
         for s in self.shards.iter() {
             let mut shard = s.0.write();
             let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+            shard.bump_epoch_mut();
             let mut local_freed = 0u64;
             if fixed {
                 let mut local_del = 0usize;

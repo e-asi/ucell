@@ -310,15 +310,29 @@ pub fn check_project_incremental(
     let mut diagnostics = Vec::new();
     let mut checked = 0usize;
     let mut cached = 0usize;
+    let mut parse_cache = super::ParsedModuleCache::default();
 
     for (name, path) in &discovered {
-        let linked = if name == &cfg.entry {
-            super::load_memory_image(&sources, name, false)
+        let prev_fp = if force {
+            None
         } else {
-            super::load_memory_library(&sources, name)
+            prev_cache.get(name).map(String::as_str)
         };
-        let (program, loaded) = match linked {
-            Ok(pair) => pair,
+        let loaded = super::load_memory_for_check(
+            &sources,
+            &mut parse_cache,
+            name,
+            name == &cfg.entry,
+            prev_fp,
+            |deps| transitive_fingerprint(deps, &sources),
+        );
+        let (program, fp) = match loaded {
+            Ok(super::MemoryCheckLoad::Cached(fp)) => {
+                cached += 1;
+                next_cache.insert(name.clone(), fp);
+                continue;
+            }
+            Ok(super::MemoryCheckLoad::Ready { program, fingerprint }) => (program, fingerprint),
             Err(err) => {
                 checked += 1;
                 diagnostics.push(CheckDiagnostic {
@@ -329,12 +343,6 @@ pub fn check_project_incremental(
                 continue;
             }
         };
-        let fp = transitive_fingerprint(&loaded, &sources);
-        if !force && prev_cache.get(name) == Some(&fp) {
-            cached += 1;
-            next_cache.insert(name.clone(), fp);
-            continue;
-        }
         checked += 1;
         match check(program) {
             Ok(()) => {

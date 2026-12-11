@@ -169,6 +169,7 @@ pub fn library(
         root: None,
         directories: directories.to_vec(),
         in_memory: package,
+        parse_cache: None,
         visiting: Default::default(),
         loaded: Default::default(),
         modules: Vec::new(),

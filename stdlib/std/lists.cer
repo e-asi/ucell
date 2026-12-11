@@ -490,12 +490,30 @@ sort<T>(before: Fn<T, T, bool>, xs: Vec<T>): Vec<T> ->
     },
     xs.
 
+/// 按类型化二元组的第 1 个字段稳定排序（仅要求 K 可比较，V 可为任意载荷）。
+keysort_first<K, V>(xs: Vec<{K, V}>): Vec<{K, V}> ->
+    sort(fn (a: {K, V}, b: {K, V}): bool -> {x, _} = a, {y, _} = b, x <= y end, xs).
+
+/// 按类型化二元组的第 2 个字段稳定排序（仅要求 V 可比较，K 可为任意载荷）。
+keysort_second<K, V>(xs: Vec<{K, V}>): Vec<{K, V}> ->
+    sort(fn (a: {K, V}, b: {K, V}): bool -> {_, x} = a, {_, y} = b, x <= y end, xs).
+
+/// 内部包装：返回 Result 供单态化常量下标特化复用，避免无类型标注的 case 缺少 Result 期望类型。
+keysort_first_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
+    Ok(keysort_first(xs)).
+
+keysort_second_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
+    Ok(keysort_second(xs)).
+
+keysort_invalid_pos<K, V>(_xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
+    Err("pair field index must be 1 or 2").
+
 /// 按类型化二元组的第 1 或第 2 个字段稳定排序，其他下标返回 Err。
 keysort<K, V>(position: u64, xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
     case position of
-        1 -> Ok(sort(fn (a: {K, V}, b: {K, V}): bool -> {x, _} = a, {y, _} = b, x <= y end, xs));
-        2 -> Ok(sort(fn (a: {K, V}, b: {K, V}): bool -> {_, x} = a, {_, y} = b, x <= y end, xs));
-        _ -> Err("pair field index must be 1 or 2")
+        1 -> keysort_first_result(xs);
+        2 -> keysort_second_result(xs);
+        _ -> keysort_invalid_pos(xs)
     end.
 
 /// 返回 Vec 中的元素数量，为常量时间。

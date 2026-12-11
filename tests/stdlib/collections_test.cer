@@ -107,3 +107,33 @@ test_merge_sort_odd_length_and_duplicates(): bool ->
         i += 1;
     },
     len(sorted) == 65 andalso len(lists:usort(values)) == 7 andalso sorted[0] == 0 andalso sorted[64] == 6.
+
+struct KeysortPayload { tag: String, val: i64 }
+
+test_lists_keysort_non_comparable_payload(): bool ->
+    xs: Vec<{u64, KeysortPayload}> = vec:new(),
+    vec:push(xs, {3, KeysortPayload { tag: "c", val: 30 }}),
+    vec:push(xs, {1, KeysortPayload { tag: "a", val: 10 }}),
+    vec:push(xs, {2, KeysortPayload { tag: "b", val: 20 }}),
+    ys: Vec<{KeysortPayload, u64}> = vec:new(),
+    vec:push(ys, {KeysortPayload { tag: "y", val: 200 }, 20}),
+    vec:push(ys, {KeysortPayload { tag: "x", val: 100 }, 10}),
+    ok1 = case lists:keysort(1, clone(xs)) of
+        Ok(sorted) ->
+            {k0, p0} = clone(sorted[0]),
+            {k2, p2} = clone(sorted[2]),
+            k0 == 1 andalso p0.val == 10 andalso k2 == 3 andalso p2.val == 30;
+        Err(_) -> false
+    end,
+    ok2 = case lists:keysort(2, ys) of
+        Ok(sorted) ->
+            {p0, k0} = clone(sorted[0]),
+            {p1, k1} = clone(sorted[1]),
+            k0 == 10 andalso p0.val == 100 andalso k1 == 20 andalso p1.val == 200;
+        Err(_) -> false
+    end,
+    ok3 = case lists:keysort(3, xs) of
+        Ok(_) -> false;
+        Err(_) -> true
+    end,
+    ok1 andalso ok2 andalso ok3.
