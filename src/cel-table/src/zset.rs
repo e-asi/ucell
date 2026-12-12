@@ -55,9 +55,15 @@ impl PartialOrd for OrderedScore {
 }
 
 impl Ord for OrderedScore {
-    #[inline]
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
+        if self.0 < other.0 {
+            Ordering::Less
+        } else if self.0 > other.0 {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
     }
 }
 
@@ -168,50 +174,123 @@ impl TreapNode {
 
     #[inline(always)]
     fn cmp_key(&self, score: OrderedScore, member: &[u8]) -> Ordering {
-        self.score
-            .cmp(&score)
-            .then_with(|| self.member.as_slice().cmp(member))
-    }
-
-    fn split(nodes: &mut [Self], root: u32, score: OrderedScore, member: &[u8]) -> (u32, u32) {
-        if root == NONE {
-            return (NONE, NONE);
-        }
-        if nodes[root as usize].cmp_key(score, member) == Ordering::Less {
-            let right = nodes[root as usize].right;
-            let (rl, rr) = Self::split(nodes, right, score, member);
-            Self::set_right(nodes, root, rl);
-            Self::update(nodes, root);
-            (root, rr)
+        if self.score.0 < score.0 {
+            Ordering::Less
+        } else if self.score.0 > score.0 {
+            Ordering::Greater
         } else {
-            let left = nodes[root as usize].left;
-            let (ll, lr) = Self::split(nodes, left, score, member);
-            Self::set_left(nodes, root, lr);
-            Self::update(nodes, root);
-            (ll, root)
+            self.member.cmp_slice(member)
         }
     }
 
-    fn merge(nodes: &mut [Self], a: u32, b: u32) -> u32 {
+    fn split(nodes: &mut [Self], mut cur: u32, score: OrderedScore, member: &[u8]) -> (u32, u32) {
+        let mut left_root = NONE;
+        let mut left_tail = NONE;
+        let mut right_root = NONE;
+        let mut right_tail = NONE;
+        while cur != NONE {
+            if nodes[cur as usize].cmp_key(score, member) == Ordering::Less {
+                let next = nodes[cur as usize].right;
+                if left_tail == NONE {
+                    left_root = cur;
+                    nodes[cur as usize].parent = NONE;
+                } else {
+                    nodes[left_tail as usize].right = cur;
+                    nodes[cur as usize].parent = left_tail;
+                }
+                left_tail = cur;
+                cur = next;
+            } else {
+                let next = nodes[cur as usize].left;
+                if right_tail == NONE {
+                    right_root = cur;
+                    nodes[cur as usize].parent = NONE;
+                } else {
+                    nodes[right_tail as usize].left = cur;
+                    nodes[cur as usize].parent = right_tail;
+                }
+                right_tail = cur;
+                cur = next;
+            }
+        }
+        if left_tail != NONE {
+            nodes[left_tail as usize].right = NONE;
+            let mut p = left_tail;
+            while p != NONE {
+                Self::update(nodes, p);
+                p = nodes[p as usize].parent;
+            }
+        }
+        if right_tail != NONE {
+            nodes[right_tail as usize].left = NONE;
+            let mut p = right_tail;
+            while p != NONE {
+                Self::update(nodes, p);
+                p = nodes[p as usize].parent;
+            }
+        }
+        (left_root, right_root)
+    }
+
+    fn merge(nodes: &mut [Self], mut a: u32, mut b: u32) -> u32 {
         if a == NONE {
+            if b != NONE {
+                nodes[b as usize].parent = NONE;
+            }
             return b;
         }
         if b == NONE {
+            nodes[a as usize].parent = NONE;
             return a;
         }
-        if nodes[a as usize].priority >= nodes[b as usize].priority {
-            let a_right = nodes[a as usize].right;
-            let merged = Self::merge(nodes, a_right, b);
-            Self::set_right(nodes, a, merged);
-            Self::update(nodes, a);
-            a
-        } else {
-            let b_left = nodes[b as usize].left;
-            let merged = Self::merge(nodes, a, b_left);
-            Self::set_left(nodes, b, merged);
-            Self::update(nodes, b);
-            b
+        let mut root = NONE;
+        let mut tail = NONE;
+        let mut tail_went_right = false;
+        while a != NONE && b != NONE {
+            if nodes[a as usize].priority >= nodes[b as usize].priority {
+                let next_a = nodes[a as usize].right;
+                if tail == NONE {
+                    root = a;
+                    nodes[a as usize].parent = NONE;
+                } else if tail_went_right {
+                    nodes[tail as usize].right = a;
+                    nodes[a as usize].parent = tail;
+                } else {
+                    nodes[tail as usize].left = a;
+                    nodes[a as usize].parent = tail;
+                }
+                tail = a;
+                tail_went_right = true;
+                a = next_a;
+            } else {
+                let next_b = nodes[b as usize].left;
+                if tail == NONE {
+                    root = b;
+                    nodes[b as usize].parent = NONE;
+                } else if tail_went_right {
+                    nodes[tail as usize].right = b;
+                    nodes[b as usize].parent = tail;
+                } else {
+                    nodes[tail as usize].left = b;
+                    nodes[b as usize].parent = tail;
+                }
+                tail = b;
+                tail_went_right = false;
+                b = next_b;
+            }
         }
+        let rem = if a != NONE { a } else { b };
+        if tail_went_right {
+            Self::set_right(nodes, tail, rem);
+        } else {
+            Self::set_left(nodes, tail, rem);
+        }
+        let mut p = tail;
+        while p != NONE {
+            Self::update(nodes, p);
+            p = nodes[p as usize].parent;
+        }
+        root
     }
 
     fn insert(
@@ -222,29 +301,39 @@ impl TreapNode {
         member: &[u8],
         priority: u64,
     ) -> u32 {
-        if root == NONE {
-            nodes[new_idx as usize].parent = NONE;
-            return new_idx;
+        let mut cur = root;
+        let mut parent = NONE;
+        let mut went_right = false;
+        while cur != NONE && priority < nodes[cur as usize].priority {
+            nodes[cur as usize].size += 1;
+            parent = cur;
+            if nodes[cur as usize].cmp_key(score, member) == Ordering::Less {
+                cur = nodes[cur as usize].right;
+                went_right = true;
+            } else {
+                cur = nodes[cur as usize].left;
+                went_right = false;
+            }
         }
-        if priority >= nodes[root as usize].priority {
-            let (l, r) = Self::split(nodes, root, score, member);
-            Self::set_left(nodes, new_idx, l);
-            Self::set_right(nodes, new_idx, r);
-            Self::update(nodes, new_idx);
-            nodes[new_idx as usize].parent = NONE;
-            return new_idx;
-        }
-        if nodes[root as usize].cmp_key(score, member) == Ordering::Less {
-            let right = nodes[root as usize].right;
-            let new_right = Self::insert(nodes, right, new_idx, score, member, priority);
-            Self::set_right(nodes, root, new_right);
+        let (l, r) = if cur != NONE {
+            Self::split(nodes, cur, score, member)
         } else {
-            let left = nodes[root as usize].left;
-            let new_left = Self::insert(nodes, left, new_idx, score, member, priority);
-            Self::set_left(nodes, root, new_left);
+            (NONE, NONE)
+        };
+        Self::set_left(nodes, new_idx, l);
+        Self::set_right(nodes, new_idx, r);
+        Self::update(nodes, new_idx);
+        if parent == NONE {
+            nodes[new_idx as usize].parent = NONE;
+            new_idx
+        } else {
+            if went_right {
+                Self::set_right(nodes, parent, new_idx);
+            } else {
+                Self::set_left(nodes, parent, new_idx);
+            }
+            root
         }
-        Self::update(nodes, root);
-        root
     }
 
     /// Detach known node `idx` directly via `parent` links (zero key comparisons).
