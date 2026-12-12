@@ -146,18 +146,24 @@ pub struct CallReport{
 pub(crate) fn validate_local_value(shape:&celc_mir::sum_layout::ValueShape,value:&Value)->Result<(),Fault>{
  shape.validate_verified_value(value).map_err(|e|invalid(e.0))
 }
-pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,report:Arc<Mutex<CallReport>>}
+enum InvocationReport{Ready(CallReport),Shared(Arc<Mutex<CallReport>>)}
+pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,report:InvocationReport}
 impl Invocation{
- pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}
+ pub fn report(&self)->CallReport{
+  match &self.report{
+   InvocationReport::Ready(report)=>report.clone(),
+   InvocationReport::Shared(report)=>crate::lock(report).clone(),
+  }
+ }
  pub(crate) fn completed(wire:WireValue,report:CallReport)->Self{
   let (tx,receiver)=mpsc::channel();
   let _=tx.send(Ok(wire));
-  Self{receiver,report:Arc::new(Mutex::new(report))}
+  Self{receiver,report:InvocationReport::Ready(report)}
  }
  pub(crate) fn failed(fault:Fault,report:CallReport)->Self{
   let (tx,receiver)=mpsc::channel();
   let _=tx.send(Err(fault));
-  Self{receiver,report:Arc::new(Mutex::new(report))}
+  Self{receiver,report:InvocationReport::Ready(report)}
  }
 }
 pub(crate) struct LocalInvocation{pub receiver:mpsc::Receiver<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
@@ -702,7 +708,7 @@ impl Actor{
   let call=VmActorCall::new(handler,arguments,sender);
   #[cfg(windows)]
   let call={let mut call=call;call.reply.note_caller_cpu();call};
-  Ok((Invocation{receiver,report:Arc::clone(&report)},Queued{
+  Ok((Invocation{receiver,report:InvocationReport::Shared(Arc::clone(&report))},Queued{
    call,direct_args:None,bytes,options,report:Some(report),reservation
   }))
  }
@@ -868,7 +874,7 @@ impl Actor{
      #[cfg(feature="actor-profile")] timing:None,
     }));
     self.flush_hot_state();
-    Ok(Some((Invocation{receiver,report},false,true)))
+    Ok(Some((Invocation{receiver,report:InvocationReport::Shared(report)},false,true)))
    }
    SyncLocalOutcome::Fallback=>Ok(None),
   }

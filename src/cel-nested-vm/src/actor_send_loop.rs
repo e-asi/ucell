@@ -266,55 +266,97 @@ pub(super) fn poll(f: &mut Frame, budget: u32, host: Option<&dyn DirectSendHost>
     let start = r.index;
     let peak = r.plan.peak(r.count);
     // The slice-local route (and any release ticket) is dropped even on yield.
-    let mut attempted = false;
-    let mut bound = None;
-    while q > 0 && r.index < r.count {
+    if q > 0 && r.index < r.count {
         if let Err(error) = f.charge(1) {
             effect_cursor(f);
-            if start != r.index {
-                f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak)
-            }
             return Some(f.fail(error));
         }
         f.stats.steps += 1;
-        let res = (|| {
-            let h = host
-                .ok_or_else(|| Fault::InvalidValue("local Actor driver is not attached".into()))?;
-            if !attempted {
-                attempted = true;
-                bound = h.bind_scalar_send(&r.plan.callee, r.domain, r.slot, &f.options)?;
+        let h = match host {
+            Some(h) => h,
+            None => {
+                effect_cursor(f);
+                return Some(f.fail(Error::Machine(Fault::InvalidValue(
+                    "local Actor driver is not attached".into(),
+                ))));
             }
-            if let Some(route) = &mut bound {
-                route.send(r.plan.payload)
-            } else {
-                h.send_inline(
+        };
+        let payload = r.plan.payload;
+        let mut bound = match h.bind_scalar_send(&r.plan.callee, r.domain, r.slot, &f.options) {
+            Ok(b) => b,
+            Err(error) => {
+                effect_cursor(f);
+                return Some(f.fail(Error::Machine(error)));
+            }
+        };
+        if let Some(route) = &mut bound {
+            if let Err(error) = route.send(payload) {
+                effect_cursor(f);
+                return Some(f.fail(Error::Machine(error)));
+            }
+            r.index += 1;
+            q -= 1;
+            if route.congested() {
+                q = 0;
+            }
+            while q > 0 && r.index < r.count {
+                if let Err(error) = f.charge(1) {
+                    effect_cursor(f);
+                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                    return Some(f.fail(error));
+                }
+                f.stats.steps += 1;
+                if let Err(error) = route.send(payload) {
+                    effect_cursor(f);
+                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                    return Some(f.fail(Error::Machine(error)));
+                }
+                r.index += 1;
+                q -= 1;
+                if route.congested() {
+                    q = 0;
+                    break;
+                }
+            }
+            if let Err(error) = route.finish() {
+                effect_cursor(f);
+                f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                return Some(f.fail(Error::Machine(error)));
+            }
+        } else {
+            if let Err(error) = h.send_inline(
+                &r.plan.callee,
+                r.domain,
+                r.slot,
+                DirectArgs::One(Value::U64(payload)),
+                &f.options,
+            ) {
+                effect_cursor(f);
+                return Some(f.fail(Error::Machine(error)));
+            }
+            r.index += 1;
+            q -= 1;
+            while q > 0 && r.index < r.count {
+                if let Err(error) = f.charge(1) {
+                    effect_cursor(f);
+                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                    return Some(f.fail(error));
+                }
+                f.stats.steps += 1;
+                if let Err(error) = h.send_inline(
                     &r.plan.callee,
                     r.domain,
                     r.slot,
-                    DirectArgs::One(Value::U64(r.plan.payload)),
+                    DirectArgs::One(Value::U64(payload)),
                     &f.options,
-                )
+                ) {
+                    effect_cursor(f);
+                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                    return Some(f.fail(Error::Machine(error)));
+                }
+                r.index += 1;
+                q -= 1;
             }
-        })();
-        if let Err(error) = res {
-            effect_cursor(f);
-            if start != r.index {
-                f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak)
-            }
-            return Some(f.fail(Error::Machine(error)));
-        }
-        r.index += 1;
-        q -= 1;
-        if bound.as_ref().is_some_and(|route| route.congested()) {
-            q = 0;
-            break;
-        }
-    }
-    if let Some(route) = &mut bound {
-        if let Err(error) = route.finish() {
-            effect_cursor(f);
-            f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
-            return Some(f.fail(Error::Machine(error)));
         }
     }
     if q > 0 {

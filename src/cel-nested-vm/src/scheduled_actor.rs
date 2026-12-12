@@ -715,7 +715,7 @@ impl LocalCall{
 /// Dropping a call handle does not undo an admitted operation. Use cancel()
 /// to synchronously retire a queued or parked call and wake later messages.
 pub struct Call{
- invocation:crate::async_actor::Invocation,cancel:Arc<AtomicBool>,actor:Weak<ScheduledActor>,isolated:bool,
+ invocation:crate::async_actor::Invocation,cancel:Option<Arc<AtomicBool>>,actor:Weak<ScheduledActor>,isolated:bool,
  scope:Option<(Arc<crate::owned_async::SharedBudget>,Weak<Owner>)>,
  control:bool,
 }
@@ -735,8 +735,10 @@ impl Call{
  }
  pub fn cancel(&self){
   self.finish_scope();
-  self.cancel.store(true,Ordering::Release);
-  if let Some(actor)=self.actor.upgrade(){actor.cancel(&self.cancel);}
+  if let Some(cancel)=&self.cancel{
+   cancel.store(true,Ordering::Release);
+   if let Some(actor)=self.actor.upgrade(){actor.cancel(cancel);}
+  }
  }
 }
 pub struct ReplyReceiver{receiver:mpsc::Receiver<Result<WireValue,Fault>>}
@@ -850,7 +852,12 @@ impl ScheduledActor{
  }
  pub fn statistics(&self)->crate::eval::Stats{lock(&self.state).core.statistics()}
  pub fn try_call(&self,handler:u32,arguments:Vec<Value>)->Result<Call,Rejected>{
-  self.try_call_with_options(handler,arguments,self.env.defaults.as_ref().clone())
+  let defaults=self.env.defaults.as_ref();
+  if self.mailbox_quota.is_none()&&defaults.shared.is_none()&&defaults.deadline.is_none()&&defaults.cancel.is_none(){
+   let _gate=match self.env.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
+   return self.admit_ordered_host(handler,arguments,defaults);
+  }
+  self.try_call_with_options(handler,arguments,defaults.clone())
  }
  /// Per-call cancellation is owned by the returned handle. A raw shared
  /// atomic flag cannot notify a parked Actor, so supplied flags are rejected.
@@ -909,7 +916,7 @@ impl ScheduledActor{
  // Ordinary unscoped host calls to unbounded mailboxes publish their
  // position, not a copy of all older direct sends. All other admission
  // modes keep the established (including finite reservation) path.
- fn admit_ordered_host(&self,handler:u32,arguments:Vec<Value>,options:&mut Options)->Result<Call,Rejected>{
+ fn admit_ordered_host(&self,handler:u32,arguments:Vec<Value>,options:&Options)->Result<Call,Rejected>{
   let mut state=lock(&self.state);
   if state.closed||state.stopping||!state.ready{
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("Actor initialization has not completed")},arguments});
@@ -923,8 +930,7 @@ impl ScheduledActor{
    if let Some(invocation)=state.core.try_inline_scalar_wire_reply(handler,&arguments,options){
     self.env.trace.record(self.id,"admit",Some(handler));
     self.env.trace.record(self.id,"complete",Some(handler));
-    let cancel=Arc::new(AtomicBool::new(false));
-    return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+    return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
    }
    if state.core.is_sync_local_handler(handler){
     match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,None){
@@ -932,8 +938,8 @@ impl ScheduledActor{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
       if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
-      let cancel=Arc::new(AtomicBool::new(false));
-      return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+      let (cancel,actor)=if yielded{(Some(Arc::new(AtomicBool::new(false))),self.this.clone())}else{(None,Weak::new())};
+      return Ok(Call{invocation,cancel,actor,isolated:self.isolated,scope:None,control:false});
      }
      Ok(None)=>{}
      Err(fault)=>return Err(Rejected{fault,arguments}),
@@ -950,8 +956,8 @@ impl ScheduledActor{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
       if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
-      let cancel=Arc::new(AtomicBool::new(false));
-      return Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false});
+      let (cancel,actor)=if yielded{(Some(Arc::new(AtomicBool::new(false))),self.this.clone())}else{(None,Weak::new())};
+      return Ok(Call{invocation,cancel,actor,isolated:self.isolated,scope:None,control:false});
      }
      Ok(None)=>{}
      Err(fault)=>return Err(Rejected{fault,arguments}),
@@ -959,9 +965,11 @@ impl ScheduledActor{
    }
   }
   let key=if pending{match fresh(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
-  let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
+  let cancel=Arc::new(AtomicBool::new(false));
+  let mut call_options=options.clone();
+  call_options.cancel=Some(Arc::clone(&cancel));
   let invocation=if let Some(key)=key{
-   let (invocation,queued)=state.core.prepare_reported(handler,arguments,options.clone())?;
+   let (invocation,queued)=state.core.prepare_reported(handler,arguments,call_options)?;
    // The actor owns its close serialization here and its ingress is
    // unbounded, so push cannot fail while we own this live state guard.
    if let Err((_,_))=self.direct_inbox.push(Ingress::Host(key)){
@@ -970,7 +978,7 @@ impl ScheduledActor{
    state.deferred_host.get_or_insert_with(||Box::new(BTreeMap::new())).insert(key,queued);
    invocation
   }else{
-   state.core.try_call_reported(handler,arguments,options.clone())?
+   state.core.try_call_reported(handler,arguments,call_options)?
   };
   self.env.trace.record(self.id,"admit",Some(handler));
   let run_inline=key.is_none()&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()
@@ -980,7 +988,7 @@ impl ScheduledActor{
    &&!self.env.gate.pause_release_mailbox.load(Ordering::Acquire)
    &&state.core.is_inline_host_eligible(handler);
   self.schedule_admitted(state,1024,run_inline,1);
-  Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:false})
+  Ok(Call{invocation,cancel:Some(cancel),actor:self.this.clone(),isolated:self.isolated,scope:None,control:false})
  }
  /// Trusted host admission for work descended from an already accepted call.
  /// This remains open while draining and closes at the prepared barrier.
@@ -1018,7 +1026,7 @@ impl ScheduledActor{
   self.env.trace.record(self.id,"admit",Some(handler));
   admitted();
   self.schedule_admitted(state,inline,run_inline,if leaf_only{1}else{512});
-  Ok(Call{invocation,cancel,actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
+  Ok(Call{invocation,cancel:Some(cancel),actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
  fn schedule_admitted(&self,mut state:MutexGuard<'_,Box<State>>,inline:u32,run_inline:bool,turn_limit:usize){
   if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){

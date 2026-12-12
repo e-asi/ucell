@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const NODE_POOL_CAP: usize = 512;
-const RETURN_BATCH: usize = 16;
+const RETURN_BATCH: usize = 64;
 const MAX_CACHED_NODE_BYTES: usize = 4096;
 
 // Retired storage has no live T. There is exactly one owner of each
@@ -44,12 +44,23 @@ thread_local! {
 }
 
 #[inline]
+fn alloc_raw_node_in_pool(layout: Layout, recycle: &Recycle, pool: &mut NodePool) -> *mut u8 {
+    if let Some(p) = pool.take(layout).or_else(|| recycle.take_into_pool(layout, pool)) {
+        return p;
+    }
+    let p = unsafe { alloc(layout) };
+    if p.is_null() { handle_alloc_error(layout); }
+    p
+}
+
+#[inline]
 fn alloc_data_node<T>(value: T, recycle: &Recycle) -> *mut DataNode<T> {
     let layout = Layout::new::<DataNode<T>>();
     let raw = if layout.size() <= MAX_CACHED_NODE_BYTES {
         NODE_POOL.try_with(|pool| {
             // Only this worker's cache is touched on the mailbox hot path.
-            pool.borrow_mut().take(layout)
+            let mut pool = pool.borrow_mut();
+            pool.take(layout).or_else(|| recycle.take_into_pool(layout, &mut pool))
         }).ok().flatten().or_else(|| recycle.take(layout))
     } else { None };
     let ptr = match raw {
@@ -122,6 +133,24 @@ impl Recycle {
             pending: Cell::new(ptr::null_mut()),
             pending_count: Cell::new(0),
         }
+    }
+
+    #[cold]
+    fn take_into_pool(&self, layout: Layout, pool: &mut NodePool) -> Option<*mut u8> {
+        if self.returned.load(Ordering::Relaxed).is_null() { return None; }
+        let first = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
+        if first.is_null() { return None; }
+        let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
+        while !node.is_null() {
+            let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+            if pool.entries.len() < NODE_POOL_CAP {
+                pool.entries.push(CachedNode { ptr: node.cast(), layout });
+            } else {
+                unsafe { dealloc(node.cast(), layout) };
+            }
+            node = next;
+        }
+        Some(first.cast())
     }
 
     #[cold]
@@ -318,13 +347,45 @@ impl<T> MpscInbox<T> {
                 }
             }
         }
+        struct RawBatch { ptrs: [*mut u8; 64], used: usize, len: usize, layout: Layout }
+        impl Drop for RawBatch {
+            fn drop(&mut self) {
+                for i in self.used..self.len {
+                    cache_raw_node(self.ptrs[i], self.layout);
+                }
+            }
+        }
+        let layout = Layout::new::<DataNode<T>>();
+        let mut batch = RawBatch { ptrs: [ptr::null_mut(); 64], used: 0, len: 0, layout };
+        if count <= 64 && layout.size() <= MAX_CACHED_NODE_BYTES {
+            let _ = NODE_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                for slot in &mut batch.ptrs[..count] {
+                    *slot = alloc_raw_node_in_pool(layout, recycle, &mut pool);
+                    batch.len += 1;
+                }
+            });
+        }
         let mut chain = PrivateChain::<T>{first:ptr::null_mut(),last:ptr::null_mut(),marker:std::marker::PhantomData};
         for value in values {
-            let node = alloc_data_node(value, recycle) as *mut NodeHeader;
+            let node = if batch.used < batch.len {
+                let ptr = batch.ptrs[batch.used] as *mut DataNode<T>;
+                batch.used += 1;
+                unsafe {
+                    ptr.write(DataNode {
+                        header: NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) },
+                        value: Some(value),
+                    });
+                }
+                ptr as *mut NodeHeader
+            } else {
+                alloc_data_node(value, recycle) as *mut NodeHeader
+            };
             if chain.last.is_null() { chain.first = node; }
             else { unsafe { (*chain.last).next.store(node,Ordering::Relaxed); } }
             chain.last = node;
         }
+        drop(batch);
         if chain.first.is_null(){return Ok(self.len.load(Ordering::Relaxed));}
         let first = chain.first;
         let last = chain.last;
